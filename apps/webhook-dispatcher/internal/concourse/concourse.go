@@ -82,10 +82,12 @@ type Client struct {
 	// linear scan of every resource in the team. Both are replaced
 	// wholesale on publish — never mutated in place — so serving a
 	// snapshot is race-free and Match returns value copies.
-	index           []Resource
-	lookup          map[indexKey][]Resource
-	pipelineUpdated map[pipelineKey]int64
-	fetchedAt       time.Time
+	index             []Resource
+	lookup            map[indexKey][]Resource
+	pipelineUpdated   map[pipelineKey]int64
+	fetchedAt         time.Time
+	lastFetchStart    time.Time
+	lastFullFetchedAt time.Time
 	// lastAttemptAt stamps the start of the most recent fetch attempt
 	// made by Resources — success or failure — so a failed fetch backs
 	// off instead of letting every caller block on a fresh fetch
@@ -252,6 +254,13 @@ func (c *Client) negCacheTTL() time.Duration {
 		return c.NegCacheTTL
 	}
 	return 3 * time.Second
+}
+
+// maxIncrementalAge bounds how long incremental last_updated skips can
+// defer a full /config sweep: even under ATC/dispatcher clock skew a
+// stale pipeline config cannot stay pinned past this window.
+func (c *Client) maxIncrementalAge() time.Duration {
+	return 10 * c.ttl()
 }
 
 // CheckWebhook POSTs the resource's check webhook. The webhook_token

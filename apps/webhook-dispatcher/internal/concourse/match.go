@@ -298,13 +298,13 @@ const fetchIndexWorkers = 8
 // index is deterministic.
 func (c *Client) fetchIndex(ctx context.Context,
 	prev []Resource) ([]Resource, error) {
-	index, _, err := c.fetchIndexWithState(ctx, prev, nil, false)
+	index, _, err := c.fetchIndexWithState(ctx, prev, nil, time.Time{}, false)
 	return index, err
 }
 
 func (c *Client) fetchIndexWithState(ctx context.Context,
 	prev []Resource, prevUpdated map[pipelineKey]int64,
-	forced bool) ([]Resource, map[pipelineKey]int64, error) {
+	prevFetchedAt time.Time, forced bool) ([]Resource, map[pipelineKey]int64, error) {
 	start := time.Now()
 	var pipelines []struct {
 		Name         string         `json:"name"`
@@ -361,9 +361,13 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 		k := pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
 		keys[i] = k
 		// When not forced and the ATC reports a positive last_updated
-		// matching our cached snapshot for this (name, instance_vars),
-		// reuse its parsed resources without re-GETting /config.
-		if !forced && p.LastUpdated > 0 {
+		// matching our cached snapshot for this (name, instance_vars)
+		// that strictly predates the previous fetch's 1-second
+		// granularity window, reuse its parsed resources without
+		// re-GETting /config. Updates within prevFetchedAt.Unix()-1
+		// (same-second updates or boundary skew) always re-fetch.
+		if !forced && p.LastUpdated > 0 && !prevFetchedAt.IsZero() &&
+			p.LastUpdated < prevFetchedAt.Unix()-1 {
 			if prevTS, ok := prevUpdated[k]; ok && prevTS == p.LastUpdated {
 				results[i] = prevByPipeline[k]
 				nextUpdated[i] = p.LastUpdated
@@ -375,14 +379,16 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 	// lost[i] records a pipeline whose listing failed with nothing in
 	// the previous index to carry over — the refreshed index would be
 	// silently missing its resources, so the fetch must fail instead
-	// of caching an incomplete view (see below). failed[i] records
-	// ANY listing failure (404-deleted pipelines excluded — they are
-	// gone, not unreadable): when every listing fails the "refresh"
-	// learned nothing, and returning the carried-over prev data as a
-	// success would stamp fetchedAt and freeze the stale index for
-	// the whole TTL.
+	// of caching an incomplete view (see below). failed[i] and
+	// succeeded[i] track toFetch outcomes (404-deleted pipelines are
+	// neither failure nor success): when at least one toFetch listing
+	// fails and zero toFetch listings succeed, the refresh learned
+	// nothing, and returning carried-over prev data as a success
+	// would stamp fetchedAt and mask a 100% /config outage behind
+	// skipped unchanged pipelines.
 	lost := make([]string, len(pipelines))
 	failed := make([]bool, len(pipelines))
+	succeeded := make([]bool, len(pipelines))
 	// Bounded worker pool: spawn at most min(fetchIndexWorkers,
 	// len(toFetch)) goroutines — unchanged pipelines already resolved
 	// from prevByPipeline above, and one per pipeline is wasted on
@@ -397,23 +403,8 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 			wg.Go(func() {
 				for i := range jobs {
 					p := pipelines[i]
-					// Concourse's /pipelines/<p>/resources endpoint omits
-					// resource source configs (uri/repository); only
-					// /pipelines/<p>/config carries .config.resources[].source.
-					var cfg struct {
-						Config struct {
-							Resources []struct {
-								Name   string `json:"name"`
-								Type   string `json:"type"`
-								Source source `json:"source"`
-							} `json:"resources"`
-						} `json:"config"`
-					}
-					path := "pipelines/" + url.PathEscape(p.Name) + "/config"
-					if varsQuery[i] != "" {
-						path += "?" + varsQuery[i]
-					}
-					if err := c.getJSON(ctx, c.apiPath(path), &cfg); err != nil {
+					res, err := c.fetchPipelineConfig(ctx, p.Name, varsQuery[i])
+					if err != nil {
 						var se *statusError
 						if errors.As(err, &se) && se.status == http.StatusNotFound {
 							// The pipeline was deleted between the pipeline
@@ -451,20 +442,9 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 							"pipeline", p.Name, "error", err)
 						continue
 					}
+					succeeded[i] = true
 					nextUpdated[i] = p.LastUpdated
-					for _, r := range cfg.Config.Resources {
-						repo := NormalizeRepo(sourceRepo(r.Source))
-						if repo == "" {
-							continue
-						}
-						results[i] = append(results[i], Resource{
-							Pipeline:          p.Name,
-							Name:              r.Name,
-							Type:              r.Type,
-							Repo:              repo,
-							InstanceVarsQuery: varsQuery[i],
-						})
-					}
+					results[i] = res
 				}
 			})
 		}
@@ -492,23 +472,26 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 			strings.Join(missing, ","))
 	}
 
-	// Every pipeline listing failed: the fetch produced nothing but
-	// carried-over prev entries. Returning them as a success would
-	// stamp fetchedAt (and satisfy Refresh's freshness throttle) on
-	// data that never refreshed — the stale index would be served as
-	// "fresh" for the whole TTL. Fail so the callers take the error
-	// path: serve stale through lastAttemptAt backoff and retry.
-	if len(pipelines) > 0 {
-		allFailed := true
-		for _, f := range failed {
-			if !f {
-				allFailed = false
-				break
+	// Every fetched pipeline listing failed: the fetch produced nothing
+	// new (only skipped/404/carried-over entries). Returning them as a
+	// success would stamp fetchedAt on a 100% /config outage masked by
+	// skipped unchanged pipelines — the stale index would be served as
+	// "fresh" for the whole TTL. Fail when len(toFetch) > 0, at least
+	// one toFetch pipeline failed, and zero toFetch pipelines succeeded.
+	if len(toFetch) > 0 {
+		anyFailed := false
+		anySucceeded := false
+		for _, i := range toFetch {
+			if failed[i] {
+				anyFailed = true
+			}
+			if succeeded[i] {
+				anySucceeded = true
 			}
 		}
-		if allFailed {
+		if anyFailed && !anySucceeded {
 			return nil, nil, fmt.Errorf(
-				"all %d pipeline resource listings failed", len(pipelines))
+				"all %d fetched pipeline resource listings failed", len(toFetch))
 		}
 	}
 
@@ -537,6 +520,50 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 		"resources", len(index),
 		"duration", time.Since(start).Round(time.Millisecond))
 	return index, updatedMap, nil
+}
+
+// fetchPipelineConfig fetches and normalizes one pipeline's repo-backed
+// resources. Worker panics are recovered here so they turn into per-pipeline
+// listing errors without crashing the process or retiring the worker.
+func (c *Client) fetchPipelineConfig(ctx context.Context, pipeline, varsQ string) (res []Resource, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("pipeline %s resource listing panicked: %v", pipeline, r)
+		}
+	}()
+	// Concourse's /pipelines/<p>/resources endpoint omits
+	// resource source configs (uri/repository); only
+	// /pipelines/<p>/config carries .config.resources[].source.
+	var cfg struct {
+		Config struct {
+			Resources []struct {
+				Name   string `json:"name"`
+				Type   string `json:"type"`
+				Source source `json:"source"`
+			} `json:"resources"`
+		} `json:"config"`
+	}
+	path := "pipelines/" + url.PathEscape(pipeline) + "/config"
+	if varsQ != "" {
+		path += "?" + varsQ
+	}
+	if err := c.getJSON(ctx, c.apiPath(path), &cfg); err != nil {
+		return nil, err
+	}
+	for _, r := range cfg.Config.Resources {
+		repo := NormalizeRepo(sourceRepo(r.Source))
+		if repo == "" {
+			continue
+		}
+		res = append(res, Resource{
+			Pipeline:          pipeline,
+			Name:              r.Name,
+			Type:              r.Type,
+			Repo:              repo,
+			InstanceVarsQuery: varsQ,
+		})
+	}
+	return res, nil
 }
 
 // instanceVarsQuery renders a pipeline's instance_vars as the ATC
