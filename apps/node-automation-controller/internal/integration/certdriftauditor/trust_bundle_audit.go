@@ -60,7 +60,7 @@ func (a *certDriftAuditor) auditTrustBundles(ctx context.Context) error {
 	var issuerPEM []byte
 	issuerSeen := false
 	secrets, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Secrets(a.cs, kube.LinkerdNS))
 	if err != nil {
 		return fmt.Errorf("list linkerd secrets: %w", err)

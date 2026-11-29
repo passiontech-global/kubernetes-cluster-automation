@@ -60,7 +60,7 @@ func (m tlsSecretMeta) servesName(svcName, serverName string) bool {
 // proxy/L7 backend's Service port does not prove the origin's cert.
 func (a *certDriftAuditor) collectReferencedTLSServices(ctx context.Context) (map[string]int32, error) {
 	refs := map[string]int32{}
-	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize}
+	opts := metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"}
 	log := logf.FromContext(ctx)
 
 	mwcs, vwcs, ok := a.cachedWebhookConfigs()

@@ -19,6 +19,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
+var liveDriftDBQuorumLabels = kube.DBQuorumLabels
+
 var liveDriftSystemNamespaces = map[string]bool{
 	"kube-system":      true,
 	"kube-public":      true,
@@ -36,24 +38,6 @@ var liveDriftSystemNamespaces = map[string]bool{
 	"gatekeeper-system": true,
 	"metallb-system":    true,
 	"tigera-operator":   true,
-}
-
-var liveDriftDBQuorumLabels = []string{
-	"cnpg.io/cluster",
-	"postgres-operator.crunchydata.com/cluster",
-	"pgv2.percona.com/cluster",
-	"everest.percona.com/cluster",
-	"scylla.scylladb.com/cluster",
-	"apps.rabbitmq.com/cluster",
-	// Legacy/parallel operator labels seen on stateful DB workloads.
-	"postgresql.cnpg.io/cluster",
-	"operator.crunchydata.com/cluster",
-	// Keep parity with the watchdogs' DB-quorum label sets — restarting a
-	// member of one of these clusters can breach quorum.
-	"pxc.percona.com/cluster",
-	"psmdb.percona.com/cluster",
-	"dragonflydb.io/cluster",
-	"nats_cluster",
 }
 
 func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interface {
@@ -131,10 +115,8 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 		return
 	}
 
-	for _, lk := range liveDriftDBQuorumLabels {
-		if tplLabels[lk] != "" {
-			return
-		}
+	if kube.HasDBQuorumLabel(tplLabels) {
+		return
 	}
 
 	lgr := logf.FromContext(ctx)

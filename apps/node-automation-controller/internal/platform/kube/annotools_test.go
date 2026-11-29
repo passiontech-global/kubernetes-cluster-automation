@@ -104,3 +104,82 @@ func TestAnnoTimeCtx(t *testing.T) {
 		t.Fatalf("expected overlaid timestamp day 7, got %v (ok=%v)", got, ok)
 	}
 }
+
+func TestMergePatchAnnosWithFields(t *testing.T) {
+	fields := map[string]any{
+		"spec":     map[string]any{"startingDeadlineSeconds": 3600},
+		"metadata": "ignored",
+	}
+	patch, err := MergePatchAnnosWithFields(map[string]any{
+		"passiontech.dev/stamped": "true",
+		"passiontech.dev/cleared": nil,
+	}, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields["metadata"] != "ignored" {
+		t.Fatal("input fields map mutated")
+	}
+	doc := map[string]any{}
+	if err := json.Unmarshal(patch, &doc); err != nil {
+		t.Fatal(err)
+	}
+	annos := doc["metadata"].(map[string]any)["annotations"].(map[string]any)
+	if annos["passiontech.dev/stamped"] != "true" {
+		t.Fatalf("annotation missing: %v", annos)
+	}
+	if v, ok := annos["passiontech.dev/cleared"]; !ok || v != nil {
+		t.Fatalf("cleared annotation must be JSON null: %v", annos)
+	}
+	spec := doc["spec"].(map[string]any)
+	if spec["startingDeadlineSeconds"] != float64(3600) {
+		t.Fatalf("spec field missing: %v", spec)
+	}
+}
+
+func TestMergePatchFinalizers(t *testing.T) {
+	t.Run("empty remaining serializes null", func(t *testing.T) {
+		patch, err := MergePatchFinalizers("42", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := map[string]any{}
+		if err := json.Unmarshal(patch, &doc); err != nil {
+			t.Fatal(err)
+		}
+		md := doc["metadata"].(map[string]any)
+		if md["resourceVersion"] != "42" {
+			t.Fatalf("resourceVersion = %v, want 42", md["resourceVersion"])
+		}
+		if v, ok := md["finalizers"]; !ok || v != nil {
+			t.Fatalf("empty remaining must serialize as JSON null, got %v", md["finalizers"])
+		}
+	})
+
+	t.Run("non-empty remaining preserved", func(t *testing.T) {
+		patch, err := MergePatchFinalizers("99", []string{"keep/one"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := map[string]any{}
+		if err := json.Unmarshal(patch, &doc); err != nil {
+			t.Fatal(err)
+		}
+		md := doc["metadata"].(map[string]any)
+		fins := md["finalizers"].([]any)
+		if len(fins) != 1 || fins[0] != "keep/one" {
+			t.Fatalf("finalizers = %v, want [keep/one]", fins)
+		}
+	})
+}
+
+func TestHasDBQuorumLabel(t *testing.T) {
+	if HasDBQuorumLabel(nil) || HasDBQuorumLabel(map[string]string{"app": "web"}) {
+		t.Fatal("non-DB labels matched HasDBQuorumLabel")
+	}
+	for _, k := range DBQuorumLabels {
+		if !HasDBQuorumLabel(map[string]string{k: "cluster-1"}) {
+			t.Fatalf("HasDBQuorumLabel missed canonical label %q", k)
+		}
+	}
+}

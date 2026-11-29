@@ -15,7 +15,6 @@ package volumeattachmentcleaner
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"fmt"
 	"strings"
 	"time"
@@ -134,12 +133,7 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 		"pv", ptr.Deref(va.Spec.Source.PersistentVolumeName, "?"),
 		"terminatingFor", c.now.Now().Sub(va.DeletionTimestamp.Time).Truncate(time.Minute),
 		"finalizers", va.Finalizers, "keeping", kept)
-	payload, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"resourceVersion": va.ResourceVersion,
-			"finalizers":      kept,
-		},
-	})
+	payload, err := kube.MergePatchFinalizers(va.ResourceVersion, kept)
 	if err != nil {
 		return err
 	}

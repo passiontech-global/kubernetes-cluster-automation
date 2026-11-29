@@ -1522,3 +1522,39 @@ func TestDeadNodeSweeperBoundPVMissingOrEmptyModesFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+// Once a blocking StatefulSet pod or RWO PVC holder is found on page 1,
+// nodeHasStatefulHolders must stop ListEach pagination immediately
+// instead of fetching remaining Continue pages.
+func TestNodeHasStatefulHoldersEarlyPaginationStop(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	podListCalls := 0
+	cs.PrependReactor("list", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		podListCalls++
+		if podListCalls > 1 {
+			return true, nil, errors.New("page 2 should not have been requested after holder found on page 1")
+		}
+		return true, &corev1.PodList{
+			ListMeta: metav1.ListMeta{Continue: "page-2"},
+			Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "db", Name: "db-0",
+					OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "db"}},
+				},
+				Spec:   corev1.PodSpec{NodeName: "w1"},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
+			}},
+		}, nil
+	})
+	s := deadNodeSweeperFor(cs, deadNodeDynFake(), nil)
+	holds, err := s.nodeHasStatefulHolders(ctx, "w1", &volumeAttachmentCache{}, &pvcCache{}, &pvCache{})
+	if err != nil {
+		t.Fatalf("nodeHasStatefulHolders err = %v", err)
+	}
+	if !holds {
+		t.Fatal("expected holds=true")
+	}
+	if podListCalls != 1 {
+		t.Fatalf("pod list calls = %d, want 1 (early pagination stop)", podListCalls)
+	}
+}

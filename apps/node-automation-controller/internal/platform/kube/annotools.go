@@ -62,7 +62,38 @@ func AnnoTimeCtx(ctx context.Context, obj metav1.Object, key string) (time.Time,
 // compat only); a nil value is the merge-patch delete used when a
 // budget/marker annotation must be cleared on heal.
 func MergePatchAnnos(annos map[string]any) ([]byte, error) {
+	return MergePatchAnnosWithFields(annos, nil)
+}
+
+// MergePatchAnnosWithFields builds a single MergePatchType/StrategicMergePatchType
+// JSON document carrying metadata.annotations together with any extra
+// top-level patch fields (e.g. "spec", "webhooks") without an
+// intermediate unmarshal round-trip.
+func MergePatchAnnosWithFields(annos, fields map[string]any) ([]byte, error) {
+	doc := make(map[string]any, 1+len(fields))
+	for k, v := range fields {
+		if k == "metadata" {
+			continue
+		}
+		doc[k] = v
+	}
+	doc["metadata"] = map[string]any{"annotations": annos}
+	return json.Marshal(doc, json.FormatNilMapAsNull(true))
+}
+
+// MergePatchFinalizers builds a MergePatchType patch doc setting
+// metadata.finalizers (or deleting the key via JSON null when
+// remaining is empty) pinned to resourceVersion so a concurrent
+// controller write fails with 409 Conflict instead of overwriting.
+func MergePatchFinalizers(resourceVersion string, remaining []string) ([]byte, error) {
+	var finVal any
+	if len(remaining) > 0 {
+		finVal = remaining
+	}
 	return json.Marshal(map[string]any{
-		"metadata": map[string]any{"annotations": annos},
-	}, json.FormatNilMapAsNull(true))
+		"metadata": map[string]any{
+			"resourceVersion": resourceVersion,
+			"finalizers":      finVal,
+		},
+	})
 }

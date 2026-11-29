@@ -52,13 +52,13 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	a.certMemo = map[string]certSecretMemo{}
 	a.secretMemo = map[string]secretCAMemo{}
 	mutating, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.MutatingWebhookConfigurations(a.cs))
 	if err != nil {
 		return fmt.Errorf("list mutatingwebhookconfigurations: %w", err)
 	}
 	validating, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.ValidatingWebhookConfigurations(a.cs))
 	if err != nil {
 		return fmt.Errorf("list validatingwebhookconfigurations: %w", err)
@@ -138,7 +138,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// and empty service-backed caBundles (same expiry/fail-closed posture).
 	if a.dyn != nil {
 		if err := kube.ListEach(ctx,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.DynamicPage(a.dyn.Resource(kube.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {

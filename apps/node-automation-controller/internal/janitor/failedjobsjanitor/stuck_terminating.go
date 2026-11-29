@@ -22,7 +22,6 @@ package failedjobsjanitor
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"fmt"
 	"time"
 
@@ -341,12 +340,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 	log.Info("PATCH-FINALIZER: stuck PVC unreferenced by every live pod — removing pvc-protection",
 		"pvc", pvc.Namespace+"/"+pvc.Name,
 		"terminatingFor", j.now.Now().Sub(pvc.DeletionTimestamp.Time).Truncate(time.Minute))
-	payload, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"resourceVersion": pvc.ResourceVersion,
-			"finalizers":      nil,
-		},
-	})
+	payload, err := kube.MergePatchFinalizers(pvc.ResourceVersion, nil)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false

@@ -7,6 +7,7 @@ package deadnodesweeper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -127,18 +128,14 @@ func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName s
 	if err != nil {
 		return false, fmt.Errorf("list persistentvolumes: %w", err)
 	}
-	hasRWO := false
 	attachments, err := s.volumeAttachments(ctx, vac)
 	if err != nil {
 		return false, fmt.Errorf("list volumeattachments: %w", err)
 	}
 	for i := range attachments {
 		if attachments[i].Spec.NodeName == nodeName && volumeAttachmentRWO(&attachments[i], pvModes) {
-			hasRWO = true
+			return true, nil
 		}
-	}
-	if hasRWO {
-		return true, nil
 	}
 
 	// Server-side node filter with the in-code check kept — fake
@@ -152,7 +149,7 @@ func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName s
 	if claimsErr != nil {
 		return false, fmt.Errorf("list persistentvolumeclaims: %w", claimsErr)
 	}
-	stsPod := false
+	errStatefulHolderFound := errors.New("stateful holder found")
 	err = kube.ListEach(ctx, metav1.ListOptions{
 		FieldSelector: "spec.nodeName=" + nodeName +
 			",status.phase!=Succeeded,status.phase!=Failed",
@@ -175,11 +172,8 @@ func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName s
 				}
 				for _, ref := range p.OwnerReferences {
 					if ref.Kind == "StatefulSet" {
-						stsPod = true
+						return errStatefulHolderFound
 					}
-				}
-				if stsPod {
-					continue
 				}
 				// Walk BOTH pre-provisioned PVC volumes and generic
 				// ephemeral ones: an ephemeral volume materializes a
@@ -193,17 +187,19 @@ func (s *deadNodeSweeper) nodeHasStatefulHolders(ctx context.Context, nodeName s
 						continue // unbound claim — no volume to split yet
 					}
 					if pvSingleWriter(pvName, pvModes) {
-						stsPod = true
-						break
+						return errStatefulHolderFound
 					}
 				}
 			}
 			return nil
 		})
+	if errors.Is(err, errStatefulHolderFound) {
+		return true, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("list pods: %w", err)
 	}
-	return stsPod, nil
+	return false, nil
 }
 
 // modesSingleWriter reports whether modes includes a single-writer

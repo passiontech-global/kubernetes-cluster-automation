@@ -30,16 +30,7 @@ var pdbReliefErrReasons = map[string]bool{
 	"InvalidImageName":           true,
 }
 
-var pdbDBQuorumLabels = []string{
-	"cnpg.io/cluster",
-	"postgres-operator.crunchydata.com/cluster",
-	"pgv2.percona.com/cluster",
-	"everest.percona.com/cluster",
-	"pxc.percona.com/cluster",
-	"psmdb.percona.com/cluster",
-	"scylla.scylladb.com/cluster",
-	"apps.rabbitmq.com/cluster",
-}
+var pdbDBQuorumLabels = kube.DBQuorumLabels
 
 func (w *pdbDeadlockWatchdog) relieveCordonedBlock(ctx context.Context,
 	log logr.Logger, now time.Time, pdb *policyv1.PodDisruptionBudget,
@@ -187,12 +178,7 @@ func podInReliefErrorState(pod *corev1.Pod) bool {
 }
 
 func podHasDBQuorumLabel(pod *corev1.Pod) bool {
-	for _, k := range pdbDBQuorumLabels {
-		if pod.Labels[k] != "" {
-			return true
-		}
-	}
-	return false
+	return kube.HasDBQuorumLabel(pod.Labels)
 }
 
 func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
