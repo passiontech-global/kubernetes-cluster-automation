@@ -509,6 +509,27 @@ func TestZeroMatchRefreshFailureKeepsResult(t *testing.T) {
 	}
 }
 
+func TestWhitespaceOnlyFullNameSkipsForcedRefresh(t *testing.T) {
+	// A whitespace-only repository.full_name normalizes to zero repo
+	// candidates; forcing RefreshIndex would waste a MinRefreshInterval
+	// slot when no repo could ever match.
+	b := &fakeBackend{resources: testIndex(), status: http.StatusCreated}
+	h := New(testSecret, b)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(t, "push", `{"repository":{"full_name":"   "}}`))
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d want 202", rec.Code)
+	}
+	if s := decodeSummary(t, rec); s.ResourcesMatched != 0 {
+		t.Fatalf("resources_matched=%d want 0", s.ResourcesMatched)
+	}
+	if got := b.refreshCount(); got != 0 {
+		t.Fatalf("refreshed=%d want 0 (empty normalized repo set must not force RefreshIndex)", got)
+	}
+	h.wg.Wait()
+}
+
 func TestPullRequestChecksPRResourcesOnly(t *testing.T) {
 	b := &fakeBackend{resources: testIndex(), status: http.StatusOK}
 	h := New(testSecret, b)

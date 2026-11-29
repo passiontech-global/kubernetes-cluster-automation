@@ -1165,12 +1165,14 @@ func TestEnsureIndexAndRefreshIndex(t *testing.T) {
 }
 
 func TestRunFetchPanicRecoversAndUnblocksWaiters(t *testing.T) {
+	clk := newFakeClock()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var pipelineCalls atomic.Int32
 	c := &Client{
 		BaseURL: "http://atc.example",
 		Team:    "main",
+		now:     clk.Now,
 		HTTP: &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if strings.HasPrefix(r.URL.Path, "/sky/") {
@@ -1236,13 +1238,26 @@ func TestRunFetchPanicRecoversAndUnblocksWaiters(t *testing.T) {
 		}
 	}
 
-	// Subsequent call must start a fresh flight and succeed (c.flight cleared).
+	// Immediate retry inside NegCacheTTL must return the cached panic
+	// error without starting another fetch against the ATC.
+	if _, err := c.Resources(t.Context()); err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("retry inside NegCacheTTL err = %v, want cached panic error", err)
+	}
+	if got := pipelineCalls.Load(); got != 1 {
+		t.Fatalf("pipelineCalls inside NegCacheTTL = %d, want 1", got)
+	}
+
+	// Past NegCacheTTL, a subsequent call starts a fresh flight and succeeds.
+	clk.Advance(c.negCacheTTL())
 	idx, err := c.Resources(t.Context())
 	if err != nil {
 		t.Fatalf("post-panic Resources err = %v", err)
 	}
 	if len(idx) == 0 {
 		t.Fatal("post-panic Resources returned empty index, want p1 resources")
+	}
+	if got := pipelineCalls.Load(); got != 2 {
+		t.Fatalf("pipelineCalls after recovery = %d, want 2", got)
 	}
 }
 

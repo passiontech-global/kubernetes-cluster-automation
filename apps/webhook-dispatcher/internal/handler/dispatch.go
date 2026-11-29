@@ -133,7 +133,7 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 	}
 
 	matched := h.backend.Match(wantType, repos)
-	if len(matched) == 0 && ctx.Err() == nil {
+	if len(matched) == 0 && len(repos) > 0 && ctx.Err() == nil {
 		// A pipeline set since the last index fetch may not be in the
 		// cache — force one refresh and retry the match once. No loop:
 		// a second miss is a genuine "nothing to check". Skipped

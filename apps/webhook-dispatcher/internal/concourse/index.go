@@ -80,6 +80,9 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 			}
 			if !settled {
 				flight.err = fmt.Errorf("concourse index fetch panicked: %v", r)
+				// Negative-cache cold-start panics just like normal
+				// fetch errors so a crashing fetch honors NegCacheTTL.
+				c.lastErr, c.lastErrAt = flight.err, c.clock()
 				close(flight.done)
 				settled = true
 			}
