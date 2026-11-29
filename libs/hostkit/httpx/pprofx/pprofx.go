@@ -36,3 +36,11 @@ func Register(mux *http.ServeMux) {
 		mux.Handle(path, h)
 	}
 }
+
+// NewMux returns a fresh http.ServeMux with the standard net/http/pprof
+// handlers mounted via Register.
+func NewMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	Register(mux)
+	return mux
+}
