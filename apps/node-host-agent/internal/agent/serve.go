@@ -43,12 +43,10 @@ func (a *Agent) metricsMux() *http.ServeMux {
 // listener (the "pprof-loopback" httpx.Server): heap/goroutine
 // profiles stay available for memory triage, but only to something
 // already inside the node (SSH, the kubelet-side host) — the bind
-// address itself is the auth. pprofx.Register mounts the standard
-// handler set.
+// address itself is the auth. pprofx.NewMux builds the standard
+// handler mux.
 func (a *Agent) pprofMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	pprofx.Register(mux)
-	return mux
+	return pprofx.NewMux()
 }
 
 func (a *Agent) probeMux() *http.ServeMux {
