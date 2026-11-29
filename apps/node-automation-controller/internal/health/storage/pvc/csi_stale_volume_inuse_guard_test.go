@@ -248,3 +248,111 @@ func TestCSIStaleVolumeInUseOptInHealBounceCapAndBreaker(t *testing.T) {
 		t.Fatalf("expected ceph-csi-node-2 bounced on second sweep, got err=%v", err)
 	}
 }
+
+func TestCSIStaleVolumeInUseSkipsNonDSPodsAndControllerAttachStates(t *testing.T) {
+	base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		csiStaleVolumeInUseGauge.Reset()
+		heal.ConfigureTargetBreaker(0, 0)
+	})
+	heal.ConfigureTargetBreaker(0, 0)
+	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "true")
+
+	// Node-1 has VolumesInUse with non-DaemonSet pod matching driver via HostPath/Args/Env:
+	// podMatchesCSIDriver must require isDaemonSetPod FIRST and NOT bounce the non-DS pod.
+	nodeNonDS := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-nonds"},
+		Status: corev1.NodeStatus{
+			Conditions:   []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			VolumesInUse: []corev1.UniqueVolumeName{"kubernetes.io/csi/ebs.csi.aws.com^vol-nonds"},
+		},
+	}
+	nonDSControllerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "ebs-csi-controller-0", UID: "u-ctrl",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "ebs-csi-controller", Controller: ptr.To(true)}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-nonds",
+			Volumes: []corev1.Volume{{
+				Name:         "plugin-dir",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/kubelet/plugins/ebs.csi.aws.com"}},
+			}},
+			Containers: []corev1.Container{{
+				Name: "ctrl",
+				Args: []string{"--endpoint=unix:///csi/ebs.csi.aws.com/csi.sock"},
+				Env:  []corev1.EnvVar{{Name: "DRIVER", Value: "ebs.csi.aws.com"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Node-2 has inAttached-only (VolumesInUse empty) -> node-plugin NOT the blocker, must NOT bounce.
+	nodeAttachedOnly := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-attached-only"},
+		Status: corev1.NodeStatus{
+			Conditions:      []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			VolumesAttached: []corev1.AttachedVolume{{Name: "kubernetes.io/csi/ebs.csi.aws.com^vol-att"}},
+		},
+	}
+	dsPod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "ebs-csi-node-2", UID: "u-ds2",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "csi-node", Controller: ptr.To(true)}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "worker-attached-only"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Node-3 has VolumesInUse BUT VolumeAttachment.Status.Attached == true -> vaState=="attached", must NOT bounce.
+	nodeVAAttached := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-va-attached"},
+		Status: corev1.NodeStatus{
+			Conditions:   []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			VolumesInUse: []corev1.UniqueVolumeName{"kubernetes.io/csi/ebs.csi.aws.com^vol-va"},
+		},
+	}
+	pvVA := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-va"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-va"},
+			},
+		},
+	}
+	vaAttached := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-att"},
+		Spec: storagev1.VolumeAttachmentSpec{
+			Attacher: "ebs.csi.aws.com",
+			NodeName: "worker-va-attached",
+			Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-va")},
+		},
+		Status: storagev1.VolumeAttachmentStatus{Attached: true},
+	}
+	dsPod3 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "ebs-csi-node-3", UID: "u-ds3",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "csi-node", Controller: ptr.To(true)}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "worker-va-attached"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	cs := fake.NewSimpleClientset(nodeNonDS, nonDSControllerPod, nodeAttachedOnly, dsPod2, nodeVAAttached, pvVA, vaAttached, dsPod3)
+	p := probetest.NewCheckProber(cs, nil, NewCSIStaleVolumeInUseGuard)
+	chk := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, p)
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass {
+		t.Fatal("expected findings reported even when bounce is skipped")
+	}
+
+	for _, kept := range []string{"ebs-csi-controller-0", "ebs-csi-node-2", "ebs-csi-node-3"} {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+			t.Fatalf("pod %s must NOT be bounced: %v", kept, err)
+		}
+	}
+}

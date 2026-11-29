@@ -1,14 +1,19 @@
 package gitops
 
 import (
+	"errors"
 	"maps"
+	"net/http"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -110,5 +115,49 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 		"kind": "ApplicationSet", "namespace": "argocd", "name": "appset-ok",
 	}); !ok || got != 1 {
 		t.Fatalf("ApplicationSet mass-prune gauge = (%v, %v), want (1, true)", got, ok)
+	}
+
+	// Child Application list error inside scanApplicationSets: records InfraErr AND carries ApplicationSet gauge with Pass=false.
+	failAppList := true
+	forbidAppSetList := false
+	dynFake := p.Dyn.(*dynamicfake.FakeDynamicClient)
+	dynFake.PrependReactor("list", "applications", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failAppList {
+			return true, nil, errors.New("apiserver timeout")
+		}
+		return false, nil, nil
+	})
+	dynFake.PrependReactor("list", "applicationsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidAppSetList {
+			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
+			}}
+		}
+		return false, nil, nil
+	})
+
+	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
+	resAppErr := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if resAppErr.Pass || resAppErr.Infra == nil {
+		t.Fatalf("expected FAIL + non-nil Infra on child Application list error, got %+v", resAppErr)
+	}
+	if got, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_mass_prune_alert", map[string]string{
+		"kind": "ApplicationSet", "namespace": "argocd", "name": "appset-ok",
+	}); !ok || got != 1 {
+		t.Fatalf("ApplicationSet mass-prune gauge dropped on child Application error: (%v, %v)", got, ok)
+	}
+
+	// 403 on ApplicationSet list: carries both appSetEmitted and emitted with Pass=false and nil Infra.
+	failAppList = false
+	forbidAppSetList = true
+	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
+	resAppSet403 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if resAppSet403.Pass || resAppSet403.Infra != nil {
+		t.Fatalf("expected FAIL + nil Infra on 403 ApplicationSet list with live gauges, got %+v", resAppSet403)
+	}
+	if got, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_applicationset_unhealthy", map[string]string{
+		"namespace": "argocd", "name": "appset-err", "reason": "error_occurred",
+	}); !ok || got != 1 {
+		t.Fatalf("appSetEmitted dropped on 403 ApplicationSet list: (%v, %v)", got, ok)
 	}
 }

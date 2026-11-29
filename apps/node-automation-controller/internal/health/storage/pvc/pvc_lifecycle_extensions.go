@@ -331,6 +331,8 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	deleted, err := heal.DeletePod(ctx, c.CS, &c.rwoHeals, ck, oldPod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+			kube.ReleaseWorkloadDisruption(ctx, oldPod)
 			log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
 			return
 		}
@@ -492,15 +494,38 @@ func parseOrphanSTSPVCName(name string) (prefix string, ord int, ok bool) {
 }
 
 func stsMatchesPVCPrefix(sts *appsv1.StatefulSet, prefix string) bool {
-	if len(sts.Spec.VolumeClaimTemplates) > 0 {
-		for i := range sts.Spec.VolumeClaimTemplates {
-			if sts.Spec.VolumeClaimTemplates[i].Name+"-"+sts.Name == prefix {
-				return true
-			}
+	for i := range sts.Spec.VolumeClaimTemplates {
+		if sts.Spec.VolumeClaimTemplates[i].Name+"-"+sts.Name == prefix {
+			return true
 		}
-		return false
 	}
-	return strings.HasSuffix(prefix, "-"+sts.Name) && len(prefix) > len(sts.Name)+1
+	return false
+}
+
+func stsOwnerRefName(pvc *corev1.PersistentVolumeClaim) string {
+	for _, ref := range pvc.OwnerReferences {
+		if ref.Kind == "StatefulSet" && ref.Name != "" {
+			return ref.Name
+		}
+	}
+	return ""
+}
+
+func hasExplicitSTSProvenance(pvc *corev1.PersistentVolumeClaim) (stsName string, ok bool) {
+	if owner := stsOwnerRefName(pvc); owner != "" {
+		return owner, true
+	}
+	if podName := pvc.Labels["statefulset.kubernetes.io/pod-name"]; podName != "" {
+		if idx := strings.LastIndexByte(podName, '-'); idx > 0 {
+			return podName[:idx], true
+		}
+		return "", true
+	}
+	if pvc.Labels["apps.kubernetes.io/pod-index"] != "" ||
+		pvc.Labels["controller-revision-hash"] != "" {
+		return "", true
+	}
+	return "", false
 }
 
 func guessSTSNameFromPrefix(prefix string) string {
@@ -583,14 +608,24 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 		}
 
 		var ownerSTS *appsv1.StatefulSet
-		for _, s := range stsByNS[pvc.Namespace] {
-			if stsMatchesPVCPrefix(s, cand.prefix) {
-				ownerSTS = s
-				break
+		if ownerRef := stsOwnerRefName(pvc); ownerRef != "" {
+			for _, s := range stsByNS[pvc.Namespace] {
+				if s.Name == ownerRef {
+					ownerSTS = s
+					break
+				}
+			}
+		}
+		if ownerSTS == nil {
+			for _, s := range stsByNS[pvc.Namespace] {
+				if stsMatchesPVCPrefix(s, cand.prefix) {
+					ownerSTS = s
+					break
+				}
 			}
 		}
 
-		stsName := guessSTSNameFromPrefix(cand.prefix)
+		var stsName string
 		reason := "sts_absent"
 		if ownerSTS != nil {
 			stsName = ownerSTS.Name
@@ -605,6 +640,15 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 				reason = fmt.Sprintf("ord_%d>=replicas_%d", cand.ord, replicas)
 			} else {
 				reason = "sts_terminating"
+			}
+		} else {
+			provSTS, ok := hasExplicitSTSProvenance(pvc)
+			if !ok {
+				continue
+			}
+			stsName = provSTS
+			if stsName == "" {
+				stsName = guessSTSNameFromPrefix(cand.prefix)
 			}
 		}
 
@@ -724,9 +768,10 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 			heal.RefundGrant(now)
 			return false
 		}
+		ownerRef := stsOwnerRefName(livePVC)
 		for i := range nsSTSs.Items {
 			s := &nsSTSs.Items[i]
-			if s.DeletionTimestamp != nil || !stsMatchesPVCPrefix(s, cand.prefix) {
+			if s.DeletionTimestamp != nil || (s.Name != ownerRef && !stsMatchesPVCPrefix(s, cand.prefix)) {
 				continue
 			}
 			var replicas int32 = 1

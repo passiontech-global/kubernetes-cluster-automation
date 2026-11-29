@@ -796,6 +796,8 @@ func TestSharedMedianAndClassifiers(t *testing.T) {
 		t.Fatal("IsProtectedSystemNamespace returned unexpected result")
 	}
 	if !IsDBQuorumWorkload(map[string]string{"cnpg.io/cluster": "pg"}) ||
+		!IsDBQuorumWorkload(map[string]string{"postgresql.cnpg.io/cluster": "pg"}) ||
+		!IsDBQuorumWorkload(map[string]string{"operator.crunchydata.com/cluster": "pg"}) ||
 		!IsDBQuorumWorkload(map[string]string{"app.kubernetes.io/part-of": "dragonfly"}) ||
 		IsDBQuorumWorkload(map[string]string{"app": "web"}) {
 		t.Fatal("IsDBQuorumWorkload returned unexpected result")

@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -62,7 +63,7 @@ const (
 	imagePullRecoveryMaxDeletes = 5
 	imagePullRecoveryCooldown   = 15 * time.Minute
 	imagePullTransientClearAge  = 3 * time.Minute
-	imagePullRecentEventGrace   = 2 * time.Minute
+	imagePullRecentEventGrace   = 6 * time.Minute
 )
 
 // pullWaitingReasons are the container waiting reasons that
@@ -242,10 +243,17 @@ var (
 		"repository does not exist",
 	}
 	authPullErrorMarkers = []string{
-		"401", "403", "unauthorized", "denied", "authentication required",
+		"401 unauthorized", "403 forbidden", "http 401", "http 403",
+		"status: 401", "status: 403", "status code 401", "status code 403",
+		"unauthorized", "denied", "authentication required",
 	}
 	transientPullErrorMarkers = []string{
-		"429", "too many requests", "500", "502", "503", "504",
+		"429 too many requests", "too many requests", "toomanyrequests",
+		"http 429", "status: 429", "status code 429",
+		"500 internal server error", "internal server error", "http 500", "status: 500", "status code 500",
+		"502 bad gateway", "bad gateway", "http 502", "status: 502", "status code 502",
+		"503 service unavailable", "service unavailable", "http 503", "status: 503", "status code 503",
+		"504 gateway timeout", "gateway timeout", "http 504", "status: 504", "status code 504",
 		"eof", "timeout", "timed out", "connection reset", "connection refused",
 		"tls handshake",
 	}
@@ -365,7 +373,12 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 
 	// Lazily load events & cache Secrets only when recoverable candidates exist.
 	latestFailedPullByPod := map[string]time.Time{}
-	if events, err := p.AllEvents(ctx); err == nil {
+	events, evErr := p.AllEvents(ctx)
+	eventsOK := evErr == nil
+	if !eventsOK {
+		log.V(1).Info("WARN: event list failed — skipping transient_cleared image-pull recovery (fail closed)",
+			"error", evErr)
+	} else {
 		for i := range events {
 			ev := &events[i]
 			if ev.InvolvedObject.Kind != "Pod" || ev.Reason != "Failed" {
@@ -419,7 +432,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 				break
 			}
 		}
-		if reason == "" && cand.transient && now.Sub(cand.baseline) >= imagePullTransientClearAge {
+		if reason == "" && cand.transient && eventsOK && now.Sub(cand.baseline) >= imagePullTransientClearAge {
 			pk := pod.Namespace + "/" + pod.Name
 			if latestEv, hasEv := latestFailedPullByPod[pk]; !hasEv || now.Sub(latestEv) >= imagePullRecentEventGrace {
 				reason = "transient_cleared"
@@ -440,6 +453,13 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		}
 		deleted, err := heal.DeletePod(ctx, p.CS, &p.recoveryHeals, ck, pod, now)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				heal.RefundGrant(now)
+				kube.ReleaseWorkloadDisruption(ctx, pod)
+				log.V(1).Info("WARN: image-pull recovery pod delete forbidden",
+					"pod", pod.Namespace+"/"+pod.Name, "error", err)
+				continue
+			}
 			metrics.IncError(p.Name)
 			log.Error(err, "image-pull recovery pod delete failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue

@@ -497,9 +497,12 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 		}
 
 		if err := c.patchPVCStorage(ctx, pvc, targetQty, baselineQty, !hasBaseline); err != nil {
-			if apierrors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 				heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
 				heal.RefundGrant(now)
+				if apierrors.IsForbidden(err) {
+					log.V(1).Info("WARN: pvc-auto-expand patch forbidden", "pvc", key, "error", err)
+				}
 				continue
 			}
 			metrics.IncError(c.Name)

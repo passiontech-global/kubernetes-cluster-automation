@@ -14,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -238,5 +239,222 @@ func TestPodTerminatingOptInCleanupSafetyGuards(t *testing.T) {
 	}
 	if !foundForceDelete {
 		t.Fatal("expected DeleteAction on eligible pod")
+	}
+}
+
+func TestPodTerminatingDeletionTimestampGraceAndExpandedSafetyGuards(t *testing.T) {
+	base := time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		podTerminatingStuckGauge.Reset()
+		podNonOOMSigkillGauge.Reset()
+		heal.ConfigureBudget(0, 0)
+	})
+	heal.ConfigureBudget(20, time.Hour)
+	t.Setenv("NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED", "true")
+
+	readyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			VolumesInUse: []corev1.UniqueVolumeName{
+				"kubernetes.io/rbd/rbd-pool:img-1",
+			},
+		},
+	}
+
+	// High #1: DeletionTimestamp is already end of grace. 16m past DeletionTimestamp
+	// with DeletionGracePeriodSeconds=600 (10m) MUST be detected (>=15m), not 6m.
+	stuckLongGrace := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "stuck-long-grace", UID: "u-lg",
+			DeletionTimestamp:          new(metav1.NewTime(base.Add(-16 * time.Minute))),
+			DeletionGracePeriodSeconds: ptr.To(int64(600)),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+	}
+
+	// High #1: sigkill FinishedAt within -2s of DeletionTimestamp -> grace_exhausted=true;
+	// FinishedAt 20s before DeletionTimestamp -> grace_exhausted=false.
+	sigExhausted := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "sig-exhausted", UID: "u-se",
+			DeletionTimestamp:          new(metav1.NewTime(base.Add(-5 * time.Second))),
+			DeletionGracePeriodSeconds: ptr.To(int64(30)),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "app",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "Error",
+				FinishedAt: metav1.NewTime(base.Add(-6 * time.Second)),
+			}},
+		}}},
+	}
+	sigEarly := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "sig-early", UID: "u-searly",
+			DeletionTimestamp:          new(metav1.NewTime(base.Add(-5 * time.Second))),
+			DeletionGracePeriodSeconds: ptr.To(int64(30)),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "app",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "Error",
+				FinishedAt: metav1.NewTime(base.Add(-20 * time.Second)),
+			}},
+		}}},
+	}
+
+	// High #2 guards (all >30m past DeletionTimestamp, all must be KEPT):
+	// 1) Bound RWO PVC with NO VolumeAttachment (attachRequired: false).
+	pvcRWO := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "rwo-no-va"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			VolumeName:  "pv-rwo-nova",
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	podRWONoVA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "pod-rwo-nova", UID: "u-rwo",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name:         "d",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rwo-no-va"}},
+			}},
+		},
+	}
+	// 2) Inline v.CSI volume.
+	podInlineCSI := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "pod-inline-csi", UID: "u-icsi",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name:         "secrets",
+				VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{Driver: "secrets-store.csi.k8s.io"}},
+			}},
+		},
+	}
+	// 3) In-tree RBD PV matching node.Status.VolumesInUse (RWX PVC without VA).
+	pvcRBD := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "rbd-claim"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			VolumeName:  "pv-rbd",
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvRBD := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-rbd"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				RBD: &corev1.RBDPersistentVolumeSource{RBDPool: "rbd-pool", RBDImage: "img-1"},
+			},
+		},
+	}
+	podRBD := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "pod-rbd", UID: "u-rbd",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name:         "d",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rbd-claim"}},
+			}},
+		},
+	}
+	// 4) RWX PVC with kubernetes.io/pvc-protection finalizer on PVC (not Pod).
+	pvcFin := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "rwx-fin",
+			Finalizers: []string{"kubernetes.io/pvc-protection"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+		},
+	}
+	podPVCFin := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "pod-pvc-fin", UID: "u-pvcfin",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name:         "d",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rwx-fin"}},
+			}},
+		},
+	}
+	// 5) Protected system namespace, DB quorum workload, and StatefulSet pod.
+	podSys := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "sys-pod", UID: "u-sys",
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+	}
+	podDB := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "db-pod", UID: "u-db",
+			Labels:            map[string]string{"postgresql.cnpg.io/cluster": "pg-main"},
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+	}
+	podSTS := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "sts-0", UID: "u-sts",
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "StatefulSet", Name: "sts", Controller: ptr.To(true)}},
+			DeletionTimestamp: new(metav1.NewTime(base.Add(-40 * time.Minute))),
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
+	}
+
+	cs := fake.NewSimpleClientset(
+		readyNode, stuckLongGrace, sigExhausted, sigEarly,
+		pvcRWO, podRWONoVA, podInlineCSI, pvcRBD, pvRBD, podRBD, pvcFin, podPVCFin,
+		podSys, podDB, podSTS,
+	)
+	p := probetest.NewCheckProber(cs, nil, NewPodTerminatingSigkillGuard)
+	chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
+	probetest.FreezeNow(p.Deps, base)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass {
+		t.Fatal("expected failure")
+	}
+	if !strings.Contains(res.Why, "apps/stuck-long-grace") {
+		t.Fatalf("stuck-long-grace must be detected past DeletionTimestamp+15m without double-counting grace: %s", res.Why)
+	}
+	if !strings.Contains(res.Why, "sigkill137:apps/sig-exhausted/app(reason=Error,grace_exhausted=true)") {
+		t.Fatalf("sig-exhausted must have grace_exhausted=true: %s", res.Why)
+	}
+	if !strings.Contains(res.Why, "sigkill137:apps/sig-early/app(reason=Error,grace_exhausted=false)") {
+		t.Fatalf("sig-early must have grace_exhausted=false: %s", res.Why)
+	}
+
+	for _, tc := range []struct{ ns, name string }{
+		{"apps", "pod-rwo-nova"},
+		{"apps", "pod-inline-csi"},
+		{"apps", "pod-rbd"},
+		{"apps", "pod-pvc-fin"},
+		{"kube-system", "sys-pod"},
+		{"apps", "db-pod"},
+		{"apps", "sts-0"},
+	} {
+		if _, err := cs.CoreV1().Pods(tc.ns).Get(ctx, tc.name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("guarded pod %s/%s must NOT be force-deleted: %v", tc.ns, tc.name, err)
+		}
 	}
 }

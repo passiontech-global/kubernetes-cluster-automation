@@ -9,6 +9,7 @@
 package celpolicy
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sort"
@@ -90,7 +91,7 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 					Name:      kube.TruncatedEventName("dangling-cel-binding."+b.Name, cdKey, now),
 					Namespace: "default",
 					Regarding: corev1.ObjectReference{
-						APIVersion: "admissionregistration.k8s.io/v1",
+						APIVersion: cmp.Or(b.APIVersion, "admissionregistration.k8s.io/v1"),
 						Kind:       bindingObjectKind(c.kind),
 						Name:       b.Name,
 						UID:        b.UID,
@@ -145,7 +146,7 @@ func (s *Sweeper) emitCELExprWarning(ctx context.Context, g *guardstate.Guard,
 		Name:      kube.TruncatedEventName("cel-expression-error."+p.Name, cdKey, now),
 		Namespace: "default",
 		Regarding: corev1.ObjectReference{
-			APIVersion: "admissionregistration.k8s.io/v1",
+			APIVersion: cmp.Or(p.APIVersion, "admissionregistration.k8s.io/v1"),
 			Kind:       policyObjectKind(p.Kind),
 			Name:       p.Name,
 			UID:        p.UID,

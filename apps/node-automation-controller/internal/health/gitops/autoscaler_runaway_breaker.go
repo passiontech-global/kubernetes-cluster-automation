@@ -48,6 +48,7 @@ const (
 	CheckNameAutoscalerRunawayBreaker = "autoscaler-runaway-breaker"
 
 	autoscalerSurgeWindow        = 10 * time.Minute
+	autoscalerPendingMinAge      = 5 * time.Minute
 	autoscalerMinReplicas        = int32(6)
 	autoscalerEventCooldown      = 30 * time.Minute
 	autoscalerHealCooldown       = 30 * time.Minute
@@ -80,6 +81,7 @@ type autoscalerRunawayBreakerCheck struct {
 	breakEnabled bool
 
 	replicaHistory map[string][]replicaSample
+	pendingSeen    state.FirstSeenLedger
 	emitted        state.GaugeLedger[string]
 	eventCooldown  state.CooldownSet
 }
@@ -162,12 +164,14 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 		}
 	}
 	depPods, stsPods := groupWorkloadPods(ctx, pods, rss)
+	pendingLive := map[string]bool{}
 
 	// Restore first: auto-unpause any Deployment we paused once pods recover.
-	c.maybeAutoUnpauseDeployments(ctx, log, now, deps, depPods)
+	c.maybeAutoUnpauseDeployments(ctx, log, now, deps, depPods, pendingLive)
 
 	targets, targetErr := c.collectScalerTargets(ctx, log, &rep)
 	if len(targets) == 0 && targetErr {
+		c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
 		rep.CarryLedger(&c.emitted, "autoscaler census error")
 		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
 			"autoscaler runaway detected: ", ", ")
@@ -211,7 +215,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 			continue
 		}
 
-		readyCount, failingCount := countReadyAndFailingPods(wPods)
+		readyCount, failingCount := c.countReadyAndFailingPods(wPods, now, pendingLive)
 		if len(wPods) == 0 {
 			continue
 		}
@@ -239,6 +243,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 			delete(c.replicaHistory, k)
 		}
 	}
+	c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
 
 	slices.SortFunc(findings, func(a, b autoscalerRunawayFinding) int {
 		if x := cmp.Compare(a.ref.ns, b.ref.ns); x != 0 {
@@ -415,22 +420,37 @@ func groupWorkloadPods(
 	return depPods, stsPods
 }
 
-func countReadyAndFailingPods(pods []*corev1.Pod) (ready, failing int) {
+func (c *autoscalerRunawayBreakerCheck) countReadyAndFailingPods(
+	pods []*corev1.Pod,
+	now time.Time,
+	pendingLive map[string]bool,
+) (ready, failing int) {
 	for _, p := range pods {
 		if kube.PodReadyCond(p) {
 			ready++
 			continue
 		}
-		if podIsRunawayFailing(p) {
+		if c.podIsRunawayFailing(p, now, pendingLive) {
 			failing++
 		}
 	}
 	return ready, failing
 }
 
-func podIsRunawayFailing(p *corev1.Pod) bool {
+func (c *autoscalerRunawayBreakerCheck) podIsRunawayFailing(
+	p *corev1.Pod,
+	now time.Time,
+	pendingLive map[string]bool,
+) bool {
 	if p.Status.Phase == corev1.PodPending {
-		return true
+		if !p.CreationTimestamp.IsZero() {
+			return now.Sub(p.CreationTimestamp.Time) >= autoscalerPendingMinAge
+		}
+		key := p.Namespace + "/" + p.Name
+		if pendingLive != nil {
+			pendingLive[key] = true
+		}
+		return probefw.Persisted(&c.pendingSeen, key, now, autoscalerPendingMinAge, logr.Discard())
 	}
 	for _, cs := range p.Status.InitContainerStatuses {
 		if containerStatusIsCrashOrOOM(cs) {
@@ -585,6 +605,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 	now time.Time,
 	deps []appsv1.Deployment,
 	depPods map[string][]*corev1.Pod,
+	pendingLive map[string]bool,
 ) {
 	dirty := false
 	for i := range deps {
@@ -598,7 +619,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 
 		desired := ptr.Deref(dep.Spec.Replicas, 1)
 		wPods := depPods[dep.Namespace+"/"+dep.Name]
-		readyCount, failingCount := countReadyAndFailingPods(wPods)
+		readyCount, failingCount := c.countReadyAndFailingPods(wPods, now, pendingLive)
 		recovered := desired <= 0 || (len(wPods) > 0 && readyCount*2 >= int(desired) && failingCount == 0)
 		if !recovered {
 			continue

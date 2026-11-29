@@ -350,8 +350,8 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 	})
 	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
 	res403 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
-	if res403.Infra != nil {
-		t.Fatalf("403 must not trigger Infra error: %v", res403.Infra)
+	if res403.Pass || res403.Infra != nil {
+		t.Fatalf("403 carrying held anomaly must stay FAIL with nil Infra, got %+v", res403)
 	}
 	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_mass_prune_alert",
 		map[string]string{"kind": "Kustomization", "namespace": "flux-system", "name": "apps"}); !ok {

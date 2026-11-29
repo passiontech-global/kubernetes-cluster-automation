@@ -1,9 +1,9 @@
 // pod_terminating_sigkill_guard.go — health check "pod-terminating-sigkill-guard":
 // detects:
 //
-//	(a) pods stuck Terminating past deletionTimestamp + effectiveGracePeriod + 15m
+//	(a) pods stuck Terminating past deletionTimestamp + 15m
 //	    on Ready nodes, correlating nodecond.PodTeardownWedged, VolumeAttachments,
-//	    and pod finalizers;
+//	    and pod/PVC/PV storage-protection finalizers;
 //	(b) containers hitting non-OOM SIGKILL (ExitCode == 137 && Reason != "OOMKilled")
 //	    from recent termination status or grace-period exhaustion.
 //
@@ -51,7 +51,6 @@ const (
 
 	podTerminatingStuckMinAge        = 15 * time.Minute
 	podTerminatingForceCleanupMinAge = 30 * time.Minute
-	podTerminatingDefaultGrace       = 30 * time.Second
 	podSigkillRecentWindow           = 30 * time.Minute
 	podTerminatingEventCooldown      = 30 * time.Minute
 	podTerminatingHealCooldown       = 15 * time.Minute
@@ -157,11 +156,9 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 		}
 	}
 
-	pvcToPV := make(map[string]string, len(pvcs))
+	pvcByKey := make(map[string]*corev1.PersistentVolumeClaim, len(pvcs))
 	for i := range pvcs {
-		if pvcs[i].Spec.VolumeName != "" {
-			pvcToPV[pvcs[i].Namespace+"/"+pvcs[i].Name] = pvcs[i].Spec.VolumeName
-		}
+		pvcByKey[pvcs[i].Namespace+"/"+pvcs[i].Name] = &pvcs[i]
 	}
 	pvByName := make(map[string]*corev1.PersistentVolume, len(pvs))
 	for i := range pvs {
@@ -178,14 +175,15 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 			continue
 		}
 
-		// (a) Pods stuck Terminating past deletionTimestamp + effectiveGracePeriod + 15m on Ready nodes.
+		// (a) Pods stuck Terminating past deletionTimestamp + 15m on Ready nodes.
+		// In Kubernetes, metadata.deletionTimestamp already includes the pod's
+		// grace period (deleteRequestTime + DeletionGracePeriodSeconds).
 		if pod.DeletionTimestamp != nil && pod.Spec.NodeName != "" {
 			if node := readyNodes[pod.Spec.NodeName]; node != nil {
-				grace := effectivePodGracePeriod(pod)
-				pastGrace := now.Sub(pod.DeletionTimestamp.Time.Add(grace))
+				pastGrace := now.Sub(pod.DeletionTimestamp.Time)
 				if pastGrace >= podTerminatingStuckMinAge {
 					attached, unverified := podHasAttachedVolume(
-						pod, node, pvcToPV, pvByName, vaAttachedByNodePV,
+						pod, node, pvcByKey, pvByName, vaAttachedByNodePV,
 						vaVerified, pvcVerified, pvVerified)
 					termFindings = append(termFindings, podTerminatingFinding{
 						pod:            pod,
@@ -193,7 +191,7 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 						pastGrace:      pastGrace,
 						teardownWedged: nodeCondTrue(node, nodecond.PodTeardownWedged),
 						attachedVol:    attached,
-						storageFin:     hasStorageProtectionFinalizer(pod),
+						storageFin:     hasStorageProtectionFinalizer(pod, pvcByKey, pvByName),
 						unverifiable:   unverified,
 					})
 				}
@@ -215,8 +213,7 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 			}
 			graceExhausted := false
 			if pod.DeletionTimestamp != nil && !term.FinishedAt.IsZero() {
-				grace := effectivePodGracePeriod(pod)
-				if term.FinishedAt.Time.Sub(pod.DeletionTimestamp.Time) >= grace-2*time.Second {
+				if term.FinishedAt.Time.Sub(pod.DeletionTimestamp.Time) >= -2*time.Second {
 					graceExhausted = true
 				}
 			}
@@ -273,16 +270,6 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 	return summaryRep.Verdict("pod terminating/sigkill issues: ", ", ")
 }
 
-func effectivePodGracePeriod(pod *corev1.Pod) time.Duration {
-	if pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds >= 0 {
-		return time.Duration(*pod.DeletionGracePeriodSeconds) * time.Second
-	}
-	if pod.Spec.TerminationGracePeriodSeconds != nil && *pod.Spec.TerminationGracePeriodSeconds >= 0 {
-		return time.Duration(*pod.Spec.TerminationGracePeriodSeconds) * time.Second
-	}
-	return podTerminatingDefaultGrace
-}
-
 func nodeCondTrue(n *corev1.Node, condType string) bool {
 	c := kube.NodeCondition(n, corev1.NodeConditionType(condType))
 	return c != nil && c.Status == corev1.ConditionTrue
@@ -300,14 +287,94 @@ func indexNodePVAttachments(vas []storagev1.VolumeAttachment) map[string]bool {
 	return out
 }
 
+func pvcIsRWOOrRWOP(pvc *corev1.PersistentVolumeClaim) bool {
+	for _, m := range pvc.Spec.AccessModes {
+		if m == corev1.ReadWriteOnce || m == corev1.ReadWriteOncePod {
+			return true
+		}
+	}
+	for _, m := range pvc.Status.AccessModes {
+		if m == corev1.ReadWriteOnce || m == corev1.ReadWriteOncePod {
+			return true
+		}
+	}
+	return false
+}
+
+func anyAttachedWithPrefixAndToken(nodeAttached map[string]bool, prefix, token string) bool {
+	for k := range nodeAttached {
+		if strings.HasPrefix(k, prefix) && (token == "" || strings.Contains(k, token)) {
+			return true
+		}
+	}
+	return false
+}
+
+func pvMatchesNodeAttached(pv *corev1.PersistentVolume, nodeAttached map[string]bool) (matched, knownShape bool) {
+	s := &pv.Spec.PersistentVolumeSource
+	switch {
+	case s.CSI != nil:
+		uniq := "kubernetes.io/csi/" + s.CSI.Driver + "^" + s.CSI.VolumeHandle
+		return nodeAttached[uniq], true
+	case s.Local != nil:
+		return nodeAttached["kubernetes.io/local-volume/"+pv.Name], true
+	case s.AWSElasticBlockStore != nil:
+		return nodeAttached["kubernetes.io/aws-ebs/"+s.AWSElasticBlockStore.VolumeID] ||
+			anyAttachedWithPrefixAndToken(nodeAttached, "kubernetes.io/aws-ebs/", s.AWSElasticBlockStore.VolumeID), true
+	case s.GCEPersistentDisk != nil:
+		return nodeAttached["kubernetes.io/gce-pd/"+s.GCEPersistentDisk.PDName], true
+	case s.Cinder != nil:
+		return nodeAttached["kubernetes.io/cinder/"+s.Cinder.VolumeID], true
+	case s.AzureDisk != nil:
+		return nodeAttached["kubernetes.io/azure-disk/"+s.AzureDisk.DiskName], true
+	case s.AzureFile != nil:
+		return nodeAttached["kubernetes.io/azure-file/"+pv.Name] ||
+			nodeAttached["kubernetes.io/azure-file/"+s.AzureFile.SecretName+"-"+s.AzureFile.ShareName], true
+	case s.VsphereVolume != nil:
+		return nodeAttached["kubernetes.io/vsphere-volume/"+s.VsphereVolume.VolumePath], true
+	case s.RBD != nil:
+		return nodeAttached["kubernetes.io/rbd/"+pv.Name] ||
+			anyAttachedWithPrefixAndToken(nodeAttached, "kubernetes.io/rbd/", s.RBD.RBDImage), true
+	case s.ISCSI != nil:
+		return nodeAttached["kubernetes.io/iscsi/"+pv.Name] ||
+			anyAttachedWithPrefixAndToken(nodeAttached, "kubernetes.io/iscsi/", s.ISCSI.IQN), true
+	case s.FC != nil:
+		if nodeAttached["kubernetes.io/fc/"+pv.Name] {
+			return true, true
+		}
+		for _, wwn := range s.FC.TargetWWNs {
+			if anyAttachedWithPrefixAndToken(nodeAttached, "kubernetes.io/fc/", wwn) {
+				return true, true
+			}
+		}
+		return false, true
+	case s.NFS != nil:
+		return nodeAttached["kubernetes.io/nfs/"+pv.Name], true
+	case s.HostPath != nil:
+		return nodeAttached["kubernetes.io/host-path/"+pv.Name], true
+	case s.CephFS != nil:
+		return nodeAttached["kubernetes.io/cephfs/"+pv.Name], true
+	case s.Glusterfs != nil:
+		return nodeAttached["kubernetes.io/glusterfs/"+pv.Name], true
+	default:
+		return false, false
+	}
+}
+
 func podHasAttachedVolume(
 	pod *corev1.Pod,
 	node *corev1.Node,
-	pvcToPV map[string]string,
+	pvcByKey map[string]*corev1.PersistentVolumeClaim,
 	pvByName map[string]*corev1.PersistentVolume,
 	vaAttached map[string]bool,
 	vaVerified, pvcVerified, pvVerified bool,
 ) (attached, unverifiable bool) {
+	// Inline CSI ephemeral volumes have no PVC/VolumeAttachment; block force-delete.
+	for _, v := range pod.Spec.Volumes {
+		if v.CSI != nil {
+			return true, false
+		}
+	}
 	claims := kube.PodClaimedPVCs(pod)
 	if len(claims) == 0 {
 		return false, false
@@ -325,7 +392,16 @@ func podHasAttachedVolume(
 	}
 
 	for _, claim := range claims {
-		pvName := pvcToPV[pod.Namespace+"/"+claim]
+		pvc := pvcByKey[pod.Namespace+"/"+claim]
+		if pvc == nil {
+			continue
+		}
+		// Any Bound RWO/RWOP PVC risks multi-attach / split-brain on GracePeriodSeconds=0,
+		// even for CSI drivers with attachRequired: false and zero VolumeAttachments.
+		if pvc.Status.Phase == corev1.ClaimBound && pvcIsRWOOrRWOP(pvc) {
+			return true, false
+		}
+		pvName := pvc.Spec.VolumeName
 		if pvName == "" {
 			continue
 		}
@@ -333,29 +409,60 @@ func podHasAttachedVolume(
 			return true, false
 		}
 		if pv := pvByName[pvName]; pv != nil {
-			if csi := pv.Spec.PersistentVolumeSource.CSI; csi != nil {
-				uniq := "kubernetes.io/csi/" + csi.Driver + "^" + csi.VolumeHandle
-				if nodeAttached[uniq] {
-					return true, false
-				}
+			matched, knownShape := pvMatchesNodeAttached(pv, nodeAttached)
+			if matched {
+				return true, false
 			}
-			if pv.Spec.PersistentVolumeSource.Local != nil {
-				uniq := "kubernetes.io/local-volume/" + pv.Name
-				if nodeAttached[uniq] {
-					return true, false
-				}
+			if !knownShape && len(nodeAttached) > 0 {
+				return false, true
 			}
+		} else if len(nodeAttached) > 0 {
+			return false, true
 		}
 	}
 	return false, false
 }
 
-func hasStorageProtectionFinalizer(pod *corev1.Pod) bool {
-	for _, f := range pod.Finalizers {
+func hasStorageFinalizerSlice(fins []string) bool {
+	for _, f := range fins {
 		fl := strings.ToLower(f)
 		if strings.Contains(fl, "pvc-protection") ||
 			strings.Contains(fl, "pv-protection") ||
 			strings.Contains(fl, "csi") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStorageProtectionFinalizer(
+	pod *corev1.Pod,
+	pvcByKey map[string]*corev1.PersistentVolumeClaim,
+	pvByName map[string]*corev1.PersistentVolume,
+) bool {
+	if hasStorageFinalizerSlice(pod.Finalizers) {
+		return true
+	}
+	for _, claim := range kube.PodClaimedPVCs(pod) {
+		pvc := pvcByKey[pod.Namespace+"/"+claim]
+		if pvc == nil {
+			continue
+		}
+		if hasStorageFinalizerSlice(pvc.Finalizers) {
+			return true
+		}
+		if pvc.Spec.VolumeName != "" {
+			if pv := pvByName[pvc.Spec.VolumeName]; pv != nil && hasStorageFinalizerSlice(pv.Finalizers) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isStatefulSetPod(pod *corev1.Pod) bool {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "StatefulSet" {
 			return true
 		}
 	}
@@ -476,6 +583,13 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 			log.Info("skip force-delete of stuck Terminating pod — volume/finalizer safety guard",
 				"pod", f.pod.Namespace+"/"+f.pod.Name,
 				"attachedVol", f.attachedVol, "storageFinalizer", f.storageFin, "unverifiable", f.unverifiable)
+			continue
+		}
+		if probefw.IsProtectedSystemNamespace(f.pod.Namespace) ||
+			probefw.IsDBQuorumWorkload(f.pod.Labels) ||
+			isStatefulSetPod(f.pod) {
+			log.Info("skip force-delete of stuck Terminating pod — workload/namespace safety guard",
+				"pod", f.pod.Namespace+"/"+f.pod.Name)
 			continue
 		}
 

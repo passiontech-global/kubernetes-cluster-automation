@@ -418,6 +418,12 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 		return
 	}
 
+	carryPoolKind := func(kind, reason string) {
+		pred := func(_ string, lv []string) bool { return len(lv) >= 1 && lv[0] == kind }
+		poolWarnRep.CarryLedgerTo(&c.poolWarnEmitted, reason, nil, pred)
+		poolFailRep.CarryLedgerTo(&c.poolFailEmitted, reason, summaryRep, pred)
+	}
+
 	var pools []parsedLBPool
 	ciliumObjs, err := c.safeAllUnstructured(ctx, ciliumLBPoolV2GVR)
 	if kube.IsCRDAbsent(err) {
@@ -427,12 +433,10 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 	case kube.IsCRDAbsent(err):
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("CiliumLoadBalancerIPPool list skipped (403)", "error", err)
-		poolFailRep.CarryLedgerTo(&c.poolFailEmitted, "cilium lb ippool list forbidden (403)", summaryRep,
-			func(_ string, lv []string) bool { return len(lv) >= 1 && lv[0] == "CiliumLoadBalancerIPPool" })
+		carryPoolKind("CiliumLoadBalancerIPPool", "cilium lb ippool list forbidden (403)")
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list cilium lb ippools: %w", err))
-		poolFailRep.CarryLedgerTo(&c.poolFailEmitted, "cilium lb ippool list error", summaryRep,
-			func(_ string, lv []string) bool { return len(lv) >= 1 && lv[0] == "CiliumLoadBalancerIPPool" })
+		carryPoolKind("CiliumLoadBalancerIPPool", "cilium lb ippool list error")
 	default:
 		for i := range ciliumObjs {
 			if pool, ok := parseCiliumLBPool(&ciliumObjs[i]); ok {
@@ -446,12 +450,10 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 	case kube.IsCRDAbsent(err):
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("MetalLB IPAddressPool list skipped (403)", "error", err)
-		poolFailRep.CarryLedgerTo(&c.poolFailEmitted, "metallb ippool list forbidden (403)", summaryRep,
-			func(_ string, lv []string) bool { return len(lv) >= 1 && lv[0] == "IPAddressPool" })
+		carryPoolKind("IPAddressPool", "metallb ippool list forbidden (403)")
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list metallb ipaddresspools: %w", err))
-		poolFailRep.CarryLedgerTo(&c.poolFailEmitted, "metallb ippool list error", summaryRep,
-			func(_ string, lv []string) bool { return len(lv) >= 1 && lv[0] == "IPAddressPool" })
+		carryPoolKind("IPAddressPool", "metallb ippool list error")
 	default:
 		for i := range metallbObjs {
 			if pool, ok := parseMetalLBPool(&metallbObjs[i]); ok {

@@ -665,19 +665,6 @@ var protectedSystemNamespaces = map[string]bool{
 	"external-secrets": true,
 }
 
-var dbQuorumClusterLabels = []string{
-	"cnpg.io/cluster",
-	"postgres-operator.crunchydata.com/cluster",
-	"pgv2.percona.com/cluster",
-	"everest.percona.com/cluster",
-	"pxc.percona.com/cluster",
-	"psmdb.percona.com/cluster",
-	"scylla.scylladb.com/cluster",
-	"apps.rabbitmq.com/cluster",
-	"dragonflydb.io/cluster",
-	"nats_cluster",
-}
-
 // IsCoreSystemNamespace reports whether ns is one of the Kubernetes core
 // namespaces excluded from cluster policy / quota posture alerts.
 func IsCoreSystemNamespace(ns string) bool {
@@ -695,10 +682,8 @@ func IsProtectedSystemNamespace(ns string) bool {
 // identifies a stateful quorum database or broker operator workload that
 // guards against blind automated restarts or topology relaxations.
 func IsDBQuorumWorkload(templateLabels map[string]string) bool {
-	for _, k := range dbQuorumClusterLabels {
-		if templateLabels[k] != "" {
-			return true
-		}
+	if kube.HasDBQuorumLabel(templateLabels) {
+		return true
 	}
 	for _, k := range []string{"app.kubernetes.io/name", "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by"} {
 		v := strings.ToLower(templateLabels[k])

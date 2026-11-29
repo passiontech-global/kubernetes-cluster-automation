@@ -11,12 +11,18 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	admissionv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
+	admissionv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 )
 
 func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
@@ -180,4 +186,149 @@ func TestCELPolicyExpressionErrorsPromQLAndTypeChecking(t *testing.T) {
 	if len(evs.Items) != 2 {
 		t.Fatalf("CELPolicyExpressionError events = %d, want 2", len(evs.Items))
 	}
+}
+
+func TestMutatingAdmissionPolicyFallbackV1Beta1AndV1Alpha1(t *testing.T) {
+	t.Cleanup(func() {
+		celPolicyBindingDangling.Reset()
+		celPolicyExpressionError.Reset()
+	})
+
+	t.Run("falls back v1 -> v1beta1 and stamps v1beta1 in Events", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "apiserver_mutating_admission_policy_check_total") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"policy":"map-beta"},"value":[1700000000,"0.5"]}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer srv.Close()
+
+		mapBeta := &admissionv1beta1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "map-beta", UID: "u-map-beta"},
+			Spec: admissionv1beta1.MutatingAdmissionPolicySpec{
+				FailurePolicy: ptr.To(admissionv1beta1.Fail),
+				MatchConstraints: &admissionv1beta1.MatchResources{
+					ResourceRules: []admissionv1beta1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionv1beta1.RuleWithOperations{
+							Operations: []admissionv1beta1.OperationType{admissionv1beta1.Create},
+							Rule: admissionv1beta1.Rule{
+								APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+							},
+						},
+					}},
+				},
+			},
+		}
+		mapbBetaDangling := &admissionv1beta1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "mapb-beta-dangling", UID: "u-mapb-beta"},
+			Spec:       admissionv1beta1.MutatingAdmissionPolicyBindingSpec{PolicyName: "missing-beta-map"},
+		}
+		cs := fake.NewSimpleClientset(mapBeta, mapbBetaDangling)
+		cs.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+			res := a.GetResource()
+			if res.Group == "admissionregistration.k8s.io" && res.Version == "v1" &&
+				(res.Resource == "mutatingadmissionpolicies" || res.Resource == "mutatingadmissionpolicybindings") {
+				return true, nil, &meta.NoResourceMatchError{PartialResource: res}
+			}
+			return false, nil, nil
+		})
+
+		s, g, _ := newTestSweeperAndGuard(t, cs)
+		g.PromEndpoint = srv.URL + "/api/v1/query"
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("Sweep v1beta1: %v", err)
+		}
+
+		// Critical-NS patch ran against v1beta1.
+		got, err := cs.AdmissionregistrationV1beta1().MutatingAdmissionPolicies().Get(ctx, "map-beta", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Spec.MatchConstraints == nil || got.Spec.MatchConstraints.NamespaceSelector == nil ||
+			len(got.Spec.MatchConstraints.NamespaceSelector.MatchExpressions) == 0 {
+			t.Fatalf("expected critical-NS NotIn selector patched on v1beta1 MAP, got %+v", got.Spec.MatchConstraints)
+		}
+		if _, ok := guardstate.CriticalNSMatcher(makeSnap(ctx, g)); ok {
+			// Verify converted selector satisfies critical-NS exclusion.
+			converted := convertViaJSON[admissionv1beta1.MatchResources, admissionv1.MatchResources](got.Spec.MatchConstraints)
+			if m, _ := guardstate.CriticalNSMatcher(makeSnap(ctx, g)); m(converted.NamespaceSelector) {
+				t.Fatalf("v1beta1 MAP still matches critical NS: %+v", converted.NamespaceSelector)
+			}
+		}
+
+		// Dangling binding + CEL expression error gauges populated.
+		if v := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-beta-dangling", "missing-beta-map")); v != 1 {
+			t.Fatalf("v1beta1 dangling MAPB gauge = %v, want 1", v)
+		}
+		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-beta", "promql")); v != 1 {
+			t.Fatalf("v1beta1 expression error gauge = %v, want 1", v)
+		}
+
+		// Events stamp matched apiVersion admissionregistration.k8s.io/v1beta1.
+		evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if len(evs.Items) != 2 {
+			t.Fatalf("expected 2 Warning events, got %d", len(evs.Items))
+		}
+		for _, ev := range evs.Items {
+			if ev.Regarding.APIVersion != "admissionregistration.k8s.io/v1beta1" {
+				t.Fatalf("Event %s Regarding.APIVersion = %q, want admissionregistration.k8s.io/v1beta1",
+					ev.Reason, ev.Regarding.APIVersion)
+			}
+		}
+	})
+
+	t.Run("falls back v1 -> v1beta1 -> v1alpha1 and stamps v1alpha1 in Events", func(t *testing.T) {
+		mapAlpha := &admissionv1alpha1.MutatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "map-alpha", UID: "u-map-alpha"},
+			Spec: admissionv1alpha1.MutatingAdmissionPolicySpec{
+				FailurePolicy: ptr.To(admissionv1alpha1.Fail),
+				MatchConstraints: &admissionv1alpha1.MatchResources{
+					ResourceRules: []admissionv1alpha1.NamedRuleWithOperations{{
+						RuleWithOperations: admissionv1alpha1.RuleWithOperations{
+							Operations: []admissionv1alpha1.OperationType{admissionv1alpha1.Create},
+							Rule: admissionv1alpha1.Rule{
+								APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+							},
+						},
+					}},
+				},
+			},
+		}
+		mapbAlphaDangling := &admissionv1alpha1.MutatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "mapb-alpha-dangling", UID: "u-mapb-alpha"},
+			Spec:       admissionv1alpha1.MutatingAdmissionPolicyBindingSpec{PolicyName: "missing-alpha-map"},
+		}
+		cs := fake.NewSimpleClientset(mapAlpha, mapbAlphaDangling)
+		cs.PrependReactor("list", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+			res := a.GetResource()
+			if res.Group == "admissionregistration.k8s.io" && (res.Version == "v1" || res.Version == "v1beta1") &&
+				(res.Resource == "mutatingadmissionpolicies" || res.Resource == "mutatingadmissionpolicybindings") {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: res.Group, Resource: res.Resource}, "")
+			}
+			return false, nil, nil
+		})
+
+		s, g, _ := newTestSweeperAndGuard(t, cs)
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("Sweep v1alpha1: %v", err)
+		}
+
+		got, err := cs.AdmissionregistrationV1alpha1().MutatingAdmissionPolicies().Get(ctx, "map-alpha", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Spec.MatchConstraints == nil || got.Spec.MatchConstraints.NamespaceSelector == nil ||
+			len(got.Spec.MatchConstraints.NamespaceSelector.MatchExpressions) == 0 {
+			t.Fatalf("expected critical-NS NotIn selector patched on v1alpha1 MAP, got %+v", got.Spec.MatchConstraints)
+		}
+		if v := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-alpha-dangling", "missing-alpha-map")); v != 1 {
+			t.Fatalf("v1alpha1 dangling MAPB gauge = %v, want 1", v)
+		}
+		evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		if len(evs.Items) != 1 || evs.Items[0].Regarding.APIVersion != "admissionregistration.k8s.io/v1alpha1" {
+			t.Fatalf("expected 1 Event with APIVersion admissionregistration.k8s.io/v1alpha1, got %+v", evs.Items)
+		}
+	})
 }

@@ -242,3 +242,58 @@ func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
 			gotDep.Spec.Paused, gotDep.Annotations)
 	}
 }
+
+func TestAutoscalerRunawayIgnoresYoungPendingPods(t *testing.T) {
+	base := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "surge", "hpa")
+	})
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "surge", UID: "dep-surge"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "surge-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "surge"},
+		},
+	}
+	objs := append([]runtime.Object{dep, hpa}, makeDeploymentPods("apps", "surge", "surge-rs", 2, 0, 0, 0)...)
+	cs := fake.NewSimpleClientset(objs...)
+
+	p := probetest.NewCheckProber(cs, nil, NewAutoscalerRunawayBreaker)
+	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Normal scale-up 2 -> 8 with 6 newly created Pending pods (2m old < 5m threshold).
+	dep8 := dep.DeepCopy()
+	dep8.Spec.Replicas = ptr.To(int32(8))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep8, metav1.UpdateOptions{})
+	createdAt := metav1.NewTime(base.Add(3 * time.Minute))
+	for _, podObj := range makeDeploymentPods("apps", "surge", "surge-rs", 0, 0, 0, 6)[1:] {
+		pod := podObj.(*corev1.Pod)
+		pod.CreationTimestamp = createdAt
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, pod, metav1.CreateOptions{})
+	}
+
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute)) // Pending pods are only 2m old
+	resYoung := probetest.RunCheck(ctx, p.Deps, chk)
+	if !resYoung.Pass {
+		t.Fatalf("young Pending scale-up pods (<5m) must NOT false-trigger runaway: %+v", resYoung)
+	}
+
+	// Once Pending pods age >= 5m (created +3m, now +9m => 6m old), runaway triggers.
+	probetest.FreezeNow(p.Deps, base.Add(9*time.Minute))
+	resAged := probetest.RunCheck(ctx, p.Deps, chk)
+	if resAged.Pass {
+		t.Fatal("expected runaway failure once Pending pods persist >=5m")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_autoscaler_runaway", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "name": "surge", "scaler": "hpa",
+	}); !ok || v != 1 {
+		t.Fatalf("runaway gauge = (%v, %v), want (1, true)", v, ok)
+	}
+}

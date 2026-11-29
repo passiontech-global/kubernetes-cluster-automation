@@ -241,10 +241,62 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		dyn.PrependReactor("list", "ipaddresspools", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "metallb.io", Resource: "ipaddresspools"}, "", nil)
 		})
+		// 403 on ciliumloadbalancerippools carries held 80% pool-warn series without dropping it.
+		dyn.PrependReactor("list", "ciliumloadbalancerippools", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumloadbalancerippools"}, "", nil)
+		})
 		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
 		resCarry := probetest.RunCheck(ctx, p.Deps, chk)
 		if resCarry.Pass || resCarry.Infra != nil {
 			t.Fatalf("expected FAIL carry-forward on 403 ipaddresspools, got %+v", resCarry)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_lb_ippool_warning",
+			map[string]string{"kind": "CiliumLoadBalancerIPPool", "namespace": "", "name": "pool-warn"}); !ok || v != 1 {
+			t.Fatalf("expected pool-warn gauge=1 carried on 403 ciliumloadbalancerippools, got (%v, %v)", v, ok)
+		}
+	})
+
+	t.Run("warn-only pool carry on 403 keeps Pass=true", func(t *testing.T) {
+		ciliumPool := probetest.UnstructuredObj("cilium.io/v2", "CiliumLoadBalancerIPPool", "", "pool-warn-only", 1, 1)
+		ciliumPool.Object["spec"] = map[string]any{
+			"blocks": []any{map[string]any{"cidr": "10.30.1.0/29"}}, // 8 IPs
+		}
+		var objs []runtime.Object
+		for i := range 7 {
+			objs = append(objs, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "cw-" + string(rune('a'+i))},
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: "10.30.1." + string(rune('0'+i))}},
+				}},
+			})
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		kinds := maps.Clone(testutil.DynListKinds())
+		kinds[ciliumLBPoolV2GVR] = "CiliumLoadBalancerIPPoolList"
+		kinds[ciliumLBPoolV2Alpha1GVR] = "CiliumLoadBalancerIPPoolList"
+		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
+		dyn := testutil.NewFakeDyn(kinds, ciliumPool)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
+
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res1.Pass {
+			t.Fatalf("warn-only pool must pass: %+v", res1)
+		}
+
+		dyn.PrependReactor("list", "ciliumloadbalancerippools", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumloadbalancerippools"}, "", nil)
+		})
+		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res2.Pass || res2.Infra != nil {
+			t.Fatalf("warn-only carry on 403 must keep Pass=true with nil Infra, got %+v", res2)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_lb_ippool_warning",
+			map[string]string{"kind": "CiliumLoadBalancerIPPool", "namespace": "", "name": "pool-warn-only"}); !ok || v != 1 {
+			t.Fatalf("expected pool-warn-only gauge=1 carried on 403, got (%v, %v)", v, ok)
 		}
 	})
 }

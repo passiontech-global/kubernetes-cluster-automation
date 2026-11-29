@@ -687,7 +687,31 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		pvcAbsent := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "wal-gone-0", UID: "pvc-absent"},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "wal-gone-0", UID: "pvc-absent",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "gone"}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// Standalone hyphenated PVCs without STS provenance must NEVER be flagged as sts_absent.
+		pvcStandalone1 := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "pg-backup-2026", UID: "pvc-standalone-1",
+				Labels: map[string]string{"app": "pg-backup"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pvcStandalone2 := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "my-app-data-1", UID: "pvc-standalone-2"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// STS with empty VolumeClaimTemplates must NOT match foo-mysts-0 via HasSuffix fallback.
+		stsEmptyVCT := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "mysts"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(0))},
+		}
+		pvcEmptyVCT := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "foo-mysts-0", UID: "pvc-emptyvct"},
 			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		// Mounted scaled-down PVC must never be flagged.
@@ -706,7 +730,7 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 
-		cs := fake.NewSimpleClientset(sts, pvcLive, pvcScaledDown, pvcAbsent, pvcMounted, podMounted)
+		cs := fake.NewSimpleClientset(sts, stsEmptyVCT, pvcLive, pvcScaledDown, pvcAbsent, pvcStandalone1, pvcStandalone2, pvcEmptyVCT, pvcMounted, podMounted)
 		p := testProber(cs)
 		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
 
@@ -716,7 +740,7 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			t.Fatalf("first observation must pass while arming 7d window: %+v", res)
 		}
 
-		// Past 7d -> flags data-pg-1 and wal-gone-0, ignores data-pg-0 and mounted data-pg-2.
+		// Past 7d -> flags data-pg-1 and wal-gone-0, ignores data-pg-0, mounted data-pg-2, and standalone PVCs.
 		probetest.FreezeNow(p.Deps, base.Add(orphanSTSPVCMinAge+time.Minute))
 		res := probetest.RunCheck(ctx, p.Deps, chk)
 		if res.Pass {
@@ -725,8 +749,10 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 		if !strings.Contains(res.Why, "db/data-pg-1") || !strings.Contains(res.Why, "db/wal-gone-0") {
 			t.Fatalf("Why missing expected orphan PVCs: %q", res.Why)
 		}
-		if strings.Contains(res.Why, "data-pg-0") || strings.Contains(res.Why, "data-pg-2") {
-			t.Fatalf("Why unexpectedly flagged active/mounted PVC: %q", res.Why)
+		for _, ignored := range []string{"data-pg-0", "data-pg-2", "pg-backup-2026", "my-app-data-1", "foo-mysts-0"} {
+			if strings.Contains(res.Why, ignored) {
+				t.Fatalf("Why unexpectedly flagged %s: %q", ignored, res.Why)
+			}
 		}
 		// GC disabled by default -> PVC still exists even with annotation.
 		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, "data-pg-1", metav1.GetOptions{}); err != nil {
@@ -744,12 +770,16 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "db", Name: "data-gone-0", UID: "pvc-anno",
 				Annotations: map[string]string{annoOrphanSTSPVCGC: "true"},
+				Labels:      map[string]string{"statefulset.kubernetes.io/pod-name": "gone-0"},
 			},
 			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		pvcUnannotated := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-gone-1", UID: "pvc-noanno"},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-gone-1", UID: "pvc-noanno",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "gone"}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 		}
 		cs := fake.NewSimpleClientset(pvcAnnotated, pvcUnannotated)
 		p := testProber(cs)

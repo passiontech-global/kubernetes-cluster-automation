@@ -469,6 +469,11 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		if f.driver == "" || f.driver == "local-volume" || f.driver == "unknown" {
 			continue
 		}
+		// Bouncing the node-plugin only clears kubelet VolumesInUse; skip
+		// controller-attach-only (inAttached without inUse) or attached VA states.
+		if !f.inUse || f.vaState == "attached" {
+			continue
+		}
 		targetKey := f.node.Name + "/" + f.driver
 		if attemptedTargets[targetKey] {
 			continue
@@ -585,6 +590,9 @@ func primaryCSIDriverToken(driverLower string) string {
 }
 
 func podMatchesCSIDriver(p *corev1.Pod, driverLower, driverToken string) bool {
+	if !isDaemonSetPod(p) {
+		return false
+	}
 	for _, v := range p.Spec.Volumes {
 		if v.HostPath != nil && strings.Contains(strings.ToLower(v.HostPath.Path), driverLower) {
 			return true
@@ -602,9 +610,6 @@ func podMatchesCSIDriver(p *corev1.Pod, driverLower, driverToken string) bool {
 				return true
 			}
 		}
-	}
-	if !isDaemonSetPod(p) {
-		return false
 	}
 	nameLower := strings.ToLower(p.Name)
 	if strings.Contains(nameLower, driverLower) {
