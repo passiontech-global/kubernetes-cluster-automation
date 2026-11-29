@@ -96,16 +96,6 @@ type podRate struct {
 	rate float64
 }
 
-func medianF64(vals []float64) float64 {
-	sorted := slices.Clone(vals)
-	slices.Sort(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return (sorted[mid-1] + sorted[mid]) / 2
-}
-
 // Run queries passiontech:workload_pod_net_bytes:rate10m, groups Ready
 // Deployment-owned pods by namespace/deployment, flags sustained (>=15m)
 // >4x max/median skew above 1000 B/s median, and rebalances allowlisted
@@ -216,7 +206,7 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 				first = false
 			}
 		}
-		med := medianF64(rates)
+		med := probefw.MedianF64(rates)
 		if med <= connSkewMinMedianBytesPerSec {
 			continue
 		}

@@ -4,9 +4,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	nodev1 "k8s.io/api/node/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,6 +27,13 @@ func TestExtendedSnapshotCensusesAndServicesByNS(t *testing.T) {
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "crb-1"}},
 		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "rb-1", Namespace: "app"}},
 		&corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "rq-1", Namespace: "app"}},
+		&autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "hpa-1", Namespace: "app"}},
+		&appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "cr-1", Namespace: "app"}},
+		&corev1.LimitRange{ObjectMeta: metav1.ObjectMeta{Name: "lr-1", Namespace: "app"}},
+		&schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "pc-1"}},
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "rc-1"}},
+		&storagev1.CSINode{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}},
+		&storagev1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "va-1"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc-a", Namespace: "app"}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc-b", Namespace: "other"}},
 	)
@@ -35,6 +46,13 @@ func TestExtendedSnapshotCensusesAndServicesByNS(t *testing.T) {
 		"clusterrolebindings",
 		"rolebindings",
 		"resourcequotas",
+		"horizontalpodautoscalers",
+		"controllerrevisions",
+		"limitranges",
+		"priorityclasses",
+		"runtimeclasses",
+		"csinodes",
+		"volumeattachments",
 		"services",
 	}
 	counts := make(map[string]*atomic.Int32, len(resources))
@@ -73,6 +91,27 @@ func TestExtendedSnapshotCensusesAndServicesByNS(t *testing.T) {
 		}
 		if items, err := d.AllResourceQuotas(ctx); err != nil || len(items) != 1 {
 			t.Fatalf("AllResourceQuotas = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllHPAs(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllHPAs = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllControllerRevisions(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllControllerRevisions = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllLimitRanges(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllLimitRanges = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllPriorityClasses(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllPriorityClasses = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllRuntimeClasses(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllRuntimeClasses = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllCSINodes(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllCSINodes = (%d, %v), want (1, nil)", len(items), err)
+		}
+		if items, err := d.AllVolumeAttachments(ctx); err != nil || len(items) != 1 {
+			t.Fatalf("AllVolumeAttachments = (%d, %v), want (1, nil)", len(items), err)
 		}
 	}
 

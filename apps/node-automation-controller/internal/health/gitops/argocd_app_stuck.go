@@ -140,22 +140,13 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 		var reasons []string
 
 		// patchApp is the durable-write half every persisted
-		// first-seen call on this Application shares — several
-		// signatures stamp/clear keys in the same per-object
-		// annotation map per sweep, and the LISTED copy is stale
-		// the moment the first write lands: mirroring each patch
-		// into app keeps later reads current, or a second write
-		// would drop a sibling key the earlier one just set (an
-		// intra-sweep lost update the serial sweep otherwise
-		// cannot see).
+		// first-seen call on this Application shares; heal's
+		// persisted helpers record landed patches on the sweep overlay.
 		patchApp := func(ctx context.Context, data []byte) error {
-			if _, err := p.Dyn.Resource(argocdAppGVR).
+			_, err := p.Dyn.Resource(argocdAppGVR).
 				Namespace(ns).Patch(ctx, name, types.MergePatchType,
-				data, metav1.PatchOptions{}); err != nil {
-				return err
-			}
-			probefw.MergeAnnoPatchLocally(ctx, app, data)
-			return nil
+				data, metav1.PatchOptions{})
+			return err
 		}
 
 		health, _ := kube.NestedString(app.Object,

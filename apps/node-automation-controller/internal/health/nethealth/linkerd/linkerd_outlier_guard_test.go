@@ -19,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -511,8 +512,8 @@ func TestMedianF64(t *testing.T) {
 		{[]float64{0.01, 0.02, 0.03, 0.04}, 0.025},
 		{[]float64{0.5, 0.6, 0.9}, 0.6},
 	} {
-		if got := medianF64(tc.vals); got != tc.want {
-			t.Fatalf("medianF64(%v) = %v, want %v", tc.vals, got, tc.want)
+		if got := probefw.MedianF64(tc.vals); got != tc.want {
+			t.Fatalf("probefw.MedianF64(%v) = %v, want %v", tc.vals, got, tc.want)
 		}
 	}
 }

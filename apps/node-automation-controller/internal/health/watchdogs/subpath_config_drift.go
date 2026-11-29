@@ -74,47 +74,6 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(subPathConfigDriftGauge)
 }
 
-var subPathSystemNamespaces = map[string]bool{
-	"kube-system":      true,
-	"kube-public":      true,
-	"kube-node-lease":  true,
-	"flux-system":      true,
-	"node-ops":         true,
-	"cert-manager":     true,
-	"linkerd":          true,
-	"linkerd-cni":      true,
-	"external-secrets": true,
-}
-
-var subPathDBQuorumLabels = []string{
-	"cnpg.io/cluster",
-	"postgres-operator.crunchydata.com/cluster",
-	"pgv2.percona.com/cluster",
-	"everest.percona.com/cluster",
-	"pxc.percona.com/cluster",
-	"psmdb.percona.com/cluster",
-	"scylla.scylladb.com/cluster",
-	"apps.rabbitmq.com/cluster",
-	"dragonflydb.io/cluster",
-	"nats_cluster",
-}
-
-func isSubPathDBQuorumWorkload(templateLabels map[string]string) bool {
-	for _, k := range subPathDBQuorumLabels {
-		if templateLabels[k] != "" {
-			return true
-		}
-	}
-	for _, k := range []string{"app.kubernetes.io/name", "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by"} {
-		v := strings.ToLower(templateLabels[k])
-		if strings.Contains(v, "dragonfly") || strings.Contains(v, "percona") ||
-			v == "nats" || strings.HasPrefix(v, "nats-") {
-			return true
-		}
-	}
-	return false
-}
-
 type subPathWorkload struct {
 	kind     string
 	ns, name string
@@ -125,7 +84,7 @@ type subPathWorkload struct {
 }
 
 func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
-	if subPathSystemNamespaces[ns] || isSubPathDBQuorumWorkload(templateLabels) {
+	if probefw.IsProtectedSystemNamespace(ns) || probefw.IsDBQuorumWorkload(templateLabels) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(annos[kube.AnnoSubPathReloadOptOut])) {

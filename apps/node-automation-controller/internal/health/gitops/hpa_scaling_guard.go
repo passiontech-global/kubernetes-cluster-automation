@@ -30,10 +30,9 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -82,12 +81,6 @@ const (
 	hpaMSBounceNamespace         = "kube-system"
 )
 
-// hpaGVR is the autoscaling/v2 HorizontalPodAutoscaler GVR — no
-// typed census exists in probefw, so the check rides the
-// unstructured path like the KEDA ScaledObject guard.
-var hpaGVR = schema.GroupVersionResource{
-	Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
-
 var (
 	// hpa-scaling-guard — 1 per unhealthy HPA, labelled by reason.
 	hpaScalingUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -115,7 +108,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 	p.maxSaturatedEvents.PruneExpired(now, hpaMaxSaturatedEventCooldown)
 	var rep, maxRep probefw.SweepReport
 
-	hpas, err := p.AllUnstructured(ctx, hpaGVR)
+	hpas, err := p.AllHPAs(ctx)
 	switch {
 	case kube.IsCRDAbsent(err):
 		p.seen.Prune(func(string) bool { return false })
@@ -129,27 +122,26 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	seenKeep := map[string]bool{}
 	maxKeep := map[string]bool{}
-	var unhealthy []*unstructured.Unstructured
+	var unhealthy []*autoscalingv2.HorizontalPodAutoscaler
 	for i := range hpas {
 		hpa := &hpas[i]
-		key := hpa.GetNamespace() + "/" + hpa.GetName()
+		key := hpa.Namespace + "/" + hpa.Name
 		if p.checkHPAMaxSaturated(ctx, log, now, hpa, key, &maxRep, &rep, maxKeep) {
 			maxKeep[key] = true
 		}
 		annoPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(hpaGVR).
-				Namespace(hpa.GetNamespace()).Patch(ctx, hpa.GetName(),
-				types.MergePatchType, data, metav1.PatchOptions{})
+			_, err := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
+				Patch(ctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
 			if err == nil {
 				kube.RecordAnnoPatch(ctx, hpa, data)
 			}
 			return err
 		}
 		var reasons []string
-		if c, ok := kube.ConditionOf(hpa.Object, "AbleToScale"); ok && c.Status == "False" && !isScaleToZeroIdleHPA(hpa, c) {
+		if c, ok := hpaConditionOf(hpa, autoscalingv2.AbleToScale); ok && c.Status == corev1.ConditionFalse && !isScaleToZeroIdleHPA(hpa, c) {
 			reasons = append(reasons, "able_to_scale_false")
 		}
-		if c, ok := kube.ConditionOf(hpa.Object, "ScalingActive"); ok && c.Status == "False" && !isScaleToZeroIdleHPA(hpa, c) {
+		if c, ok := hpaConditionOf(hpa, autoscalingv2.ScalingActive); ok && c.Status == corev1.ConditionFalse && !isScaleToZeroIdleHPA(hpa, c) {
 			reasons = append(reasons, "scaling_active_false")
 		}
 		if len(reasons) == 0 {
@@ -165,7 +157,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 		for _, reason := range reasons {
 			rep.Flag(hpaScalingUnhealthyGauge, key+"/"+reason,
-				[]string{hpa.GetNamespace(), hpa.GetName(), reason})
+				[]string{hpa.Namespace, hpa.Name, reason})
 		}
 		rep.Find(key + "(" + strings.Join(reasons, ",") + ")")
 		unhealthy = append(unhealthy, hpa)
@@ -185,7 +177,7 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 	for _, hpa := range unhealthy {
 		if grantSpent {
 			log.Info("SKIP: heal budget already spent this sweep — cold-start rescues deferred",
-				"hpa", hpa.GetNamespace()+"/"+hpa.GetName())
+				"hpa", hpa.Namespace+"/"+hpa.Name)
 			continue
 		}
 		if p.rescueZeroTarget(ctx, log, hpa, now) {
@@ -204,22 +196,31 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 		fmt.Sprintf("hpas scaling-unhealthy >=%s: ", hpaUnhealthyMinAge), ", ")
 }
 
+func hpaConditionOf(hpa *autoscalingv2.HorizontalPodAutoscaler,
+	condType autoscalingv2.HorizontalPodAutoscalerConditionType) (autoscalingv2.HorizontalPodAutoscalerCondition, bool) {
+	for _, c := range hpa.Status.Conditions {
+		if c.Type == condType {
+			return c, true
+		}
+	}
+	return autoscalingv2.HorizontalPodAutoscalerCondition{}, false
+}
+
 // isKEDAManagedHPA reports whether hpa is owned or managed by KEDA.
 // KEDA intentionally scales idle targets to 0, causing Kubernetes HPA to
 // report Reason=ScalingDisabled; genuine KEDA failures are owned by
 // keda-scaledobject-guard.
-func isKEDAManagedHPA(hpa *unstructured.Unstructured) bool {
-	for _, ref := range hpa.GetOwnerReferences() {
+func isKEDAManagedHPA(hpa *autoscalingv2.HorizontalPodAutoscaler) bool {
+	for _, ref := range hpa.OwnerReferences {
 		if ref.Kind == "ScaledObject" || strings.HasPrefix(ref.APIVersion, "keda.sh/") {
 			return true
 		}
 	}
-	labels := hpa.GetLabels()
-	if labels["app.kubernetes.io/managed-by"] == "keda-operator" ||
-		labels["scaledobject.keda.sh/name"] != "" {
+	if hpa.Labels["app.kubernetes.io/managed-by"] == "keda-operator" ||
+		hpa.Labels["scaledobject.keda.sh/name"] != "" {
 		return true
 	}
-	return strings.HasPrefix(hpa.GetName(), "keda-hpa-")
+	return strings.HasPrefix(hpa.Name, "keda-hpa-")
 }
 
 // isScaleToZeroIdleHPA reports whether a False HPA condition reflects an
@@ -227,11 +228,11 @@ func isKEDAManagedHPA(hpa *unstructured.Unstructured) bool {
 // with spec.minReplicas==0 or managed by KEDA) rather than a wedged scaler.
 // Non-KEDA HPAs with minReplicas>=1 still flag and qualify for cold-start
 // rescue.
-func isScaleToZeroIdleHPA(hpa *unstructured.Unstructured, c kube.Condition) bool {
+func isScaleToZeroIdleHPA(hpa *autoscalingv2.HorizontalPodAutoscaler, c autoscalingv2.HorizontalPodAutoscalerCondition) bool {
 	if c.Reason != "ScalingDisabled" {
 		return false
 	}
-	if minRep, found := kube.NestedInt64(hpa.Object, "spec", "minReplicas"); found && minRep == 0 {
+	if hpa.Spec.MinReplicas != nil && *hpa.Spec.MinReplicas == 0 {
 		return true
 	}
 	return isKEDAManagedHPA(hpa)
@@ -246,25 +247,28 @@ func isScaleToZeroIdleHPA(hpa *unstructured.Unstructured, c kube.Condition) bool
 // and kept (Run uses it to bound this check to one budgeted action
 // per sweep).
 func (p *hpaScalingGuardCheck) rescueZeroTarget(ctx context.Context,
-	log logr.Logger, hpa *unstructured.Unstructured, now time.Time) bool {
+	log logr.Logger, hpa *autoscalingv2.HorizontalPodAutoscaler, now time.Time) bool {
 
 	// Never wake up idle KEDA workloads or intentionally scale-to-zero HPAs;
 	// keda-scaledobject-guard owns genuine KEDA errors and recovery.
 	if isKEDAManagedHPA(hpa) {
 		return false
 	}
-	if minRep, found := kube.NestedInt64(hpa.Object, "spec", "minReplicas"); found && minRep == 0 {
+	if hpa.Spec.MinReplicas != nil && *hpa.Spec.MinReplicas == 0 {
 		return false
 	}
 
-	ns := hpa.GetNamespace()
-	target, ok := kube.NestedString(hpa.Object, "spec", "scaleTargetRef", "name")
-	if !ok || target == "" {
+	ns := hpa.Namespace
+	target := hpa.Spec.ScaleTargetRef.Name
+	if target == "" {
 		return false
 	}
-	minReplicas, _ := kube.NestedInt64(hpa.Object, "spec", "minReplicas")
-	rescue := max(int32(minReplicas), 1)
-	declared, _ := kube.NestedString(hpa.Object, "spec", "scaleTargetRef", "kind")
+	var minReplicas int32
+	if hpa.Spec.MinReplicas != nil {
+		minReplicas = *hpa.Spec.MinReplicas
+	}
+	rescue := max(minReplicas, 1)
+	declared := hpa.Spec.ScaleTargetRef.Kind
 	return rescueZeroScaleTarget(ctx, p.Deps, log, zeroTargetRescueOpts{
 		checkName:    CheckNameHPAScalingGuard,
 		sourceLabel:  "hpa",
@@ -370,26 +374,26 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	hpa *unstructured.Unstructured,
+	hpa *autoscalingv2.HorizontalPodAutoscaler,
 	key string,
 	maxRep, summaryRep *probefw.SweepReport,
 	maxKeep map[string]bool,
 ) bool {
-	if hpa.GetDeletionTimestamp() != nil {
+	if hpa.DeletionTimestamp != nil {
 		return false
 	}
-	maxReplicas, hasMax := kube.NestedInt64(hpa.Object, "spec", "maxReplicas")
-	currReplicas, hasCurr := kube.NestedInt64(hpa.Object, "status", "currentReplicas")
-	if !hasMax || !hasCurr || maxReplicas <= 0 || currReplicas != maxReplicas {
+	maxReplicas := hpa.Spec.MaxReplicas
+	currReplicas := hpa.Status.CurrentReplicas
+	if maxReplicas <= 0 || currReplicas != maxReplicas {
 		return false
 	}
-	sl, ok := kube.ConditionOf(hpa.Object, "ScalingLimited")
-	if !ok || sl.Status != "True" {
+	sl, ok := hpaConditionOf(hpa, autoscalingv2.ScalingLimited)
+	if !ok || sl.Status != corev1.ConditionTrue {
 		return false
 	}
 	persisted := false
 	if !sl.LastTransitionTime.IsZero() {
-		persisted = now.Sub(sl.LastTransitionTime) >= hpaMaxSaturatedMinAge
+		persisted = now.Sub(sl.LastTransitionTime.Time) >= hpaMaxSaturatedMinAge
 	} else {
 		maxKeep[key] = true
 		persisted = probefw.Persisted(&p.maxSaturatedSeen, key, now, hpaMaxSaturatedMinAge, log)
@@ -397,7 +401,7 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 	if !persisted {
 		return true
 	}
-	ns, name := hpa.GetNamespace(), hpa.GetName()
+	ns, name := hpa.Namespace, hpa.Name
 	maxRep.Flag(hpaMaxReplicasSaturatedGauge, key, []string{ns, name})
 	summaryRep.Find(key + "(max_replicas_saturated)")
 	ck := probefw.SelfHealKey(CheckNameHPAScalingGuard, "maxsat/"+key)
@@ -408,11 +412,11 @@ func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(
 		Note: fmt.Sprintf("HPA %s pinned at currentReplicas == maxReplicas (%d) with ScalingLimited=True >=%s",
 			key, maxReplicas, hpaMaxSaturatedMinAge),
 		Regarding: corev1.ObjectReference{
-			APIVersion: hpa.GetAPIVersion(),
+			APIVersion: autoscalingv2.SchemeGroupVersion.String(),
 			Kind:       "HorizontalPodAutoscaler",
 			Namespace:  ns,
 			Name:       name,
-			UID:        hpa.GetUID(),
+			UID:        hpa.UID,
 		},
 		ReportingInstance: p.Name,
 	})

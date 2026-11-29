@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -19,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // perconaQuorumCheck is the percona-cluster-quorum Percona cluster quorum watchdog.
@@ -253,7 +255,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 		wsrepOK = false
 		carryWsrep(carriedWsrep)
 	} else {
-		for _, q := range []struct{ query, detail string }{
+		wsrepQueries := []struct{ query, detail string }{
 			{`mysql_global_status_wsrep_cluster_status != 1`,
 				"wsrep_cluster_status!=Primary"},
 			{`mysql_global_status_wsrep_ready == 0`,
@@ -261,8 +263,20 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			{fmt.Sprintf(`min_over_time(mysql_global_status_wsrep_local_state[30m]) == %d`,
 				perconaWsrepLocalStateDonor),
 				"wsrep_local_state=Donor/Desynced>=30m"},
-		} {
-			series, qerr := p.PromQuery(ctx, q.query)
+		}
+		results := make([][]promq.Sample, len(wsrepQueries))
+		errs := make([]error, len(wsrepQueries))
+		var eg errgroup.Group
+		eg.SetLimit(len(wsrepQueries))
+		for i, q := range wsrepQueries {
+			eg.Go(func() error {
+				results[i], errs[i] = p.PromQuery(ctx, q.query)
+				return nil
+			})
+		}
+		_ = eg.Wait()
+		for i, q := range wsrepQueries {
+			series, qerr := results[i], errs[i]
 			if qerr != nil {
 				wsrepOK = false
 				log.Info("WARN: wsrep query failed — Galera evidence incomplete",

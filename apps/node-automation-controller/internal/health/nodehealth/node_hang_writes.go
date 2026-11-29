@@ -34,6 +34,7 @@ import (
 func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 	uncordon []string, cordoned int, nodes []corev1.Node) int {
 	slices.Sort(uncordon)
+	nodesDirty := false
 	for _, name := range uncordon {
 		target := nodeByName(nodes, name)
 		payload, err := kube.MergePatchAnnos(map[string]any{
@@ -57,7 +58,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon uncordon patch failed", "node", name)
 			continue
 		}
-		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+		nodesDirty = true
 		if target != nil {
 			// Record the stamp lift on the sweep overlay — a later
 			// check reading EffectiveAnno must not resurrect the
@@ -70,6 +71,9 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 		log.Info("UNCORDON: node hang condition cleared",
 			"node", name)
 	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+	}
 	return cordoned
 }
 
@@ -80,6 +84,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 	staleStamp []string, nodes []corev1.Node) {
 	slices.Sort(staleStamp)
+	nodesDirty := false
 	for _, name := range staleStamp {
 		target := nodeByName(nodes, name)
 		payload, err := kube.MergePatchAnnos(map[string]any{
@@ -96,12 +101,15 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon stale-stamp patch failed", "node", name)
 			continue
 		}
-		p.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
+		nodesDirty = true
 		if target != nil {
 			kube.RecordAnnoPatch(ctx, target, payload)
 		}
 		log.Info("CORDON STAMP CLEARED: schedulable node carried a stale pre-cordon annotation",
 			"node", name)
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
 	}
 }
 
@@ -143,6 +151,7 @@ func nodeLocalRemediationActive(ctx context.Context, n *corev1.Node, now time.Ti
 func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 	rep *probefw.SweepReport, nodes []corev1.Node, workers, cordoned int,
 	now time.Time) int {
+	nodesDirty := false
 	for _, entry := range rep.Sorted() {
 		name, _, _ := strings.Cut(entry, ":")
 		target := nodeByName(nodes, name)
@@ -190,7 +199,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon patch failed", "node", name)
 			continue
 		}
-		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+		nodesDirty = true
 		// Record the landed stamp on the sweep overlay — later
 		// checks must see the cordon evidence this pass wrote.
 		kube.RecordAnnoPatch(ctx, target, payload)
@@ -199,6 +208,9 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 		p.hangCounters.mark(name)
 		log.Info("CORDON: node carrying a sustained hang latch — unschedulable before NHC/SNR reboots it",
 			"node", name, "condition", entry)
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
 	}
 	return cordoned
 }

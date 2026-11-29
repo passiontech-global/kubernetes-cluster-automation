@@ -15,9 +15,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -348,15 +346,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 	csiRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	csiNodes, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: probefw.HealthListPageSize, ResourceVersion: "0"},
-		func(ctx context.Context, opts metav1.ListOptions) ([]storagev1.CSINode, string, error) {
-			l, lerr := c.CS.StorageV1().CSINodes().List(ctx, opts)
-			if lerr != nil {
-				return nil, "", lerr
-			}
-			return l.Items, l.Continue, nil
-		})
+	csiNodes, err := c.AllCSINodes(ctx)
 	switch {
 	case err == nil:
 	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
@@ -370,15 +360,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 		return
 	}
 
-	vas, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: probefw.HealthListPageSize, ResourceVersion: "0"},
-		func(ctx context.Context, opts metav1.ListOptions) ([]storagev1.VolumeAttachment, string, error) {
-			l, lerr := c.CS.StorageV1().VolumeAttachments().List(ctx, opts)
-			if lerr != nil {
-				return nil, "", lerr
-			}
-			return l.Items, l.Continue, nil
-		})
+	vas, err := c.AllVolumeAttachments(ctx)
 	switch {
 	case err == nil:
 	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
@@ -398,6 +380,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 		attached[va.Spec.NodeName+"/"+va.Spec.Attacher]++
 	}
 
+	nodesDirty := false
 	for i := range csiNodes {
 		cn := &csiNodes[i]
 		for _, drv := range cn.Spec.Drivers {
@@ -427,10 +410,13 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 					},
 					ReportingInstance: c.Name,
 				})
-			if c.csiTaintEnabled {
-				c.maybeTaintCSIPressureNode(ctx, log, now, cn.Name)
+			if c.csiTaintEnabled && c.maybeTaintCSIPressureNode(ctx, log, now, cn.Name) {
+				nodesDirty = true
 			}
 		}
+	}
+	if nodesDirty {
+		c.InvalidateNodes(ctx)
 	}
 }
 
@@ -439,34 +425,36 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	log logr.Logger,
 	now time.Time,
 	nodeName string,
-) {
+) bool {
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "csinode/"+nodeName)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.csiHeals, ck, csiTaintCooldown, now)
 	switch {
 	case unverifiable:
 		metrics.IncError(c.Name)
-		return
+		return false
 	case !proceed:
-		return
+		return false
 	}
 	if allowed, reason := heal.TryAcquireTarget(CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
 		heal.RefundGrant(now)
 		log.Info("DEFER: CSINode volume-pressure target circuit open — taint skipped",
 			"node", nodeName, "reason", reason)
-		return
+		return false
 	}
 	err := kube.TaintNode(ctx, c.CS, nodeName, csiVolumePressureTaint, "true", corev1.TaintEffectPreferNoSchedule)
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err):
 		heal.RefundTarget(CheckNamePVCLifecycleGuard, nodeName, now)
 		heal.RefundGrant(now)
+		return false
 	case err != nil:
 		metrics.IncError(c.Name)
 		log.Error(err, "taint CSINode volume-pressure node failed", "node", nodeName)
+		return false
 	default:
 		c.csiHeals.Stamp(ck, now)
-		c.InvalidateNodes(ctx)
 		log.Info("ACTION: tainted node PreferNoSchedule for CSI volume attachment exhaustion",
 			"node", nodeName, "taint", csiVolumePressureTaint)
+		return true
 	}
 }

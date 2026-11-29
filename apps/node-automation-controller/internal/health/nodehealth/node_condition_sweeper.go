@@ -26,7 +26,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -142,6 +141,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 	var rep probefw.SweepReport
+	nodesDirty := false
 	for i := range nodes {
 		n := &nodes[i]
 		// A NotReady node is mid-rescue — NHC/SNR/FAR own its
@@ -206,7 +206,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			log.Error(err, "condition sweeper patch failed", "node", n.Name)
 			continue
 		}
-		p.InvalidateNodes(ctx) // node status changed — drop the node census, arm a CS re-read
+		nodesDirty = true
 		for _, s := range stale {
 			nodeCondSweepsTotal.WithLabelValues(n.Name, string(s.cond.Type)).Inc()
 			if s.fail {
@@ -219,7 +219,12 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 	}
-	p.sweepStaleKuredAnnotations(ctx, log, nodes, now)
+	if p.sweepStaleKuredAnnotations(ctx, log, nodes, now) {
+		nodesDirty = true
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node status/annotations changed — drop the node census, arm a CS re-read
+	}
 	return rep.Verdict("zombie node conditions cleared: ", ", ")
 }
 
@@ -231,10 +236,11 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 // failing the node-condition-sweeper check.
 func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 	ctx context.Context, log logr.Logger, nodes []corev1.Node, now time.Time,
-) {
+) bool {
 	var (
-		dsChecked bool
-		dsLockRaw string
+		dsChecked  bool
+		dsLockRaw  string
+		nodesDirty bool
 	)
 	for i := range nodes {
 		n := &nodes[i]
@@ -254,16 +260,15 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			continue
 		}
 		if !dsChecked {
-			ds, err := p.CS.AppsV1().DaemonSets(kuredDaemonSetNS).Get(
-				ctx, kuredDaemonSetName, metav1.GetOptions{})
+			ds, err := p.DaemonSet(ctx, kuredDaemonSetNS, kuredDaemonSetName)
 			switch {
-			case apierrors.IsNotFound(err):
-				dsLockRaw = ""
 			case err != nil:
 				log.Info("WARN: kured DaemonSet lookup failed — skipping stale kured annotation sweep",
 					"error", err)
 				metrics.IncError(p.Name)
-				return
+				return nodesDirty
+			case ds == nil:
+				dsLockRaw = ""
 			default:
 				dsLockRaw = ds.Annotations[nodecond.KuredLockAnno]
 			}
@@ -289,11 +294,12 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			continue
 		}
 		kube.RecordAnnoPatch(ctx, n, payload)
-		p.InvalidateNodes(ctx)
+		nodesDirty = true
 		nodeCondSweepsTotal.WithLabelValues(n.Name, "kured-reboot-in-progress").Inc()
 		log.Info("ACTION: cleared stale kured-reboot-in-progress annotation",
 			"node", n.Name, "staleSince", ts.Format(time.RFC3339))
 	}
+	return nodesDirty
 }
 
 // kuredLockBlocksNode checks whether the kured DaemonSet's lock annotation

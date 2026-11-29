@@ -22,8 +22,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	nodev1 "k8s.io/api/node/v1"
-	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -393,16 +391,7 @@ func (c *workloadDanglingRefsGuardCheck) loadPriorityClasses(ctx context.Context
 	if !needed {
 		return nil, true, nil
 	}
-	pcs, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, func(lctx context.Context, opts metav1.ListOptions) ([]schedulingv1.PriorityClass, string, error) {
-		list, lerr := c.CS.SchedulingV1().PriorityClasses().List(lctx, opts)
-		if lerr != nil {
-			return nil, "", lerr
-		}
-		return list.Items, list.Continue, nil
-	})
+	pcs, err := c.AllPriorityClasses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("PriorityClass list skipped", "error", err)
@@ -421,16 +410,7 @@ func (c *workloadDanglingRefsGuardCheck) loadRuntimeClasses(ctx context.Context,
 	if !needed {
 		return nil, true, nil
 	}
-	rcs, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, func(lctx context.Context, opts metav1.ListOptions) ([]nodev1.RuntimeClass, string, error) {
-		list, lerr := c.CS.NodeV1().RuntimeClasses().List(lctx, opts)
-		if lerr != nil {
-			return nil, "", lerr
-		}
-		return list.Items, list.Continue, nil
-	})
+	rcs, err := c.AllRuntimeClasses(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("RuntimeClass list skipped", "error", err)

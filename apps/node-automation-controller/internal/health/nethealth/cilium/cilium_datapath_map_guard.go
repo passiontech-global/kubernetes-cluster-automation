@@ -18,11 +18,13 @@ import (
 	"regexp"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // ciliumDatapathMapCheck is the cilium datapath-degradation watchdog.
@@ -91,8 +93,39 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	var rep probefw.SweepReport
 	last := p.emitted.Last()
-	for _, q := range ciliumDatapathQueries {
-		series, err := p.PromQuery(ctx, q.query)
+
+	querySeries := make([][]promq.Sample, len(ciliumDatapathQueries))
+	queryErrs := make([]error, len(ciliumDatapathQueries))
+	var (
+		dropSeries []promq.Sample
+		dropErr    error
+	)
+	var eg errgroup.Group
+	eg.SetLimit(4)
+	for i, q := range ciliumDatapathQueries {
+		eg.Go(func() error {
+			querySeries[i], queryErrs[i] = p.PromQuery(ctx, q.query)
+			return nil
+		})
+	}
+	// cilium_drop_count_total serves TWO signatures — merged into
+	// one wire call (same metric family): sum by (node,reason) over
+	// the union reason-set, then each signature re-filters rows
+	// client-side with the same matchers its old standalone query
+	// carried. invalid_identity_drops totals the two exact reasons
+	// cluster-wide (>1); nat_ct_map_exhaustion flags any
+	// (node,reason) row whose reason matches word-bounded
+	// nat/snat/ct/conntrack case-insensitively (>1) — identical
+	// verdicts, half the round-trips.
+	eg.Go(func() error {
+		dropSeries, dropErr = p.PromQuery(ctx,
+			`sum by (node, reason) (rate(cilium_drop_count_total{reason=~"Invalid identity|Unknown L3 target address|(?i).*\\b(nat|snat|ct|conntrack)\\b.*"}[5m]))`)
+		return nil
+	})
+	_ = eg.Wait()
+
+	for i, q := range ciliumDatapathQueries {
+		series, err := querySeries[i], queryErrs[i]
 		if err != nil {
 			log.Info("WARN: cilium datapath query failed — signature inconclusive",
 				"reason", q.reason, "error", err)
@@ -110,17 +143,6 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("%s (%s)", q.reason, q.desc))
 	}
 
-	// cilium_drop_count_total serves TWO signatures — merged into
-	// one wire call (same metric family): sum by (node,reason) over
-	// the union reason-set, then each signature re-filters rows
-	// client-side with the same matchers its old standalone query
-	// carried. invalid_identity_drops totals the two exact reasons
-	// cluster-wide (>1); nat_ct_map_exhaustion flags any
-	// (node,reason) row whose reason matches word-bounded
-	// nat/snat/ct/conntrack case-insensitively (>1) — identical
-	// verdicts, half the round-trips.
-	dropSeries, dropErr := p.PromQuery(ctx,
-		`sum by (node, reason) (rate(cilium_drop_count_total{reason=~"Invalid identity|Unknown L3 target address|(?i).*\\b(nat|snat|ct|conntrack)\\b.*"}[5m]))`)
 	if dropErr != nil {
 		for _, reason := range []string{"invalid_identity_drops", "nat_ct_map_exhaustion"} {
 			log.Info("WARN: cilium datapath query failed — signature inconclusive",

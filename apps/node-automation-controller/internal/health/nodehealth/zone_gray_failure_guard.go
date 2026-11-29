@@ -474,9 +474,6 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayEmitEvent(
 	b *zoneGrayZoneBucket,
 ) {
 	cooldownKey := "zonegray." + b.zone
-	if c.eventCooldown.CooledDown(cooldownKey, zoneGrayEventCooldown, now) {
-		return
-	}
 	var ref corev1.ObjectReference
 	if len(b.degradedWorkers) > 0 {
 		ref = corev1.ObjectReference{

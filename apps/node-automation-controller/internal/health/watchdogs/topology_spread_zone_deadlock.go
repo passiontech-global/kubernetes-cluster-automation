@@ -211,7 +211,7 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 
 		for i := range pods {
 			p := &pods[i]
-			if subPathSystemNamespaces[p.Namespace] {
+			if probefw.IsProtectedSystemNamespace(p.Namespace) {
 				continue
 			}
 			if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodPending {
@@ -404,7 +404,7 @@ func eligibleDeploymentForRelax(ctx context.Context, dep *appsv1.Deployment) boo
 	if kube.EffectiveAnnos(ctx, dep)[kube.AnnoTopologyRelaxOptOut] == "true" {
 		return false
 	}
-	return !isSubPathDBQuorumWorkload(dep.Spec.Template.Labels)
+	return !probefw.IsDBQuorumWorkload(dep.Spec.Template.Labels)
 }
 
 func (c *topologySpreadZoneDeadlockCheck) emitTopologyEvent(ctx context.Context, kind, ns, name, zone string, now time.Time) {

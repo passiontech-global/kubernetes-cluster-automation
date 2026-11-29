@@ -422,15 +422,15 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 				t.Fatalf("live owner %s triggered %d live Gets, want 0", liveKey, got)
 			}
 		}
-		// Missing owners trigger 1 live Get confirmation per distinct key.
+		// Clean snapshot misses (serr == nil, obj == nil) must NOT trigger live Gets.
 		for _, goneKey := range []string{
 			"deployments/apps/gone-dep",
 			"statefulsets/apps/gone-sts",
 			"daemonsets/apps/gone-ds",
 			"serviceaccounts/apps/gone-sa",
 		} {
-			if got := getCounts[goneKey]; got != 1 {
-				t.Fatalf("missing owner %s triggered %d live Gets, want 1", goneKey, got)
+			if got := getCounts[goneKey]; got != 0 {
+				t.Fatalf("missing owner %s on clean snapshot miss triggered %d live Gets, want 0", goneKey, got)
 			}
 		}
 
@@ -615,6 +615,42 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		res2 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
 		if res2.Pass || !strings.Contains(res2.Why, "1 controllerrevision_orphan sprawl") {
 			t.Fatalf("retry sweep did not run gcWorkloadHistorySprawl: %+v", res2)
+		}
+	})
+
+	t.Run("falls back to live owner Get when snapshot list fails", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(
+			makeZeroRS("apps", "gone-rs", "uid-gone-rs", "gone-dep", "uid-gone-dep", now.Add(-48*time.Hour), 0, 0),
+			makeCR("apps", "gone-cr", "uid-gone-cr", "StatefulSet", "gone-sts", "uid-gone-sts", now.Add(-48*time.Hour)),
+			makeSATokenSecret("apps", "gone-tok", "uid-gone-tok", "gone-sa", "uid-gone-sa", now.Add(-48*time.Hour)),
+		)
+		for _, res := range []string{"deployments", "statefulsets", "serviceaccounts"} {
+			r := res
+			cs.PrependReactor("list", r, func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("list failed")
+			})
+		}
+		getCounts := map[string]int{}
+		cs.PrependReactor("get", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
+			ga := a.(ktesting.GetAction)
+			getCounts[ga.GetResource().Resource+"/"+ga.GetNamespace()+"/"+ga.GetName()]++
+			return false, nil, nil
+		})
+		p := testProberDyn(cs, sprawlDyn())
+		probetest.FreezeNow(p.Deps, now)
+		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		if res.Pass || !strings.Contains(res.Why, "sprawl") {
+			t.Fatalf("expected sprawl findings via fallback, got %+v", res)
+		}
+		for _, goneKey := range []string{
+			"deployments/apps/gone-dep",
+			"statefulsets/apps/gone-sts",
+			"serviceaccounts/apps/gone-sa",
+		} {
+			if got := getCounts[goneKey]; got != 1 {
+				t.Fatalf("snapshot error fallback for %s triggered %d live Gets, want 1", goneKey, got)
+			}
 		}
 	})
 }

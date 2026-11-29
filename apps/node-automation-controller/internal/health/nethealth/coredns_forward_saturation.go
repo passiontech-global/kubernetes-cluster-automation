@@ -34,7 +34,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -199,14 +198,13 @@ func (p *coreDNSForwardSaturationCheck) emitSaturationEvent(ctx context.Context,
 func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	log logr.Logger, now time.Time) {
 
-	dep, err := p.CS.AppsV1().Deployments("kube-system").
-		Get(ctx, "coredns", metav1.GetOptions{})
+	dep, err := p.Deployment(ctx, "kube-system", "coredns")
 	switch {
-	case apierrors.IsNotFound(err):
-		return
 	case err != nil:
 		metrics.IncError(p.Name)
 		log.Info("WARN: coredns boost deployment get failed", "error", err)
+		return
+	case dep == nil:
 		return
 	}
 	if until, ok := kube.AnnoTimeCtx(ctx, dep, kube.AnnoCoreDNSBoostUntil); ok &&

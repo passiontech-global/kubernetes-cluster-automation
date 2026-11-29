@@ -4,6 +4,7 @@
 package olm
 
 import (
+	"context"
 	json "encoding/json/v2"
 	"errors"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -299,10 +301,9 @@ func TestCheckOLMHealthHealStampPersistedOnDeployment(t *testing.T) {
 	}
 }
 
-// olmCRPatch mirrors an annotation stamp into the listed object ONLY
-// after the patch landed — a failed patch must leave no phantom key
-// the sweep's stamp/clear loops then read back (the pre-patch mirror
-// left the failed key in the local map until the next List).
+// heal.FirstSeenPersisted paired with olmCRPatch records an annotation stamp
+// onto the sweep overlay ONLY after the patch landed — a failed patch must
+// leave no phantom key that later stamp/clear loops then read back.
 func TestOLMCRPatchMirrorsOnlyLandedStamps(t *testing.T) {
 	csv := olmUnstructured("operators.coreos.com/v1alpha1", "ClusterServiceVersion",
 		"operators", "nhc.v1", map[string]any{"phase": "Installing"})
@@ -317,76 +318,47 @@ func TestOLMCRPatchMirrorsOnlyLandedStamps(t *testing.T) {
 		})
 	p := testProberDyn(fake.NewSimpleClientset(), dyn)
 	chk := probetest.MustCheck[*olmHealthCheck](t, p)
+	sctx := probetest.SweepCtx(ctx, p.Deps)
 	obj, err := dyn.Resource(olmCSVGVR).Namespace("operators").
 		Get(ctx, "nhc.v1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	patch := chk.olmCRPatch(olmCSVGVR, obj)
-	// stampMap builds the patch payload the way heal.stampFirstSeen
-	// does: the annotation VALUE is the full per-key stamp map read
-	// off the listed object (the mirror), so a landed write replaces
-	// the whole map with itself + the new key.
-	stampMap := func(keys ...string) []byte {
-		m := map[string]string{}
-		for _, k := range keys {
-			m[k] = time.Now().UTC().Format(time.RFC3339)
-		}
-		// firstSeenValue encodes the map as a JSON STRING — the
-		// annotation value the merge patch carries.
-		raw, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := kube.MergePatchAnnos(map[string]any{
-			kube.AnnoFirstSeenOLMUnhealthy: string(raw),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
+	now := time.Now().UTC()
 
-	// A rejected patch must leave the local map untouched.
-	if err := patch(ctx, stampMap("phantom")); err == nil {
-		t.Fatal("reactor did not reject the patch")
+	// A rejected patch must leave the overlay/object untouched.
+	heal.FirstSeenPersisted(sctx, logf.Log, nil, obj, kube.AnnoFirstSeenOLMUnhealthy, "phantom", 15*time.Minute, now, patch)
+	if _, ok := olmAnnoKeys(sctx, obj)["phantom"]; ok {
+		t.Fatal("failed patch left a phantom stamp on the sweep overlay")
 	}
-	if _, ok := olmAnnoKeys(obj)["phantom"]; ok {
-		t.Fatal("failed patch left a phantom stamp in the listed object")
-	}
-	if raw := obj.GetAnnotations()[kube.AnnoFirstSeenOLMUnhealthy]; raw != "" {
+	if raw := kube.EffectiveAnno(sctx, obj, kube.AnnoFirstSeenOLMUnhealthy); raw != "" {
 		t.Fatalf("failed patch left annotation %q behind", raw)
 	}
-	// A landed patch mirrors into the listed object.
+	// A landed patch records onto the sweep overlay.
 	fail = false
-	if err := patch(ctx, stampMap("k1")); err != nil {
-		t.Fatal(err)
+	heal.FirstSeenPersisted(sctx, logf.Log, nil, obj, kube.AnnoFirstSeenOLMUnhealthy, "k1", 15*time.Minute, now, patch)
+	if _, ok := olmAnnoKeys(sctx, obj)["k1"]; !ok {
+		t.Fatal("landed k1 stamp not recorded on the sweep overlay")
 	}
-	if _, ok := olmAnnoKeys(obj)["k1"]; !ok {
-		t.Fatal("landed k1 stamp not mirrored into the listed object")
-	}
-	// The NEXT stamp builds from the mirrored map — k1 survives the
-	// k2 write (the pre-patch mirror made this a phantom-clobbering
-	// sequence when the first patch failed).
-	if err := patch(ctx, stampMap("k1", "k2")); err != nil {
-		t.Fatal(err)
-	}
-	m := olmAnnoKeys(obj)
+	// The NEXT stamp builds from the overlay map — k1 survives the
+	// k2 write and phantom is never resurrected.
+	heal.FirstSeenPersisted(sctx, logf.Log, nil, obj, kube.AnnoFirstSeenOLMUnhealthy, "k2", 15*time.Minute, now, patch)
+	m := olmAnnoKeys(sctx, obj)
 	if _, ok := m["k1"]; !ok {
-		t.Fatal("k2 stamp dropped the mirrored k1 key")
+		t.Fatal("k2 stamp dropped the recorded k1 key")
 	}
 	if _, ok := m["k2"]; !ok {
-		t.Fatal("landed k2 stamp not mirrored into the listed object")
+		t.Fatal("landed k2 stamp not recorded on the sweep overlay")
 	}
 	if _, ok := m["phantom"]; ok {
 		t.Fatal("phantom key resurrected by a later stamp")
 	}
 }
 
-// olmAnnoKeys parses the per-key first-seen stamp map off a listed
-// OLM object — the test-side read of what olmCRPatch mirrored.
-func olmAnnoKeys(obj *unstructured.Unstructured) map[string]string {
-	raw := obj.GetAnnotations()[kube.AnnoFirstSeenOLMUnhealthy]
+// olmAnnoKeys parses the effective per-key first-seen stamp map on obj.
+func olmAnnoKeys(ctx context.Context, obj *unstructured.Unstructured) map[string]string {
+	raw := kube.EffectiveAnno(ctx, obj, kube.AnnoFirstSeenOLMUnhealthy)
 	if raw == "" {
 		return map[string]string{}
 	}

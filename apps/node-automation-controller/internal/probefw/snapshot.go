@@ -63,13 +63,16 @@ import (
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	nodev1 "k8s.io/api/node/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -385,6 +388,13 @@ type sweepSnapshot struct {
 	clusterRoleBindings memo[[]rbacv1.ClusterRoleBinding]
 	roleBindings        memo[[]rbacv1.RoleBinding]
 	resourceQuotas      memo[[]corev1.ResourceQuota]
+	hpas                memo[[]autoscalingv2.HorizontalPodAutoscaler]
+	controllerRevisions memo[[]appsv1.ControllerRevision]
+	limitRanges         memo[[]corev1.LimitRange]
+	priorityClasses     memo[[]schedulingv1.PriorityClass]
+	runtimeClasses      memo[[]nodev1.RuntimeClass]
+	csiNodes            memo[[]storagev1.CSINode]
+	volumeAttachments   memo[[]storagev1.VolumeAttachment]
 
 	// Derived joins — memoized like the censuses: the derived error
 	// is the census's own, and each drops WITH its census (a join
@@ -522,6 +532,9 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.ingresses, &s.ingressClasses, &s.storageClasses,
 		&s.networkPolicies, &s.clusterRoleBindings, &s.roleBindings,
 		&s.resourceQuotas,
+		&s.hpas, &s.controllerRevisions, &s.limitRanges,
+		&s.priorityClasses, &s.runtimeClasses,
+		&s.csiNodes, &s.volumeAttachments,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,
 		&s.obsTarget, &s.promBackend,

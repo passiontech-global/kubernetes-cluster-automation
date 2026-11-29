@@ -244,17 +244,6 @@ func (c *admissionSecurityGuardCheck) emitExposureEvent(
 	})
 }
 
-var admissionSecSystemNamespaces = map[string]bool{
-	"kube-system":     true,
-	"kube-public":     true,
-	"kube-node-lease": true,
-	"k0s-system":      true,
-}
-
-func isAdmissionSecSystemNamespace(ns string) bool {
-	return admissionSecSystemNamespaces[ns]
-}
-
 func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 	ctx context.Context,
 	log logr.Logger,
@@ -280,7 +269,7 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 			pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if isAdmissionSecSystemNamespace(pod.Namespace) {
+		if probefw.IsCoreSystemNamespace(pod.Namespace) {
 			continue
 		}
 		if pod.Annotations["kubernetes.io/config.mirror"] != "" {

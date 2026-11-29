@@ -8,6 +8,7 @@ import (
 	"context"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -172,5 +173,69 @@ func (d *Deps) AllStorageClasses(ctx context.Context) ([]storagev1.StorageClass,
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.StorageClasses(d.CS))
+	})
+}
+
+// AllHPAs is the autoscaling/v2 HorizontalPodAutoscaler census shared across
+// scaling and posture checks. Read-only.
+func (d *Deps) AllHPAs(ctx context.Context) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
+	s := sweepSnap(ctx)
+	return s.hpas.get(func(bool) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]autoscalingv2.HorizontalPodAutoscaler, string, error) {
+				page, err := d.CS.AutoscalingV2().HorizontalPodAutoscalers(metav1.NamespaceAll).List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}
+
+// AllControllerRevisions is the apps/v1 ControllerRevision census across all
+// namespaces, shared by rollout-wedge and history-GC checks. Read-only.
+func (d *Deps) AllControllerRevisions(ctx context.Context) ([]appsv1.ControllerRevision, error) {
+	s := sweepSnap(ctx)
+	return s.controllerRevisions.get(func(bool) ([]appsv1.ControllerRevision, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			kube.ControllerRevisions(d.CS, metav1.NamespaceAll))
+	})
+}
+
+// AllCSINodes is the storage.k8s.io/v1 CSINode census across the cluster.
+// Read-only.
+func (d *Deps) AllCSINodes(ctx context.Context) ([]storagev1.CSINode, error) {
+	s := sweepSnap(ctx)
+	return s.csiNodes.get(func(bool) ([]storagev1.CSINode, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]storagev1.CSINode, string, error) {
+				page, err := d.CS.StorageV1().CSINodes().List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}
+
+// AllVolumeAttachments is the storage.k8s.io/v1 VolumeAttachment census
+// across the cluster. Read-only.
+func (d *Deps) AllVolumeAttachments(ctx context.Context) ([]storagev1.VolumeAttachment, error) {
+	s := sweepSnap(ctx)
+	return s.volumeAttachments.get(func(bool) ([]storagev1.VolumeAttachment, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			kube.VolumeAttachments(d.CS))
 	})
 }

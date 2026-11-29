@@ -150,6 +150,7 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	agentNotReady := p.ciliumAgentStreak(ctx, nodes)
 
 	var rep probefw.SweepReport
+	leasesDirty := false
 	for i := range leases {
 		lease := &leases[i]
 		if !strings.HasPrefix(lease.Name, ciliumL2LeasePrefix) {
@@ -167,7 +168,12 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 				[]string{lease.Name, holder, reason},
 				fmt.Sprintf("%s holder=%s (%s)", lease.Name, holder, reason))
 		}
-		p.deleteStaleLease(ctx, log, lease, now)
+		if p.deleteStaleLease(ctx, log, lease, now) {
+			leasesDirty = true
+		}
+	}
+	if leasesDirty {
+		p.InvalidateLeases(ctx) // lease gone — drop the census + index
 	}
 	return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
 		"cilium L2 announce leases with stale holders: ", ", ")
@@ -299,7 +305,7 @@ func (p *ciliumL2LeaseGuardCheck) ciliumAgentStreak(
 // delivered delete, mirroring heal.DeletePod's contract.
 func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	ctx context.Context, log logr.Logger, lease *coordinationv1.Lease,
-	now time.Time) {
+	now time.Time) bool {
 
 	key := probefw.SelfHealKey(CheckNameCiliumL2LeaseGuard,
 		"lease/"+lease.Name)
@@ -307,10 +313,10 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 		ciliumL2LeaseHealCool, now)
 	if unverifiable {
 		metrics.IncError(p.Name)
-		return
+		return false
 	}
 	if !proceed {
-		return
+		return false
 	}
 	err := p.CS.CoordinationV1().Leases(lease.Namespace).Delete(ctx,
 		lease.Name, kube.UIDDeleteOptions(lease.UID,
@@ -322,21 +328,22 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 		// fleet budget grant since no delete landed.
 		heal.RefundGrant(now)
 		p.Heals.Stamp(key, now)
-		p.InvalidateLeases(ctx) // lease gone — drop the census + index
+		return true
 	case apierrors.IsConflict(err):
 		// UID precondition fired — a fresh Lease replaced the stale one.
 		heal.RefundGrant(now)
-		p.InvalidateLeases(ctx)
+		return true
 	case err != nil:
 		metrics.IncError(p.Name)
 		log.Info("WARN: stale cilium L2 announce lease delete failed",
 			"lease", lease.Name, "error", err)
+		return false
 	default:
 		p.Heals.Stamp(key, now)
-		p.InvalidateLeases(ctx) // lease gone — drop the census + index
 		log.Info("HEAL: deleted stale cilium L2 announce lease — re-elect a healthy holder",
 			"lease", lease.Name,
 			"holder", derefString(lease.Spec.HolderIdentity))
+		return true
 	}
 }
 

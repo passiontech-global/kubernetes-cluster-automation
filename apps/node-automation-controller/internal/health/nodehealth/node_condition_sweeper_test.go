@@ -615,9 +615,9 @@ func TestNodeCondSweeperKeepsFreshOrUnparseableKuredAnnotation(t *testing.T) {
 				nodecond.KuredRebootInProgressAnno: tc.stamp,
 			})
 			cs := fake.NewSimpleClientset(n)
-			var dsGets int
-			cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
-				dsGets++
+			var dsLists int
+			cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+				dsLists++
 				return false, nil, nil
 			})
 			p := testProberDyn(cs, probetest.OpDyn())
@@ -625,8 +625,8 @@ func TestNodeCondSweeperKeepsFreshOrUnparseableKuredAnnotation(t *testing.T) {
 			if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
 				t.Fatalf("unexpected failure: %+v", res)
 			}
-			if dsGets != 0 {
-				t.Fatalf("kured DaemonSet fetched %d times with no candidate nodes, want 0", dsGets)
+			if dsLists != 0 {
+				t.Fatalf("kured DaemonSet listed %d times with no candidate nodes, want 0", dsLists)
 			}
 			if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues(nodeName, "kured-reboot-in-progress")) - before; delta != 0 {
 				t.Fatalf("sweeps_total delta = %v, want 0", delta)
@@ -698,9 +698,9 @@ func TestNodeCondSweeperRespectsKuredDaemonSetLockScope(t *testing.T) {
 		nodecond.KuredLockAnno: `{"nodeID":"w-locked"}`,
 	})
 	cs := fake.NewSimpleClientset(nLocked, nOther, ds)
-	var dsGets int
-	cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
-		dsGets++
+	var dsLists int
+	cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		dsLists++
 		return false, nil, nil
 	})
 	p := testProberDyn(cs, probetest.OpDyn())
@@ -709,8 +709,8 @@ func TestNodeCondSweeperRespectsKuredDaemonSetLockScope(t *testing.T) {
 	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
 		t.Fatalf("unexpected failure: %+v", res)
 	}
-	if dsGets != 1 {
-		t.Fatalf("kured DaemonSet fetched %d times, want 1", dsGets)
+	if dsLists != 1 {
+		t.Fatalf("kured DaemonSet listed %d times, want 1", dsLists)
 	}
 	if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-locked", "kured-reboot-in-progress")) - beforeLocked; delta != 0 {
 		t.Fatalf("w-locked sweeps_total delta = %v, want 0", delta)
@@ -772,7 +772,7 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 			nodecond.KuredRebootInProgressAnno: staleStamp,
 		})
 		cs := fake.NewSimpleClientset(n)
-		cs.PrependReactor("get", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewInternalError(errors.New("apiserver timeout"))
 		})
 		p := testProberDyn(cs, probetest.OpDyn())
