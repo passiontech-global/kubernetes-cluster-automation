@@ -171,4 +171,228 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 			t.Fatalf("umount action count = %v, want 1", got)
 		}
 	})
+
+	t.Run("raw_block_volumeDevices_csi_mounts_and_handles_prevent_false_positive", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmBlockSub := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "lvm.csi.io", "blockhash-sub", "globalmount")
+		gmBlockVolData := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "lvm.csi.io", "blockhash-vd", "globalmount")
+		blockSubMount := filepath.Join(e.H.Cfg.PodsDir, string(wdepstest.UIDA), "volumeDevices", "kubernetes.io~csi", "pvc-block-1")
+
+		wdepstest.WriteFile(t, filepath.Join(filepath.Dir(gmBlockVolData), "vol_data.json"),
+			`{"driverName":"lvm.csi.io","volumeHandle":"vol-block-live","specVolID":"pvc-block-2"}`)
+		wdepstest.WriteFile(t, filepath.Join(e.H.Cfg.PodsDir, string(wdepstest.UIDB), "volumeDevices", "kubernetes.io~csi", "pvc-block-2", "vol_data.json"),
+			`{"driverName":"lvm.csi.io","volumeHandle":"vol-block-live","specVolID":"pvc-block-2"}`)
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, strings.Join([]string{
+			"210 1 259:10 / " + gmBlockSub + " rw - ext4 /dev/mapper/vg-lv1 rw",
+			"211 1 259:10 / " + blockSubMount + " rw - ext4 /dev/mapper/vg-lv1 rw",
+			"212 1 259:11 / " + gmBlockVolData + " rw - ext4 /dev/mapper/vg-lv2 rw",
+		}, "\n")+"\n")
+
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "block-pod", UID: types.UID(wdepstest.UIDB)},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+				Name:         "blk",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "block-claim"}},
+			}}},
+		}
+		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{*pod}}
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(40 * time.Minute)
+		e.SDReply["umount"] = ""
+		chk.Run(context.Background(), ce)
+
+		if e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+			t.Fatal("active volumeMode: Block CSI globalmounts must not latch as stale")
+		}
+		if e.SDRan("umount") {
+			t.Fatal("umount must not run on active volumeMode: Block CSI globalmounts")
+		}
+	})
+
+	t.Run("opt_in_unmount_checks_proc_cwd_root_and_maps", func(t *testing.T) {
+		for _, kind := range []string{"cwd", "root", "maps"} {
+			t.Run(kind, func(t *testing.T) {
+				e := fixture(t)
+				e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+				kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+				gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-"+kind, "globalmount")
+				wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+					"220 1 259:20 / "+gmPath+" rw - ext4 /dev/nvme20n1 rw\n")
+
+				e.MkStatProc(t, 5151, "holder", "S", "")
+				procPIDDir := filepath.Join(e.ProcDir, "5151")
+				var targetFile string
+				switch kind {
+				case "cwd", "root":
+					targetFile = filepath.Join(procPIDDir, kind)
+					if err := os.Symlink(filepath.Join(gmPath, "subdir"), targetFile); err != nil {
+						t.Fatal(err)
+					}
+				case "maps":
+					targetFile = filepath.Join(procPIDDir, "maps")
+					wdepstest.WriteFile(t, targetFile,
+						"7f000000-7f001000 r--p 00000000 fd:01 1234 /usr/lib/libc.so.6\n"+
+							"7f002000-7f003000 rw-p 00000000 fd:01 5678 "+filepath.Join(gmPath, "mapped file.bin")+" (deleted)\n")
+				}
+
+				chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+				ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
+				chk.Run(context.Background(), ce)
+				e.Now = e.Now.Add(35 * time.Minute)
+				e.SDReply["umount"] = ""
+				chk.Run(context.Background(), ce)
+
+				if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+					t.Fatalf("%s: expected LatchCSIStaleGlobalMount", kind)
+				}
+				if e.SDRan("umount") {
+					t.Fatalf("%s: umount must not run while process holds %s reference on globalmount", kind, kind)
+				}
+
+				_ = os.Remove(targetFile)
+				chk.Run(context.Background(), ce)
+				if !e.SDRan("umount -l " + gmPath) {
+					t.Fatalf("%s: expected umount -l %s after reference released, sdcmds=%v", kind, gmPath, e.SDCmds)
+				}
+			})
+		}
+	})
+
+	t.Run("pending_pvc_or_ephemeral_pod_fail_closed_and_resolves_via_client", func(t *testing.T) {
+		t.Run("nil_client_aborts_fail_closed", func(t *testing.T) {
+			e := fixture(t)
+			e.H.Cfg.Client = nil
+			e.H.Cfg.Ctr.CSIGlobalMountUnmountEnabled = true
+			kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+			gmPath := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-pend", "globalmount")
+			wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+				"230 1 259:30 / "+gmPath+" rw - ext4 /dev/nvme30n1 rw\n")
+
+			pendPod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "creating-pod", UID: types.UID(wdepstest.UIDA)},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name:         "data",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "claim-pend"}},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+			ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{pendPod}}
+			chk.Run(context.Background(), ce)
+			e.Now = e.Now.Add(40 * time.Minute)
+			e.SDReply["umount"] = ""
+			chk.Run(context.Background(), ce)
+
+			if e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+				t.Fatal("must not latch staged globalmount while non-terminating Pending PVC pod is unresolved")
+			}
+			if e.SDRan("umount") {
+				t.Fatal("must not umount staged globalmount while Pending PVC pod is unresolved")
+			}
+			if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCSIGlobalMount, "abort")); got != 2 {
+				t.Fatalf("abort count = %v, want 2", got)
+			}
+		})
+
+		t.Run("client_resolves_ephemeral_pv_and_still_detects_unrelated_stale", func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "eph-pod-scratch"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-eph-1"},
+			}
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-eph-1"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       "ebs.csi.aws.com",
+							VolumeHandle: "vol-eph-handle",
+						},
+					},
+				},
+			}
+			e := fixture(t, pvc, pv)
+			kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+			gmPending := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-eph", "globalmount")
+			gmStale := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-old", "globalmount")
+			wdepstest.WriteFile(t, filepath.Join(filepath.Dir(gmPending), "vol_data.json"),
+				`{"driverName":"ebs.csi.aws.com","volumeHandle":"vol-eph-handle","specVolID":"pv-eph-1"}`)
+			wdepstest.WriteFile(t, filepath.Join(filepath.Dir(gmStale), "vol_data.json"),
+				`{"driverName":"ebs.csi.aws.com","volumeHandle":"vol-deleted","specVolID":"pv-deleted"}`)
+			wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, strings.Join([]string{
+				"231 1 259:31 / " + gmPending + " rw - ext4 /dev/nvme31n1 rw",
+				"232 1 259:32 / " + gmStale + " rw - ext4 /dev/nvme32n1 rw",
+			}, "\n")+"\n")
+
+			pendPod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "eph-pod", UID: types.UID(wdepstest.UIDA)},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name:         "scratch",
+					VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{}},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			// Terminating Pending pod must not shield unrelated stale mounts.
+			now := metav1.NewTime(e.Now)
+			termPod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "term-pod", UID: types.UID(wdepstest.UIDB), DeletionTimestamp: &now},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name:         "old",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "missing-claim"}},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+
+			chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+			ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{pendPod, termPod}}
+			chk.Run(context.Background(), ce)
+			e.Now = e.Now.Add(35 * time.Minute)
+			chk.Run(context.Background(), ce)
+
+			if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+				t.Fatal("expected LatchCSIStaleGlobalMount for unrelated stale volume")
+			}
+			if got := promtestutil.ToFloat64(e.H.CSIGlobalMountStaleCount); got != 1 {
+				t.Fatalf("stale count = %v, want 1 (only gmStale, not gmPending)", got)
+			}
+		})
+	})
+
+	t.Run("source_none_csi_submount_correlates_without_plugin_voldata", func(t *testing.T) {
+		e := fixture(t)
+		kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+		gmNone := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "csi-hostpath", "hash-none-1", "globalmount")
+		gmOtherNone := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "other-driver", "hash-none-2", "globalmount")
+		subCSI := filepath.Join(e.H.Cfg.PodsDir, string(wdepstest.UIDA), "volumes", "kubernetes.io~csi", "pvc-none", "mount")
+		subEmpty := filepath.Join(e.H.Cfg.PodsDir, string(wdepstest.UIDB), "volumes", "kubernetes.io~empty-dir", "tmp", "mount")
+
+		// Pod CSI dir exists with driverName="csi-hostpath" (no plugins/.../vol_data.json).
+		wdepstest.WriteFile(t, filepath.Join(e.H.Cfg.PodsDir, string(wdepstest.UIDA), "volumes", "kubernetes.io~csi", "pvc-none", "vol_data.json"),
+			`{"driverName":"csi-hostpath","volumeHandle":"vh-other","specVolID":"pvc-none"}`)
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, strings.Join([]string{
+			"240 1 0:60 / " + gmNone + " rw - fuse none rw",
+			"241 1 0:60 / " + subCSI + " rw - fuse none rw",
+			"242 1 0:61 / " + gmOtherNone + " rw - fuse none rw",
+			"243 1 0:62 / " + subEmpty + " rw - tmpfs none rw",
+		}, "\n")+"\n")
+
+		podA := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-a", UID: types.UID(wdepstest.UIDA)}}
+		podB := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-b", UID: types.UID(wdepstest.UIDB)}}
+		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{podA, podB}}
+		chk.Run(context.Background(), ce)
+		e.Now = e.Now.Add(40 * time.Minute)
+		chk.Run(context.Background(), ce)
+
+		// gmNone is correlated by subCSI (same driver csi-hostpath, source=="none"),
+		// while gmOtherNone (different driver, matched only against empty-dir or csi-hostpath) is stale.
+		if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+			t.Fatal("expected gmOtherNone to be detected as stale")
+		}
+		if got := promtestutil.ToFloat64(e.H.CSIGlobalMountStaleCount); got != 1 {
+			t.Fatalf("stale count = %v, want 1 (gmNone protected, gmOtherNone stale)", got)
+		}
+	})
 }

@@ -4,22 +4,40 @@
 package hostconfig
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
+
+// directFailRunner delegates to FakeRunner, failing direct `name` invocations
+// matching failName without failing `sh -c` scripts that embed the same text.
+type directFailRunner struct {
+	*testutil.FakeRunner
+	failName string
+}
+
+func (d *directFailRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	if name == d.failName {
+		_, _ = d.FakeRunner.Run(ctx, name, args...)
+		return "", fmt.Errorf("scripted %s failure", name)
+	}
+	return d.FakeRunner.Run(ctx, name, args...)
+}
 
 // ---------- hub-metrics-fw ----------
 
 func TestHubMetricsFWRenders(t *testing.T) {
 	vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380, 2381]\n")
-	sr := newScripted(nil, nil)
-	sr.FailOn("iptables -w 5 -C INPUT", nil)
+	sr := &directFailRunner{FakeRunner: newScripted(nil, nil), failName: "iptables"}
 	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
 	if err != nil {
@@ -27,6 +45,9 @@ func TestHubMetricsFWRenders(t *testing.T) {
 	}
 	c := loadCyc(t, r, vars, "node-a")
 	c.groupHubMetricsFW()
+	if c.errs != 0 {
+		t.Fatalf("c.errs = %d, want 0", c.errs)
+	}
 
 	di := hostRead(t, r, "/etc/systemd/system/prometheus-node-exporter.service.d/textfile.conf")
 	if !strings.Contains(di, "--collector.textfile.directory=/var/lib/node-exporter/textfile") {
@@ -336,4 +357,66 @@ func TestHubMetricsFWNoOpWhenRulesMatch(t *testing.T) {
 	if got := sr.CallsMatching("netfilter-persistent"); len(got) > 0 {
 		t.Fatalf("netfilter-persistent save ran without changes: %v", got)
 	}
+}
+
+func TestHubMetricsFWChainingAndErrorReporting(t *testing.T) {
+	t.Run("chains_commands_with_and_and_short_circuits_on_iptables_restore_failure", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-a")
+		script := c.hubMetricsScript()
+		for _, want := range []string{
+			"iptables-restore -w 5 --noflush <<'EOF' &&",
+			"|| iptables -w 5 -I INPUT 1 -p tcp --dport 9100 -j HUBMETRICS; } &&",
+			"{ command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true; }",
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("rendered script missing %q:\n%s", want, script)
+			}
+		}
+
+		// Execute the rendered script under sh with stubbed binaries to prove
+		// iptables-restore failure aborts hooks + netfilter-persistent save and exits non-zero.
+		binDir := t.TempDir()
+		logFile := filepath.Join(binDir, "invocations.log")
+		if err := os.WriteFile(filepath.Join(binDir, "iptables-restore"), []byte("#!/bin/sh\necho restore >>"+logFile+"\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "iptables"), []byte("#!/bin/sh\necho iptables >>"+logFile+"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "netfilter-persistent"), []byte("#!/bin/sh\necho save >>"+logFile+"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(context.Background(), "sh", "-c", script)
+		cmd.Env = []string{"PATH=" + binDir + ":" + os.Getenv("PATH")}
+		if runErr := cmd.Run(); runErr == nil {
+			t.Fatal("expected sh script to fail when iptables-restore exits 1")
+		}
+		ran, _ := os.ReadFile(logFile)
+		if strings.Contains(string(ran), "iptables") || strings.Contains(string(ran), "save") {
+			t.Fatalf("subsequent commands ran after iptables-restore failed:\n%s", ran)
+		}
+	})
+
+	t.Run("convergeHubMetricsFW_records_error_when_apply_script_fails", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, nil)
+		sr.FailOn("iptables-restore -w 5 --noflush", nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-a")
+		c.convergeHubMetricsFW()
+		if c.errs != 1 {
+			t.Fatalf("c.errs = %d, want 1 when sh apply script fails", c.errs)
+		}
+	})
 }

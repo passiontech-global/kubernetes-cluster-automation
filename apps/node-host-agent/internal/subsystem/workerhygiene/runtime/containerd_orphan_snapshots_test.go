@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -320,4 +321,159 @@ func TestContainerdOrphanSnapshotsThrottleCadence(t *testing.T) {
 	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
 		t.Fatalf("expected orphan detected once 15m throttle window elapsed, got count=%v", got)
 	}
+
+	// With prune disabled (default), having >=threshold orphans must STILL honor the 15m throttle
+	// on subsequent cycles (prevOrphans must not bypass !due).
+	seedSnapshotDir(t, snapRoot, "100", "second-orphan", e.Now.Add(-2*time.Hour))
+	e.Now = e.Now.Add(time.Minute)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
+		t.Fatalf("prune disabled must honor 15m throttle instead of rescanning at +1m, got count=%v", got)
+	}
+}
+
+func TestOrphanContainerdSnapshotsThrottleHonoredBelowMinBytesAndOnCooldown(t *testing.T) {
+	t.Run("below_min_bytes_honors_15m_throttle_even_with_prune_enabled", func(t *testing.T) {
+		oldMinBytes := whruntime.OrphanSnapshotMinBytes
+		whruntime.OrphanSnapshotMinBytes = 100
+		t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
+
+		e := fixture(t)
+		tmp := t.TempDir()
+		snapRoot := filepath.Join(tmp, "snapshots")
+		metaDB := filepath.Join(tmp, "metadata.db")
+		mi := filepath.Join(tmp, "mountinfo")
+		wdepstest.WriteFile(t, mi, "")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		e.H.Cfg.MountinfoFile = mi
+		seedSnapshotMetaDB(t, metaDB, map[string]uint64{})
+
+		// Seed a small (< 100B) orphan on first scan.
+		seedSnapshotDir(t, snapRoot, "50", "tiny", e.Now.Add(-2*time.Hour))
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+			t.Fatalf("small orphan count = %v, want 0", got)
+		}
+
+		// Add a large orphan 1m later: must still honor the 15m throttle because
+		// the previous scan was below OrphanSnapshotMinBytes.
+		seedSnapshotDir(t, snapRoot, "51", strings.Repeat("z", 200), e.Now.Add(-2*time.Hour))
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+			t.Fatalf("below-threshold scan must not bypass 15m throttle at +1m, got count=%v", got)
+		}
+
+		// After 15m elapses, the new scan picks up the orphans.
+		e.Now = e.Now.Add(15 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 2 {
+			t.Fatalf("expected 2 orphans after 15m throttle, got %v", got)
+		}
+	})
+
+	t.Run("prune_cooldown_honors_15m_throttle_for_leftover_orphans", func(t *testing.T) {
+		oldMinBytes := whruntime.OrphanSnapshotMinBytes
+		whruntime.OrphanSnapshotMinBytes = 5
+		t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
+
+		e := fixture(t)
+		tmp := t.TempDir()
+		snapRoot := filepath.Join(tmp, "snapshots")
+		metaDB := filepath.Join(tmp, "metadata.db")
+		mi := filepath.Join(tmp, "mountinfo")
+		wdepstest.WriteFile(t, mi, "")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		e.H.Cfg.MountinfoFile = mi
+		seedSnapshotMetaDB(t, metaDB, map[string]uint64{})
+
+		// Seed 11 orphans (cap is 10) -> 1 leftover after sweep 2 prune.
+		for i := range 11 {
+			seedSnapshotDir(t, snapRoot, strconv.Itoa(100+i), strings.Repeat("x", 10), e.Now.Add(-2*time.Hour))
+		}
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
+			t.Fatalf("expected 1 leftover orphan after capped prune, got %v", got)
+		}
+
+		// Add a new orphan 1m later while on 30m prune cooldown -> must honor 15m throttle.
+		seedSnapshotDir(t, snapRoot, "200", strings.Repeat("y", 10), e.Now.Add(-2*time.Hour))
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
+			t.Fatalf("expected cooldown to honor 15m throttle instead of rescanning at +1m, got %v", got)
+		}
+	})
+}
+
+func TestOrphanContainerdSnapshotsMaxMetaDBSizeAndTrailingUvarint(t *testing.T) {
+	t.Run("fails_closed_when_metadata_db_exceeds_max_bytes", func(t *testing.T) {
+		oldMax := whruntime.OrphanSnapshotMaxMetaDBBytes
+		whruntime.OrphanSnapshotMaxMetaDBBytes = 64
+		t.Cleanup(func() { whruntime.OrphanSnapshotMaxMetaDBBytes = oldMax })
+
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{"k8s.io/1/sha256:aaa": 20})
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when metadata.db exceeds OrphanSnapshotMaxMetaDBBytes, got %v", got)
+		}
+		if !strings.Contains(e.LogLines(t), "exceeds max") {
+			t.Fatalf("expected max size suspect log, got:\n%s", e.LogLines(t))
+		}
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir must not be deleted on fail-closed: %v", err)
+		}
+	})
+
+	t.Run("fails_closed_on_corrupt_trailing_bytes_in_uvarint_id", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+
+		db, err := bolt.Open(metaPath, 0o600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *bolt.Tx) error {
+			v1, _ := tx.CreateBucketIfNotExists([]byte("v1"))
+			snaps, _ := v1.CreateBucketIfNotExists([]byte("snapshots"))
+			sb, _ := snaps.CreateBucketIfNotExists([]byte("k8s.io/1/sha256:bad"))
+			var buf [binary.MaxVarintLen64]byte
+			n := binary.PutUvarint(buf[:], 20)
+			// Append trailing garbage byte so binary.Uvarint stops before len(idBytes).
+			corrupt := append(append([]byte{}, buf[:n]...), 0xaa)
+			return sb.Put([]byte("id"), corrupt)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when metadata.db id has trailing bytes, got %v", got)
+		}
+		if !strings.Contains(e.LogLines(t), "corrupt id") {
+			t.Fatalf("expected corrupt id suspect log, got:\n%s", e.LogLines(t))
+		}
+	})
 }

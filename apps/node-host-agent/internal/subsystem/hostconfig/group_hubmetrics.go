@@ -194,7 +194,7 @@ func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 func (p hubMetricsPlan) renderScript(applyChain, applyHooks bool) string {
 	var sb strings.Builder
 	if applyChain {
-		sb.WriteString("iptables-restore -w 5 --noflush <<'EOF'\n*filter\n:HUBMETRICS - [0:0]\n")
+		sb.WriteString("iptables-restore -w 5 --noflush <<'EOF' &&\n*filter\n:HUBMETRICS - [0:0]\n")
 		for _, rule := range p.rules {
 			if rule.src != "" {
 				fmt.Fprintf(&sb, "-A HUBMETRICS -p tcp -s %s --dport %s -j %s\n",
@@ -208,12 +208,12 @@ func (p hubMetricsPlan) renderScript(applyChain, applyHooks bool) string {
 	}
 	if applyHooks {
 		for _, mport := range p.ports {
-			fmt.Fprintf(&sb, "iptables -w 5 -C INPUT -p tcp --dport %s -j HUBMETRICS 2>/dev/null"+
-				" || iptables -w 5 -I INPUT 1 -p tcp --dport %s -j HUBMETRICS;\n", mport, mport)
+			fmt.Fprintf(&sb, "{ iptables -w 5 -C INPUT -p tcp --dport %s -j HUBMETRICS 2>/dev/null"+
+				" || iptables -w 5 -I INPUT 1 -p tcp --dport %s -j HUBMETRICS; } &&\n", mport, mport)
 		}
 	}
 	if applyChain || applyHooks {
-		sb.WriteString("command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true")
+		sb.WriteString("{ command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true; }")
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -250,7 +250,10 @@ func (c *cyc) convergeHubMetricsFW() {
 		return
 	}
 	if s := plan.renderScript(!chainMatches, !hooksMatch); s != "" {
-		_, _ = r.run(ctx, "sh", "-c", s)
+		if out, rerr := r.run(ctx, "sh", "-c", s); rerr != nil {
+			c.err("hub-metrics-fw: HUBMETRICS iptables apply failed",
+				"error", rerr, "out", strings.TrimSpace(out))
+		}
 	}
 }
 

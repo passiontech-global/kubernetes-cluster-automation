@@ -37,11 +37,12 @@ import (
 
 // Package vars so deterministic tests can exercise age/size thresholds.
 var (
-	OrphanSnapshotMinAge        = 1 * time.Hour
-	OrphanSnapshotMinBytes      = int64(64 << 20)
-	orphanSnapshotPruneCooldown = 30 * time.Minute
-	orphanSnapshotSuspectGap    = 30 * time.Minute
-	orphanSnapshotPruneCap      = 10
+	OrphanSnapshotMinAge         = 1 * time.Hour
+	OrphanSnapshotMinBytes       = int64(64 << 20)
+	OrphanSnapshotMaxMetaDBBytes = int64(256 << 20)
+	orphanSnapshotPruneCooldown  = 30 * time.Minute
+	orphanSnapshotSuspectGap     = 30 * time.Minute
+	orphanSnapshotPruneCap       = 10
 )
 
 const (
@@ -84,7 +85,11 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
 	due := c.lastScan.IsZero() || now.Sub(c.lastScan) >= orphanSnapshotScanInterval
-	if !due && len(c.prevOrphans) == 0 && !c.d.DiskUsageAboveWatermark(snapRoot) {
+	canPruneFollowup := c.d.Cfg.Disk.OrphanSnapshotPruneEnabled &&
+		len(c.prevOrphans) > 0 &&
+		c.d.State.RateOK("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) &&
+		!c.d.HoldLocalAction(ctx)
+	if !due && !canPruneFollowup && !c.d.DiskUsageAboveWatermark(snapRoot) {
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
 	}
@@ -208,7 +213,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 
 	if len(orphans) == 0 || totalBytes < OrphanSnapshotMinBytes {
 		c.lastScan = now
-		c.prevOrphans = curOrphans
+		c.prevOrphans = nil
 		c.setGauges(0, 0)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
@@ -220,7 +225,11 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			confirmed = append(confirmed, o)
 		}
 	}
-	c.prevOrphans = curOrphans
+	if c.d.Cfg.Disk.OrphanSnapshotPruneEnabled {
+		c.prevOrphans = curOrphans
+	} else {
+		c.prevOrphans = nil
+	}
 
 	c.setGauges(totalBytes, len(orphans))
 	ids := make([]string, 0, min(len(orphans), 5))
@@ -310,6 +319,17 @@ func isNumericID(name string) bool {
 // snapshot ID across all containerd namespaces (`v1` -> `snapshots` ->
 // `<key>` -> `id` uvarint). Fail-closed on any error or corruption.
 func readMetaDBSnapshotIDs(metaPath string) (ids map[string]bool, err error) {
+	pre, err := os.Stat(metaPath)
+	if err != nil {
+		return nil, err
+	}
+	if pre.IsDir() {
+		return nil, fmt.Errorf("%s is a directory", metaPath)
+	}
+	if OrphanSnapshotMaxMetaDBBytes > 0 && pre.Size() > OrphanSnapshotMaxMetaDBBytes {
+		return nil, fmt.Errorf("%s size %d exceeds max %d bytes", metaPath, pre.Size(), OrphanSnapshotMaxMetaDBBytes)
+	}
+
 	tmpFile, err := os.CreateTemp("", "nha-snap-meta-*.db")
 	if err != nil {
 		return nil, fmt.Errorf("create temp metadata copy: %w", err)
@@ -370,7 +390,7 @@ func readMetaDBSnapshotIDs(metaPath string) (ids map[string]bool, err error) {
 				return fmt.Errorf("snapshot %q missing id", k)
 			}
 			id, n := binary.Uvarint(idBytes)
-			if n <= 0 || id == 0 {
+			if n <= 0 || n != len(idBytes) || id == 0 {
 				return fmt.Errorf("snapshot %q corrupt id", k)
 			}
 			out[strconv.FormatUint(id, 10)] = true
@@ -393,6 +413,9 @@ func copyVerifiedFile(srcPath, dstPath string) error {
 	if pre.IsDir() {
 		return fmt.Errorf("%s is a directory", srcPath)
 	}
+	if OrphanSnapshotMaxMetaDBBytes > 0 && pre.Size() > OrphanSnapshotMaxMetaDBBytes {
+		return fmt.Errorf("%s size %d exceeds max %d bytes", srcPath, pre.Size(), OrphanSnapshotMaxMetaDBBytes)
+	}
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -403,9 +426,18 @@ func copyVerifiedFile(srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(dst, src); err != nil {
+	var r io.Reader = src
+	if OrphanSnapshotMaxMetaDBBytes > 0 {
+		r = io.LimitReader(src, OrphanSnapshotMaxMetaDBBytes+1)
+	}
+	written, err := io.Copy(dst, r)
+	if err != nil {
 		_ = dst.Close()
 		return err
+	}
+	if OrphanSnapshotMaxMetaDBBytes > 0 && written > OrphanSnapshotMaxMetaDBBytes {
+		_ = dst.Close()
+		return fmt.Errorf("%s copy size %d exceeds max %d bytes", srcPath, written, OrphanSnapshotMaxMetaDBBytes)
 	}
 	if err := dst.Close(); err != nil {
 		return err
