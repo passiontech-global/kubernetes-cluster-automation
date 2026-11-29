@@ -43,21 +43,35 @@ func TestRegexReplaceInvalidUTF8Pat(t *testing.T) {
 	if _, lit, isLit, _, _ := classifyRegexReplace("abc", false); !isLit || lit != "abc" {
 		t.Fatalf("classifyRegexReplace(\"abc\", false) = (%q, %v), want (\"abc\", true)", lit, isLit)
 	}
-	if _, lit, isLit, _, _ := classifyRegexReplace("\ufffd", false); !isLit || lit != "\ufffd" {
-		t.Fatalf("classifyRegexReplace(\"\\ufffd\", false) = (%q, %v), want (\"\\ufffd\", true)", lit, isLit)
+	if _, _, isLit, _, _ := classifyRegexReplace("\ufffd", false); isLit {
+		t.Fatal("classifyRegexReplace(\"\\ufffd\", false) took literal fast path, want regex path for RE2 invalid-UTF8 parity")
 	}
-	// Valid UTF-8 U+FFFD pattern IS eligible for the literal fast path,
-	// whereas !strings.ContainsRune(pat, utf8.RuneError) rejected it;
-	// invalid UTF-8 ("\xff") stays off the literal fast path and errors in regexp.Compile.
-	got, err := renderBounded(t, `{{ s | regex_replace(pat, 'X') }}`, map[string]any{
-		"s":   "a\ufffdb",
-		"pat": "\ufffd",
-	})
-	if err != nil {
-		t.Fatalf("regex_replace: %v", err)
-	}
-	if got != "aXb" {
-		t.Fatalf("regex_replace U+FFFD pat = %q, want %q", got, "aXb")
+	// Pattern containing U+FFFD must stay on the RE2 path so invalid UTF-8
+	// bytes in input s (e.g. "\xff") decode to U+FFFD and match, matching RE2
+	// and parenthesized "(\ufffd)" / anchored "^\ufffd" patterns; invalid UTF-8
+	// pattern ("\xff") stays off the literal fast path and errors in regexp.Compile.
+	for _, tc := range []struct {
+		name string
+		s    string
+		pat  string
+		want string
+	}{
+		{"valid_fffd", "a\ufffdb", "\ufffd", "aXb"},
+		{"invalid_utf8_input_matches_fffd", "a\xffb", "\ufffd", "aXb"},
+		{"invalid_utf8_input_matches_paren_fffd", "a\xffb", "(\ufffd)", "aXb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := renderBounded(t, `{{ s | regex_replace(pat, 'X') }}`, map[string]any{
+				"s":   tc.s,
+				"pat": tc.pat,
+			})
+			if err != nil {
+				t.Fatalf("regex_replace: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("regex_replace = %q, want %q", got, tc.want)
+			}
+		})
 	}
 	if _, err := renderBounded(t, `{{ 'abc' | regex_replace(pat, 'X') }}`, map[string]any{
 		"pat": "\xff",

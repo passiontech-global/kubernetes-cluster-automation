@@ -17,6 +17,9 @@ func getterFixture() *OMap {
 	m.Set("empty", "")
 	m.Set("i", int64(42))
 	m.Set("f", 2.5)
+	m.Set("f32", float32(0.1))
+	m.Set("f32big", float32(1000000))
+	m.Set("f32slice", []float32{0.1, 2.5})
 	m.Set("fint", float64(3))
 	m.Set("bt", true)
 	m.Set("bf", false)
@@ -43,6 +46,9 @@ func TestOMapStr(t *testing.T) {
 		{"s", "txt"},
 		{"i", "42"},
 		{"f", "2.5"},
+		{"f32", "0.1"},
+		{"f32big", "1000000"},
+		{"f32slice", "0.1,2.5"},
 		{"fint", "3"}, // integral floats print without a .0 tail
 		{"bt", "true"},
 		{"bf", ""},
