@@ -37,6 +37,7 @@ var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewServiceSelectorBlackholeCheck,
 	NewServiceTrafficPolicyGuardCheck,
 	NewServiceLBLifecycleGuardCheck,
+	NewServiceEndpointsHygieneGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {

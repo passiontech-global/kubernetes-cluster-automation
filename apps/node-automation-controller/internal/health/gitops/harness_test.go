@@ -29,6 +29,7 @@ var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewImagePullSecretAuditorCheck,
 	NewArgoCDAgentSpinCheck,
 	NewGitOpsMassPruneGuardCheck,
+	NewAutoscalerRunawayBreaker,
 }
 
 func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *probetest.Prober {

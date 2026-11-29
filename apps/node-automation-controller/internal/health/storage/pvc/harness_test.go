@@ -22,6 +22,7 @@ var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewPVCResizeStallGuardCheck,
 	NewPVCLifecycleGuardCheck,
 	NewVolumeSnapshotLifecycleGuardCheck,
+	NewCSIStaleVolumeInUseGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {
