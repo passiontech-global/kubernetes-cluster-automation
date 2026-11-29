@@ -25,9 +25,18 @@ func (s *Store) Counter(name string) int {
 // controllerhygiene's cycle and its feeder-side journal reads), so
 // an unlocked check-then-write can drop a concurrent increment.
 func (s *Store) Incr(name string) int {
+	return s.IncrBy(name, 1)
+}
+
+// IncrBy atomically increments counter name by delta under the store mutex
+// and persists the new value once.
+func (s *Store) IncrBy(name string, delta int) int {
+	if delta <= 0 {
+		return s.Counter(name)
+	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
-	n := s.Counter(name) + 1
+	n := s.Counter(name) + delta
 	if !s.WriteEpochFile(filepath.Join(s.Dir, name), int64(n)) {
 		return 0
 	}

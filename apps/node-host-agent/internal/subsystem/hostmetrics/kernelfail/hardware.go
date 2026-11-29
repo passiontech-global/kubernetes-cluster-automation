@@ -103,7 +103,7 @@ func (r *Runner) hwNoteAcute(class, detail string) {
 	}
 	detail = strings.ToValidUTF8(detail, "")
 	r.hw.acute[class] = hwAcute{at: r.deps.Clock.Now(), detail: detail}
-	r.saveHwEvidence()
+	r.persistHwEvidence()
 }
 
 // noteHardwareCorrupt handles the hwCorruptRe family — uncorrected
@@ -130,8 +130,16 @@ func (r *Runner) notePCIeNVMeReset(msg string) {
 			}
 		}
 		r.hw.nvmeResets = append(kept, now)
-		r.saveHwEvidence()
+		r.persistHwEvidence()
 	}
+}
+
+func (r *Runner) persistHwEvidence() {
+	if r.kscan.batch != nil {
+		r.kscan.batch.hwDirty = true
+		return
+	}
+	r.saveHwEvidence()
 }
 
 // noteGPUXid handles gpuFatalXidRe — a fatal NVIDIA Xid idles

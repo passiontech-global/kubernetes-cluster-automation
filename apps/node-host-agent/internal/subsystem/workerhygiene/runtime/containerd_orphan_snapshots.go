@@ -44,7 +44,10 @@ var (
 	orphanSnapshotPruneCap      = 10
 )
 
-const metaDBCopyAttempts = 3 // initial copy + up to 2 retries on mid-copy change
+const (
+	metaDBCopyAttempts         = 3 // initial copy + up to 2 retries on mid-copy change
+	orphanSnapshotScanInterval = 15 * time.Minute
+)
 
 // OrphanContainerdSnapshotsCheck detects (and optionally prunes when enabled)
 // orphaned containerd overlayfs snapshot directories on disk.
@@ -54,6 +57,7 @@ type OrphanContainerdSnapshotsCheck struct {
 	// (tests); empty defaults to filepath.Join(filepath.Dir(snapRoot), "metadata.db").
 	MetaDBPath  string
 	prevOrphans map[string]bool
+	lastScan    time.Time
 }
 
 // NewOrphanContainerdSnapshots builds the Wave-7 orphan snapshot leak detector.
@@ -77,11 +81,18 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	if c.d.Gated(e, wdeps.CheckOrphanContainerdSnapshots) {
 		return
 	}
+	now := c.d.Cfg.Seams.Host.Clock.Now()
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
+	due := c.lastScan.IsZero() || now.Sub(c.lastScan) >= orphanSnapshotScanInterval
+	if !due && len(c.prevOrphans) == 0 && !c.d.DiskUsageAboveWatermark(snapRoot) {
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
+		return
+	}
 	entries, err := os.ReadDir(snapRoot)
 	if err != nil {
 		c.prevOrphans = nil
 		if os.IsNotExist(err) {
+			c.lastScan = now
 			c.setGauges(0, 0)
 			c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 			return
@@ -101,6 +112,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		}
 	}
 	if len(numericDirs) == 0 {
+		c.lastScan = now
 		c.prevOrphans = nil
 		c.setGauges(0, 0)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
@@ -154,7 +166,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			}
 		}
 	}
-	if leases, lerr := c.d.Cfg.Seams.Ctr.Leases(ctx); lerr == nil {
+	if leases, lerr := c.d.CycleLeases(ctx, e); lerr == nil {
 		for _, l := range leases {
 			if l.ID != "" {
 				ctrKnown[l.ID] = true
@@ -162,7 +174,6 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		}
 	}
 
-	now := c.d.Cfg.Seams.Host.Clock.Now()
 	var orphans []orphanSnapCandidate
 	var totalBytes int64
 	for _, de := range numericDirs {
@@ -196,6 +207,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	}
 
 	if len(orphans) == 0 || totalBytes < OrphanSnapshotMinBytes {
+		c.lastScan = now
 		c.prevOrphans = curOrphans
 		c.setGauges(0, 0)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
@@ -235,6 +247,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			}
 		}
 	}
+	c.lastScan = now
 	c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 }
 

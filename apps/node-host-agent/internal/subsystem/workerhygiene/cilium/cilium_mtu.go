@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
@@ -70,10 +71,11 @@ func (c *CiliumMTUCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCiliumMTU) {
 		return
 	}
-	if _, err := os.ReadDir(c.d.Cfg.SysClassNet); err != nil && !os.IsNotExist(err) {
+	entries, dirErr := os.ReadDir(c.d.Cfg.SysClassNet)
+	if dirErr != nil && !os.IsNotExist(dirErr) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: cilium-mtu read %s failed: %v — inconclusive, keeping state",
-			c.d.Cfg.SysClassNet, err))
+			c.d.Cfg.SysClassNet, dirErr))
 		c.d.CycleResult(wdeps.CheckCiliumMTU, "abort")
 		return
 	}
@@ -134,27 +136,27 @@ func (c *CiliumMTUCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	// keeps its stale MTU on its host-side veth even when every
 	// cilium_* datapath iface is aligned — the same FRAG_NEEDED
 	// blackhole, so the pod veth MAX votes on the same latch.
-	lxcMax, lxcOK := procfs.MaxPodLxcMTU(c.d.Cfg.SysClassNet)
-	if entries, err := os.ReadDir(c.d.Cfg.SysClassNet); err != nil {
-		if !os.IsNotExist(err) {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: cilium-mtu read %s failed: %v — inconclusive, keeping state",
-				c.d.Cfg.SysClassNet, err))
-			c.d.CycleResult(wdeps.CheckCiliumMTU, "abort")
-			return
+	var lxcMax int64
+	var lxcOK bool
+	for _, ent := range entries {
+		if !isPodLxcIface(ent.Name()) {
+			continue
 		}
-	} else {
-		for _, ent := range entries {
-			if !isPodLxcIface(ent.Name()) {
-				continue
-			}
-			lxcMTU := filepath.Join(c.d.Cfg.SysClassNet, ent.Name(), "mtu")
-			if err := mtuReadInconclusive(lxcMTU); err != nil {
+		lxcMTU := filepath.Join(c.d.Cfg.SysClassNet, ent.Name(), "mtu")
+		raw, rerr := os.ReadFile(lxcMTU)
+		if rerr != nil {
+			if !os.IsNotExist(rerr) {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: cilium-mtu read %s failed: %v — inconclusive, keeping state",
-					lxcMTU, err))
+					lxcMTU, rerr))
 				c.d.CycleResult(wdeps.CheckCiliumMTU, "abort")
 				return
+			}
+			continue
+		}
+		if v, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil && v > 0 {
+			if !lxcOK || v > lxcMax {
+				lxcMax, lxcOK = v, true
 			}
 		}
 	}

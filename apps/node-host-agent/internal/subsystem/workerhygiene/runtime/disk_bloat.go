@@ -504,10 +504,7 @@ func (c *DiskBloatCheck) pickEvictVictim(
 ) (victim *corev1.Pod, victimBytes, victimDelta int64, preEvict bool) {
 	eligible := func(p *corev1.Pod, total int64) bool {
 		return total > c.d.Cfg.Disk.BloatPodThresholdBytes &&
-			p != nil &&
-			p.DeletionTimestamp == nil &&
-			!wdeps.EvictProtectedNamespaces[p.Namespace] &&
-			!wdeps.IsEvictProtectedPod(p)
+			wdeps.CanEvictPod(p, wdeps.EvictPolicy{})
 	}
 	if used > c.d.Cfg.Disk.BloatCriticalWatermark {
 		for uid, total := range podTotals {

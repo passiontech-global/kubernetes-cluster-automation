@@ -137,7 +137,7 @@ func (c *KernelNetShimCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	var nonK8sRSS int64
 	shimInconclusive := false
 	for _, pid := range pids {
-		isShim, readErr := isContainerdShimChecked(d, e, pid)
+		ns, task, isShim, readErr := inspectContainerdShim(d, e, pid)
 		if readErr {
 			shimInconclusive = true
 			continue
@@ -153,7 +153,6 @@ func (c *KernelNetShimCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		if !rssOK {
 			continue
 		}
-		ns, task := shimTaskMeta(d, pid)
 		if ns != "" && ns != k8sContainerdNamespace {
 			nonK8sCount++
 			if nonK8sPID == 0 || rss > nonK8sRSS {
@@ -317,77 +316,91 @@ func shimFileReadNonENOENT(path string) bool {
 }
 
 func isContainerdShimChecked(d *wdeps.Deps, e *wdeps.CycleEnv, pid int) (isShim, readErr bool) {
-	var comm string
-	var state string
-	known := false
+	_, _, isShim, readErr = inspectContainerdShim(d, e, pid)
+	return isShim, readErr
+}
+
+// inspectContainerdShim checks whether pid is a containerd-shim-runc-v2
+// process and extracts its (-namespace, -id) metadata in a single Stat +
+// Cmdline pass (avoiding redundant /proc/<pid>/{stat,cmdline} reads).
+func inspectContainerdShim(d *wdeps.Deps, e *wdeps.CycleEnv, pid int) (ns, task string, isShim, readErr bool) {
+	// Fast skip via StatsOnce only when comm is known and NOT a shim.
+	// Never trust a cached state ("S") from StatsOnce: live /proc/<pid>/stat
+	// must be checked before reading cmdline so D/Z/X transitions never block.
 	if e != nil && e.StatsOnce != nil {
 		if st, ok := e.StatsOnce()[pid]; ok && st.HasComm {
-			comm, known = st.Comm, true
-			if len(st.Fields) > 0 {
-				state = st.Fields[0]
+			if st.Comm != "containerd-shim" && st.Comm != "containerd-shim-runc-v2" {
+				return "", "", false, false
 			}
-		}
-	} else if st, ok := d.Proc.Stat(pid); ok && st.HasComm {
-		comm, known = st.Comm, true
-		if len(st.Fields) > 0 {
-			state = st.Fields[0]
 		}
 	}
-	if !known {
-		if st, ok := d.Proc.Stat(pid); ok {
-			if len(st.Fields) > 0 {
-				state = st.Fields[0]
-			}
-			if st.HasComm {
-				comm, known = st.Comm, true
-			}
+	var comm, state string
+	known, hasState := false, false
+	if st, ok := d.Proc.Stat(pid); ok {
+		if len(st.Fields) > 0 {
+			state, hasState = st.Fields[0], true
+		}
+		if st.HasComm {
+			comm, known = st.Comm, true
 		}
 	}
 	if !known {
 		if shimFileReadNonENOENT(d.Proc.File(pid, "stat")) {
-			return false, true
+			return "", "", false, true
 		}
 		data, err := os.ReadFile(d.Proc.File(pid, "comm"))
 		if err != nil {
-			return false, !os.IsNotExist(err)
+			return "", "", false, !os.IsNotExist(err)
 		}
 		comm = strings.TrimSpace(string(data))
 	}
 	if comm != "containerd-shim" && comm != "containerd-shim-runc-v2" {
-		return false, false
+		return "", "", false, false
 	}
-	if st, ok := d.Proc.Stat(pid); ok {
-		if len(st.Fields) > 0 {
-			state = st.Fields[0]
-		}
-	} else if shimFileReadNonENOENT(d.Proc.File(pid, "stat")) {
-		return false, true
+	if !hasState && shimFileReadNonENOENT(d.Proc.File(pid, "stat")) {
+		return "", "", false, true
 	}
 	if state == "D" || state == "Z" {
 		// D/Z-state cmdline is mm-backed and would hang on mmap_lock.
-		return true, false
+		return "", "unknown", true, false
 	}
 	if state == "X" || state == "x" {
-		return false, false
+		return "", "", false, false
 	}
 	args := d.Proc.Cmdline(pid)
 	if len(args) > 0 && args[0] != "" {
-		return filepath.Base(args[0]) == "containerd-shim-runc-v2", false
+		if filepath.Base(args[0]) != "containerd-shim-runc-v2" {
+			return "", "", false, false
+		}
+		ns, task = parseShimArgs(args)
+		return ns, task, true, false
 	}
 	if st, ok := d.Proc.Stat(pid); ok && len(st.Fields) > 0 {
 		if st.Fields[0] == "D" || st.Fields[0] == "Z" {
-			return true, false
+			return "", "unknown", true, false
 		}
 		if st.Fields[0] == "X" || st.Fields[0] == "x" {
-			return false, false
+			return "", "", false, false
 		}
 	} else if shimFileReadNonENOENT(d.Proc.File(pid, "stat")) {
-		return false, true
+		return "", "", false, true
 	}
 	if shimFileReadNonENOENT(d.Proc.File(pid, "cmdline")) {
-		return false, true
+		return "", "", false, true
 	}
-	return true, false
+	return "", "unknown", true, false
+}
+
+func parseShimArgs(args []string) (ns, task string) {
+	task = "unknown"
+	for i, a := range args {
+		if a == "-namespace" && i+1 < len(args) {
+			ns = args[i+1]
+		} else if a == "-id" && i+1 < len(args) {
+			task = args[i+1]
+		}
+	}
+	return ns, task
 }
 
 // shimRSSBytes reads VmRSS out of /proc/<pid>/status — bytes; ok=false

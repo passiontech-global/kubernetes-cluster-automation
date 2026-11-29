@@ -281,3 +281,43 @@ func TestOrphanContainerdSnapshotsTwoSweepConfirmAndMaintenanceHold(t *testing.T
 		}
 	})
 }
+
+func TestContainerdOrphanSnapshotsThrottleCadence(t *testing.T) {
+	oldMinBytes := whruntime.OrphanSnapshotMinBytes
+	whruntime.OrphanSnapshotMinBytes = 5
+	t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
+
+	e := fixture(t)
+	tmp := t.TempDir()
+	snapRoot := filepath.Join(tmp, "snapshots")
+	metaDB := filepath.Join(tmp, "metadata.db")
+	mi := filepath.Join(tmp, "mountinfo")
+	wdepstest.WriteFile(t, mi, "")
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+	e.H.Cfg.MountinfoFile = mi
+
+	seedSnapshotMetaDB(t, metaDB, map[string]uint64{"k8s.io/sha256:aaa": 1})
+	seedSnapshotDir(t, snapRoot, "1", "live", e.Now.Add(-2*time.Hour))
+
+	chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+	// First scan runs and sees 0 orphans.
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+		t.Fatalf("clean first sweep orphan count = %v, want 0", got)
+	}
+
+	// Add an old orphan directory 1m later: throttled until 15m cadence elapses.
+	seedSnapshotDir(t, snapRoot, "99", "orphan-data", e.Now.Add(-2*time.Hour))
+	e.Now = e.Now.Add(time.Minute)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+		t.Fatalf("scan within 15m throttle window should be skipped, got count=%v", got)
+	}
+
+	// Advance past 15m -> scan runs and detects the orphan.
+	e.Now = e.Now.Add(15 * time.Minute)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
+		t.Fatalf("expected orphan detected once 15m throttle window elapsed, got count=%v", got)
+	}
+}

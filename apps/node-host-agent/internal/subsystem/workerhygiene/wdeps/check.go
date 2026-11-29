@@ -145,6 +145,10 @@ type CycleEnv struct {
 	// cilium-wg-peers share one socket probe. Nil in hand-built envs →
 	// Deps.CiliumHealthz falls back to an uncached UnixGet.
 	CiliumHealthzOnce func(context.Context) ([]byte, error)
+	// LeasesOnce memoizes `k0s ctr -n k8s.io leases ls` per cycle so
+	// ctr-ingest-gc and containerd-orphan-snapshots share one exec.
+	// Nil in hand-built envs → Deps.CycleLeases falls back to Ctr.Leases.
+	LeasesOnce func(context.Context) ([]CtrLease, error)
 	// WalkOnce memoizes WalkBytes per cycle — the disk-bloat scan
 	// and the writable-layer scan walk the same snapshot/pod-volume
 	// dirs in one cycle; the cache makes the IO-bounded walk run at
@@ -169,6 +173,76 @@ type CycleEnv struct {
 	mountEntries []MountEntry
 	mountLines   int
 	mountParsed  bool
+
+	leases     []CtrLease
+	leasesErr  error
+	leasesDone bool
+
+	// MemoPodCgroup enables per-cycle caching in MemoPodSliceDirs and
+	// MemoPodCgroupMem (set by Hygiene.Cycle; false in hand-built test
+	// CycleEnvs that reuse one struct across multiple simulated cycles).
+	MemoPodCgroup bool
+	podSliceDirs  map[string]podSliceDirResult
+	podCgroupMem  map[string]PodCgroupMemSample
+}
+
+type podSliceDirResult struct {
+	dirs []string
+	err  error
+}
+
+// PodCgroupMemSample holds one pod slice dir's per-cycle memory.pressure
+// and memory.events scan shared between CgroupThrottleCheck and
+// CgroupMemoryHighThrottleCheck.
+type PodCgroupMemSample struct {
+	PSI        procfs.PSIMemoryStats
+	PSIOK      bool
+	High       int64
+	HasHigh    bool
+	Max        int64
+	HasMax     bool
+	OOMKill    int64
+	HasOOMKill bool
+	EventsOK   bool
+	EventsErr  error
+}
+
+// MemoPodSliceDirs returns cached pod slice dirs under kubepods if already
+// scanned this cycle (when e.MemoPodCgroup is true), otherwise invokes scan.
+func (e *CycleEnv) MemoPodSliceDirs(kubepods string, scan func(string) ([]string, error)) ([]string, error) {
+	if e == nil || !e.MemoPodCgroup {
+		return scan(kubepods)
+	}
+	if e.podSliceDirs != nil {
+		if r, ok := e.podSliceDirs[kubepods]; ok {
+			return r.dirs, r.err
+		}
+	}
+	dirs, err := scan(kubepods)
+	if e.podSliceDirs == nil {
+		e.podSliceDirs = map[string]podSliceDirResult{}
+	}
+	e.podSliceDirs[kubepods] = podSliceDirResult{dirs: dirs, err: err}
+	return dirs, err
+}
+
+// MemoPodCgroupMem returns cached memory.pressure + memory.events reads
+// for a pod slice dir (when e.MemoPodCgroup is true), scanning at most once per cycle.
+func (e *CycleEnv) MemoPodCgroupMem(dir string, scan func(string) PodCgroupMemSample) PodCgroupMemSample {
+	if e == nil || !e.MemoPodCgroup {
+		return scan(dir)
+	}
+	if e.podCgroupMem != nil {
+		if s, ok := e.podCgroupMem[dir]; ok {
+			return s
+		}
+	}
+	s := scan(dir)
+	if e.podCgroupMem == nil {
+		e.podCgroupMem = map[string]PodCgroupMemSample{}
+	}
+	e.podCgroupMem[dir] = s
+	return s
 }
 
 // MountEntry is one pre-parsed line from /proc/1/mountinfo shared across

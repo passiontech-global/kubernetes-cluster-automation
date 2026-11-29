@@ -203,6 +203,8 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	seen := map[string]bool{}
 	aborted := false
 	reaped := 0
+	var freshLive map[uint64]bool
+	var freshFetched, freshOK bool
 	for _, name := range names {
 		seen[name] = true
 		path := filepath.Join(c.d.Cfg.Net.NetnsDir, name)
@@ -273,18 +275,21 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				continue
 			}
 		}
-		// Fresh liveness sweep immediately before the delete:
-		// `live` is the cycle-start snapshot — a process (or a
-		// just-issued CNI ADD) that joined this netns since then
-		// is invisible to it. Re-stat every /proc/*/ns/net NOW so
-		// the umount+rm can never race a fresh bind. Fail closed if
+		// Fresh liveness sweep lazily once per cycle immediately before
+		// the first delete: `live` is the cycle-start snapshot — a
+		// process (or just-issued CNI ADD) that joined this netns since
+		// then is invisible to it. Re-stat /proc/*/ns/net once and
+		// re-stat each candidate path before umount+rm. Fail closed if
 		// the fresh /proc read fails.
-		fresh, err := c.d.Proc.PIDs()
-		if err != nil {
-			aborted = true
-			continue
+		if !freshFetched {
+			freshFetched = true
+			fresh, err := c.d.Proc.PIDs()
+			if err != nil {
+				freshOK = false
+			} else {
+				freshLive, freshOK = liveNetnsInodesChecked(c.d, fresh)
+			}
 		}
-		freshLive, freshOK := liveNetnsInodesChecked(c.d, fresh)
 		ino3, ok3, nonENOENT3 := netnsInodeChecked(path)
 		if !freshOK || nonENOENT3 {
 			aborted = true

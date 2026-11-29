@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
@@ -383,14 +381,11 @@ func (c *InotifyPressureCheck) maybeEvictRunaway(ctx context.Context,
 		// terminating/gone pod's stragglers; nothing safe to delete.
 		return
 	}
-	if pod.DeletionTimestamp != nil ||
-		wdeps.IsEvictProtectedPod(pod) ||
-		wdeps.PodHasPVC(pod) ||
-		wdeps.IsMirrorPod(pod) ||
-		metav1.GetControllerOf(pod) == nil ||
-		wdeps.EvictProtectedNamespaces[pod.Namespace] ||
-		wdeps.EvictCriticalPriorityClasses[pod.Spec.PriorityClassName] ||
-		wdeps.CarriesDBQuorumLabel(pod) {
+	if !wdeps.CanEvictPod(pod, wdeps.EvictPolicy{
+		RequireController: true,
+		RejectMirror:      true,
+		RejectPVC:         true,
+	}) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: inotify-pressure-hygiene pod %s/%s uid=%s protected by eviction rails - skip",
 			pod.Namespace, pod.Name, best.uid))

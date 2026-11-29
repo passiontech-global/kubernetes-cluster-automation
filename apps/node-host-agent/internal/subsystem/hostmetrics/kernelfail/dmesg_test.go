@@ -211,3 +211,50 @@ func TestDefaultKmsgDevicePaths(t *testing.T) {
 		t.Fatalf("hostRoot=%v", got)
 	}
 }
+
+func TestDrainDmesgCoalescesMarkerWrites(t *testing.T) {
+	f := kfixture(t)
+	lines := []string{"boot anchor"}
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) > 1 && argv[1] == "-T" {
+			return "", errors.New("no -T support")
+		}
+		return strings.Join(lines, "\n"), nil
+	}
+	// Prime dmesgRaw cursor at anchor.
+	f.r.drainDmesg(context.Background(), &f.r.kscan)
+
+	lines = append(lines,
+		"Out of memory: Killed process 101 (kubelet) total-vm:100kB",
+		"Out of memory: Killed process 102 (haproxy) total-vm:200kB",
+		"EXT4-fs error (device sda1): ext4_find_entry",
+		"EXT4-fs error (device sdb1): ext4_lookup",
+		"EDAC MC0: 1 UE memory read error",
+		"PCIe Bus Error: severity=Uncorrectable (Fatal), type=Transaction Layer",
+	)
+	f.r.drainDmesg(context.Background(), &f.r.kscan)
+
+	if f.r.kscan.batch != nil {
+		t.Fatal("expected kmsg batch to be cleared after drainDmesg")
+	}
+	if got := f.r.deps.Store.Counter(kmsgOOMCountFile); got != 2 {
+		t.Fatalf("oom counter = %d, want 2", got)
+	}
+	victim, err := os.ReadFile(f.r.statePath(kmsgOOMVictimFile))
+	if err != nil || !strings.HasSuffix(string(victim), " haproxy\n") {
+		t.Fatalf("victim=%q err=%v want latest haproxy", victim, err)
+	}
+	fsErr, err := os.ReadFile(f.r.statePath(kmsgFsErrorFile))
+	if err != nil || !strings.Contains(string(fsErr), "sdb1") {
+		t.Fatalf("fsError=%q err=%v want latest sdb1", fsErr, err)
+	}
+	if _, ok := f.r.hw.acute["hw"]; !ok {
+		t.Fatal("expected hw acute entry recorded")
+	}
+	if _, ok := f.r.hw.acute["pcie"]; !ok {
+		t.Fatal("expected pcie acute entry recorded")
+	}
+	if _, err := os.Stat(f.r.statePath(hwEvidenceFile)); err != nil {
+		t.Fatalf("expected persisted hw evidence file: %v", err)
+	}
+}

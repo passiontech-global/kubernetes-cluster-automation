@@ -470,6 +470,17 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 		})
 		return ciliumHealthzBody, ciliumHealthzErr
 	}
+	var (
+		leasesOnceGuard sync.Once
+		leasesList      []wdeps.CtrLease
+		leasesErr       error
+	)
+	leasesOnce := func(c context.Context) ([]wdeps.CtrLease, error) {
+		leasesOnceGuard.Do(func() {
+			leasesList, leasesErr = h.Cfg.Seams.Ctr.Leases(c)
+		})
+		return leasesList, leasesErr
+	}
 	*h.envCell = wdeps.CycleEnv{
 		Pods:              pods,
 		APIOK:             apiOK,
@@ -483,6 +494,8 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 		StatsOnce:         statsOnce,
 		MountinfoOnce:     mountinfoOnce,
 		CiliumHealthzOnce: ciliumHealthzOnce,
+		LeasesOnce:        leasesOnce,
+		MemoPodCgroup:     true,
 	}
 	subframe.Dispatch(ctx, sigOn, h.Cycles, h.groups)
 	// node_agent_* gauges — one textfile per cycle carrying the

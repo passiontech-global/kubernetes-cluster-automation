@@ -102,22 +102,17 @@ type CgroupThrottleCheck struct {
 // Name returns the check label / WD_SIG key.
 func (c *CgroupThrottleCheck) Name() string { return wdeps.CheckCgroupThrottle }
 
-type podMemoryEvents struct {
-	high    int64
-	max     int64
-	hasHigh bool
-	hasMax  bool
-}
-
-// readPodMemoryEvents parses "high <n>" and "max <n>" out of a pod
-// cgroup's memory.events in a single read (first occurrence of each
-// key wins). ok=true when at least one of high or max is present.
-func readPodMemoryEvents(path string) (podMemoryEvents, bool) {
-	data, err := os.ReadFile(path)
+// scanPodCgroupMem reads memory.pressure and memory.events for one pod cgroup
+// directory in a single pass so CgroupThrottleCheck and
+// CgroupMemoryHighThrottleCheck share the per-cycle sample via CycleEnv.
+func scanPodCgroupMem(dir string) wdeps.PodCgroupMemSample {
+	var samp wdeps.PodCgroupMemSample
+	samp.PSI, samp.PSIOK = procfs.ParsePSIMemory(filepath.Join(dir, "memory.pressure"))
+	data, err := os.ReadFile(filepath.Join(dir, "memory.events"))
 	if err != nil {
-		return podMemoryEvents{}, false
+		samp.EventsErr = err
+		return samp
 	}
-	var ev podMemoryEvents
 	for line := range strings.SplitSeq(string(data), "\n") {
 		f := strings.Fields(line)
 		if len(f) != 2 {
@@ -129,16 +124,21 @@ func readPodMemoryEvents(path string) (podMemoryEvents, bool) {
 		}
 		switch f[0] {
 		case "high":
-			if !ev.hasHigh {
-				ev.high, ev.hasHigh = v, true
+			if !samp.HasHigh {
+				samp.High, samp.HasHigh = v, true
 			}
 		case "max":
-			if !ev.hasMax {
-				ev.max, ev.hasMax = v, true
+			if !samp.HasMax {
+				samp.Max, samp.HasMax = v, true
+			}
+		case "oom_kill":
+			if !samp.HasOOMKill {
+				samp.OOMKill, samp.HasOOMKill = v, true
 			}
 		}
 	}
-	return ev, ev.hasHigh || ev.hasMax
+	samp.EventsOK = samp.HasHigh || samp.HasMax
+	return samp
 }
 
 // cgroupEventsValue parses "key <n>" out of a cgroup events file
@@ -301,7 +301,7 @@ func (c *CgroupThrottleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.cpuEvented == nil {
 		c.cpuEvented = map[string]bool{}
 	}
-	dirs, err := podSliceDirsChecked(kubepods)
+	dirs, err := e.MemoPodSliceDirs(kubepods, podSliceDirsChecked)
 	if err != nil {
 		clearPodSliceCache(c.d)
 		c.d.State.AppendLog(fmt.Sprintf(
@@ -331,20 +331,21 @@ func (c *CgroupThrottleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		seen[dir] = true
 		// --- memory.high / memory.max throttle half ---
-		psi, psiOK := procfs.ParsePSIMemory(filepath.Join(dir, "memory.pressure"))
-		memEv, eventsOK := readPodMemoryEvents(filepath.Join(dir, "memory.events"))
+		samp := e.MemoPodCgroupMem(dir, scanPodCgroupMem)
+		psi, psiOK := samp.PSI, samp.PSIOK
+		eventsOK := samp.EventsOK
 		var highDelta, maxDelta int64
-		if memEv.hasHigh {
-			if prev, ok := c.prevHigh[dir]; ok && memEv.high >= prev {
-				highDelta = memEv.high - prev
+		if samp.HasHigh {
+			if prev, ok := c.prevHigh[dir]; ok && samp.High >= prev {
+				highDelta = samp.High - prev
 			}
-			c.prevHigh[dir] = memEv.high
+			c.prevHigh[dir] = samp.High
 		}
-		if memEv.hasMax {
-			if prev, ok := c.prevMax[dir]; ok && memEv.max >= prev {
-				maxDelta = memEv.max - prev
+		if samp.HasMax {
+			if prev, ok := c.prevMax[dir]; ok && samp.Max >= prev {
+				maxDelta = samp.Max - prev
 			}
-			c.prevMax[dir] = memEv.max
+			c.prevMax[dir] = samp.Max
 		}
 		if psiOK && eventsOK {
 			if nodeThrashing {

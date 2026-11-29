@@ -295,3 +295,39 @@ func IsEvictProtectedPod(p *corev1.Pod) bool {
 		CarriesDBQuorumLabel(p) ||
 		OwnedByStatefulSet(p)
 }
+
+// EvictPolicy configures optional per-check guards on CanEvictPod.
+// The base rails (non-nil, non-terminating, non-protected namespace,
+// non-critical PriorityClass, non-DB/quorum labels) always apply.
+type EvictPolicy struct {
+	AllowStatefulOwner bool // psi-memory-thrash fallback tier allows StatefulSet/CRD-stateful owners
+	RequireController  bool // require owner controller reference (ephemeral-ports, inotify)
+	RejectMirror       bool // skip kubelet static mirror pods (ephemeral-ports, inotify)
+	RejectPVC          bool // skip pods mounting PVCs or generic ephemeral volumes (ephemeral-ports, inotify)
+}
+
+// CanEvictPod reports whether p clears the shared eviction-protection
+// rails plus the caller's EvictPolicy.
+func CanEvictPod(p *corev1.Pod, pol EvictPolicy) bool {
+	if p == nil || p.DeletionTimestamp != nil {
+		return false
+	}
+	if EvictProtectedNamespaces[p.Namespace] ||
+		EvictCriticalPriorityClasses[p.Spec.PriorityClassName] ||
+		CarriesDBQuorumLabel(p) {
+		return false
+	}
+	if !pol.AllowStatefulOwner && OwnedByStatefulSet(p) {
+		return false
+	}
+	if pol.RejectPVC && PodHasPVC(p) {
+		return false
+	}
+	if pol.RejectMirror && IsMirrorPod(p) {
+		return false
+	}
+	if pol.RequireController && metav1.GetControllerOf(p) == nil {
+		return false
+	}
+	return true
+}

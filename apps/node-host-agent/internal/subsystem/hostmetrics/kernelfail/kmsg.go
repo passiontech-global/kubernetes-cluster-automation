@@ -40,8 +40,42 @@ const (
 // release the session — the old sync.Map leaked both the entry and
 // the /dev/kmsg fd for the process lifetime.
 type kernelScanState struct {
-	sess       *kmsgSession // nil until the session is (re)built
-	oomPending *oomKillCtx  // constraint line awaiting its kill line
+	sess       *kmsgSession    // nil until the session is (re)built
+	oomPending *oomKillCtx     // constraint line awaiting its kill line
+	batch      *kmsgWriteBatch // non-nil while draining kmsg/dmesg to coalesce disk writes
+}
+
+// kmsgWriteBatch buffers persistent marker/evidence writes across a single
+// drainKmsg / drainDmesg pass so storms flush at most once per marker/evidence file.
+type kmsgWriteBatch struct {
+	hwDirty   bool
+	oomCount  int
+	oomVictim string
+	fsError   string
+}
+
+func (r *Runner) beginKmsgBatch(st *kernelScanState) {
+	if st != nil {
+		st.batch = &kmsgWriteBatch{}
+	}
+}
+
+func (r *Runner) endKmsgBatch(st *kernelScanState) {
+	if st == nil || st.batch == nil {
+		return
+	}
+	b := st.batch
+	st.batch = nil
+	if b.hwDirty {
+		r.saveHwEvidence()
+	}
+	if b.oomCount > 0 {
+		r.deps.Store.IncrBy(kmsgOOMCountFile, b.oomCount)
+		r.writeKmsgVictimMarker(b.oomVictim)
+	}
+	if b.fsError != "" {
+		r.writeKmsgFsErrorMarker(b.fsError)
+	}
 }
 
 // kmsgSession is the consumer half of the /dev/kmsg tail: the
@@ -152,12 +186,14 @@ func (r *Runner) drainKmsg(st *kernelScanState) bool {
 		}
 		return true
 	}
+	r.beginKmsgBatch(st)
 	for _, rec := range recs {
 		if resume && (!rec.Parsed || rec.Seq <= minSeq) {
 			continue
 		}
 		r.classifyKernelLine(rec.Msg, st)
 	}
+	r.endKmsgBatch(st)
 	// Advance the persisted position past everything consumed —
 	// including records skipped by the resume filter. Write ONLY on
 	// real progress (maxSeq > sess.seq): an idle tick used to take

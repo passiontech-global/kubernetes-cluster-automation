@@ -346,6 +346,19 @@ func (d *Deps) CycleTasks(e *CycleEnv) (map[string][]CtrTask, bool) {
 	return d.BuildTaskMap()
 }
 
+// CycleLeases returns the cycle's containerd leases via e.LeasesOnce
+// (memoized on e) when wired, falling back to d.Cfg.Seams.Ctr.Leases(ctx).
+func (d *Deps) CycleLeases(ctx context.Context, e *CycleEnv) ([]CtrLease, error) {
+	if e != nil && e.LeasesOnce != nil {
+		if !e.leasesDone {
+			e.leases, e.leasesErr = e.LeasesOnce(ctx)
+			e.leasesDone = true
+		}
+		return e.leases, e.leasesErr
+	}
+	return d.Cfg.Seams.Ctr.Leases(ctx)
+}
+
 // CountLive returns how many tasks of a UID still have a live init
 // pid — the force-delete precondition (zero live tasks = verified
 // container death, status.containerStatuses is only last-known).

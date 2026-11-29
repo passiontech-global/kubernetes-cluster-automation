@@ -130,7 +130,7 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 		return true
 	}
 	pvs, err := c.d.Cfg.Client.CoreV1().PersistentVolumes().
-		List(ctx, metav1.ListOptions{})
+		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: localpv-quota PV list failed: %v — quota scan inconclusive", err))
@@ -145,7 +145,7 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 	// claim->pod map: pod.Spec.Volumes[].PersistentVolumeClaim —
 	// resolve each claim to its PV name via a cluster-wide PVC list.
 	pvcs, err := c.d.Cfg.Client.CoreV1().PersistentVolumeClaims("").
-		List(ctx, metav1.ListOptions{})
+		List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: localpv-quota PVC list failed: %v — quota scan inconclusive", err))
@@ -193,10 +193,7 @@ func (c *LocalPVQuotaCheck) localPVQuota(ctx context.Context, e *wdeps.CycleEnv)
 				dir, size, c.d.Cfg.Disk.LocalPVQuotaRatio, cap))
 			continue
 		}
-		if pod.DeletionTimestamp != nil ||
-			wdeps.EvictProtectedNamespaces[pod.Namespace] ||
-			wdeps.CarriesDBQuorumLabel(pod) ||
-			wdeps.IsEvictProtectedPod(pod) {
+		if !wdeps.CanEvictPod(pod, wdeps.EvictPolicy{}) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: localpv-quota pod %s/%s protected by eviction rails - skip throttle",
 				pod.Namespace, pod.Name))

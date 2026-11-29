@@ -26,10 +26,7 @@ const MinEvictMemBytes = 512 * 1024 * 1024
 // victim and never "preferred" no matter which CRD owns it, because
 // quorum loss costs far more than the memory an eviction frees.
 func evictablePodOnNode(p *corev1.Pod) bool {
-	return p.DeletionTimestamp == nil &&
-		!wdeps.EvictProtectedNamespaces[p.Namespace] &&
-		!wdeps.EvictCriticalPriorityClasses[p.Spec.PriorityClassName] &&
-		!wdeps.CarriesDBQuorumLabel(p)
+	return wdeps.CanEvictPod(p, wdeps.EvictPolicy{AllowStatefulOwner: true})
 }
 
 // highestRSSPod returns the eviction victim for the

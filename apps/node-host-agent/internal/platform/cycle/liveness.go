@@ -41,85 +41,58 @@ const LivenessFloor = timex.DefaultLivenessFloor
 // is not reported wedged while legitimately working.
 const DefaultCycleBudget = 15 * time.Minute
 
-// Beat is one loop's last-cycle stamp backed by a monotonic *timex.Beat
-// plus StampAt/LastBeat compatibility for deterministic tests.
+// Beat is one loop's last-cycle stamp backed directly by a monotonic *timex.Beat.
 type Beat struct {
-	tb            *timex.Beat
-	lastProgress  atomic.Pointer[time.Time]
-	MaxStaleNanos atomic.Int64
-	backdated     atomic.Bool
+	tb      *timex.Beat
+	stamped atomic.Bool
 }
 
-// Stamp records the current time (and advances the underlying timex.Beat
-// monotonic timestamp) as the beat's latest progress timestamp.
+// Stamp advances the underlying timex.Beat monotonic timestamp and marks
+// the beat as having recorded at least one progress event.
 func (b *Beat) Stamp() {
 	if b == nil {
 		return
 	}
-	b.backdated.Store(false)
 	if b.tb != nil {
 		b.tb.Beat()
 	}
-	t := time.Now()
-	b.lastProgress.Store(&t)
+	b.stamped.Store(true)
 }
 
-// StampAt records t as the beat's latest progress timestamp (test hook).
-func (b *Beat) StampAt(t time.Time) {
-	if b == nil {
-		return
-	}
-	b.backdated.Store(true)
-	cp := t
-	b.lastProgress.Store(&cp)
+// Stamped reports whether Stamp has ever been called on this Beat.
+func (b *Beat) Stamped() bool {
+	return b != nil && b.stamped.Load()
 }
 
-// LastBeat returns the beat's latest progress timestamp, or the zero
-// time.Time if never stamped.
-func (b *Beat) LastBeat() time.Time {
-	if b == nil {
-		return time.Time{}
+// Age returns the elapsed monotonic duration since the beat's latest Stamp
+// (or since registration if delegated directly to timex.Beat).
+func (b *Beat) Age() time.Duration {
+	if b == nil || b.tb == nil {
+		return 0
 	}
-	if p := b.lastProgress.Load(); p != nil {
-		return *p
-	}
-	return time.Time{}
+	return b.tb.Age()
 }
 
 // StaleAfter returns the beat's configured staleness bound, or 0
 // when unset (the /healthz reader substitutes its default).
 func (b *Beat) StaleAfter() time.Duration {
-	if b == nil {
+	if b == nil || b.tb == nil {
 		return 0
 	}
-	if ns := b.MaxStaleNanos.Load(); ns > 0 {
-		return time.Duration(ns)
-	}
-	if b.tb != nil {
-		return b.tb.StaleAfter()
-	}
-	return 0
+	return b.tb.StaleAfter()
 }
 
 // Stale reports whether a once-stamped beat has exceeded its staleness budget.
-// Never-stamped beats return false. Runtime Stamp() paths use the underlying
-// timex.Beat monotonic Age(); test StampAt() paths compare against now.
-func (b *Beat) Stale(now time.Time, defaultBudget time.Duration) bool {
-	if b == nil {
-		return false
-	}
-	last := b.LastBeat()
-	if last.IsZero() {
+// Never-stamped beats return false.
+func (b *Beat) Stale(defaultBudget time.Duration) bool {
+	if b == nil || !b.stamped.Load() {
 		return false
 	}
 	budget := b.StaleAfter()
 	if budget <= 0 {
 		budget = defaultBudget
 	}
-	if b.tb != nil && !b.backdated.Load() {
-		return b.tb.Age() > budget
-	}
-	return now.Sub(last) > budget
+	return b.Age() > budget
 }
 
 // Liveness is one heartbeat scope backed by timex.Liveness: the loop beats
@@ -130,6 +103,7 @@ func (b *Beat) Stale(now time.Time, defaultBudget time.Duration) bool {
 // definition); an exempt registry's children are skipped too.
 type Liveness struct {
 	inner    *timex.Liveness
+	fbInner  *timex.Liveness
 	mu       sync.Mutex
 	loops    []*Beat
 	children []*Liveness
@@ -138,11 +112,21 @@ type Liveness struct {
 
 // NewLiveness returns an empty registry backed by timex.Liveness.
 func NewLiveness() *Liveness {
-	inner := timex.NewLiveness()
+	return newLiveness(timex.NewLiveness(), timex.NewLiveness())
+}
+
+// NewLivenessWithClock returns an empty registry backed by timex.Liveness
+// instances reading monotonic time from now (intended for deterministic tests).
+func NewLivenessWithClock(now func() time.Duration) *Liveness {
+	return newLiveness(timex.NewLivenessWithClock(now), timex.NewLivenessWithClock(now))
+}
+
+func newLiveness(inner, fbInner *timex.Liveness) *Liveness {
 	inner.Floor = LivenessFloor
-	fb := timex.NewLiveness().Register("fallback", 0)
+	fb := fbInner.Register("fallback", 0)
 	return &Liveness{
 		inner:    inner,
+		fbInner:  fbInner,
 		fallback: &Beat{tb: fb},
 	}
 }
@@ -215,7 +199,6 @@ func (l *Liveness) RegisterLoop(name string, interval, budget time.Duration) *Be
 	stale := 3*interval + budget
 	tb := l.inner.Register(name, stale)
 	b := &Beat{tb: tb}
-	b.MaxStaleNanos.Store(int64(tb.StaleAfter()))
 	l.mu.Lock()
 	l.loops = append(l.loops, b)
 	l.mu.Unlock()

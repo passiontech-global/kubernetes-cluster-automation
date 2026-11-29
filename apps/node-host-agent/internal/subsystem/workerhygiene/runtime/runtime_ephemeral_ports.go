@@ -39,7 +39,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
@@ -476,14 +475,11 @@ func (c *EphemeralPortsCheck) evictPortLeakers(ctx context.Context,
 	if pod == nil {
 		return true // attributed uid has no live pod object
 	}
-	if pod.DeletionTimestamp != nil ||
-		wdeps.IsEvictProtectedPod(pod) ||
-		wdeps.PodHasPVC(pod) ||
-		wdeps.IsMirrorPod(pod) ||
-		metav1.GetControllerOf(pod) == nil ||
-		wdeps.EvictProtectedNamespaces[pod.Namespace] ||
-		wdeps.EvictCriticalPriorityClasses[pod.Spec.PriorityClassName] ||
-		wdeps.CarriesDBQuorumLabel(pod) {
+	if !wdeps.CanEvictPod(pod, wdeps.EvictPolicy{
+		RequireController: true,
+		RejectMirror:      true,
+		RejectPVC:         true,
+	}) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ephemeral-port-pressure pod %s/%s uid=%s protected by eviction rails - skip",
 			pod.Namespace, pod.Name, topUID))
