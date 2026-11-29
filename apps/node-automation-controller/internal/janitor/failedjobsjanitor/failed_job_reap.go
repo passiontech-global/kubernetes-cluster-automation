@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -25,16 +27,28 @@ import (
 )
 
 const (
-	failedJobMaxAge = 24 * time.Hour
-	failedJobCap    = 50 // bound delete churn per run
+	failedJobMaxAge    = 24 * time.Hour
+	failedJobCap       = 50 // bound delete churn per run
+	succeededJobMaxAge = 7 * 24 * time.Hour
+	succeededJobCap    = 50 // bound hourly Complete-Job TTL GC churn
 )
+
+var succeededJobsCollectedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "node_automation_succeeded_jobs_collected_total",
+	Help: "Total Complete Jobs without ttlSecondsAfterFinished older than 7d deleted by failed-jobs-janitor.",
+})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(succeededJobsCollectedTotal)
+}
 
 // failedJobTarget is one vetted Job past retention — everything the
 // delete + log lines need carried forward from the filter pass.
 type failedJobTarget struct {
-	ns, name string
-	uid      types.UID
-	ageHours int
+	ns, name    string
+	uid         types.UID
+	ageHours    int
+	cronJobName string
 }
 
 func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
@@ -46,6 +60,9 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 	// tuples — each page's objects die with the page instead of
 	// pinning every Job in the cluster until the deletes run.
 	var targets []failedJobTarget
+	var succeededStandalone []failedJobTarget
+	var succeededCronOwned []failedJobTarget
+	now := j.now.Now()
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
 		kube.Jobs(j.cs, metav1.NamespaceAll),
@@ -55,27 +72,64 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 				if job.DeletionTimestamp != nil {
 					continue // already terminating — a second delete just burns a cap slot
 				}
-				var failedAt *metav1.Time
+				var failedAt, completeAt *metav1.Time
 				for ci := range job.Status.Conditions {
 					c := &job.Status.Conditions[ci]
-					if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() {
-						failedAt = &c.LastTransitionTime
-						break
+					if c.Status != corev1.ConditionTrue {
+						continue
+					}
+					switch c.Type {
+					case batchv1.JobFailed:
+						if !c.LastTransitionTime.IsZero() && failedAt == nil {
+							failedAt = &c.LastTransitionTime
+						}
+					case batchv1.JobComplete:
+						if !c.LastTransitionTime.IsZero() && completeAt == nil {
+							completeAt = &c.LastTransitionTime
+						}
 					}
 				}
-				if failedAt == nil {
-					continue // not failed, or no timestamp — keep
-				}
-				age := j.now.Now().Sub(failedAt.Time)
-				if age <= failedJobMaxAge {
+				if failedAt != nil {
+					if age := now.Sub(failedAt.Time); age > failedJobMaxAge {
+						targets = append(targets, failedJobTarget{
+							ns:       job.Namespace,
+							name:     job.Name,
+							uid:      job.UID,
+							ageHours: int(age.Hours()),
+						})
+					}
 					continue
 				}
-				targets = append(targets, failedJobTarget{
-					ns:       job.Namespace,
-					name:     job.Name,
-					uid:      job.UID,
-					ageHours: int(age.Hours()),
-				})
+				if j.succeededJobGCDisabled || job.Spec.TTLSecondsAfterFinished != nil {
+					continue
+				}
+				completedTS := job.Status.CompletionTime
+				if completedTS == nil || completedTS.IsZero() {
+					completedTS = completeAt
+				}
+				if completedTS == nil || completedTS.IsZero() {
+					continue
+				}
+				age := now.Sub(completedTS.Time)
+				if age <= succeededJobMaxAge {
+					continue
+				}
+				cronName, eligibleOwner := succeededJobOwnerEligible(job.OwnerReferences)
+				if !eligibleOwner {
+					continue
+				}
+				t := failedJobTarget{
+					ns:          job.Namespace,
+					name:        job.Name,
+					uid:         job.UID,
+					ageHours:    int(age.Hours()),
+					cronJobName: cronName,
+				}
+				if cronName != "" {
+					succeededCronOwned = append(succeededCronOwned, t)
+				} else {
+					succeededStandalone = append(succeededStandalone, t)
+				}
 			}
 			return nil
 		})
@@ -106,5 +160,79 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 		log.Info("SKIP rest: cap reached", "cap", failedJobCap)
 	}
 	log.Info("sweep done", "deleted", deleted, "failed", failed)
+
+	if !j.succeededJobGCDisabled {
+		j.sweepSucceededJobs(ctx, log, succeededStandalone, succeededCronOwned)
+	}
 	return nil
+}
+
+// succeededJobOwnerEligible reports whether a Complete Job is free of a
+// non-CronJob controller managing its history. Returns (cronJobName, true)
+// for a CronJob-owned Job (caller verifies the CronJob is no longer live),
+// ("", true) for an ownerless Job, or ("", false) when another controller
+// owns the Job.
+func succeededJobOwnerEligible(owners []metav1.OwnerReference) (string, bool) {
+	if len(owners) == 0 {
+		return "", true
+	}
+	var cronName string
+	for _, ref := range owners {
+		if ref.Kind != "CronJob" {
+			return "", false
+		}
+		if cronName == "" {
+			cronName = ref.Name
+		}
+	}
+	return cronName, true
+}
+
+func (j *failedJobsJanitor) sweepSucceededJobs(ctx context.Context, log logr.Logger,
+	standalone, cronOwned []failedJobTarget) {
+
+	targets := standalone
+	if len(cronOwned) > 0 {
+		cronJobs, err := kube.ListAll(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
+			kube.CronJobs(j.cs, metav1.NamespaceAll))
+		if err != nil {
+			metrics.IncError(j.queue)
+			log.Error(err, "list cronjobs failed — skipping CronJob-owned Complete Job GC (fail closed)")
+		} else {
+			live := make(map[string]bool, len(cronJobs))
+			for i := range cronJobs {
+				live[cronJobs[i].Namespace+"/"+cronJobs[i].Name] = true
+			}
+			for _, t := range cronOwned {
+				if !live[t.ns+"/"+t.cronJobName] {
+					targets = append(targets, t)
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	deleted, failed, capped := reap.Sweep(ctx, log, targets, reap.Options[failedJobTarget]{
+		Cap: succeededJobCap,
+		LogTarget: func(log logr.Logger, t failedJobTarget) {
+			log.Info("DELETE: Complete Job without TTL past 7d retention",
+				"job", t.ns+"/"+t.name, "completeForHours", t.ageHours)
+		},
+		Delete: func(ctx context.Context, t failedJobTarget) error {
+			return j.cs.BatchV1().Jobs(t.ns).Delete(ctx, t.name,
+				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+		},
+		OnError: reap.DeleteErrorHandler("succeeded-job",
+			func(t failedJobTarget) string { return t.ns + "/" + t.name },
+			func() { metrics.IncError(j.queue) }),
+	})
+	if deleted > 0 {
+		succeededJobsCollectedTotal.Add(float64(deleted))
+	}
+	if capped {
+		log.Info("SKIP rest: succeeded-job GC cap reached", "cap", succeededJobCap)
+	}
+	log.Info("succeeded-job GC done", "deleted", deleted, "failed", failed)
 }

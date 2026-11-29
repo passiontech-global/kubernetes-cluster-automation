@@ -47,13 +47,16 @@ func CircuitBreakerEnabled() bool {
 // Sweeper holds the per-sweep persistence ledgers and gauge ledgers for
 // the CEL Admission Policy Guard. Zero value is ready to use.
 type Sweeper struct {
-	paramMissingSince  state.FirstSeenLedger
-	paramMissingStreak state.StreakLedger
-	celErrorSince      state.FirstSeenLedger
-	recoverStreak      state.StreakLedger
-	brokenEmitted      state.GaugeLedger[string]
-	critNSEmitted      state.GaugeLedger[string]
-	heals              state.CooldownSet
+	paramMissingSince      state.FirstSeenLedger
+	paramMissingStreak     state.StreakLedger
+	celErrorSince          state.FirstSeenLedger
+	recoverStreak          state.StreakLedger
+	brokenEmitted          state.GaugeLedger[string]
+	critNSEmitted          state.GaugeLedger[string]
+	danglingBindingEmitted state.GaugeLedger[string]
+	celExprErrEmitted      state.GaugeLedger[string]
+	heals                  state.CooldownSet
+	celAuditEventCooldown  state.CooldownSet
 
 	// Test seams (zero = production defaults).
 	tripWindow       time.Duration
@@ -83,14 +86,16 @@ func (s *Sweeper) effRecoverCycles() int {
 }
 
 type policyView struct {
-	Kind             string
-	Name             string
-	Annotations      map[string]string
-	Object           metav1.Object
-	FailurePolicy    *admissionv1.FailurePolicyType
-	MatchConstraints *admissionv1.MatchResources
-	ParamKind        *admissionv1.ParamKind
-	patchFn          func(ctx context.Context, payload []byte) (*policyView, error)
+	Kind                 string
+	Name                 string
+	UID                  types.UID
+	Annotations          map[string]string
+	Object               metav1.Object
+	FailurePolicy        *admissionv1.FailurePolicyType
+	MatchConstraints     *admissionv1.MatchResources
+	ParamKind            *admissionv1.ParamKind
+	TypeCheckingWarnings int
+	patchFn              func(ctx context.Context, payload []byte) (*policyView, error)
 }
 
 func (p *policyView) key() string {
@@ -103,10 +108,12 @@ func (p *policyView) applyPatched(next *policyView) {
 	p.FailurePolicy = next.FailurePolicy
 	p.MatchConstraints = next.MatchConstraints
 	p.ParamKind = next.ParamKind
+	p.TypeCheckingWarnings = next.TypeCheckingWarnings
 }
 
 type bindingView struct {
 	Name           string
+	UID            types.UID
 	PolicyName     string
 	ParamRef       *admissionv1.ParamRef
 	MatchResources *admissionv1.MatchResources
@@ -144,11 +151,12 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	censuses := []*kindCensus{&valCensus, &mutCensus}
-	breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
+	errPolicies, promErrs, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
 	if breakerErr != nil {
 		errs = append(errs, breakerErr)
 	}
 	s.sweepCriticalNS(ctx, snap, censuses)
+	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, promErrs)
 	return errors.Join(errs...)
 }
 
@@ -206,6 +214,7 @@ func loadValidatingPolicies(ctx context.Context, g *guardstate.Guard) kindCensus
 		b := &bindings[i]
 		out.bindings[b.Spec.PolicyName] = append(out.bindings[b.Spec.PolicyName], bindingView{
 			Name:           b.Name,
+			UID:            b.UID,
 			PolicyName:     b.Spec.PolicyName,
 			ParamRef:       b.Spec.ParamRef,
 			MatchResources: b.Spec.MatchResources,
@@ -215,14 +224,20 @@ func loadValidatingPolicies(ctx context.Context, g *guardstate.Guard) kindCensus
 }
 
 func validatingPolicyView(g *guardstate.Guard, p *admissionv1.ValidatingAdmissionPolicy) policyView {
+	var warnings int
+	if p.Status.TypeChecking != nil {
+		warnings = len(p.Status.TypeChecking.ExpressionWarnings)
+	}
 	return policyView{
-		Kind:             KindValidatingPolicy,
-		Name:             p.Name,
-		Annotations:      p.Annotations,
-		Object:           p,
-		FailurePolicy:    p.Spec.FailurePolicy,
-		MatchConstraints: p.Spec.MatchConstraints,
-		ParamKind:        p.Spec.ParamKind,
+		Kind:                 KindValidatingPolicy,
+		Name:                 p.Name,
+		UID:                  p.UID,
+		Annotations:          p.Annotations,
+		Object:               p,
+		FailurePolicy:        p.Spec.FailurePolicy,
+		MatchConstraints:     p.Spec.MatchConstraints,
+		ParamKind:            p.Spec.ParamKind,
+		TypeCheckingWarnings: warnings,
 		patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
 			patched, err := g.CS.AdmissionregistrationV1().ValidatingAdmissionPolicies().
 				Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
@@ -289,6 +304,7 @@ func loadMutatingPolicies(ctx context.Context, g *guardstate.Guard) kindCensus {
 		b := &bindings[i]
 		out.bindings[b.Spec.PolicyName] = append(out.bindings[b.Spec.PolicyName], bindingView{
 			Name:           b.Name,
+			UID:            b.UID,
 			PolicyName:     b.Spec.PolicyName,
 			ParamRef:       b.Spec.ParamRef,
 			MatchResources: b.Spec.MatchResources,
@@ -301,6 +317,7 @@ func mutatingPolicyView(g *guardstate.Guard, p *admissionv1.MutatingAdmissionPol
 	return policyView{
 		Kind:             KindMutatingPolicy,
 		Name:             p.Name,
+		UID:              p.UID,
 		Annotations:      p.Annotations,
 		Object:           p,
 		FailurePolicy:    p.Spec.FailurePolicy,

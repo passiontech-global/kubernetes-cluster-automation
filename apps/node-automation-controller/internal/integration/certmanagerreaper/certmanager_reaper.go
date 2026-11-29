@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -80,6 +81,7 @@ type certReset struct {
 }
 
 type certManagerReaper struct {
+	cs  kubernetes.Interface
 	dyn dynamic.Interface
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
@@ -112,6 +114,8 @@ type certManagerReaper struct {
 
 	// issuerBrakeDisabled opts out of the default-ON ACME/Issuer safety brake.
 	issuerBrakeDisabled bool
+	// solverGCDisabled opts out of the default-ON orphan cm-acme-http-solver-* GC.
+	solverGCDisabled bool
 	// issuerBlockedCache: per-run Issuer/ClusterIssuer readiness and ACME
 	// 429/rateLimited verdict memo keyed by "<kind>/<ns>/<name>".
 	issuerBlockedCache map[string]issuerBrakeVerdict
@@ -123,20 +127,30 @@ type crListResult struct {
 	err  error
 }
 
+type certManagerReaperConfig struct {
+	issuerBrakeEnabled bool
+	solverGCEnabled    bool
+}
+
 // Setup registers the 15m sweep. Disabled clusters
 // (no cert-manager component / no ACME — CERTMANAGER_REAPER_ENABLED is
 // opt-in and resolved by setupModules into Deps.Disabled) skip
 // registration entirely.
 func Setup(d shared.Deps) error {
-	mgr, dyn := d.Mgr, d.Dyn
-	return shared.SetupWithConfig(d, func() bool {
-		return envx.Gate("CERTMANAGER_REAPER_ISSUER_BRAKE_ENABLED", true)
-	}, func(brakeEnabled bool) error {
+	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
+	return shared.SetupWithConfig(d, func() certManagerReaperConfig {
+		return certManagerReaperConfig{
+			issuerBrakeEnabled: envx.Gate("CERTMANAGER_REAPER_ISSUER_BRAKE_ENABLED", true),
+			solverGCEnabled:    envx.Gate("CERTMANAGER_REAPER_SOLVER_GC_ENABLED", true),
+		}
+	}, func(cfg certManagerReaperConfig) error {
 		r := &certManagerReaper{
+			cs:                  cs,
 			dyn:                 dyn,
 			queue:               d.Name,
 			resets:              map[string]*certReset{},
-			issuerBrakeDisabled: !brakeEnabled,
+			issuerBrakeDisabled: !cfg.issuerBrakeEnabled,
+			solverGCDisabled:    !cfg.solverGCEnabled,
 		}
 		return shared.AddPeriodic(mgr, r.queue, 15*time.Minute, r.run)
 	})
@@ -236,6 +250,9 @@ func (r *certManagerReaper) run(ctx context.Context) error {
 	// Same live-key prune for the stuck-CR cooldown ledger — without
 	// it crReaped grows one entry per cert ever reaped, forever.
 	r.crReaped.Prune(func(key string, _ time.Time) bool { return seen[key] })
+	if !r.solverGCDisabled && r.cs != nil {
+		r.sweepOrphanACMESolvers(ctx, now)
+	}
 	log.Info("sweep done", "candidates", candidates, "ordersReset", reset)
 	return nil
 }

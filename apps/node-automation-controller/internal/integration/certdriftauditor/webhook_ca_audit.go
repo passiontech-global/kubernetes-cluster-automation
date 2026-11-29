@@ -51,6 +51,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// sweep must be re-read, not served from the previous pass.
 	a.certMemo = map[string]certSecretMemo{}
 	a.secretMemo = map[string]secretCAMemo{}
+	a.liveRunInjectDrifted = map[string]bool{}
 	mutating, err := kube.ListAll(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.MutatingWebhookConfigurations(a.cs))
@@ -160,6 +161,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// dead expiry figure) forever.
 	a.seenWebhooks.Prune(metrics.WebhookCABundleMismatch.DeleteLabelValues)
 	a.seenWebhookExpiry.Prune(metrics.WebhookCABundleDaysToExpiry.DeleteLabelValues)
+	a.maybeBounceCAInjector(ctx, a.liveRunInjectDrifted)
 	return nil
 }
 
@@ -227,11 +229,15 @@ func (a *certDriftAuditor) auditOneWebhookConfig(ctx context.Context,
 		}
 		return
 	}
+	hasInjectCAFrom := strings.TrimSpace(annos[injectCAFromAnno]) != ""
 	for _, e := range entries {
 		k := webhookMetricKey{kind, cfgName, e.name}
 		v := 0.0
 		if !bytes.Equal(e.caBundle, ca) {
 			v = 1
+			if hasInjectCAFrom && a.liveRunInjectDrifted != nil {
+				a.liveRunInjectDrifted[kind+"/"+cfgName] = true
+			}
 			log.Info("webhook caBundle drifted from cainjector source",
 				"kind", kind, "config", cfgName, "webhook", e.name)
 		}

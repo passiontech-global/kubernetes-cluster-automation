@@ -1,0 +1,278 @@
+// solver_gc.go — duty 3 of certmanager-reaper: orphan cm-acme-http-solver-*
+// garbage collection (#13b).
+//
+// Lists Pods, Services, and Ingresses carrying acme.cert-manager.io/http01-solver=true
+// across all namespaces (RV="0"), verifies against the per-namespace Challenge
+// list that the parent Challenge is either absent or has been finished (>1h in
+// valid/invalid/expired/errored), and UID-deletes up to 20 orphans per sweep.
+// Fails closed per namespace when the Challenge list cannot be read.
+package certmanagerreaper
+
+import (
+	"context"
+	"sort"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
+)
+
+const (
+	acmeSolverLabelSelector        = "acme.cert-manager.io/http01-solver=true"
+	acmeSolverChallengeNameKey     = "acme.cert-manager.io/challenge-name"
+	acmeSolverChallengeFinishedAge = time.Hour
+	acmeSolverGCCap                = 20
+)
+
+var acmeSolversCollectedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_certmanager_acme_solvers_collected_total",
+	Help: "Total orphan cm-acme-http-solver resources UID-deleted by certmanager-reaper.",
+}, []string{"kind"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(acmeSolversCollectedTotal)
+}
+
+type solverCandidate struct {
+	kind   string
+	ns     string
+	name   string
+	uid    types.UID
+	reason string
+	owners []metav1.OwnerReference
+	labels map[string]string
+	annos  map[string]string
+}
+
+type nsChallengeState struct {
+	err       error
+	byName    map[string]*unstructured.Unstructured
+	hasActive bool
+}
+
+func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time.Time) {
+	if r.cs == nil || r.dyn == nil {
+		return
+	}
+	log := logf.FromContext(ctx)
+	opts := metav1.ListOptions{
+		LabelSelector:   acmeSolverLabelSelector,
+		ResourceVersion: "0",
+		Limit:           kube.DefaultListPageSize,
+	}
+
+	var raw []solverCandidate
+	if err := kube.ListEach(ctx, opts, kube.Pods(r.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
+		for i := range page {
+			p := &page[i]
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			raw = append(raw, solverCandidate{
+				kind: "Pod", ns: p.Namespace, name: p.Name, uid: p.UID,
+				owners: p.OwnerReferences, labels: p.Labels, annos: p.Annotations,
+			})
+		}
+		return nil
+	}); err != nil {
+		r.recordSolverListErr(log, "Pod", err)
+	}
+
+	if err := kube.ListEach(ctx, opts, kube.Services(r.cs, metav1.NamespaceAll), func(page []corev1.Service) error {
+		for i := range page {
+			s := &page[i]
+			if s.DeletionTimestamp != nil {
+				continue
+			}
+			raw = append(raw, solverCandidate{
+				kind: "Service", ns: s.Namespace, name: s.Name, uid: s.UID,
+				owners: s.OwnerReferences, labels: s.Labels, annos: s.Annotations,
+			})
+		}
+		return nil
+	}); err != nil {
+		r.recordSolverListErr(log, "Service", err)
+	}
+
+	if err := kube.ListEach(ctx, opts, kube.Ingresses(r.cs, metav1.NamespaceAll), func(page []networkingv1.Ingress) error {
+		for i := range page {
+			ing := &page[i]
+			if ing.DeletionTimestamp != nil {
+				continue
+			}
+			raw = append(raw, solverCandidate{
+				kind: "Ingress", ns: ing.Namespace, name: ing.Name, uid: ing.UID,
+				owners: ing.OwnerReferences, labels: ing.Labels, annos: ing.Annotations,
+			})
+		}
+		return nil
+	}); err != nil {
+		r.recordSolverListErr(log, "Ingress", err)
+	}
+
+	if len(raw) == 0 {
+		return
+	}
+
+	states := make(map[string]nsChallengeState)
+	var orphans []solverCandidate
+	for _, c := range raw {
+		st, ok := states[c.ns]
+		if !ok {
+			st = r.loadNSChallenges(ctx, c.ns, now)
+			states[c.ns] = st
+		}
+		if st.err != nil {
+			continue // fail closed on Challenge list failure
+		}
+		if reason, isOrphan := classifySolverOrphan(c, st, now); isOrphan {
+			c.reason = reason
+			orphans = append(orphans, c)
+		}
+	}
+	if len(orphans) == 0 {
+		return
+	}
+
+	sort.Slice(orphans, func(i, j int) bool {
+		if orphans[i].kind != orphans[j].kind {
+			return orphans[i].kind < orphans[j].kind
+		}
+		if orphans[i].ns != orphans[j].ns {
+			return orphans[i].ns < orphans[j].ns
+		}
+		return orphans[i].name < orphans[j].name
+	})
+
+	deleted, failed, capped := reap.Sweep(ctx, log, orphans, reap.Options[solverCandidate]{
+		Cap: acmeSolverGCCap,
+		LogTarget: func(log logr.Logger, t solverCandidate) {
+			log.Info("DELETE: orphan ACME http01 solver",
+				"kind", t.kind, "target", t.ns+"/"+t.name, "reason", t.reason)
+		},
+		Delete: func(ctx context.Context, t solverCandidate) error {
+			err := r.deleteSolverResource(ctx, t)
+			if err == nil {
+				acmeSolversCollectedTotal.WithLabelValues(t.kind).Inc()
+			}
+			return err
+		},
+		OnError: reap.DeleteErrorHandler("acme-solver",
+			func(t solverCandidate) string { return t.kind + " " + t.ns + "/" + t.name },
+			func() { metrics.IncError(r.queue) }),
+	})
+	if capped {
+		log.Info("SKIP rest: ACME solver GC cap reached", "cap", acmeSolverGCCap)
+	}
+	if deleted > 0 || failed > 0 {
+		log.Info("orphan ACME solver GC done", "deleted", deleted, "failed", failed)
+	}
+}
+
+func (r *certManagerReaper) recordSolverListErr(log logr.Logger, kind string, err error) {
+	if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
+		log.Info("SKIP ACME solver list: RBAC forbidden or API absent", "kind", kind, "err", err.Error())
+		return
+	}
+	metrics.IncError(r.queue)
+	log.Error(err, "list ACME solver resources failed", "kind", kind)
+}
+
+func (r *certManagerReaper) loadNSChallenges(ctx context.Context, ns string, now time.Time) nsChallengeState {
+	list, err := r.listChallenges(ctx, ns)
+	if err != nil {
+		return nsChallengeState{err: err}
+	}
+	byName := make(map[string]*unstructured.Unstructured, len(list.Items))
+	hasActive := false
+	for i := range list.Items {
+		ch := &list.Items[i]
+		byName[ch.GetName()] = ch
+		if !challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge) {
+			hasActive = true
+		}
+	}
+	return nsChallengeState{byName: byName, hasActive: hasActive}
+}
+
+func classifySolverOrphan(c solverCandidate, st nsChallengeState, now time.Time) (string, bool) {
+	for _, ref := range c.owners {
+		if ref.Kind != "Challenge" {
+			continue
+		}
+		ch, ok := st.byName[ref.Name]
+		if !ok {
+			return "parent Challenge absent", true
+		}
+		if ref.UID != "" && ch.GetUID() != "" && ref.UID != ch.GetUID() {
+			return "parent Challenge UID mismatch", true
+		}
+		if challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge) {
+			return "parent Challenge finished >1h", true
+		}
+		return "", false
+	}
+
+	if name := solverLinkedChallengeName(c); name != "" {
+		ch, ok := st.byName[name]
+		if !ok {
+			return "linked Challenge absent", true
+		}
+		if challengeFinishedPast(ch, now, acmeSolverChallengeFinishedAge) {
+			return "linked Challenge finished >1h", true
+		}
+		return "", false
+	}
+
+	if st.hasActive {
+		return "", false
+	}
+	return "no linked Challenge and no active Challenge in namespace", true
+}
+
+func solverLinkedChallengeName(c solverCandidate) string {
+	if n := c.labels[acmeSolverChallengeNameKey]; n != "" {
+		return n
+	}
+	return c.annos[acmeSolverChallengeNameKey]
+}
+
+func challengeFinishedPast(ch *unstructured.Unstructured, now time.Time, minAge time.Duration) bool {
+	state, _ := kube.NestedString(ch.Object, "status", "state")
+	switch state {
+	case "valid", "invalid", "expired", "errored":
+	default:
+		return false
+	}
+	since := kube.NestedStatusTimeOrCreated(ch, "lastTransitionTime")
+	if since.IsZero() {
+		return false
+	}
+	return now.Sub(since) > minAge
+}
+
+func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCandidate) error {
+	opts := kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground)
+	switch t.kind {
+	case "Pod":
+		return r.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name, opts)
+	case "Service":
+		return r.cs.CoreV1().Services(t.ns).Delete(ctx, t.name, opts)
+	case "Ingress":
+		return r.cs.NetworkingV1().Ingresses(t.ns).Delete(ctx, t.name, opts)
+	default:
+		return nil
+	}
+}
