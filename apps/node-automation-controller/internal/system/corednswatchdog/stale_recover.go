@@ -41,6 +41,12 @@ const corednsLocalRemediationLease = 3 * time.Minute
 // counts them.
 func (w *coreDNSWatchdog) recover(ctx context.Context, suspects []string,
 	podUID map[string]types.UID, podNode map[string]string, nPods int) error {
+	return w.recoverWithPods(ctx, suspects, podUID, podNode, nil, nPods)
+}
+
+func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string,
+	podUID map[string]types.UID, podNode map[string]string,
+	podMap map[string]*corev1.Pod, nPods int) error {
 	log := logf.FromContext(ctx)
 	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
@@ -140,7 +146,7 @@ func (w *coreDNSWatchdog) recover(ctx context.Context, suspects []string,
 
 	// New stamps are always RFC3339 — the unix branch of
 	// ParseAnnoTime is read-compat only.
-	stamp := w.now.Now().UTC().Format(time.RFC3339)
+	stamp := gateNow.UTC().Format(time.RFC3339)
 	if nPods == 0 || len(suspects) >= nPods {
 		// Whole fleet stale (or empty pod list) — restart the
 		// Deployment once; a short outage beats stale answers. Both
@@ -156,7 +162,7 @@ func (w *coreDNSWatchdog) recover(ctx context.Context, suspects []string,
 		// merges into the SAME doc so both stamps land in one write
 		// (metadata-only — it does not roll pods).
 		var doc map[string]any
-		if err := json.Unmarshal(kube.RestartTemplatePatch(w.now.Now()), &doc); err != nil {
+		if err := json.Unmarshal(kube.RestartTemplatePatch(gateNow), &doc); err != nil {
 			return fmt.Errorf("render restart patch: %w", err)
 		}
 		doc["metadata"] = map[string]any{
@@ -215,18 +221,21 @@ func (w *coreDNSWatchdog) recover(ctx context.Context, suspects []string,
 				corednsCooldownS*time.Second, gateNow) {
 				continue
 			}
-			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: name, Namespace: corednsNS, UID: podUID[name],
-				},
-				// The node from the census makes the local-
-				// remediation hold inside heal.EvictPod effective:
-				// without Spec.NodeName it reads "unscheduled" and
-				// yields to nobody.
-				Spec: corev1.PodSpec{NodeName: podNode[name]},
+			pod := podMap[name]
+			if pod == nil {
+				pod = &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: name, Namespace: corednsNS, UID: podUID[name],
+					},
+					// The node from the census makes the local-
+					// remediation hold inside heal.EvictPod effective:
+					// without Spec.NodeName it reads "unscheduled" and
+					// yields to nobody.
+					Spec: corev1.PodSpec{NodeName: podNode[name]},
+				}
 			}
 			evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, w.cs, nil, "",
-				pod, w.now.Now())
+				pod, gateNow)
 			switch {
 			case notFound:
 				// Already gone — a previous cycle's eviction (or the

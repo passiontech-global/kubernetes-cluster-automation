@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/x509"
 	"net"
+	"slices"
 	"strings"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -241,86 +242,110 @@ func buildReadyEndpointsMap(slices []discoveryv1.EndpointSlice) map[string][]end
 	return out
 }
 
-func buildProbeTarget(svc *corev1.Service, knownTLSSvcs map[string]int32,
+const liveProbeMaxPodsPerService = 4
+
+type probeCandidate struct {
+	pod *corev1.Pod
+	ip  string
+}
+
+func buildProbeTargets(svc *corev1.Service, knownTLSSvcs map[string]int32,
 	secrets map[secretMetricKey]tlsSecretMeta, podsByNSName map[string]*corev1.Pod,
-	podsByNS map[string][]*corev1.Pod, epBySvc map[string][]endpointAddr) (liveProbeTarget, bool) {
+	podsByNS map[string][]*corev1.Pod, epBySvc map[string][]endpointAddr) []liveProbeTarget {
 
 	if svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Ports) == 0 {
-		return liveProbeTarget{}, false
+		return nil
 	}
 	svcKey := svc.Namespace + "/" + svc.Name
 	pinnedPort, isKnownRef := knownTLSSvcs[svcKey]
 
-	var matchedPod *corev1.Pod
-	var ip string
+	var candidates []probeCandidate
+	seenPod := map[string]bool{}
 	for _, ep := range epBySvc[svcKey] {
-		if ep.podName == "" {
+		if ep.podName == "" || seenPod[ep.podName] {
 			continue
 		}
 		p := podsByNSName[svc.Namespace+"/"+ep.podName]
 		if p != nil && p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && kube.PodReadyCond(p) {
-			matchedPod = p
-			ip = ep.ip
-			break
+			seenPod[ep.podName] = true
+			candidates = append(candidates, probeCandidate{pod: p, ip: ep.ip})
 		}
 	}
-	if matchedPod == nil && len(svc.Spec.Selector) > 0 {
+	if len(candidates) == 0 && len(svc.Spec.Selector) > 0 {
 		for _, p := range podsByNS[svc.Namespace] {
-			if p.Status.PodIP != "" && selectorMatches(svc.Spec.Selector, p.Labels) {
-				matchedPod = p
-				ip = p.Status.PodIP
-				break
+			if p.Status.PodIP != "" && selectorMatches(svc.Spec.Selector, p.Labels) && !seenPod[p.Name] {
+				seenPod[p.Name] = true
+				candidates = append(candidates, probeCandidate{pod: p, ip: p.Status.PodIP})
 			}
 		}
 	}
-	if matchedPod == nil || ip == "" {
-		return liveProbeTarget{}, false
+	if len(candidates) == 0 {
+		return nil
 	}
-
-	mounted := mountedTLSSecrets(matchedPod, secrets)
-	if len(mounted) == 0 {
-		return liveProbeTarget{}, false
-	}
-
-	port, isTLSPort := resolveServiceTLSPort(svc, matchedPod)
-	// A ServiceReference.Port is a SERVICE port; the probe dials the
-	// endpoint (pod IP), so it must be translated through targetPort.
-	if pinnedPort > 0 {
-		if translated, ok := resolvePinnedServicePort(svc, matchedPod, pinnedPort); ok {
-			port, isTLSPort = translated, true
+	// Deterministic order by pod name (and IP tie-breaker) so multi-replica
+	// Services probe the same bounded subset across sweeps instead of
+	// depending on EndpointSlice order or Go map iteration.
+	slices.SortFunc(candidates, func(a, b probeCandidate) int {
+		if c := strings.Compare(a.pod.Name, b.pod.Name); c != 0 {
+			return c
 		}
-	}
-	if !isKnownRef && !isTLSPort {
-		return liveProbeTarget{}, false
-	}
-	if port <= 0 {
-		port = svc.Spec.Ports[0].Port
-		if svc.Spec.Ports[0].TargetPort.Type == intstr.Int && svc.Spec.Ports[0].TargetPort.IntVal > 0 {
-			port = svc.Spec.Ports[0].TargetPort.IntVal
+		return strings.Compare(a.ip, b.ip)
+	})
+
+	var targets []liveProbeTarget
+	for _, cand := range candidates {
+		if len(targets) >= liveProbeMaxPodsPerService {
+			break
 		}
+		if cand.ip == "" {
+			continue
+		}
+		mounted := mountedTLSSecrets(cand.pod, secrets)
+		if len(mounted) == 0 {
+			continue
+		}
+
+		port, isTLSPort := resolveServiceTLSPort(svc, cand.pod)
+		// A ServiceReference.Port is a SERVICE port; the probe dials the
+		// endpoint (pod IP), so it must be translated through targetPort.
+		if pinnedPort > 0 {
+			if translated, ok := resolvePinnedServicePort(svc, cand.pod, pinnedPort); ok {
+				port, isTLSPort = translated, true
+			}
+		}
+		if !isKnownRef && !isTLSPort {
+			continue
+		}
+		if port <= 0 {
+			port = svc.Spec.Ports[0].Port
+			if svc.Spec.Ports[0].TargetPort.Type == intstr.Int && svc.Spec.Ports[0].TargetPort.IntVal > 0 {
+				port = svc.Spec.Ports[0].TargetPort.IntVal
+			}
+		}
+		serverName := svc.Name + "." + svc.Namespace + ".svc"
+		// pickServingSecret reports only a real SAN/CN match. The blind
+		// mounted[0] fallback is confined to known TLS references: for a
+		// TLS-port-only Service we cannot prove a mounted Secret serves the
+		// port, so the audit loop re-resolves it from the served certificate.
+		secret, nameMatched := pickServingSecret(mounted, svc.Name, serverName)
+		if isKnownRef && !nameMatched {
+			secret = mounted[0]
+		}
+		if secret.dnsName != "" {
+			serverName = secret.dnsName
+		}
+		targets = append(targets, liveProbeTarget{
+			svc:        *svc,
+			pod:        cand.pod,
+			ip:         cand.ip,
+			port:       port,
+			serverName: serverName,
+			isKnownRef: isKnownRef,
+			secret:     secret,
+			secrets:    mounted,
+		})
 	}
-	serverName := svc.Name + "." + svc.Namespace + ".svc"
-	// pickServingSecret reports only a real SAN/CN match. The blind
-	// mounted[0] fallback is confined to known TLS references: for a
-	// TLS-port-only Service we cannot prove a mounted Secret serves the
-	// port, so the audit loop re-resolves it from the served certificate.
-	secret, nameMatched := pickServingSecret(mounted, svc.Name, serverName)
-	if isKnownRef && !nameMatched {
-		secret = mounted[0]
-	}
-	if secret.dnsName != "" {
-		serverName = secret.dnsName
-	}
-	return liveProbeTarget{
-		svc:        *svc,
-		pod:        matchedPod,
-		ip:         ip,
-		port:       port,
-		serverName: serverName,
-		isKnownRef: isKnownRef,
-		secret:     secret,
-		secrets:    mounted,
-	}, true
+	return targets
 }
 
 func selectorMatches(sel, labels map[string]string) bool {

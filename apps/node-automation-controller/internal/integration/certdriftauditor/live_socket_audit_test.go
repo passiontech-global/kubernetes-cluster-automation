@@ -1511,3 +1511,97 @@ func TestAddMutatingWebhookRefs(t *testing.T) {
 		})
 	}
 }
+
+// Mixed rollout: one Ready pod serves the fresh cert while a second
+// Ready pod still serves the old cert. Even when EndpointSlice order
+// puts the fresh pod first (or flips between scans), probing up to 4
+// Ready pods deterministically catches the stale replica without
+// resetting the streak or double-counting within a single scan.
+func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
+	metrics.TLSLiveSocketDrift.Reset()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	oldCert, _ := genSelfSignedCert(t, 1001, now.Add(3*24*time.Hour), "mix.apps.svc")
+	freshCert, newPEM := genSelfSignedCert(t, 2002, now.Add(90*24*time.Hour), "mix.apps.svc")
+	isCtrl := true
+
+	es := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "mix-svc-slice",
+			Labels: map[string]string{discoveryv1.LabelServiceName: "mix-svc"},
+		},
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.0.0.1"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-a"}},
+			{Addresses: []string{"10.0.0.2"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-b"}},
+			{Addresses: []string{"10.0.0.3"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-c"}},
+			{Addresses: []string{"10.0.0.4"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-d"}},
+			{Addresses: []string{"10.0.0.5"}, TargetRef: &corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "mix-pod-e"}},
+		},
+	}
+	cs := fake.NewSimpleClientset(
+		makeTLSSecret("apps", "mix-tls", newPEM, now.Add(-time.Hour)),
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "mix-svc", UID: "svc-mix"},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "mix-pod"},
+				Ports:    []corev1.ServicePort{{Name: "https", Port: 443, TargetPort: intstr.FromInt32(8443)}},
+			},
+		},
+		makeReadyTLSPod("apps", "mix-pod-a", "10.0.0.1", "mix-tls", metav1.OwnerReference{Kind: "Deployment", Name: "mix-dep", Controller: &isCtrl}),
+		makeReadyTLSPod("apps", "mix-pod-b", "10.0.0.2", "mix-tls", metav1.OwnerReference{Kind: "Deployment", Name: "mix-dep", Controller: &isCtrl}),
+		makeReadyTLSPod("apps", "mix-pod-c", "10.0.0.3", "mix-tls", metav1.OwnerReference{Kind: "Deployment", Name: "mix-dep", Controller: &isCtrl}),
+		makeReadyTLSPod("apps", "mix-pod-d", "10.0.0.4", "mix-tls", metav1.OwnerReference{Kind: "Deployment", Name: "mix-dep", Controller: &isCtrl}),
+		makeReadyTLSPod("apps", "mix-pod-e", "10.0.0.5", "mix-tls", metav1.OwnerReference{Kind: "Deployment", Name: "mix-dep", Controller: &isCtrl}),
+		es,
+	)
+
+	var mu sync.Mutex
+	probedAddrs := map[string]int{}
+	a := &certDriftAuditor{
+		cs: cs, now: func() time.Time { return now },
+		disableLiveRollout: true,
+		prober: func(_ context.Context, addr, _ string) (*x509.Certificate, error) {
+			mu.Lock()
+			probedAddrs[addr]++
+			mu.Unlock()
+			// Both pod-b and pod-c are stale: tests both mixed rollout
+			// (pod-a is fresh!) and that two stale pods only advance the
+			// streak by 1 per scan.
+			if addr == "10.0.0.2:8443" || addr == "10.0.0.3:8443" {
+				return oldCert, nil
+			}
+			return freshCert, nil
+		},
+	}
+
+	// Scan 1: streak=1 (must NOT jump to 2 despite two stale pods).
+	if err := a.auditLiveSockets(ctx); err != nil {
+		t.Fatalf("scan 1: %v", err)
+	}
+	if len(probedAddrs) != 4 || probedAddrs["10.0.0.5:8443"] != 0 {
+		t.Fatalf("expected deterministic cap at first 4 sorted pods (a..d), probed %v", probedAddrs)
+	}
+	if got := a.liveDriftStreak.Count("apps/mix-svc/mix-tls"); got != 1 {
+		t.Fatalf("after scan 1 streak = %d, want 1", got)
+	}
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "mix-svc", "mix-tls")); v != 0 {
+		t.Fatalf("drift metric after scan 1 = %v, want 0", v)
+	}
+
+	// Flip EndpointSlice order before Scan 2 -> still probes a..d deterministically.
+	esCopy := es.DeepCopy()
+	esCopy.Endpoints[0], esCopy.Endpoints[4] = esCopy.Endpoints[4], esCopy.Endpoints[0]
+	if _, err := cs.DiscoveryV1().EndpointSlices("apps").Update(ctx, esCopy, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.beginLiveRun()
+	now = now.Add(15 * time.Minute)
+	if err := a.auditLiveSockets(ctx); err != nil {
+		t.Fatalf("scan 2: %v", err)
+	}
+	if got := a.liveDriftStreak.Count("apps/mix-svc/mix-tls"); got != 2 {
+		t.Fatalf("after scan 2 streak = %d, want 2", got)
+	}
+	if v := ptestutil.ToFloat64(metrics.TLSLiveSocketDrift.WithLabelValues("apps", "mix-svc", "mix-tls")); v != 1 {
+		t.Fatalf("drift metric after scan 2 = %v, want 1", v)
+	}
+}

@@ -142,15 +142,16 @@ func jwksCensus(log logr.Logger, allIPs []string, backends map[string]*backendPr
 	}
 }
 
-// expireQuarantine drops quarantined IPs whose backend is never coming
-// back: absent from the current address sets while probe-erring
+// expireQuarantine identifies quarantined IPs whose backend is never
+// coming back: absent from the current address sets while probe-erring
 // continuously for endpointGuardExpireCyc cycles means the backend is
 // permanently decommissioned — the endpoints reconciler stopped
-// re-adding it — so it leaves the quarantine set (annotation rewrite
-// + memQuarantine, done by the caller) instead of pinning a dead IP —
-// and the 10s re-apply cadence — forever. Mutates quarantinedIPs and
-// backends in place; returns the expired IPs.
-func expireQuarantine(log logr.Logger, backends map[string]*backendProbeState,
+// re-adding it — so it leaves quarantinedIPs (for the caller's SSOT
+// annotation rewrite) instead of pinning a dead IP forever. Only
+// quarantinedIPs is mutated here so the caller's patch writes the
+// reduced set; backend probe state, peer maps, and metrics are retired
+// by commitExpiredQuarantine ONLY after the SSOT write succeeds.
+func expireQuarantine(backends map[string]*backendProbeState,
 	activeIPs []string, quarantinedIPs map[string]bool) []string {
 	var toExpire []string
 	for _, ip := range slices.Sorted(maps.Keys(quarantinedIPs)) {
@@ -163,12 +164,24 @@ func expireQuarantine(log logr.Logger, backends map[string]*backendProbeState,
 	}
 	for _, ip := range toExpire {
 		delete(quarantinedIPs, ip)
-		delete(backends, ip)
+	}
+	return toExpire
+}
+
+// commitExpiredQuarantine drops backend probe state, peer tracking, and
+// metric series for expired IPs after the SSOT annotation update has
+// persisted. Deferring cleanup until post-write prevents a failed
+// EndpointSlice/Endpoints update from zeroing errStreak and forcing the
+// next sweep to re-accumulate endpointGuardExpireCyc failures.
+func (g *apiServerEndpointGuard) commitExpiredQuarantine(log logr.Logger, toExpire []string) {
+	for _, ip := range toExpire {
+		delete(g.backends, ip)
+		delete(g.peerHighWater, ip)
+		delete(g.peerNodeIPs, ip)
 		metrics.ForgetAPIBackend(ip)
 		log.Info("EXPIRE-QUARANTINE: backend absent from endpoints and unreachable — dropping quarantine",
 			"ip", ip, "errCycles", endpointGuardExpireCyc)
 	}
-	return toExpire
 }
 
 // evaluateBackends probes every backend (active + quarantined) and
@@ -241,15 +254,9 @@ func (g *apiServerEndpointGuard) evaluateBackends(ctx context.Context,
 	// the annotation, a write that can never empty the endpoint set,
 	// so it stays legal where address edits are banned — and its
 	// bookkeeping can never deadlock behind the early return.
-	toExpire := expireQuarantine(log, g.backends, activeIPs, quarantinedIPs)
-	if len(toExpire) > 0 {
-		for _, ip := range toExpire {
-			delete(g.peerHighWater, ip)
-			delete(g.peerNodeIPs, ip)
-		}
-		g.memQuarantine = maps.Clone(quarantinedIPs)
-		g.quarantineActive = len(quarantinedIPs) > 0
-	}
+	// Backend state/metrics cleanup waits in run() until the SSOT
+	// annotation update actually succeeds.
+	toExpire := expireQuarantine(g.backends, activeIPs, quarantinedIPs)
 	return results, toExpire
 }
 

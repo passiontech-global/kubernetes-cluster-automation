@@ -745,6 +745,42 @@ func TestCiliumIdentityAuditorHighCardinalityWarn(t *testing.T) {
 	}
 }
 
+// Regression test: the profiler must observe from the very first page so
+// high-cardinality labels concentrated in the first ~10k identities are
+// not skipped when totalIDs crosses ciliumActiveIdentityWarn on a later page.
+func TestCiliumIdentityAuditorProfilerObservesFirst10k(t *testing.T) {
+	objs := make([]runtime.Object, 0, ciliumActiveIdentityWarn+1)
+	for i := 0; i < ciliumActiveIdentityWarn; i++ {
+		name := strconv.Itoa(30000 + i)
+		objs = append(objs, ciliumIdentityLabeled(name,
+			map[string]string{
+				"k8s:early-leak":                  "val-" + name,
+				"k8s:io.kubernetes.pod.namespace": "app",
+			}))
+	}
+	objs = append(objs, ciliumIdentityLabeled("49999",
+		map[string]string{
+			"k8s:late-only":                   "single",
+			"k8s:io.kubernetes.pod.namespace": "app",
+		}))
+
+	dyn := testutil.NewDynamicClient(objs...)
+	a := &ciliumIdentityAuditor{queue: "cilium-identity-auditor",
+		cs: fake.NewSimpleClientset(), dyn: dyn}
+
+	var logs []string
+	l := funcr.New(func(_, args string) {
+		logs = append(logs, args)
+	}, funcr.Options{})
+	if err := a.run(logf.IntoContext(ctx, l)); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, fmt.Sprintf("k8s:early-leak(%d)", ciliumActiveIdentityWarn)) {
+		t.Fatalf("expected early-leak(%d) in topLabelKeys, got:\n%s", ciliumActiveIdentityWarn, joined)
+	}
+}
+
 type paginatedIdentityDyn struct {
 	dynamic.Interface
 	page1     []unstructured.Unstructured

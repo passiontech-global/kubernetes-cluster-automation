@@ -141,6 +141,7 @@ func (s *crdConversionSweep) evalCRDs() {
 	// emit fresh or drive a bounce (the apiserver-truth reasons —
 	// missing_service, zero_endpoints — stay live).
 	s.blind = probeBlind(s.ready)
+	servicesErrCounted := false
 	for i := range s.snap.CRDs {
 		crd := &s.snap.CRDs[i]
 		svcKey, svcNS, svcName, ok := guardstate.CRDConversionServiceKey(crd)
@@ -157,8 +158,12 @@ func (s *crdConversionSweep) evalCRDs() {
 		case err != nil:
 			// Can't verify — carry this CRD's last verdict forward
 			// rather than flap; absorbed sub-failure, sweep
-			// continues.
-			metrics.IncError(s.g.Queue)
+			// continues. ServicesErr is one shared census failure,
+			// so meter it at most once per sweep.
+			if !servicesErrCounted {
+				metrics.IncError(s.g.Queue)
+				servicesErrCounted = true
+			}
 			s.log.Error(err, "conversion webhook backend Service get failed",
 				"crd", crd.GetName(), "service", svcKey)
 			s.carryCRD(crd.GetName())
@@ -218,6 +223,13 @@ func (s *crdConversionSweep) carryCRD(crdName string) {
 // grant per sweep.
 func (s *crdConversionSweep) bounceHung(ctx context.Context) {
 	for _, svcKey := range s.hung {
+		// Check in-RAM per-service cooldown BEFORE paying per-pod API
+		// Reads inside oldestLiveBackingPod (mirrors bounceServiceKeys).
+		if s.b.bounceAt.CooledDown(svcKey, BounceCooldown, s.now) {
+			s.log.V(1).Info("conversion bounce: inside per-service cooldown — skipped",
+				"service", svcKey)
+			continue
+		}
 		target := s.b.oldestLiveBackingPod(ctx, s.snap, svcKey,
 			s.ready.BackingPods[svcKey], s.now)
 		if target == nil {

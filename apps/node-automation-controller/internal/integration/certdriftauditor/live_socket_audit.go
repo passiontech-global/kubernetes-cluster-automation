@@ -192,9 +192,7 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	var targets []liveProbeTarget
 	for i := range svcs {
 		svc := &svcs[i]
-		if target, ok := buildProbeTarget(svc, knownTLSSvcs, secrets, podsByNSName, podsByNS, epBySvc); ok {
-			targets = append(targets, target)
-		}
+		targets = append(targets, buildProbeTargets(svc, knownTLSSvcs, secrets, podsByNSName, podsByNS, epBySvc)...)
 	}
 	if len(targets) == 0 {
 		prune()
@@ -242,8 +240,17 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 			continue
 		}
 		streakKey := t.svc.Namespace + "/" + t.svc.Name + "/" + t.secret.name
-		seenStreaks[streakKey] = true
-		if a.liveDriftStreak.Hit(streakKey) < liveDriftConfirmScans {
+		// Hit the streak at most once per sweep even when multiple pods of
+		// the same Service serve stale certs, so liveDriftConfirmScans
+		// still spans distinct consecutive sweeps.
+		var streak int
+		if !seenStreaks[streakKey] {
+			seenStreaks[streakKey] = true
+			streak = a.liveDriftStreak.Hit(streakKey)
+		} else {
+			streak = a.liveDriftStreak.Count(streakKey)
+		}
+		if streak < liveDriftConfirmScans {
 			continue
 		}
 		mk := liveDriftMetricKey{namespace: t.svc.Namespace, service: t.svc.Name, secret: t.secret.name}

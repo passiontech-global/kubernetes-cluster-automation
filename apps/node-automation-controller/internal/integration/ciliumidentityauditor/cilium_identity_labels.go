@@ -15,6 +15,11 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
+// maxProfilerValuesPerKey caps the per-key distinct-hash set at the
+// 16-bit Cilium identity table limit so a pathological label cannot
+// grow the profiler unboundedly.
+const maxProfilerValuesPerKey = 65536
+
 // topSecurityLabelKeys profiles .spec.security-labels across the
 // identity list and returns the n keys carrying the most distinct
 // values, rendered "key(count)" for one structured log field.
@@ -22,10 +27,25 @@ import (
 // identity-table blow-up is always a high-cardinality key — a
 // per-pod label, a churning version tag — and the cardinality of
 // its VALUES is what names it (a key seen on every identity with
-// one fixed value mints nothing). Sort is count-desc then key-asc
-// so the report is deterministic.
+// one fixed value mints nothing). Values are hashed to 64-bit FNV-1a
+// digests so observing from the very first identity retains no label-
+// value strings. Sort is count-desc then key-asc so the report is
+// deterministic.
 type securityLabelProfiler struct {
-	values map[string]map[string]struct{}
+	values map[string]map[uint64]struct{}
+}
+
+func hashLabelValue(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
 }
 
 func (p *securityLabelProfiler) observe(id *unstructured.Unstructured) {
@@ -34,15 +54,17 @@ func (p *securityLabelProfiler) observe(id *unstructured.Unstructured) {
 		return
 	}
 	if p.values == nil {
-		p.values = map[string]map[string]struct{}{}
+		p.values = map[string]map[uint64]struct{}{}
 	}
 	for k, v := range sec {
 		set := p.values[k]
 		if set == nil {
-			set = map[string]struct{}{}
+			set = map[uint64]struct{}{}
 			p.values[k] = set
 		}
-		set[v] = struct{}{}
+		if len(set) < maxProfilerValuesPerKey {
+			set[hashLabelValue(v)] = struct{}{}
+		}
 	}
 }
 

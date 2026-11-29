@@ -138,14 +138,14 @@ func proxyUnreachableKubelet(err error) bool {
 // false — no fencer has certified the death, so the caller owes the
 // node the stateful split-brain gate before tainting). A probe ERROR
 // is only death evidence when probeErrDeadEvidence classifies it so
-// AND the sweep's canary (one healthy Ready=True node name, "" when
-// none exists) certifies the proxy path still answers: a global
-// konnectivity proxy outage produces the identical per-node failure,
-// and must never fence. Any other probe error is inconclusive — the
-// node is skipped this sweep, at Info not Error. reason carries the
-// evidence for the caller's logs; a dead=false result leaves it empty.
+// AND at least one sweep canary (healthy Ready=True worker node name;
+// empty when none exists) certifies the proxy path still answers: a
+// global konnectivity proxy outage produces the identical per-node
+// failure, and must never fence. Any other probe error is inconclusive
+// — the node is skipped this sweep, at Info not Error. reason carries
+// the evidence for the caller's logs; a dead=false result leaves it empty.
 func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
-	rem *remediationCache, nodeNames map[string]bool, canary string) (dead, viaSNR bool, reason string, err error) {
+	rem *remediationCache, nodeNames map[string]bool, canaries ...string) (dead, viaSNR bool, reason string, err error) {
 	log := logf.FromContext(ctx)
 
 	// Path (a): a fencer CR exists for the node.
@@ -175,8 +175,8 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 		// THIS kubelet to answer — but only a canary that still gets
 		// answers on the same path distinguishes a dead kubelet from
 		// a globally broken konnectivity proxy (or a cluster-wide
-		// Unknown wave, which has no Ready canary at all).
-		if probeErrDeadEvidence(ctx, err) && s.canaryCertifies(ctx, canary) {
+		// Unknown wave, which has no Ready worker canary at all).
+		if probeErrDeadEvidence(ctx, err) && s.canaryCertifies(ctx, canaries...) {
 			log.Info("fencing evidence: Ready=Unknown>30m + kubelet probe errored (kubelet unreachable through proxy)",
 				"node", n.Name, "err", err)
 			return true, false, "Ready=Unknown>30m + kubelet probe failed", nil
@@ -199,30 +199,54 @@ func (s *deadNodeSweeper) confirmedDead(ctx context.Context, n *corev1.Node,
 	return false, false, "", nil
 }
 
-// canaryCertifies runs the healthy-node canary probe: a transport-
-// level verdict for the suspect is trustworthy only when the same
-// proxy path just answered for a node that is Ready. A global
-// konnectivity proxy outage produces the identical per-node failures
-// everywhere — and no Ready node to certify the path (canary ""), so
-// any canary failure, or the absence of a canary, leaves the verdict
-// inconclusive.
-func (s *deadNodeSweeper) canaryCertifies(ctx context.Context, canary string) bool {
-	if canary == "" {
-		return false // no Ready node to certify the proxy path
+// canaryCertifies runs the healthy-node canary probe across candidate
+// Ready worker nodes: a transport-level verdict for the suspect is
+// trustworthy only when the same proxy path just answered for a worker
+// node that is Ready. Up to two candidates are tried so one transiently
+// flaky worker cannot mask a genuinely dead node, while a global
+// konnectivity proxy outage fails all of them — or yields no Ready
+// worker canary at all — leaving the verdict inconclusive.
+func (s *deadNodeSweeper) canaryCertifies(ctx context.Context, canaries ...string) bool {
+	for _, canary := range canaries {
+		if canary == "" || ctx.Err() != nil {
+			continue
+		}
+		if ok, err := s.probeFn(ctx, canary); err == nil && ok {
+			return true
+		}
 	}
-	ok, err := s.probeFn(ctx, canary)
-	return err == nil && ok
+	return false
 }
 
-// healthyCanaryName picks the sweep's canary: the first Ready=True
-// node in census order, or "" when no node is Ready — the empty result
-// is itself the global-outage shape the canary check must be
-// conservative about.
-func healthyCanaryName(nodes []corev1.Node) string {
+// healthyCanaryNames picks up to limit Ready=True non-control-plane
+// worker nodes in census order. Control-plane nodes are excluded because
+// on k0s clusters they report Ready without running a kubelet, so
+// probing /proxy/healthz on a CP node always fails and would silently
+// disable branch-(b) fencing whenever a CP node precedes workers in the
+// node list.
+func healthyCanaryNames(nodes []corev1.Node, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	var out []string
 	for i := range nodes {
-		if kube.NodeReady(&nodes[i]) {
-			return nodes[i].Name
+		if kube.IsControlPlane(&nodes[i]) || !kube.NodeReady(&nodes[i]) {
+			continue
 		}
+		out = append(out, nodes[i].Name)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// healthyCanaryName picks the sweep's primary canary: the first
+// Ready=True non-control-plane worker node in census order, or "" when
+// no Ready worker exists.
+func healthyCanaryName(nodes []corev1.Node) string {
+	if c := healthyCanaryNames(nodes, 1); len(c) > 0 {
+		return c[0]
 	}
 	return ""
 }

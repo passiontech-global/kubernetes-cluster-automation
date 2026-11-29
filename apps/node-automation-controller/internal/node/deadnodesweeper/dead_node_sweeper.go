@@ -96,10 +96,11 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 	// The PV access-mode census is likewise fetched once per sweep —
 	// every non-SNR suspect resolves attachment volume names off it.
 	pvModes := &pvCache{}
-	// One canary for the whole sweep: the Ready=True node that
-	// transport-level probe verdicts must be certified against ("" —
-	// every node Unknown — itself smells like a global proxy outage).
-	canary := healthyCanaryName(nodes)
+	// Up to 2 Ready worker canaries for the whole sweep: transport-level
+	// probe verdicts must be certified against a Ready worker kubelet
+	// (control-plane nodes are excluded because k0s CPs run no kubelet;
+	// 2 candidates prevent one flaky worker from masking a dead node).
+	canaries := healthyCanaryNames(nodes, 2)
 	tainted := 0
 	for _, nodeName := range names {
 		count := stuck[nodeName]
@@ -128,7 +129,7 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 			continue
 		}
 
-		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, remCache, nodeNames, canary)
+		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, remCache, nodeNames, canaries...)
 		if err != nil {
 			log.Error(err, "death check failed — node skipped (fail closed)",
 				"node", nodeName, "stuckPods", count)
