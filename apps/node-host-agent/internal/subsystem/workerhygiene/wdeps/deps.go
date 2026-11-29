@@ -231,4 +231,6 @@ type Deps struct {
 	CgroupMemoryHighThrottledPods prometheus.Gauge // pods experiencing silent memory.high throttling
 	OrphanSnapshotBytes           prometheus.Gauge // bytes held by orphaned containerd overlayfs snapshots
 	OrphanSnapshotCount           prometheus.Gauge // count of orphaned containerd overlayfs snapshots
+	// Wave-8 self-healing guards — Prometheus gauges registered on /metrics.
+	CSIGlobalMountStaleCount prometheus.Gauge // count of confirmed stale CSI globalmounts
 }

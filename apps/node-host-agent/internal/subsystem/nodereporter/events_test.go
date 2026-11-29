@@ -1055,6 +1055,11 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.CgroupMemoryHighThrottle,
 			defaultReason: "CgroupMemoryHighNormal",
 		},
+		{
+			latch:         latchdefs.LatchCSIStaleGlobalMount,
+			condType:      nodecond.CondCSIStaleGlobalMount,
+			defaultReason: "CSIGlobalMountsHealthy",
+		},
 	}
 
 	for _, tc := range cases {

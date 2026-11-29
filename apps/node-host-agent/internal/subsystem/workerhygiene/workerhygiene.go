@@ -186,12 +186,17 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_containerd_orphan_snapshot_count",
 		Help: "Count of orphaned containerd overlayfs snapshot directories past age threshold.",
 	})
+	d.CSIGlobalMountStaleCount = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_csi_stale_globalmount_count",
+		Help: "Count of confirmed stale CSI globalmount paths without active pods or containerd tasks.",
+	})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
 		d.Cycles, d.Actions, d.CiliumAllocated, d.CiliumLeaked,
 		d.CtrIngestsCleaned, d.CgroupMemoryHighThrottledPods,
-		d.OrphanSnapshotBytes, d.OrphanSnapshotCount); err != nil {
+		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
+		d.CSIGlobalMountStaleCount); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

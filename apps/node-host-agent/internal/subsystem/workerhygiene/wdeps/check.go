@@ -98,6 +98,10 @@ const (
 	// check labels keep their dispatch order.
 	CheckCgroupMemoryHighThrottle  = "cgroup-memory-high-throttle" // cgroup v2 memory.high silent throttle detector
 	CheckOrphanContainerdSnapshots = "containerd-orphan-snapshots" // orphaned containerd overlayfs snapshot leak detector
+
+	// Wave-8 self-healing guards — appended at the tail so existing
+	// check labels keep their dispatch order.
+	CheckCSIGlobalMount = "csi-stale-globalmount" // stale CSI globalmount without active pods or containerd tasks
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every
