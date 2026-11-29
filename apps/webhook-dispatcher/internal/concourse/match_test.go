@@ -104,6 +104,26 @@ func TestNormalizeRepo(t *testing.T) {
 	}
 }
 
+func TestNormalizeRepoZeroAllocLowercase(t *testing.T) {
+	inputs := []string{
+		"org/repo",
+		"  org/repo  ",
+		"git@github.com:org/repo.git",
+		"https://github.com/org/repo.git",
+		"ssh://git@github.com:2222/org/repo.git",
+		"https://github.com.evil.com@github.com/org/repo",
+		"github.com.evil.com/git@github.com:org/repo",
+	}
+	for _, in := range inputs {
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = NormalizeRepo(in)
+		})
+		if allocs != 0 {
+			t.Fatalf("NormalizeRepo(%q) allocated %.0f times, want 0", in, allocs)
+		}
+	}
+}
+
 func TestSourceRepo(t *testing.T) {
 	// "uri" wins when both keys are present — the same precedence the
 	// map-based decode had.

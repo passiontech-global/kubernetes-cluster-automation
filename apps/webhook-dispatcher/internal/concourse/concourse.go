@@ -82,9 +82,10 @@ type Client struct {
 	// linear scan of every resource in the team. Both are replaced
 	// wholesale on publish — never mutated in place — so serving a
 	// snapshot is race-free and Match returns value copies.
-	index     []Resource
-	lookup    map[indexKey][]Resource
-	fetchedAt time.Time
+	index           []Resource
+	lookup          map[indexKey][]Resource
+	pipelineUpdated map[pipelineKey]int64
+	fetchedAt       time.Time
 	// lastAttemptAt stamps the start of the most recent fetch attempt
 	// made by Resources — success or failure — so a failed fetch backs
 	// off instead of letting every caller block on a fresh fetch
@@ -124,6 +125,15 @@ type Client struct {
 	authOnce sync.Once
 	authPtr  atomic.Pointer[atcAuth]
 
+	// urlOnce caches normalized/escaped URL prefixes derived from
+	// BaseURL, Team, and WebhookToken so CheckWebhook and getJSON do
+	// not re-parse BaseURL or re-escape Team/WebhookToken per call.
+	urlOnce           sync.Once
+	cachedSafeBaseURL string
+	cachedTrimmedBase string
+	cachedTeamPrefix  string
+	cachedTokenQuery  string
+
 	// now is the internal clock — nil means time.Now. Seam for the
 	// index tests: they advance it instead of sleeping across real
 	// TTL/backoff windows. Production code leaves it nil.
@@ -156,20 +166,38 @@ func stripURLError(err error) error {
 	return err
 }
 
+func (c *Client) initURLCache() {
+	safe := c.BaseURL
+	if u, err := url.Parse(c.BaseURL); err == nil && u.User != nil {
+		u.User = nil
+		safe = u.String()
+	}
+	c.cachedSafeBaseURL = safe
+	c.cachedTrimmedBase = strings.TrimRight(safe, "/")
+	c.cachedTeamPrefix = "/api/v1/teams/" + url.PathEscape(c.Team) + "/"
+	c.cachedTokenQuery = "?webhook_token=" + url.QueryEscape(c.WebhookToken)
+}
+
 // SafeBaseURL renders BaseURL with any userinfo stripped — a Concourse
 // URL may carry basic-auth credentials in the authority, and the
 // value is logged on startup and every index refresh/failure. Logs
 // must never see them.
 func (c *Client) SafeBaseURL() string {
-	u, err := url.Parse(c.BaseURL)
-	if err != nil || u.User == nil {
-		return c.BaseURL
-	}
-	u.User = nil
-	return u.String()
+	c.urlOnce.Do(c.initURLCache)
+	return c.cachedSafeBaseURL
 }
 
 func (c *Client) safeBaseURL() string { return c.SafeBaseURL() }
+
+func (c *Client) trimmedBaseURL() string {
+	c.urlOnce.Do(c.initURLCache)
+	return c.cachedTrimmedBase
+}
+
+func (c *Client) webhookTokenQuery() string {
+	c.urlOnce.Do(c.initURLCache)
+	return c.cachedTokenQuery
+}
 
 // SameOriginRedirectPolicy builds an http.Client CheckRedirect that
 // allows redirects only back to the origin of base. CheckWebhook
@@ -231,10 +259,10 @@ func (c *Client) negCacheTTL() time.Duration {
 // the ATC status code so the caller can classify warn vs error;
 // transport errors return 0.
 func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
-	u := strings.TrimRight(c.SafeBaseURL(), "/") + c.apiPath(
+	u := c.trimmedBaseURL() + c.apiPath(
 		"pipelines/"+url.PathEscape(r.Pipeline)+
 			"/resources/"+url.PathEscape(r.Name)+"/check/webhook") +
-		"?webhook_token=" + url.QueryEscape(c.WebhookToken)
+		c.webhookTokenQuery()
 	if r.InstanceVarsQuery != "" {
 		// Instanced pipelines check under their instance vars —
 		// without ?vars.<key>= the ATC can't resolve which instance
@@ -262,7 +290,8 @@ func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
 const maxDrainBytes = 64 << 10
 
 func (c *Client) apiPath(p string) string {
-	return "/api/v1/teams/" + url.PathEscape(c.Team) + "/" + p
+	c.urlOnce.Do(c.initURLCache)
+	return c.cachedTeamPrefix + p
 }
 
 // maxJSONBody bounds how much of a 2xx ATC response getJSON will
@@ -280,7 +309,7 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	// is a credential problem, not a stale token.
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			strings.TrimRight(c.SafeBaseURL(), "/")+path, nil)
+			c.trimmedBaseURL()+path, nil)
 		if err != nil {
 			return stripURLError(err)
 		}

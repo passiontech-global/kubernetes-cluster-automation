@@ -1311,3 +1311,142 @@ func TestRefreshPanicRecovers(t *testing.T) {
 		t.Fatalf("post-panic RefreshIndex err = %v", err)
 	}
 }
+
+func TestFetchIndexIncrementalRefreshByLastUpdated(t *testing.T) {
+	stub := newATCStub(t, map[string]string{
+		"/api/v1/teams/main/pipelines": `[
+			{"name":"p1","last_updated":100},
+			{"name":"p2","last_updated":200},
+			{"name":"p3","instance_vars":{"env":"prod"},"last_updated":300},
+			{"name":"p_empty","last_updated":400}
+		]`,
+		"/api/v1/teams/main/pipelines/p1/config":      p1Body,
+		"/api/v1/teams/main/pipelines/p2/config":      p2Body,
+		"/api/v1/teams/main/pipelines/p3/config":      `{"config":{"resources":[{"name":"inst-git","type":"git","source":{"uri":"https://github.com/org/inst"}}]}}`,
+		"/api/v1/teams/main/pipelines/p_empty/config": `{"config":{"resources":[{"name":"tick","type":"time","source":{"interval":"1m"}}]}}`,
+	})
+	clk := newFakeClock()
+	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+
+	// 1. Cold start fetches /config for all 4 pipelines.
+	idx1, err := c.Resources(t.Context())
+	if err != nil {
+		t.Fatalf("initial Resources err = %v", err)
+	}
+	if len(idx1) != 5 {
+		t.Fatalf("initial index len = %d, want 5", len(idx1))
+	}
+	for _, p := range []string{"p1", "p2", "p3", "p_empty"} {
+		if got := stub.hitCount("/api/v1/teams/main/pipelines/" + p + "/config"); got != 1 {
+			t.Fatalf("initial %s/config hits = %d, want 1", p, got)
+		}
+	}
+
+	// 2. TTL expiry with unchanged last_updated skips every /config GET.
+	clk.Advance(c.ttl() + time.Second)
+	idx2, err := c.Resources(t.Context())
+	if err != nil {
+		t.Fatalf("incremental Resources err = %v", err)
+	}
+	if len(idx2) != 5 {
+		t.Fatalf("incremental index len = %d, want 5", len(idx2))
+	}
+	for _, p := range []string{"p1", "p2", "p3", "p_empty"} {
+		if got := stub.hitCount("/api/v1/teams/main/pipelines/" + p + "/config"); got != 1 {
+			t.Fatalf("unchanged %s/config hits = %d, want 1", p, got)
+		}
+	}
+
+	// 3. Only p2's last_updated changes -> only p2/config is re-fetched.
+	stub.setRoute("/api/v1/teams/main/pipelines", `[
+		{"name":"p1","last_updated":100},
+		{"name":"p2","last_updated":201},
+		{"name":"p3","instance_vars":{"env":"prod"},"last_updated":300},
+		{"name":"p_empty","last_updated":400}
+	]`)
+	stub.setRoute("/api/v1/teams/main/pipelines/p2/config",
+		`{"config":{"resources":[{"name":"repo-updated","type":"git","source":{"uri":"https://github.com/org/updated"}}]}}`)
+	clk.Advance(c.ttl() + time.Second)
+	idx3, err := c.Resources(t.Context())
+	if err != nil {
+		t.Fatalf("p2-updated Resources err = %v", err)
+	}
+	if got := stub.hitCount("/api/v1/teams/main/pipelines/p2/config"); got != 2 {
+		t.Fatalf("updated p2/config hits = %d, want 2", got)
+	}
+	for _, p := range []string{"p1", "p3", "p_empty"} {
+		if got := stub.hitCount("/api/v1/teams/main/pipelines/" + p + "/config"); got != 1 {
+			t.Fatalf("unchanged %s/config hits = %d, want 1", p, got)
+		}
+	}
+	if matches := c.Match("git", []string{"org/updated"}); len(matches) != 1 || matches[0].Name != "repo-updated" {
+		t.Fatalf("Match(org/updated) = %+v, want repo-updated", matches)
+	}
+	if len(idx3) != 5 {
+		t.Fatalf("p2-updated index len = %d, want 5", len(idx3))
+	}
+
+	// 4. Changing instance_vars on p3 with same last_updated invalidates the key.
+	stub.setRoute("/api/v1/teams/main/pipelines", `[
+		{"name":"p1","last_updated":100},
+		{"name":"p2","last_updated":201},
+		{"name":"p3","instance_vars":{"env":"staging"},"last_updated":300},
+		{"name":"p_empty","last_updated":400}
+	]`)
+	clk.Advance(c.ttl() + time.Second)
+	idx4, err := c.Resources(t.Context())
+	if err != nil {
+		t.Fatalf("re-instanced p3 Resources err = %v", err)
+	}
+	if got := stub.hitCount("/api/v1/teams/main/pipelines/p3/config"); got != 2 {
+		t.Fatalf("re-instanced p3/config hits = %d, want 2", got)
+	}
+	var p3Vars string
+	for _, r := range idx4 {
+		if r.Pipeline == "p3" {
+			p3Vars = r.InstanceVarsQuery
+		}
+	}
+	if !strings.Contains(p3Vars, "staging") {
+		t.Fatalf("p3 InstanceVarsQuery = %q, want staging", p3Vars)
+	}
+
+	// 5. Failed /config fetch on a bumped last_updated carries old resources
+	//    and preserves old last_updated (201, NOT 202), so recovery retries.
+	stub.setRoute("/api/v1/teams/main/pipelines", `[
+		{"name":"p1","last_updated":100},
+		{"name":"p2","last_updated":202},
+		{"name":"p3","instance_vars":{"env":"staging"},"last_updated":300},
+		{"name":"p_empty","last_updated":400}
+	]`)
+	stub.fail("/api/v1/teams/main/pipelines/p2/config", http.StatusInternalServerError)
+	clk.Advance(c.ttl() + time.Second)
+	if _, err := c.Resources(t.Context()); err != nil {
+		t.Fatalf("partial-fail Resources err = %v", err)
+	}
+	if got := stub.hitCount("/api/v1/teams/main/pipelines/p2/config"); got != 3 {
+		t.Fatalf("failed p2/config hits = %d, want 3", got)
+	}
+	stub.unfail("/api/v1/teams/main/pipelines/p2/config")
+	stub.setRoute("/api/v1/teams/main/pipelines/p2/config",
+		`{"config":{"resources":[{"name":"repo-202","type":"git","source":{"uri":"https://github.com/org/v202"}}]}}`)
+	clk.Advance(c.ttl() + time.Second)
+	if _, err := c.Resources(t.Context()); err != nil {
+		t.Fatalf("recovery Resources err = %v", err)
+	}
+	if got := stub.hitCount("/api/v1/teams/main/pipelines/p2/config"); got != 4 {
+		t.Fatalf("recovery p2/config hits = %d, want 4", got)
+	}
+	if matches := c.Match("git", []string{"org/v202"}); len(matches) != 1 {
+		t.Fatalf("Match(org/v202) = %+v, want 1 resource", matches)
+	}
+
+	// 6. Forced Refresh still re-fetches /config even when last_updated matches.
+	clk.Advance(c.minRefreshInterval() + time.Second)
+	if _, err := c.Refresh(t.Context()); err != nil {
+		t.Fatalf("forced Refresh err = %v", err)
+	}
+	if got := stub.hitCount("/api/v1/teams/main/pipelines/p1/config"); got != 2 {
+		t.Fatalf("forced Refresh p1/config hits = %d, want 2", got)
+	}
+}

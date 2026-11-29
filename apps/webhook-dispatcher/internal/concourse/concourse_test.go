@@ -469,3 +469,46 @@ func TestSafeBaseURLStripsUserinfoInRequests(t *testing.T) {
 		t.Fatalf("saw %d requests (%v), want 3 (token, getJSON, CheckWebhook)", len(seenURLs), seenURLs)
 	}
 }
+
+func TestClientURLCacheMutatedBeforeFirstCall(t *testing.T) {
+	t.Parallel()
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/sky/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/check/webhook") {
+			gotPath = r.URL.EscapedPath()
+			gotQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	// Mutate fields after zero-value construction, before first method call.
+	c := &Client{}
+	c.BaseURL = strings.Replace(srv.URL, "http://", "http://u:p@", 1) + "//"
+	c.Team = "team one"
+	c.WebhookToken = "tok+1=2"
+
+	if got, want := c.SafeBaseURL(), srv.URL+"//"; got != want {
+		t.Fatalf("SafeBaseURL() = %q, want %q", got, want)
+	}
+	if got, want := c.apiPath("pipelines"), "/api/v1/teams/team%20one/pipelines"; got != want {
+		t.Fatalf("apiPath = %q, want %q", got, want)
+	}
+	code, err := c.CheckWebhook(t.Context(), Resource{Pipeline: "p1", Name: "r1"})
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("CheckWebhook = (%d, %v), want (201, nil)", code, err)
+	}
+	if wantPath := "/api/v1/teams/team%20one/pipelines/p1/resources/r1/check/webhook"; gotPath != wantPath {
+		t.Fatalf("CheckWebhook path = %q, want %q", gotPath, wantPath)
+	}
+	if wantQuery := "webhook_token=tok%2B1%3D2"; gotQuery != wantQuery {
+		t.Fatalf("CheckWebhook query = %q, want %q", gotQuery, wantQuery)
+	}
+}

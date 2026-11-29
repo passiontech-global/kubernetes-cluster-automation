@@ -124,7 +124,7 @@ type tokenFlight struct {
 // the pointer without taking any lock.
 func (c *Client) ensureAuth() *atcAuth {
 	c.authOnce.Do(func() {
-		safe := strings.TrimRight(c.SafeBaseURL(), "/")
+		safe := c.trimmedBaseURL()
 		c.authPtr.Store(&atcAuth{
 			client:      c.httpClient(),
 			baseURL:     safe,

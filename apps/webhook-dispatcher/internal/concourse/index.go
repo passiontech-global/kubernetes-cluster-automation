@@ -64,7 +64,8 @@ func (c *Client) since(t time.Time) time.Duration { return c.clock().Sub(t) }
 // via flight.err. It owns the flight's whole lifecycle — install,
 // clear, done-close — so EVERY caller (starter included) is just a
 // waiter on done; no caller blocks inside fetchIndex itself.
-func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev []Resource) {
+func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
+	prev []Resource, prevUpdated map[pipelineKey]int64, forced bool) {
 	// WithoutCancel strips the caller's deadline AND cancellation:
 	// the fetch is shared work — a 7s wait-budget expiring on one
 	// delivery must not abort the fetch other deliveries joined.
@@ -92,7 +93,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 				"concourse_url", c.safeBaseURL(), "team", c.Team, "panic", r)
 		}
 	}()
-	index, err := c.fetchIndex(fetchCtx, prev)
+	index, nextUpdated, err := c.fetchIndexWithState(fetchCtx, prev, prevUpdated, forced)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -116,6 +117,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 		// mutated after this publish (serving paths clone out for
 		// callers), so the cache can own it directly.
 		c.index = index
+		c.pipelineUpdated = nextUpdated
 		c.fetchedAt = c.clock()
 		c.lookup = newLookup(c.index)
 		c.lastErr = nil
@@ -281,8 +283,9 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 		// map of value copies), so the current index can be handed
 		// over without a defensive clone.
 		prev := c.index
+		prevUpdated := c.pipelineUpdated
 		c.mu.Unlock()
-		go c.runFetch(ctx, flight, prev)
+		go c.runFetch(ctx, flight, prev, prevUpdated, false)
 		// The starter waits on ITS OWN flight rather than looping:
 		// joiners with a stale index are answered instantly above,
 		// but this caller asked for the refresh — it gets the
@@ -467,8 +470,9 @@ func (c *Client) refresh(ctx context.Context, clone bool) ([]Resource, error) {
 		// Same as resources: fetchIndex never mutates prev — no
 		// defensive clone needed.
 		prev := c.index
+		prevUpdated := c.pipelineUpdated
 		c.mu.Unlock()
-		go c.runFetch(ctx, flight, prev)
+		go c.runFetch(ctx, flight, prev, prevUpdated, true)
 		// Wait on OUR OWN flight directly via the same helper the
 		// join path uses — never loop back to the top: the throttle
 		// was stamped milliseconds ago, so re-deciding could answer
