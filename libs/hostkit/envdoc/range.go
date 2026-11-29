@@ -335,8 +335,12 @@ func (s *fileScan) scanKnobLit(cl *ast.CompositeLit) bool {
 		return false
 	}
 	unresolvedBefore := len(s.res.Unresolved)
-	s.addKey(nameExpr, namePos)
-	clean := len(s.res.Unresolved) == unresolvedBefore
+	resolved := s.addKey(nameExpr, namePos)
+	clean := resolved && len(s.res.Unresolved) == unresolvedBefore
+	if !resolved && len(s.res.Unresolved) == unresolvedBefore {
+		s.res.Unresolved = append(s.res.Unresolved,
+			s.site(s.fset, namePos)+" (knob name)")
+	}
 	if resolveLit == nil || resolveLit.Body == nil || resolveLit.Type == nil || resolveLit.Type.Params == nil {
 		return false
 	}
@@ -354,13 +358,15 @@ func (s *fileScan) scanKnobLit(cl *ast.CompositeLit) bool {
 	}
 	// Resolve's FuncLit pushes its own scope (+1) when entered, so the
 	// binding's scopeDepth must exceed the FuncLit param scope (+1) so
-	// addKey recognizes k as knob-bound rather than shadowed by the param.
+	// addKey recognizes k as knob-bound rather than shadowed by the param,
+	// while a top-level local declaration inside Resolve.Body (at +2) is
+	// caught as shadowing k.
 	s.stack = append(s.stack, &rangeFrame{
 		body:       resolveLit.Body,
 		names:      map[string]bindPos{paramName: bindValue},
 		coverValue: clean,
 		dynValue:   !clean,
-		scopeDepth: len(s.scopes) + 2,
+		scopeDepth: len(s.scopes) + 1,
 	})
 	return true
 }
@@ -560,24 +566,28 @@ func (s *fileScan) scanCall(e *ast.CallExpr) {
 // inner local declaration), resolves an unshadowed package-level
 // string const, and reports anything else as unresolved — an env key
 // the scanner cannot name is one docs/env.md cannot be checked against.
-func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) {
+// Reports whether expr statically resolved to a literal/const/clean-range key.
+func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) bool {
 	switch k := expr.(type) {
 	case *ast.ParenExpr:
-		s.addKey(k.X, pos)
+		return s.addKey(k.X, pos)
 	case *ast.BasicLit:
 		if k.Kind != token.STRING {
-			return
+			return false
 		}
 		if v, err := strconv.Unquote(k.Value); err == nil {
 			s.record(s.fset, v, pos)
+			return true
 		}
+		return false
 	case *ast.BinaryExpr:
 		if v, ok := evalStaticStringExpr(k, s.resolvePkgConst); ok {
 			s.record(s.fset, v, pos)
-			return
+			return true
 		}
 		s.res.Unresolved = append(s.res.Unresolved,
 			s.site(s.fset, pos)+" (computed)")
+		return false
 	case *ast.Ident:
 		localDepth := s.localDeclDepth(k.Name)
 		if bound, clean, scopeDepth := s.rangeResolve(k.Name, k.Pos()); bound && localDepth < scopeDepth {
@@ -585,30 +595,32 @@ func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) {
 				// Bound to a []string literal already recorded at the
 				// RangeStmt with no dynamic sibling — the keys are
 				// covered.
-				return
+				return true
 			}
 			// Bound-but-unclean range variable shadows any outer
 			// package const: never fall through to s.consts.
 			s.res.Unresolved = append(s.res.Unresolved,
 				fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
-			return
+			return false
 		}
 		if localDepth >= 0 {
 			// Local var/const/:=/param shadows any package-level const.
 			s.res.Unresolved = append(s.res.Unresolved,
 				fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
-			return
+			return false
 		}
 		if v, ok := s.consts[k.Name]; ok {
 			s.record(s.fset, v, pos)
-			return
+			return true
 		}
 		// An identifier that is neither a string const nor a
 		// recorded range variable — the scanner cannot name the key.
 		s.res.Unresolved = append(s.res.Unresolved,
 			fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
+		return false
 	default:
 		// Selector (e.g. envnames.EnvFoo) or call result — kept quiet
 		// when another package owns the constant table.
+		return false
 	}
 }

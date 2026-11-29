@@ -79,3 +79,55 @@ func dynName() string { return "X" }
 		t.Fatalf("Unresolved = %v (count=%d), want 2 (reassigned range var + computed binary expr)", res.Unresolved, len(res.Unresolved))
 	}
 }
+
+func TestScanTreeKnobTopLevelShadowAndDynamicName(t *testing.T) {
+	root := t.TempDir()
+	envxDir := filepath.Join(root, "envxlib")
+	fixtureEnvx(t, envxDir)
+	modRoot := filepath.Join(root, "mod")
+
+	writeFile(t, filepath.Join(modRoot, "cmd", "app", "main.go"), `package main
+
+import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+
+func main() {
+	_ = envx.Knob{
+		Name: "KNOB_TOP_SHADOW_ENV",
+		Resolve: func(k string) {
+			k := dynName()
+			_ = envx.Getenv(k, "1")
+		},
+	}
+	_ = envx.Knob{
+		Name: dynName(),
+		Resolve: func(k string) {
+			_ = envx.Getenv(k, "1")
+		},
+	}
+	_ = envx.Knob{
+		Name: dynName(),
+	}
+}
+
+func dynName() string { return "X" }
+`)
+
+	res, err := ScanTree(Options{
+		Root:    modRoot,
+		EnvxDir: envxDir,
+	})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	if _, ok := res.Referenced["KNOB_TOP_SHADOW_ENV"]; !ok {
+		t.Fatalf("Referenced missing KNOB_TOP_SHADOW_ENV: %v", res.Referenced)
+	}
+	// Expect 4 unresolved entries:
+	// 1. shadowed k inside KNOB_TOP_SHADOW_ENV's Resolve
+	// 2. dynamic Knob.Name on first dynamic Knob
+	// 3. unclean k inside first dynamic Knob's Resolve
+	// 4. dynamic Knob.Name on second dynamic Knob (no Resolve)
+	if len(res.Unresolved) != 4 {
+		t.Fatalf("Unresolved = %v (count=%d), want 4", res.Unresolved, len(res.Unresolved))
+	}
+}
