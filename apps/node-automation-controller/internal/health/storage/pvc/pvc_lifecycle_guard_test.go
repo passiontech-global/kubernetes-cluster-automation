@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -28,7 +30,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func pvcDeadlockSeries(t *testing.T, ns, pvc, reason string) (float64, bool) {
@@ -341,8 +347,8 @@ func TestPVCLifecycleReleasedPVAndVolumeSnapshotAnd403_404(t *testing.T) {
 	})
 	chk.Dyn = dyn404
 	res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if !res403.Pass || res403.Infra != nil {
-		t.Fatalf("403/404 sweep must pass with nil Infra, got %+v", res403)
+	if res403.Pass || res403.Infra != nil || res403.Why == "" {
+		t.Fatalf("403/404 sweep with held pv-stale must FAIL with Why and nil Infra, got %+v", res403)
 	}
 	if _, ok := pvReleasedStaleSeries(t, "pv-stale", "ceph-block"); !ok {
 		t.Fatal("403 on PVs should carry held pv-stale series")
@@ -561,4 +567,94 @@ func TestPVCLifecycleImmediateSCNotMisclassifiedAsWaitForFirstConsumer(t *testin
 	if v, ok := pvcDeadlockSeries(t, "apps", "pvc-imm", pvcDeadlockPendingTimeout); !ok || v != 1 {
 		t.Fatalf("expected provisioning_timeout=1 for Immediate SC, got v=%v ok=%v", v, ok)
 	}
+}
+
+func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+
+	t.Run("maybeTaintCSIPressureNode does not refund on error and honors TargetBreaker", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}}
+		cs := fake.NewSimpleClientset(node)
+		cs.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+
+		// Patch error consumes the 1 budget grant AND the 1 TargetBreaker slot (no refund on err!=nil).
+		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now, "w1")
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); proceed {
+			t.Fatal("API error on TaintNode must NOT refund budget grant")
+		}
+
+		// Re-arm budget and verify TargetBreaker opens for w1 and refunds the unused budget grant.
+		heal.ConfigureBudget(1, time.Hour)
+		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now.Add(time.Minute), "w1")
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now.Add(time.Minute)); !proceed {
+			t.Fatal("TargetBreaker denial must refund the unused budget grant")
+		}
+	})
+
+	t.Run("maybeDeleteOldRWOPod honors L1 hold and deletes via heal.DeletePod without InvalidatePods", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		heldNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "w-hold",
+				Annotations: map[string]string{
+					nodecond.AnnoLocalRemediationUntil: now.Add(2 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "old-pod", UID: types.UID("uid-old")},
+			Spec:       corev1.PodSpec{NodeName: "w-hold"},
+		}
+		cs := fake.NewSimpleClientset(heldNode, pod)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+
+		// L1 hold active -> heal.DeletePod defers cleanly without deleting and refunds budget grant.
+		chk.maybeDeleteOldRWOPod(sctx, logr.Discard(), now, "web", pod)
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "old-pod", metav1.GetOptions{}); err != nil {
+			t.Fatalf("L1-held pod should not be deleted, err=%v", err)
+		}
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); !proceed {
+			t.Fatal("L1-hold deferral must refund budget grant")
+		}
+
+		// Clear L1 hold -> heal.DeletePod deletes pod and tombstones UID in sweep overlay (no re-LIST).
+		heal.ConfigureBudget(1, time.Hour)
+		heldNode.Annotations = nil
+		_, _ = cs.CoreV1().Nodes().Update(ctx, heldNode, metav1.UpdateOptions{})
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		_, _ = chk.AllPods(sctx2) // warm pod snapshot
+		podLists := 0
+		cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			podLists++
+			return false, nil, nil
+		})
+		chk.maybeDeleteOldRWOPod(sctx2, logr.Discard(), now.Add(time.Minute), "web", pod)
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "old-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("unheld pod should be deleted, err=%v", err)
+		}
+		if !kube.IsPodDeleted(sctx2, pod.UID) {
+			t.Fatal("heal.DeletePod must tombstone pod UID in sweep overlay")
+		}
+		if _, err := chk.AllPods(sctx2); err != nil || podLists != 0 {
+			t.Fatalf("AllPods after maybeDeleteOldRWOPod triggered %d re-LISTs, want 0 (err=%v)", podLists, err)
+		}
+		_ = probefw.SelfHealKey
+	})
 }

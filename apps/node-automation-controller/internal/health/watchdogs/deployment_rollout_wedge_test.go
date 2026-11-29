@@ -626,3 +626,32 @@ func TestRolloutWedgeDoesNotLeakGaugeOnPodsInInfraError(t *testing.T) {
 		t.Fatalf("orphaned gauge leaked after PodsIn Infra error: %v", m)
 	}
 }
+
+func TestRolloutWedgeStage2ErrorDoesNotRefundGrant(t *testing.T) {
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	dep := wedgeDep("apps", "stage2-err", 2, "ProgressDeadlineExceeded",
+		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
+	oldRS := wedgeRS("apps", "stage2-err-1", dep.UID, "stage2-err", rolloutWedgeMinAge+time.Minute)
+	oldRS.Annotations = map[string]string{"deployment.kubernetes.io/revision": "1"}
+	oldRS.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+	newRS := wedgeRS("apps", "stage2-err-2", dep.UID, "stage2-err", rolloutWedgeMinAge+time.Minute)
+	newRS.Annotations = map[string]string{"deployment.kubernetes.io/revision": "2"}
+	newRS.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+	cs := fake.NewSimpleClientset(dep, oldRS, newRS)
+	cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver patch error")
+	})
+
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	ch := &deploymentRolloutWedgeCheck{Deps: d}
+	probetest.FreezeNow(d, now)
+	sctx := probetest.SweepCtx(ctx, ch.Deps)
+	ch.Run(sctx)
+
+	if templateNudged(t, cs, "apps", "stage2-err") {
+		t.Fatal("Stage 2 API error must NOT refund budget grant to Stage 3 nudge")
+	}
+}

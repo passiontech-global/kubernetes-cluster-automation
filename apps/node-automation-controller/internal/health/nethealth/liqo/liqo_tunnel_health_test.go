@@ -426,8 +426,8 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 		dynBlocked.PrependReactor("list", r, forbidden(r))
 	}
 	chk.Dyn = dynBlocked
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
-		t.Fatalf("403 families must pass with nil Infra, got %+v", res)
+	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass || res.Infra != nil || res.Why == "" {
+		t.Fatalf("403 families with held tuple must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_liqo_peer_unhealthy",
 		map[string]string{"peer": "peer-b", "reason": "connection_disconnected"}); !ok || v != 1 {

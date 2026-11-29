@@ -190,8 +190,8 @@ func TestDRAClaimWedgeGuardAutoSkipAnd403AndEmpty(t *testing.T) {
 		res2 := chk.Run(sctx2)
 		probetest.VerifySweep(sctx2)
 		probetest.AssertCounterDelta(t, p.Deps.Name, before, 0)
-		if !res2.Pass || res2.Infra != nil {
-			t.Fatalf("403 Run = %+v, want Pass=true Infra=nil", res2)
+		if res2.Pass || res2.Infra != nil || res2.Why == "" {
+			t.Fatalf("403 Run with held series = %+v, want Pass=false Why!=empty Infra=nil", res2)
 		}
 		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_dra_claim_wedged",
 			map[string]string{"namespace": "gpu-ns", "claim": "gpu-unalloc", "reason": draReasonUnallocatedStuck}); !ok || v != 1 {

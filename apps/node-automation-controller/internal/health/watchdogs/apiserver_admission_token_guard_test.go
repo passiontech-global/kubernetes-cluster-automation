@@ -99,12 +99,12 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 		t.Fatalf("expected 3 APIServerAdmissionTokenAnomaly events, got %d err=%v", len(evs.Items), err)
 	}
 
-	// Sweep 3: Prometheus temporarily unavailable -> carry forward existing gauges without error.
+	// Sweep 3: Prometheus temporarily unavailable -> carry forward existing gauges and keep FAIL without Infra error.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(p.Deps, base.Add(13*time.Minute))
 	resCarry := probetest.RunCheck(ctx, p.Deps, chk)
-	if !resCarry.Pass || resCarry.Infra != nil {
-		t.Fatalf("expected graceful pass on prom unavailable, got %+v", resCarry)
+	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
+		t.Fatalf("expected FAIL with Why and nil Infra on prom unavailable while carrying, got %+v", resCarry)
 	}
 	if m := probetest.FindMetric(t, "node_automation_apiserver_admission_token_anomaly", map[string]string{
 		"kind": anomalyKindWebhookLatency, "target": "validating/slow-webhook.example.com",

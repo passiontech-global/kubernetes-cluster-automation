@@ -28,18 +28,21 @@ import (
 // scanOperatorResources for why the clear is deferred (shared-GVR
 // sibling signatures under BUG-C5).
 type opResolvedObj struct {
-	o   *unstructured.Unstructured
-	gvr schema.GroupVersionResource
+	o      *unstructured.Unstructured
+	gvr    schema.GroupVersionResource
+	objKey string
 }
 
 // opScan is one operator's CR signature scan result: the live stuck
-// keys, the resolved objects held for the post-scan stamp clear, the
-// frozen reasons whose persistence windows landed, and whether the
-// scan was incomplete — an incomplete scan must not prune first-seen
-// nor clear held series, the caller carries the operator's held
-// tuples forward instead.
+// keys, the live object identities (operator/resource/ns/name across
+// any predicate), the resolved objects held for the post-scan stamp
+// clear, the frozen reasons whose persistence windows landed, and
+// whether the scan was incomplete — an incomplete scan must not prune
+// first-seen nor clear held series, the caller carries the operator's
+// held tuples forward instead.
 type opScan struct {
 	live          map[string]bool
+	liveObjs      map[string]bool
 	resolved      map[string]opResolvedObj
 	reasonsFrozen map[string]bool
 	evalFailed    bool
@@ -129,6 +132,7 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 
 	scan := opScan{
 		live:          map[string]bool{},
+		liveObjs:      map[string]bool{},
 		resolved:      map[string]opResolvedObj{},
 		reasonsFrozen: map[string]bool{},
 	}
@@ -168,11 +172,12 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 		}
 		for i := range items {
 			o := &items[i]
-			key := op.name + "/" + res.gvr.Resource + "/" +
-				o.GetNamespace() + "/" + o.GetName() + "/" + res.reason
+			objKey := op.name + "/" + res.gvr.Resource + "/" +
+				o.GetNamespace() + "/" + o.GetName()
+			key := objKey + "/" + res.reason
 			if !res.stuck(o) {
 				if _, ok := scan.resolved[key]; !ok {
-					scan.resolved[key] = opResolvedObj{o: o, gvr: res.gvr}
+					scan.resolved[key] = opResolvedObj{o: o, gvr: res.gvr, objKey: objKey}
 				}
 				continue
 			}
@@ -187,6 +192,7 @@ func (p *operatorWorkqueueCheck) scanOperatorResources(ctx context.Context,
 				continue
 			}
 			scan.live[key] = true
+			scan.liveObjs[objKey] = true
 			// The window gates healOperatorLeader's leader-pod
 			// delete — an operator restart must not re-arm it
 			// from zero, so the first-seen rides the stuck CR
@@ -223,7 +229,7 @@ func (p *operatorWorkqueueCheck) settleOperatorWindows(ctx context.Context,
 	// and absorbed (the ledger half was already Forgotten);
 	// the stamp retries next sweep.
 	for k, ro := range scan.resolved {
-		if scan.live[k] {
+		if scan.live[k] || scan.liveObjs[ro.objKey] {
 			continue
 		}
 		if err := heal.ClearPersistedFirstSeen(ctx, log,

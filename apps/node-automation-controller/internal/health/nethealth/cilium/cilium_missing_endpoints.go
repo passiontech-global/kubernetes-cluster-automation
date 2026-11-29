@@ -174,13 +174,14 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// it), and an Infra error would reconcile-error every sweep.
 		// "Can't tell" carries the held tuples instead of reading as
 		// resolved; streaks stay frozen until a sweep can evaluate.
+		// CarryLedger leaves empty ledgers as Pass=true while keeping
+		// non-empty carried failures at FAIL consistent with the gauge.
 		log.V(1).Info("cilium endpoint census skipped (403)", "error", err)
 		var rep probefw.SweepReport
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-		}
-		rep.Close(&p.emitted, ciliumMissingCEPPodsGauge.DeleteLabelValues)
-		return probefw.Result{Pass: true}
+		rep.CarryLedger(&p.emitted, "ciliumendpoint list forbidden (403)")
+		return rep.Result(&p.emitted, ciliumMissingCEPPodsGauge.DeleteLabelValues,
+			fmt.Sprintf("pods missing a programmed CiliumEndpoint across %d sweeps: ",
+				ciliumCEPMinStreak), ", ")
 	case err != nil:
 		return probefw.Result{Infra: fmt.Errorf("list ciliumendpoints: %w", err)}
 	}

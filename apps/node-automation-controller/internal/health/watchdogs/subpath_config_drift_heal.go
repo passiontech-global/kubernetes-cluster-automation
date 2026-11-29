@@ -49,6 +49,19 @@ func subPathReferencedObjects(podSpec *corev1.PodSpec) (cms, secs []string) {
 	return cms, secs
 }
 
+func subPathWorkloadUsesForbiddenSecret(w subPathWorkload, forbiddenSecs map[string]bool) bool {
+	if len(forbiddenSecs) == 0 {
+		return false
+	}
+	_, secs := subPathReferencedObjects(w.podSpec)
+	for _, s := range secs {
+		if forbiddenSecs[w.ns+"/"+s] {
+			return true
+		}
+	}
+	return false
+}
+
 func subPathFreshPods(w subPathWorkload, pods []*corev1.Pod,
 	driftStart time.Time) (bool, int) {
 

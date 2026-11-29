@@ -46,15 +46,11 @@ func (c *pvcLifecycleGuardCheck) scanDefaultStorageClasses(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("StorageClass list skipped (403)", "error", err)
-		for k, lv := range c.scDefaultEmitted.Last() {
-			scDefaultRep.Carry(k, lv)
-		}
+		scDefaultRep.CarryLedgerTo(&c.scDefaultEmitted, "storageclass list forbidden (403)", summaryRep, nil)
 		return
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list storageclasses for default check: %w", err))
-		for k, lv := range c.scDefaultEmitted.Last() {
-			scDefaultRep.Carry(k, lv)
-		}
+		scDefaultRep.CarryLedgerTo(&c.scDefaultEmitted, "storageclass list error", summaryRep, nil)
 		return
 	}
 
@@ -110,9 +106,7 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 ) {
 	pvcs, err := c.AllPVCs(ctx)
 	if err != nil {
-		for k, lv := range c.rwoEmitted.Last() {
-			rwoRep.Carry(k, lv)
-		}
+		rwoRep.CarryLedgerTo(&c.rwoEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}
 
@@ -145,9 +139,7 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 				break
 			}
 		}
-		for k, lv := range c.rwoEmitted.Last() {
-			rwoRep.Carry(k, lv)
-		}
+		rwoRep.CarryLedgerTo(&c.rwoEmitted, "rwo deadlock census skipped", summaryRep, nil)
 		return
 	}
 
@@ -331,24 +323,22 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	case !proceed:
 		return
 	}
-	err := c.CS.CoreV1().Pods(oldPod.Namespace).Delete(ctx, oldPod.Name, kube.UIDDeleteOptions(oldPod.UID, ""))
-	switch {
-	case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
-		heal.RefundGrant(now)
-		kube.MarkPodDeleted(ctx, oldPod.UID)
-	case apierrors.IsForbidden(err):
-		heal.RefundGrant(now)
-		log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
-	case err != nil:
+	deleted, err := heal.DeletePod(ctx, c.CS, &c.rwoHeals, ck, oldPod, now)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
+			return
+		}
 		metrics.IncError(c.Name)
 		log.Error(err, "RWO deadlock old pod delete failed", "pod", oldPod.Namespace+"/"+oldPod.Name)
-	default:
-		c.rwoHeals.Stamp(ck, now)
-		kube.MarkPodDeleted(ctx, oldPod.UID)
-		c.InvalidatePods(ctx)
-		log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
-			"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
+		return
 	}
+	if !deleted {
+		heal.RefundGrant(now)
+		return
+	}
+	log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",
+		"pod", oldPod.Namespace+"/"+oldPod.Name, "deployment", depName, "node", oldPod.Spec.NodeName)
 }
 
 func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
@@ -373,9 +363,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 		return
 	default:
 		summaryRep.InfraErr(fmt.Errorf("list csinodes: %w", err))
-		for k, lv := range c.csiEmitted.Last() {
-			csiRep.Carry(k, lv)
-		}
+		csiRep.CarryLedgerTo(&c.csiEmitted, "csinode list error", summaryRep, nil)
 		return
 	}
 	if len(csiNodes) == 0 {
@@ -397,9 +385,7 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 		return
 	default:
 		summaryRep.InfraErr(fmt.Errorf("list volumeattachments: %w", err))
-		for k, lv := range c.csiEmitted.Last() {
-			csiRep.Carry(k, lv)
-		}
+		csiRep.CarryLedgerTo(&c.csiEmitted, "volumeattachment list error", summaryRep, nil)
 		return
 	}
 
@@ -463,12 +449,18 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	case !proceed:
 		return
 	}
+	if allowed, reason := heal.TryAcquireTarget(CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
+		heal.RefundGrant(now)
+		log.Info("DEFER: CSINode volume-pressure target circuit open — taint skipped",
+			"node", nodeName, "reason", reason)
+		return
+	}
 	err := kube.TaintNode(ctx, c.CS, nodeName, csiVolumePressureTaint, "true", corev1.TaintEffectPreferNoSchedule)
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err):
+		heal.RefundTarget(CheckNamePVCLifecycleGuard, nodeName, now)
 		heal.RefundGrant(now)
 	case err != nil:
-		heal.RefundGrant(now)
 		metrics.IncError(c.Name)
 		log.Error(err, "taint CSINode volume-pressure node failed", "node", nodeName)
 	default:

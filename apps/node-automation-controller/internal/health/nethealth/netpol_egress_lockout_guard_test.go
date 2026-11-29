@@ -517,8 +517,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumnetworkpolicies"}, "", apierrors.NewUnauthorized("rbac"))
 		})
 		res2 := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps))
-		if !res2.Pass || res2.Infra != nil {
-			t.Fatalf("expected PASS with nil Infra on partial 403 carry, got %+v", res2)
+		if res2.Pass || res2.Infra != nil || res2.Why == "" {
+			t.Fatalf("expected FAIL with Why and nil Infra on partial 403 carry of held tuple, got %+v", res2)
 		}
 		if m := probetest.FindMetric(t, "node_automation_netpol_egress_lockout", map[string]string{
 			"namespace": "apps", "pod": "web-1", "reason": netpolLockoutReasonDNS,

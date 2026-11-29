@@ -42,6 +42,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -270,7 +271,13 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		if !p.cfg.enforce {
 			return "missing (enforce off)", false
 		}
+		if reason := p.apfGate(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName, now); reason != "" {
+			return "missing (" + reason + ")", false
+		}
 		if _, err := plcs.Create(ctx, want, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsForbidden(err) {
+				heal.RefundGrant(now)
+			}
 			return p.writeFailure(log, "create prioritylevelconfiguration", err)
 		}
 		log.Info("ACTION: created PriorityLevelConfiguration",
@@ -293,8 +300,14 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		"prioritylevelconfiguration/"+apfShieldPLCName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
+	if reason := p.apfGate(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName, now); reason != "" {
+		return "spec drifted (" + reason + ")", false
+	}
 	existing.Spec = want.Spec
 	if _, err := plcs.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+		}
 		return p.writeFailure(log, "update prioritylevelconfiguration", err)
 	}
 	log.Info("ACTION: repaired PriorityLevelConfiguration spec drift",
@@ -315,7 +328,13 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		if !p.cfg.enforce {
 			return "missing (enforce off)", false
 		}
+		if reason := p.apfGate(ctx, log, "flowschema/"+apfShieldFlowSchemaName, now); reason != "" {
+			return "missing (" + reason + ")", false
+		}
 		if _, err := fss.Create(ctx, want, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsForbidden(err) {
+				heal.RefundGrant(now)
+			}
 			return p.writeFailure(log, "create flowschema", err)
 		}
 		log.Info("ACTION: created FlowSchema",
@@ -338,13 +357,37 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		"flowschema/"+apfShieldFlowSchemaName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
+	if reason := p.apfGate(ctx, log, "flowschema/"+apfShieldFlowSchemaName, now); reason != "" {
+		return "spec drifted (" + reason + ")", false
+	}
 	existing.Spec = want.Spec
 	if _, err := fss.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+		}
 		return p.writeFailure(log, "update flowschema", err)
 	}
 	log.Info("ACTION: repaired FlowSchema spec drift",
 		"name", apfShieldFlowSchemaName)
 	return "spec drifted — repaired", false
+}
+
+// apfGate enforces the shared maintenance mutex + heal budget before
+// mutating cluster-scoped APF objects. Returns "" when allowed, or a
+// short defer reason when blocked.
+func (p *apfSelfHealShieldCheck) apfGate(ctx context.Context, log logr.Logger,
+	target string, now time.Time) string {
+
+	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
+		probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), 0, now)
+	if unverifiable {
+		metrics.IncError(p.Name)
+		return "maintenance unverifiable"
+	}
+	if !proceed {
+		return "maintenance active"
+	}
+	return ""
 }
 
 // writeFailure renders a create/update error as the degraded reason:

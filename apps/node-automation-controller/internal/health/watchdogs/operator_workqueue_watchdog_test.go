@@ -12,10 +12,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -401,5 +403,104 @@ func TestCheckOperatorWorkqueuesUsesLeasesFetchedAt(t *testing.T) {
 	}
 	if _, ok := chk.opFirstSeen.Seen("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0); !ok {
 		t.Fatal("opFirstSeen was reset due to worker-queue lag")
+	}
+}
+
+// Multi-predicate GVR regression (Certificate: no_status_conditions +
+// stale_observed_generation): when one predicate is healthy while the
+// sibling predicate on the same object is still live, settleOperatorWindows
+// must NOT call ClearPersistedFirstSeen on that object (eliminates
+// add/remove annotation churn). Once BOTH predicates resolve, the stamp
+// clears cleanly.
+func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "cert-manager", kcmReasonStaleGen)
+	base := time.Now()
+	cs := fake.NewSimpleClientset(
+		shLease("kube-system", "cert-manager-controller",
+			"cert-manager-abc_uid", 2*time.Second, base))
+	// Certificate has conditions (no_status_conditions=false) with a stale
+	// observedGeneration (stale_observed_generation=true), and carries a
+	// leftover first-seen entry for no_status_conditions from an earlier phase.
+	cert := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate", "apps", "tls-multi", 5, 0)
+	_ = unstructured.SetNestedSlice(cert.Object, []any{
+		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)},
+	}, "status", "conditions")
+	noCondKey := "cert-manager/certificates/apps/tls-multi/" + opReasonNoConditions
+	staleGenKey := "cert-manager/certificates/apps/tls-multi/" + kcmReasonStaleGen
+	cert.SetAnnotations(map[string]string{
+		kube.AnnoFirstSeenOperatorWorkqueue: `{"` + noCondKey + `":"` +
+			base.Add(-time.Hour).UTC().Format(time.RFC3339) + `"}`,
+	})
+
+	dyn := probetest.OpDyn(cert)
+	var patchBodies []string
+	dyn.PrependReactor("patch", "certificates", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if pa, ok := action.(ktesting.PatchAction); ok {
+			patchBodies = append(patchBodies, string(pa.GetPatch()))
+		}
+		return false, nil, nil
+	})
+
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+
+	var certTarget operatorTarget
+	for _, op := range operatorTargets {
+		if op.name == "cert-manager" {
+			certTarget = op
+			break
+		}
+	}
+
+	sctx := probetest.SweepCtx(ctx, p.Deps)
+	var rep probefw.SweepReport
+	scan := chk.scanOperatorResources(sctx, logf.FromContext(ctx), certTarget, base, &rep)
+	chk.settleOperatorWindows(sctx, logf.FromContext(ctx), certTarget, &scan, &rep)
+
+	if !scan.liveObjs["cert-manager/certificates/apps/tls-multi"] {
+		t.Fatalf("expected liveObjs to record Certificate while stale_observed_generation is live: %+v", scan.liveObjs)
+	}
+	if !scan.live[staleGenKey] {
+		t.Fatalf("expected stale_observed_generation to be live")
+	}
+	// Only the stamp for staleGenKey should have been patched (1 patch),
+	// NOT a second clear-patch removing noCondKey while the object is live.
+	if len(patchBodies) != 1 {
+		t.Fatalf("expected exactly 1 patch (stamp only, no clear while sibling predicate live), got %d: %v",
+			len(patchBodies), patchBodies)
+	}
+
+	// Next sweep: Certificate catches up (observedGeneration == 5) -> both
+	// predicates healthy -> ClearPersistedFirstSeen clears both entries.
+	updated, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(ctx, "tls-multi", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedSlice(updated.Object, []any{
+		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(5)},
+	}, "status", "conditions")
+	if _, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	patchBodies = nil
+	sctx2 := probetest.SweepCtx(ctx, p.Deps)
+	var rep2 probefw.SweepReport
+	scan2 := chk.scanOperatorResources(sctx2, logf.FromContext(ctx), certTarget, base.Add(time.Minute), &rep2)
+	chk.settleOperatorWindows(sctx2, logf.FromContext(ctx), certTarget, &scan2, &rep2)
+	if len(scan2.liveObjs) != 0 {
+		t.Fatalf("expected no liveObjs after full resolution, got %v", scan2.liveObjs)
+	}
+	if len(patchBodies) == 0 {
+		t.Fatal("expected ClearPersistedFirstSeen patch once all predicates on Certificate resolved")
+	}
+	after, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(ctx, "tls-multi", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.GetAnnotations()[kube.AnnoFirstSeenOperatorWorkqueue] != "" {
+		t.Fatalf("expected first-seen annotation cleared after full resolution, got %q",
+			after.GetAnnotations()[kube.AnnoFirstSeenOperatorWorkqueue])
 	}
 }

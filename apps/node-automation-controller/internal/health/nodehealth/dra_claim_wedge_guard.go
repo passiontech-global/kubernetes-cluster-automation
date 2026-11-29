@@ -123,9 +123,7 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 			"dra resourceclaims wedged: ", ", ")
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("ResourceClaim list skipped (403)", "error", err)
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
-		}
+		rep.CarryLedger(&c.emitted, "resourceclaim list forbidden (403)")
 		return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
 			"dra resourceclaims wedged: ", ", ")
 	case err != nil:

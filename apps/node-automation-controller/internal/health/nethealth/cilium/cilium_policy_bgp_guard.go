@@ -120,12 +120,12 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumPolicies(
 			continue
 		case apierrors.IsForbidden(err):
 			log.V(1).Info(t.kind+" list skipped (403)", "error", err)
-			carryPolicyByKind(policyRep, &c.policyEmitted, t.kind)
+			carryPolicyByKind(policyRep, summaryRep, &c.policyEmitted, t.kind)
 			holdKinds[t.kind] = true
 			continue
 		case err != nil:
 			summaryRep.InfraErr(fmt.Errorf("list %s: %w", t.kind, err))
-			carryPolicyByKind(policyRep, &c.policyEmitted, t.kind)
+			carryPolicyByKind(policyRep, summaryRep, &c.policyEmitted, t.kind)
 			holdKinds[t.kind] = true
 			continue
 		}
@@ -186,15 +186,11 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("CiliumBGPNodeConfig list skipped (403)", "error", err)
-		for k, lv := range c.bgpEmitted.Last() {
-			bgpRep.Carry(k, lv)
-		}
+		bgpRep.CarryLedgerTo(&c.bgpEmitted, "ciliumbgpnodeconfig list forbidden (403)", summaryRep, nil)
 		return
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list ciliumbgpnodeconfigs: %w", err))
-		for k, lv := range c.bgpEmitted.Last() {
-			bgpRep.Carry(k, lv)
-		}
+		bgpRep.CarryLedgerTo(&c.bgpEmitted, "ciliumbgpnodeconfig list error", summaryRep, nil)
 		return
 	}
 
@@ -264,12 +260,10 @@ func (c *ciliumPolicyBGPGuardCheck) scanCiliumBGP(
 	c.bgpSeen.Prune(func(k string) bool { return bgpSeenKeep[k] })
 }
 
-func carryPolicyByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 1 && lv[0] == kind {
-			rep.Carry(k, lv)
-		}
-	}
+func carryPolicyByKind(rep, summaryRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
+	rep.CarryLedgerTo(ledger, kind+" list skipped", summaryRep, func(_ string, lv []string) bool {
+		return len(lv) >= 1 && lv[0] == kind
+	})
 }
 
 func ciliumBGPNodeConditionDownSince(cfg *unstructured.Unstructured) time.Time {

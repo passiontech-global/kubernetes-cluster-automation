@@ -224,11 +224,9 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 }
 
 func (c *volumeSnapshotLifecycleGuardCheck) carryKindTuples(kind string, rep *probefw.SweepReport) {
-	for k, lv := range c.emitted.Last() {
-		if len(lv) == 4 && lv[0] == kind {
-			rep.Carry(k, lv)
-		}
-	}
+	rep.CarryLedgerWhere(&c.emitted, kind+" list skipped", func(_ string, lv []string) bool {
+		return len(lv) == 4 && lv[0] == kind
+	})
 }
 
 func (c *volumeSnapshotLifecycleGuardCheck) emitStuckEvent(

@@ -143,15 +143,11 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("VerticalPodAutoscaler list skipped (403)", "error", err)
-			for k, lv := range c.conflictEmitted.Last() {
-				conflictRep.Carry(k, lv)
-			}
+			conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list forbidden (403)", summaryRep, nil)
 			return
 		}
 		summaryRep.InfraErr(fmt.Errorf("list vpas: %w", err))
-		for k, lv := range c.conflictEmitted.Last() {
-			conflictRep.Carry(k, lv)
-		}
+		conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list error", summaryRep, nil)
 		return
 	}
 
@@ -213,7 +209,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 			summaryRep.InfraErr(fmt.Errorf("list hpas: %w", err))
 		}
 		hpaBlocked = true
-		autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "HorizontalPodAutoscaler")
+		autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "HorizontalPodAutoscaler")
 	} else {
 		for i := range hpas {
 			hpa := &hpas[i]
@@ -248,11 +244,11 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		} else if apierrors.IsForbidden(err) {
 			log.V(1).Info("ScaledObject list skipped (403)", "error", err)
 			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "ScaledObject")
+			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list scaledobjects: %w", err))
 			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "ScaledObject")
+			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
 		}
 	} else {
 		for i := range sos {
@@ -339,12 +335,10 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 	}
 }
 
-func autoscalerPostureCarryByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 3 && lv[2] == kind {
-			rep.Carry(k, lv)
-		}
-	}
+func autoscalerPostureCarryByKind(rep, summaryRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
+	rep.CarryLedgerTo(ledger, kind+" list skipped", summaryRep, func(_ string, lv []string) bool {
+		return len(lv) >= 3 && lv[2] == kind
+	})
 }
 
 func autoscalerPostureHPAPage(cs kubernetes.Interface) kube.PageFunc[autoscalingv2.HorizontalPodAutoscaler] {
@@ -449,9 +443,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list resourcequotas: %w", err))
 		}
-		for k, lv := range c.quotaEmitted.Last() {
-			quotaRep.Carry(k, lv)
-		}
+		quotaRep.CarryLedgerTo(&c.quotaEmitted, "resourcequota list skipped", summaryRep, nil)
 		return
 	}
 	if len(rqs) == 0 {
@@ -470,9 +462,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list limitranges: %w", err))
 		}
-		for k, lv := range c.quotaEmitted.Last() {
-			quotaRep.Carry(k, lv)
-		}
+		quotaRep.CarryLedgerTo(&c.quotaEmitted, "limitrange list skipped", summaryRep, nil)
 		return
 	}
 

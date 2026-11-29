@@ -506,8 +506,8 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			probetest.FreezeNow(p.Deps, now.Add(2*time.Minute))
 			beforeErrs := probetest.CounterSnapshot(t, p.Name)
 			res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-			if !res403.Pass || res403.Infra != nil {
-				t.Fatalf("403 on %s must pass cleanly with nil Infra, got %+v", tc.resource, res403)
+			if res403.Pass || res403.Infra != nil || res403.Why == "" {
+				t.Fatalf("403 on %s with held series must FAIL with Why and nil Infra, got %+v", tc.resource, res403)
 			}
 			probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 			if v, ok := admissionBlockedSeries(t, ns, tc.kind, tc.objName, tc.reason); !ok || v != 1 {
@@ -587,8 +587,8 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		probetest.FreezeNow(p.Deps, now.Add(4*time.Minute))
 		beforeAllErrs := probetest.CounterSnapshot(t, p.Name)
 		resAll := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		if !resAll.Pass || resAll.Infra != nil {
-			t.Fatalf("total 403 must pass cleanly with nil Infra, got %+v", resAll)
+		if resAll.Pass || resAll.Infra != nil || resAll.Why == "" {
+			t.Fatalf("total 403 with held series must FAIL with Why and nil Infra, got %+v", resAll)
 		}
 		probetest.AssertCounterDelta(t, p.Name, beforeAllErrs, 0)
 		if v, ok := admissionBlockedSeries(t, "team-403-mix", "StatefulSet", "sts-mix", admissionReasonLimitRangeViolation); !ok || v != 1 {

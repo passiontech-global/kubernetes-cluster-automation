@@ -269,8 +269,8 @@ func TestCiliumPolicyBGPGuard404PrunesAnd403CarriesWithoutFail(t *testing.T) {
 	chk.Dyn = dynBlocked
 	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
 	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if !res.Pass || res.Infra != nil {
-		t.Fatalf("403/404 sweep must pass with nil Infra, got %+v", res)
+	if res.Pass || res.Infra != nil || res.Why == "" {
+		t.Fatalf("403 sweep with held tuples must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if _, ok := policyErrorSeries(t, "CiliumNetworkPolicy", "apps", "cnp-held"); !ok {
 		t.Fatal("403 Forbidden on CNP should carry held tuple")

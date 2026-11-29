@@ -535,3 +535,45 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		}
 	})
 }
+
+func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
+	pvcLowFreeSpaceGauge.Reset()
+	t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+
+	pvc := makeBoundPVC("apps", "db-data", "sc", "10Gi", "10Gi", nil)
+	cs := fake.NewSimpleClientset(pvc)
+	srv := mockPromLowFreeServer(t, [3]string{"apps", "db-data", "0.05"})
+	p := pvcAutoExpandProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+	// Empty carry on Prom failure -> Pass=true.
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(p.Deps, base)
+	if res := runAutoExpandSweep(chk, p.Deps); !res.Pass || res.Infra != nil {
+		t.Fatalf("empty carry on Prom failure = %+v, want Pass=true Infra=nil", res)
+	}
+
+	// Seed active failure.
+	p.Cfg.HTTPContent.URL = srv.URL
+	probetest.FreezeNow(p.Deps, base)
+	_ = runAutoExpandSweep(chk, p.Deps)
+	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	if res := runAutoExpandSweep(chk, p.Deps); res.Pass {
+		t.Fatal("expected FAIL once low free space persisted")
+	}
+
+	// Prom unavailable while carrying held tuple -> stays FAIL and preserves gauge.
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	resCarry := runAutoExpandSweep(chk, p.Deps)
+	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
+		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra=nil", resCarry)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_low_free_space",
+		map[string]string{"namespace": "apps", "pvc": "db-data"}); !ok || v != 1 {
+		t.Fatalf("expected carried gauge=1, got v=%v ok=%v", v, ok)
+	}
+}

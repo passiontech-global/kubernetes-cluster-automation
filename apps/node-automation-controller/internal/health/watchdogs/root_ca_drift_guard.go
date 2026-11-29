@@ -84,9 +84,7 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("kube-system/kube-root-ca.crt unreadable (403) — carrying held state", "error", err)
-			for k, lv := range c.emitted.Last() {
-				rep.Carry(k, lv)
-			}
+			rep.CarryLedger(&c.emitted, "kube-root-ca.crt unreadable (403)")
 			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
 				"kube-root-ca.crt drift: ", ", ")
 		}
@@ -111,9 +109,7 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("cluster-wide kube-root-ca.crt list skipped (403)", "error", err)
-			for k, lv := range c.emitted.Last() {
-				rep.Carry(k, lv)
-			}
+			rep.CarryLedger(&c.emitted, "configmaps list forbidden (403)")
 			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
 				"kube-root-ca.crt drift: ", ", ")
 		}
@@ -197,9 +193,7 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 
 func rootCACarryOnErr(ledger *state.GaugeLedger[string], err error) probefw.Result {
 	var rep probefw.SweepReport
-	for k, lv := range ledger.Last() {
-		rep.Carry(k, lv)
-	}
+	rep.CarryLedger(ledger, "root-ca check error")
 	rep.InfraErr(err)
 	return rep.Result(ledger, rootCADriftGauge.DeleteLabelValues,
 		"kube-root-ca.crt drift: ", ", ")

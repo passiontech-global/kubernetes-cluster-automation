@@ -190,11 +190,9 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 					ing.Namespace, ing.Name))
 		}
 		if !icListOK {
-			for k, lv := range c.emitted.Last() {
-				if len(lv) >= 1 && lv[0] == "Ingress" && activeIngresses[k] && !emittedIngresses[k] {
-					rep.Carry(k, lv)
-				}
-			}
+			rep.CarryLedgerWhere(&c.emitted, "IngressClass list skipped", func(k string, lv []string) bool {
+				return len(lv) >= 1 && lv[0] == "Ingress" && activeIngresses[k] && !emittedIngresses[k]
+			})
 		}
 	}
 
@@ -203,11 +201,9 @@ func (c *ingressNginxRetirementGuardCheck) Run(ctx context.Context) probefw.Resu
 }
 
 func carryIngressNginxByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 1 && lv[0] == kind {
-			rep.Carry(k, lv)
-		}
-	}
+	rep.CarryLedgerWhere(ledger, kind+" list skipped", func(_ string, lv []string) bool {
+		return len(lv) >= 1 && lv[0] == kind
+	})
 }
 
 func isIngressNginxControllerPod(pod *corev1.Pod) bool {

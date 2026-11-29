@@ -1,10 +1,12 @@
 package watchdogs
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,7 +26,7 @@ func apfShieldCheck(t *testing.T, cs *fake.Clientset,
 	cfg apfShieldConfig) *apfSelfHealShieldCheck {
 
 	t.Helper()
-	d := probetest.NewDeps(cs, nil)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
 	return &apfSelfHealShieldCheck{Deps: d, cfg: cfg}
 }
 
@@ -276,5 +278,40 @@ func TestAPFSelfHealShieldConfigFromEnv(t *testing.T) {
 		cfg.extraSAs[0] != (apfShieldSA{"monitoring", "prometheus"}) ||
 		cfg.extraSAs[1] != (apfShieldSA{"kube-system", "cilium"}) {
 		t.Fatalf("extraSAs = %+v", cfg.extraSAs)
+	}
+}
+
+func TestAPFSelfHealShieldDeferredDuringMaintenance(t *testing.T) {
+	now := time.Now()
+	cordoned := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-drain"},
+		Spec: corev1.NodeSpec{
+			Unschedulable: true,
+			Taints: []corev1.Taint{{
+				Key:       corev1.TaintNodeUnschedulable,
+				Effect:    corev1.TaintEffectNoSchedule,
+				TimeAdded: &metav1.Time{Time: now.Add(-5 * time.Minute)},
+			}},
+		},
+	}
+	cs := fake.NewSimpleClientset(cordoned)
+	var writes int
+	cs.PrependReactor("create", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+	cs.PrependReactor("update", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		writes++
+		return false, nil, nil
+	})
+
+	p := apfShieldCheck(t, cs, apfTestCfg)
+	probetest.FreezeNow(p.Deps, now)
+	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Pass || !strings.Contains(res.Why, "maintenance active") {
+		t.Fatalf("expected FAIL noting maintenance active, got %+v", res)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 APF writes during maintenance, got %d", writes)
 	}
 }

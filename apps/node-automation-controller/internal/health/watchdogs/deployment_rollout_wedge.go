@@ -344,7 +344,6 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 					// ONE stage per sweep — the quota picture changed.
 					return nil
 				}
-				heal.RefundGrant(now)
 			}
 		}
 	}

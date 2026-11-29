@@ -147,9 +147,7 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	if npBlocked || cnpBlocked || ccnpBlocked {
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
-		}
+		rep.CarryLedger(&c.emitted, "policy list skipped (403)")
 		return rep.Result(&c.emitted, netpolLockoutGauge.DeleteLabelValues,
 			"networkpolicy egress lockout: ", ", ")
 	}
@@ -333,9 +331,7 @@ func (c *netpolLockoutCheck) Run(ctx context.Context) probefw.Result {
 
 func netpolLockoutCarryOnErr(ledger *state.GaugeLedger[string], err error) probefw.Result {
 	var rep probefw.SweepReport
-	for k, lv := range ledger.Last() {
-		rep.Carry(k, lv)
-	}
+	rep.CarryLedger(ledger, "policy list error")
 	rep.InfraErr(err)
 	return rep.Result(ledger, netpolLockoutGauge.DeleteLabelValues,
 		"networkpolicy egress lockout: ", ", ")

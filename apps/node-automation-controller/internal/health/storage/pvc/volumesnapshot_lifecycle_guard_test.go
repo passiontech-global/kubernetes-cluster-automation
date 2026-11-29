@@ -200,8 +200,8 @@ func TestVolumeSnapshotLifecycle403ForbiddenGraceful(t *testing.T) {
 	res2 := chk.Run(sctx2)
 	probetest.VerifySweep(sctx2)
 	probetest.AssertCounterDelta(t, p.Deps.Name, before, 0)
-	if !res2.Pass || res2.Infra != nil {
-		t.Fatalf("403 Run = %+v, want Pass=true Infra=nil", res2)
+	if res2.Pass || res2.Infra != nil || res2.Why == "" {
+		t.Fatalf("403 Run with held tuple = %+v, want Pass=false Why!=empty Infra=nil", res2)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_stuck",
 		map[string]string{"kind": "VolumeSnapshot", "namespace": "apps", "name": "snap-stuck", "reason": vsReasonNotReady}); !ok || v != 1 {

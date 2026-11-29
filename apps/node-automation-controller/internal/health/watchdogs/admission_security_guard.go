@@ -147,7 +147,7 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 		} else {
 			summaryRep.InfraErr(err)
 		}
-		carryRBACByKind(rbacRep, &c.rbacEmitted, "ClusterRoleBinding")
+		carryRBACByKind(rbacRep, summaryRep, &c.rbacEmitted, "ClusterRoleBinding")
 	} else {
 		for i := range crbs {
 			crb := &crbs[i]
@@ -178,7 +178,7 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 		} else {
 			summaryRep.InfraErr(err)
 		}
-		carryRBACByKind(rbacRep, &c.rbacEmitted, "RoleBinding")
+		carryRBACByKind(rbacRep, summaryRep, &c.rbacEmitted, "RoleBinding")
 	} else {
 		for i := range rbs {
 			rb := &rbs[i]
@@ -204,12 +204,10 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 	}
 }
 
-func carryRBACByKind(rbacRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 1 && lv[0] == kind {
-			rbacRep.Carry(k, lv)
-		}
-	}
+func carryRBACByKind(rbacRep, summaryRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
+	rbacRep.CarryLedgerTo(ledger, kind+" list skipped", summaryRep, func(_ string, lv []string) bool {
+		return len(lv) >= 1 && lv[0] == kind
+	})
 }
 
 func hasAnonymousSubject(subjects []rbacv1.Subject) bool {
@@ -271,9 +269,7 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list pods for priorityclass audit: %w", err))
 		}
-		for k, lv := range c.priorityEmitted.Last() {
-			priorityRep.Carry(k, lv)
-		}
+		priorityRep.CarryLedgerTo(&c.priorityEmitted, "pod list skipped", summaryRep, nil)
 		return
 	}
 

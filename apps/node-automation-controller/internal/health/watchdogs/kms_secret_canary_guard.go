@@ -97,7 +97,12 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 
-	if c.runCooldown.CooledDown("canary", c.interval, now) {
+	// Subtract a small tolerance so 5m sweep jitter does not alias into a 10m cadence.
+	effectiveInterval := c.interval
+	if effectiveInterval >= time.Minute {
+		effectiveInterval -= min(15*time.Second, effectiveInterval/10)
+	}
+	if c.runCooldown.CooledDown("canary", effectiveInterval, now) {
 		for k, lv := range c.emitted.Last() {
 			rep.Carry(k, lv)
 		}

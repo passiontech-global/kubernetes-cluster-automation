@@ -172,12 +172,8 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list pvcs: %w", err))
 		}
-		for k, lv := range c.pendingEmitted.Last() {
-			pendingRep.Carry(k, lv)
-		}
-		for k, lv := range c.fsgroupEmitted.Last() {
-			fsgroupRep.Carry(k, lv)
-		}
+		pendingRep.CarryLedgerTo(&c.pendingEmitted, "pvc list skipped", summaryRep, nil)
+		fsgroupRep.CarryLedgerTo(&c.fsgroupEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}
 
@@ -299,9 +295,7 @@ func (c *pvcLifecycleGuardCheck) scanPVCsAndFSGroup(
 		return
 	}
 	if podsErr != nil || eventsErr != nil {
-		for k, lv := range c.fsgroupEmitted.Last() {
-			fsgroupRep.Carry(k, lv)
-		}
+		fsgroupRep.CarryLedgerTo(&c.fsgroupEmitted, "pods/events list skipped", summaryRep, nil)
 		return
 	}
 
@@ -481,9 +475,7 @@ func (c *pvcLifecycleGuardCheck) scanReleasedPVs(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list persistentvolumes: %w", err))
 		}
-		for k, lv := range c.pvEmitted.Last() {
-			pvRep.Carry(k, lv)
-		}
+		pvRep.CarryLedgerTo(&c.pvEmitted, "pv list skipped", summaryRep, nil)
 		return
 	}
 
@@ -529,15 +521,11 @@ func (c *pvcLifecycleGuardCheck) scanVolumeSnapshots(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("VolumeSnapshot list skipped (403)", "error", err)
-		for k, lv := range c.vsEmitted.Last() {
-			vsRep.Carry(k, lv)
-		}
+		vsRep.CarryLedgerTo(&c.vsEmitted, "volumesnapshot list forbidden (403)", summaryRep, nil)
 		return
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list volumesnapshots: %w", err))
-		for k, lv := range c.vsEmitted.Last() {
-			vsRep.Carry(k, lv)
-		}
+		vsRep.CarryLedgerTo(&c.vsEmitted, "volumesnapshot list error", summaryRep, nil)
 		return
 	}
 

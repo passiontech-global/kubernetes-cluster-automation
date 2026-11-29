@@ -41,9 +41,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 ) {
 	targets, targetErr := c.collectWebhookServiceTargets(ctx, log, summaryRep)
 	if targetErr {
-		for k, lv := range c.webhookEmitted.Last() {
-			webhookRep.Carry(k, lv)
-		}
+		webhookRep.CarryLedgerTo(&c.webhookEmitted, "webhook target list skipped", summaryRep, nil)
 		return
 	}
 	if len(targets) == 0 {
@@ -56,9 +54,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		svc, err := c.Service(ctx, tgt.namespace, tgt.name)
 		if err != nil {
 			summaryRep.InfraErr(err)
-			for k, lv := range c.webhookEmitted.Last() {
-				webhookRep.Carry(k, lv)
-			}
+			webhookRep.CarryLedgerTo(&c.webhookEmitted, "webhook service get error", summaryRep, nil)
 			return
 		}
 		if svc == nil {
@@ -80,9 +76,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		pods, err := c.AllPods(ctx)
 		if err != nil {
 			summaryRep.InfraErr(err)
-			for k, lv := range c.webhookEmitted.Last() {
-				webhookRep.Carry(k, lv)
-			}
+			webhookRep.CarryLedgerTo(&c.webhookEmitted, "pod list error", summaryRep, nil)
 			return
 		}
 		podsByNS = map[string][]*corev1.Pod{}
@@ -151,9 +145,9 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		reason := "webhook_no_networkpolicy"
 		tupleKey := svcKey + "/" + reason
 		if policySourceBlocked {
-			if lv, held := c.webhookEmitted.Last()[tupleKey]; held {
-				webhookRep.Carry(tupleKey, lv)
-			}
+			webhookRep.CarryLedgerTo(&c.webhookEmitted, "policy list skipped", summaryRep, func(k string, _ []string) bool {
+				return k == tupleKey
+			})
 			continue
 		}
 		webhookRep.Flag(admissionWebhookExposedGauge, tupleKey,

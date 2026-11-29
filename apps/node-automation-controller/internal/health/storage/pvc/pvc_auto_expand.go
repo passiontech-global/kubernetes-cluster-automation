@@ -211,11 +211,9 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 
 func (c *pvcAutoExpandCheck) carryForwardResult() probefw.Result {
 	var rep probefw.SweepReport
-	for k, lv := range c.emitted.Last() {
-		rep.Carry(k, lv)
-	}
-	rep.Close(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues)
-	return probefw.Result{Pass: true}
+	rep.CarryLedger(&c.emitted, "prometheus/pvc unavailable")
+	return rep.Result(&c.emitted, pvcLowFreeSpaceGauge.DeleteLabelValues,
+		"pvc low free space: ", ", ")
 }
 
 func (c *pvcAutoExpandCheck) isAutoExpandEligible(ctx context.Context, pvc *corev1.PersistentVolumeClaim) bool {

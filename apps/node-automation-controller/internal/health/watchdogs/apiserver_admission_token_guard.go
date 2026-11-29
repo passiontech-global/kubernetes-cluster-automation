@@ -175,9 +175,7 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 
 func (c *apiserverAdmissionTokenGuardCheck) carryForwardResult() probefw.Result {
 	var rep probefw.SweepReport
-	for k, lv := range c.emitted.Last() {
-		rep.Carry(k, lv)
-	}
+	rep.CarryLedger(&c.emitted, "prometheus unavailable")
 	return rep.Result(&c.emitted, apiserverAdmissionTokenAnomalyGauge.DeleteLabelValues,
 		"apiserver admission/token anomaly: ", ", ")
 }

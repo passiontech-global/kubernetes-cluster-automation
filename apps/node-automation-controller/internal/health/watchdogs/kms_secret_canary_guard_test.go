@@ -66,13 +66,14 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 			t.Fatalf("expected rate-limited skip (writes still 1), got res=%+v writes=%d", res2, secretWrites)
 		}
 
-		// Third sweep at +5m performs a fresh Update + quorum Get.
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+		// Third sweep at +4m50s (within 15s jitter tolerance of 5m) performs a fresh Update + quorum Get
+		// instead of aliasing into a 10m cadence.
+		probetest.FreezeNow(p.Deps, now.Add(4*time.Minute+50*time.Second))
 		sctx3 := probetest.SweepCtx(context.Background(), chk.Deps)
 		res3 := chk.Run(sctx3)
 		probetest.VerifySweep(sctx3)
 		if !res3.Pass || secretWrites != 2 {
-			t.Fatalf("expected fresh update at +5m (writes=2), got res=%+v writes=%d", res3, secretWrites)
+			t.Fatalf("expected fresh update at +4m50s (writes=2), got res=%+v writes=%d", res3, secretWrites)
 		}
 	})
 

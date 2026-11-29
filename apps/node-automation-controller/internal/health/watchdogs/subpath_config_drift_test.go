@@ -15,8 +15,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
@@ -1191,7 +1193,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				cs := fake.NewSimpleClientset()
 				d := probetest.NewDeps(cs, probetest.OpDyn())
-				chk := &subpathConfigDriftCheck{Deps: d}
+				chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
 
 				chk.emitDriftEvent(ctx, logr.Discard(), tc.findings, base)
 
@@ -1236,7 +1238,7 @@ func TestSubPathEmitDriftEvent(t *testing.T) {
 			return true, nil, errors.New("rbac denied")
 		})
 		d := probetest.NewDeps(cs, probetest.OpDyn())
-		chk := &subpathConfigDriftCheck{Deps: d}
+		chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
 		before := probetest.CounterSnapshot(t, d.Name)
 
 		chk.emitDriftEvent(ctx, logr.Discard(), []string{"Deployment/apps/a"}, base)
@@ -1345,7 +1347,7 @@ func TestSubPathStampReloadRecordsAnnoPatchInOverlay(t *testing.T) {
 	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "dep-uid"}}
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
-	chk := &subpathConfigDriftCheck{Deps: d}
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
 	sctx := probetest.SweepCtx(ctx, d)
 
 	payload, err := kube.MergePatchAnnos(map[string]any{kube.AnnoLastSubPathReload: "2026-11-28T10:00:00Z"})
@@ -1357,5 +1359,83 @@ func TestSubPathStampReloadRecordsAnnoPatchInOverlay(t *testing.T) {
 	}
 	if got := kube.EffectiveAnno(sctx, dep, kube.AnnoLastSubPathReload); got != "2026-11-28T10:00:00Z" {
 		t.Fatalf("EffectiveAnno = %q, want 2026-11-28T10:00:00Z", got)
+	}
+}
+
+func TestSubPathSelfResolvedDoesNotFalseFail(t *testing.T) {
+	subPathConfigDriftGauge.Reset()
+	t.Cleanup(subPathConfigDriftGauge.Reset)
+
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	dep := makeSubPathDep("apps", "self-resolved", "cfg", "", nil)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "cfg"},
+		Data:       map[string]string{"flags.yaml": "v1"},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "self-resolved-1", Labels: map[string]string{"app": "self-resolved"}},
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodRunning,
+			StartTime: &metav1.Time{Time: now.Add(-time.Hour)},
+		},
+	}
+	cs := fake.NewSimpleClientset(dep, cm, pod)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+
+	// Seed baseline.
+	if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+		t.Fatalf("seed sweep failed: %+v", res)
+	}
+	// Mutate CM and simulate pod already restarted after driftStart.
+	cm2 := cm.DeepCopy()
+	cm2.Data["flags.yaml"] = "v2"
+	_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, d)) // sets driftSince = now + subPathScanInterval + 1m
+
+	pod2 := pod.DeepCopy()
+	pod2.Status.StartTime = &metav1.Time{Time: now.Add(subPathScanInterval + 2*time.Minute)}
+	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, pod2, metav1.UpdateOptions{})
+
+	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
+	res := chk.Run(probetest.SweepCtx(ctx, d))
+	if !res.Pass {
+		t.Fatalf("self-resolved workload must not false-FAIL for 1 sweep: %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_subpath_config_drift", map[string]string{
+		"namespace": "apps", "workload": "self-resolved", "kind": "Deployment",
+	}); m != nil {
+		t.Fatalf("self-resolved workload must not emit drift gauge: %v", m)
+	}
+}
+
+func TestSubPathSecret403SkipsOnlyAffectedWorkload(t *testing.T) {
+	subPathConfigDriftGauge.Reset()
+	t.Cleanup(subPathConfigDriftGauge.Reset)
+
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	depSec := makeSubPathDep("apps", "sec-app", "", "locked-sec", nil)
+	depCM := makeSubPathDep("apps", "cm-app", "open-cm", "", nil)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "open-cm"},
+		Data:       map[string]string{"flags.yaml": "v1"},
+	}
+	cs := fake.NewSimpleClientset(depSec, depCM, cm)
+	cs.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "locked-sec", errors.New("forbidden"))
+	})
+
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+
+	res := chk.Run(probetest.SweepCtx(ctx, d))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("403 on one Secret must skip workload without Infra error: %+v", res)
+	}
+	if _, ok := chk.hashes["Deployment/apps/cm-app"]; !ok {
+		t.Fatal("unaffected ConfigMap workload was not baseline-hashed due to Secret 403")
 	}
 }

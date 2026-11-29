@@ -160,3 +160,65 @@ func TestSweepReportSortedClones(t *testing.T) {
 		t.Fatalf("Sorted mutated findings: %v", rep.Findings())
 	}
 }
+
+func TestSweepReportCarryLedger(t *testing.T) {
+	t.Run("empty ledger is a no-op so Verdict stays Pass", func(t *testing.T) {
+		var ledger state.GaugeLedger[string]
+		var rep SweepReport
+		rep.CarryLedger(&ledger, "403")
+		if rep.Flagged() != 0 || len(rep.Findings()) != 0 {
+			t.Fatalf("empty CarryLedger mutated report: flagged=%d findings=%v", rep.Flagged(), rep.Findings())
+		}
+		res := rep.Result(&ledger, func(...string) bool { return true }, "why: ", ", ")
+		if !res.Pass || res.Why != "" || res.Infra != nil {
+			t.Fatalf("empty CarryLedger Result = %+v, want bare Pass", res)
+		}
+	})
+
+	t.Run("non-empty ledger carries sorted tuples and keeps Verdict FAIL", func(t *testing.T) {
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{
+			"b-key": {"b"},
+			"a-key": {"a"},
+		}, func(...string) bool { return true })
+
+		var rep SweepReport
+		rep.CarryLedger(&ledger, "403 forbidden")
+		var deleted [][]string
+		res := rep.Result(&ledger, recDelete(&deleted), "why: ", ", ")
+		if res.Pass {
+			t.Fatalf("non-empty CarryLedger must FAIL, got %+v", res)
+		}
+		if res.Why != "why: a-key (403 forbidden), b-key (403 forbidden)" {
+			t.Fatalf("Why = %q", res.Why)
+		}
+		if len(deleted) != 0 {
+			t.Fatalf("carried tuples must not be deleted, deleted=%v", deleted)
+		}
+		if len(ledger.Last()) != 2 {
+			t.Fatalf("ledger.Last() = %v, want 2 tuples", ledger.Last())
+		}
+	})
+
+	t.Run("CarryLedgerTo filters tuples and feeds summary report", func(t *testing.T) {
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{
+			"k1": {"Pod", "p1"},
+			"k2": {"Ingress", "i1"},
+		}, func(...string) bool { return true })
+
+		var subRep, summaryRep SweepReport
+		subRep.CarryLedgerTo(&ledger, "skipped", &summaryRep, func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "Ingress"
+		})
+		var deleted [][]string
+		subRep.Close(&ledger, recDelete(&deleted))
+		if len(deleted) != 1 || deleted[0][0] != "Pod" {
+			t.Fatalf("expected only Pod tuple pruned, deleted=%v", deleted)
+		}
+		res := summaryRep.Verdict("prefix: ", ", ")
+		if res.Pass || res.Why != "prefix: k2 (skipped)" {
+			t.Fatalf("summary Verdict = %+v", res)
+		}
+	})
+}
