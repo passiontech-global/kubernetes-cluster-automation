@@ -15,9 +15,11 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -654,4 +656,129 @@ func TestRolloutWedgeStage2ErrorDoesNotRefundGrant(t *testing.T) {
 	if templateNudged(t, cs, "apps", "stage2-err") {
 		t.Fatal("Stage 2 API error must NOT refund budget grant to Stage 3 nudge")
 	}
+}
+
+func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
+	t.Cleanup(func() {
+		deploymentRolloutWedgeGauge.Reset()
+		deploymentAntiAffinityWedgeGauge.Reset()
+	})
+	now := time.Now()
+
+	makeWorkerNode := func(name string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+	makeDeadlockFixture := func(ns, name string, tplLabels, depLabels map[string]string, extraObjs ...runtime.Object) (*fake.Clientset, *deploymentRolloutWedgeCheck) {
+		dep := wedgeDep(ns, name, 2, "ProgressDeadlineExceeded", corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
+		dep.UID = types.UID("dep-" + name)
+		dep.Labels = depLabels
+		dep.Spec.Template.Labels = tplLabels
+		dep.Spec.Strategy = appsv1.DeploymentStrategy{
+			Type: appsv1.RollingUpdateDeploymentStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDeployment{
+				MaxSurge:       ptr.To(intstr.FromInt32(1)),
+				MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+			},
+		}
+		oldRS := wedgeRS(ns, name+"-1", dep.UID, name, rolloutWedgeMinAge+time.Minute)
+		oldRS.UID = types.UID("rs-old-" + name)
+		oldRS.Annotations = map[string]string{"deployment.kubernetes.io/revision": "1"}
+		oldRS.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+		oldRS.Spec.Replicas = ptr.To(int32(2))
+		oldRS.Status.ReadyReplicas = 2
+		newRS := wedgeRS(ns, name+"-2", dep.UID, name, rolloutWedgeMinAge+time.Minute)
+		newRS.UID = types.UID("rs-new-" + name)
+		newRS.Annotations = map[string]string{"deployment.kubernetes.io/revision": "2"}
+		newRS.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+		newRS.Spec.Replicas = ptr.To(int32(1))
+		newRS.Status.ReadyReplicas = 0
+		pendingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns, Name: name + "-new-pod", UID: types.UID("pod-" + name),
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: newRS.Name, UID: newRS.UID, Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				Conditions: []corev1.PodCondition{{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Message: "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules.",
+				}},
+			},
+		}
+		objs := append([]runtime.Object{
+			makeWorkerNode("w1"), makeWorkerNode("w2"),
+			dep, oldRS, newRS, pendingPod,
+		}, extraObjs...)
+		cs := fake.NewSimpleClientset(objs...)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, now)
+		return cs, NewDeploymentRolloutWedgeCheck(d).(*deploymentRolloutWedgeCheck)
+	}
+
+	t.Run("observes and emits event without scaling when gate is off", func(t *testing.T) {
+		cs, chk := makeDeadlockFixture("apps", "aa-obs", map[string]string{"app": "aa-obs"}, nil)
+		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if res.Pass || !strings.Contains(res.Why, "antiaffinity_maxsurge_deadlock") {
+			t.Fatalf("expected antiaffinity_maxsurge_deadlock failure, got %+v", res)
+		}
+		if templateNudged(t, cs, "apps", "aa-obs") {
+			t.Fatal("anti-affinity deadlock must not apply Stage 3 template nudge")
+		}
+		rsOld, _ := cs.AppsV1().ReplicaSets("apps").Get(ctx, "aa-obs-1", metav1.GetOptions{})
+		if *rsOld.Spec.Replicas != 2 {
+			t.Fatalf("old RS replicas changed to %d with gate disabled", *rsOld.Spec.Replicas)
+		}
+		evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		if len(evs.Items) == 0 || evs.Items[0].Reason != "DeploymentAntiAffinityWedge" {
+			t.Fatalf("expected DeploymentAntiAffinityWedge event, got %+v", evs.Items)
+		}
+	})
+
+	t.Run("opt-in scales down old RS by 1 when PDB allows and skips DB/blocking-PDB", func(t *testing.T) {
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_DEPLOYMENT_ANTIAFFINITY_UNWEDGE_ENABLED", "true")
+
+		// 1. Safe non-DB deployment with PDB allowing 1 disruption -> scaled 2 -> 1.
+		pdbOK := &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "ok-pdb"},
+			Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "aa-heal"}}},
+			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 1},
+		}
+		cs1, chk1 := makeDeadlockFixture("apps", "aa-heal", map[string]string{"app": "aa-heal"}, nil, pdbOK)
+		_ = chk1.Run(probetest.SweepCtx(ctx, chk1.Deps))
+		rsOld1, _ := cs1.AppsV1().ReplicaSets("apps").Get(ctx, "aa-heal-1", metav1.GetOptions{})
+		if *rsOld1.Spec.Replicas != 1 {
+			t.Fatalf("expected old RS scaled from 2 to 1, got %d", *rsOld1.Spec.Replicas)
+		}
+
+		// 2. Blocking PDB (DisruptionsAllowed==0) -> skipped.
+		pdbBlock := &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "block-pdb"},
+			Spec:       policyv1.PodDisruptionBudgetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "aa-pdb"}}},
+			Status:     policyv1.PodDisruptionBudgetStatus{DisruptionsAllowed: 0},
+		}
+		cs2, chk2 := makeDeadlockFixture("apps", "aa-pdb", map[string]string{"app": "aa-pdb"}, nil, pdbBlock)
+		_ = chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
+		rsOld2, _ := cs2.AppsV1().ReplicaSets("apps").Get(ctx, "aa-pdb-1", metav1.GetOptions{})
+		if *rsOld2.Spec.Replicas != 2 {
+			t.Fatalf("blocking PDB must prevent old RS scale-down, got %d", *rsOld2.Spec.Replicas)
+		}
+
+		// 3. DB quorum workload -> skipped.
+		cs3, chk3 := makeDeadlockFixture("apps", "aa-db", map[string]string{"cnpg.io/cluster": "pg"}, nil)
+		_ = chk3.Run(probetest.SweepCtx(ctx, chk3.Deps))
+		rsOld3, _ := cs3.AppsV1().ReplicaSets("apps").Get(ctx, "aa-db-1", metav1.GetOptions{})
+		if *rsOld3.Spec.Replicas != 2 {
+			t.Fatalf("DB workload must prevent anti-affinity RS scale-down, got %d", *rsOld3.Spec.Replicas)
+		}
+	})
 }

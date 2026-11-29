@@ -10,9 +10,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 func TestImagePullStormSingleNamespace(t *testing.T) {
@@ -221,4 +224,82 @@ func imagePullWaitingPod(ns, name, reason, message string, age time.Duration) *c
 		}},
 	}}
 	return pod
+}
+
+func TestImagePullStormFastRecovery(t *testing.T) {
+	t.Cleanup(func() {
+		imagePullBackoffPodsGauge.Reset()
+		registryPullOutageGauge.Set(0)
+	})
+	base := time.Now()
+
+	t.Run("recovers auth ImagePullBackOff on rotated secret and skips permanent/recent/unowned errors", func(t *testing.T) {
+		heal.ConfigureBudget(10, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", "true")
+
+		owner := func(name string) []metav1.OwnerReference {
+			return []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name, UID: types.UID("rs-" + name), Controller: ptr.To(true),
+			}}
+		}
+
+		// 1. Auth 401 with rotated Secret -> deleted.
+		podAuth := imagePullWaitingPod("apps", "auth-1", "ImagePullBackOff", "401 Unauthorized", 8*time.Minute)
+		podAuth.UID = "u-auth"
+		podAuth.OwnerReferences = owner("authapp-1111")
+		podAuth.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}}
+		rotTime := metav1.NewTime(base.Add(-2 * time.Minute))
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "regcred",
+				CreationTimestamp: metav1.NewTime(base.Add(-24 * time.Hour)),
+				ManagedFields:     []metav1.ManagedFieldsEntry{{Time: &rotTime}},
+			},
+		}
+
+		// 2. Permanent "manifest unknown" -> NEVER deleted even with rotated secret.
+		podPerm := imagePullWaitingPod("apps", "perm-1", "ImagePullBackOff", "manifest unknown: 404 Not Found", 8*time.Minute)
+		podPerm.UID = "u-perm"
+		podPerm.OwnerReferences = owner("permapp-1111")
+		podPerm.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}}
+
+		// 3. Transient 503 with cleared window (no recent Failed event >= 2m) -> deleted.
+		podTransCleared := imagePullWaitingPod("apps", "trans-ok", "ImagePullBackOff", "503 Service Unavailable", 5*time.Minute)
+		podTransCleared.UID = "u-tok"
+		podTransCleared.OwnerReferences = owner("transapp-1111")
+
+		// 4. Transient 503 still firing <2m ago -> deferred.
+		podTransActive := imagePullWaitingPod("apps", "trans-busy", "ImagePullBackOff", "503 Service Unavailable", 5*time.Minute)
+		podTransActive.UID = "u-tbusy"
+		podTransActive.OwnerReferences = owner("transbusy-1111")
+		recentEv := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-busy"},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "trans-busy"},
+			Reason:         "Failed",
+			Message:        "Failed to pull image: 503 Service Unavailable",
+			LastTimestamp:  metav1.NewTime(base.Add(-30 * time.Second)),
+		}
+
+		// 5. Unowned standalone pod -> skipped.
+		podSolo := imagePullWaitingPod("apps", "solo-1", "ImagePullBackOff", "503 Service Unavailable", 5*time.Minute)
+		podSolo.UID = "u-solo"
+
+		cs := fake.NewSimpleClientset(podAuth, sec, podPerm, podTransCleared, podTransActive, recentEv, podSolo)
+		p := testProber(cs)
+		p.Now = func() time.Time { return base }
+		chk := NewImagePullStormCheck(p.Deps)
+		_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+
+		for _, gone := range []string{"auth-1", "trans-ok"} {
+			if _, err := cs.CoreV1().Pods("apps").Get(ctx, gone, metav1.GetOptions{}); err == nil {
+				t.Fatalf("expected pod %s to be deleted for fast recovery", gone)
+			}
+		}
+		for _, kept := range []string{"perm-1", "trans-busy", "solo-1"} {
+			if _, err := cs.CoreV1().Pods("apps").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+				t.Fatalf("pod %s must NOT be deleted: %v", kept, err)
+			}
+		}
+	})
 }

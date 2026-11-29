@@ -1,6 +1,7 @@
 package nethealth
 
 import (
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,11 +11,14 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestServiceLBLifecycleGuardDetectionAndPruning(t *testing.T) {
@@ -125,4 +129,122 @@ func TestServiceLBLifecycleGuardIngress403Skip(t *testing.T) {
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 ingresses, got %+v", res)
 	}
+}
+
+func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
+	t.Cleanup(func() {
+		serviceLBVIPConflictGauge.Reset()
+		serviceLBIPPoolWarningGauge.Reset()
+		serviceLBIPPoolExhaustedGauge.Reset()
+		serviceLBLifecycleStuckGauge.Reset()
+	})
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("static VIP conflict flags and skips intentionally shared VIPs", func(t *testing.T) {
+		serviceLBVIPConflictGauge.Reset()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}}
+		mkLBSvc := func(name, staticVIP, shareAnno string) *corev1.Service {
+			s := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "apps", Name: name,
+					CreationTimestamp: metav1.NewTime(base.Add(-time.Hour)),
+				},
+				Spec:   corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, LoadBalancerIP: staticVIP},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: staticVIP}}}},
+			}
+			if shareAnno != "" {
+				s.Annotations = map[string]string{"lbipam.cilium.io/sharing-key": shareAnno}
+			}
+			return s
+		}
+		cs := fake.NewSimpleClientset(ns,
+			mkLBSvc("svc-a", "10.0.0.5", ""),
+			mkLBSvc("svc-b", "10.0.0.5", ""),
+			mkLBSvc("shared-1", "10.0.0.6", "shared-gw"),
+			mkLBSvc("shared-2", "10.0.0.6", "shared-gw"),
+		)
+		p := testProber(cs)
+		probetest.FreezeNow(p.Deps, base)
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p))
+		if res.Pass || !strings.Contains(res.Why, "vip_conflict/10.0.0.5") {
+			t.Fatalf("expected VIP conflict on 10.0.0.5, got %+v", res)
+		}
+		if strings.Contains(res.Why, "10.0.0.6") {
+			t.Fatalf("shared VIP unexpectedly flagged: %q", res.Why)
+		}
+	})
+
+	t.Run("IPPool >=80% warns (Pass) and >=90% fails with CarryLedger on 403", func(t *testing.T) {
+		serviceLBIPPoolWarningGauge.Reset()
+		serviceLBIPPoolExhaustedGauge.Reset()
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "metallb-system"}}
+		// Cilium /29 pool = 8 IPs; 7 used = 87.5% (warn). MetalLB range .10-.19 = 10 IPs; 9 used = 90% (fail).
+		ciliumPool := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumLoadBalancerIPPool",
+			"metadata":   map[string]any{"name": "pool-warn"},
+			"spec":       map[string]any{"blocks": []any{map[string]any{"cidr": "10.10.1.0/29"}}},
+		}}
+		metallbPool := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "metallb.io/v1beta1",
+			"kind":       "IPAddressPool",
+			"metadata":   map[string]any{"namespace": "metallb-system", "name": "pool-crit"},
+			"spec":       map[string]any{"addresses": []any{"10.20.1.10-10.20.1.19"}},
+		}}
+
+		objs := []runtime.Object{ns}
+		for i := 0; i < 7; i++ {
+			objs = append(objs, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "metallb-system", Name: "c-" + string(rune('a'+i))},
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: "10.10.1." + string(rune('0'+i))}},
+				}},
+			})
+		}
+		for i := 0; i < 9; i++ {
+			objs = append(objs, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "metallb-system", Name: "m-" + string(rune('a'+i))},
+				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: "10.20.1.1" + string(rune('0'+i))}},
+				}},
+			})
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		kinds := maps.Clone(testutil.DynListKinds())
+		kinds[ciliumLBPoolV2GVR] = "CiliumLoadBalancerIPPoolList"
+		kinds[ciliumLBPoolV2Alpha1GVR] = "CiliumLoadBalancerIPPoolList"
+		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
+		dyn := testutil.NewFakeDyn(kinds, ciliumPool, metallbPool)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass || !strings.Contains(res.Why, "IPAddressPool/pool-crit") {
+			t.Fatalf("expected >=90%% critical failure for MetalLB pool, got %+v", res)
+		}
+		if strings.Contains(res.Why, "pool-warn") {
+			t.Fatalf("87.5%% pool should warn only without failing Why: %q", res.Why)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_lb_ippool_warning",
+			map[string]string{"kind": "CiliumLoadBalancerIPPool", "namespace": "", "name": "pool-warn"}); !ok || v != 1 {
+			t.Fatalf("expected pool-warn gauge=1, got (%v, %v)", v, ok)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_lb_ippool_exhausted",
+			map[string]string{"kind": "IPAddressPool", "namespace": "metallb-system", "name": "pool-crit"}); !ok || v != 1 {
+			t.Fatalf("expected pool-crit gauge=1, got (%v, %v)", v, ok)
+		}
+
+		// 403 on ipaddresspools carries held pool-crit failure.
+		dyn.PrependReactor("list", "ipaddresspools", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "metallb.io", Resource: "ipaddresspools"}, "", nil)
+		})
+		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+		resCarry := probetest.RunCheck(ctx, p.Deps, chk)
+		if resCarry.Pass || resCarry.Infra != nil {
+			t.Fatalf("expected FAIL carry-forward on 403 ipaddresspools, got %+v", resCarry)
+		}
+	})
 }

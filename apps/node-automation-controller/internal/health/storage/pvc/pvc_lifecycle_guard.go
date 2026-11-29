@@ -84,6 +84,11 @@ var (
 		Name: "node_automation_csinode_volume_pressure",
 		Help: "1 while a CSINode driver volume attachment count reaches >=90% of allocatable.count.",
 	}, []string{"node", "driver"})
+
+	orphanSTSPVCGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pvc_orphan_sts",
+		Help: "1 while a Bound StatefulSet PVC has no live mounting pod and its owning StatefulSet is absent or scaled below its ordinal for >=7d.",
+	}, []string{"namespace", "pvc", "statefulset"})
 )
 
 func init() {
@@ -95,19 +100,22 @@ func init() {
 		storageClassDefaultAnomalyGauge,
 		rwoRollingUpdateDeadlockGauge,
 		csiVolumePressureGauge,
+		orphanSTSPVCGauge,
 	)
 }
 
 type pvcLifecycleGuardCheck struct {
 	*probefw.Deps
 
-	pvReleasedMaxAge time.Duration
-	rwoHealEnabled   bool
-	csiTaintEnabled  bool
+	pvReleasedMaxAge      time.Duration
+	rwoHealEnabled        bool
+	csiTaintEnabled       bool
+	orphanSTSPVCGCEnabled bool
 
-	pendingSeen state.FirstSeenLedger
-	fsgroupSeen state.FirstSeenLedger
-	rwoSeen     state.FirstSeenLedger
+	pendingSeen   state.FirstSeenLedger
+	fsgroupSeen   state.FirstSeenLedger
+	rwoSeen       state.FirstSeenLedger
+	orphanSTSSeen state.FirstSeenLedger
 
 	pendingEmitted   state.GaugeLedger[string]
 	fsgroupEmitted   state.GaugeLedger[string]
@@ -116,20 +124,23 @@ type pvcLifecycleGuardCheck struct {
 	scDefaultEmitted state.GaugeLedger[string]
 	rwoEmitted       state.GaugeLedger[string]
 	csiEmitted       state.GaugeLedger[string]
+	orphanSTSEmitted state.GaugeLedger[string]
 
-	rwoHeals      state.CooldownSet
-	csiHeals      state.CooldownSet
-	eventCooldown state.CooldownSet
+	rwoHeals       state.CooldownSet
+	csiHeals       state.CooldownSet
+	orphanSTSHeals state.CooldownSet
+	eventCooldown  state.CooldownSet
 }
 
 // NewPVCLifecycleGuardCheck builds the pvc-lifecycle-guard check, resolving
 // its env knobs once at construction.
 func NewPVCLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 	return &pvcLifecycleGuardCheck{
-		Deps:             d,
-		pvReleasedMaxAge: envx.GetenvDuration("NODE_AUTOMATION_PV_RELEASED_MAX_AGE", pvcLifecycleDefaultReleasedMaxAge),
-		rwoHealEnabled:   envx.Gate("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", false),
-		csiTaintEnabled:  envx.Gate("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", false),
+		Deps:                  d,
+		pvReleasedMaxAge:      envx.GetenvDuration("NODE_AUTOMATION_PV_RELEASED_MAX_AGE", pvcLifecycleDefaultReleasedMaxAge),
+		rwoHealEnabled:        envx.Gate("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", false),
+		csiTaintEnabled:       envx.Gate("NODE_AUTOMATION_CSINODE_TAINT_ENABLED", false),
+		orphanSTSPVCGCEnabled: envx.Gate("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", false),
 	}
 }
 
@@ -138,7 +149,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, pvcExtEventCooldown)
 
-	var pendingRep, fsgroupRep, pvRep, vsRep, scDefaultRep, rwoRep, csiRep, summaryRep probefw.SweepReport
+	var pendingRep, fsgroupRep, pvRep, vsRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, summaryRep probefw.SweepReport
 
 	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &summaryRep)
 	c.scanReleasedPVs(ctx, log, now, &pvRep, &summaryRep)
@@ -146,6 +157,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.scanDefaultStorageClasses(ctx, log, now, &scDefaultRep, &summaryRep)
 	c.scanRWORollingUpdateDeadlocks(ctx, log, now, &rwoRep, &summaryRep)
 	c.scanCSINodeVolumePressure(ctx, log, now, &csiRep, &summaryRep)
+	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &summaryRep)
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
@@ -154,6 +166,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	scDefaultRep.Close(&c.scDefaultEmitted, storageClassDefaultAnomalyGauge.DeleteLabelValues)
 	rwoRep.Close(&c.rwoEmitted, rwoRollingUpdateDeadlockGauge.DeleteLabelValues)
 	csiRep.Close(&c.csiEmitted, csiVolumePressureGauge.DeleteLabelValues)
+	orphanSTSRep.Close(&c.orphanSTSEmitted, orphanSTSPVCGauge.DeleteLabelValues)
 	return summaryRep.Verdict("pvc lifecycle guard: ", ", ")
 }
 
