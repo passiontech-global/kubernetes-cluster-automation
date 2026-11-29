@@ -612,12 +612,17 @@ func TestCalicoRunFelixDownRestart(t *testing.T) {
 		ctx, "calico-node-x7k9p", metav1.GetOptions{}); err == nil {
 		t.Fatal("calico-node pod must be deleted after the felix wedge")
 	}
+	if c.felixFails != 0 {
+		t.Fatalf("felixFails=%d want 0 reset after pod delete", c.felixFails)
+	}
 
-	// Budget spent → the next confirmed wedge hits the cooldown skip.
+	// Budget spent → after re-accumulating CalicoFelixRestartFails, hits cooldown skip.
 	f.Now = f.Now.Add(10 * time.Minute)
-	c.Run(ctx, e)
+	for range CalicoFelixRestartFails {
+		c.Run(ctx, e)
+	}
 	if log := f.LogLines(t); !strings.Contains(log,
-		"calico-felix-down 4x but pod restart in cooldown") {
+		"calico-felix-down 3x but pod restart in cooldown") {
 		t.Fatalf("want cooldown skip line, log=%q", log)
 	}
 
@@ -1037,5 +1042,39 @@ func TestNetfilterLegacyNamesUnreadablePreservesGauge(t *testing.T) {
 	c.probeLegacyRules(ctx)
 	if d.Series.IPTablesLegacyLeakedRules != 7 {
 		t.Fatalf("IPTablesLegacyLeakedRules=%d want 7 preserved on ENOTDIR", d.Series.IPTablesLegacyLeakedRules)
+	}
+}
+
+func TestScopesFailedCapAndCtxCancel(t *testing.T) {
+	d, f := gDeps(t)
+	c := &ScopesCheck{d: d}
+
+	var listOut strings.Builder
+	for i := range 35 {
+		listOut.WriteString("cri-containerd-fail")
+		listOut.WriteString(strconv.Itoa(i))
+		listOut.WriteString(".scope loaded failed failed\n")
+	}
+	f.SDReply["cri-containerd-*.scope"] = listOut.String()
+	f.SDReply["reset-failed"] = ""
+
+	c.Run(context.Background(), runEnv())
+	if got := countSD(f, "reset-failed"); got != 25 {
+		t.Fatalf("reset-failed calls = %d, want cap 25", got)
+	}
+	if log := f.LogLines(t); !strings.Contains(log, "cap 25/sweep reached") {
+		t.Fatalf("missing cap log line:\n%s", log)
+	}
+
+	// Cancelled ctx aborts before issuing ResetFailed.
+	f2ResetBefore := len(f.SDCmds)
+	f.Now = f.Now.Add(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Run(ctx, runEnv())
+	for _, argv := range f.SDCmds[f2ResetBefore:] {
+		if strings.Contains(strings.Join(argv, " "), "reset-failed") {
+			t.Fatalf("reset-failed ran on cancelled ctx: %v", argv)
+		}
 	}
 }

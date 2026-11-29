@@ -204,9 +204,12 @@ func (m *Monitor) SeedConditions(conds []corev1.NodeCondition) {
 				m.kernelDeadlockEventSent = true
 			}
 		case condReadonlyFS:
-			if c.Status == corev1.ConditionTrue && !m.readonlyFS {
-				m.readonlyFS = true
-				m.readonlyFSMsg = c.Message
+			if c.Status == corev1.ConditionTrue {
+				if !m.readonlyFS {
+					m.readonlyFS = true
+					m.readonlyFSMsg = c.Message
+				}
+				m.readonlyEventSent = true
 			}
 		}
 	}

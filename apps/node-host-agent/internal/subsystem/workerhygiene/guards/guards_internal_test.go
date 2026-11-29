@@ -669,9 +669,12 @@ func TestCheckWireguardCaliStreakAndRemedy(t *testing.T) {
 		ctx, "calico-node-abc", metav1.GetOptions{}); err == nil {
 		t.Fatal("calico-node pod must be deleted by the remedy")
 	}
+	if c.wgFails != 0 {
+		t.Fatalf("wgFails=%d want 0 reset after pod delete", c.wgFails)
+	}
 
-	// The budget is spent — the next confirmed read hits the
-	// cooldown skip instead of a second delete.
+	// Re-accumulate ConsecNeeded reads while budget is spent → hits cooldown skip.
+	c.checkWireguardCali(ctx, pod)
 	c.checkWireguardCali(ctx, pod)
 	if log := f.LogLines(t); !strings.Contains(log,
 		"wireguard.cali down but pod restart in cooldown") {

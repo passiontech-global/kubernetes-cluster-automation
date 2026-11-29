@@ -43,9 +43,7 @@ ExecStart=/usr/bin/prometheus-node-exporter --collector.textfile.directory=/var/
 		r.daemonReload(ctx)
 		r.restartService(ctx, "prometheus-node-exporter.service")
 	}
-	if s := c.hubMetricsScript(); s != "" {
-		_, _ = r.run(ctx, "sh", "-c", s)
-	}
+	c.convergeHubMetricsFW()
 	r.ensureService(ctx, "prometheus-node-exporter.service", true, true)
 }
 
@@ -145,13 +143,18 @@ func (c *cyc) hubMetricsExtraPorts() []string {
 	return out
 }
 
-// hubMetricsScript renders the idempotent HUBMETRICS rebuild — the
-// ansible shell task verbatim: flush the chain, per port ACCEPT each
-// mesh IP + the marker subnet then DROP, hook INPUT once, persist
-// when netfilter-persistent exists. Returns "" when a vars-derived
-// IP/port fails the shell-charset gate — the whole script is skipped
-// rather than interpolating a possible injection.
-func (c *cyc) hubMetricsScript() string {
+type hubMetricsRule struct {
+	src    string
+	dport  string
+	target string
+}
+
+type hubMetricsPlan struct {
+	rules []hubMetricsRule
+	ports []string
+}
+
+func (c *cyc) buildHubMetricsPlan() (hubMetricsPlan, bool) {
 	var ips []string
 	safe := c.shMarkerBase("interdc_marker_base", c.markerBase())
 	for _, k := range c.t.Nodes.Keys() {
@@ -172,20 +175,156 @@ func (c *cyc) hubMetricsScript() string {
 		safe = c.shPortReq("hubmetrics port", p) && safe
 	}
 	if !safe {
-		return ""
+		return hubMetricsPlan{}, false
 	}
 	mb := c.markerBase()
-	var sb strings.Builder
-	sb.WriteString("iptables -w 5 -N HUBMETRICS 2>/dev/null; iptables -w 5 -F HUBMETRICS;")
+	var rules []hubMetricsRule
 	for _, mport := range ports {
 		for _, ip := range ips {
-			fmt.Fprintf(&sb, " iptables -w 5 -A HUBMETRICS -p tcp -s %s --dport %s -j ACCEPT;", ip, mport)
+			rules = append(rules, hubMetricsRule{src: ip, dport: mport, target: "ACCEPT"})
 		}
-		fmt.Fprintf(&sb, " iptables -w 5 -A HUBMETRICS -p tcp -s %s.0/24 --dport %s -j ACCEPT;", mb, mport)
-		fmt.Fprintf(&sb, " iptables -w 5 -A HUBMETRICS -p tcp --dport %s -j DROP;", mport)
-		fmt.Fprintf(&sb, " iptables -w 5 -C INPUT -p tcp --dport %s -j HUBMETRICS 2>/dev/null"+
-			" || iptables -w 5 -I INPUT 1 -p tcp --dport %s -j HUBMETRICS;", mport, mport)
+		rules = append(rules,
+			hubMetricsRule{src: mb + ".0/24", dport: mport, target: "ACCEPT"},
+			hubMetricsRule{dport: mport, target: "DROP"},
+		)
 	}
-	sb.WriteString(" command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true")
-	return sb.String()
+	return hubMetricsPlan{rules: rules, ports: ports}, true
+}
+
+func (p hubMetricsPlan) renderScript(applyChain, applyHooks bool) string {
+	var sb strings.Builder
+	if applyChain {
+		sb.WriteString("iptables-restore -w 5 --noflush <<'EOF'\n*filter\n:HUBMETRICS - [0:0]\n")
+		for _, rule := range p.rules {
+			if rule.src != "" {
+				fmt.Fprintf(&sb, "-A HUBMETRICS -p tcp -s %s --dport %s -j %s\n",
+					rule.src, rule.dport, rule.target)
+			} else {
+				fmt.Fprintf(&sb, "-A HUBMETRICS -p tcp --dport %s -j %s\n",
+					rule.dport, rule.target)
+			}
+		}
+		sb.WriteString("COMMIT\nEOF\n")
+	}
+	if applyHooks {
+		for _, mport := range p.ports {
+			fmt.Fprintf(&sb, "iptables -w 5 -C INPUT -p tcp --dport %s -j HUBMETRICS 2>/dev/null"+
+				" || iptables -w 5 -I INPUT 1 -p tcp --dport %s -j HUBMETRICS;\n", mport, mport)
+		}
+	}
+	if applyChain || applyHooks {
+		sb.WriteString("command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save || true")
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// hubMetricsScript renders the atomic HUBMETRICS rebuild via
+// iptables-restore --noflush (avoiding any open window from iptables -F).
+// Returns "" when a vars-derived IP/port fails the shell-charset gate —
+// the whole script is skipped rather than interpolating a possible injection.
+func (c *cyc) hubMetricsScript() string {
+	plan, ok := c.buildHubMetricsPlan()
+	if !ok {
+		return ""
+	}
+	return plan.renderScript(true, true)
+}
+
+func (c *cyc) convergeHubMetricsFW() {
+	plan, ok := c.buildHubMetricsPlan()
+	if !ok {
+		return
+	}
+	r, ctx := c.r, c.ctx
+	curChain, err := r.run(ctx, "iptables", "-w", "5", "-S", "HUBMETRICS")
+	chainMatches := err == nil && hubMetricsChainMatches(curChain, plan.rules)
+	hooksMatch := true
+	for _, mport := range plan.ports {
+		if _, cerr := r.run(ctx, "iptables", "-w", "5", "-C", "INPUT",
+			"-p", "tcp", "--dport", mport, "-j", "HUBMETRICS"); cerr != nil {
+			hooksMatch = false
+			break
+		}
+	}
+	if chainMatches && hooksMatch {
+		return
+	}
+	if s := plan.renderScript(!chainMatches, !hooksMatch); s != "" {
+		_, _ = r.run(ctx, "sh", "-c", s)
+	}
+}
+
+func hubMetricsChainMatches(raw string, want []hubMetricsRule) bool {
+	var got []hubMetricsRule
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "-N HUBMETRICS" {
+			continue
+		}
+		rule, ok := parseHubMetricsRule(line)
+		if !ok {
+			return false
+		}
+		got = append(got, rule)
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		w := want[i]
+		if w.src != "" && !strings.Contains(w.src, "/") {
+			// Canonicalize bare host IPs identically to iptables -S (/32).
+			w.src += "/32"
+		}
+		g := got[i]
+		if g.src != "" && !strings.Contains(g.src, "/") {
+			g.src += "/32"
+		}
+		if g != w {
+			return false
+		}
+	}
+	return true
+}
+
+func parseHubMetricsRule(line string) (hubMetricsRule, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 || fields[0] != "-A" || fields[1] != "HUBMETRICS" {
+		return hubMetricsRule{}, false
+	}
+	var r hubMetricsRule
+	protoOK := false
+	for i := 2; i < len(fields); {
+		switch fields[i] {
+		case "-p", "-m":
+			if i+1 >= len(fields) || fields[i+1] != "tcp" {
+				return hubMetricsRule{}, false
+			}
+			if fields[i] == "-p" {
+				protoOK = true
+			}
+			i += 2
+		case "-s":
+			if i+1 >= len(fields) {
+				return hubMetricsRule{}, false
+			}
+			r.src = fields[i+1]
+			i += 2
+		case "--dport":
+			if i+1 >= len(fields) {
+				return hubMetricsRule{}, false
+			}
+			r.dport = fields[i+1]
+			i += 2
+		case "-j":
+			if i+1 >= len(fields) {
+				return hubMetricsRule{}, false
+			}
+			r.target = fields[i+1]
+			i += 2
+		default:
+			return hubMetricsRule{}, false
+		}
+	}
+	return r, protoOK && r.dport != "" && r.target != ""
 }

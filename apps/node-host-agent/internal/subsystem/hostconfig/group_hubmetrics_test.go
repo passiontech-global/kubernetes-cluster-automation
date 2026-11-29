@@ -19,6 +19,7 @@ import (
 func TestHubMetricsFWRenders(t *testing.T) {
 	vars := writeVarsDir(t, "hub_metrics_extra_ports: [2380, 2381]\n")
 	sr := newScripted(nil, nil)
+	sr.FailOn("iptables -w 5 -C INPUT", nil)
 	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
 	if err != nil {
@@ -31,19 +32,23 @@ func TestHubMetricsFWRenders(t *testing.T) {
 	if !strings.Contains(di, "--collector.textfile.directory=/var/lib/node-exporter/textfile") {
 		t.Fatalf("bad textfile drop-in:\n%s", di)
 	}
-	calls := sr.CallsMatching("iptables -w 5 -N HUBMETRICS")
+	calls := sr.CallsMatching("iptables-restore -w 5 --noflush")
 	if len(calls) == 0 {
-		t.Fatal("HUBMETRICS rebuild not run")
+		t.Fatal("HUBMETRICS atomic iptables-restore not run")
 	}
 	script := calls[len(calls)-1]
+	if strings.Contains(script, "iptables -w 5 -F HUBMETRICS") {
+		t.Fatalf("HUBMETRICS script must not flush chain in an open window:\n%s", script)
+	}
 	for _, want := range []string{
-		"iptables -w 5 -A HUBMETRICS -p tcp -s 10.0.1.10 --dport 9100 -j ACCEPT",
-		"iptables -w 5 -A HUBMETRICS -p tcp -s 10.0.2.20 --dport 9100 -j ACCEPT",
-		"iptables -w 5 -A HUBMETRICS -p tcp -s 172.29.0.0/24 --dport 9100 -j ACCEPT",
-		"iptables -w 5 -A HUBMETRICS -p tcp --dport 9100 -j DROP",
-		"iptables -w 5 -A HUBMETRICS -p tcp --dport 9115 -j DROP",
-		"iptables -w 5 -A HUBMETRICS -p tcp --dport 2380 -j DROP",
-		"iptables -w 5 -A HUBMETRICS -p tcp --dport 2381 -j DROP",
+		":HUBMETRICS - [0:0]",
+		"-A HUBMETRICS -p tcp -s 10.0.1.10 --dport 9100 -j ACCEPT",
+		"-A HUBMETRICS -p tcp -s 10.0.2.20 --dport 9100 -j ACCEPT",
+		"-A HUBMETRICS -p tcp -s 172.29.0.0/24 --dport 9100 -j ACCEPT",
+		"-A HUBMETRICS -p tcp --dport 9100 -j DROP",
+		"-A HUBMETRICS -p tcp --dport 9115 -j DROP",
+		"-A HUBMETRICS -p tcp --dport 2380 -j DROP",
+		"-A HUBMETRICS -p tcp --dport 2381 -j DROP",
 		"iptables -w 5 -I INPUT 1 -p tcp --dport 2380 -j HUBMETRICS",
 	} {
 		if !strings.Contains(script, want) {
@@ -299,5 +304,36 @@ node-c: gateway-vm
 	}
 	if c.errs != 0 {
 		t.Fatalf("scalar node counted errors: %d", c.errs)
+	}
+}
+
+func TestHubMetricsFWNoOpWhenRulesMatch(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(map[string]string{
+		"iptables -w 5 -S HUBMETRICS": "-N HUBMETRICS\n" +
+			"-A HUBMETRICS -s 10.0.1.10/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 10.0.2.20/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 10.0.1.30/32 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 172.29.0.0/24 -p tcp -m tcp --dport 9100 -j ACCEPT\n" +
+			"-A HUBMETRICS -p tcp -m tcp --dport 9100 -j DROP\n" +
+			"-A HUBMETRICS -s 10.0.1.10/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 10.0.2.20/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 10.0.1.30/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
+			"-A HUBMETRICS -s 172.29.0.0/24 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
+			"-A HUBMETRICS -p tcp -m tcp --dport 9115 -j DROP\n",
+		"iptables -w 5 -C INPUT": "",
+	}, nil)
+	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-a")
+	c.groupHubMetricsFW()
+	if got := sr.CallsMatching("iptables-restore"); len(got) > 0 {
+		t.Fatalf("iptables-restore ran despite matching rules: %v", got)
+	}
+	if got := sr.CallsMatching("netfilter-persistent"); len(got) > 0 {
+		t.Fatalf("netfilter-persistent save ran without changes: %v", got)
 	}
 }

@@ -329,13 +329,23 @@ func (c Config) Handshake(ctx context.Context, nc, carrier net.Conn,
 	return c.handshake(ctx, nc, carrier, nil, addr, cfg)
 }
 
+const defaultOpTimeout = 15 * time.Second
+
+func effectiveDeadline(ctx context.Context, timeout time.Duration) time.Time {
+	if timeout <= 0 {
+		timeout = defaultOpTimeout
+	}
+	dl := time.Now().Add(timeout)
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	return dl
+}
+
 func (c Config) handshake(ctx context.Context, nc, carrier net.Conn,
 	b *Bastion, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
 	if carrier == nc {
-		dl := time.Now().Add(c.Timeout)
-		if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
-			dl = cdl
-		}
+		dl := effectiveDeadline(ctx, c.Timeout)
 		if err := carrier.SetDeadline(dl); err != nil {
 			c.log().Warn("sshclient: ssh handshake unbounded — SetDeadline unsupported",
 				"addr", addr, "error", err)
@@ -471,10 +481,7 @@ func BoundOpCtx(ctx context.Context, log *slog.Logger, nc net.Conn,
 	if log == nil {
 		log = logger()
 	}
-	dl := time.Now().Add(timeout)
-	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
-		dl = cdl
-	}
+	dl := effectiveDeadline(ctx, timeout)
 	if err := nc.SetDeadline(dl); err != nil {
 		log.Warn("sshclient: conn deadline rejected — op unbounded", "error", err)
 	}

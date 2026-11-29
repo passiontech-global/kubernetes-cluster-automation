@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -412,6 +413,23 @@ func TestCiliumCheckBPFMapsHugeFloatPreservesLatch(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumBPF, "abort")); got != 1 {
 		t.Fatalf("abort cycles=%v want 1 on max=1e309", got)
+	}
+}
+
+func TestCiliumCheckBPFMapsHonorsKillSwitch(t *testing.T) {
+	e := fixture(t)
+	e.MkCiliumTask(t, 9318)
+	e.H.Cfg.Watchdog = &watchdogconf.Config{
+		Disabled: map[string]bool{wdeps.CheckCiliumBPF: true},
+	}
+	e.UnixBody = []byte(`[{"name":"cilium_ct4_global","used":9900,"max":10000}]`)
+	c := wdepstest.Check[*cilium.CiliumCheck](e.H, wdeps.CheckCilium)
+	c.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumBPF, "disabled")); got != 1 {
+		t.Fatalf("disabled cycles=%v want 1 when WD_SIG_CILIUM_BPF_MAPS=off", got)
+	}
+	if e.H.State.Exists(latchdefs.LatchCiliumBPFMapPressure) {
+		t.Fatal("LatchCiliumBPFMapPressure armed despite WD_SIG_CILIUM_BPF_MAPS=off")
 	}
 }
 

@@ -2,7 +2,7 @@ package runtime_test
 
 import (
 	"context"
-	"errors"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	whruntime "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -29,6 +30,42 @@ func seedSnapshotDir(t *testing.T, root, id, content string, mtime time.Time) st
 	return dir
 }
 
+func seedSnapshotMetaDB(t *testing.T, path string, entries map[string]uint64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := bolt.Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.Update(func(tx *bolt.Tx) error {
+		v1, err := tx.CreateBucketIfNotExists([]byte("v1"))
+		if err != nil {
+			return err
+		}
+		snaps, err := v1.CreateBucketIfNotExists([]byte("snapshots"))
+		if err != nil {
+			return err
+		}
+		for key, id := range entries {
+			sb, err := snaps.CreateBucketIfNotExists([]byte(key))
+			if err != nil {
+				return err
+			}
+			var buf [binary.MaxVarintLen64]byte
+			n := binary.PutUvarint(buf[:], id)
+			if err := sb.Put([]byte("id"), buf[:n]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOrphanContainerdSnapshotsDetectAndAgeAndThreshold(t *testing.T) {
 	oldMinBytes := whruntime.OrphanSnapshotMinBytes
 	whruntime.OrphanSnapshotMinBytes = 50
@@ -36,6 +73,7 @@ func TestOrphanContainerdSnapshotsDetectAndAgeAndThreshold(t *testing.T) {
 
 	e := fixture(t)
 	snapRoot := filepath.Join(t.TempDir(), "snapshots")
+	metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
 	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
 	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
 
@@ -45,22 +83,24 @@ func TestOrphanContainerdSnapshotsDetectAndAgeAndThreshold(t *testing.T) {
 
 	// Mounted upperdir -> live (not orphan).
 	seedSnapshotDir(t, snapRoot, "10", strings.Repeat("a", 100), oldTime)
-	// Known in `ctr -n k8s.io snapshots ls` -> live (not orphan).
+	// Known in bbolt metadata.db via realistic sha256 image key -> live (not orphan).
 	seedSnapshotDir(t, snapRoot, "20", strings.Repeat("b", 100), oldTime)
+	// Known in bbolt metadata.db from another namespace (e.g. default/moby) -> live (not orphan).
+	seedSnapshotDir(t, snapRoot, "25", strings.Repeat("m", 100), oldTime)
 	// Fresh (< OrphanSnapshotMinAge) -> skipped.
 	seedSnapshotDir(t, snapRoot, "30", strings.Repeat("c", 100), freshTime)
-	// Aged unmounted & absent from ctr snapshots -> ORPHAN (100 bytes).
+	// Non-numeric directory -> ignored.
+	nonNumericDir := seedSnapshotDir(t, snapRoot, "tmp-extract", strings.Repeat("n", 100), oldTime)
+	// Aged unmounted & absent from metadata.db -> ORPHAN (100 bytes).
 	orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), oldTime)
+
+	seedSnapshotMetaDB(t, metaPath, map[string]uint64{
+		"k8s.io/1/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":   20,
+		"default/42/sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210": 25,
+	})
 
 	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
 		"100 1 0:50 / /var/lib/k0s/containerd/io.containerd.runtime.v2.task/k8s.io/t1/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/10/fs,lowerdir="+snapRoot+"/20/fs\n")
-
-	e.H.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
-		if len(argv) >= 5 && argv[3] == "snapshots" {
-			return "KEY\tPARENT\tKIND\n20\t-\tCommitted\n", nil
-		}
-		return "", nil
-	}
 
 	chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
 	ce := &wdeps.CycleEnv{WorkerActive: true}
@@ -80,74 +120,164 @@ func TestOrphanContainerdSnapshotsDetectAndAgeAndThreshold(t *testing.T) {
 	if _, err := os.Stat(orphanDir); err != nil {
 		t.Fatalf("orphan dir should not be pruned when prune is disabled: %v", err)
 	}
-}
-
-func TestOrphanContainerdSnapshotsFailClosedOnCtrErr(t *testing.T) {
-	e := fixture(t)
-	snapRoot := filepath.Join(t.TempDir(), "snapshots")
-	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
-	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
-	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
-	seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
-
-	e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
-		return "", errors.New("containerd unavailable")
-	}
-	chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
-	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
-	if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
-		t.Fatalf("expected abort when ctr snapshots ls errors, got %v", got)
+	if _, err := os.Stat(nonNumericDir); err != nil {
+		t.Fatalf("non-numeric dir should never be touched: %v", err)
 	}
 }
 
-func TestOrphanContainerdSnapshotsOptInPruneAndMaintenanceHold(t *testing.T) {
+func TestOrphanContainerdSnapshotsFailClosedOnMissingOrCorruptMetaDB(t *testing.T) {
+	t.Run("missing metadata.db", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when metadata.db is missing, got %v", got)
+		}
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir must not be deleted on fail-closed: %v", err)
+		}
+	})
+
+	t.Run("corrupt metadata.db", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		wdepstest.WriteFile(t, metaPath, "not-a-valid-bbolt-file")
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when metadata.db is corrupt, got %v", got)
+		}
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir must not be deleted on corrupt metadata.db: %v", err)
+		}
+	})
+
+	t.Run("missing v1 bucket in metadata.db", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+
+		db, err := bolt.Open(metaPath, 0o600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Update(func(tx *bolt.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("other"))
+			return err
+		})
+		_ = db.Close()
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when metadata.db lacks v1 bucket, got %v", got)
+		}
+	})
+}
+
+func TestOrphanContainerdSnapshotsTwoSweepConfirmAndMaintenanceHold(t *testing.T) {
 	oldMinBytes := whruntime.OrphanSnapshotMinBytes
 	whruntime.OrphanSnapshotMinBytes = 50
 	t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
 
-	e := fixture(t)
-	snapRoot := filepath.Join(t.TempDir(), "snapshots")
-	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
-	e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
-	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
-	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
-	orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+	t.Run("requires 2 consecutive sweeps before prune", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		liveDir := seedSnapshotDir(t, snapRoot, "20", strings.Repeat("b", 100), e.Now.Add(-2*time.Hour))
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{
+			"k8s.io/1/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 20,
+		})
 
-	e.H.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
-		if len(argv) >= 5 && argv[3] == "snapshots" {
-			return "KEY\tPARENT\tKIND\n", nil
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		// Sweep 1: detects orphan "99", must NOT prune on first sighting.
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir pruned on first sweep without 2-sweep confirmation: %v", err)
 		}
-		return "", nil
-	}
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
+			t.Fatalf("sweep 1 orphan count = %v, want 1", got)
+		}
 
-	// Under cluster maintenance hold -> HoldLocalAction suppresses prune.
-	hold := true
-	e.H.Cfg.Coord = &nodecoord.Coord{
-		Now: func() time.Time { return e.Now },
-		GetAnnos: func(context.Context) (map[string]string, error) {
-			if hold {
-				return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
-			}
-			return nil, nil
-		},
-	}
-	chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
-	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
-	if _, err := os.Stat(orphanDir); err != nil {
-		t.Fatalf("orphan dir pruned despite HoldLocalAction: %v", err)
-	}
+		// Sweep 2: confirms orphan "99" across 2 consecutive sweeps -> prunes "99", keeps "20".
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan dir pruned on sweep 2, stat err=%v", err)
+		}
+		if _, err := os.Stat(liveDir); err != nil {
+			t.Fatalf("live dir 20 in metadata.db should never be pruned: %v", err)
+		}
+		if !strings.Contains(e.LogLines(t), "ACTION: containerd-orphan-snapshots pruned 1 orphaned snapshot(s)") {
+			t.Fatalf("missing prune ACTION log:\n%s", e.LogLines(t))
+		}
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+			t.Fatalf("post-prune orphan count = %v, want 0", got)
+		}
+	})
 
-	// Clear hold and advance past Coord's 30s annotation cache TTL -> opt-in prune executes and zeroes gauges.
-	hold = false
-	e.Now = e.Now.Add(time.Minute)
-	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
-	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
-		t.Fatalf("expected orphan dir pruned, stat err=%v", err)
-	}
-	if !strings.Contains(e.LogLines(t), "ACTION: containerd-orphan-snapshots pruned 1 orphaned snapshot(s)") {
-		t.Fatalf("missing prune ACTION log:\n%s", e.LogLines(t))
-	}
-	if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
-		t.Fatalf("post-prune orphan count = %v, want 0", got)
-	}
+	t.Run("maintenance hold suppresses prune until cleared", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
+
+		hold := true
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				if hold {
+					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+				}
+				return nil, nil
+			},
+		}
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		// Sweep 1 under maintenance hold -> detects & records prevOrphans.
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir pruned despite HoldLocalAction: %v", err)
+		}
+
+		// Sweep 2 still under hold -> confirmed, still held.
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir pruned despite HoldLocalAction on sweep 2: %v", err)
+		}
+
+		// Clear hold and advance past Coord's 30s annotation cache TTL -> prune executes.
+		hold = false
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan dir pruned after hold cleared, stat err=%v", err)
+		}
+	})
 }

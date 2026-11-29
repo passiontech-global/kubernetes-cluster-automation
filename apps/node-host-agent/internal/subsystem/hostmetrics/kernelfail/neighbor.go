@@ -354,11 +354,17 @@ func (r *Runner) updateNeighborLatch(fills map[string]float64) {
 	if !r.deps.NeighFlushGuard {
 		// Guard off → the latch must still clear (an operator who
 		// disables the guard shouldn't inherit a stuck condition).
+		clear(r.neighPinned)
 		r.deps.Store.Exit(latchdefs.LatchNeighborPressure, nil)
 		return
 	}
 	if len(fills) == 0 {
 		return
+	}
+	for fam := range r.neighPinned {
+		if _, ok := fills[fam]; !ok {
+			delete(r.neighPinned, fam)
+		}
 	}
 	pinned := false
 	for _, n := range r.neighPinned {

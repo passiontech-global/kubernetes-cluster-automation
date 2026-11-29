@@ -932,8 +932,8 @@ func TestReadLogWindowStatError(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.r.cfg.WatchdogLogFile = filepath.Join(blocker, "log")
-	if _, err := e.r.readLogWindow(); err == nil || !strings.Contains(err.Error(), "stat ") {
-		t.Fatalf("err = %v, want a wrapped stat error", err)
+	if _, err := e.r.readLogWindow(); err == nil || !strings.Contains(err.Error(), "open ") {
+		t.Fatalf("err = %v, want a wrapped open error", err)
 	}
 }
 

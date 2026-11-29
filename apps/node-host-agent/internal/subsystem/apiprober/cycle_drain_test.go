@@ -2,6 +2,7 @@ package apiprober
 
 import (
 	"context"
+	"net"
 	"strings"
 	"testing"
 
@@ -164,19 +165,37 @@ func TestVIPMaintReEnabledWhenControllersHealthy(t *testing.T) {
 
 func TestCycleReturnsOnCancelledCtx(t *testing.T) {
 	// Discover succeeds, then the backend loop bails on ctx.Err() —
-	// the per-backend check, not a discover failure. The pipeDial
-	// seam ignores ctx so `show stat` still answers.
+	// the per-backend check, not a discover failure. Cancel ctx when
+	// discover's admin socket conn closes so socketCmd observes a live
+	// ctx while probeBackends observes a cancelled ctx.
 	ha := newFakeHAProxy(t, [2]string{"hub1", "127.0.0.1:1"})
 	p := fixture(t, ha, ModeDryRun, nil)
-	p.cfg.DialSocket = pipeDial(ha.statCSV())
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	baseDial := pipeDial(ha.statCSV())
+	p.cfg.DialSocket = func(dctx context.Context, path string) (net.Conn, error) {
+		nc, err := baseDial(dctx, path)
+		if err != nil {
+			return nil, err
+		}
+		return &cancelOnCloseConn{Conn: nc, cancel: cancel}, nil
+	}
+
 	p.Cycle(ctx)
 
 	if got := promtest.ToFloat64(p.cycles.WithLabelValues("ok")); got != 1 {
 		t.Fatalf("cycles ok=%v want 1 (discover completed)", got)
 	}
+}
+
+type cancelOnCloseConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseConn) Close() error {
+	err := c.Conn.Close()
+	c.cancel()
+	return err
 }
 
 func TestDryRunEnableOnRecovery(t *testing.T) {

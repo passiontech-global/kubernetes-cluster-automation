@@ -1,25 +1,34 @@
 // containerd_orphan_snapshots.go — Wave-7 orphaned containerd overlayfs
 // snapshot leak detector (wdeps.CheckOrphanContainerdSnapshots).
 //
-// Compares WLayerSnapshotsDir entries against live mountinfo upperdirs/lowerdirs,
-// containerd snapshots (`k0s ctr -n k8s.io snapshots ls`), active task maps, and
-// leases to detect truly orphaned snapshot directories older than
-// OrphanSnapshotMinAge and holding >= OrphanSnapshotMinBytes.
+// Compares numeric WLayerSnapshotsDir entries against live mountinfo
+// upperdirs/lowerdirs, a stat-verified temp copy of the overlayfs
+// snapshotter's bbolt metadata.db (across ALL containerd namespaces,
+// avoiding LOCK_EX flock contention with live containerd), active task
+// maps, and leases to detect truly orphaned snapshot directories older
+// than OrphanSnapshotMinAge and holding >= OrphanSnapshotMinBytes.
 //
 // Exports Prometheus gauges (node_host_agent_containerd_orphan_snapshot_bytes
 // and node_host_agent_containerd_orphan_snapshot_count) and logs a suspect line.
 // Deliberately creates no nodecond NodeCondition. Opt-in pruning stays disabled
 // by default via NODE_HOST_AGENT_ORPHAN_SNAPSHOT_PRUNE_ENABLED, and when enabled
-// obeys HoldLocalAction + cooldown + per-cycle rate budget.
+// requires 2 consecutive sweeps confirming the same orphan ID plus
+// HoldLocalAction + cooldown + per-cycle rate budget (fail-closed).
 package runtime
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -35,9 +44,17 @@ var (
 	orphanSnapshotPruneCap      = 10
 )
 
+const metaDBCopyAttempts = 3 // initial copy + up to 2 retries on mid-copy change
+
 // OrphanContainerdSnapshotsCheck detects (and optionally prunes when enabled)
 // orphaned containerd overlayfs snapshot directories on disk.
-type OrphanContainerdSnapshotsCheck struct{ d *wdeps.Deps }
+type OrphanContainerdSnapshotsCheck struct {
+	d *wdeps.Deps
+	// MetaDBPath optionally overrides the snapshotter metadata.db path
+	// (tests); empty defaults to filepath.Join(filepath.Dir(snapRoot), "metadata.db").
+	MetaDBPath  string
+	prevOrphans map[string]bool
+}
 
 // NewOrphanContainerdSnapshots builds the Wave-7 orphan snapshot leak detector.
 func NewOrphanContainerdSnapshots(d *wdeps.Deps) *OrphanContainerdSnapshotsCheck {
@@ -63,6 +80,7 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
 	entries, err := os.ReadDir(snapRoot)
 	if err != nil {
+		c.prevOrphans = nil
 		if os.IsNotExist(err) {
 			c.setGauges(0, 0)
 			c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
@@ -76,8 +94,22 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		return
 	}
 
+	var numericDirs []os.DirEntry
+	for _, de := range entries {
+		if de.IsDir() && isNumericID(de.Name()) {
+			numericDirs = append(numericDirs, de)
+		}
+	}
+	if len(numericDirs) == 0 {
+		c.prevOrphans = nil
+		c.setGauges(0, 0)
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
+		return
+	}
+
 	mountEntries, _, merr := c.d.MountinfoEntries(e)
 	if merr != nil {
+		c.prevOrphans = nil
 		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-mountinfo",
 			fmt.Sprintf("suspect: %s read mountinfo %s failed: %v — fail closed",
 				wdeps.CheckOrphanContainerdSnapshots, c.d.Cfg.MountinfoFile, merr),
@@ -87,26 +119,33 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	}
 	mounted := referencedSnapshotIDs(snapRoot, mountEntries)
 
-	ctrSnaps, serr := c.d.Cfg.Seams.Ctr.Snapshots(ctx)
-	if serr != nil {
-		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-ctr",
-			fmt.Sprintf("suspect: %s ctr snapshots ls failed: %v — fail closed",
-				wdeps.CheckOrphanContainerdSnapshots, serr),
+	metaPath := c.MetaDBPath
+	if metaPath == "" {
+		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
+	}
+	bboltIDs, berr := readMetaDBSnapshotIDs(metaPath)
+	if berr != nil {
+		c.prevOrphans = nil
+		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-metadb",
+			fmt.Sprintf("suspect: %s read metadata.db %s failed: %v — fail closed",
+				wdeps.CheckOrphanContainerdSnapshots, metaPath, berr),
 			orphanSnapshotSuspectGap)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
 		return
 	}
-	ctrKnown := make(map[string]bool, len(ctrSnaps)*2)
-	for _, s := range ctrSnaps {
-		if s.Key != "" {
-			ctrKnown[s.Key] = true
-		}
-		if s.Parent != "" {
-			ctrKnown[s.Parent] = true
-		}
-	}
+
+	ctrKnown := make(map[string]bool)
 	if e != nil && e.TasksOnce != nil {
-		tasks, _ := e.TasksOnce()
+		tasks, complete := e.TasksOnce()
+		if !complete {
+			c.prevOrphans = nil
+			c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-tasks",
+				fmt.Sprintf("suspect: %s containerd task map incomplete — fail closed",
+					wdeps.CheckOrphanContainerdSnapshots),
+				orphanSnapshotSuspectGap)
+			c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
+			return
+		}
 		for _, list := range tasks {
 			for _, t := range list {
 				if t.ID != "" {
@@ -126,12 +165,9 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	var orphans []orphanSnapCandidate
 	var totalBytes int64
-	for _, de := range entries {
-		if !de.IsDir() {
-			continue
-		}
+	for _, de := range numericDirs {
 		id := de.Name()
-		if mounted[id] || ctrKnown[id] {
+		if mounted[id] || bboltIDs[id] || ctrKnown[id] {
 			continue
 		}
 		snapDir := filepath.Join(snapRoot, id)
@@ -154,11 +190,25 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		totalBytes += size
 	}
 
+	curOrphans := make(map[string]bool, len(orphans))
+	for _, o := range orphans {
+		curOrphans[o.id] = true
+	}
+
 	if len(orphans) == 0 || totalBytes < OrphanSnapshotMinBytes {
+		c.prevOrphans = curOrphans
 		c.setGauges(0, 0)
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
 	}
+
+	var confirmed []orphanSnapCandidate
+	for _, o := range orphans {
+		if c.prevOrphans[o.id] {
+			confirmed = append(confirmed, o)
+		}
+	}
+	c.prevOrphans = curOrphans
 
 	c.setGauges(totalBytes, len(orphans))
 	ids := make([]string, 0, min(len(orphans), 5))
@@ -170,9 +220,12 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			wdeps.CheckOrphanContainerdSnapshots, len(orphans), totalBytes, OrphanSnapshotMinBytes, strings.Join(ids, ",")),
 		orphanSnapshotSuspectGap)
 
-	if c.d.Cfg.Disk.OrphanSnapshotPruneEnabled && !c.d.HoldLocalAction(ctx) {
+	if c.d.Cfg.Disk.OrphanSnapshotPruneEnabled && len(confirmed) > 0 && !c.d.HoldLocalAction(ctx) {
 		if c.d.State.RateTrySpend("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) {
-			removed, reclaimed := c.pruneOrphans(orphans)
+			removed, reclaimed, prunedIDs := c.pruneOrphans(snapRoot, confirmed, mounted, bboltIDs)
+			for _, id := range prunedIDs {
+				delete(c.prevOrphans, id)
+			}
 			if removed > 0 {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"ACTION: %s pruned %d orphaned snapshot(s) reclaimed=%d bytes",
@@ -194,21 +247,164 @@ func (c *OrphanContainerdSnapshotsCheck) setGauges(bytes int64, count int) {
 	}
 }
 
-func (c *OrphanContainerdSnapshotsCheck) pruneOrphans(orphans []orphanSnapCandidate) (removed int, reclaimed int64) {
+func (c *OrphanContainerdSnapshotsCheck) pruneOrphans(
+	snapRoot string,
+	orphans []orphanSnapCandidate,
+	mounted, bboltIDs map[string]bool,
+) (removed int, reclaimed int64, prunedIDs []string) {
+	cleanRoot := filepath.Clean(snapRoot)
 	for _, o := range orphans {
 		if removed >= orphanSnapshotPruneCap {
 			break
 		}
-		if err := os.RemoveAll(o.path); err != nil {
+		cleanPath := filepath.Clean(o.path)
+		if !isNumericID(o.id) || mounted[o.id] || bboltIDs[o.id] ||
+			filepath.Dir(cleanPath) != cleanRoot || filepath.Base(cleanPath) != o.id {
+			continue
+		}
+		if fi, err := os.Lstat(cleanPath); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.RemoveAll(cleanPath); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s prune %s failed: %v",
-				wdeps.CheckOrphanContainerdSnapshots, o.path, err))
+				wdeps.CheckOrphanContainerdSnapshots, cleanPath, err))
 			continue
 		}
 		removed++
 		reclaimed += o.bytes
+		prunedIDs = append(prunedIDs, o.id)
 	}
-	return removed, reclaimed
+	return removed, reclaimed, prunedIDs
+}
+
+func isNumericID(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// readMetaDBSnapshotIDs copies containerd's live snapshotter metadata.db
+// to a private temp file (with pre/post stat verification so we never open
+// the LOCK_EX-flocked live DB and never read a torn mid-commit snapshot),
+// opens the copy read-only via bbolt, and collects every live numeric
+// snapshot ID across all containerd namespaces (`v1` -> `snapshots` ->
+// `<key>` -> `id` uvarint). Fail-closed on any error or corruption.
+func readMetaDBSnapshotIDs(metaPath string) (ids map[string]bool, err error) {
+	tmpFile, err := os.CreateTemp("", "nha-snap-meta-*.db")
+	if err != nil {
+		return nil, fmt.Errorf("create temp metadata copy: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	copied := false
+	for range metaDBCopyAttempts {
+		if err := copyVerifiedFile(metaPath, tmpPath); err == nil {
+			copied = true
+			break
+		} else if !errors.Is(err, errFileChangedMidCopy) {
+			return nil, err
+		}
+	}
+	if !copied {
+		return nil, fmt.Errorf("metadata.db changed during %d copy attempts", metaDBCopyAttempts)
+	}
+	if err := os.Chmod(tmpPath, 0o400); err != nil {
+		return nil, fmt.Errorf("chmod temp metadata copy: %w", err)
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			ids = nil
+			err = fmt.Errorf("corrupt metadata.db panic: %v", r)
+		}
+	}()
+
+	db, err := bolt.Open(tmpPath, 0o400, &bolt.Options{ReadOnly: true, Timeout: 2 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("bbolt open %s: %w", metaPath, err)
+	}
+	defer func() { _ = db.Close() }()
+
+	out := map[string]bool{}
+	err = db.View(func(tx *bolt.Tx) error {
+		v1 := tx.Bucket([]byte("v1"))
+		if v1 == nil {
+			return errors.New("missing v1 bucket")
+		}
+		snaps := v1.Bucket([]byte("snapshots"))
+		if snaps == nil {
+			return errors.New("missing snapshots bucket")
+		}
+		return snaps.ForEach(func(k, v []byte) error {
+			if v != nil {
+				return fmt.Errorf("unexpected non-bucket snapshot entry %q", k)
+			}
+			sbkt := snaps.Bucket(k)
+			if sbkt == nil {
+				return fmt.Errorf("missing snapshot sub-bucket %q", k)
+			}
+			idBytes := sbkt.Get([]byte("id"))
+			if len(idBytes) == 0 {
+				return fmt.Errorf("snapshot %q missing id", k)
+			}
+			id, n := binary.Uvarint(idBytes)
+			if n <= 0 || id == 0 {
+				return fmt.Errorf("snapshot %q corrupt id", k)
+			}
+			out[strconv.FormatUint(id, 10)] = true
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+var errFileChangedMidCopy = errors.New("file changed during copy")
+
+func copyVerifiedFile(srcPath, dstPath string) error {
+	pre, err := os.Stat(srcPath)
+	if err != nil {
+		return err
+	}
+	if pre.IsDir() {
+		return fmt.Errorf("%s is a directory", srcPath)
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	post, err := os.Stat(srcPath)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(pre, post) || pre.Size() != post.Size() || !pre.ModTime().Equal(post.ModTime()) {
+		return errFileChangedMidCopy
+	}
+	return nil
 }
 
 // referencedSnapshotIDs collects every snapshot directory ID under snapRoot

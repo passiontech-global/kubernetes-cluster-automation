@@ -92,9 +92,24 @@ func (c *ScopesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// matching scope; reset-failed on a non-failed unit is a no-op,
 	// so clearing exactly the failed set this sweep found is
 	// equivalent — and it is the only shape D-Bus ResetFailedUnit
-	// (one unit per call) can express.
+	// (one unit per call) can express. Cap per cycle so a failed-scope
+	// storm cannot starve the 34 checks queued behind systemd-scopes.
+	const maxFailedScopeResets = 25
 	resetErrs := 0
-	for _, unit := range failed {
+	for i, unit := range failed {
+		if i >= maxFailedScopeResets {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: systemd-scopes failed %d units left — cap %d/sweep reached",
+				len(failed)-i, maxFailedScopeResets))
+			break
+		}
+		if ctx.Err() != nil {
+			resetErrs++
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: systemd-scopes reset-failed aborted at %d/%d: %v",
+				i, len(failed), ctx.Err()))
+			break
+		}
 		if rerr := c.d.Cfg.Systemd.ResetFailed(ctx, unit); rerr != nil {
 			resetErrs++
 			c.d.State.AppendLog(fmt.Sprintf(

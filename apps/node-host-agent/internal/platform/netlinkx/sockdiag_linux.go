@@ -379,12 +379,20 @@ func destroyByState(pid int, state uint8, minRetrans uint8,
 		if err := unix.Sendto(fd, req, 0, sa); err != nil {
 			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
 		}
+		var destroyed bool
 		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", func(b []byte) (bool, error) {
-			return true, parseDiagAck(b)
+			d, derr := parseDiagAck(b)
+			if derr != nil {
+				return true, derr
+			}
+			destroyed = d
+			return true, nil
 		}); err != nil {
 			return killed, err
 		}
-		killed++
+		if destroyed {
+			killed++
+		}
 	}
 	return killed, nil
 }
@@ -527,12 +535,20 @@ func destroyListeners(port uint16) (int, error) {
 		}
 		// Drain the ACK/error reply so the socket buffer cannot
 		// fill across a large listener table.
+		var destroyed bool
 		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", func(b []byte) (bool, error) {
-			return true, parseDiagAck(b)
+			d, derr := parseDiagAck(b)
+			if derr != nil {
+				return true, derr
+			}
+			destroyed = d
+			return true, nil
 		}); err != nil {
 			return killed, err
 		}
-		killed++
+		if destroyed {
+			killed++
+		}
 	}
 	return killed, nil
 }
@@ -561,16 +577,19 @@ func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sock
 
 // parseDiagAck reads one destroy-phase reply: NLMSG_ERROR with a
 // negative errno is a real failure EXCEPT ENOENT — the kernel
-// answers ENOENT for a sockid that no longer exists, which is the
-// desired idempotent outcome of a destroy (the listener already
-// exited between the dump and the kill). Anything else (ACK,
-// DONE) is success.
-func parseDiagAck(buf []byte) error {
-	_, _, err := walkNLMsgs(buf, true, nil)
+// answers ENOENT for a sockid that no longer exists, which is
+// idempotent (destroyed=false, err=nil) so callers do not count an
+// already-vanished socket in killed++. Anything else (ACK, DONE)
+// reports destroyed=done, err=nil.
+func parseDiagAck(buf []byte) (destroyed bool, err error) {
+	_, done, err := walkNLMsgs(buf, true, nil)
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return false, nil
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	return done, nil
 }
 
 // --- listener census: the `ss -lntu` replacement --------------------------

@@ -930,3 +930,21 @@ func TestNebulaTxQueueLenAutoRaised(t *testing.T) {
 		t.Fatalf("txqueuelen touched when already 4096, cmds=%v", e2.host.Cmds())
 	}
 }
+
+func TestNebulaRestartFailureDoesNotSpendBudgetOrResetStreak(t *testing.T) {
+	e := nebulaEnv(t, nil)
+	e.sd.FailOn("restart nebula@interdc", errors.New("systemd failed"))
+	testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st\n") // socket missing
+
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if _, err := os.Stat(filepath.Join(e.state, "last-nebula-restart")); err == nil {
+		t.Fatal("last-nebula-restart budget spent despite NebulaRestart failure")
+	}
+	if strings.Contains(logLines(t, e), "ACTION: restarting nebula@interdc") {
+		t.Fatalf("ACTION logged despite NebulaRestart failure:\n%s", logLines(t, e))
+	}
+	if e.n.neb.NebulaFails == 0 {
+		t.Fatal("NebulaFails reset to 0 despite NebulaRestart failure")
+	}
+}

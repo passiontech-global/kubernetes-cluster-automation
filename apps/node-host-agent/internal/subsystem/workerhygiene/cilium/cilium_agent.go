@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -71,7 +72,11 @@ func (c *CiliumCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		// agent still answers 200. Evaluate the map fill ratios on
 		// the same agent socket.
 		if !c.d.Gated(e, wdeps.CheckCiliumBPF) {
-			c.CheckBPFMaps(ctx)
+			if c.d.Cfg.Watchdog != nil && !c.d.Cfg.Watchdog.SignalEnabled(wdeps.CheckCiliumBPF) {
+				c.d.CycleResult(wdeps.CheckCiliumBPF, subframe.ResultDisabled)
+			} else {
+				c.CheckBPFMaps(ctx)
+			}
 		}
 		c.d.CycleResult(wdeps.CheckCilium, "ok")
 		return

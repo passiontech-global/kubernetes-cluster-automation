@@ -563,3 +563,23 @@ func TestShutdownSessionsToleratedFaults(t *testing.T) {
 		t.Fatalf("rejection not logged:\n%s", buf.String())
 	}
 }
+
+func TestSocketCmdBoundsCtxDeadlineAndCancel(t *testing.T) {
+	p := &Prober{cfg: Config{
+		TCPTimeout: 10 * time.Second,
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, _ := net.Pipe()
+			return c1, nil
+		},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := p.socketCmd(ctx, "show stat")
+	if err == nil {
+		t.Fatal("expected error on cancelled/expired ctx")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("socketCmd took %v despite 30ms ctx deadline", elapsed)
+	}
+}

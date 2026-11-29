@@ -243,6 +243,7 @@ func overlayEnv(t *testing.T, extra func(*watchdogconf.Config)) *env {
 	e := fixture(t, wd)
 	e.sd.On("is-enabled nebula@interdc", "enabled\n")
 	e.sd.On("is-active nebula@interdc", "active\n")
+	e.sd.On("restart nebula@interdc", "")
 	return e
 }
 
@@ -267,6 +268,7 @@ func nebulaEnv(t *testing.T, mutate func(*watchdogconf.Config)) *env {
 	e := fixture(t, wd)
 	e.sd.On("is-enabled nebula@interdc", "enabled\n")
 	e.sd.On("is-active nebula@interdc", "active\n")
+	e.sd.On("restart nebula@interdc", "")
 	// UDP socket bound + tun has an addr + stats ok + all pings ok.
 	// 45670 = 0xB266.
 	testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st tx_queue rx_queue\n"+
