@@ -18,10 +18,7 @@
 package envdoc
 
 import (
-	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envdoc"
@@ -87,74 +84,14 @@ func TestEnvDocCoversSource(t *testing.T) {
 		t.Fatalf("envdoc scan: %v — refusing to run with silently "+
 			"reduced coverage", err)
 	}
-	where := res.Referenced
-
-	// Self-checks before the doc comparison: a coverage test that
-	// finds nothing passes vacuously, which is worse than no test.
-	if len(where) == 0 {
-		t.Fatalf("env scan collected 0 names — the scanner is broken " +
-			"(checked GateEnv literals under internal/registry and " +
-			"envx.Getenv*/envx.Gate call sites under cmd/manager + " +
-			"internal)")
-	}
-	// PARTITION_EVICT_NAMESPACES is the one call site whose env key is
-	// a package const rather than a literal; its presence proves
-	// const-key resolution works. If the var is renamed this check
-	// must be updated.
-	if _, ok := where["PARTITION_EVICT_NAMESPACES"]; !ok {
-		t.Errorf("PARTITION_EVICT_NAMESPACES missing from scan results — " +
-			"const-key resolution in the scanner regressed")
-	}
-	// Verify RegistryDir GateEnv scanning didn't silently turn off
-	// (an off-root RegistryDir path yields 0 GateEnv hits).
-	for _, gate := range []string{"FLUENTBIT_ROLLER_ENABLED", "CLUSTER_HEALTH_PROBES_ENABLED"} {
-		if _, ok := where[gate]; !ok {
-			t.Errorf("%s missing from scan results — GateEnv scanning under RegistryDir (%s) regressed", gate, registryDir)
-		}
-	}
-
-	docPath := filepath.Join(moduleRoot, "docs", "env.md")
-	doc, err := os.ReadFile(docPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", docPath, err)
-	}
-
-	names := make([]string, 0, len(where))
-	for name := range where {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	t.Logf("scanned source: %d distinct env vars", len(names))
-
-	for _, name := range names {
-		if reason, exempt := knownGaps[name]; exempt {
-			t.Logf("%s: exempted from docs/env.md coverage — %s", name, reason)
-			continue
-		}
-		// Whole-token match: a bare strings.Contains would let FOO
-		// pass on the strength of FOO_BAR's row — the doc must name
-		// the var itself.
-		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).Match(doc) {
-			t.Errorf("env var %s (read at %s) is not documented in docs/env.md", name, where[name])
-		}
-	}
-
-	// An env key the scanner cannot name is an env key docs/env.md
-	// cannot be checked against — fail rather than skip it silently.
-	// Dynamic selector keys (m.GateEnv in internal/registry) resolve
-	// at the GateEnv literal declaration instead.
-	for _, u := range res.Unresolved {
-		t.Errorf("unresolvable env key at %s — pass a string literal or a "+
-			"package-level string const so the coverage test can see it", u)
-	}
-
-	// A raw os.Getenv/LookupEnv/ExpandEnv call is invisible to the
-	// helper-call scan — the var it reads never reaches docs/env.md.
-	// Every knob must go through envx.* (the depguard rule bans the
-	// os import too; this check has no such gap — it covers every
-	// non-test file the walk sees).
-	for _, r := range res.RawReads {
-		t.Errorf("raw env read at %s — read the knob through an "+
-			"envx.* helper so envdoc coverage (and docs/env.md) applies", r)
-	}
+	envdoc.AssertDocCoverage(t, res, filepath.Join(moduleRoot, "docs", "env.md"), envdoc.DocCheckOptions{
+		DocLabel:  "docs/env.md",
+		KnownGaps: knownGaps,
+		Required: []string{
+			"PARTITION_EVICT_NAMESPACES",
+			"FLUENTBIT_ROLLER_ENABLED",
+			"CLUSTER_HEALTH_PROBES_ENABLED",
+		},
+		RequireNonEmpty: true,
+	})
 }
