@@ -1,0 +1,244 @@
+package gitops
+
+import (
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func makeDeploymentPods(ns, depName, rsName string, readyCount, crashCount, oomCount, pendingCount int) []runtime.Object {
+	var objs []runtime.Object
+	objs = append(objs, &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns, Name: rsName,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: depName, Controller: ptr.To(true)}},
+		},
+	})
+	idx := 0
+	newPod := func(suffix string) *corev1.Pod {
+		idx++
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns, Name: depName + "-" + suffix,
+				OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rsName, Controller: ptr.To(true)}},
+			},
+		}
+	}
+	for range readyCount {
+		p := newPod("ready-" + string(rune('a'+idx)))
+		p.Status = corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		}
+		objs = append(objs, p)
+	}
+	for range crashCount {
+		p := newPod("crash-" + string(rune('a'+idx)))
+		p.Status = corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "app",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			}},
+		}
+		objs = append(objs, p)
+	}
+	for range oomCount {
+		p := newPod("oom-" + string(rune('a'+idx)))
+		p.Status = corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:                 "app",
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137}},
+			}},
+		}
+		objs = append(objs, p)
+	}
+	for range pendingCount {
+		p := newPod("pend-" + string(rune('a'+idx)))
+		p.Status = corev1.PodStatus{Phase: corev1.PodPending}
+		objs = append(objs, p)
+	}
+	return objs
+}
+
+func TestAutoscalerRunawayHPAAndKEDACRDSafe(t *testing.T) {
+	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "api", "hpa")
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "worker", "keda")
+	})
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", UID: "dep-1"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "api"},
+		},
+	}
+	kedaDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "worker", UID: "dep-2"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+
+	objs := append([]runtime.Object{dep, hpa, kedaDep}, makeDeploymentPods("apps", "api", "api-rs", 2, 0, 0, 0)...)
+	objs = append(objs, makeDeploymentPods("apps", "worker", "worker-rs", 2, 0, 0, 0)...)
+	cs := fake.NewSimpleClientset(objs...)
+
+	so := probetest.UnstructuredObj("keda.sh/v1alpha1", "ScaledObject", "apps", "worker-so", 1, 1)
+	so.Object["spec"] = map[string]any{
+		"scaleTargetRef": map[string]any{"kind": "Deployment", "name": "worker"},
+	}
+	dyn := probetest.OpDyn(so)
+
+	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerRunawayBreaker)
+	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+
+	// Sweep 1: baseline 2 replicas -> Pass.
+	probetest.FreezeNow(p.Deps, base)
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res1.Pass {
+		t.Fatalf("expected Pass at baseline, got %+v", res1)
+	}
+
+	// Surge both targets to 8 replicas within 5m with 1 Ready + 7 failing pods.
+	dep8 := dep.DeepCopy()
+	dep8.Spec.Replicas = ptr.To(int32(8))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep8, metav1.UpdateOptions{})
+	kedaDep8 := kedaDep.DeepCopy()
+	kedaDep8.Spec.Replicas = ptr.To(int32(8))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, kedaDep8, metav1.UpdateOptions{})
+	for _, podObj := range append(
+		makeDeploymentPods("apps", "api", "api-rs", 0, 4, 2, 1)[1:],
+		makeDeploymentPods("apps", "worker", "worker-rs", 0, 3, 2, 2)[1:]...,
+	) {
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+	}
+
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass {
+		t.Fatalf("expected failure on >=2x surge with collapsed ready ratio, got Pass")
+	}
+	for _, want := range []struct{ name, scaler string }{{"api", "hpa"}, {"worker", "keda"}} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_autoscaler_runaway", map[string]string{
+			"namespace": "apps", "kind": "Deployment", "name": want.name, "scaler": want.scaler,
+		}); !ok || v != 1 {
+			t.Fatalf("missing runaway gauge for %+v: (%v, %v)", want, v, ok)
+		}
+	}
+	// Default detect-only: Deployment must NOT be paused.
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if gotDep.Spec.Paused {
+		t.Fatal("default detect-only must not pause Deployment")
+	}
+}
+
+func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
+	base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "api", "hpa")
+		heal.ConfigureFluxConflictLoop(0, 0)
+	})
+	heal.ConfigureFluxConflictLoop(3, 30*time.Minute)
+
+	// Opt-in via workload annotation (env gate stays default false).
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api", UID: "dep-1",
+			Annotations: map[string]string{annoAutoscalerRunawayOptIn: "true"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	manualPaused := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "manual-paused", UID: "dep-manual"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2)), Paused: true},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "api"},
+		},
+	}
+	objs := append([]runtime.Object{dep, manualPaused, hpa}, makeDeploymentPods("apps", "api", "api-rs", 1, 0, 0, 0)...)
+	objs = append(objs, makeDeploymentPods("apps", "manual-paused", "mp-rs", 2, 0, 0, 0)...)
+	cs := fake.NewSimpleClientset(objs...)
+
+	p := probetest.NewCheckProber(cs, nil, NewAutoscalerRunawayBreaker)
+	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+
+	// Sweep 1: baseline.
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Surge to 6 replicas with 1 Ready + 5 CrashLoopBackOff -> paused + stamped.
+	dep6 := dep.DeepCopy()
+	dep6.Spec.Replicas = ptr.To(int32(6))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep6, metav1.UpdateOptions{})
+	for _, podObj := range makeDeploymentPods("apps", "api", "api-rs", 0, 5, 0, 0)[1:] {
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+	}
+	probetest.FreezeNow(p.Deps, base.Add(4*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if !gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] == "" {
+		t.Fatalf("expected api Deployment paused with restore annotation, got paused=%v annos=%v",
+			gotDep.Spec.Paused, gotDep.Annotations)
+	}
+	gotManual, _ := cs.AppsV1().Deployments("apps").Get(ctx, "manual-paused", metav1.GetOptions{})
+	if !gotManual.Spec.Paused {
+		t.Fatal("manually paused Deployment without stamp must not be unpaused")
+	}
+
+	// Recover pods (make all pods Ready) while maintenance hold is active -> restore MUST defer!
+	podList, _ := cs.CoreV1().Pods("apps").List(ctx, metav1.ListOptions{})
+	for i := range podList.Items {
+		pod := podList.Items[i].DeepCopy()
+		if pod.Labels == nil && len(pod.OwnerReferences) > 0 && pod.OwnerReferences[0].Name == "api-rs" {
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Ready: true}}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+		}
+	}
+	maintNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-maint"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+	}
+	_, _ = cs.CoreV1().Nodes().Create(ctx, maintNode, metav1.CreateOptions{})
+
+	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if !gotDep.Spec.Paused {
+		t.Fatal("restore unpause must defer while maintenance mutex is active")
+	}
+
+	// Lift maintenance hold -> auto-unpauses and removes restore annotation.
+	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-maint", metav1.DeleteOptions{})
+	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+	resRecovered := probetest.RunCheck(ctx, p.Deps, chk)
+	if !resRecovered.Pass {
+		t.Fatalf("expected Pass after recovery, got %+v", resRecovered)
+	}
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] != "" {
+		t.Fatalf("expected api Deployment auto-unpaused and stamp cleared, got paused=%v annos=%v",
+			gotDep.Spec.Paused, gotDep.Annotations)
+	}
+}
