@@ -267,6 +267,8 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 
 	cmData := map[string]map[string]string{}
 	secretData := map[string]map[string][]byte{}
+	cmModTime := map[string]time.Time{}
+	secModTime := map[string]time.Time{}
 	forbiddenSecs := map[string]bool{}
 	var fetchMu sync.Mutex
 	eg, egctx := errgroup.WithContext(ctx)
@@ -288,8 +290,10 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			for k, v := range cm.BinaryData {
 				merged[k] = string(v)
 			}
+			modTime := envDriftObjectModTime(cm)
 			fetchMu.Lock()
 			cmData[ref.ns+"/"+ref.name] = merged
+			cmModTime[ref.ns+"/"+ref.name] = modTime
 			fetchMu.Unlock()
 			return nil
 		})
@@ -312,8 +316,10 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			if gerr != nil {
 				return fmt.Errorf("get secret %s/%s: %w", ref.ns, ref.name, gerr)
 			}
+			modTime := envDriftObjectModTime(sec)
 			fetchMu.Lock()
 			secretData[ref.ns+"/"+ref.name] = sec.Data
+			secModTime[ref.ns+"/"+ref.name] = modTime
 			fetchMu.Unlock()
 			return nil
 		})
@@ -336,6 +342,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 		key := w.kind + "/" + w.ns + "/" + w.name
 		if envWorkloadUsesForbiddenSecret(w, item.refs, forbiddenSecs) {
 			seenKeys[key] = true
+			flaggedKeys[key] = true
 			rep.CarryLedgerWhere(&p.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
 				return k == key
 			})
@@ -357,8 +364,13 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			delete(p.driftSince, key)
 			continue
 		}
+		refModTime := envDriftLatestRefModTime(w.ns, item.refs, cmModTime, secModTime)
 		if _, ok := p.driftSince[key]; !ok {
-			p.driftSince[key] = now
+			since := now
+			if !refModTime.IsZero() && refModTime.After(p.lastScan) && !refModTime.After(now) {
+				since = refModTime
+			}
+			p.driftSince[key] = since
 		}
 		if now.Sub(p.driftSince[key]) < envDriftMinAge {
 			continue
@@ -378,9 +390,14 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			podsByNS[w.ns] = pods
 		}
 
+		freshSince := p.driftSince[key]
+		if !refModTime.IsZero() && refModTime.After(freshSince) && !refModTime.After(now) {
+			freshSince = refModTime
+		}
+
 		// Check fresh pods BEFORE Flag/Find so workloads whose pods
-		// were all created after the drift do not false-FAIL.
-		if fresh, total := envDriftFreshPods(w, pods, p.driftSince[key]); fresh {
+		// were all created after the CM/Secret change do not false-FAIL.
+		if fresh, total := envDriftFreshPods(w, pods, freshSince); fresh {
 			log.Info("env-secret-config-drift self-resolved — all pods created post-drift",
 				"workload", key, "pods", total)
 			p.hashes[key] = sig
@@ -394,7 +411,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 
 		if p.envDriftHealEligible(w) {
 			mayPatch := reloads < envDriftMaxReloadsPerScan
-			resolved, spent := p.reloadEnvWorkload(ctx, log, w, pods, p.driftSince[key], now, mayPatch)
+			resolved, spent := p.reloadEnvWorkload(ctx, log, w, pods, freshSince, now, mayPatch)
 			if spent {
 				reloads++
 			}
@@ -565,6 +582,36 @@ func envDriftContentHash(ns string, refs envDriftRefs,
 	return hex.EncodeToString(sum[:])
 }
 
+func envDriftObjectModTime(obj metav1.Object) time.Time {
+	var latest time.Time
+	for _, mf := range obj.GetManagedFields() {
+		if mf.Time != nil && mf.Time.Time.After(latest) {
+			latest = mf.Time.Time
+		}
+	}
+	if !latest.IsZero() {
+		return latest
+	}
+	return obj.GetCreationTimestamp().Time
+}
+
+func envDriftLatestRefModTime(ns string, refs envDriftRefs,
+	cmModTime, secModTime map[string]time.Time) time.Time {
+
+	var latest time.Time
+	for _, name := range refs.allConfigMaps() {
+		if ts := cmModTime[ns+"/"+name]; ts.After(latest) {
+			latest = ts
+		}
+	}
+	for _, name := range refs.allSecrets() {
+		if ts := secModTime[ns+"/"+name]; ts.After(latest) {
+			latest = ts
+		}
+	}
+	return latest
+}
+
 func envDriftFreshPods(w envDriftWorkload, pods []*corev1.Pod, driftStart time.Time) (bool, int) {
 	var sel labels.Selector
 	if w.selector != nil {
@@ -686,6 +733,12 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	}
 	if err != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
+		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+			log.Info("WARN: env/secret config drift restart-template patch forbidden (RBAC)",
+				"workload", key, "error", err)
+			return false, false
+		}
 		metrics.IncError(p.Name)
 		log.Error(err, "env/secret config drift restart-template patch failed",
 			"workload", key)

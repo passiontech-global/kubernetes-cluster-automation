@@ -82,9 +82,10 @@ type kyvernoUpdateRequestGuardCheck struct {
 
 	healEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen      state.FirstSeenLedger
+	emitted        state.GaugeLedger[string]
+	eventCooldown  state.CooldownSet
+	bouncedTargets map[string]bool
 }
 
 // NewKyvernoUpdateRequestGuard constructs the kyverno-updaterequest-guard check,
@@ -210,12 +211,19 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 	}
 
 	if pendingStalled30m == 0 {
-		heal.RecordTargetHealthy(CheckNameKyvernoUpdateRequestGuard,
-			kyvernoDefaultNamespace+"/"+kyvernoBGPodPrefix)
+		if len(p.bouncedTargets) == 0 {
+			heal.RecordTargetHealthy(CheckNameKyvernoUpdateRequestGuard,
+				kyvernoDefaultNamespace+"/"+kyvernoBGPodPrefix)
+		} else {
+			for targetKey := range p.bouncedTargets {
+				heal.RecordTargetHealthy(CheckNameKyvernoUpdateRequestGuard, targetKey)
+			}
+			clear(p.bouncedTargets)
+		}
 	}
 
 	if p.healEnabled {
-		p.gcStaleUpdateRequests(ctx, log, gvr, gcCandidates, &rep)
+		p.gcStaleUpdateRequests(ctx, log, gvr, gcCandidates)
 		if pendingStalled30m > 0 {
 			p.bounceBackgroundController(ctx, log, now, &rep)
 		}
@@ -265,7 +273,7 @@ func (p *kyvernoUpdateRequestGuardCheck) isGCEligible(u *unstructured.Unstructur
 
 func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Context,
 	log logr.Logger, gvr schema.GroupVersionResource,
-	candidates []kyvernoURGCCandidate, rep *probefw.SweepReport) {
+	candidates []kyvernoURGCCandidate) {
 
 	if len(candidates) == 0 {
 		return
@@ -295,7 +303,8 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 				"updaterequest", c.ns+"/"+c.name)
 			if deleted > 0 {
 				p.InvalidateUnstructuredGVR(ctx, gvr)
-				rep.Find(fmt.Sprintf("healed: gc'd %d stale updaterequests", deleted))
+				log.Info("ACTION: GC'd stale Failed/Completed Kyverno UpdateRequests",
+					"deleted", deleted)
 			}
 			return
 		case err != nil:
@@ -309,7 +318,6 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 
 	if deleted > 0 {
 		p.InvalidateUnstructuredGVR(ctx, gvr)
-		rep.Find(fmt.Sprintf("healed: gc'd %d stale updaterequests", deleted))
 		log.Info("ACTION: GC'd stale Failed/Completed Kyverno UpdateRequests",
 			"deleted", deleted)
 	}
@@ -342,6 +350,10 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 	}
 
 	targetKey := target.Namespace + "/" + kyvernoBGPodPrefix
+	if p.bouncedTargets == nil {
+		p.bouncedTargets = map[string]bool{}
+	}
+	p.bouncedTargets[targetKey] = true
 	healKey := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, targetKey)
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
 		healKey, kyvernoURBounceCooldown, now)

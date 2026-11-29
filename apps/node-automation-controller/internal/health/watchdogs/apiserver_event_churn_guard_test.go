@@ -20,6 +20,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func makeCoreEvent(ns, name, evType, reason, invKind, invNS, invName string, ts time.Time, count int32) *corev1.Event {
@@ -75,7 +76,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 				return nil
 			}
 			return []probetest.PromTestSample{
-				{Labels: map[string]string{"resource": "pods", "user_agent": "argocd-ctrl"}, Value: 12.5},
+				{Labels: map[string]string{"resource": "pods", "client": "argocd-ctrl"}, Value: 12.5},
 			}
 		})
 
@@ -91,7 +92,9 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		if res1.Pass {
 			t.Fatal("expected FAIL on write-churn breach")
 		}
-		if !strings.Contains(*lastQ, "apiserver_request_total") {
+		if *lastQ != eventChurnWriteQuery ||
+			!strings.Contains(*lastQ, `verb=~"PUT|PATCH"`) ||
+			!strings.Contains(*lastQ, `sum by (resource, client)`) {
 			t.Fatalf("unexpected PromQL query: %q", *lastQ)
 		}
 		if got := testutil.ToFloat64(eventChurnWriteChurnGauge.WithLabelValues("pods", "argocd-ctrl")); got != 12.5 {
@@ -177,14 +180,23 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		if _, err := cs.CoreV1().Events("apps").Get(ctx, "warn-old-dup-2", metav1.GetOptions{}); err != nil {
 			t.Fatalf("newest representative of old Warning group was deleted: %v", err)
 		}
-		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps/noisy-pod", "Scheduled")); got != 550 {
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps", "Scheduled")); got != 550 {
 			t.Fatalf("flooder gauge = %v, want 550", got)
+		}
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps/noisy-pod", "Scheduled")); got != 0 {
+			t.Fatalf("unnormalized flooder gauge = %v, want 0", got)
+		}
+		if !strings.Contains(res.Why, "Pod/apps/noisy-pod") {
+			t.Fatalf("finding must preserve full Kind/ns/name, got %q", res.Why)
 		}
 
 		// Warning Event emitted in kube-system (ignoring initial seed events).
 		evs, _ := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != eventChurnEventReason {
 			t.Fatalf("expected 1 APIServerEventChurn Warning Event, got %+v", evs.Items)
+		}
+		if !strings.Contains(evs.Items[0].Note, "Pod/apps/noisy-pod") {
+			t.Fatalf("Warning Event note must preserve full Kind/ns/name, got %q", evs.Items[0].Note)
 		}
 
 		// Cooldown check: immediate second sweep at +2m must NOT delete again.
@@ -218,6 +230,69 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		}
 		if deleted != 0 {
 			t.Fatalf("GC disabled by default deleted %d events", deleted)
+		}
+	})
+
+	t.Run("normalizes involved_object cardinality without GaugeLedger collision and uses bounded page size", func(t *testing.T) {
+		eventChurnFlooderGauge.Reset()
+		if opts := eventChurnListOpts(); opts.Limit != probefw.HealthListPageSize || opts.ResourceVersion != "0" {
+			t.Fatalf("eventChurnListOpts = %+v, want Limit=%d ResourceVersion=0", opts, probefw.HealthListPageSize)
+		}
+
+		var objs []runtime.Object
+		for i := 0; i < 210; i++ {
+			objs = append(objs, makeCoreEvent("apps", fmt.Sprintf("pod-a-%03d", i),
+				corev1.EventTypeNormal, "Scheduled", "Pod", "apps", "ephemeral-pod-a", base.Add(-2*time.Minute), 1))
+		}
+		for i := 0; i < 205; i++ {
+			objs = append(objs, makeCoreEvent("apps", fmt.Sprintf("pod-b-%03d", i),
+				corev1.EventTypeNormal, "Scheduled", "Pod", "apps", "ephemeral-pod-b", base.Add(-time.Minute), 1))
+		}
+		for i := 0; i < 202; i++ {
+			objs = append(objs, makeCoreEvent("default", fmt.Sprintf("node-%03d", i),
+				corev1.EventTypeWarning, "NodeNotReady", "Node", "", "worker-1", base.Add(-time.Minute), 1))
+		}
+
+		cs := fake.NewSimpleClientset(objs...)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		res := chk.Run(probetest.SweepCtx(ctx, d))
+		if res.Pass {
+			t.Fatal("expected FAIL on flooders")
+		}
+		// Both ephemeral pods aggregate onto normalized ("Pod/apps", "Scheduled") = 415; Node collapses to "Node".
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps", "Scheduled")); got != 415 {
+			t.Fatalf("normalized Pod/apps gauge = %v, want 415", got)
+		}
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Node", "NodeNotReady")); got != 202 {
+			t.Fatalf("normalized Node gauge = %v, want 202", got)
+		}
+		for _, want := range []string{"Pod/apps/ephemeral-pod-a", "Pod/apps/ephemeral-pod-b", "Node/worker-1"} {
+			if !strings.Contains(res.Why, want) {
+				t.Fatalf("finding %q missing full object %q", res.Why, want)
+			}
+		}
+
+		// When pod-b drops out of events, pod-a keeps ("Pod/apps", "Scheduled") alive without collision delete.
+		var objs2 []runtime.Object
+		for i := 0; i < 210; i++ {
+			objs2 = append(objs2, makeCoreEvent("apps", fmt.Sprintf("pod-a-%03d", i),
+				corev1.EventTypeNormal, "Scheduled", "Pod", "apps", "ephemeral-pod-a", base.Add(-2*time.Minute), 1))
+		}
+		cs2 := fake.NewSimpleClientset(objs2...)
+		d2 := probetest.NewDeps(cs2, probetest.OpDyn())
+		probetest.FreezeNow(d2, base.Add(time.Minute))
+		chk.Deps = d2
+		res2 := chk.Run(probetest.SweepCtx(ctx, d2))
+		if res2.Pass {
+			t.Fatal("expected FAIL on remaining flooder")
+		}
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps", "Scheduled")); got != 210 {
+			t.Fatalf("remaining Pod/apps gauge = %v, want 210", got)
+		}
+		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Node", "NodeNotReady")); got != 0 {
+			t.Fatalf("stale Node gauge = %v, want 0", got)
 		}
 	})
 }

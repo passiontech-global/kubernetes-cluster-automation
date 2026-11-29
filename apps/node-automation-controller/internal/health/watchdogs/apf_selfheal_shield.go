@@ -235,16 +235,18 @@ func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	var rep probefw.SweepReport
 	degraded := false
+	gate := &apfSweepGate{check: p, now: now}
+	defer gate.finish()
 
 	plc := p.cfg.plcDesired()
-	if why, forbidden := p.reconcilePLC(ctx, log, now, plc); why != "" && !forbidden {
+	if why, forbidden := p.reconcilePLC(ctx, log, now, gate, plc); why != "" && !forbidden {
 		// RBAC-403 is deliberately NOT degraded: an ungrantable
 		// optional shield is a WARN, not a cluster incident.
 		degraded = true
 		rep.Find("prioritylevelconfiguration/" + apfShieldPLCName + ": " + why)
 	}
 	fs := p.cfg.flowSchemaDesired()
-	if why, forbidden := p.reconcileFlowSchema(ctx, log, now, fs); why != "" && !forbidden {
+	if why, forbidden := p.reconcileFlowSchema(ctx, log, now, gate, fs); why != "" && !forbidden {
 		degraded = true
 		rep.Find("flowschema/" + apfShieldFlowSchemaName + ": " + why)
 	}
@@ -261,7 +263,7 @@ func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
 // spec. Returns ("", false) when converged; forbidden=true marks RBAC 403
 // where the check only warns — Run leaves degraded at 0 for it.
 func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
-	log logr.Logger, now time.Time,
+	log logr.Logger, now time.Time, gate *apfSweepGate,
 	want *flowcontrolv1.PriorityLevelConfiguration) (string, bool) {
 
 	plcs := p.CS.FlowcontrolV1().PriorityLevelConfigurations()
@@ -271,13 +273,12 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		if !p.cfg.enforce {
 			return "missing (enforce off)", false
 		}
-		if reason := p.apfGate(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName, now); reason != "" {
+		if reason := gate.acquire(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName); reason != "" {
 			return "missing (" + reason + ")", false
 		}
-		if _, err := plcs.Create(ctx, want, metav1.CreateOptions{}); err != nil {
-			if apierrors.IsForbidden(err) {
-				heal.RefundGrant(now)
-			}
+		_, err := plcs.Create(ctx, want, metav1.CreateOptions{})
+		gate.recordWriteResult(err)
+		if err != nil {
 			return p.writeFailure(log, "create prioritylevelconfiguration", err)
 		}
 		log.Info("ACTION: created PriorityLevelConfiguration",
@@ -300,14 +301,13 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		"prioritylevelconfiguration/"+apfShieldPLCName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
-	if reason := p.apfGate(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName, now); reason != "" {
+	if reason := gate.acquire(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName); reason != "" {
 		return "spec drifted (" + reason + ")", false
 	}
 	existing.Spec = want.Spec
-	if _, err := plcs.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
-		}
+	_, err = plcs.Update(ctx, existing, metav1.UpdateOptions{})
+	gate.recordWriteResult(err)
+	if err != nil {
 		return p.writeFailure(log, "update prioritylevelconfiguration", err)
 	}
 	log.Info("ACTION: repaired PriorityLevelConfiguration spec drift",
@@ -318,7 +318,7 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 // reconcileFlowSchema ensures selfheal-controllers exists with the
 // pinned spec — same converge contract as reconcilePLC.
 func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
-	log logr.Logger, now time.Time,
+	log logr.Logger, now time.Time, gate *apfSweepGate,
 	want *flowcontrolv1.FlowSchema) (string, bool) {
 
 	fss := p.CS.FlowcontrolV1().FlowSchemas()
@@ -328,13 +328,12 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		if !p.cfg.enforce {
 			return "missing (enforce off)", false
 		}
-		if reason := p.apfGate(ctx, log, "flowschema/"+apfShieldFlowSchemaName, now); reason != "" {
+		if reason := gate.acquire(ctx, log, "flowschema/"+apfShieldFlowSchemaName); reason != "" {
 			return "missing (" + reason + ")", false
 		}
-		if _, err := fss.Create(ctx, want, metav1.CreateOptions{}); err != nil {
-			if apierrors.IsForbidden(err) {
-				heal.RefundGrant(now)
-			}
+		_, err := fss.Create(ctx, want, metav1.CreateOptions{})
+		gate.recordWriteResult(err)
+		if err != nil {
 			return p.writeFailure(log, "create flowschema", err)
 		}
 		log.Info("ACTION: created FlowSchema",
@@ -357,14 +356,13 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		"flowschema/"+apfShieldFlowSchemaName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
-	if reason := p.apfGate(ctx, log, "flowschema/"+apfShieldFlowSchemaName, now); reason != "" {
+	if reason := gate.acquire(ctx, log, "flowschema/"+apfShieldFlowSchemaName); reason != "" {
 		return "spec drifted (" + reason + ")", false
 	}
 	existing.Spec = want.Spec
-	if _, err := fss.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
-		}
+	_, err = fss.Update(ctx, existing, metav1.UpdateOptions{})
+	gate.recordWriteResult(err)
+	if err != nil {
 		return p.writeFailure(log, "update flowschema", err)
 	}
 	log.Info("ACTION: repaired FlowSchema spec drift",
@@ -372,22 +370,55 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 	return "spec drifted — repaired", false
 }
 
-// apfGate enforces the shared maintenance mutex + heal budget before
-// mutating cluster-scoped APF objects. Returns "" when allowed, or a
-// short defer reason when blocked.
-func (p *apfSelfHealShieldCheck) apfGate(ctx context.Context, log logr.Logger,
-	target string, now time.Time) string {
+// apfSweepGate shares a single per-sweep fleet budget grant across both
+// reconcilePLC and reconcileFlowSchema, and refunds the grant once at
+// sweep end if no write landed and every write error was RBAC-403 or a
+// benign API race (AlreadyExists/Conflict/NotFound).
+type apfSweepGate struct {
+	check        *apfSelfHealShieldCheck
+	now          time.Time
+	checked      bool
+	granted      bool
+	spent        bool
+	deniedReason string
+}
 
-	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
-		probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), 0, now)
-	if unverifiable {
-		metrics.IncError(p.Name)
-		return "maintenance unverifiable"
+func (g *apfSweepGate) acquire(ctx context.Context, log logr.Logger, target string) string {
+	if g.checked {
+		return g.deniedReason
 	}
-	if !proceed {
-		return "maintenance active"
+	g.checked = true
+	proceed, unverifiable := g.check.HealAllowed(ctx, log, nil,
+		probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), 0, g.now)
+	switch {
+	case unverifiable:
+		metrics.IncError(g.check.Name)
+		g.deniedReason = "maintenance unverifiable"
+	case !proceed:
+		g.deniedReason = "maintenance active"
+	default:
+		g.granted = true
 	}
-	return ""
+	return g.deniedReason
+}
+
+func (g *apfSweepGate) recordWriteResult(err error) {
+	if err == nil || !isRefundableAPFWriteErr(err) {
+		g.spent = true
+	}
+}
+
+func (g *apfSweepGate) finish() {
+	if g.granted && !g.spent {
+		heal.RefundGrant(g.now)
+	}
+}
+
+func isRefundableAPFWriteErr(err error) bool {
+	return apierrors.IsForbidden(err) ||
+		apierrors.IsAlreadyExists(err) ||
+		apierrors.IsConflict(err) ||
+		apierrors.IsNotFound(err)
 }
 
 // writeFailure renders a create/update error as the degraded reason:

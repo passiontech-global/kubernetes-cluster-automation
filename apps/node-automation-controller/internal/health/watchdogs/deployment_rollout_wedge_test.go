@@ -13,11 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
@@ -779,6 +782,83 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		rsOld3, _ := cs3.AppsV1().ReplicaSets("apps").Get(ctx, "aa-db-1", metav1.GetOptions{})
 		if *rsOld3.Spec.Replicas != 2 {
 			t.Fatalf("DB workload must prevent anti-affinity RS scale-down, got %d", *rsOld3.Spec.Replicas)
+		}
+
+		// 4. Protected system namespace -> skipped.
+		csSys, chkSys := makeDeadlockFixture("kube-system", "aa-sys", map[string]string{"app": "aa-sys"}, nil)
+		_ = chkSys.Run(probetest.SweepCtx(ctx, chkSys.Deps))
+		rsOldSys, _ := csSys.AppsV1().ReplicaSets("kube-system").Get(ctx, "aa-sys-1", metav1.GetOptions{})
+		if *rsOldSys.Spec.Replicas != 2 {
+			t.Fatalf("protected system namespace must prevent anti-affinity RS scale-down, got %d", *rsOldSys.Spec.Replicas)
+		}
+
+		// 5. 1-replica maxUnavailable:0 old RS -> refuses scaling 1 -> 0.
+		dep1 := wedgeDep("apps", "aa-one", 1, "ProgressDeadlineExceeded", corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
+		dep1.UID = "dep-aa-one"
+		dep1.Spec.Template.Labels = map[string]string{"app": "aa-one"}
+		dep1.Spec.Strategy = appsv1.DeploymentStrategy{
+			Type: appsv1.RollingUpdateDeploymentStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDeployment{
+				MaxSurge:       ptr.To(intstr.FromInt32(1)),
+				MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+			},
+		}
+		oldRS1 := wedgeRS("apps", "aa-one-1", dep1.UID, "aa-one", rolloutWedgeMinAge+time.Minute)
+		oldRS1.UID = "rs-old-aa-one"
+		oldRS1.Annotations = map[string]string{"deployment.kubernetes.io/revision": "1"}
+		oldRS1.CreationTimestamp = metav1.NewTime(now.Add(-2 * time.Hour))
+		oldRS1.Spec.Replicas = ptr.To(int32(1))
+		oldRS1.Status.ReadyReplicas = 1
+		newRS1 := wedgeRS("apps", "aa-one-2", dep1.UID, "aa-one", rolloutWedgeMinAge+time.Minute)
+		newRS1.UID = "rs-new-aa-one"
+		newRS1.Annotations = map[string]string{"deployment.kubernetes.io/revision": "2"}
+		newRS1.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+		newRS1.Spec.Replicas = ptr.To(int32(1))
+		newRS1.Status.ReadyReplicas = 0
+		pending1 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "aa-one-new-pod", UID: "pod-aa-one",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: newRS1.Name, UID: newRS1.UID, Controller: ptr.To(true),
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				Conditions: []corev1.PodCondition{{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Message: "0/1 nodes are available: 1 node(s) didn't match pod anti-affinity rules.",
+				}},
+			},
+		}
+		csOne := fake.NewSimpleClientset(makeWorkerNode("w1"), dep1, oldRS1, newRS1, pending1)
+		dOne := probetest.NewDeps(csOne, probetest.OpDyn())
+		probetest.FreezeNow(dOne, now)
+		chkOne := NewDeploymentRolloutWedgeCheck(dOne).(*deploymentRolloutWedgeCheck)
+		_ = chkOne.Run(probetest.SweepCtx(ctx, chkOne.Deps))
+		gotOldRS1, _ := csOne.AppsV1().ReplicaSets("apps").Get(ctx, "aa-one-1", metav1.GetOptions{})
+		if *gotOldRS1.Spec.Replicas != 1 {
+			t.Fatalf("1-replica old RS must never scale 1 -> 0, got %d", *gotOldRS1.Spec.Replicas)
+		}
+	})
+
+	t.Run("403 Forbidden on anti-affinity RS Patch exempts metrics.IncError and refunds grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_DEPLOYMENT_ANTIAFFINITY_UNWEDGE_ENABLED", "true")
+
+		cs, chk := makeDeadlockFixture("apps", "aa-rbac", map[string]string{"app": "aa-rbac"}, nil)
+		chk.Deps.Name = "test-rollout-wedge-aa-403-refund"
+		cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "aa-rbac-1", errors.New("rbac"))
+		})
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+
+		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": chk.Deps.Name}); m != nil && m.GetCounter().GetValue() != 0 {
+			t.Fatalf("403 RS Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
+		}
+		if proceed, unverifiable := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); unverifiable || !proceed {
+			t.Fatalf("403 RS Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
 }

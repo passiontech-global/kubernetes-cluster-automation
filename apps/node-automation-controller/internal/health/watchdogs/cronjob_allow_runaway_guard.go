@@ -150,7 +150,6 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 
 	jobList, err := p.AllJobs(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
 		rep.InfraErr(fmt.Errorf("list jobs for runaway cleanup: %w", err))
 		return
 	}

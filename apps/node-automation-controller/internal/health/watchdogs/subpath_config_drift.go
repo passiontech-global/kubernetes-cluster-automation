@@ -249,6 +249,7 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 		key := w.kind + "/" + w.ns + "/" + w.name
 		if subPathWorkloadUsesForbiddenSecret(w, forbiddenSecs) {
 			seenKeys[key] = true
+			flaggedKeys[key] = true
 			rep.CarryLedgerWhere(&p.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
 				return k == key
 			})

@@ -6,6 +6,7 @@
 package watchdogs
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -233,6 +234,32 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		chk.Run(probetest.SweepCtx(ctx, d))
 		if deleted != cjAllowMaxDeletesPerSweep {
 			t.Fatalf("deleted = %d, want cap %d", deleted, cjAllowMaxDeletesPerSweep)
+		}
+	})
+
+	t.Run("AllJobs error reports Infra without double metrics.IncError", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_CRONJOB_ALLOW_KILL_RUNAWAY", "true")
+		cj := makeAllowCJ("apps", "runaway-jobs-err", batchv1.AllowConcurrent, false, nil, nil,
+			"j1", "j2", "j3", "j4", "j5")
+		cs := fake.NewSimpleClientset(cj)
+		cs.PrependReactor("list", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("jobs list boom")
+		})
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Name = "test-cronjob-allow-no-double-incerror"
+		probetest.FreezeNow(d, base)
+		chk := NewCronJobAllowRunawayGuard(d)
+
+		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.FreezeNow(d, base.Add(31*time.Minute))
+		res := chk.Run(probetest.SweepCtx(ctx, d))
+		if res.Pass || res.Infra == nil {
+			t.Fatalf("expected Infra error when AllJobs fails, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{
+			"controller": d.Name,
+		}); m != nil && m.GetCounter().GetValue() != 0 {
+			t.Fatalf("AllJobs InfraErr must not double-count metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
 	})
 }

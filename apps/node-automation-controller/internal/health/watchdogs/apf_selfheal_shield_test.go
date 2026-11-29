@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
@@ -313,5 +314,122 @@ func TestAPFSelfHealShieldDeferredDuringMaintenance(t *testing.T) {
 	}
 	if writes != 0 {
 		t.Fatalf("expected 0 APF writes during maintenance, got %d", writes)
+	}
+}
+
+func TestAPFSelfHealShieldSharedGrantAndRaceRefunds(t *testing.T) {
+	t.Run("missing PLC and FlowSchema share a single per-sweep budget grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+		cs := fake.NewSimpleClientset()
+		p := apfShieldCheck(t, cs, apfTestCfg)
+		probetest.FreezeNow(p.Deps, now)
+		res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+		if res.Pass {
+			t.Fatal("missing shield objects must report degraded on create sweep")
+		}
+		if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(ctx, apfShieldPLCName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("PLC not created under 1-grant budget: %v", err)
+		}
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("FlowSchema not created under shared 1-grant budget: %v", err)
+		}
+		if proceed, _ := p.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); proceed {
+			t.Fatal("expected single budget grant to be consumed after creating both objects")
+		}
+	})
+
+	cases := []struct {
+		name         string
+		existingObjs []runtime.Object
+		verb         string
+		resource     string
+		err          error
+		wantRefund   bool
+	}{
+		{
+			name:     "AlreadyExists on Create refunds grant",
+			verb:     "create",
+			resource: "prioritylevelconfigurations",
+			err: apierrors.NewAlreadyExists(
+				schema.GroupResource{Group: "flowcontrol.apiserver.k8s.io", Resource: "prioritylevelconfigurations"},
+				apfShieldPLCName),
+			wantRefund: true,
+		},
+		{
+			name: "Conflict on Update refunds grant",
+			existingObjs: []runtime.Object{
+				&flowcontrolv1.PriorityLevelConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: apfShieldPLCName},
+					Spec:       flowcontrolv1.PriorityLevelConfigurationSpec{Type: flowcontrolv1.PriorityLevelEnablementExempt},
+				},
+				apfTestCfg.flowSchemaDesired(),
+			},
+			verb:     "update",
+			resource: "prioritylevelconfigurations",
+			err: apierrors.NewConflict(
+				schema.GroupResource{Group: "flowcontrol.apiserver.k8s.io", Resource: "prioritylevelconfigurations"},
+				apfShieldPLCName, nil),
+			wantRefund: true,
+		},
+		{
+			name: "NotFound on Update refunds grant",
+			existingObjs: []runtime.Object{
+				apfTestCfg.plcDesired(),
+				&flowcontrolv1.FlowSchema{
+					ObjectMeta: metav1.ObjectMeta{Name: apfShieldFlowSchemaName},
+					Spec:       flowcontrolv1.FlowSchemaSpec{MatchingPrecedence: 9000},
+				},
+			},
+			verb:     "update",
+			resource: "flowschemas",
+			err: apierrors.NewNotFound(
+				schema.GroupResource{Group: "flowcontrol.apiserver.k8s.io", Resource: "flowschemas"},
+				apfShieldFlowSchemaName),
+			wantRefund: true,
+		},
+		{
+			name: "InternalError on Update consumes grant",
+			existingObjs: []runtime.Object{
+				apfTestCfg.plcDesired(),
+				&flowcontrolv1.FlowSchema{
+					ObjectMeta: metav1.ObjectMeta{Name: apfShieldFlowSchemaName},
+					Spec:       flowcontrolv1.FlowSchemaSpec{MatchingPrecedence: 9000},
+				},
+			},
+			verb:     "update",
+			resource: "flowschemas",
+			err: apierrors.NewInternalError(
+				apierrors.NewBadRequest("boom")),
+			wantRefund: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			heal.ConfigureBudget(1, time.Hour)
+			t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+			now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+			objs := tc.existingObjs
+			if tc.verb == "create" {
+				// Keep FlowSchema already converged so only PLC attempts Create and fails.
+				objs = append(objs, apfTestCfg.flowSchemaDesired())
+			}
+			cs := fake.NewSimpleClientset(objs...)
+			cs.PrependReactor(tc.verb, tc.resource, func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			p := apfShieldCheck(t, cs, apfTestCfg)
+			probetest.FreezeNow(p.Deps, now)
+			_ = p.Run(probetest.SweepCtx(ctx, p.Deps))
+
+			gotSlot, unverifiable := p.HealAllowed(ctx, logr.Discard(), nil, "post", 0, now)
+			if unverifiable || gotSlot != tc.wantRefund {
+				t.Fatalf("post-sweep budget slot = (avail=%v, unv=%v), want (avail=%v, unv=false)", gotSlot, unverifiable, tc.wantRefund)
+			}
+		})
 	}
 }

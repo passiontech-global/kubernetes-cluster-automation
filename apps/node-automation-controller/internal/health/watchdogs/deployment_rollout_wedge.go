@@ -657,7 +657,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	rsList []rsCensusRow,
 	now time.Time,
 ) bool {
-	if probefw.IsDBQuorumWorkload(d.Spec.Template.Labels) {
+	if probefw.IsProtectedSystemNamespace(d.Namespace) || probefw.IsDBQuorumWorkload(d.Spec.Template.Labels) {
 		return false
 	}
 	if !p.deploymentPDBAllowsDisruption(ctx, d) {
@@ -668,7 +668,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	sorted := sortedRSCensus(rsList)
 	var oldTarget *rsCensusRow
 	for i := 0; i < len(sorted)-1; i++ {
-		if sorted[i].replicas > 0 && sorted[i].ready > 0 {
+		if sorted[i].replicas > 1 && sorted[i].ready > 0 {
 			oldTarget = &sorted[i]
 			break
 		}
@@ -698,6 +698,13 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	}
 	if _, err := p.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
 		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+			log.Info("WARN: anti-affinity old ReplicaSet scale-down forbidden (RBAC)",
+				"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name,
+				"error", err)
+			return false
+		}
 		metrics.IncError(p.Name)
 		log.Error(err, "anti-affinity old ReplicaSet scale-down failed",
 			"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name)

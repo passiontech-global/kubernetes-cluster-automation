@@ -4,8 +4,8 @@
 //
 //	(a) Cluster core/v1 Event count (paged ListAll with ResourceVersion="0")
 //	    and top (involvedObject, reason) flooders;
-//	(b) Controller UPDATE/PATCH write-churn attribution via PromQL
-//	    topk(5, sum by (resource, user_agent) (rate(apiserver_request_total{verb=~"UPDATE|PATCH"}[5m])))
+//	(b) Controller PUT/PATCH write-churn attribution via PromQL
+//	    topk(5, sum by (resource, client) (rate(apiserver_request_total{verb=~"PUT|PATCH"}[5m])))
 //	    — degrades gracefully via CarryLedger when Prometheus is unavailable.
 //
 // Emits private gauges (node_automation_apiserver_cluster_events_total,
@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -50,7 +51,7 @@ const (
 	eventChurnFlooderCountThreshold  = 1000
 	eventChurnRecentWindow           = 30 * time.Minute
 	eventChurnTopFlooders            = 5
-	eventChurnWriteRateThreshold     = 5.0 // UPDATE/PATCH req/s over 5m
+	eventChurnWriteRateThreshold     = 5.0 // PUT/PATCH req/s over 5m
 
 	eventChurnGCMinAge             = 15 * time.Minute
 	eventChurnGCCooldown           = 15 * time.Minute
@@ -58,7 +59,7 @@ const (
 	eventChurnEventCooldown        = time.Hour
 	eventChurnEventReason          = "APIServerEventChurn"
 
-	eventChurnWriteQuery = `topk(5, sum by (resource, user_agent) (rate(apiserver_request_total{verb=~"UPDATE|PATCH"}[5m])))`
+	eventChurnWriteQuery = `topk(5, sum by (resource, client) (rate(apiserver_request_total{verb=~"PUT|PATCH"}[5m])))`
 )
 
 var (
@@ -69,13 +70,13 @@ var (
 
 	eventChurnFlooderGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_apiserver_event_flooder",
-		Help: "Object count for top (involved_object, reason) Event flooders — apiserver-event-churn-guard.",
+		Help: "Object count for top (involved_object, reason) Event flooders (involved_object normalized to Kind/namespace) — apiserver-event-churn-guard.",
 	}, []string{"involved_object", "reason"})
 
 	eventChurnWriteChurnGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_apiserver_write_churn_rps",
-		Help: "UPDATE/PATCH request rate per (resource, user_agent) exceeding threshold — apiserver-event-churn-guard.",
-	}, []string{"resource", "user_agent"})
+		Help: "PUT/PATCH request rate per (resource, client) exceeding threshold — apiserver-event-churn-guard.",
+	}, []string{"resource", "client"})
 )
 
 func init() {
@@ -108,10 +109,11 @@ func NewAPIServerEventChurnGuard(d *probefw.Deps) probefw.Check {
 }
 
 type eventFlooderGroup struct {
-	involvedObj string
-	reason      string
-	objCount    int
-	recentHits  int
+	involvedObj     string
+	involvedObjNorm string
+	reason          string
+	objCount        int
+	recentHits      int
 }
 
 func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result {
@@ -129,14 +131,14 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	var writeRep probefw.SweepReport
 
 	events, eventsErr := kube.ListAll(ctx,
-		metav1.ListOptions{ResourceVersion: "0"},
+		eventChurnListOpts(),
 		kube.Events(p.CS, metav1.NamespaceAll))
 	if eventsErr != nil {
 		flooderRep.CarryLedgerTo(&p.flooderEmitted, "event list error", &rep, nil)
 		rep.InfraErr(fmt.Errorf("list cluster events: %w", eventsErr))
 	} else {
 		eventChurnTotalGauge.Set(float64(len(events)))
-		p.evaluateEventFlooders(events, threshold, now, &flooderRep, &rep)
+		p.evaluateEventFlooders(log, events, threshold, now, &flooderRep, &rep)
 	}
 	flooderRep.Close(&p.flooderEmitted, eventChurnFlooderGauge.DeleteLabelValues)
 
@@ -154,13 +156,13 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 			if res == "" {
 				res = "-"
 			}
-			ua := s.Label("user_agent")
-			if ua == "" {
-				ua = "-"
+			client := s.Label("client")
+			if client == "" {
+				client = "-"
 			}
-			key := res + "|" + ua
-			writeRep.Set(eventChurnWriteChurnGauge, s.Value, key, []string{res, ua})
-			rep.Find(fmt.Sprintf("write churn %s (%s) %.1f/s", res, ua, s.Value))
+			key := res + "|" + client
+			writeRep.Set(eventChurnWriteChurnGauge, s.Value, key, []string{res, client})
+			rep.Find(fmt.Sprintf("write churn %s (%s) %.1f/s", res, client, s.Value))
 		}
 	}
 	writeRep.Close(&p.writeEmitted, eventChurnWriteChurnGauge.DeleteLabelValues)
@@ -176,7 +178,7 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	return rep.Verdict("apiserver event churn: ", ", ")
 }
 
-func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(events []corev1.Event,
+func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(log logr.Logger, events []corev1.Event,
 	threshold int, now time.Time, flooderRep, rep *probefw.SweepReport) {
 
 	groupsMap := map[string]*eventFlooderGroup{}
@@ -190,7 +192,11 @@ func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(events []corev1.Ev
 		key := inv + "|" + reason
 		g, ok := groupsMap[key]
 		if !ok {
-			g = &eventFlooderGroup{involvedObj: inv, reason: reason}
+			g = &eventFlooderGroup{
+				involvedObj:     inv,
+				involvedObjNorm: formatEventInvolvedObjectLabel(e.InvolvedObject),
+				reason:          reason,
+			}
 			groupsMap[key] = g
 		}
 		g.objCount++
@@ -225,6 +231,14 @@ func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(events []corev1.Ev
 		rep.Find(fmt.Sprintf("cluster events=%d (>%d)", len(events), threshold))
 	}
 
+	type normBucket struct {
+		normObj string
+		reason  string
+		count   int
+	}
+	gaugeBuckets := map[string]*normBucket{}
+	var gaugeOrder []string
+
 	emitted := 0
 	for _, g := range groups {
 		if emitted >= eventChurnTopFlooders {
@@ -236,11 +250,32 @@ func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(events []corev1.Ev
 		if !breach {
 			continue
 		}
-		key := g.involvedObj + "|" + g.reason
-		flooderRep.Set(eventChurnFlooderGauge, float64(g.objCount), key, []string{g.involvedObj, g.reason})
+		gKey := g.involvedObjNorm + "|" + g.reason
+		b, ok := gaugeBuckets[gKey]
+		if !ok {
+			b = &normBucket{normObj: g.involvedObjNorm, reason: g.reason}
+			gaugeBuckets[gKey] = b
+			gaugeOrder = append(gaugeOrder, gKey)
+		}
+		b.count += g.objCount
+
 		rep.Find(fmt.Sprintf("flooder %s reason=%s objs=%d recent=%d",
 			g.involvedObj, g.reason, g.objCount, g.recentHits))
+		log.V(1).Info("apiserver event flooder",
+			"involvedObject", g.involvedObj, "reason", g.reason,
+			"objs", g.objCount, "recent", g.recentHits)
 		emitted++
+	}
+	for _, gKey := range gaugeOrder {
+		b := gaugeBuckets[gKey]
+		flooderRep.Set(eventChurnFlooderGauge, float64(b.count), gKey, []string{b.normObj, b.reason})
+	}
+}
+
+func eventChurnListOpts() metav1.ListOptions {
+	return metav1.ListOptions{
+		Limit:           probefw.HealthListPageSize,
+		ResourceVersion: "0",
 	}
 }
 
@@ -257,6 +292,20 @@ func formatEventInvolvedObject(ref corev1.ObjectReference) string {
 		return kind + "/" + name
 	}
 	return kind + "/" + ref.Namespace + "/" + name
+}
+
+// formatEventInvolvedObjectLabel normalizes InvolvedObject to Kind/namespace
+// (or Kind for cluster-scoped objects) so ephemeral Pod/Job names do not
+// grow TSDB series cardinality unboundedly.
+func formatEventInvolvedObjectLabel(ref corev1.ObjectReference) string {
+	kind := ref.Kind
+	if kind == "" {
+		kind = "Object"
+	}
+	if ref.Namespace == "" {
+		return kind
+	}
+	return kind + "/" + ref.Namespace
 }
 
 func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
@@ -364,7 +413,10 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	if p.eventCooldown.CooledDown(ck, eventChurnEventCooldown, now) {
 		return
 	}
-	msg := "apiserver event churn: " + findings[0]
+	msg := "apiserver event churn: " + strings.Join(findings, "; ")
+	if len(msg) > 1024 {
+		msg = msg[:1021] + "..."
+	}
 	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",

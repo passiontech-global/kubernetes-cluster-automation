@@ -298,4 +298,67 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 			t.Fatalf("TargetBreaker failed to protect pod3: %v", err)
 		}
 	})
+
+	t.Run("healthy cluster GC of stale Completed URs preserves Pass=true", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "true")
+		cs := fake.NewSimpleClientset()
+		dyn := kyvernoFakeDyn(
+			makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-done-1", "Completed", base.Add(-3*time.Hour)),
+			makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-done-2", "Completed", base.Add(-4*time.Hour)),
+		)
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, base)
+		chk := NewKyvernoUpdateRequestGuard(d)
+
+		res := chk.Run(probetest.SweepCtx(ctx, d))
+		if !res.Pass || res.Why != "" {
+			t.Fatalf("Completed UR GC on healthy cluster must Pass cleanly, got %+v", res)
+		}
+		if probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-1") ||
+			probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-2") {
+			t.Fatal("expected stale Completed URs to be GC'd")
+		}
+	})
+
+	t.Run("RecordTargetHealthy tracks custom namespace of bounced bg-controller pod", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(10, time.Hour)
+		heal.ConfigureTargetBreaker(1, 3*time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		customNS := "kyverno-system"
+		pod1 := makeKyvernoBGPod(customNS, "kyverno-background-controller-1", base.Add(-4*time.Hour))
+		pod2 := makeKyvernoBGPod(customNS, "kyverno-background-controller-2", base.Add(-3*time.Hour))
+		cs := fake.NewSimpleClientset(pod1, pod2)
+		dynStuck := kyvernoFakeDyn(
+			makeKyvernoUR("kyverno.io/v2", customNS, "ur-pending-stalled", "Pending", base.Add(-45*time.Minute)),
+		)
+		d := probetest.NewDeps(cs, dynStuck)
+		probetest.FreezeNow(d, base)
+		chk := NewKyvernoUpdateRequestGuard(d).(*kyvernoUpdateRequestGuardCheck)
+
+		// Sweep 1: bounces pod1 in customNS and consumes the 1 TargetBreaker grant.
+		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		if _, err := cs.CoreV1().Pods(customNS).Get(ctx, pod1.Name, metav1.GetOptions{}); err == nil {
+			t.Fatal("expected pod1 in custom namespace to be bounced")
+		}
+
+		// Sweep 2: backlog clears (0 Pending >=30m) -> RecordTargetHealthy must clear customNS target.
+		chk.Deps = probetest.NewDeps(cs, kyvernoFakeDyn())
+		probetest.FreezeNow(chk.Deps, base.Add(65*time.Minute))
+		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+			t.Fatalf("expected Pass after backlog cleared, got %+v", res)
+		}
+
+		// Sweep 3: new stall -> pod2 must be bounceable (TargetBreaker was reset for customNS).
+		chk.Deps = probetest.NewDeps(cs, dynStuck)
+		probetest.FreezeNow(chk.Deps, base.Add(130*time.Minute))
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if _, err := cs.CoreV1().Pods(customNS).Get(ctx, pod2.Name, metav1.GetOptions{}); err == nil {
+			t.Fatal("expected pod2 in custom namespace to be bounced after RecordTargetHealthy reset")
+		}
+	})
 }

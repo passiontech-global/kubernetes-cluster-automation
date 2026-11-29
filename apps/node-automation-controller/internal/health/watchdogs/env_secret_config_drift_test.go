@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -428,6 +429,127 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 		chk.Run(probetest.SweepCtx(ctx, d))
 		if restartPatches != 8 {
 			t.Fatalf("restartPatches = %d, want 8 (cap per scan)", restartPatches)
+		}
+	})
+}
+
+func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
+	t.Run("pod restarted between 30m scans after Secret/CM ManagedFields or CreationTimestamp change is not falsely flagged", func(t *testing.T) {
+		envSecretConfigDriftGauge.Reset()
+		base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+		depMF := makeEnvDriftDep("apps", "mf-app", "mf-cm", "", "", nil, map[string]string{"app": "mf-app"})
+		cmMF := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "mf-cm",
+				CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Hour)),
+				ManagedFields:     []metav1.ManagedFieldsEntry{{Time: ptr.To(metav1.NewTime(base.Add(-time.Hour)))}},
+			},
+			Data: map[string]string{"K": "v1"},
+		}
+		podMF := makeEnvDriftPod("apps", "mf-old", map[string]string{"app": "mf-app"}, base.Add(-time.Hour))
+
+		depCT := makeEnvDriftDep("apps", "ct-app", "", "ct-sec", "token", nil, map[string]string{"app": "ct-app"})
+		secCT := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "apps",
+				Name:              "ct-sec",
+				CreationTimestamp: metav1.NewTime(base.Add(-time.Hour)),
+			},
+			Data: map[string][]byte{"token": []byte("t1")},
+		}
+		podCT := makeEnvDriftPod("apps", "ct-old", map[string]string{"app": "ct-app"}, base.Add(-time.Hour))
+
+		cs := fake.NewSimpleClientset(depMF, cmMF, podMF, depCT, secCT, podCT)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		chk := NewEnvSecretConfigDrift(d)
+
+		// Scan 1 at T=0: baseline.
+		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+			t.Fatalf("seed sweep failed: %+v", res)
+		}
+
+		// At T+10m, CM (ManagedFields) and Secret (recreated CreationTimestamp) change.
+		editAt := metav1.NewTime(base.Add(10 * time.Minute))
+		cmMF2 := cmMF.DeepCopy()
+		cmMF2.ManagedFields = []metav1.ManagedFieldsEntry{{Time: &editAt}}
+		cmMF2.Data["K"] = "v2"
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cmMF2, metav1.UpdateOptions{})
+
+		secCT2 := secCT.DeepCopy()
+		secCT2.CreationTimestamp = editAt
+		secCT2.Data["token"] = []byte("t2")
+		_, _ = cs.CoreV1().Secrets("apps").Update(ctx, secCT2, metav1.UpdateOptions{})
+
+		// At T+15m (BEFORE next 30m scan at T+31m), pods already restarted!
+		_ = cs.CoreV1().Pods("apps").Delete(ctx, "mf-old", metav1.DeleteOptions{})
+		_ = cs.CoreV1().Pods("apps").Delete(ctx, "ct-old", metav1.DeleteOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, makeEnvDriftPod("apps", "mf-new", map[string]string{"app": "mf-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, makeEnvDriftPod("apps", "ct-new", map[string]string{"app": "ct-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
+
+		// Scan 2 at T+31m: must self-resolve cleanly without false FAIL.
+		probetest.FreezeNow(d, base.Add(31*time.Minute))
+		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+			t.Fatalf("pods restarted post-edit between 30m scans must not false-FAIL: %+v", res)
+		}
+		// Scan 3 at T+62m: must still Pass cleanly.
+		probetest.FreezeNow(d, base.Add(62*time.Minute))
+		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+			t.Fatalf("subsequent scan must remain Pass: %+v", res)
+		}
+
+		// Subsequent edit at T+70m (newer than pod CreationTimestamp at T+15m) MUST flag once settled.
+		edit2At := metav1.NewTime(base.Add(70 * time.Minute))
+		cmMF3 := cmMF2.DeepCopy()
+		cmMF3.ManagedFields = []metav1.ManagedFieldsEntry{{Time: &edit2At}}
+		cmMF3.Data["K"] = "v3"
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cmMF3, metav1.UpdateOptions{})
+
+		probetest.FreezeNow(d, base.Add(93*time.Minute))
+		res := chk.Run(probetest.SweepCtx(ctx, d))
+		if res.Pass || !strings.Contains(res.Why, "Deployment/apps/mf-app") {
+			t.Fatalf("expected mf-app FAIL after newer edit at T+70m, got %+v", res)
+		}
+	})
+
+	t.Run("403 Forbidden on Deployment Patch skips metrics.IncError and refunds grant", func(t *testing.T) {
+		envSecretConfigDriftGauge.Reset()
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+		dep := makeEnvDriftDep("apps", "rbac-app", "rbac-cm", "", "",
+			map[string]string{annoAutoReloadOnSecretDrift: "true"}, map[string]string{"app": "rbac-app"})
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "rbac-cm"}, Data: map[string]string{"K": "v1"}}
+		pod := makeEnvDriftPod("apps", "rbac-p", map[string]string{"app": "rbac-app"}, base.Add(-time.Hour))
+
+		cs := fake.NewSimpleClientset(dep, cm, pod)
+		cs.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "rbac-app", fmt.Errorf("rbac"))
+		})
+
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Name = "test-env-drift-403-refund"
+		probetest.FreezeNow(d, base)
+		chk := NewEnvSecretConfigDrift(d)
+
+		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		cm2 := cm.DeepCopy()
+		cm2.Data["K"] = "v2"
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+		probetest.FreezeNow(d, base.Add(31*time.Minute))
+		_ = chk.Run(probetest.SweepCtx(ctx, d))
+
+		at := base.Add(62 * time.Minute)
+		probetest.FreezeNow(d, at)
+		_ = chk.Run(probetest.SweepCtx(ctx, d))
+
+		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": d.Name}); m != nil && m.GetCounter().GetValue() != 0 {
+			t.Fatalf("403 Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
+		}
+		if proceed, unverifiable := d.HealAllowed(ctx, logr.Discard(), nil, "after", 0, at); unverifiable || !proceed {
+			t.Fatalf("403 Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
 }

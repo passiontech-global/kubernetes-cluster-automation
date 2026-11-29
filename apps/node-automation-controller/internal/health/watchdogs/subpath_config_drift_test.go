@@ -8,6 +8,7 @@ package watchdogs
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -1437,5 +1438,65 @@ func TestSubPathSecret403SkipsOnlyAffectedWorkload(t *testing.T) {
 	}
 	if _, ok := chk.hashes["Deployment/apps/cm-app"]; !ok {
 		t.Fatal("unaffected ConfigMap workload was not baseline-hashed due to Secret 403")
+	}
+}
+
+func TestSubPathSecret403AndLaterPodsInErrorDoesNotDuplicateFinding(t *testing.T) {
+	subPathConfigDriftGauge.Reset()
+	t.Cleanup(subPathConfigDriftGauge.Reset)
+
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	depSec := makeSubPathDep("apps", "a-sec-app", "", "locked-sec", nil)
+	depCM := makeSubPathDep("apps", "z-cm-app", "open-cm", "", nil)
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "locked-sec"},
+		Data:       map[string][]byte{"token": []byte("t1")},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "open-cm"},
+		Data:       map[string]string{"flags.yaml": "v1"},
+	}
+	cs := fake.NewSimpleClientset(depSec, depCM, sec, cm)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+
+	// Sweep 1: both workloads emit live drift so emitted ledger holds both.
+	_ = chk.Run(probetest.SweepCtx(ctx, d))
+	sec2 := sec.DeepCopy()
+	sec2.Data["token"] = []byte("t2")
+	_, _ = cs.CoreV1().Secrets("apps").Update(ctx, sec2, metav1.UpdateOptions{})
+	cm2 := cm.DeepCopy()
+	cm2.Data["flags.yaml"] = "v2"
+	_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+
+	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, d))
+	// Keep z-cm-app on reload cooldown across sweep 3 so it remains drifted into sweep 4.
+	chk.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/z-cm-app"),
+		now.Add(2*subPathScanInterval+subPathDriftMinAge))
+	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
+	if res := chk.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		t.Fatal("expected initial FAIL")
+	}
+
+	// Next scan: a-sec-app (403 Secret) runs before z-cm-app (PodsIn error).
+	cs.PrependReactor("get", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "locked-sec", errors.New("forbidden"))
+	})
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pod list failed")
+	})
+
+	probetest.FreezeNow(d, now.Add(3*subPathScanInterval+subPathDriftMinAge+3*time.Minute))
+	res := chk.Run(probetest.SweepCtx(ctx, d))
+	if res.Infra == nil {
+		t.Fatalf("expected Infra error on PodsIn failure, got %+v", res)
+	}
+	if strings.Contains(res.Why, "Deployment/apps/a-sec-app (pod list error)") {
+		t.Fatalf("403 Secret workload duplicated into pod list error finding: %q", res.Why)
+	}
+	if !strings.Contains(res.Why, "Deployment/apps/a-sec-app (secret get forbidden (403))") {
+		t.Fatalf("expected 403 carry finding for a-sec-app, got %q", res.Why)
 	}
 }
