@@ -113,6 +113,9 @@ func numNeg(v any) (any, error) {
 	if f, ok := v.(float64); ok {
 		return -f, nil
 	}
+	if f, ok := v.(float32); ok {
+		return -float64(f), nil
+	}
 	if neg, mag, ok := numMag(v); ok {
 		if res, ok := magToInt(!neg, mag); ok {
 			return res, nil
@@ -270,12 +273,20 @@ func magFloatCmp(neg bool, mag uint64, f float64) int {
 	return r.Cmp(new(big.Rat).SetFloat64(f))
 }
 
-// finiteFloat reports whether v is a float64 that is neither NaN
-// nor ±Inf — the only float64 magFloatCmp can order exactly
+// finiteFloat reports whether v is a float64/float32 that is neither
+// NaN nor ±Inf — the only float values magFloatCmp can order exactly
 // (SetFloat64 returns nil for non-finite input).
 func finiteFloat(v any) (float64, bool) {
-	f, ok := v.(float64)
-	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+	var f float64
+	switch t := v.(type) {
+	case float64:
+		f = t
+	case float32:
+		f = float64(t)
+	default:
+		return 0, false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, false
 	}
 	return f, true
@@ -295,6 +306,12 @@ func numAsFloat(v any) (float64, bool) {
 			return 0, false
 		}
 		return t, true
+	case float32:
+		f := float64(t)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
 	}
 	if i, ok := asInt64(v); ok {
 		return float64(i), true
@@ -316,9 +333,9 @@ func numAsFloat(v any) (float64, bool) {
 //     different strings.
 //   - numeric pairs (int64/float64/numeric-string) compare as
 //     floats — '1' == 1 stays true.
-//   - a non-finite number (toFloat rejects NaN/±Inf) equals
-//     nothing, not even itself (IEEE-754) — the Stringify
-//     fallback must not resurrect NaN == NaN as "NaN" == "NaN".
+//   - NaN equals nothing, not even itself (IEEE-754) — the Stringify
+//     fallback must not resurrect NaN == NaN as "NaN" == "NaN";
+//     ±Inf equals same-sign ±Inf.
 func numEq(l, r any) bool {
 	if IsNilOrUndef(l) || IsNilOrUndef(r) {
 		return IsNilOrUndef(l) && IsNilOrUndef(r)
@@ -377,12 +394,12 @@ func numEq(l, r any) bool {
 			return magFloatCmp(rneg, rm, f) == 0
 		}
 	}
-	lf, lok := toFloat(l)
-	rf, rok := toFloat(r)
+	lf, lok := toArithFloat(l)
+	rf, rok := toArithFloat(r)
 	if lok && rok {
 		return lf == rf
 	}
-	// Exactly one side numeric (or a rejected NaN/Inf number): a
+	// Exactly one side numeric (or a rejected NaN number): a
 	// string form like "NaN" must not count as equality.
 	if isNum(l) || isNum(r) {
 		return false
@@ -392,7 +409,7 @@ func numEq(l, r any) bool {
 
 func isNum(v any) bool {
 	switch v.(type) {
-	case int64, float64:
+	case int64, float64, float32:
 		return true
 	case bool:
 		return true
@@ -407,19 +424,22 @@ func isNum(v any) bool {
 	return ok
 }
 
-// isFloatNum reports whether v is a float64 — the one numeric type
+// isFloatNum reports whether v is a float64/float32 — the numeric types
 // ToInt cannot convert losslessly (it truncates 5.5 to 5 and still
-// reports ok). binOp's integer fast-paths must exclude it so float
+// reports ok). binOp's integer fast-paths must exclude them so float
 // arithmetic keeps its fraction.
 func isFloatNum(v any) bool {
-	_, ok := v.(float64)
-	return ok
+	switch v.(type) {
+	case float64, float32:
+		return true
+	}
+	return false
 }
 
 // numCmp orders two numeric operands: integer-typed pairs compare on
-// int64 (exact past 2^53), everything else on finite floats. ok=false
-// means at least one side isn't a usable number (NaN/±Inf) — the
-// caller falls back to string ordering instead of silently treating
+// int64 (exact past 2^53), everything else on float64 (preserving ±Inf).
+// ok=false means at least one side isn't a usable number (NaN) — the
+// caller returns false for ordering ops instead of silently treating
 // the rejected value as 0.0 (the old `lf, _ := toFloat(l)` did).
 func numCmp(a, b any) (int, bool) {
 	// Exact integer-typed path — int64 magnitudes past 2^53 stay
@@ -442,8 +462,8 @@ func numCmp(a, b any) (int, bool) {
 			return -magFloatCmp(bneg, bm, f), true
 		}
 	}
-	af, aok := toFloat(a)
-	bf, bok := toFloat(b)
+	af, aok := toArithFloat(a)
+	bf, bok := toArithFloat(b)
 	if !aok || !bok {
 		return 0, false
 	}

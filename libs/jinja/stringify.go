@@ -47,6 +47,12 @@ func Stringify(v any) string {
 			return strconv.FormatInt(i, 10)
 		}
 		return strconv.FormatFloat(t, 'g', -1, 64)
+	case float32:
+		f := float64(t)
+		if i, ok := floatToInt64(f); ok && f == float64(i) {
+			return strconv.FormatInt(i, 10)
+		}
+		return strconv.FormatFloat(f, 'g', -1, 32)
 	}
 	var b strings.Builder
 	writeStringify(v, &b)
@@ -106,6 +112,14 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 			b.WriteString(strconv.FormatInt(i, 10))
 		} else {
 			b.WriteString(strconv.FormatFloat(t, 'g', -1, 64))
+		}
+		return
+	case float32:
+		f := float64(t)
+		if i, ok := floatToInt64(f); ok && f == float64(i) {
+			b.WriteString(strconv.FormatInt(i, 10))
+		} else {
+			b.WriteString(strconv.FormatFloat(f, 'g', -1, 32))
 		}
 		return
 	case string:

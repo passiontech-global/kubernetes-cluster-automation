@@ -313,6 +313,10 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 			if i, ok := floatToInt64(t); ok {
 				return i, nil
 			}
+		case float32:
+			if i, ok := floatToInt64(float64(t)); ok {
+				return i, nil
+			}
 		case bool:
 			if t {
 				return int64(1), nil

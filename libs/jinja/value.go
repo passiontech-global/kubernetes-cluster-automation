@@ -29,6 +29,8 @@ func Truthy(v any) bool {
 		return t != 0
 	case float64:
 		return t != 0
+	case float32:
+		return t != 0
 	case string:
 		return t != ""
 	case []any:
@@ -134,6 +136,8 @@ func ToInt(v any) (int64, bool) {
 		// floatToInt64, not int64(t): NaN/±Inf/out-of-range used to
 		// return platform garbage (usually MinInt64) with ok=true.
 		return floatToInt64(t)
+	case float32:
+		return floatToInt64(float64(t))
 	case bool:
 		if t {
 			return 1, true
@@ -165,6 +169,12 @@ func toFloat(v any) (float64, bool) {
 			return 0, false
 		}
 		return t, true
+	case float32:
+		f := float64(t)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
 	case bool:
 		if t {
 			return 1, true
@@ -187,6 +197,28 @@ func toFloat(v any) (float64, bool) {
 		return float64(u), true
 	}
 	return 0, false
+}
+
+// toArithFloat converts v to float64 for arithmetic and comparisons:
+// unlike toFloat (which rejects all non-finite floats so |float keeps
+// returning its default on ±Inf), toArithFloat preserves ±Inf on
+// float64/float32 operands while still rejecting NaN and non-finite
+// strings.
+func toArithFloat(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		if math.IsNaN(t) {
+			return 0, false
+		}
+		return t, true
+	case float32:
+		f := float64(t)
+		if math.IsNaN(f) {
+			return 0, false
+		}
+		return f, true
+	}
+	return toFloat(v)
 }
 
 func isStr(v any) bool { _, ok := v.(string); return ok }

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
+	"strings"
 
 	yaml3 "go.yaml.in/yaml/v3"
 )
@@ -185,6 +187,14 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 			}
 			return n.Value, nil
 		case "!!float":
+			switch strings.ToLower(n.Value) {
+			case ".nan":
+				return math.NaN(), nil
+			case ".inf", "+.inf":
+				return math.Inf(1), nil
+			case "-.inf":
+				return math.Inf(-1), nil
+			}
 			if f, err := strconv.ParseFloat(n.Value, 64); err == nil {
 				// yaml.v3 tags leading-zero decimals like "08"/"09"
 				// as !!float (they match no YAML 1.1 int pattern) —
