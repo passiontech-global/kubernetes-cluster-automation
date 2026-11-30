@@ -61,6 +61,7 @@ const (
 	// HOST tables (a container procfs would only see the pod's
 	// mount ns).
 	defaultHostRoot           = "/host" // nsenter boundary for journalctl
+	defaultProcRoot           = "/proc" // hostPID:true makes pod /proc == host /proc
 	defaultKmsgFile           = "/dev/kmsg"
 	defaultProcMountsFile     = "/proc/1/mounts"
 	defaultProcUptimeFile     = "/proc/uptime"
@@ -149,6 +150,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.HostRoot == "" {
 		c.HostRoot = defaultHostRoot
+	}
+	if c.ProcRoot == "" {
+		c.ProcRoot = defaultProcRoot
 	}
 	if c.KmsgFile == "" {
 		c.KmsgFile = defaultKmsgFile

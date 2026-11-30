@@ -78,6 +78,11 @@ var legacyProcMarkers = []string{
 // flapping; see the package doc). last-* budgets, marker files and
 // everything without the state- prefix are never touched.
 func (j *Janitor) sweepLatches() {
+	if bootID := j.proc.BootID(); bootID != "" {
+		if res := j.state.ReconcileBoot(bootID); res.Rebooted {
+			j.actions.WithLabelValues(checkLatchReaper, "reap").Add(float64(len(res.ClearedLatches)))
+		}
+	}
 	entries, err := os.ReadDir(j.cfg.WatchdogStateDir)
 	if err != nil {
 		j.cycles.WithLabelValues(checkLatchReaper, "abort").Inc()

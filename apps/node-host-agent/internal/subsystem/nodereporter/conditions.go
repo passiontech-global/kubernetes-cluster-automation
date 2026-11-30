@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -247,10 +248,20 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	// reporter re-reads the node every cycle and never acts on
 	// stale-vs-current ordering (the PATCH below is unconditional),
 	// so the Kine/etcd load cut is free.
+	bootID := procfs.BootID(r.cfg.ProcRoot)
+	rebootPending := r.state != nil && r.state.IsRebootPending(bootID)
 	node, getErr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
 		metav1.GetOptions{ResourceVersion: "0"})
 	if getErr == nil {
-		r.monitors.SeedConditions(node.Status.Conditions)
+		if rebootPending {
+			// Cross-boot reboot: do not adopt pre-reboot permanent
+			// KernelDeadlock=True or ReadonlyFilesystem=True from the
+			// live Node object — let them reset to False on the new
+			// kernel boot unless post-boot observations latch them.
+			r.monitors.ResetSeededForReboot()
+		} else {
+			r.monitors.SeedConditions(node.Status.Conditions)
+		}
 	}
 	var all []wantedCond
 	for _, e := range r.evalConditions() {
@@ -305,6 +316,9 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 		}
 	}
 	if !changed && !heartbeatDue {
+		if rebootPending {
+			r.state.ClearRebootPending()
+		}
 		return nil
 	}
 
@@ -347,6 +361,9 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 		// re-patch would read as real churn in the logs.
 		logger().Debug("nodereporter: node condition heartbeats refreshed",
 			"node", r.cfg.NodeName)
+	}
+	if rebootPending {
+		r.state.ClearRebootPending()
 	}
 	return nil
 }

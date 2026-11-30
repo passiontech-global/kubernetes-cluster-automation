@@ -215,6 +215,16 @@ func (m *Monitor) SeedConditions(conds []corev1.NodeCondition) {
 	}
 }
 
+// ResetSeededForReboot marks the startup seed pass complete without
+// adopting pre-reboot KernelDeadlock or ReadonlyFilesystem True
+// states from the live Node object — used on the first sync pass
+// after a host OS reboot so pre-reboot conditions reset to False on
+// the new kernel boot. Any post-boot state already observed on this
+// Monitor instance is preserved.
+func (m *Monitor) ResetSeededForReboot() {
+	m.seeded = true
+}
+
 // cfg is the current monitor config snapshot.
 func (m *Monitor) cfg() Config { return m.deps.Cfg() }
 

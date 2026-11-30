@@ -209,6 +209,12 @@ func (f FS) UptimeSeconds() (float64, error) {
 	return UptimeSeconds(filepath.Join(f.root, "uptime"))
 }
 
+// BootID reads <root>/sys/kernel/random/boot_id via the package-level
+// reader in sysinfo.go.
+func (f FS) BootID() string {
+	return BootID(f.root)
+}
+
 // PIDAgeSeconds returns the process age in seconds — `ps -o
 // etimes=` parity. Computed from /proc/<pid>/stat starttime
 // (field 22, jiffies) against <root>/uptime; clkTck is the kernel

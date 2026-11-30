@@ -227,11 +227,16 @@ const (
 // subsystem that produces it, and whether the name is a
 // parameterized family (Prefix: match by strings.HasPrefix — the
 // suffix is minted per target at write time, e.g.
-// state-apiserver-backend-stale-<ip-dashed>).
+// state-apiserver-backend-stale-<ip-dashed>). BootScoped marks
+// latches tied to the current kernel boot (non-exiting kmsg latches,
+// process/kernel-state hang signals, or cooldown-pinned kernel
+// evidence) that must be cleared when the host OS reboots (boot_id
+// changes) instead of waiting for janitor's 24h max-age reap.
 type LatchDef struct {
-	Name   string // the <name> half of state-<name>
-	Owner  string // owning subsystem
-	Prefix bool   // parameterized family — suffix minted per target
+	Name       string // the <name> half of state-<name>
+	Owner      string // owning subsystem
+	Prefix     bool   // parameterized family — suffix minted per target
+	BootScoped bool   // cleared on host OS reboot (new kernel boot_id)
 	// Owners lists every producer id that may hold the latch
 	// simultaneously through Store.EnterFrom/Store.ExitFrom —
 	// non-nil only for shared latches. latchdefs is the leaf both
@@ -295,8 +300,8 @@ var LatchDefs = []LatchDef{
 	{Name: LatchCiliumBPFMapPressure, Owner: "workerhygiene"},
 	{Name: LatchCiliumWGPeerWipe, Owner: "workerhygiene"},
 	{Name: LatchDiskBloat, Owner: "workerhygiene"},
-	{Name: LatchZombieStorm, Owner: "workerhygiene"},
-	{Name: LatchDStateStorm, Owner: "workerhygiene"},
+	{Name: LatchZombieStorm, Owner: "workerhygiene", BootScoped: true},
+	{Name: LatchDStateStorm, Owner: "workerhygiene", BootScoped: true},
 	{Name: LatchSpegelMirrorDegraded, Owner: "workerhygiene"},
 	{Name: LatchCalicoVethLeak, Owner: "workerhygiene"},
 	{Name: LatchCalicoFelixDown, Owner: "workerhygiene"},
@@ -348,25 +353,25 @@ var LatchDefs = []LatchDef{
 	{Name: LatchKubeconfigCertExpiring, Owner: "controllerhygiene"},
 
 	// nodereporter
-	{Name: LatchKernelSoftLockup, Owner: "nodereporter"},
-	{Name: LatchKernelRCUStall, Owner: "nodereporter"},
+	{Name: LatchKernelSoftLockup, Owner: "nodereporter", BootScoped: true},
+	{Name: LatchKernelRCUStall, Owner: "nodereporter", BootScoped: true},
 
 	// hostmetrics
 	{Name: LatchNodeOverloaded, Owner: "hostmetrics"},
-	{Name: LatchFilesystemReadonly, Owner: "hostmetrics"},
+	{Name: LatchFilesystemReadonly, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchNebulaCertExpiring, Owner: "hostmetrics"},
 	{Name: LatchKernelKeysPressure, Owner: "hostmetrics"},
-	{Name: LatchFSReadonly, Owner: "hostmetrics"},
+	{Name: LatchFSReadonly, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchPIDFDPressure, Owner: "hostmetrics"},
 	{Name: LatchClockSkew, Owner: "hostmetrics"},
 	{Name: LatchCPUStealPressure, Owner: "hostmetrics"},
 	{Name: LatchInodePressure, Owner: "hostmetrics"},
-	{Name: LatchPageAllocFailure, Owner: "hostmetrics"},
+	{Name: LatchPageAllocFailure, Owner: "hostmetrics", BootScoped: true},
 	{Name: LatchDiskPreFail, Owner: "hostmetrics"},
 	{Name: LatchHardwareCorrupted, Owner: "hostmetrics"},
 	{Name: LatchGPUHardwareError, Owner: "hostmetrics"},
-	{Name: LatchHostNetworkProblems, Owner: "hostmetrics"},
-	{Name: LatchClocksourceUnstable, Owner: "hostmetrics"},
+	{Name: LatchHostNetworkProblems, Owner: "hostmetrics", BootScoped: true},
+	{Name: LatchClocksourceUnstable, Owner: "hostmetrics", BootScoped: true},
 	// workerhygiene — wave-2 self-healing guards.
 	{Name: LatchEphemeralPortPressure, Owner: "workerhygiene"},
 	{Name: LatchCSIRegistrationWedged, Owner: "workerhygiene"},
@@ -428,4 +433,17 @@ func KnownLatchName(suffix string) bool {
 		}
 	}
 	return false
+}
+
+// BootScopedLatches returns the latch names marked BootScoped in
+// LatchDefs — non-exiting or kernel-boot-scoped latches that must be
+// cleared when the host OS reboots (boot_id changes).
+func BootScopedLatches() []string {
+	var out []string
+	for _, d := range LatchDefs {
+		if d.BootScoped && !d.Prefix {
+			out = append(out, d.Name)
+		}
+	}
+	return out
 }

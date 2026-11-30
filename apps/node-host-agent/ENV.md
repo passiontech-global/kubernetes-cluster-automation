@@ -43,11 +43,12 @@ subsystem has no env gate.
 
 ### `cmd/agent`
 
-- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:157`
+- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:159`
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
-- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:281`
-- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:88`
-- `NODE_HOST_AGENT_STANDALONE` — `main.go:148`
+- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:297`
+- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:225`
+- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:90`
+- `NODE_HOST_AGENT_STANDALONE` — `main.go:150`
 - `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:263`
 
 ### `internal/ops/nebulasign`
@@ -232,6 +233,7 @@ subsystem has no env gate.
 ### `internal/subsystem/nodereporter`
 
 - `NODE_HOST_AGENT_EVENT_NAMESPACE` — `config_env.go:39`
+- `NODE_HOST_AGENT_PROC_ROOT` — `config_env.go:40`
 - `NODE_HOST_AGENT_REPORTER_INTERVAL` — `config_env.go:38`
 
 ### `internal/subsystem/sweeper`

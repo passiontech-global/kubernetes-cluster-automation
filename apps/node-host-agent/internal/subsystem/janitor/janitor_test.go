@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -791,5 +792,35 @@ func TestProcRootUnreadableSkipsMonitorSweep(t *testing.T) {
 	if got := promtest.ToFloat64(
 		e.j.cycles.WithLabelValues(checkIPMonitor, "abort")); got != 1 {
 		t.Fatalf("ip-monitor abort cycles=%v want 1", got)
+	}
+}
+
+func TestSweepClearsFreshBootScopedLatchesOnReboot(t *testing.T) {
+	e := jfixture(t)
+	testutil.WriteFile(t, filepath.Join(e.state, "boot-id"), "boot-1\n")
+	testutil.WriteFile(t, filepath.Join(e.proc, "sys", "kernel", "random", "boot_id"), "boot-2\n")
+
+	// Fresh boot-scoped latches (< 1m old, well under 24h LatchMaxAge).
+	soft := filepath.Join(e.state, "state-"+latchdefs.LatchKernelSoftLockup)
+	rcu := filepath.Join(e.state, "state-"+latchdefs.LatchKernelRCUStall)
+	cs := filepath.Join(e.state, "state-"+latchdefs.LatchClocksourceUnstable)
+	keep := filepath.Join(e.state, "state-"+latchdefs.LatchDiskPreFail)
+	for _, p := range []string{soft, rcu, cs, keep} {
+		testutil.WriteFile(t, p, "1700000001\n")
+	}
+
+	e.j.Sweep(context.Background())
+
+	for _, p := range []string{soft, rcu, cs} {
+		if fileExists(p) {
+			t.Fatalf("fresh boot-scoped latch %s survived reboot sweep", filepath.Base(p))
+		}
+	}
+	if !fileExists(keep) {
+		t.Fatal("persistent latch state-disk-pre-fail removed on reboot sweep")
+	}
+	if got := promtest.ToFloat64(
+		e.j.actions.WithLabelValues(checkLatchReaper, "reap")); got != 3 {
+		t.Fatalf("reap action count=%v want 3", got)
 	}
 }

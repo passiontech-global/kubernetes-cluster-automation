@@ -62,3 +62,38 @@ func TestLatchDefsCompletenessAndUniqueness(t *testing.T) {
 		}
 	}
 }
+
+func TestBootScopedLatches(t *testing.T) {
+	got := map[string]bool{}
+	for _, name := range BootScopedLatches() {
+		got[name] = true
+	}
+	wantBootScoped := []string{
+		LatchKernelSoftLockup,
+		LatchKernelRCUStall,
+		LatchClocksourceUnstable,
+		LatchDStateStorm,
+		LatchZombieStorm,
+		LatchPageAllocFailure,
+		LatchFSReadonly,
+		LatchFilesystemReadonly,
+		LatchHostNetworkProblems,
+	}
+	for _, name := range wantBootScoped {
+		if !got[name] {
+			t.Errorf("expected %q to be marked BootScoped", name)
+		}
+	}
+	wantPersistent := []string{
+		LatchDiskPreFail,
+		LatchHardwareCorrupted,
+		LatchGPUHardwareError,
+		LatchNebulaCertExpiring,
+		LatchDiskBloat,
+	}
+	for _, name := range wantPersistent {
+		if got[name] {
+			t.Errorf("expected %q NOT to be marked BootScoped", name)
+		}
+	}
+}

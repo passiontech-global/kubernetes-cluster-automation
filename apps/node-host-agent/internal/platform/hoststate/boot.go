@@ -1,0 +1,163 @@
+// boot.go — host OS reboot detection via /proc/sys/kernel/random/boot_id
+// and cleanup of boot-scoped latches + stale pre-reboot markers.
+package hoststate
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
+)
+
+const (
+	// bootIDFile records the host kernel's /proc/sys/kernel/random/boot_id
+	// inside WatchdogStateDir so cross-boot restarts can be distinguished
+	// from same-boot agent/container restarts. It has no state- prefix,
+	// so janitor's latch reaper never touches it.
+	bootIDFile = "boot-id"
+
+	// rebootPendingFile records currentBootID when a cross-boot reboot is
+	// detected so nodereporter skips seeding pre-reboot permanent
+	// conditions (KernelDeadlock, ReadonlyFilesystem) from Node status
+	// until the first post-reboot condition sync succeeds — even if the
+	// agent restarts or the apiserver is transiently unreachable on boot.
+	rebootPendingFile = "npd-reboot-pending"
+
+	// kmsgFsErrorFile mirrors kernelfail's kmsg-fs-error evidence marker
+	// (30m TTL) so a pre-reboot kernel fs-error cannot keep
+	// state-fs-readonly latched after an OS reboot.
+	kmsgFsErrorFile = "kmsg-fs-error"
+)
+
+// BootReconcileResult summarizes one ReconcileBoot check.
+type BootReconcileResult struct {
+	Rebooted       bool
+	PreviousBootID string
+	CurrentBootID  string
+	ClearedLatches []string
+}
+
+// ReconcileBoot compares currentBootID against WatchdogStateDir/boot-id
+// and clears boot-scoped latches when the host OS actually rebooted:
+//
+//   - Empty currentBootID (missing/unreadable ProcRoot boot_id): no-op.
+//   - Missing or empty boot-id marker (first run / rolling upgrade):
+//     records currentBootID without wiping live latches or suppressing
+//     SeedConditions so an upgrade mid-boot preserves active signals.
+//   - Same boot_id (agent/container restart on the same OS boot): no-op,
+//     preserving all latches and NPD permanent-condition parity.
+//   - Changed boot_id (savedBootID != "" && savedBootID != currentBootID):
+//     records npd-reboot-pending, clears every latchdefs.BootScopedLatches()
+//     entry plus kmsg-fs-error, updates boot-id, and logs ACTION lines.
+func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
+	currentBootID = strings.TrimSpace(currentBootID)
+	if s == nil || s.Dir == "" || currentBootID == "" {
+		return BootReconcileResult{CurrentBootID: currentBootID}
+	}
+
+	var (
+		res     BootReconcileResult
+		cleared []string
+	)
+	res.CurrentBootID = currentBootID
+
+	s.shared.mu.Lock()
+	if _, err := os.Stat(s.Dir); err != nil {
+		s.shared.mu.Unlock()
+		return res
+	}
+	bootIDPath := filepath.Join(s.Dir, bootIDFile)
+	raw, err := os.ReadFile(bootIDPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
+				s.log().Debug("boot-id marker write failed", "path", bootIDPath, "error", werr)
+			}
+			s.shared.mu.Unlock()
+			return res
+		}
+		s.log().Debug("boot-id marker read failed", "path", bootIDPath, "error", err)
+		s.shared.mu.Unlock()
+		return res
+	}
+	savedBootID := strings.TrimSpace(string(raw))
+	if savedBootID == "" {
+		if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
+			s.log().Debug("boot-id marker write failed", "path", bootIDPath, "error", werr)
+		}
+		s.shared.mu.Unlock()
+		return res
+	}
+	res.PreviousBootID = savedBootID
+	if savedBootID == currentBootID {
+		s.shared.mu.Unlock()
+		return res
+	}
+
+	// Cross-boot reboot confirmed: persist npd-reboot-pending BEFORE
+	// advancing boot-id so a crash before nodereporter's first sync
+	// never loses the signal to skip pre-reboot KernelDeadlock seeding.
+	pendingPath := filepath.Join(s.Dir, rebootPendingFile)
+	if werr := fsx.WriteFileAtomicBytes(pendingPath, []byte(currentBootID+"\n")); werr != nil {
+		s.log().Warn("npd-reboot-pending marker write failed", "path", pendingPath, "error", werr)
+	}
+	for _, name := range latchdefs.BootScopedLatches() {
+		if s.shared.owners != nil {
+			delete(s.shared.owners, name)
+		}
+		if s.exitLocked(name) {
+			cleared = append(cleared, name)
+		}
+	}
+	fsErrPath := filepath.Join(s.Dir, kmsgFsErrorFile)
+	if rerr := os.Remove(fsErrPath); rerr != nil && !os.IsNotExist(rerr) {
+		s.log().Debug("pre-reboot kmsg-fs-error remove failed", "path", fsErrPath, "error", rerr)
+	}
+	if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
+		s.log().Warn("boot-id marker update failed", "path", bootIDPath, "error", werr)
+	}
+	res.Rebooted = true
+	res.ClearedLatches = cleared
+	s.shared.mu.Unlock()
+
+	// AppendLog re-enters s.shared.mu for rotation checks — must stay outside mu.
+	for _, name := range cleared {
+		s.AppendLog(fmt.Sprintf(
+			"ACTION: cleared pre-reboot latch %s%s (old_boot=%s new_boot=%s)",
+			latchdefs.LatchFilePrefix, name, savedBootID, currentBootID))
+	}
+	return res
+}
+
+// IsRebootPending reports whether a cross-boot reboot marker is pending
+// for currentBootID so nodereporter skips seeding pre-reboot conditions.
+func (s *Store) IsRebootPending(currentBootID string) bool {
+	currentBootID = strings.TrimSpace(currentBootID)
+	if s == nil || s.Dir == "" || currentBootID == "" {
+		return false
+	}
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	raw, err := os.ReadFile(filepath.Join(s.Dir, rebootPendingFile))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == currentBootID
+}
+
+// ClearRebootPending removes the post-reboot condition-seed suppression
+// marker after nodereporter completes its first post-reboot condition sync.
+func (s *Store) ClearRebootPending() {
+	if s == nil || s.Dir == "" {
+		return
+	}
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	p := filepath.Join(s.Dir, rebootPendingFile)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		s.log().Debug("npd-reboot-pending remove failed", "path", p, "error", err)
+	}
+}

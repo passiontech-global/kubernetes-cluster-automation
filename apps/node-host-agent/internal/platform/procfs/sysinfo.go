@@ -32,6 +32,21 @@ func UptimeSeconds(path string) (float64, error) {
 	return strconv.ParseFloat(fields[0], 64)
 }
 
+// BootID reads <procRoot>/sys/kernel/random/boot_id trimmed. Returns
+// "" when procRoot is empty or the file is missing/unreadable — callers
+// treat "" as inconclusive (no reboot detected) so unit tests without
+// a seeded /proc fixture never wipe state.
+func BootID(procRoot string) string {
+	if procRoot == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(procRoot, "sys", "kernel", "random", "boot_id"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
 // JSONFindInts collects EVERY numeric value of a key named in keys
 // (case-insensitive) under decoded JSON — maps AND arrays are
 // descended. The cilium runtime config nests its MTU differently

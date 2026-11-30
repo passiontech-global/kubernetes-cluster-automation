@@ -28,3 +28,22 @@ func TestSeedConditions(t *testing.T) {
 		t.Fatal("expected second SeedConditions call to be ignored")
 	}
 }
+
+func TestResetSeededForReboot(t *testing.T) {
+	m := &Monitor{}
+	m.ResetSeededForReboot()
+	m.SeedConditions([]corev1.NodeCondition{
+		{Type: condKernelDeadlock, Status: corev1.ConditionTrue, Message: "pre-reboot deadlock"},
+		{Type: condReadonlyFS, Status: corev1.ConditionTrue, Message: "pre-reboot ro"},
+	})
+	if !m.seeded || m.kernelDeadlock || m.readonlyFS {
+		t.Fatalf("expected ResetSeededForReboot to suppress pre-reboot seeding, got %+v", m)
+	}
+
+	// Post-boot state already latched on the monitor is preserved.
+	m2 := &Monitor{kernelDeadlock: true, kernelDeadlockMsg: "post-boot"}
+	m2.ResetSeededForReboot()
+	if !m2.kernelDeadlock || m2.kernelDeadlockMsg != "post-boot" {
+		t.Fatalf("expected post-boot deadlock state preserved, got %+v", m2)
+	}
+}

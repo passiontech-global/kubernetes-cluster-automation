@@ -37,6 +37,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 	envx.Apply([]envx.Knob{
 		envx.DurationKnob(envnames.EnvReporterInterval, &cfg.Interval, defaultInterval),
 		envx.StringKnob(envnames.EnvEventNamespace, &cfg.EventNamespace, defaultEventNamespace),
+		envx.StringKnob(envnames.EnvProcRoot, &cfg.ProcRoot, defaultProcRoot),
 	})
 	return cfg
 }

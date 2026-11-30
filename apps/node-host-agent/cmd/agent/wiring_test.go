@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -10,15 +11,20 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/agent"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -502,5 +508,103 @@ func TestBuildAgentConfigTHPVarsDirWiring(t *testing.T) {
 				t.Fatalf("env-overridden hostmetrics THPTargets() = (%q, %q), want (always, never)", en, df)
 			}
 		}
+	}
+}
+
+func TestBuildAgentConfigReconcilesBootBeforeSubsystems(t *testing.T) {
+	disableAllSubsystems(t)
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	procDir := filepath.Join(root, "proc")
+	varsDir := filepath.Join(root, "vars")
+	for _, d := range []string{stateDir, filepath.Join(procDir, "sys", "kernel", "random"), varsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.WriteFile(t, filepath.Join(stateDir, "boot-id"), "boot-1\n")
+	testutil.WriteFile(t, filepath.Join(stateDir, "state-"+latchdefs.LatchKernelSoftLockup), "1700000001\n")
+	testutil.WriteFile(t, filepath.Join(stateDir, "state-"+latchdefs.LatchKernelRCUStall), "1700000001\n")
+	testutil.WriteFile(t, filepath.Join(stateDir, "state-"+latchdefs.LatchDStateStorm), "1700000001\n")
+	testutil.WriteFile(t, filepath.Join(stateDir, "state-"+latchdefs.LatchDiskPreFail), "1700000001\n")
+	testutil.WriteFile(t, filepath.Join(procDir, "sys", "kernel", "random", "boot_id"), "boot-2\n")
+
+	now := metav1.Now()
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+			{Type: "KernelDeadlock", Status: corev1.ConditionTrue,
+				Reason: "KernelDeadlock", Message: "pre-reboot soft lockup",
+				LastHeartbeatTime: now, LastTransitionTime: now},
+			{Type: "KernelHungTasks", Status: corev1.ConditionTrue,
+				Reason: "KernelHungTasksDetected", Message: "watchdog state kernel-softlockup active since 1",
+				LastHeartbeatTime: now, LastTransitionTime: now},
+		}},
+	}
+	cs := testutil.FakeKube(node)
+	stubKubeClient(t, func() (kubernetes.Interface, error) { return cs, nil })
+
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv(envnames.EnvWatchdogConf, filepath.Join(root, "no.conf"))
+	t.Setenv(envnames.EnvAPIGuardConf, filepath.Join(root, "no-guard.conf"))
+	t.Setenv(envnames.EnvHostconfigVarsDir, varsDir)
+	t.Setenv(envnames.EnvWatchdogStateDir, stateDir)
+	t.Setenv(envnames.EnvWatchdogLog, filepath.Join(root, "watchdog.log"))
+	t.Setenv(envnames.EnvProcRoot, procDir)
+	t.Setenv(envnames.EnvEnableReporter, "true")
+
+	cfg, _ := testBuildAgentConfig("node-a", "pod-a", false)
+
+	// Boot-scoped latches MUST already be cleared synchronously before any
+	// subsystem starts or runs a Cycle.
+	for _, name := range []string{
+		latchdefs.LatchKernelSoftLockup,
+		latchdefs.LatchKernelRCUStall,
+		latchdefs.LatchDStateStorm,
+	} {
+		if _, err := os.Stat(filepath.Join(stateDir, "state-"+name)); !os.IsNotExist(err) {
+			t.Fatalf("boot-scoped latch state-%s not cleared during buildAgentConfig", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "state-"+latchdefs.LatchDiskPreFail)); err != nil {
+		t.Fatalf("persistent latch state-disk-pre-fail removed: %v", err)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(stateDir, "boot-id"))); got != "boot-2" {
+		t.Fatalf("boot-id=%q want boot-2", got)
+	}
+	if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(stateDir, "npd-reboot-pending"))); got != "boot-2" {
+		t.Fatalf("npd-reboot-pending=%q want boot-2", got)
+	}
+
+	var rep *nodereporter.Reporter
+	for _, s := range cfg.Subsystems {
+		if r, ok := s.(*nodereporter.Reporter); ok {
+			rep = r
+		}
+	}
+	if rep == nil {
+		t.Fatalf("nodereporter not wired: %v", subsystemNames(cfg))
+	}
+
+	rep.Cycle(context.Background())
+
+	gotNode, err := cs.CoreV1().Nodes().Get(context.Background(), "node-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := map[corev1.NodeConditionType]corev1.ConditionStatus{}
+	for _, c := range gotNode.Status.Conditions {
+		conds[c.Type] = c.Status
+	}
+	if conds["KernelDeadlock"] != corev1.ConditionFalse {
+		t.Fatalf("KernelDeadlock = %s, want False", conds["KernelDeadlock"])
+	}
+	if conds["KernelHungTasks"] != corev1.ConditionFalse {
+		t.Fatalf("KernelHungTasks = %s, want False", conds["KernelHungTasks"])
+	}
+	if conds["DiskPreFail"] != corev1.ConditionTrue {
+		t.Fatalf("DiskPreFail = %s, want True", conds["DiskPreFail"])
 	}
 }

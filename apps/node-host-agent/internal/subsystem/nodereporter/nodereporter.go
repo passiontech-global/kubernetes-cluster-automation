@@ -49,6 +49,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nodereporter/npd"
 )
@@ -62,6 +63,9 @@ type stateStore interface {
 	Epoch(path string) int64
 	Enter(name, extra string)
 	InitHeartbeatFiles() error
+	ReconcileBoot(currentBootID string) hoststate.BootReconcileResult
+	IsRebootPending(currentBootID string) bool
+	ClearRebootPending()
 }
 
 var _ stateStore = (*hoststate.Store)(nil)
@@ -276,6 +280,22 @@ func (r *Reporter) Cycle(ctx context.Context) {
 			ok = false
 		} else {
 			r.heartbeatInit = true
+		}
+	}
+	// Reconcile host OS reboots BEFORE syncConditions reads latches or
+	// calls SeedConditions: in production cmd/agent already ran this at
+	// startup, so this is a fast same-boot no-op, while standalone
+	// Reporter callers (or fresh dirs created by InitHeartbeatFiles)
+	// still clean up pre-reboot boot-scoped latches in time.
+	if r.state != nil {
+		if bootID := procfs.BootID(r.cfg.ProcRoot); bootID != "" {
+			if res := r.state.ReconcileBoot(bootID); res.Rebooted {
+				logger().Warn("nodereporter: host OS reboot detected — cleared pre-reboot boot-scoped latches",
+					"node", r.cfg.NodeName,
+					"previousBootID", res.PreviousBootID,
+					"currentBootID", res.CurrentBootID,
+					"clearedLatches", res.ClearedLatches)
+			}
 		}
 	}
 	// One Node GET + at most one merged status PATCH per cycle —

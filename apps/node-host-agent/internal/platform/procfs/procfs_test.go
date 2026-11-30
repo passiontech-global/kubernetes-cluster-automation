@@ -505,3 +505,21 @@ func TestIsDigits(t *testing.T) {
 		}
 	}
 }
+
+func TestBootID(t *testing.T) {
+	if got := BootID(""); got != "" {
+		t.Fatalf("BootID(\"\") = %q, want empty", got)
+	}
+	root := t.TempDir()
+	if got := BootID(root); got != "" {
+		t.Fatalf("BootID(missing) = %q, want empty", got)
+	}
+	p := filepath.Join(root, "sys", "kernel", "random", "boot_id")
+	testutil.WriteFile(t, p, "  12345678-1234-1234-1234-123456789abc\n")
+	if got := BootID(root); got != "12345678-1234-1234-1234-123456789abc" {
+		t.Fatalf("BootID(valid) = %q", got)
+	}
+	if got := New(root).BootID(); got != "12345678-1234-1234-1234-123456789abc" {
+		t.Fatalf("FS.BootID() = %q", got)
+	}
+}

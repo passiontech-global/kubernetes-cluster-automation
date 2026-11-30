@@ -21,6 +21,8 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	nhatestutil "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -37,6 +39,7 @@ type env struct {
 	kmsg   string // KmsgFile
 	mounts string // ProcMountsFile
 	uptime string // ProcUptimeFile
+	proc   string // ProcRoot
 	root   string // HostRoot
 	now    time.Time
 }
@@ -50,10 +53,14 @@ func fixture(t *testing.T, objs ...runtime.Object) *env {
 		kmsg:   filepath.Join(root, "kmsg"),
 		mounts: filepath.Join(root, "mounts"),
 		uptime: filepath.Join(root, "uptime"),
+		proc:   filepath.Join(root, "proc"),
 		root:   root,
 		now:    time.Now().Truncate(time.Second),
 	}
 	if err := os.MkdirAll(e.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.proc, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Keep every cycle hermetic: the kmsg tail and the journal seam
@@ -78,16 +85,19 @@ func fixture(t *testing.T, objs ...runtime.Object) *env {
 	e.cs = nhatestutil.FakeKube(objs...)
 	e.reg = prometheus.NewRegistry()
 	r, err := New(Config{
-		NodeName:         "n1",
-		Client:           e.cs,
-		WatchdogStateDir: e.dir,
-		WatchdogLogFile:  e.log,
-		HostRoot:         e.root,
-		KmsgFile:         e.kmsg,
-		ProcMountsFile:   e.mounts,
-		ProcUptimeFile:   e.uptime,
-		journalFetch:     func(context.Context, ...string) (string, error) { return "", nil },
-		Clock:            timex.NewCell(func() time.Time { return e.now }),
+		Base: subframe.Base{
+			WatchdogStateDir: e.dir,
+			WatchdogLogFile:  e.log,
+			HostRoot:         e.root,
+			ProcRoot:         e.proc,
+			Clock:            timex.NewCell(func() time.Time { return e.now }),
+		},
+		NodeName:       "n1",
+		Client:         e.cs,
+		KmsgFile:       e.kmsg,
+		ProcMountsFile: e.mounts,
+		ProcUptimeFile: e.uptime,
+		journalFetch:   func(context.Context, ...string) (string, error) { return "", nil },
 	}, e.reg)
 	if err != nil {
 		t.Fatal(err)
@@ -1067,6 +1077,14 @@ func (f *fakeRAMStateStore) Enter(name, _ string) {
 }
 
 func (f *fakeRAMStateStore) InitHeartbeatFiles() error { return nil }
+
+func (f *fakeRAMStateStore) ReconcileBoot(currentBootID string) hoststate.BootReconcileResult {
+	return hoststate.BootReconcileResult{CurrentBootID: currentBootID}
+}
+
+func (f *fakeRAMStateStore) IsRebootPending(string) bool { return false }
+
+func (f *fakeRAMStateStore) ClearRebootPending() {}
 
 func TestRAMEpochsLatchSetsAndClearsCondition(t *testing.T) {
 	e := fixture(t)

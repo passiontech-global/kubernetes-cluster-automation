@@ -60,6 +60,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/agent"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
@@ -216,6 +218,20 @@ func buildAgentConfig(cfg agent.Config, standaloneFlag bool) (agent.Config, wire
 		NodeName: cfg.NodeName,
 		Systemd:  sdClient,
 	})
+
+	// Guarantee reboot detection and boot-scoped latch cleanup finish
+	// synchronously BEFORE any subsystem (nodereporter, hostmetrics,
+	// workerhygiene, janitor) is constructed or launched as a goroutine.
+	procRoot := envx.String(envnames.EnvProcRoot, "/proc")
+	if bootID := procfs.BootID(procRoot); bootID != "" {
+		st := hoststate.Shared(hc.WatchdogStateDir, hc.WatchdogLogFile, hc.Clock.Now, logger)
+		if res := st.ReconcileBoot(bootID); res.Rebooted {
+			logger().Warn("host OS reboot detected — cleared pre-reboot boot-scoped latches",
+				"previousBootID", res.PreviousBootID,
+				"currentBootID", res.CurrentBootID,
+				"clearedLatches", res.ClearedLatches)
+		}
+	}
 
 	w := &wiring{
 		reg:        reg,
