@@ -1,10 +1,12 @@
 // cpu_steal_taint_sync.go — the cpu-steal-taint-sync check: mirrors
-// the node-agent's CPUStealPressure latch into a PreferNoSchedule
-// taint so the scheduler drains NEW pods off a hypervisor-throttled
-// worker, and lifts the taint once the steal clears for good.
+// the node-agent's CPUStealPressure and CPUThermalThrottled latches
+// into soft PreferNoSchedule taints so the scheduler drains NEW pods
+// off hypervisor-throttled or thermally throttled workers, and lifts
+// each taint once its condition clears for good.
 package nodehealth
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -25,7 +27,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
-// cpuStealTaintSyncCheck is the CPUStealPressure taint mirror.
+// cpuStealTaintSyncCheck is the CPUStealPressure and
+// CPUThermalThrottled taint mirror.
 type cpuStealTaintSyncCheck struct {
 	*probefw.Deps
 
@@ -41,10 +44,15 @@ type cpuStealTaintSyncCheck struct {
 	// being reported gets DeleteLabelValues'd rather than leaking a
 	// stale 1 (zero value usable; the serial sweep needs no lock).
 	emitted state.GaugeLedger[string]
+
+	// thermalClear and thermalEmitted mirror clear/emitted for
+	// CPUThermalThrottled under annoFirstSeenCPUThermalClear.
+	thermalClear   state.FirstSeenLedger
+	thermalEmitted state.GaugeLedger[string]
 }
 
 // NewCPUStealTaintSyncCheck builds the cpu-steal taint sync check —
-// its state is the clear-window ledger and the emitted-gauge ledger.
+// its state is the clear-window ledgers and emitted-gauge ledgers.
 func NewCPUStealTaintSyncCheck(d *probefw.Deps) probefw.Check {
 	return &cpuStealTaintSyncCheck{Deps: d}
 }
@@ -72,6 +80,18 @@ const (
 	// the pods already running on the throttled worker (eviction is
 	// NHC's call, not a taint's).
 	cpuStealTaintValue = "high"
+
+	// CPUThermalThrottled taint sync knobs — declared locally so
+	// kube/annos.go stays untouched across parallel wave-9 edits.
+	cpuThermalCondMinAge  = 10 * time.Minute
+	cpuThermalClearMinAge = 10 * time.Minute
+	cpuThermalTaintCool   = 15 * time.Minute
+
+	cpuThermalCond corev1.NodeConditionType = nodecond.CPUThermalThrottled
+
+	cpuThermalTaintKey           = "passiontech.dev/cpu-thermal-throttled"
+	cpuThermalTaintValue         = "true"
+	annoFirstSeenCPUThermalClear = "passiontech.dev/first-seen-cpu-thermal-clear"
 )
 
 var (
@@ -80,24 +100,50 @@ var (
 		Name: "node_automation_node_cpu_steal_tainted",
 		Help: "1 while the worker carries the passiontech.dev/cpu-steal PreferNoSchedule taint.",
 	}, []string{"node"})
+
+	// Worker nodes carrying the cpu-thermal-throttled taint.
+	cpuThermalTaintedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_cpu_thermal_tainted",
+		Help: "1 while the worker carries the passiontech.dev/cpu-thermal-throttled PreferNoSchedule taint.",
+	}, []string{"node"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
-		cpuStealTaintedGauge)
+		cpuStealTaintedGauge,
+		cpuThermalTaintedGauge)
 }
 
-// checkCPUStealTaintSync syncs the passiontech.dev/cpu-steal taint
-// with the CPUStealPressure latch: a worker pressured for >=5m gets
-// tainted PreferNoSchedule so fresh pods land elsewhere — but ONLY
-// while >=2 other Ready, unpressured, untainted workers remain to
-// absorb them (tainting the last healthy nodes strands the whole
-// fleet's scheduling). A tainted worker whose pressure condition has
-// been False or absent for >=10m gets untainted — the window rides
-// the clear ledger because a vanished condition carries no timestamp.
-// The check FAILs while any worker shows sustained steal pressure,
-// tainted or not.
+// taintSyncAxis parameterizes one condition→taint reconciliation axis
+// (CPUStealPressure or CPUThermalThrottled) so both share the exact
+// same census, clear-window, heal-gate, breaker, and gauge mechanics.
+type taintSyncAxis struct {
+	condType      corev1.NodeConditionType
+	condMinAge    time.Duration
+	clearMinAge   time.Duration
+	taintKey      string
+	taintValue    string
+	cooldown      time.Duration
+	healKeyPrefix string
+	clearAnnoKey  string
+	clearLedger   *state.FirstSeenLedger
+	emittedLedger *state.GaugeLedger[string]
+	gauge         *prometheus.GaugeVec
+	minorityGuard bool
+	enforceDryRun bool
+	label         string
+	condName      string
+	taintAction   string
+	untaintAction string
+}
+
+// Run reconciles both CPUStealPressure and CPUThermalThrottled taints
+// against worker node conditions. Each axis acts only on live-heartbeat
+// conditions past its sustain window, preserves healthy headroom, honors
+// maintenance/budget/breaker gates, and auto-untaints after its 10m
+// clear window.
 func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCPUStealTaintSync)
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	nodes, err := p.AllNodes(ctx)
@@ -105,32 +151,99 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
 
-	// Pressure census — the heal guard counts OTHER healthy workers,
-	// so it needs the whole fleet's pressure state before tainting
-	// anyone.
-	pressured := map[string]time.Duration{}
+	stealRes := p.reconcileAxis(ctx, log, nodes, now, taintSyncAxis{
+		condType:      cpuStealCond,
+		condMinAge:    cpuStealCondMinAge,
+		clearMinAge:   cpuStealClearMinAge,
+		taintKey:      kube.TaintCPUSteal,
+		taintValue:    cpuStealTaintValue,
+		cooldown:      cpuStealTaintCool,
+		healKeyPrefix: CheckNameCPUStealTaintSync + "/taint/",
+		clearAnnoKey:  kube.AnnoFirstSeenCPUStealClear,
+		clearLedger:   &p.clear,
+		emittedLedger: &p.emitted,
+		gauge:         cpuStealTaintedGauge,
+		label:         "cpu-steal",
+		condName:      "CPUStealPressure",
+	})
+	thermalRes := p.reconcileAxis(ctx, log, nodes, now, taintSyncAxis{
+		condType:      cpuThermalCond,
+		condMinAge:    cpuThermalCondMinAge,
+		clearMinAge:   cpuThermalClearMinAge,
+		taintKey:      cpuThermalTaintKey,
+		taintValue:    cpuThermalTaintValue,
+		cooldown:      cpuThermalTaintCool,
+		healKeyPrefix: CheckNameCPUStealTaintSync + "/thermal-taint/",
+		clearAnnoKey:  annoFirstSeenCPUThermalClear,
+		clearLedger:   &p.thermalClear,
+		emittedLedger: &p.thermalEmitted,
+		gauge:         cpuThermalTaintedGauge,
+		minorityGuard: true,
+		enforceDryRun: true,
+		label:         "cpu-thermal",
+		condName:      "CPUThermalThrottled",
+		taintAction:   "taint-cpu-thermal",
+		untaintAction: "untaint-cpu-thermal",
+	})
+
+	return combineTaintResults(stealRes, thermalRes)
+}
+
+func combineTaintResults(stealRes, thermalRes probefw.Result) probefw.Result {
+	if thermalRes.Pass {
+		return stealRes
+	}
+	if stealRes.Pass {
+		return thermalRes
+	}
+	why := stealRes.Why
+	if thermalRes.Why != "" {
+		if why != "" {
+			why += "; " + thermalRes.Why
+		} else {
+			why = thermalRes.Why
+		}
+	}
+	return probefw.Result{
+		Infra: cmp.Or(stealRes.Infra, thermalRes.Infra),
+		Why:   why,
+	}
+}
+
+func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Logger,
+	nodes []corev1.Node, now time.Time, axis taintSyncAxis) probefw.Result {
+
+	// Condition census — the heal guard counts OTHER healthy workers
+	// (and, when minorityGuard is set, total/tainted workers), so it
+	// needs the whole fleet's state before tainting anyone.
+	sustained := map[string]time.Duration{}
 	condTrue := map[string]bool{}
+	totalWorkers := 0
+	taintedCount := 0
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) {
 			continue
 		}
-		c := kube.NodeCondition(n, cpuStealCond)
+		totalWorkers++
+		if kube.HasTaint(n.Spec.Taints, axis.taintKey) {
+			taintedCount++
+		}
+		c := kube.NodeCondition(n, axis.condType)
 		if c == nil || c.Status != corev1.ConditionTrue {
 			continue
 		}
-		// CPUStealPressure is nodereporter-owned: a frozen or absent
-		// heartbeat means the reporter is wedged and the True a
-		// zombie — never taint on it. The latch reads as cleared (the
-		// untaint path's own 10m clear window still applies before
-		// the taint lifts).
+		// Latch is nodereporter-owned: a frozen or absent heartbeat
+		// means the reporter is wedged and the True a zombie — never
+		// taint on it. The latch reads as cleared (the untaint path's
+		// own 10m clear window still applies before the taint lifts).
 		if !kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
 			continue
 		}
 		condTrue[n.Name] = true
 		if age, ok := kube.AgeSince(c.LastTransitionTime.Time, now); ok &&
-			age >= cpuStealCondMinAge {
-			pressured[n.Name] = age
+			age >= axis.condMinAge {
+			sustained[n.Name] = age
 		}
 	}
 
@@ -141,7 +254,7 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		if kube.IsControlPlane(n) {
 			continue
 		}
-		tainted := kube.HasTaint(n.Spec.Taints, kube.TaintCPUSteal)
+		tainted := kube.HasTaint(n.Spec.Taints, axis.taintKey)
 		// annoPatch delivers this node's first-seen merge patch —
 		// the durable half of the clear window below: the window
 		// gates the untaint remediation, so the stamp lives on the
@@ -154,70 +267,65 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 			return err
 		}
 		if condTrue[n.Name] {
-			// Pressure still on — the clear clock re-arms. A
-			// tainted worker may still carry the clear stamp from
-			// before the pressure returned: drop it from BOTH
-			// clocks so the stale window cannot fast-trip the next
-			// untaint (a failed clear is Warn'd inside, tolerated —
-			// clearKeep already marks the RAM side for pruning).
+			// Condition still active — the clear clock re-arms.
 			clearKeep[n.Name] = false
 			if tainted {
 				_ = heal.ClearPersistedFirstSeen(ctx, logr.Discard(),
-					&p.clear, n, kube.AnnoFirstSeenCPUStealClear,
+					axis.clearLedger, n, axis.clearAnnoKey,
 					n.Name, annoPatch)
 			}
-			if age, ok := pressured[n.Name]; ok {
+			if age, ok := sustained[n.Name]; ok {
 				rep.Find(fmt.Sprintf("%s(%s)", n.Name, age.Truncate(time.Minute)))
-				if !tainted && p.stealHealthyWorkers(nodes, n.Name, now) >= cpuStealMinHealthy {
+				healthy := p.healthyWorkersFor(nodes, n.Name, now, axis.taintKey, axis.condType)
+				canTaint := !tainted && healthy >= cpuStealMinHealthy
+				if axis.minorityGuard {
+					canTaint = canTaint && (taintedCount+1)*2 < totalWorkers
+				}
+				if canTaint {
 					// The taint is a scheduling mutation on a live
 					// node — the shared heal gate (cooldown →
 					// maintenance mutex → fleet budget) runs BEFORE
 					// the per-target circuit so a maintenance hold
 					// defers without burning breaker credit.
 					proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-						CheckNameCPUStealTaintSync+"/taint/"+n.Name,
-						cpuStealTaintCool, now)
+						axis.healKeyPrefix+n.Name, axis.cooldown, now)
 					switch {
 					case unverifiable:
 						rep.InfraErr(fmt.Errorf(
-							"maintenance verdict unverifiable — cpu-steal taint %s deferred", n.Name))
+							"maintenance verdict unverifiable — %s taint %s deferred", axis.label, n.Name))
 					case !proceed:
-						log.Info("heal gate deferred cpu-steal taint",
+						log.Info("heal gate deferred "+axis.label+" taint",
 							"node", n.Name)
 					default:
-						// Per-target non-convergent circuit breaker — the
-						// 4th taint of the same worker inside the window
-						// defers: steal pressure that keeps coming back
-						// despite repeated taints is hypervisor-side, and
-						// re-patching the same node every sweep is churn
-						// the breaker stops. Defer semantics: log, skip —
-						// the check still FAILs below so the pressure
-						// stays visible; never an error. The untaint path
-						// clears the history the moment the steal clears.
-						// The module label is the check's canonical name
-						// (the const), not Deps.Name — the latter is the
-						// harness's shared name in tests.
+						// Per-target non-convergent circuit breaker.
 						if allowed, reason := heal.TryAcquireTarget(
 							CheckNameCPUStealTaintSync, n.Name, now); !allowed {
-							// The budget grant buys a mutation —
-							// the circuit denial means none happens.
 							heal.RefundGrant(now)
 							log.Info("DEFER: heal target circuit open — taint skipped",
 								"node", n.Name, "reason", reason)
-						} else if err := kube.TaintNode(ctx, p.CS, n.Name,
-							kube.TaintCPUSteal, cpuStealTaintValue,
-							corev1.TaintEffectPreferNoSchedule); err != nil {
-							metrics.IncError(p.Name)
-							log.Error(err, "cpu-steal taint failed", "node", n.Name)
 						} else {
-							p.InvalidateNodes(ctx) // node taints changed
-							// Stamp the per-target cooldown — without
-							// it cpuStealTaintCool never engages and
-							// the node re-taints every sweep.
-							p.Heals.Stamp(CheckNameCPUStealTaintSync+"/taint/"+n.Name, now)
-							tainted = true
-							log.Info("TAINT: worker under sustained CPUStealPressure — PreferNoSchedule",
-								"node", n.Name, "for", age.Truncate(time.Minute))
+							executed, err := p.applyMutation(ctx, n, axis.taintAction, now,
+								axis.enforceDryRun, true, func(ctx context.Context) error {
+									return kube.TaintNode(ctx, p.CS, n.Name,
+										axis.taintKey, axis.taintValue,
+										corev1.TaintEffectPreferNoSchedule)
+								})
+							if err != nil {
+								if axis.enforceDryRun {
+									heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
+								}
+								metrics.IncError(p.Name)
+								log.Error(err, axis.label+" taint failed", "node", n.Name)
+							} else if !executed {
+								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
+							} else {
+								p.InvalidateNodes(ctx) // node taints changed
+								p.Heals.Stamp(axis.healKeyPrefix+n.Name, now)
+								tainted = true
+								taintedCount++
+								log.Info("TAINT: worker under sustained "+axis.condName+" — PreferNoSchedule",
+									"node", n.Name, "for", age.Truncate(time.Minute))
+							}
 						}
 					}
 				}
@@ -225,49 +333,57 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		} else {
 			clearKeep[n.Name] = true
 			if tainted {
-				// Quiet site: the clear window logs only on the
-				// untaint itself, not on every observed sweep. The
-				// annotation-backed variant — the stamp on the Node
-				// lets a restarted operator honor a clear window it
-				// never saw in RAM.
-				if heal.FirstSeenPersisted(ctx, logr.Discard(), &p.clear,
-					n, kube.AnnoFirstSeenCPUStealClear, n.Name,
-					cpuStealClearMinAge, now, annoPatch) {
-					if err := kube.UntaintNode(ctx, p.CS, n.Name, kube.TaintCPUSteal); err != nil {
+				if heal.FirstSeenPersisted(ctx, logr.Discard(), axis.clearLedger,
+					n, axis.clearAnnoKey, n.Name,
+					axis.clearMinAge, now, annoPatch) {
+					executed, err := p.applyMutation(ctx, n, axis.untaintAction, now,
+						axis.enforceDryRun, false, func(ctx context.Context) error {
+							return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
+						})
+					if err != nil {
 						metrics.IncError(p.Name)
-						log.Error(err, "cpu-steal untaint failed", "node", n.Name)
-					} else {
+						log.Error(err, axis.label+" untaint failed", "node", n.Name)
+					} else if executed {
 						p.InvalidateNodes(ctx) // node taints changed
 						tainted = false
-						// The untaint landed — the stamp leaves BOTH
-						// clocks so the next taint cycle re-arms a
-						// full window; a failed clear is Warn'd
-						// inside and tolerated (the stamp dies with
-						// the node's next pressured sweep anyway).
+						taintedCount--
 						_ = heal.ClearPersistedFirstSeen(ctx,
-							logr.Discard(), &p.clear, n,
-							kube.AnnoFirstSeenCPUStealClear, n.Name,
+							logr.Discard(), axis.clearLedger, n,
+							axis.clearAnnoKey, n.Name,
 							annoPatch)
-						// Untainted — the steal cleared: the node's
-						// own convergence evidence. Clear its breaker
-						// history so a future pressure episode starts
-						// from zero instead of tripping a circuit
-						// half filled by the last one.
 						heal.RecordTargetHealthy(CheckNameCPUStealTaintSync, n.Name)
-						log.Info("UNTAINT: CPUStealPressure cleared — worker back in the pool",
+						log.Info("UNTAINT: "+axis.condName+" cleared — worker back in the pool",
 							"node", n.Name)
 					}
 				}
 			}
 		}
 		if tainted {
-			rep.Flag(cpuStealTaintedGauge, n.Name, []string{n.Name})
+			rep.Flag(axis.gauge, n.Name, []string{n.Name})
 		}
 	}
-	p.clear.Prune(func(k string) bool { return clearKeep[k] })
-	return rep.Result(&p.emitted, cpuStealTaintedGauge.DeleteLabelValues,
-		fmt.Sprintf("workers under sustained CPUStealPressure >=%s: ",
-			cpuStealCondMinAge), ", ")
+	axis.clearLedger.Prune(func(k string) bool { return clearKeep[k] })
+	return rep.Result(axis.emittedLedger, axis.gauge.DeleteLabelValues,
+		fmt.Sprintf("workers under sustained %s >=%s: ",
+			axis.condName, axis.condMinAge), ", ")
+}
+
+func (p *cpuStealTaintSyncCheck) applyMutation(ctx context.Context, obj metav1.Object,
+	action string, now time.Time, enforceDryRun, budgetGranted bool,
+	fn func(context.Context) error) (bool, error) {
+	if !enforceDryRun {
+		if err := fn(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           obj,
+		Action:        action,
+		Now:           now,
+		BudgetGranted: budgetGranted,
+	}, fn)
 }
 
 // stealHealthyWorkers counts the Ready, schedulable, unpressured,
@@ -276,18 +392,26 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 // A zombie CPUStealPressure (frozen heartbeat) is NOT pressure
 // evidence and its node still counts as absorbable headroom.
 func (p *cpuStealTaintSyncCheck) stealHealthyWorkers(nodes []corev1.Node, exclude string, now time.Time) int {
+	return p.healthyWorkersFor(nodes, exclude, now, kube.TaintCPUSteal, cpuStealCond)
+}
+
+// healthyWorkersFor counts Ready, schedulable workers excluding
+// `exclude`, the control plane, workers carrying taintKey, and workers
+// with a live-heartbeat True condType.
+func (p *cpuStealTaintSyncCheck) healthyWorkersFor(nodes []corev1.Node, exclude string,
+	now time.Time, taintKey string, condType corev1.NodeConditionType) int {
 	n := 0
 	for i := range nodes {
 		w := &nodes[i]
 		if w.Name == exclude || kube.IsControlPlane(w) ||
 			!kube.NodeReady(w) || w.Spec.Unschedulable ||
-			kube.HasTaint(w.Spec.Taints, kube.TaintCPUSteal) {
+			kube.HasTaint(w.Spec.Taints, taintKey) {
 			continue
 		}
-		if c := kube.NodeCondition(w, cpuStealCond); c != nil &&
+		if c := kube.NodeCondition(w, condType); c != nil &&
 			c.Status == corev1.ConditionTrue &&
 			kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-			continue // pressured at any age is not healthy headroom
+			continue // active condition at any age is not healthy headroom
 		}
 		n++
 	}
