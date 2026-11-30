@@ -212,6 +212,17 @@ type Deps struct {
 	VarsDir         string
 	NodeName        string
 
+	// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
+	// SysCPUDir defaults to <HostRoot>/sys/devices/system/cpu.
+	SysCPUDir                string
+	CPUThermalThrottleWindow time.Duration
+	CPUThermalFreqMinRatio   float64
+
+	// Wave-9 #16B: NetstackDropPressure latch from /proc/1/net/netstat TcpExt.
+	NetstatFile              string
+	NetstackListenDropsSurge int
+	NetstackSynRetransSurge  int
+
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
 	// defaultTickInterval.
@@ -305,6 +316,8 @@ type Runner struct {
 	thpVars           thpVarsCache
 	gpuPCI            gpuPCICache
 	timesyncHealthyAt time.Time
+	thermal           thermalState
+	netstack          netstackState
 }
 
 // defaultTickInterval is the latch ticker cadence the warp detector
@@ -351,6 +364,15 @@ func New(d Deps) *Runner {
 	if d.SysClassNetDir == "" {
 		d.SysClassNetDir = filepath.Join(d.HostRoot, defaultSysClassNetDir)
 	}
+	if d.SysCPUDir == "" {
+		d.SysCPUDir = filepath.Join(d.HostRoot, "sys", "devices", "system", "cpu")
+	}
+	if d.CPUThermalThrottleWindow <= 0 {
+		d.CPUThermalThrottleWindow = DefaultCPUThermalThrottleWindow
+	}
+	if d.CPUThermalFreqMinRatio <= 0 || d.CPUThermalFreqMinRatio > 1 {
+		d.CPUThermalFreqMinRatio = DefaultCPUThermalFreqMinRatio
+	}
 	// ProcRoot-relative defaults for the neighbor sysctl dirs and
 	// the host-netns table views — "/proc" joined yields the same
 	// literal paths the DaemonSet's hostPID/hostNetwork layout reads.
@@ -375,6 +397,15 @@ func New(d Deps) *Runner {
 	}
 	if d.NeighIPv4Stats == "" {
 		d.NeighIPv4Stats = filepath.Join(procRoot, "1", "net", "stat", "arp_cache")
+	}
+	if d.NetstatFile == "" {
+		d.NetstatFile = filepath.Join(procRoot, "1", "net", "netstat")
+	}
+	if d.NetstackListenDropsSurge <= 0 {
+		d.NetstackListenDropsSurge = DefaultNetstackListenDropsSurge
+	}
+	if d.NetstackSynRetransSurge <= 0 {
+		d.NetstackSynRetransSurge = DefaultNetstackSynRetransSurge
 	}
 	// Threshold defaults — the env knobs land through Config; these
 	// cover bare-New tests and unset knobs.
@@ -473,6 +504,8 @@ func (r *Runner) Refresh(ctx context.Context) {
 	r.updateNICHealth()
 	r.updateEBPFPressure()
 	r.updateKernelDrift(ctx)
+	r.updateThermal()
+	r.updateNetstackDropPressure()
 }
 
 // Close releases the /dev/kmsg fd the session holds — the

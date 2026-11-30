@@ -31,6 +31,16 @@ var defaultKubeletConfigPaths = []string{
 	"/var/lib/k0s/kubelet-config.yaml",
 }
 
+// defaultKubeProxyConfigPaths are host-side kube-proxy config YAML locations
+// audited for KEP-5495 IPVS mode deprecation in Kubernetes 1.35+.
+var defaultKubeProxyConfigPaths = []string{
+	"/var/lib/kube-proxy/config.conf",
+	"/var/lib/kube-proxy/kube-proxy-config.yaml",
+	"/etc/kubernetes/kube-proxy.yaml",
+	"/run/k0s/kube-proxy/config.yaml",
+	"/var/lib/k0s/kube-proxy/config.yaml",
+}
+
 // removedKubeletFeatureGates lists kubelet feature gates removed in
 // Kubernetes 1.35+ (or earlier) whose presence in featureGates breaks
 // kubelet startup on upgrade.
@@ -98,6 +108,7 @@ func (c *Collector) auditK8s135Readiness(fresh bool) []k8s135ReadinessFinding {
 	}
 	c.auditKubeletConfig(add)
 	c.auditK0sWorkerProfiles(add)
+	c.auditKubeProxyIPVS(add)
 
 	slices.SortFunc(findings, func(a, b k8s135ReadinessFinding) int {
 		if cmp := strings.Compare(a.Reason, b.Reason); cmp != 0 {
@@ -254,6 +265,85 @@ func (c *Collector) auditK0sWorkerProfiles(add func(reason, key string)) {
 	}
 }
 
+// auditKubeProxyIPVS checks for kube-proxy IPVS mode (deprecated by KEP-5495
+// in Kubernetes 1.35) via kube-proxy config files, k0s.yaml
+// spec.network.kubeProxy.mode, or active IPVS kernel state (kube-ipvs0 /
+// /proc/1/net/ip_vs) when kube-proxy config does not explicitly specify a
+// non-IPVS mode.
+func (c *Collector) auditKubeProxyIPVS(add func(reason, key string)) {
+	explicitMode := ""
+	for _, p := range c.cfg.KubeProxyConfigPaths {
+		resolved, err := k0sconfig.ConfinedHostPath(c.cfg.HostRoot, p)
+		if err != nil {
+			continue
+		}
+		data, err := k0sconfig.ReadConfigBounded(resolved, k0sconfig.MaxConfigBytes)
+		if err != nil {
+			continue
+		}
+		var parsed map[string]any
+		if err := yaml.Unmarshal(data, &parsed); err != nil {
+			continue
+		}
+		if mode, ok := parsed["mode"].(string); ok {
+			if m := strings.ToLower(strings.TrimSpace(mode)); m != "" {
+				explicitMode = m
+				break
+			}
+		}
+	}
+	if explicitMode == "" && c.cfg.K0sConfigFile != "" {
+		if _, parsed, ok := c.k0s.get(c.cfg.HostRoot, c.cfg.K0sConfigFile); ok {
+			if spec, ok := parsed["spec"].(map[string]any); ok {
+				if netCfg, ok := spec["network"].(map[string]any); ok {
+					if kp, ok := netCfg["kubeProxy"].(map[string]any); ok {
+						if mode, ok := kp["mode"].(string); ok {
+							explicitMode = strings.ToLower(strings.TrimSpace(mode))
+						}
+					}
+				}
+			}
+		}
+	}
+	if explicitMode == "ipvs" {
+		add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
+		return
+	}
+	if explicitMode != "" {
+		return
+	}
+	if c.cfg.SysClassNet != "" {
+		if _, err := os.Stat(filepath.Join(c.cfg.SysClassNet, "kube-ipvs0")); err == nil {
+			add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
+			return
+		}
+	}
+	if hasActiveIPVSServices(c.cfg.IPVSFile) {
+		add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
+	}
+}
+
+func hasActiveIPVSServices(path string) bool {
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		switch f[0] {
+		case "TCP", "UDP", "SCTP", "FWM":
+			return true
+		}
+	}
+	return false
+}
+
 func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {
 	if len(m) == 0 {
 		return
@@ -265,6 +355,9 @@ func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {
 	}
 	if v, ok := m["failCgroupV1"].(bool); ok && !v {
 		add("kubelet-fail-cgroupv1", "failCgroupV1")
+	}
+	if v, ok := m["serializeImagePulls"].(bool); ok && v {
+		add("kubelet-serialize-image-pulls", "serializeImagePulls")
 	}
 	if fg, ok := m["featureGates"].(map[string]any); ok {
 		for gate := range fg {

@@ -494,4 +494,17 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "all mounted CSI globalmounts referenced by active pods or containerd tasks",
 		ProblemReason:  "CSIStaleGlobalMountDetected",
 	},
+	// --- wave-9 self-healing wave ---
+	LatchCPUThermalThrottled: {
+		Type:           "CPUThermalThrottled",
+		DefaultReason:  "CPUThermalNormal",
+		DefaultMessage: "CPU frequency and thermal throttling within normal bounds",
+		ProblemReason:  "CPUThermalThrottledDetected",
+	},
+	LatchNetstackDropPressure: {
+		Type:           "NetstackDropPressure",
+		DefaultReason:  "NetstackDropsNormal",
+		DefaultMessage: "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds",
+		ProblemReason:  "NetstackDropPressureDetected",
+	},
 }

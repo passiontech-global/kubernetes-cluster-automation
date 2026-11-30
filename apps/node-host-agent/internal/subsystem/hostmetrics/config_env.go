@@ -7,6 +7,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -25,6 +26,7 @@ import (
 // read differently here).
 type EnvDeps struct {
 	hostctx.Deps
+	Coord               *nodecoord.Coord
 	Standalone          bool
 	OverlayEgressRelays []string // watchdogconf OVERLAY_EGRESS_RELAYS
 	NebulaNet           string   // watchdogconf NEBULA_NET — cert path default
@@ -45,6 +47,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		Base:         subframe.FromDeps(d.Deps),
 		NodeName:     d.NodeName,
 		VarsDir:      d.VarsDir,
+		Coord:        d.Coord,
 		Standalone:   d.Standalone,
 		EgressRelays: d.OverlayEgressRelays,
 	}
@@ -167,6 +170,19 @@ func ConfigFromEnv(d EnvDeps) Config {
 			&cfg.THPEnabled, ""),
 		envx.StringKnob(envnames.EnvTHPDefrag,
 			&cfg.THPDefrag, ""),
+		// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
+		envx.DurationKnob(envnames.EnvCPUThermalThrottleWindow,
+			&cfg.CPUThermalThrottleWindow, kernelfail.DefaultCPUThermalThrottleWindow),
+		envx.Float64RatioKnob(envnames.EnvCPUThermalFreqMinRatio,
+			&cfg.CPUThermalFreqMinRatio, kernelfail.DefaultCPUThermalFreqMinRatio),
+		// Wave-9 #16B: Proactive memory fragmentation compaction guard and
+		// netstack drop-pressure surge thresholds.
+		envx.BoolKnob(envnames.EnvProactiveMemoryCompact,
+			&cfg.ProactiveMemoryCompact, true),
+		envx.IntKnob(envnames.EnvNetstackListenDropsSurge,
+			&cfg.NetstackListenDropsSurge, kernelfail.DefaultNetstackListenDropsSurge),
+		envx.IntKnob(envnames.EnvNetstackSynRetransSurge,
+			&cfg.NetstackSynRetransSurge, kernelfail.DefaultNetstackSynRetransSurge),
 	})
 	return cfg
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -108,6 +109,13 @@ type Config struct {
 	// candidates audited for K8s 1.35+ upgrade readiness. Empty
 	// defaults to the k0s kubelet config paths joined under HostRoot.
 	KubeletConfigPaths []string
+	// KubeProxyConfigPaths are the host-side kube-proxy config YAML
+	// candidates audited for KEP-5495 IPVS deprecation in K8s 1.35+.
+	// Empty defaults to standard k0s/kubeadm paths joined under HostRoot.
+	KubeProxyConfigPaths []string
+	// IPVSFile is /proc/1/net/ip_vs — active kernel IPVS virtual-server
+	// table checked for kube-proxy IPVS mode deprecation.
+	IPVSFile string
 	// CgroupRoot is the cgroup-v2 mount; CgroupPidsSlices are the
 	// cgroup-relative dirs whose pids.current/pids.max feed
 	// node_host_agent_cgroup_pids_used_ratio{slice}.
@@ -210,6 +218,21 @@ type Config struct {
 	KernelDriftHeal bool
 	THPEnabled      string
 	THPDefrag       string
+
+	// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
+	SysCPUDir                string
+	CPUThermalThrottleWindow time.Duration
+	CPUThermalFreqMinRatio   float64
+
+	// Wave-9 #16B: Proactive memory fragmentation compaction guard and
+	// netstack drop-pressure surge thresholds.
+	Coord                    *nodecoord.Coord
+	ProactiveMemoryCompact   bool
+	BuddyinfoFile            string
+	MeminfoFile              string
+	CompactMemoryFile        string
+	NetstackListenDropsSurge int
+	NetstackSynRetransSurge  int
 
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache
@@ -370,8 +393,18 @@ func (c *Config) applyDefaults() {
 				filepath.Join(c.HostRoot, p))
 		}
 	}
+	if len(c.KubeProxyConfigPaths) == 0 {
+		c.KubeProxyConfigPaths = make([]string, 0, len(defaultKubeProxyConfigPaths))
+		for _, p := range defaultKubeProxyConfigPaths {
+			c.KubeProxyConfigPaths = append(c.KubeProxyConfigPaths,
+				filepath.Join(c.HostRoot, p))
+		}
+	}
 	if c.ProcRoot == "" {
 		c.ProcRoot = defaultProcRoot
+	}
+	if c.IPVSFile == "" {
+		c.IPVSFile = filepath.Join(c.ProcRoot, "1", "net", "ip_vs")
 	}
 	if c.InotifyScanInterval <= 0 {
 		c.InotifyScanInterval = defaultInotifyScanInterval
@@ -462,6 +495,18 @@ func (c *Config) applyDefaults() {
 	}
 	if c.maxUserNSFile == "" {
 		c.maxUserNSFile = defaultMaxUserNSFile
+	}
+	if c.SysCPUDir == "" {
+		c.SysCPUDir = filepath.Join(c.HostRoot, "sys", "devices", "system", "cpu")
+	}
+	if c.BuddyinfoFile == "" {
+		c.BuddyinfoFile = filepath.Join(c.ProcRoot, "buddyinfo")
+	}
+	if c.MeminfoFile == "" {
+		c.MeminfoFile = filepath.Join(c.ProcRoot, "meminfo")
+	}
+	if c.CompactMemoryFile == "" {
+		c.CompactMemoryFile = filepath.Join(c.ProcRoot, "sys", "vm", "compact_memory")
 	}
 	if c.runHostCmd == nil {
 		c.runHostCmd = defaultRunHostCmd(c.HostRoot)

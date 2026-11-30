@@ -225,6 +225,10 @@ const (
 
 	// Wave-8 self-healing latches.
 	LatchCSIStaleGlobalMount = "csi-stale-globalmount" // #2 workerhygiene stale CSI globalmount without live pods/tasks
+
+	// Wave-9 self-healing latches.
+	LatchCPUThermalThrottled  = "cpu-thermal-throttled"  // #16A hostmetrics sustained CPU thermal throttling / frequency pinning
+	LatchNetstackDropPressure = "netstack-drop-pressure" // #16B hostmetrics sustained netstat ListenDrops/ListenOverflows/TCPSynRetrans surge
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -406,6 +410,10 @@ var LatchDefs = []LatchDef{
 
 	// Wave-8 self-healing latches.
 	{Name: LatchCSIStaleGlobalMount, Owner: "workerhygiene"},
+
+	// Wave-9 self-healing latches.
+	{Name: LatchCPUThermalThrottled, Owner: "hostmetrics"},
+	{Name: LatchNetstackDropPressure, Owner: "hostmetrics"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

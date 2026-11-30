@@ -520,3 +520,101 @@ func TestK8s135ReadinessBoundedNonBlockingAndConfinement(t *testing.T) {
 		}
 	})
 }
+
+func TestK8s135ReadinessWave9IPVSAndSerializeImagePulls(t *testing.T) {
+	t.Run("kubelet serializeImagePulls=true in config.yaml and k0s workerProfiles", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		cfg.applyDefaults()
+		testutil.WriteFile(t, cfg.KubeletConfigPaths[0], "cgroupDriver: systemd\nserializeImagePulls: true\n")
+		c := New(cfg)
+		if v, ok := k8s135DriftMetric(t, c, "kubelet-serialize-image-pulls", "serializeImagePulls"); !ok || v != 1 {
+			t.Fatalf("serializeImagePulls=true metric = (%v, %v), want (1, true)", v, ok)
+		}
+
+		// serializeImagePulls: false is clean.
+		testutil.WriteFile(t, cfg.KubeletConfigPaths[0], "cgroupDriver: systemd\nserializeImagePulls: false\n")
+		c2 := New(cfg)
+		if _, ok := k8s135DriftMetric(t, c2, "kubelet-serialize-image-pulls", "serializeImagePulls"); ok {
+			t.Fatal("serializeImagePulls=false falsely flagged")
+		}
+
+		// workerProfiles serializeImagePulls: true also detected.
+		testutil.WriteFile(t, cfg.K0sConfigFile, "spec:\n  workerProfiles:\n    - name: default\n      values:\n        serializeImagePulls: true\n")
+		c3 := New(cfg)
+		if v, ok := k8s135DriftMetric(t, c3, "kubelet-serialize-image-pulls", "serializeImagePulls"); !ok || v != 1 {
+			t.Fatalf("workerProfile serializeImagePulls=true = (%v, %v), want (1, true)", v, ok)
+		}
+	})
+
+	t.Run("kube-proxy IPVS mode detected via kube-proxy config, k0s.yaml, kube-ipvs0, or /proc/net/ip_vs", func(t *testing.T) {
+		t.Run("kube-proxy config mode: ipvs", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, cfg.KubeProxyConfigPaths[0], "apiVersion: kubeproxy.config.k8s.io/v1alpha1\nkind: KubeProxyConfiguration\nmode: ipvs\n")
+			c := New(cfg)
+			if v, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); !ok || v != 1 {
+				t.Fatalf("kube-proxy mode: ipvs = (%v, %v), want (1, true)", v, ok)
+			}
+		})
+
+		t.Run("k0s.yaml spec.network.kubeProxy.mode: ipvs", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, cfg.K0sConfigFile, "spec:\n  network:\n    kubeProxy:\n      mode: ipvs\n")
+			c := New(cfg)
+			if v, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); !ok || v != 1 {
+				t.Fatalf("k0s.yaml kubeProxy.mode=ipvs = (%v, %v), want (1, true)", v, ok)
+			}
+		})
+
+		t.Run("explicit non-ipvs mode suppresses stale kernel ip_vs check", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, cfg.KubeProxyConfigPaths[0], "mode: nftables\n")
+			testutil.WriteFile(t, filepath.Join(cfg.SysClassNet, "kube-ipvs0", "operstate"), "down\n")
+			testutil.WriteFile(t, cfg.IPVSFile, "IP Virtual Server version 1.2.1\nTCP  0A600001:01BB rr\n")
+			c := New(cfg)
+			if _, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); ok {
+				t.Fatal("nftables mode falsely flagged for IPVS")
+			}
+		})
+
+		t.Run("active kube-ipvs0 interface without config file", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, filepath.Join(cfg.SysClassNet, "kube-ipvs0", "operstate"), "unknown\n")
+			c := New(cfg)
+			if v, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); !ok || v != 1 {
+				t.Fatalf("kube-ipvs0 active = (%v, %v), want (1, true)", v, ok)
+			}
+		})
+
+		t.Run("active ip_vs service table without config file", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, cfg.IPVSFile,
+				"IP Virtual Server version 1.2.1 (size=4096)\n"+
+					"Prot LocalAddress:Port Scheduler Flags\n"+
+					"  -> RemoteAddress:Port           Forward Weight ActiveConn InActConn\n"+
+					"TCP  0A600001:01BB rr\n"+
+					"  -> 0A000102:192B                Masq    1      0          0\n")
+			c := New(cfg)
+			if v, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); !ok || v != 1 {
+				t.Fatalf("active /proc/net/ip_vs = (%v, %v), want (1, true)", v, ok)
+			}
+		})
+
+		t.Run("empty ip_vs header-only table does not false positive", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, cfg.IPVSFile,
+				"IP Virtual Server version 1.2.1 (size=4096)\n"+
+					"Prot LocalAddress:Port Scheduler Flags\n"+
+					"  -> RemoteAddress:Port           Forward Weight ActiveConn InActConn\n")
+			c := New(cfg)
+			if _, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); ok {
+				t.Fatal("empty header-only ip_vs falsely flagged")
+			}
+		})
+	})
+}

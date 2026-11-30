@@ -1,6 +1,8 @@
 package nethealth
 
 import (
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
@@ -17,7 +19,8 @@ import (
 // promotion.
 type EnvDeps struct {
 	hostctx.Deps
-	Coord *nodecoord.Coord
+	Coord  *nodecoord.Coord
+	Client kubernetes.Interface
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob nethealth reads
@@ -32,6 +35,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// same override, not re-derive the dir from HostRoot.
 		TextfileDir: d.TextfileDir,
 		Coord:       d.Coord,
+		Client:      d.Client,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{
@@ -55,6 +59,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 			d.PathJoin(defaultCiliumSocket)),
 		envx.StringKnob(envnames.EnvSysClassNet, &cfg.sysClassNet,
 			d.PathJoin(defaultSysClassNet)),
+		// Opt-in Wave-9 #1B dead-pod UDP conntrack DNAT flush.
+		envx.BoolKnob(envnames.EnvConntrackDeadPodUDPFlush,
+			&cfg.ConntrackDeadPodUDPFlush, false),
+		envx.ListKnob(envnames.EnvConntrackPodCIDRs, &cfg.ConntrackPodCIDRs),
 	})
 	return cfg
 }

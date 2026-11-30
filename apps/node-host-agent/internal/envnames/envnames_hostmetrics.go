@@ -67,4 +67,14 @@ const (
 	// live in envnames_hostconfig.go — one env contract shared by
 	// both subsystems.
 	EnvKernelDriftHeal = "NODE_HOST_AGENT_KERNEL_DRIFT_HEAL"
+
+	// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
+	EnvCPUThermalThrottleWindow = "NODE_HOST_AGENT_CPU_THERMAL_THROTTLE_WINDOW"
+	EnvCPUThermalFreqMinRatio   = "NODE_HOST_AGENT_CPU_THERMAL_FREQ_MIN_RATIO"
+
+	// Wave-9 #16B: Proactive memory fragmentation compaction guard and
+	// netstack drop-pressure surge thresholds.
+	EnvProactiveMemoryCompact   = "NODE_HOST_AGENT_PROACTIVE_MEMORY_COMPACT"
+	EnvNetstackListenDropsSurge = "NODE_HOST_AGENT_NETSTACK_LISTEN_DROPS_SURGE"
+	EnvNetstackSynRetransSurge  = "NODE_HOST_AGENT_NETSTACK_SYN_RETRANS_SURGE"
 )

@@ -13,6 +13,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
@@ -56,6 +57,10 @@ const (
 	// /proc/1/net/ — the host net namespace under hostPID:true
 	// (same contract as the ProcNetUDP{,6} defaults above).
 	defaultConntrackStatFile = "/proc/1/net/stat/nf_conntrack"
+	// defaultConntrackTableFile is the live conntrack tuple table
+	// used by the opt-in dead-pod UDP DNAT flush (falls back to
+	// `conntrack -L -p udp` when absent).
+	defaultConntrackTableFile = "/proc/1/net/nf_conntrack"
 )
 
 // defaultNebulaDirectTCPPorts is the pref-1499 Direct-Underlay TCP
@@ -100,6 +105,18 @@ type Config struct {
 	// Coord is the L1↔L3 node coordination handle (optional; nil in
 	// standalone/minimal tests).
 	Coord *nodecoord.Coord
+	// Client is the optional Kubernetes clientset used by opt-in
+	// cluster-aware checks such as dead-pod UDP conntrack DNAT flush.
+	Client kubernetes.Interface
+	// ConntrackTableFile is /proc/1/net/nf_conntrack (falls back to
+	// `conntrack -L -p udp` when missing).
+	ConntrackTableFile string
+	// ConntrackDeadPodUDPFlush opts into targeted `conntrack -D -p udp
+	// --reply-src <dead-ip>` flushes for confirmed dead pod DNAT entries.
+	ConntrackDeadPodUDPFlush bool
+	// ConntrackPodCIDRs supplements Node.Spec.PodCIDRs when identifying
+	// dead pod IPs no longer present in the apiserver Pod list.
+	ConntrackPodCIDRs []string
 
 	// Seams — nil gets production defaults.
 	// runHostCmd executes a host binary (ip, ping): hostexec NSNet —
@@ -209,6 +226,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.ConntrackStatFile == "" {
 		c.ConntrackStatFile = defaultConntrackStatFile
+	}
+	if c.ConntrackTableFile == "" {
+		c.ConntrackTableFile = defaultConntrackTableFile
 	}
 	if c.HostRoot == "" {
 		c.HostRoot = defaultHostRoot

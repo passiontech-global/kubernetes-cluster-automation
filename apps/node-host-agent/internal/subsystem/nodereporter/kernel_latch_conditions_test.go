@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 71 {
-		t.Fatalf("conditionDefs has %d defs, want 71 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 latch→condition surface)",
+	if len(conditionDefs) != 73 {
+		t.Fatalf("conditionDefs has %d defs, want 73 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -439,6 +439,20 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "CSIGlobalMountsHealthy",
 			defaultMsg:    "all mounted CSI globalmounts referenced by active pods or containerd tasks",
 			problemReason: "CSIStaleGlobalMountDetected",
+		},
+		{
+			latch:         latchdefs.LatchCPUThermalThrottled,
+			condType:      nodecond.CPUThermalThrottled,
+			defaultReason: "CPUThermalNormal",
+			defaultMsg:    "CPU frequency and thermal throttling within normal bounds",
+			problemReason: "CPUThermalThrottledDetected",
+		},
+		{
+			latch:         latchdefs.LatchNetstackDropPressure,
+			condType:      nodecond.NetstackDropPressure,
+			defaultReason: "NetstackDropsNormal",
+			defaultMsg:    "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds",
+			problemReason: "NetstackDropPressureDetected",
 		},
 	}
 

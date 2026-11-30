@@ -239,8 +239,15 @@ func (w *wiring) descriptors() []Descriptor {
 			EnvFlag: envnames.EnvEnableHostmetrics,
 			Default: envx.ModeOn,
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
+				var coord *nodecoord.Coord
+				if !w.standalone && w.NodeName != "" {
+					if cs, err := w.csOnce(); err == nil {
+						coord = w.coordOnce(cs)
+					}
+				}
 				hm := hostmetrics.New(hostmetrics.ConfigFromEnv(hostmetrics.EnvDeps{
 					Deps:                w.Deps,
+					Coord:               coord,
 					Standalone:          w.standalone,
 					OverlayEgressRelays: w.Watchdog.OverlayEgressRelays,
 					NebulaNet:           w.Watchdog.NebulaNet,
@@ -302,12 +309,14 @@ func (w *wiring) descriptors() []Descriptor {
 				// clientset resolve — either missing leaves Coord nil
 				// and the maintenance hold disabled.
 				var coord *nodecoord.Coord
+				var cs kubernetes.Interface
 				if w.NodeName != "" {
-					if cs, err := w.csOnce(); err == nil {
+					if c, err := w.csOnce(); err == nil {
+						cs = c
 						coord = w.coordOnce(cs)
 					}
 				}
-				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord},
+				return std(w, nethealth.EnvDeps{Deps: w.Deps, Coord: coord, Client: cs},
 					nethealth.ConfigFromEnv, nethealth.New)
 			},
 		},

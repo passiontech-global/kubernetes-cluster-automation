@@ -14,11 +14,15 @@
 package hostmetrics
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
@@ -26,7 +30,10 @@ import (
 // hostWriteRetryInterval bounds how often ONE write target may be
 // attempted — a failed or immediately-reverted write must not turn
 // the 30s latch tick into a sysctl write storm.
-const hostWriteRetryInterval = 5 * time.Minute
+const (
+	hostWriteRetryInterval   = 5 * time.Minute
+	proactiveCompactCooldown = 15 * time.Minute
+)
 
 // writeState carries the per-Collector write bookkeeping — the
 // CooldownSet's own RWMutex serializes the check-and-stamp pair
@@ -42,8 +49,12 @@ type writeState struct {
 // attemptHostWrite writes content to path unless the cooldown for
 // that path is still hot. Returns true when a write was attempted.
 func (c *Collector) attemptHostWrite(path string, content string) bool {
+	return c.attemptHostWriteCooldown(path, content, hostWriteRetryInterval)
+}
+
+func (c *Collector) attemptHostWriteCooldown(path, content string, cooldown time.Duration) bool {
 	now := c.cfg.Clock.Now()
-	if c.wr.tried.CooledDown(path, hostWriteRetryInterval, now) {
+	if c.wr.tried.CooledDown(path, cooldown, now) {
 		return false
 	}
 	// Stamp BEFORE the write — unlike heal's successful-action-only
@@ -62,8 +73,47 @@ func (c *Collector) attemptHostWrite(path string, content string) bool {
 // scrape path. The gauges keep reporting read-only truth in Collect;
 // this pass is what actually mutates the host.
 func (c *Collector) reconcileHostWrites() {
+	c.reconcileHostWritesCtx(context.Background())
+}
+
+func (c *Collector) reconcileHostWritesCtx(ctx context.Context) {
 	c.maybeRestoreClocksource()
 	c.maybeBumpAIOMax()
+	c.maybeProactiveCompactMemory(ctx)
+}
+
+func (c *Collector) holdLocalAction(ctx context.Context) bool {
+	return c.cfg.Coord != nil && c.cfg.Coord.HoldLocalAction(ctx)
+}
+
+// maybeProactiveCompactMemory triggers /proc/sys/vm/compact_memory=1 when
+// /proc/buddyinfo reports a Normal zone with 0 free blocks at order >= 4
+// while MemAvailable > 15%, proactively defragmenting memory before
+// KernelPageAllocFailure fires. Respects HoldLocalAction and a 15m cooldown.
+func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
+	if !c.cfg.ProactiveMemoryCompact {
+		return
+	}
+	if _, err := os.Stat(c.cfg.CompactMemoryFile); err != nil {
+		return
+	}
+	if c.holdLocalAction(ctx) {
+		c.state.SuspectLog("proactive-memory-compact-hold",
+			"suspect: proactive vm.compact_memory held during cluster maintenance",
+			time.Hour)
+		return
+	}
+	needed, detail := kernelfail.NeedsProactiveCompaction(c.cfg.BuddyinfoFile, c.cfg.MeminfoFile)
+	if !needed {
+		return
+	}
+	if c.attemptHostWriteCooldown(c.cfg.CompactMemoryFile, "1", proactiveCompactCooldown) {
+		msg := fmt.Sprintf("%sproactive-memory-compact triggered vm.compact_memory=1 (%s)",
+			latchdefs.ActionPrefix, detail)
+		c.state.AppendLog(msg)
+		logger().Warn("hostmetrics: proactive memory compaction triggered",
+			"path", c.cfg.CompactMemoryFile, "detail", detail)
+	}
 }
 
 // maybeRestoreClocksource writes "kvm-clock" back when the active

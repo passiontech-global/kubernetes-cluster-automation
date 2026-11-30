@@ -124,5 +124,13 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		THPDefrag:       c.cfg.THPDefrag,
 		VarsDir:         c.cfg.VarsDir,
 		NodeName:        c.cfg.NodeName,
+		// Wave-9 #16A: CPU thermal throttling / frequency-pinning guard.
+		SysCPUDir:                c.cfg.SysCPUDir,
+		CPUThermalThrottleWindow: c.cfg.CPUThermalThrottleWindow,
+		CPUThermalFreqMinRatio:   c.cfg.CPUThermalFreqMinRatio,
+		// Wave-9 #16B: NetstackDropPressure latch from netstat TcpExt.
+		NetstatFile:              c.cfg.NetstatFile,
+		NetstackListenDropsSurge: c.cfg.NetstackListenDropsSurge,
+		NetstackSynRetransSurge:  c.cfg.NetstackSynRetransSurge,
 	}
 }

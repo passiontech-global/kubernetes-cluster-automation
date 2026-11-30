@@ -7,6 +7,7 @@ package ctr
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,14 +16,25 @@ import (
 )
 
 const (
-	contentPruneInterval = 6 * time.Hour // content-store prune budget
+	contentPruneInterval  = 6 * time.Hour    // content-store prune budget
+	stalledIngestTimeout  = 15 * time.Minute // unchanged ingest size duration -> stalled pull
+	stalledIngestCooldown = 15 * time.Minute // rate limit for stalled-ingest unwedge passes
+	stalledIngestBudget   = "last-ingest-stalled-unwedge"
+	ingestSizeWalkCap     = 4096 // bound per-dir walk on pathological trees
 )
 
+type ingestProgress struct {
+	size           int64
+	unchangedSince time.Time
+}
+
 // IngestGCCheck is the A3 stale-ingest reaper as a Check; it owns
-// the 6h rescan stamp (ex-Hygiene.lastIngestScan).
+// the 6h rescan stamp (ex-Hygiene.lastIngestScan) and tracks active
+// ingest sizes to unwedge stalled image pulls.
 type IngestGCCheck struct {
-	d        *wdeps.Deps
-	lastScan time.Time
+	d           *wdeps.Deps
+	lastScan    time.Time
+	ingestSizes map[string]ingestProgress
 }
 
 // Name returns the check label / WD_SIG key.
@@ -33,15 +45,14 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckIngestGC) {
 		return
 	}
+	now := c.d.Cfg.Seams.Host.Clock.Now()
 	diskHigh := false
-	if used, ok := c.d.DiskUsageRatio(c.d.Cfg.K0sDataDir); ok {
+	// Use DiskMaxUsageRatio (bytes OR inodes) so inode exhaustion triggers
+	// ingest/content GC just like ctr_image_gc.go.
+	if used, ok := c.d.DiskMaxUsageRatio(c.d.Cfg.K0sDataDir); ok {
 		diskHigh = used > c.d.Cfg.Disk.HighWatermark
 	}
-	due := c.d.Cfg.Seams.Host.Clock.Now().Sub(c.lastScan) >= c.d.Cfg.Ctr.IngestScanInterval
-	if !diskHigh && !due {
-		c.d.CycleResult(wdeps.CheckIngestGC, "ok")
-		return
-	}
+	due := now.Sub(c.lastScan) >= c.d.Cfg.Ctr.IngestScanInterval
 	// above the high watermark the content store itself may be
 	// the hog — run the store-wide prune on its own 6h budget IN
 	// ADDITION to the stale-ingest sweep below. Below the
@@ -52,9 +63,12 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	entries, err := os.ReadDir(c.d.Cfg.Ctr.IngestDir)
 	if err != nil {
 		if os.IsNotExist(err) {
+			c.ingestSizes = nil
 			// Absent dir = nothing to scan — stamp like a clean
 			// walk so the 6h cadence still applies.
-			c.lastScan = c.d.Cfg.Seams.Host.Clock.Now()
+			if diskHigh || due {
+				c.lastScan = now
+			}
 			c.d.CycleResult(wdeps.CheckIngestGC, "ok")
 			return
 		}
@@ -67,34 +81,52 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckIngestGC, "abort")
 		return
 	}
-	c.lastScan = c.d.Cfg.Seams.Host.Clock.Now()
-	now := c.d.Cfg.Seams.Host.Clock.Now()
+	if diskHigh || due {
+		c.lastScan = now
+	}
+
+	nextSizes := make(map[string]ingestProgress, len(entries))
 	n := 0
-	for _, e := range entries {
-		if !e.IsDir() {
+	stalledCleaned := false
+	stalledCooldownOK := c.d.State.RateOK(stalledIngestBudget, stalledIngestCooldown)
+
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		ref := ent.Name()
+		d := filepath.Join(c.d.Cfg.Ctr.IngestDir, ref)
+		size := ingestDirBytes(d)
+		prog, seen := c.ingestSizes[ref]
+		if !seen || prog.size != size {
+			prog = ingestProgress{size: size, unchangedSince: now}
+		}
+		nextSizes[ref] = prog
+
+		fi, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		age := now.Sub(fi.ModTime())
+		staleByAge := (diskHigh || due) && age >= c.d.Cfg.Ctr.IngestMaxAge
+		stalledBySize := !staleByAge && now.Sub(prog.unchangedSince) >= stalledIngestTimeout
+		if !staleByAge && !stalledBySize {
+			continue
+		}
+		if stalledBySize && !stalledCooldownOK {
 			continue
 		}
 		if n >= c.d.Cfg.Ctr.MaxTaskClean {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: ctr-ingest-gc still pending cap=%d", c.d.Cfg.Ctr.MaxTaskClean))
-			break
-		}
-		fi, err := e.Info()
-		if err != nil {
-			continue
-		}
-		age := now.Sub(fi.ModTime())
-		if age < c.d.Cfg.Ctr.IngestMaxAge {
 			continue
 		}
 		if c.d.HoldLocalAction(ctx) {
 			c.d.State.SuspectLog("ctr-ingest-gc-hold",
 				"suspect: ctr-ingest-gc held — cluster maintenance in progress",
 				time.Hour)
-			break
+			continue
 		}
-		ref := e.Name()
-		d := filepath.Join(c.d.Cfg.Ctr.IngestDir, ref)
 		if rerr := c.d.Cfg.Seams.Ctr.RmIngest(ctx, ref); rerr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: ctr content ingest rm %s failed: %v — removing dir directly", ref, rerr))
@@ -106,14 +138,45 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				continue
 			}
 		}
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: ctr-ingest-gc removed stale ingest %s (age=%.1fh disk_high=%v)",
-			ref, age.Hours(), diskHigh))
+		delete(nextSizes, ref)
 		n++
 		c.d.CtrIngestsCleaned.Inc()
-		c.d.Actions.WithLabelValues(wdeps.CheckIngestGC, "ingest_rm").Inc()
+		if stalledBySize {
+			stalledCleaned = true
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: ctr-ingest-gc unwedged stalled ingest %s (size=%d unchanged=%.0fm)",
+				ref, size, now.Sub(prog.unchangedSince).Minutes()))
+			c.d.Actions.WithLabelValues(wdeps.CheckIngestGC, "ingest_stalled_rm").Inc()
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: ctr-ingest-gc removed stale ingest %s (age=%.1fh disk_high=%v)",
+				ref, age.Hours(), diskHigh))
+			c.d.Actions.WithLabelValues(wdeps.CheckIngestGC, "ingest_rm").Inc()
+		}
+	}
+	c.ingestSizes = nextSizes
+	if stalledCleaned {
+		c.d.State.RateTrySpend(stalledIngestBudget, stalledIngestCooldown)
 	}
 	c.d.CycleResult(wdeps.CheckIngestGC, "ok")
+}
+
+func ingestDirBytes(dir string) int64 {
+	var total int64
+	visited := 0
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		visited++
+		if visited > ingestSizeWalkCap {
+			return fs.SkipAll
+		}
+		if err == nil && !d.IsDir() {
+			if fi, ferr := d.Info(); ferr == nil {
+				total += fi.Size()
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 // maybePruneContentStore runs `k0s ctr -n k8s.io content prune` —

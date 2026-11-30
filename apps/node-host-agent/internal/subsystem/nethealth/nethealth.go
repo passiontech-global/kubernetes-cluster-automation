@@ -109,6 +109,11 @@ type NetHealth struct {
 	ctInsertPrev uint64
 	ctInsertSeen bool
 
+	// Wave-9 #1B: dead-pod UDP conntrack DNAT consecutive-cycle streaks
+	// and remembered pod IPs (for pods already deleted from apiserver).
+	deadPodDNATStreak map[string]int
+	knownPodIPs       map[string]time.Time
+
 	// neb is the nebula subpackage's deps bundle (see
 	// nebula_bridge.go) — the nebula checks' counters and prober
 	// state live on it, per-instance like the rest of NetHealth.

@@ -110,7 +110,7 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	// bump) — scrape-independent by design: Collect only READS, this
 	// 30s tick owns every host mutation (mutex + per-target
 	// cooldown inside reconcileHostWrites).
-	c.reconcileHostWrites()
+	c.reconcileHostWritesCtx(ctx)
 	// checkKernelDmesg/updatePidFDPressure/checkClockSkew + fs-readonly + cpu-steal-guard: the kernel
 	// deep-failure block — the kmsg drain (evidence markers
 	// kmsg-fs-error, kmsg-conntrack-drops, kmsg-host-oom-* the
@@ -160,6 +160,9 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		// Wave-5 latches — K5 readiness drift and K10 KMSv2 unhealthy.
 		latchdefs.LatchK8s135ReadinessDrift,
 		latchdefs.LatchKMSv2Unhealthy,
+		// Wave-9 latches — thermal throttling and netstack drop pressure.
+		latchdefs.LatchCPUThermalThrottled,
+		latchdefs.LatchNetstackDropPressure,
 	} {
 		p := c.state.Path(name)
 		if fi, err := os.Stat(p); err == nil {

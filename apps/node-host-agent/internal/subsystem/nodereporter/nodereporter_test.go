@@ -265,6 +265,9 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.CgroupMemoryHighThrottle: {"CgroupMemoryHighNormal", "no pod cgroup silently throttling on memory.high without OOMKill"},
 		// wave-8 self-healing latch→condition surface.
 		nodecond.CondCSIStaleGlobalMount: {"CSIGlobalMountsHealthy", "all mounted CSI globalmounts referenced by active pods or containerd tasks"},
+		// wave-9 self-healing latch→condition surface.
+		nodecond.CPUThermalThrottled:  {"CPUThermalNormal", "CPU frequency and thermal throttling within normal bounds"},
+		nodecond.NetstackDropPressure: {"NetstackDropsNormal", "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

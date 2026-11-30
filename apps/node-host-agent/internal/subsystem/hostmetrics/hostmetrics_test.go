@@ -235,8 +235,9 @@ func TestDescribe(t *testing.T) {
 	//   TCPTimeWaitOverflow — the sockstat/netstat rows).
 	// + 1 sock_diag per-state census desc (netlinkx TCPStates).
 	// + 1 K5 K8s 1.35+ readiness drift desc.
-	if got := len(ch); got != 82 {
-		t.Fatalf("Describe emitted %d descs want 82", got)
+	// + 3 Wave-9 #16A thermal throttling/freq ratio descs.
+	if got := len(ch); got != 85 {
+		t.Fatalf("Describe emitted %d descs want 85", got)
 	}
 }
 

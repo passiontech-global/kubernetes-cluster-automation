@@ -284,3 +284,109 @@ func TestCtrIngestGCHoldLocalAction(t *testing.T) {
 		t.Fatalf("stale ingest dir removed despite HoldLocalAction: %v", err)
 	}
 }
+
+func TestCtrIngestGCInodeTriggeredWatermark(t *testing.T) {
+	e := fixture(t)
+	// Bytes are low (20% used), but inodes are high (90% used > 85% high watermark).
+	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 1000
+		st.Bavail = 800
+		st.Files = 1000
+		st.Ffree = 100
+		return nil
+	}
+	stale := staleIngestDir(t, e, "ingest-inode-stale", 4*time.Hour)
+	e.H.Cycle(context.Background())
+
+	if !e.SDRan("content prune") {
+		t.Fatalf("content prune did not trigger on inode watermark, sdcmds=%v", e.SDCmds)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("stale ingest dir not removed on inode watermark")
+	}
+}
+
+func TestCtrIngestGCStalledActivePullUnwedge(t *testing.T) {
+	t.Run("growing pull resets stall timer; unchanged >=15m unwedges with cap/cooldown/HoldLocalAction", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.10 // below disk watermark — stalled pull unwedge still tracks every cycle
+		e.H.Cfg.Ctr.MaxTaskClean = 1
+
+		held := false
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				if held {
+					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+				}
+				return map[string]string{}, nil
+			},
+		}
+
+		activeDir := filepath.Join(e.IngestDir, "ingest-active")
+		stalled1 := filepath.Join(e.IngestDir, "ingest-stalled-1")
+		stalled2 := filepath.Join(e.IngestDir, "ingest-stalled-2")
+		wdepstest.WriteFile(t, filepath.Join(activeDir, "data"), "part1")
+		wdepstest.WriteFile(t, filepath.Join(stalled1, "data"), "stuck1")
+		wdepstest.WriteFile(t, filepath.Join(stalled2, "data"), "stuck2")
+
+		// Cycle 1 (t=0): seeds sizes for all 3.
+		e.H.Cycle(context.Background())
+
+		// Advance 10m; activeDir grows, stalled1/2 unchanged (< 15m).
+		e.Now = e.Now.Add(10 * time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(activeDir, "data"), "part1+part2")
+		e.H.Cycle(context.Background())
+		for _, p := range []string{activeDir, stalled1, stalled2} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("dir %s removed before 15m stall timeout: %v", p, err)
+			}
+		}
+
+		// Advance 6m (stalled1/2 unchanged for 16m >= 15m; activeDir unchanged for 6m).
+		// HoldLocalAction is active -> nothing removed and cooldown NOT burned.
+		held = true
+		e.Now = e.Now.Add(6 * time.Minute)
+		e.H.Cycle(context.Background())
+		for _, p := range []string{activeDir, stalled1, stalled2} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("dir %s removed under HoldLocalAction: %v", p, err)
+			}
+		}
+
+		// Clear maintenance hold -> Cycle unwedges stalled1 (cap=1), preserves stalled2 and activeDir.
+		held = false
+		e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(stalled1); !os.IsNotExist(err) {
+			t.Fatal("stalled1 not unwedged after HoldLocalAction cleared")
+		}
+		if _, err := os.Stat(stalled2); err != nil {
+			t.Fatalf("stalled2 removed over MaxTaskClean=1 cap: %v", err)
+		}
+		if _, err := os.Stat(activeDir); err != nil {
+			t.Fatalf("growing activeDir falsely removed (only ~7m unchanged): %v", err)
+		}
+		if !strings.Contains(e.LogLines(t), "ACTION: ctr-ingest-gc unwedged stalled ingest ingest-stalled-1") {
+			t.Fatalf("missing unwedge ACTION log:\n%s", e.LogLines(t))
+		}
+
+		// Next cycle inside 15m cooldown must NOT unwedge stalled2 yet; keep activeDir growing.
+		e.Now = e.Now.Add(5 * time.Minute)
+		wdepstest.WriteFile(t, filepath.Join(activeDir, "data"), "part1+part2+part3")
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(stalled2); err != nil {
+			t.Fatalf("stalled2 unwedged inside 15m cooldown: %v", err)
+		}
+
+		// Past 15m cooldown -> unwedges stalled2 while activeDir remains protected.
+		e.Now = e.Now.Add(11 * time.Minute)
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(stalled2); !os.IsNotExist(err) {
+			t.Fatal("stalled2 not unwedged after 15m cooldown")
+		}
+		if _, err := os.Stat(activeDir); err != nil {
+			t.Fatalf("activeDir removed after recent growth: %v", err)
+		}
+	})
+}

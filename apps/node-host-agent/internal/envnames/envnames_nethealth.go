@@ -3,12 +3,14 @@
 package envnames
 
 const (
-	EnvNethealthInterval     = "NODE_HOST_AGENT_NETHEALTH_INTERVAL"
-	EnvNethealthMinRestart   = "NODE_HOST_AGENT_NETHEALTH_MIN_RESTART"
-	EnvNethealthConsecNeeded = "NODE_HOST_AGENT_NETHEALTH_CONSEC_NEEDED"
-	EnvHostsFile             = "NODE_HOST_AGENT_HOSTS_FILE"
-	EnvUptimeFile            = "NODE_HOST_AGENT_UPTIME_FILE"
-	EnvProcNetUDP            = "NODE_HOST_AGENT_PROC_NET_UDP"
-	EnvProcNetUDP6           = "NODE_HOST_AGENT_PROC_NET_UDP6"
-	EnvNebulaDirectTCPPorts  = "NODE_HOST_AGENT_NEBULA_DIRECT_TCP_PORTS"
+	EnvNethealthInterval        = "NODE_HOST_AGENT_NETHEALTH_INTERVAL"
+	EnvNethealthMinRestart      = "NODE_HOST_AGENT_NETHEALTH_MIN_RESTART"
+	EnvNethealthConsecNeeded    = "NODE_HOST_AGENT_NETHEALTH_CONSEC_NEEDED"
+	EnvHostsFile                = "NODE_HOST_AGENT_HOSTS_FILE"
+	EnvUptimeFile               = "NODE_HOST_AGENT_UPTIME_FILE"
+	EnvProcNetUDP               = "NODE_HOST_AGENT_PROC_NET_UDP"
+	EnvProcNetUDP6              = "NODE_HOST_AGENT_PROC_NET_UDP6"
+	EnvNebulaDirectTCPPorts     = "NODE_HOST_AGENT_NEBULA_DIRECT_TCP_PORTS"
+	EnvConntrackDeadPodUDPFlush = "NODE_HOST_AGENT_CONNTRACK_DEAD_POD_UDP_FLUSH"
+	EnvConntrackPodCIDRs        = "NODE_HOST_AGENT_CONNTRACK_POD_CIDRS"
 )

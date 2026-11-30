@@ -378,6 +378,16 @@ var domainTable = []domainEntry{
 			{descK8s135ReadinessDrift, "node_host_agent_k8s135_readiness_drift",
 				"Kubernetes 1.35+ upgrade readiness drift finding (1 = drift)."},
 		}},
+	{name: "thermal",
+		emit: (*Collector).collectThermal,
+		families: []descMeta{
+			{descCPUAvgFreqRatio, "node_host_agent_cpu_freq_ratio",
+				"Average scaling_cur_freq / cpuinfo_max_freq across online CPUs."},
+			{descCPUMinFreqRatio, "node_host_agent_cpu_min_freq_ratio",
+				"Minimum scaling_cur_freq / cpuinfo_max_freq across online CPUs."},
+			{descCPUThermalThrottleEvents, "node_host_agent_cpu_thermal_throttle_events_total",
+				"Sum of sysfs thermal_throttle/*_throttle_count across CPUs."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

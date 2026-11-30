@@ -1060,6 +1060,16 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.CondCSIStaleGlobalMount,
 			defaultReason: "CSIGlobalMountsHealthy",
 		},
+		{
+			latch:         latchdefs.LatchCPUThermalThrottled,
+			condType:      nodecond.CPUThermalThrottled,
+			defaultReason: "CPUThermalNormal",
+		},
+		{
+			latch:         latchdefs.LatchNetstackDropPressure,
+			condType:      nodecond.NetstackDropPressure,
+			defaultReason: "NetstackDropsNormal",
+		},
 	}
 
 	for _, tc := range cases {
