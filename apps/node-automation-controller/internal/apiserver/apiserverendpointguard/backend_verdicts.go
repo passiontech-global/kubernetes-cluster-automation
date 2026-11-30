@@ -61,6 +61,7 @@ func foldStreaks(log logr.Logger, st *backendProbeState, res apiProbeResult,
 		o.wedged = st.errStreak >= endpointGuardErrCycles
 		st.frozenStreak, st.okStreak = 0, 0
 		st.haveLast = false
+		st.lastKIDs = ""
 		log.Error(res.err, "backend probe failed — wedge signal", "ip", st.ip)
 		metrics.ObserveAPIBackend(st.ip, -1, quarantined)
 		return o
@@ -109,7 +110,7 @@ func foldStreaks(log logr.Logger, st *backendProbeState, res apiProbeResult,
 func jwksCensus(log logr.Logger, allIPs []string, backends map[string]*backendProbeState) {
 	kidVotes := map[string]int{}
 	for _, ip := range allIPs {
-		if st := backends[ip]; st != nil && st.lastKIDs != "" {
+		if st := backends[ip]; st != nil && st.errStreak == 0 && st.lastKIDs != "" {
 			kidVotes[st.lastKIDs]++
 		}
 	}

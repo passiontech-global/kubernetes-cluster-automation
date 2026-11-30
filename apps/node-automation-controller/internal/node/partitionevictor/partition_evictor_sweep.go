@@ -324,7 +324,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// other tolerated sub-failure; a deny (held mutex or spent
 	// budget) ends the pass — the verdict cannot un-hold and the
 	// budget cannot refill inside one sweep.
-	gateChecked, gateProceed, gateUnverifiable := false, false, false
+	gateChecked, gateProceed, gateUnverifiable, gateConsumed := false, false, false, false
 	evicted := 0
 	// delivered/errN account the sweep grant's outcome — a pass
 	// that delivered nothing and saw no actuation error refunds
@@ -386,6 +386,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 					gateProceed, gateUnverifiable = heal.Gate(ctx, s.log,
 						s.e.verdict, s.e.cs, s.e.dyn,
 						"partition-evictor", s.now)
+					gateConsumed = gateProceed
 				} else {
 					gateProceed = true // nil dyn — gate skipped, proceed
 				}
@@ -499,7 +500,7 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 	// delivery keeps the grant; an API error keeps it too — an
 	// attempted actuation that failed is the documented "spent
 	// token" case.
-	if gateProceed && deliveredN == 0 && errN == 0 {
+	if gateConsumed && deliveredN == 0 && errN == 0 {
 		heal.RefundGrant(s.now)
 	}
 	s.log.Info("sweep done", "evicted", evicted, "flaggedNodes", len(s.flagged))

@@ -163,14 +163,12 @@ func TestGatewayServiceDownscaledVerdict(t *testing.T) {
 	zero, one := int32(0), int32(1)
 	asleep := routeWorkload{
 		templateLabels: map[string]string{"app": "web"},
-		annotations:    map[string]string{"downscaler/uptime": "08:00-20:00"},
 		replicas:       &zero}
 	awake := routeWorkload{
 		templateLabels: map[string]string{"app": "web"},
 		replicas:       &one}
 	otherAsleep := routeWorkload{
 		templateLabels: map[string]string{"app": "other"},
-		annotations:    map[string]string{"downscaler/uptime": "08:00-20:00"},
 		replicas:       &zero}
 	// GitOps-parked backends carry an explicit spec.replicas=0 but
 	// no downscaler annotation — still an intentional zero.

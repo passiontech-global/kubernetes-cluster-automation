@@ -141,12 +141,11 @@ func (c *Client) InstantQuery(ctx context.Context, endpoint, query string) ([]Sa
 		return nil, fmt.Errorf("build prometheus query: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := httpClient.Do(req)
+	resp, err := httpClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return nil, fmt.Errorf("prometheus query: %w",
 			&TransportError{err: err})
 	}
-	defer func() { _ = resp.Body.Close() }()
 	defer httpx.DrainAndClose(resp.Body, drainOnClose)
 	body, truncated, err := httpx.ReadBounded(resp.Body, maxResponseBytes)
 	if err != nil {

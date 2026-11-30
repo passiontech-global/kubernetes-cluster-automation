@@ -189,7 +189,7 @@ func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 	healed := map[string]bool{}
 	for i := range dsList {
 		ds := &dsList[i]
-		if !dsRolloutWedged(ds, now) {
+		if !dsRolloutWedged(ds) {
 			continue
 		}
 		key := ds.Namespace + "/" + ds.Name
@@ -216,7 +216,7 @@ func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 // dsRolloutWedged reports the budget-pinned signature: a RollingUpdate
 // DaemonSet with updated pods still short of desired AND the
 // unavailable count at or above the effective maxUnavailable budget.
-func dsRolloutWedged(ds *appsv1.DaemonSet, now time.Time) bool {
+func dsRolloutWedged(ds *appsv1.DaemonSet) bool {
 	if ds.Spec.UpdateStrategy.Type != appsv1.RollingUpdateDaemonSetStrategyType {
 		return false
 	}

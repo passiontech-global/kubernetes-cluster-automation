@@ -29,13 +29,11 @@ type routeBackendRef struct {
 	crossNS  bool
 }
 
-// routeWorkloads is one Deployment/StatefulSet's downscaler verdict
+// routeWorkload is one Deployment/StatefulSet/Rollout's downscaler verdict
 // inputs: the pod-template labels a service selector matches against
-// and the object annotations + replica count IsIntentionallyDownscaled
-// reads.
+// and the replica count IsIntentionallyDownscaled reads.
 type routeWorkload struct {
 	templateLabels map[string]string
-	annotations    map[string]string
 	replicas       *int32
 }
 

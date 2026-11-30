@@ -31,12 +31,14 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -89,7 +91,7 @@ var (
 	obsVMAgentQueueEvictionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "node_automation_vmagent_queue_evictions_total",
 		Help: "vmagent pods evicted via policy/v1 Eviction due to sustained vm_persistentqueue_bytes_pending while vmsingle/vmauth is healthy.",
-	}, []string{"namespace", "pod"})
+	}, []string{"namespace", "workload"})
 )
 
 func init() {
@@ -186,7 +188,11 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			if !proceed {
 				continue
 			}
-			if heal.CheckDryRun(ctx, p.CS, nil, "forget-ring-peer") {
+			var targetObj metav1.Object
+			if svc, serr := p.Service(ctx, ep.namespace, ep.svcName); serr == nil && svc != nil {
+				targetObj = svc
+			}
+			if heal.CheckDryRunAt(ctx, p.CS, targetObj, "forget-ring-peer", now) {
 				heal.RefundGrant(now)
 				continue
 			}
@@ -238,11 +244,11 @@ func (p *observabilityPipelineCheck) fetchRingPeers(ctx context.Context, ringURL
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/html")
-	resp, err := p.httpClientOrDefault().Do(req)
+	resp, err := p.httpClientOrDefault().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer httpx.DrainAndClose(resp.Body, 4096)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("GET %s returned HTTP %d", ringURL, resp.StatusCode)
 	}
@@ -262,12 +268,11 @@ func (p *observabilityPipelineCheck) forgetRingPeer(ctx context.Context, ringURL
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := p.httpClientOrDefault().Do(req)
+	resp, err := p.httpClientOrDefault().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	defer httpx.DrainAndClose(resp.Body, 4096)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("POST %s forget=%s returned HTTP %d", ringURL, peerID, resp.StatusCode)
 	}
@@ -454,7 +459,7 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 			continue
 		}
 		if evicted {
-			obsVMAgentQueueEvictionsTotal.WithLabelValues(pod.Namespace, pod.Name).Inc()
+			obsVMAgentQueueEvictionsTotal.WithLabelValues(pod.Namespace, vmAgentWorkloadName(pod)).Inc()
 			_ = kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
 				Name:      kube.TruncatedEventName("vmagent-queue-evict."+pod.Name, key, now),
 				Namespace: pod.Namespace,
@@ -510,4 +515,19 @@ func findVMAgentPod(pods []corev1.Pod, ns, podName string) *corev1.Pod {
 		}
 	}
 	return nil
+}
+
+func vmAgentWorkloadName(pod *corev1.Pod) string {
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
+		if ref.Kind == "ReplicaSet" {
+			if i := strings.LastIndex(ref.Name, "-"); i > 0 {
+				return ref.Name[:i]
+			}
+		}
+		return ref.Name
+	}
+	if app := pod.Labels["app.kubernetes.io/name"]; app != "" {
+		return app
+	}
+	return "vmagent"
 }

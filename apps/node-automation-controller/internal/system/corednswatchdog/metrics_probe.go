@@ -67,15 +67,14 @@ func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bo
 			continue
 		}
 		// Exposition format is name[{labels}] value [timestamp] —
-		// the value is ALWAYS the second field. Reading the last
-		// field mistook an OpenMetrics scrape timestamp for the
-		// count (a zero timestamp looked like zero panics; a real
-		// one looked like billions) and flipped eviction decisions.
-		f := strings.Fields(line)
-		if len(f) < 2 {
+		// strip the optional {...} label block (respecting quoted
+		// spaces/braces) before splitting fields so whitespace inside
+		// a label value never breaks value parsing.
+		valStr, ok := parsePromCounterValue(rest)
+		if !ok {
 			continue
 		}
-		v, err := strconv.ParseFloat(f[1], 64)
+		v, err := strconv.ParseFloat(valStr, 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			continue // NaN/Inf are not counts — never sum them
 		}
@@ -96,4 +95,47 @@ func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bo
 		return 0, false
 	}
 	return sum, true
+}
+
+func parsePromCounterValue(afterName string) (string, bool) {
+	afterLabels := afterName
+	if strings.HasPrefix(afterName, "{") {
+		inQuote := false
+		escaped := false
+		end := -1
+		for i := 1; i < len(afterName); i++ {
+			ch := afterName[i]
+			if inQuote {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					inQuote = false
+				}
+				continue
+			}
+			if ch == '"' {
+				inQuote = true
+				continue
+			}
+			if ch == '}' {
+				end = i
+				break
+			}
+		}
+		if end < 0 {
+			return "", false
+		}
+		afterLabels = afterName[end+1:]
+	}
+	fields := strings.Fields(afterLabels)
+	if len(fields) == 0 {
+		return "", false
+	}
+	return fields[0], true
 }

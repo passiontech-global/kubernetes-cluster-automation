@@ -19,6 +19,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -222,6 +223,13 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
 		switch {
 		case err != nil:
+			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				kube.ReleaseWorkloadDisruption(ctx, pod)
+				heal.RefundTarget(CheckNamePodResizeWedgeGuard, targetKey, now)
+				heal.RefundGrant(now)
+				log.V(1).Info("DEFER: pod-resize eviction refused by apiserver", "pod", podKey, "error", err)
+				continue
+			}
 			attempted++
 			metrics.IncError(c.Name)
 			log.Error(err, "pod-resize eviction failed", "pod", podKey)

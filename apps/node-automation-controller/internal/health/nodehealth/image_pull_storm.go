@@ -120,6 +120,7 @@ func init() {
 func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
+	p.recoveryHeals.PruneExpired(now, imagePullRecoveryCooldown)
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}

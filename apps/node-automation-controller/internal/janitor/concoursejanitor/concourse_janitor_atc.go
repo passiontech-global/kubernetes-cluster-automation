@@ -82,11 +82,10 @@ func (c *atcClient) login(ctx context.Context, user, pass string) error {
 	// every fly binary in the world (fly/commands/login.go).
 	req.SetBasicAuth("fly", "Zmx5")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.hc.Do(req)
+	resp, err := c.hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
 	defer httpx.DrainAndClose(resp.Body, 64<<10)
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("atc token: status %s", resp.Status)
@@ -216,11 +215,10 @@ func (c *atcClient) atcDo(ctx context.Context, method, endpoint string, body []b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.hc.Do(req)
+	resp, err := c.hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = resp.Body.Close() }()
 	defer httpx.DrainAndClose(resp.Body, 64<<10)
 	if resp.StatusCode/100 != 2 {
 		return resp.StatusCode, fmt.Errorf("atc %s %s: status %s", method, endpoint, resp.Status)

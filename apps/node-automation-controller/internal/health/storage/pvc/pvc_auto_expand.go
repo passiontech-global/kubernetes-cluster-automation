@@ -157,15 +157,8 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		inodeBreaches = parsePVCAutoExpandBreaches(inodeSamples, pvcInodeMinFreeRatio)
 	}
 
-	// Reset runaway tracking for PVCs that recovered above both thresholds past the window.
-	for k, rec := range c.expandHistory {
-		_, lowBytes := bytesBreaches[k]
-		_, lowInodes := inodeBreaches[k]
-		if !lowBytes && !lowInodes && !rec.paused &&
-			now.Sub(rec.windowStart) >= pvcAutoExpandRunawayWindow {
-			delete(c.expandHistory, k)
-		}
-	}
+	// Reset runaway tracking for recovered/absent/expired PVCs (including paused ones).
+	c.pruneExpandHistory(ctx, now, bytesBreaches, inodeBreaches)
 
 	var bytesRep, inodeRep, summaryRep probefw.SweepReport
 	if bytesErr == nil && len(bytesBreaches) == 0 {
@@ -535,6 +528,42 @@ func (c *pvcAutoExpandCheck) loadStorageClasses(ctx context.Context, log logr.Lo
 		}
 	}
 	return scMap, defaultSC, true
+}
+
+const pvcAutoExpandHistoryMaxAge = 7 * 24 * time.Hour
+
+func (c *pvcAutoExpandCheck) pruneExpandHistory(
+	ctx context.Context,
+	now time.Time,
+	bytesBreaches map[string]pvcAutoExpandBreach,
+	inodeBreaches map[string]pvcAutoExpandBreach,
+) {
+	for k, rec := range c.expandHistory {
+		_, lowBytes := bytesBreaches[k]
+		_, lowInodes := inodeBreaches[k]
+		if !lowBytes && !lowInodes {
+			if (!rec.paused && now.Sub(rec.windowStart) >= pvcAutoExpandRunawayWindow) ||
+				now.Sub(rec.windowStart) >= pvcAutoExpandHistoryMaxAge {
+				delete(c.expandHistory, k)
+			}
+		}
+	}
+	if len(c.expandHistory) == 0 {
+		return
+	}
+	pvcs, err := c.AllPVCs(ctx)
+	if err != nil {
+		return
+	}
+	live := make(map[string]bool, len(pvcs))
+	for i := range pvcs {
+		live[pvcs[i].Namespace+"/"+pvcs[i].Name] = true
+	}
+	for k := range c.expandHistory {
+		if !live[k] {
+			delete(c.expandHistory, k)
+		}
+	}
 }
 
 func (c *pvcAutoExpandCheck) isRunawayPaused(key string, now time.Time) bool {

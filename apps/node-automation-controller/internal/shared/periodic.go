@@ -226,8 +226,10 @@ func (p *Periodic) Start(ctx context.Context) error {
 	// times the interval walks each module's phase independently
 	// so the herd never re-forms.
 	for {
-		jitter := time.Duration(rand.Int64N(int64(p.Interval)/10)) -
-			p.Interval/20
+		var jitter time.Duration
+		if spread := int64(p.Interval) / 10; spread > 0 {
+			jitter = time.Duration(rand.Int64N(spread)) - p.Interval/20
+		}
 		wait := p.Interval + jitter
 		if wait < time.Second {
 			wait = time.Second
@@ -389,6 +391,10 @@ func RequeueAfter(d time.Duration) time.Duration {
 		// cadence has no jitter to add anyway.
 		return d
 	}
-	jitter := time.Duration(rand.Int64N(int64(d)/5)) - d/10
+	spread := int64(d) / 5
+	if spread <= 0 {
+		return d
+	}
+	jitter := time.Duration(rand.Int64N(spread)) - d/10
 	return d + jitter
 }

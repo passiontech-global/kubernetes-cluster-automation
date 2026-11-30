@@ -167,7 +167,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 
 		// Sweep 2 at t0+16m: sustained >15m with healthy vmsingle -> evicts pod.
 		probetest.FreezeNow(p.Deps, now.Add(16*time.Minute))
-		before := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent-0"))
+		before := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent"))
 		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 		if res.Pass {
 			t.Fatal("sustained vm_persistentqueue_bytes_pending must fail check")
@@ -175,7 +175,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 		if evicted.Load() != 1 {
 			t.Fatalf("expected 1 eviction after 16m, got %d", evicted.Load())
 		}
-		if after := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent-0")); after != before+1 {
+		if after := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent")); after != before+1 {
 			t.Fatalf("obsVMAgentQueueEvictionsTotal = %v, want %v", after, before+1)
 		}
 
@@ -186,5 +186,56 @@ func TestObservabilityRingHealer(t *testing.T) {
 			t.Fatalf("expected 1 total eviction inside 1h cooldown, got %d", evicted.Load())
 		}
 		_ = heal.ModuleFromContext(ctx)
+	})
+
+	t.Run("self-heal=disabled on ring Service suppresses POST /ring and emits Service Event", func(t *testing.T) {
+		var forgotten atomic.Int32
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		ringSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				forgotten.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"shards":[{"id":"loki-stale-0","state":"UNHEALTHY","address":"10.0.0.10:9095","timestamp":%q}]}`, staleTS)
+		}))
+		defer ringSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+		lokiSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "loki", Name: "loki", UID: types.UID("svc-loki"),
+				Annotations: map[string]string{"passiontech.dev/self-heal": "disabled"},
+			},
+		}
+		cs := fake.NewSimpleClientset(lokiSvc)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = ringSrv.Client()
+		probetest.FreezeNow(p.Deps, now)
+
+		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk.ringHealEnabled = true
+		chk.ringEndpoints = []obsRingEndpoint{{
+			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
+		}}
+
+		chk.Run(probetest.SweepCtx(t.Context(), chk.Deps))
+		if forgotten.Load() != 0 {
+			t.Fatalf("expected 0 POST /ring when Service has self-heal=disabled, got %d", forgotten.Load())
+		}
+		evs, err := cs.EventsV1().Events("loki").List(t.Context(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) == 0 {
+			t.Fatalf("expected SelfHealDryRun Event on loki Service, err=%v items=%d", err, len(evs.Items))
+		}
+		if evs.Items[0].Regarding.Kind != "Service" || evs.Items[0].Regarding.Name != "loki" {
+			t.Fatalf("Event Regarding = %+v, want Service/loki", evs.Items[0].Regarding)
+		}
+		_ = obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-0", "UNHEALTHY")
 	})
 }

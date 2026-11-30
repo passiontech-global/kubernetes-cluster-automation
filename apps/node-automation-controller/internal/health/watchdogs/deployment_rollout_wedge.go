@@ -366,15 +366,33 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			}
 			if proceed2 {
 				zeroed := 0
+				nonExec := 0
 				for _, rs := range toZero {
 					payload, _ := json.Marshal(map[string]any{
 						"spec": map[string]any{"replicas": int32(0)},
 					})
-					if _, err := p.CS.AppsV1().ReplicaSets(ns).Patch(ctx, rs.name,
-						types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+					executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+						CS:     p.CS,
+						Obj:    d,
+						Action: "zero-stale-rs",
+						Now:    now,
+					}, func(ctx context.Context) error {
+						_, e := p.CS.AppsV1().ReplicaSets(ns).Patch(ctx, rs.name,
+							types.MergePatchType, payload, metav1.PatchOptions{})
+						return e
+					})
+					if perr != nil {
+						if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
+							nonExec++
+							continue
+						}
 						metrics.IncError(p.Name)
-						log.Error(err, "rollout wedge stale RS zero failed",
+						log.Error(perr, "rollout wedge stale RS zero failed",
 							"replicaset", ns+"/"+rs.name)
+						continue
+					}
+					if !executed {
+						nonExec++
 						continue
 					}
 					zeroed++
@@ -386,6 +404,9 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 					p.InvalidateReplicaSets(ctx)
 					// ONE stage per sweep — the quota picture changed.
 					return false, nil
+				}
+				if nonExec == len(toZero) {
+					heal.RefundGrant(now)
 				}
 			}
 		}
@@ -434,12 +455,26 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		return false, nil
 	}
 	patch := kube.RestartTemplatePatch(now)
-	if _, err := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
-		types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           d,
+		Action:        "nudge-deployment-rollout",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, perr := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
+			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		metrics.IncError(p.Name)
 		log.Error(err, "rollout wedge template nudge failed",
 			"deployment", ns+"/"+name)
+		return false, nil
+	}
+	if !executed {
+		kube.ReleaseWorkloadKey(ctx, wKey)
 		return false, nil
 	}
 	if err := heal.StampPersisted(ctx, d,
@@ -696,18 +731,33 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		metrics.IncError(p.Name)
 		return false
 	}
-	if _, err := p.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           d,
+		Action:        "scale-down-old-rs",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, perr := p.CS.AppsV1().ReplicaSets(d.Namespace).Patch(ctx, oldTarget.name,
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
 			log.Info("WARN: anti-affinity old ReplicaSet scale-down forbidden (RBAC)",
 				"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name,
 				"error", err)
 			return false
 		}
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return false
+		}
 		metrics.IncError(p.Name)
 		log.Error(err, "anti-affinity old ReplicaSet scale-down failed",
 			"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	p.antiAffinityHeals.Stamp(ck, now)

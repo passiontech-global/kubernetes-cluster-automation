@@ -24,6 +24,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -284,28 +285,49 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 			"kind", kind, "workload", ns+"/"+name)
 		return false, false, false, false // no API call — clean deferral
 	}
-	var patchErr error
-	switch kind {
-	case "deployment":
-		_, patchErr = p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "statefulset":
-		_, patchErr = p.CS.AppsV1().StatefulSets(ns).Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "daemonset":
-		_, patchErr = p.CS.AppsV1().DaemonSets(ns).Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "job":
-		_, patchErr = p.CS.BatchV1().Jobs(ns).Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "cronjob":
-		_, patchErr = p.CS.BatchV1().CronJobs(ns).Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "rollout":
-		// rollout-scale-flap — unstructured argoproj.io/v1alpha1 Rollout: the
-		// same merge-patch body through the dynamic client.
-		_, patchErr = p.Dyn.Resource(kube.GVRArgoRollout).Namespace(ns).
-			Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
+	if !heal.FluxPatchGate(kind, obj, "linkerd-opaque/"+kind+"/"+ns+"/"+name, now) {
+		log.Info("skip heal: Flux Heal-Revert Loop detected — linkerd template patch deferred",
+			"kind", kind, "workload", ns+"/"+name)
+		return false, false, true, false
+	}
+	executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    obj,
+		Action: "patch-linkerd-opaque-ports",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		switch kind {
+		case "deployment":
+			_, err := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		case "statefulset":
+			_, err := p.CS.AppsV1().StatefulSets(ns).Patch(ctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		case "daemonset":
+			_, err := p.CS.AppsV1().DaemonSets(ns).Patch(ctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		case "job":
+			_, err := p.CS.BatchV1().Jobs(ns).Patch(ctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		case "cronjob":
+			_, err := p.CS.BatchV1().CronJobs(ns).Patch(ctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		case "rollout":
+			// rollout-scale-flap — unstructured argoproj.io/v1alpha1 Rollout: the
+			// same merge-patch body through the dynamic client.
+			_, err := p.Dyn.Resource(kube.GVRArgoRollout).Namespace(ns).
+				Patch(ctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		}
+		return nil
+	})
+	if patchErr == nil && !executed {
+		return false, false, false, false
 	}
 	if patchErr != nil {
 		// Forbidden until the RBAC rollout lands patch on pods /

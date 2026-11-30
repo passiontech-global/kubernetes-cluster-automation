@@ -227,7 +227,6 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 			}
 			c.workloads[ns] = append(c.workloads[ns], routeWorkload{
 				templateLabels: d.Spec.Template.Labels,
-				annotations:    kube.EffectiveAnnos(ctx, d),
 				replicas:       d.Spec.Replicas})
 		}
 	}
@@ -244,7 +243,6 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 			}
 			c.workloads[ns] = append(c.workloads[ns], routeWorkload{
 				templateLabels: s.Spec.Template.Labels,
-				annotations:    kube.EffectiveAnnos(ctx, s),
 				replicas:       s.Spec.Replicas})
 		}
 	}
@@ -285,7 +283,6 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 		}
 		c.workloads[ns] = append(c.workloads[ns], routeWorkload{
 			templateLabels: tl,
-			annotations:    kube.EffectiveAnnos(ctx, r),
 			replicas:       replicas})
 	}
 }

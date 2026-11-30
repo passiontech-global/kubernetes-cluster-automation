@@ -233,7 +233,7 @@ func TestHealCandidateCooledDownSkipsBeforeBudget(t *testing.T) {
 		"metadata": map[string]any{"name": "v1beta1.metrics.k8s.io"},
 	}}
 	if u.healCandidate(ctx, &apiServiceSnapshot{g: g}, item, "metrics.k8s.io",
-		&u.unblocked, apiServiceUnblockCooldown, now, nil) {
+		&u.unblocked, 15*time.Minute, now, nil) {
 		t.Fatal("cooled-down healCandidate returned true")
 	}
 

@@ -356,9 +356,24 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 				"node", n.Name, "reason", reason)
 			continue
 		}
-		if err := kube.TaintNode(ctx, c.Deps.CS, n.Name,
-			kube.TaintApiserverUnreachable, "true", corev1.TaintEffectNoSchedule); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.Deps.CS,
+			Obj:           n,
+			Action:        "taint-dark-node",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(ctx context.Context) error {
+			return kube.TaintNode(ctx, c.Deps.CS, n.Name,
+				kube.TaintApiserverUnreachable, "true", corev1.TaintEffectNoSchedule)
+		})
+		if err != nil {
+			heal.RefundTarget(CheckNameApiserverNodeReachability, n.Name, now)
+			heal.RefundGrant(now)
 			rep.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
+			continue
+		}
+		if !executed {
+			heal.RefundTarget(CheckNameApiserverNodeReachability, n.Name, now)
 			continue
 		}
 		fencedDark[n.Name] = true

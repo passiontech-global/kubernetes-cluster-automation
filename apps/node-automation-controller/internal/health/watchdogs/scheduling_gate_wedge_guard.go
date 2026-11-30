@@ -226,14 +226,25 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 			log.Error(err, "marshal schedulingGates clear patch", "pod", podKey)
 			continue
 		}
-		_, err = c.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           pod,
+			Action:        "clear-pod-scheduling-gates",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(ctx context.Context) error {
+			_, perr := c.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+			return perr
+		})
 		if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				heal.RefundGrant(now)
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsForbidden(err) {
 				continue
 			}
 			metrics.IncError(c.Name)
 			log.Error(err, "clear schedulingGates failed", "pod", podKey)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		c.Heals.Stamp(healKey, now)

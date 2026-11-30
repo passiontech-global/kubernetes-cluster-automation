@@ -37,7 +37,6 @@ const (
 	// churns replicas. apiServiceUnblockPodCap stays as the
 	// per-candidate-list bound inside deleteBackingPods.
 	apiServiceUnblockSweepCap = 1
-	apiServiceUnblockCooldown = 15 * time.Minute
 	// apiservice-standalone-unblock standalone unblock: an aggregated APIService in a
 	// protected namespace that stays Available=False >=30m gets its
 	// backing pods restarted even with NO namespace stuck
