@@ -44,6 +44,9 @@ var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewCronJobAllowRunawayGuard,
 	NewAPIServerEventChurnGuard,
 	NewKyvernoUpdateRequestGuard,
+	NewKMSSecretMigrator,
+	NewLivenessProbeCascadeGuard,
+	NewCPUCFSThrottleGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {

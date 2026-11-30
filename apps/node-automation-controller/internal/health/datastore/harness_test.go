@@ -22,6 +22,7 @@ var ctx = context.Background()
 // ride those packages' harnesses.
 var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewStatefulMasterlessCheck,
+	NewDatastoreWedgeGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {

@@ -1,0 +1,399 @@
+// autoscaler_nodeclaim_guard.go — health check "autoscaler-nodeclaim-guard":
+// audits Karpenter karpenter.sh/v1 (and v1beta1) NodeClaims and Cluster API
+// cluster.x-k8s.io/v1beta1 Machines (clean no-op when CRDs are absent) stuck
+// non-Ready >=20m or Deleting >=30m, plus kube-system/cluster-autoscaler-status
+// ConfigMap FailedToScaleDown sustained >=1h.
+//
+// Emits node_automation_autoscaler_nodeclaim_stuck{kind,namespace,name,reason}
+// and cooldown-deduped Warning Events (AutoscalerNodeClaimStuck).
+//
+// Opt-in GC (NODE_AUTOMATION_NODECLAIM_GC_ENABLED=true): UID-deletes confirmed-
+// orphan NodeClaims with no backing Node (cap 1/sweep, maintenance+dry-run gated
+// via HealAllowed + heal.DeleteObject).
+//
+// SYMBOL HYGIENE: every package-private symbol uses the nodeClaim* prefix.
+package nodehealth
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+)
+
+const (
+	// CheckNameAutoscalerNodeClaimGuard is the registry check name for autoscaler-nodeclaim-guard.
+	CheckNameAutoscalerNodeClaimGuard = "autoscaler-nodeclaim-guard"
+
+	nodeClaimNotReadyMinAge      = 20 * time.Minute
+	nodeClaimDeletingMinAge      = 30 * time.Minute
+	nodeClaimScaleDownMinAge     = time.Hour
+	nodeClaimEventCooldown       = 30 * time.Minute
+	nodeClaimGCCooldown          = 30 * time.Minute
+	nodeClaimGCMaxPerSweep       = 1
+	nodeClaimEventReason         = "AutoscalerNodeClaimStuck"
+	nodeClaimCASConfigMapNS      = "kube-system"
+	nodeClaimCASConfigMapName    = "cluster-autoscaler-status"
+	nodeClaimReasonNotReady      = "not_ready"
+	nodeClaimReasonDeleting      = "deleting_stuck"
+	nodeClaimReasonScaleDownFail = "failed_to_scale_down"
+)
+
+var nodeClaimStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_autoscaler_nodeclaim_stuck",
+	Help: "1 while a Karpenter NodeClaim, CAPI Machine, or ClusterAutoscaler scale-down is stuck.",
+}, []string{"kind", "namespace", "name", "reason"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(nodeClaimStuckGauge)
+}
+
+type nodeClaimGuardCheck struct {
+	*probefw.Deps
+
+	gcEnabled bool
+
+	firstSeen     state.FirstSeenLedger
+	emitted       state.GaugeLedger[string]
+	eventCooldown state.CooldownSet
+}
+
+// NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
+// resolving NODE_AUTOMATION_NODECLAIM_GC_ENABLED once at construction.
+func NewAutoscalerNodeClaimGuard(d *probefw.Deps) probefw.Check {
+	return &nodeClaimGuardCheck{
+		Deps:      d,
+		gcEnabled: envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
+	}
+}
+
+type nodeClaimGCCandidate struct {
+	obj *unstructured.Unstructured
+	gvr schema.GroupVersionResource
+}
+
+func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
+	log := logf.FromContext(ctx)
+	now := c.Now()
+	c.eventCooldown.PruneExpired(now, nodeClaimEventCooldown)
+
+	var rep probefw.SweepReport
+	liveFirstSeen := map[string]bool{}
+	var gcCandidates []nodeClaimGCCandidate
+
+	if c.Dyn != nil {
+		gcCandidates = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
+		c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
+	}
+	c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
+
+	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+
+	if c.gcEnabled && len(gcCandidates) > 0 {
+		c.gcOrphanNodeClaims(ctx, log, now, gcCandidates)
+	}
+
+	return rep.Result(&c.emitted, nodeClaimStuckGauge.DeleteLabelValues,
+		"autoscaler nodeclaim/machine issues: ", ", ")
+}
+
+func (c *nodeClaimGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprint(r)
+			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
+				items = nil
+				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
+				return
+			}
+			panic(r)
+		}
+	}()
+	return c.AllUnstructured(ctx, gvr)
+}
+
+func (c *nodeClaimGuardCheck) scanNodeClaims(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
+) []nodeClaimGCCandidate {
+	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.safeAllUnstructured)
+	if err != nil {
+		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+			return nil
+		}
+		rep.CarryLedgerWhere(&c.emitted, "nodeclaim list error", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "NodeClaim"
+		})
+		rep.InfraErr(fmt.Errorf("list nodeclaims: %w", err))
+		return nil
+	}
+
+	var gcCandidates []nodeClaimGCCandidate
+	for i := range claims {
+		nc := &claims[i]
+		name := nc.GetName()
+		if dt := nc.GetDeletionTimestamp(); dt != nil {
+			if kube.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
+				rep.Emit(nodeClaimStuckGauge, "NodeClaim/"+name+"/"+nodeClaimReasonDeleting,
+					[]string{"NodeClaim", "", name, nodeClaimReasonDeleting},
+					fmt.Sprintf("NodeClaim/%s stuck Deleting >=%s", name, nodeClaimDeletingMinAge))
+				c.emitWarning(ctx, log, now, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
+					fmt.Sprintf("Karpenter NodeClaim %s stuck Deleting >=%s", name, nodeClaimDeletingMinAge))
+			}
+			continue
+		}
+
+		readyCond, hasReady := nodeClaimFindCond(nc, "Ready")
+		if hasReady && readyCond.Status == "True" {
+			continue
+		}
+		since := time.Time{}
+		if hasReady && !readyCond.LastTransitionTime.IsZero() {
+			since = readyCond.LastTransitionTime
+		} else if ct := nc.GetCreationTimestamp(); !ct.IsZero() {
+			since = ct.Time
+		}
+		fsKey := "nc/" + name
+		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
+			continue
+		}
+		rep.Emit(nodeClaimStuckGauge, "NodeClaim/"+name+"/"+nodeClaimReasonNotReady,
+			[]string{"NodeClaim", "", name, nodeClaimReasonNotReady},
+			fmt.Sprintf("NodeClaim/%s not Ready >=%s", name, nodeClaimNotReadyMinAge))
+		c.emitWarning(ctx, log, now, gvr.GroupVersion().String(), "NodeClaim", "", name, nc.GetUID(),
+			fmt.Sprintf("Karpenter NodeClaim %s non-Ready >=%s", name, nodeClaimNotReadyMinAge))
+		gcCandidates = append(gcCandidates, nodeClaimGCCandidate{obj: nc, gvr: gvr})
+	}
+	return gcCandidates
+}
+
+func (c *nodeClaimGuardCheck) scanCAPIMachines(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
+) {
+	machines, err := c.safeAllUnstructured(ctx, kube.GVRCAPIMachine)
+	if err != nil {
+		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+			return
+		}
+		rep.CarryLedgerWhere(&c.emitted, "machine list error", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "Machine"
+		})
+		rep.InfraErr(fmt.Errorf("list capi machines: %w", err))
+		return
+	}
+
+	for i := range machines {
+		m := &machines[i]
+		ns, name := m.GetNamespace(), m.GetName()
+		if dt := m.GetDeletionTimestamp(); dt != nil {
+			if kube.AgeAtLeast(dt.Time, now, nodeClaimDeletingMinAge) {
+				rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonDeleting,
+					[]string{"Machine", ns, name, nodeClaimReasonDeleting},
+					fmt.Sprintf("Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
+				c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+					fmt.Sprintf("CAPI Machine %s/%s stuck Deleting >=%s", ns, name, nodeClaimDeletingMinAge))
+			}
+			continue
+		}
+
+		phase, _ := kube.NestedString(m.Object, "status", "phase")
+		readyCond, hasReady := nodeClaimFindCond(m, "Ready")
+		isReady := strings.EqualFold(phase, "Running") && (!hasReady || readyCond.Status == "True")
+		if hasReady && readyCond.Status == "True" && !strings.EqualFold(phase, "Failed") {
+			isReady = true
+		}
+		if isReady {
+			continue
+		}
+		since := time.Time{}
+		if hasReady && !readyCond.LastTransitionTime.IsZero() {
+			since = readyCond.LastTransitionTime
+		} else if ct := m.GetCreationTimestamp(); !ct.IsZero() {
+			since = ct.Time
+		}
+		fsKey := "machine/" + ns + "/" + name
+		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, nodeClaimNotReadyMinAge, liveFirstSeen, log) {
+			continue
+		}
+		rep.Emit(nodeClaimStuckGauge, "Machine/"+ns+"/"+name+"/"+nodeClaimReasonNotReady,
+			[]string{"Machine", ns, name, nodeClaimReasonNotReady},
+			fmt.Sprintf("Machine %s/%s not Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
+		c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
+			fmt.Sprintf("CAPI Machine %s/%s non-Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
+	}
+}
+
+func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
+) {
+	cm, err := c.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
+	if err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			return
+		}
+		rep.CarryLedgerWhere(&c.emitted, "cluster-autoscaler-status get error", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "ConfigMap"
+		})
+		rep.InfraErr(fmt.Errorf("get %s/%s configmap: %w", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, err))
+		return
+	}
+	if cm == nil {
+		return
+	}
+	statusText := cm.Data["status"]
+	if !strings.Contains(statusText, "FailedToScaleDown") {
+		return
+	}
+	fsKey := "cas/FailedToScaleDown"
+	liveFirstSeen[fsKey] = true
+	if !probefw.Persisted(&c.firstSeen, fsKey, now, nodeClaimScaleDownMinAge, log) {
+		return
+	}
+	rep.Emit(nodeClaimStuckGauge, "ConfigMap/"+nodeClaimCASConfigMapNS+"/"+nodeClaimCASConfigMapName+"/"+nodeClaimReasonScaleDownFail,
+		[]string{"ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, nodeClaimReasonScaleDownFail},
+		fmt.Sprintf("cluster-autoscaler FailedToScaleDown >=%s", nodeClaimScaleDownMinAge))
+	c.emitWarning(ctx, log, now, "v1", "ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, cm.UID,
+		fmt.Sprintf("ClusterAutoscaler FailedToScaleDown sustained >=%s", nodeClaimScaleDownMinAge))
+}
+
+func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	candidates []nodeClaimGCCandidate,
+) {
+	nodes, err := c.AllNodes(ctx)
+	if err != nil {
+		log.Info("WARN: list nodes failed — orphan NodeClaim GC skipped", "error", err)
+		return
+	}
+	liveNodes := make(map[string]bool, len(nodes))
+	for i := range nodes {
+		liveNodes[nodes[i].Name] = true
+	}
+
+	var orphans []nodeClaimGCCandidate
+	for _, cand := range candidates {
+		nodeName, _ := kube.NestedString(cand.obj.Object, "status", "nodeName")
+		if nodeName != "" && liveNodes[nodeName] {
+			continue
+		}
+		orphans = append(orphans, cand)
+	}
+	if len(orphans) == 0 {
+		return
+	}
+
+	slices.SortFunc(orphans, func(a, b nodeClaimGCCandidate) int {
+		return cmp.Compare(a.obj.GetName(), b.obj.GetName())
+	})
+
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
+	deleted := 0
+	for _, cand := range orphans {
+		if deleted >= nodeClaimGCMaxPerSweep {
+			break
+		}
+		nc := cand.obj
+		healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, nc.GetName())
+		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimGCCooldown, now)
+		if unverifiable {
+			metrics.IncError(c.Name)
+			return
+		}
+		if !proceed {
+			return
+		}
+
+		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           nc,
+			Action:        "gc-orphan-nodeclaim",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(dctx context.Context) error {
+			return c.Dyn.Resource(cand.gvr).Delete(dctx, nc.GetName(), kube.UIDDeleteOptions(nc.GetUID(), ""))
+		})
+		if derr != nil {
+			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {
+				metrics.IncError(c.Name)
+			}
+			log.Error(derr, "orphan NodeClaim UID delete failed", "nodeclaim", nc.GetName())
+			continue
+		}
+		if executed {
+			c.Heals.Stamp(healKey, now)
+			c.InvalidateUnstructuredGVR(ctx, cand.gvr)
+			deleted++
+			log.Info("DELETE: GC'd orphan non-Ready NodeClaim with no backing Node",
+				"nodeclaim", nc.GetName())
+		}
+	}
+}
+
+func nodeClaimFindCond(u *unstructured.Unstructured, condType string) (kube.Condition, bool) {
+	for _, cond := range kube.Conditions(u.Object, "status", "conditions") {
+		if cond.Type == condType {
+			return cond, true
+		}
+	}
+	return kube.Condition{}, false
+}
+
+func (c *nodeClaimGuardCheck) emitWarning(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	apiVersion, kind, ns, name string,
+	uid types.UID,
+	note string,
+) {
+	eventNS := ns
+	if eventNS == "" {
+		eventNS = "kube-system"
+	}
+	cdKey := "nodeclaim." + kind + "." + ns + "." + name
+	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
+		Namespace: eventNS,
+		Regarding: corev1.ObjectReference{
+			APIVersion: apiVersion,
+			Kind:       kind,
+			Namespace:  ns,
+			Name:       name,
+			UID:        uid,
+		},
+		Reason:            nodeClaimEventReason,
+		Note:              note,
+		ReportingInstance: c.Name,
+	})
+}

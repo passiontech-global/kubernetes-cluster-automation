@@ -1,0 +1,517 @@
+// distributed_csi_lock_guard.go — health check "distributed-csi-lock-guard":
+// detects:
+//  1. Pods stuck ContainerCreating >=10m with FailedMount/FailedAttachVolume
+//     Warning Events matching Ceph RBD exclusive lock signatures
+//     (`rbd: image .* is locked`, `watcher`), cross-checking whether the
+//     previously-attached node is confirmed dead/fenced (`missing_node` or
+//     `out-of-service` taint).
+//  2. Longhorn longhorn.io/v1beta2 Volume CRs (clean no-op when CRD is absent)
+//     in robustness=faulted or state=attaching >=15m, cross-checking attached/
+//     previous node death/fence posture.
+//
+// Emits node_automation_distributed_csi_lock_wedged{namespace,kind,name,reason}
+// and cooldown-deduped Warning Events (DistributedCSILockWedged).
+//
+// Opt-in heal (NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED=true): STRICTLY
+// fail-closed unless the previous node is confirmed dead (`missing_node` or
+// `out-of-service`). When confirmed dead, bounces the node's `csi-rbdplugin`
+// pod via heal.DeletePod (UID-preconditioned, HealAllowed maintenance mutex +
+// budget + 1h cooldown, cap 1/sweep).
+//
+// SYMBOL HYGIENE: every package-private symbol uses the distCSI* prefix.
+package pvc
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+)
+
+const (
+	// CheckNameDistributedCSILockGuard is the registry check name for distributed-csi-lock-guard.
+	CheckNameDistributedCSILockGuard = "distributed-csi-lock-guard"
+
+	distCSIPodStuckMinAge       = 10 * time.Minute
+	distCSILonghornAttachMinAge = 15 * time.Minute
+	distCSIEventLookback        = 30 * time.Minute
+	distCSIEventCooldown        = 30 * time.Minute
+	distCSIHealCooldown         = time.Hour
+	distCSIMaxHealsPerSweep     = 1
+	distCSIEventReason          = "DistributedCSILockWedged"
+
+	distCSIReasonCephRBDLocked   = "ceph_rbd_locked"
+	distCSIReasonLonghornFaulted = "longhorn_faulted"
+	distCSIReasonLonghornAttach  = "longhorn_attaching_stuck"
+	distCSIOldNodeStateMissing   = "missing_node"
+	distCSIOldNodeStateOutOfSvc  = "out_of_service"
+	distCSIOldNodeStateAlive     = "alive"
+	distCSIOldNodeStateUnknown   = "unknown"
+)
+
+var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|watcher|exclusive\s+lock)`)
+
+var distCSILockWedgedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_distributed_csi_lock_wedged",
+	Help: "1 while a Pod hits a Ceph RBD exclusive lock or a Longhorn Volume is faulted or stuck attaching.",
+}, []string{"namespace", "kind", "name", "reason"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(distCSILockWedgedGauge)
+}
+
+type distCSILockGuardCheck struct {
+	*probefw.Deps
+
+	healEnabled bool
+
+	firstSeen     state.FirstSeenLedger
+	emitted       state.GaugeLedger[string]
+	eventCooldown state.CooldownSet
+}
+
+// NewDistributedCSILockGuard constructs the distributed-csi-lock-guard check,
+// resolving NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED once at construction.
+func NewDistributedCSILockGuard(d *probefw.Deps) probefw.Check {
+	return &distCSILockGuardCheck{
+		Deps:        d,
+		healEnabled: envx.Gate("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", false),
+	}
+}
+
+type distCSIBounceCandidate struct {
+	pod          *corev1.Pod
+	targetNode   string
+	oldNode      string
+	oldNodeState string
+}
+
+func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
+	log := logf.FromContext(ctx)
+	now := c.Now()
+	c.eventCooldown.PruneExpired(now, distCSIEventCooldown)
+
+	var rep probefw.SweepReport
+	pods, err := c.AllPods(ctx)
+	if err != nil {
+		rep.CarryLedger(&c.emitted, "pod list error")
+		rep.InfraErr(fmt.Errorf("list pods: %w", err))
+		return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
+			"distributed csi lock wedged: ", ", ")
+	}
+	nodes, err := c.AllNodes(ctx)
+	if err != nil {
+		rep.CarryLedger(&c.emitted, "node list error")
+		rep.InfraErr(fmt.Errorf("list nodes: %w", err))
+		return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
+			"distributed csi lock wedged: ", ", ")
+	}
+	nodeByName := make(map[string]*corev1.Node, len(nodes))
+	for i := range nodes {
+		nodeByName[nodes[i].Name] = &nodes[i]
+	}
+
+	events, evErr := c.AllEvents(ctx)
+	if evErr != nil && !apierrors.IsForbidden(evErr) {
+		rep.InfraErr(fmt.Errorf("list events: %w", evErr))
+	}
+	vas, vaErr := c.AllVolumeAttachments(ctx)
+	if vaErr != nil && !apierrors.IsForbidden(vaErr) && !kube.IsCRDAbsent(vaErr) {
+		rep.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
+	}
+	pvcs, pvcErr := c.AllPVCs(ctx)
+	if pvcErr != nil && !apierrors.IsForbidden(pvcErr) {
+		rep.InfraErr(fmt.Errorf("list pvcs: %w", pvcErr))
+	}
+
+	liveFirstSeen := map[string]bool{}
+
+	bounceCandidates := c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
+	c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
+
+	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+
+	if c.healEnabled && len(bounceCandidates) > 0 {
+		c.healCSIRBDPlugins(ctx, log, now, pods, bounceCandidates)
+	}
+
+	return rep.Result(&c.emitted, distCSILockWedgedGauge.DeleteLabelValues,
+		"distributed csi lock wedged: ", ", ")
+}
+
+func (c *distCSILockGuardCheck) scanCephRBDLocks(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	pods []corev1.Pod,
+	events []corev1.Event,
+	nodeByName map[string]*corev1.Node,
+	vas []storagev1.VolumeAttachment,
+	pvcs []corev1.PersistentVolumeClaim,
+	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
+) []distCSIBounceCandidate {
+	rbdEventMsgByPod := map[string]string{}
+	for i := range events {
+		ev := &events[i]
+		if ev.Type != corev1.EventTypeWarning || ev.InvolvedObject.Kind != "Pod" {
+			continue
+		}
+		if ev.Reason != "FailedMount" && ev.Reason != "FailedAttachVolume" {
+			continue
+		}
+		evTime := distCSIEventTime(ev)
+		if !evTime.IsZero() && kube.AgeAtLeast(evTime, now, distCSIEventLookback) {
+			continue
+		}
+		if !distCSIRBDLockRe.MatchString(ev.Message) {
+			continue
+		}
+		podKey := ev.InvolvedObject.Namespace + "/" + ev.InvolvedObject.Name
+		if rbdEventMsgByPod[podKey] == "" {
+			rbdEventMsgByPod[podKey] = ev.Message
+		}
+	}
+
+	if len(rbdEventMsgByPod) == 0 {
+		return nil
+	}
+
+	pvcToPV := make(map[string]string, len(pvcs))
+	for i := range pvcs {
+		if pvcs[i].Spec.VolumeName != "" {
+			pvcToPV[pvcs[i].Namespace+"/"+pvcs[i].Name] = pvcs[i].Spec.VolumeName
+		}
+	}
+	vaNodesByPV := map[string][]string{}
+	for i := range vas {
+		if vas[i].Spec.Source.PersistentVolumeName != nil {
+			pvName := *vas[i].Spec.Source.PersistentVolumeName
+			if vas[i].Spec.NodeName != "" {
+				vaNodesByPV[pvName] = append(vaNodesByPV[pvName], vas[i].Spec.NodeName)
+			}
+		}
+	}
+	nodeByIP := map[string]string{}
+	for name, n := range nodeByName {
+		for _, addr := range n.Status.Addresses {
+			if addr.Address != "" {
+				nodeByIP[addr.Address] = name
+			}
+		}
+	}
+
+	var candidates []distCSIBounceCandidate
+	for i := range pods {
+		pod := &pods[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending {
+			continue
+		}
+		if !distCSIPodContainerCreating(pod) {
+			continue
+		}
+		podKey := pod.Namespace + "/" + pod.Name
+		msg := rbdEventMsgByPod[podKey]
+		if msg == "" {
+			continue
+		}
+		since := pod.CreationTimestamp.Time
+		fsKey := "rbd/" + podKey
+		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, distCSIPodStuckMinAge, liveFirstSeen, log) {
+			continue
+		}
+
+		oldNode, oldState := distCSIResolveOldNode(pod, msg, pvcToPV, vaNodesByPV, nodeByIP, nodeByName)
+		rep.Emit(distCSILockWedgedGauge, "Pod/"+podKey+"/"+distCSIReasonCephRBDLocked,
+			[]string{pod.Namespace, "Pod", pod.Name, distCSIReasonCephRBDLocked},
+			fmt.Sprintf("Pod %s stuck ContainerCreating >=%s (Ceph RBD lock; oldNode=%s:%s)", podKey, distCSIPodStuckMinAge, oldNode, oldState))
+
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.pod."+podKey, distCSIEventCooldown, now, kube.WarningEvent{
+			Namespace: pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  pod.Namespace,
+				Name:       pod.Name,
+				UID:        pod.UID,
+			},
+			Reason:            distCSIEventReason,
+			Note:              fmt.Sprintf("Pod %s stuck ContainerCreating >=10m due to Ceph RBD exclusive lock (oldNode=%s state=%s)", podKey, oldNode, oldState),
+			ReportingInstance: c.Name,
+		})
+
+		if oldState == distCSIOldNodeStateMissing || oldState == distCSIOldNodeStateOutOfSvc {
+			candidates = append(candidates, distCSIBounceCandidate{
+				pod:          pod,
+				targetNode:   pod.Spec.NodeName,
+				oldNode:      oldNode,
+				oldNodeState: oldState,
+			})
+		}
+	}
+	return candidates
+}
+
+func distCSIPodContainerCreating(pod *corev1.Pod) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ContainerCreating" {
+			return true
+		}
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "ContainerCreating" {
+			return true
+		}
+	}
+	return false
+}
+
+func distCSIEventTime(ev *corev1.Event) time.Time {
+	if !ev.EventTime.IsZero() {
+		return ev.EventTime.Time
+	}
+	if !ev.LastTimestamp.IsZero() {
+		return ev.LastTimestamp.Time
+	}
+	return ev.CreationTimestamp.Time
+}
+
+func distCSIResolveOldNode(
+	pod *corev1.Pod,
+	msg string,
+	pvcToPV map[string]string,
+	vaNodesByPV map[string][]string,
+	nodeByIP map[string]string,
+	nodeByName map[string]*corev1.Node,
+) (string, string) {
+	// 1. Cross-check VolumeAttachments for pod's claimed PVCs on another node.
+	for _, claim := range kube.PodClaimedPVCs(pod) {
+		pvName := pvcToPV[pod.Namespace+"/"+claim]
+		if pvName == "" {
+			continue
+		}
+		for _, nName := range vaNodesByPV[pvName] {
+			if nName != "" && nName != pod.Spec.NodeName {
+				return nName, distCSIClassifyNode(nodeByName[nName])
+			}
+		}
+	}
+	// 2. Cross-check watcher IP in RBD lock error against known node addresses.
+	for ip, nName := range nodeByIP {
+		if ip != "" && strings.Contains(msg, ip) && nName != pod.Spec.NodeName {
+			return nName, distCSIClassifyNode(nodeByName[nName])
+		}
+	}
+	// 3. Check explicit node annotation/name hint if present in node map.
+	for name, n := range nodeByName {
+		if name != pod.Spec.NodeName && strings.Contains(msg, name) {
+			return name, distCSIClassifyNode(n)
+		}
+	}
+	return "", distCSIOldNodeStateUnknown
+}
+
+func distCSIClassifyNode(n *corev1.Node) string {
+	if n == nil {
+		return distCSIOldNodeStateMissing
+	}
+	if kube.NodeHasOutOfServiceTaint(n) {
+		return distCSIOldNodeStateOutOfSvc
+	}
+	return distCSIOldNodeStateAlive
+}
+
+func (c *distCSILockGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprint(r)
+			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
+				items = nil
+				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
+				return
+			}
+			panic(r)
+		}
+	}()
+	return c.AllUnstructured(ctx, gvr)
+}
+
+func (c *distCSILockGuardCheck) scanLonghornVolumes(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	nodeByName map[string]*corev1.Node,
+	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
+) {
+	if c.Dyn == nil {
+		return
+	}
+	vols, err := c.safeAllUnstructured(ctx, kube.GVRLonghornVolume)
+	if err != nil {
+		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+			return
+		}
+		rep.CarryLedgerWhere(&c.emitted, "longhorn volume list error", func(_ string, lv []string) bool {
+			return len(lv) > 1 && lv[1] == "Volume"
+		})
+		rep.InfraErr(fmt.Errorf("list longhorn volumes: %w", err))
+		return
+	}
+
+	for i := range vols {
+		v := &vols[i]
+		if v.GetDeletionTimestamp() != nil {
+			continue
+		}
+		ns, name := v.GetNamespace(), v.GetName()
+		robustness, _ := kube.NestedString(v.Object, "status", "robustness")
+		stateVal, _ := kube.NestedString(v.Object, "status", "state")
+		nodeID, _ := kube.NestedString(v.Object, "status", "currentNodeID")
+		if nodeID == "" {
+			nodeID, _ = kube.NestedString(v.Object, "spec", "nodeID")
+		}
+		nodeState := distCSIOldNodeStateUnknown
+		if nodeID != "" {
+			nodeState = distCSIClassifyNode(nodeByName[nodeID])
+		}
+
+		switch {
+		case strings.EqualFold(robustness, "faulted"):
+			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornFaulted,
+				[]string{ns, "Volume", name, distCSIReasonLonghornFaulted},
+				fmt.Sprintf("Longhorn Volume %s/%s robustness=faulted (node=%s:%s)", ns, name, nodeID, nodeState))
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.faulted."+ns+"."+name, distCSIEventCooldown, now, kube.WarningEvent{
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: kube.GVRLonghornVolume.GroupVersion().String(),
+					Kind:       "Volume",
+					Namespace:  ns,
+					Name:       name,
+					UID:        v.GetUID(),
+				},
+				Reason:            distCSIEventReason,
+				Note:              fmt.Sprintf("Longhorn Volume %s/%s robustness=faulted (node=%s state=%s)", ns, name, nodeID, nodeState),
+				ReportingInstance: c.Name,
+			})
+
+		case strings.EqualFold(stateVal, "attaching"):
+			fsKey := "lh-attach/" + ns + "/" + name
+			liveFirstSeen[fsKey] = true
+			if !probefw.Persisted(&c.firstSeen, fsKey, now, distCSILonghornAttachMinAge, log) {
+				continue
+			}
+			rep.Emit(distCSILockWedgedGauge, "Longhorn/"+ns+"/"+name+"/"+distCSIReasonLonghornAttach,
+				[]string{ns, "Volume", name, distCSIReasonLonghornAttach},
+				fmt.Sprintf("Longhorn Volume %s/%s state=attaching >=%s (node=%s:%s)", ns, name, distCSILonghornAttachMinAge, nodeID, nodeState))
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "distcsi.lh.attach."+ns+"."+name, distCSIEventCooldown, now, kube.WarningEvent{
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: kube.GVRLonghornVolume.GroupVersion().String(),
+					Kind:       "Volume",
+					Namespace:  ns,
+					Name:       name,
+					UID:        v.GetUID(),
+				},
+				Reason:            distCSIEventReason,
+				Note:              fmt.Sprintf("Longhorn Volume %s/%s stuck attaching >=15m (node=%s state=%s)", ns, name, nodeID, nodeState),
+				ReportingInstance: c.Name,
+			})
+		}
+	}
+}
+
+func (c *distCSILockGuardCheck) healCSIRBDPlugins(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	pods []corev1.Pod,
+	candidates []distCSIBounceCandidate,
+) {
+	slices.SortFunc(candidates, func(a, b distCSIBounceCandidate) int {
+		if d := cmp.Compare(a.pod.Namespace, b.pod.Namespace); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.pod.Name, b.pod.Name)
+	})
+
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameDistributedCSILockGuard)
+	bounced := 0
+	for _, cand := range candidates {
+		if bounced >= distCSIMaxHealsPerSweep {
+			break
+		}
+		if cand.targetNode == "" {
+			continue
+		}
+		pluginPod := distCSIFindRBDPluginOnNode(pods, cand.targetNode)
+		if pluginPod == nil {
+			continue
+		}
+
+		healKey := probefw.SelfHealKey(CheckNameDistributedCSILockGuard, "csi-rbdplugin/"+cand.targetNode)
+		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, distCSIHealCooldown, now)
+		if unverifiable {
+			metrics.IncError(c.Name)
+			return
+		}
+		if !proceed {
+			continue
+		}
+
+		deleted, derr := heal.DeletePod(ctx, c.CS, &c.Heals, healKey, pluginPod, now)
+		if derr != nil {
+			metrics.IncError(c.Name)
+			log.Error(derr, "csi-rbdplugin pod delete failed",
+				"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
+			continue
+		}
+		if !deleted {
+			heal.RefundGrant(now)
+			continue
+		}
+		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDistributedCSILockGuard).Inc()
+		bounced++
+		log.Info("DELETE: bounced csi-rbdplugin pod after confirmed dead old node",
+			"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name,
+			"targetNode", cand.targetNode,
+			"oldNode", cand.oldNode,
+			"oldNodeState", cand.oldNodeState)
+	}
+}
+
+func distCSIFindRBDPluginOnNode(pods []corev1.Pod, nodeName string) *corev1.Pod {
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || p.Spec.NodeName != nodeName {
+			continue
+		}
+		if strings.HasPrefix(p.Name, "csi-rbdplugin") && !strings.Contains(p.Name, "provisioner") {
+			return p
+		}
+		if p.Labels["app"] == "csi-rbdplugin" || p.Labels["app.kubernetes.io/name"] == "csi-rbdplugin" {
+			return p
+		}
+	}
+	return nil
+}

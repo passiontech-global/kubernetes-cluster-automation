@@ -188,6 +188,16 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"cronjob-allow-runaway-guard",
 		"apiserver-event-churn-guard",
 		"kyverno-updaterequest-guard",
+		// Wave 9 standalone checks — appended at end of healthRows.
+		"kms-secret-migrator",
+		"liveness-probe-cascade-guard",
+		"cpu-cfs-throttle-guard",
+		"autoscaler-nodeclaim-guard",
+		"externaldns-health-guard",
+		"argo-rollouts-guard",
+		"flux-image-automation-guard",
+		"distributed-csi-lock-guard",
+		"datastore-wedge-guard",
 	}
 	var got []string
 	for _, m := range Modules {

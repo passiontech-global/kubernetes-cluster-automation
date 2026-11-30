@@ -186,6 +186,16 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"cronjob-allow-runaway-guard", "health"},
 	{"apiserver-event-churn-guard", "health"},
 	{"kyverno-updaterequest-guard", "health"},
+	// Wave 9 standalone checks — appended at end.
+	{"kms-secret-migrator", "health"},
+	{"liveness-probe-cascade-guard", "health"},
+	{"cpu-cfs-throttle-guard", "health"},
+	{"autoscaler-nodeclaim-guard", "health"},
+	{"externaldns-health-guard", "health"},
+	{"argo-rollouts-guard", "health"},
+	{"flux-image-automation-guard", "health"},
+	{"distributed-csi-lock-guard", "health"},
+	{"datastore-wedge-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -463,6 +473,17 @@ var goldenMetricFamilies = []string{
 	"node_automation_observability_ring_peers_forgotten_total",
 	"node_automation_vmagent_queue_evictions_total",
 	"node_automation_cftunnel_gateway_sync_heals_total",
+	// Wave 9 standalone check metrics.
+	"node_automation_kms_secret_migration_progress",
+	"node_automation_kms_secrets_unmigrated",
+	"node_automation_liveness_probe_cascade",
+	"node_automation_cpu_cfs_throttled",
+	"node_automation_autoscaler_nodeclaim_stuck",
+	"node_automation_externaldns_unhealthy",
+	"node_automation_argo_rollout_unhealthy",
+	"node_automation_flux_image_automation_unhealthy",
+	"node_automation_distributed_csi_lock_wedged",
+	"node_automation_datastore_wedge",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key
@@ -559,6 +580,16 @@ var goldenAnnoKeys = []struct{ Key, Value string }{
 	{"AnnoSelfHeal", "passiontech.dev/self-heal"},
 	{"AnnoLastCNPGReseed", "passiontech.dev/last-cnpg-reseed"},
 	{"AnnoLastNebulaRotatorTrigger", "passiontech.dev/last-nebula-rotator-trigger"},
+	// Wave 9 stamps.
+	{"AnnoKMSKeyGeneration", "passiontech.dev/kms-key-generation"},
+	{"AnnoLivenessCascadeHold", "passiontech.dev/liveness-cascade-hold"},
+	{"AnnoLivenessCascadePausedBy", "passiontech.dev/liveness-cascade-paused-by"},
+	{"AnnoLivenessCascadeBreakOptIn", "passiontech.dev/liveness-cascade-break"},
+	{"AnnoCPUCFSResizeOptIn", "passiontech.dev/cpu-cfs-resize"},
+	{"AnnoCPUCFSResizeOrigLimit", "passiontech.dev/cpu-cfs-resize-orig-limit"},
+	{"AnnoFluxImageAutoBreakOptIn", "passiontech.dev/flux-image-auto-break"},
+	{"AnnoFluxImageAutoSuspendedBy", "passiontech.dev/flux-image-auto-suspended-by"},
+	{"AnnoLastFluxImageRepoNudge", "passiontech.dev/last-flux-imagerepo-nudge"},
 }
 
 func TestGoldenRegistryRows(t *testing.T) {
@@ -884,6 +915,24 @@ func annoKeyFor(t *testing.T, name string) string {
 		return kube.AnnoLastCNPGReseed
 	case "AnnoLastNebulaRotatorTrigger":
 		return kube.AnnoLastNebulaRotatorTrigger
+	case "AnnoKMSKeyGeneration":
+		return kube.AnnoKMSKeyGeneration
+	case "AnnoLivenessCascadeHold":
+		return kube.AnnoLivenessCascadeHold
+	case "AnnoLivenessCascadePausedBy":
+		return kube.AnnoLivenessCascadePausedBy
+	case "AnnoLivenessCascadeBreakOptIn":
+		return kube.AnnoLivenessCascadeBreakOptIn
+	case "AnnoCPUCFSResizeOptIn":
+		return kube.AnnoCPUCFSResizeOptIn
+	case "AnnoCPUCFSResizeOrigLimit":
+		return kube.AnnoCPUCFSResizeOrigLimit
+	case "AnnoFluxImageAutoBreakOptIn":
+		return kube.AnnoFluxImageAutoBreakOptIn
+	case "AnnoFluxImageAutoSuspendedBy":
+		return kube.AnnoFluxImageAutoSuspendedBy
+	case "AnnoLastFluxImageRepoNudge":
+		return kube.AnnoLastFluxImageRepoNudge
 	default:
 		t.Fatalf("golden key %s no longer exists as an exported const in internal/platform/kube/annos.go — update the golden consciously", name)
 		return ""

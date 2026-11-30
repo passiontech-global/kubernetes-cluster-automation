@@ -32,6 +32,7 @@ var harnessChecks = []func(*probefw.Deps) probefw.Check{
 	NewDRAClaimWedgeGuardCheck,
 	NewClusterHygieneGuardCheck,
 	NewPodTerminatingSigkillGuard,
+	NewAutoscalerNodeClaimGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {

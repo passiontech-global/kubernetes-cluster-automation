@@ -1,0 +1,189 @@
+package watchdogs
+
+import (
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+)
+
+func makeLivenessCascadePod(ns, name, rsName string, uid types.UID, restarts int32, finishedAt time.Time) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+			UID:       uid,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       rsName,
+				Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:         "app",
+				RestartCount: restarts,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						FinishedAt: metav1.NewTime(finishedAt),
+					},
+				},
+			}},
+		},
+	}
+}
+
+func makeLivenessEvent(ns, name, podName string, at time.Time) *corev1.Event {
+	return &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      name,
+		},
+		Type:   corev1.EventTypeWarning,
+		Reason: "Unhealthy",
+		InvolvedObject: corev1.ObjectReference{
+			Kind:      "Pod",
+			Namespace: ns,
+			Name:      podName,
+			FieldPath: "spec.containers{app}",
+		},
+		Message:       "Liveness probe failed: HTTP probe failed with statuscode: 503",
+		LastTimestamp: metav1.NewTime(at),
+	}
+}
+
+func TestLivenessProbeCascadeGuardDetectsBreaksAndAutoClears(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_LIVENESS_CASCADE_BREAK_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "api", UID: "dep-1"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(3))},
+		Status:     appsv1.DeploymentStatus{ReadyReplicas: 1},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "prod",
+			Name:      "api-rs",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       "api",
+				Controller: ptr.To(true),
+			}},
+		},
+	}
+	p1 := makeLivenessCascadePod("prod", "api-1", "api-rs", "u1", 2, base.Add(-2*time.Minute))
+	p2 := makeLivenessCascadePod("prod", "api-2", "api-rs", "u2", 3, base.Add(-1*time.Minute))
+	p3 := makeLivenessCascadePod("prod", "api-3", "api-rs", "u3", 0, time.Time{})
+	ev1 := makeLivenessEvent("prod", "ev-1", "api-1", base.Add(-2*time.Minute))
+	ev2 := makeLivenessEvent("prod", "ev-2", "api-2", base.Add(-1*time.Minute))
+
+	cs := fake.NewSimpleClientset(dep, rs, p1, p2, p3, ev1, ev2)
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected cascade detection FAIL, got %+v", res)
+	}
+	g := probetest.FindMetric(t, "node_automation_liveness_probe_cascade",
+		map[string]string{"namespace": "prod", "kind": "Deployment", "name": "api"})
+	if g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected liveness cascade gauge=1, got %v", g)
+	}
+
+	updatedDep, err := cs.AppsV1().Deployments("prod").Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if !updatedDep.Spec.Paused {
+		t.Fatalf("expected Deployment spec.paused=true on cascade break")
+	}
+	if updatedDep.Annotations[kube.AnnoLivenessCascadeHold] == "" ||
+		updatedDep.Annotations[kube.AnnoLivenessCascadePausedBy] != CheckNameLivenessProbeCascadeGuard {
+		t.Fatalf("missing cascade hold/paused-by annotations: %v", updatedDep.Annotations)
+	}
+
+	// Simulate recovery after 10m: events aged out, replicas ready=3.
+	later := base.Add(10 * time.Minute)
+	probetest.FreezeNow(p.Deps, later)
+	updatedDep.Status.ReadyReplicas = 3
+	if _, err := cs.AppsV1().Deployments("prod").UpdateStatus(ctx, updatedDep, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update status: %v", err)
+	}
+
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected Pass after cascade recovery, got %+v", res2)
+	}
+	clearedDep, err := cs.AppsV1().Deployments("prod").Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get cleared deployment: %v", err)
+	}
+	if clearedDep.Spec.Paused {
+		t.Fatalf("expected Deployment to be auto-unpaused after recovery")
+	}
+	if clearedDep.Annotations[kube.AnnoLivenessCascadeHold] != "" ||
+		clearedDep.Annotations[kube.AnnoLivenessCascadePausedBy] != "" {
+		t.Fatalf("expected cascade annotations cleared, got %v", clearedDep.Annotations)
+	}
+}
+
+func TestLivenessProbeCascadeGuardRespectsDryRunAndProtectedSystemNS(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_LIVENESS_CASCADE_BREAK_ENABLED", "true")
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameLivenessProbeCascadeGuard: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "kube-system",
+			Name:        "coredns",
+			Annotations: map[string]string{kube.AnnoLivenessCascadeBreakOptIn: "true"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system",
+			Name:      "coredns-rs",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "Deployment", Name: "coredns", Controller: ptr.To(true),
+			}},
+		},
+	}
+	p1 := makeLivenessCascadePod("kube-system", "coredns-1", "coredns-rs", "u1", 1, base.Add(-1*time.Minute))
+	p2 := makeLivenessCascadePod("kube-system", "coredns-2", "coredns-rs", "u2", 1, base.Add(-1*time.Minute))
+	ev1 := makeLivenessEvent("kube-system", "ev1", "coredns-1", base.Add(-1*time.Minute))
+	ev2 := makeLivenessEvent("kube-system", "ev2", "coredns-2", base.Add(-1*time.Minute))
+
+	cs := fake.NewSimpleClientset(dep, rs, p1, p2, ev1, ev2)
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass {
+		t.Fatalf("expected FAIL on cascade even under dry-run, got %+v", res)
+	}
+	gotDep, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get dep: %v", err)
+	}
+	if gotDep.Spec.Paused {
+		t.Fatalf("dry-run must suppress Deployment pause")
+	}
+}

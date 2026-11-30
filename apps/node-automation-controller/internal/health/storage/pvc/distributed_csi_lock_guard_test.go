@@ -1,0 +1,190 @@
+package pvc
+
+import (
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-old"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	newNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-new"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	pvcObj := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-pg-0"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
+	}
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-old"},
+		Spec: storagev1.VolumeAttachmentSpec{
+			NodeName: "w-old",
+			Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-1")},
+		},
+	}
+	stuckPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "db",
+			Name:              "pg-0",
+			UID:               "pg-uid",
+			CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "w-new",
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pg-0"},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "postgres",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	rbdPlugin := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid"},
+		Spec:       corev1.PodSpec{NodeName: "w-new"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-0"},
+		Message:        "rpc error: code = Internal desc = rbd: image csi-vol-123 is locked by watcher 10.0.0.5",
+		LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(oldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL on RBD exclusive lock, got %+v", res)
+	}
+	// Strictly fail-closed: old node w-old is alive -> csi-rbdplugin must NOT be deleted!
+	if got, err := cs.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err != nil || got == nil {
+		t.Fatalf("must fail-closed when old node is alive, got err=%v", err)
+	}
+}
+
+func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fencedOldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-old"},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{Key: kube.TaintNodeOutOfService, Effect: corev1.TaintEffectNoExecute}},
+		},
+	}
+	newNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-new"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	pvcObj := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-pg-0"},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"},
+	}
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-old"},
+		Spec: storagev1.VolumeAttachmentSpec{
+			NodeName: "w-old",
+			Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-1")},
+		},
+	}
+	stuckPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "db",
+			Name:              "pg-0",
+			UID:               "pg-uid",
+			CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "w-new",
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pg-0"},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "postgres",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	rbdPlugin := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-new", UID: "rbd-uid"},
+		Spec:       corev1.PodSpec{NodeName: "w-new"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-0"},
+		Message:        "rbd: image csi-vol-123 is locked by other client",
+		LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+	}
+	lhVol := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "longhorn.io/v1beta2",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"namespace": "longhorn-system", "name": "pvc-lh-1", "uid": "lh-1"},
+		"status":     map[string]any{"robustness": "faulted", "currentNodeID": "w-old"},
+	}}
+
+	kinds := testutil.DynListKinds()
+	kinds[kube.GVRLonghornVolume] = "VolumeList"
+	dyn := testutil.NewFakeDyn(kinds, lhVol)
+	cs := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
+
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL on RBD lock and faulted Longhorn volume, got %+v", res)
+	}
+	if _, err := cs.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err == nil {
+		t.Fatalf("expected csi-rbdplugin-new to be deleted when old node is out-of-service")
+	}
+	gLH := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
+		map[string]string{"namespace": "longhorn-system", "kind": "Volume", "name": "pvc-lh-1", "reason": distCSIReasonLonghornFaulted})
+	if gLH == nil || gLH.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected Longhorn faulted gauge=1, got %v", gLH)
+	}
+
+	// Verify dry-run suppresses delete.
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameDistributedCSILockGuard: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+}

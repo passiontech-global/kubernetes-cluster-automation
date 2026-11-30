@@ -77,7 +77,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 105-check roster in sweep order, which is what
+// the full 114-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -199,6 +199,16 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: watchdogs.CheckNameCronJobAllowRunawayGuard, New: watchdogs.NewCronJobAllowRunawayGuard},
 		{Name: watchdogs.CheckNameAPIServerEventChurnGuard, New: watchdogs.NewAPIServerEventChurnGuard},
 		{Name: watchdogs.CheckNameKyvernoUpdateRequestGuard, New: watchdogs.NewKyvernoUpdateRequestGuard},
+		// Wave 9 standalone checks — appended at end of healthRows.
+		{Name: watchdogs.CheckNameKMSSecretMigrator, New: watchdogs.NewKMSSecretMigrator},
+		{Name: watchdogs.CheckNameLivenessProbeCascadeGuard, New: watchdogs.NewLivenessProbeCascadeGuard},
+		{Name: watchdogs.CheckNameCPUCFSThrottleGuard, New: watchdogs.NewCPUCFSThrottleGuard},
+		{Name: nodehealth.CheckNameAutoscalerNodeClaimGuard, New: nodehealth.NewAutoscalerNodeClaimGuard},
+		{Name: nethealth.CheckNameExternalDNSHealthGuard, New: nethealth.NewExternalDNSHealthGuard},
+		{Name: gitops.CheckNameArgoRolloutsGuard, New: gitops.NewArgoRolloutsGuard},
+		{Name: gitops.CheckNameFluxImageAutomationGuard, New: gitops.NewFluxImageAutomationGuard},
+		{Name: pvc.CheckNameDistributedCSILockGuard, New: pvc.NewDistributedCSILockGuard},
+		{Name: datastore.CheckNameDatastoreWedgeGuard, New: datastore.NewDatastoreWedgeGuard},
 	}
 }
 
@@ -366,8 +376,11 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// kyverno-updaterequest-guard reach AllPods on empty fakes (+1 each), while
 	// env-secret-config-drift, cronjob-allow-runaway-guard, and
 	// apiserver-event-churn-guard skip/return cleanly (+0) -> fifty-three total.
-	if got := errCount() - before; got != 53 {
-		t.Fatalf("run errors delta = %v, want 53", got)
+	// Wave 9: liveness-probe-cascade-guard, externaldns-health-guard, and
+	// distributed-csi-lock-guard reach AllPods on empty fakes (+1 each), while
+	// the other 6 Wave 9 checks skip/return cleanly (+0) -> fifty-six total.
+	if got := errCount() - before; got != 56 {
+		t.Fatalf("run errors delta = %v, want 56", got)
 	}
 }
 

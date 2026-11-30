@@ -385,4 +385,55 @@ var (
 		Group: "monitoring.coreos.com", Version: "v1", Resource: "servicemonitors"}
 	GVRPodMonitor = schema.GroupVersionResource{
 		Group: "monitoring.coreos.com", Version: "v1", Resource: "podmonitors"}
+
+	// ---------------------------------------------------------------
+	// Autoscaling NodeClaims & CAPI Machines (autoscaler-nodeclaim-guard).
+	// ---------------------------------------------------------------
+	GVRKarpenterNodeClaim = schema.GroupVersionResource{
+		Group: "karpenter.sh", Version: "v1", Resource: "nodeclaims"}
+	GVRKarpenterNodeClaimV1Beta1 = schema.GroupVersionResource{
+		Group: "karpenter.sh", Version: "v1beta1", Resource: "nodeclaims"}
+	KarpenterNodeClaimGVRs = []schema.GroupVersionResource{
+		GVRKarpenterNodeClaim, GVRKarpenterNodeClaimV1Beta1}
+	GVRCAPIMachine = schema.GroupVersionResource{
+		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "machines"}
+
+	// ---------------------------------------------------------------
+	// Flux Image Automation (flux-image-automation-guard).
+	// ---------------------------------------------------------------
+	GVRFluxImageRepositoryV1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1", Resource: "imagerepositories"}
+	GVRFluxImageRepositoryV1Beta2 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta2", Resource: "imagerepositories"}
+	GVRFluxImageRepositoryV1Beta1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta1", Resource: "imagerepositories"}
+	FluxImageRepositoryGVRs = []schema.GroupVersionResource{
+		GVRFluxImageRepositoryV1, GVRFluxImageRepositoryV1Beta2, GVRFluxImageRepositoryV1Beta1}
+
+	GVRFluxImagePolicyV1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1", Resource: "imagepolicies"}
+	GVRFluxImagePolicyV1Beta2 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta2", Resource: "imagepolicies"}
+	GVRFluxImagePolicyV1Beta1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta1", Resource: "imagepolicies"}
+	FluxImagePolicyGVRs = []schema.GroupVersionResource{
+		GVRFluxImagePolicyV1, GVRFluxImagePolicyV1Beta2, GVRFluxImagePolicyV1Beta1}
+
+	GVRFluxImageUpdateAutomationV1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1", Resource: "imageupdateautomations"}
+	GVRFluxImageUpdateAutomationV1Beta2 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta2", Resource: "imageupdateautomations"}
+	GVRFluxImageUpdateAutomationV1Beta1 = schema.GroupVersionResource{
+		Group: "image.toolkit.fluxcd.io", Version: "v1beta1", Resource: "imageupdateautomations"}
+	FluxImageUpdateAutomationGVRs = []schema.GroupVersionResource{
+		GVRFluxImageUpdateAutomationV1, GVRFluxImageUpdateAutomationV1Beta2, GVRFluxImageUpdateAutomationV1Beta1}
+
+	// ---------------------------------------------------------------
+	// Distributed CSI & Datastore operators (distributed-csi-lock-guard,
+	// datastore-wedge-guard).
+	// ---------------------------------------------------------------
+	GVRLonghornVolume = schema.GroupVersionResource{
+		Group: "longhorn.io", Version: "v1beta2", Resource: "volumes"}
+	GVRStrimziKafka = schema.GroupVersionResource{
+		Group: "kafka.strimzi.io", Version: "v1beta2", Resource: "kafkas"}
 )

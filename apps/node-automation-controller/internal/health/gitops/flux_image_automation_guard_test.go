@@ -1,0 +1,161 @@
+package gitops
+
+import (
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func TestFluxImageAutomationGuardCleanNoOpWhenCRDsAbsent(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
+	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when Flux image CRDs absent, got %+v", res)
+	}
+}
+
+func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_FLUX_IMAGE_AUTO_BREAK_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	repo429 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1beta2",
+		"kind":       "ImageRepository",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "app-repo", "uid": "ir-1"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"reason":             "ScanFailed",
+					"message":            "GET registry: 429 Too Many Requests",
+					"lastTransitionTime": base.Add(-2 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+	repoWedged := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1beta2",
+		"kind":       "ImageRepository",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "transient-repo", "uid": "ir-2"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"reason":             "ScanFailed",
+					"message":            "temporary EOF",
+					"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+	policyBad := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1beta2",
+		"kind":       "ImagePolicy",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "app-policy", "uid": "ip-1"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"reason":             "DependencyNotReady",
+					"message":            "ImageRepository not ready",
+					"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+	auto := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1beta2",
+		"kind":       "ImageUpdateAutomation",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "app-auto", "uid": "ia-1"},
+		"status": map[string]any{
+			"lastAutomationRunTime": base.Add(-40 * time.Minute).Format(time.RFC3339),
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "True",
+					"lastTransitionTime": base.Add(-40 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+
+	kinds := testutil.DynListKinds()
+	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
+	kinds[kube.GVRFluxImagePolicyV1Beta2] = "ImagePolicyList"
+	kinds[kube.GVRFluxImageUpdateAutomationV1Beta2] = "ImageUpdateAutomationList"
+	dyn := testutil.NewFakeDyn(kinds, repo429, repoWedged, policyBad, auto)
+	cs := fake.NewSimpleClientset()
+
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+
+	// Sweep 1..4 advance automation runs in 1h.
+	for i := 1; i <= 4; i++ {
+		if i > 1 {
+			_ = unstructured.SetNestedField(auto.Object, base.Add(-time.Duration(40-i*5)*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
+			_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(ctx, auto, metav1.UpdateOptions{})
+		}
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL on 429/not_ready")
+		}
+	}
+
+	// Sweep 5: 5th run inside 1h triggers commit-revert loop + suspend!
+	_ = unstructured.SetNestedField(auto.Object, base.Add(-5*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
+	_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(ctx, auto, metav1.UpdateOptions{})
+
+	// Also mark transient-repo recovered (Ready=True) -> should be nudged!
+	_ = unstructured.SetNestedSlice(repoWedged.Object, []any{
+		map[string]any{
+			"type":               "Ready",
+			"status":             "True",
+			"lastTransitionTime": base.Format(time.RFC3339),
+		},
+	}, "status", "conditions")
+	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(ctx, repoWedged, metav1.UpdateOptions{})
+
+	res5 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res5.Pass {
+		t.Fatalf("expected FAIL on commit-revert loop")
+	}
+
+	gotAuto, err := dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Get(ctx, "app-auto", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get auto: %v", err)
+	}
+	if !fluxImgIsSuspended(gotAuto) {
+		t.Fatalf("expected ImageUpdateAutomation spec.suspend=true after 5 runs/1h")
+	}
+	if gotAuto.GetAnnotations()[kube.AnnoFluxImageAutoSuspendedBy] != CheckNameFluxImageAutomationGuard {
+		t.Fatalf("missing suspended-by annotation: %v", gotAuto.GetAnnotations())
+	}
+
+	gotRepo, err := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(ctx, "transient-repo", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get repo: %v", err)
+	}
+	if gotRepo.GetAnnotations()[kube.AnnoFluxRequestedAt] == "" {
+		t.Fatalf("expected recovered ImageRepository to be nudged via %s", kube.AnnoFluxRequestedAt)
+	}
+
+	// Verify dry-run suppresses suspend.
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+}

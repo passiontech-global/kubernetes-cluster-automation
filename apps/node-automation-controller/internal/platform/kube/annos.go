@@ -256,6 +256,38 @@ const (
 	// the last manual nebula-cert-rotator Job triggered by
 	// cert-drift-auditor on CronJob/nebula-cert-rotator (24h cooldown).
 	AnnoLastNebulaRotatorTrigger = "passiontech.dev/last-nebula-rotator-trigger"
+	// AnnoKMSKeyGeneration records the KMSv2 key generation / keyID on
+	// a Secret (after re-encryption) or on a Namespace as target keyID
+	// for kms-secret-migrator.
+	AnnoKMSKeyGeneration = "passiontech.dev/kms-key-generation"
+	// AnnoLivenessCascadeHold marks a Deployment/StatefulSet held by
+	// liveness-probe-cascade-guard during a correlated liveness-probe
+	// restart storm (auto-cleared on recovery).
+	AnnoLivenessCascadeHold = "passiontech.dev/liveness-cascade-hold"
+	// AnnoLivenessCascadePausedBy records that liveness-probe-cascade-guard
+	// set spec.paused=true on a Deployment so recovery only unpauses
+	// Deployments paused by the guard.
+	AnnoLivenessCascadePausedBy = "passiontech.dev/liveness-cascade-paused-by"
+	// AnnoLivenessCascadeBreakOptIn opts a Deployment/StatefulSet into
+	// (or out of with "false") liveness-probe-cascade-guard rollout pause /
+	// storm-hold annotation.
+	AnnoLivenessCascadeBreakOptIn = "passiontech.dev/liveness-cascade-break"
+	// AnnoCPUCFSResizeOptIn opts a Pod or workload into (or out of with
+	// "false") cpu-cfs-throttle-guard in-place CPU limit bumps.
+	AnnoCPUCFSResizeOptIn = "passiontech.dev/cpu-cfs-resize"
+	// AnnoCPUCFSResizeOrigLimit records the per-container baseline CPU
+	// limit JSON map on a Pod resized by cpu-cfs-throttle-guard so the
+	// 2x baseline cap survives restarts.
+	AnnoCPUCFSResizeOrigLimit = "passiontech.dev/cpu-cfs-resize-orig-limit"
+	// AnnoFluxImageAutoBreakOptIn opts a Flux ImageUpdateAutomation into
+	// (or out of with "false") flux-image-automation-guard loop suspension.
+	AnnoFluxImageAutoBreakOptIn = "passiontech.dev/flux-image-auto-break"
+	// AnnoFluxImageAutoSuspendedBy marks an ImageUpdateAutomation
+	// suspended by flux-image-automation-guard.
+	AnnoFluxImageAutoSuspendedBy = "passiontech.dev/flux-image-auto-suspended-by"
+	// AnnoLastFluxImageRepoNudge records the RFC3339 timestamp of the
+	// last reconcile nudge stamped on a recovered ImageRepository.
+	AnnoLastFluxImageRepoNudge = "passiontech.dev/last-flux-imagerepo-nudge"
 )
 
 // ---------------------------------------------------------------------------
