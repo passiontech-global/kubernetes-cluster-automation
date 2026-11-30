@@ -168,4 +168,36 @@ func TestReconcileBootEdgeCases(t *testing.T) {
 			t.Fatal("npd-reboot-pending survived ClearRebootPending")
 		}
 	})
+
+	t.Run("pending marker write failure keeps RAM fallback and preserves old boot-id on disk", func(t *testing.T) {
+		s, _, _ := newTestStore(t)
+		testutil.WriteFile(t, filepath.Join(s.Dir, bootIDFile), "boot-old\n")
+		s.Enter(latchdefs.LatchKernelSoftLockup, "pre-reboot")
+
+		// Block atomic rename onto rebootPendingFile by placing a non-empty directory there.
+		blocker := filepath.Join(s.Dir, rebootPendingFile)
+		if err := os.MkdirAll(filepath.Join(blocker, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := s.ReconcileBoot("boot-new")
+		if !res.Rebooted {
+			t.Fatal("expected Rebooted=true even when npd-reboot-pending disk write fails")
+		}
+		if s.Exists(latchdefs.LatchKernelSoftLockup) {
+			t.Fatal("boot-scoped latch survived reboot despite disk write failure on pending marker")
+		}
+		// boot-id must NOT advance on disk so a crash still re-detects the reboot.
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(s.Dir, bootIDFile))); got != "boot-old" {
+			t.Fatalf("boot-id=%q want boot-old when npd-reboot-pending write failed", got)
+		}
+		// RAM fallback keeps IsRebootPending true in the current process until cleared.
+		if !s.IsRebootPending("boot-new") {
+			t.Fatal("expected IsRebootPending(boot-new)=true via RAM fallback")
+		}
+		s.ClearRebootPending()
+		if s.IsRebootPending("boot-new") {
+			t.Fatal("expected IsRebootPending(boot-new)=false after ClearRebootPending")
+		}
+	})
 }

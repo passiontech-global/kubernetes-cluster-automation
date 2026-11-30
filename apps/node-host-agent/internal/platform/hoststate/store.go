@@ -93,6 +93,11 @@ type sharedState struct {
 	// systemctl restart above all) storms until the disk recovers.
 	// Bounded by the fixed set of budget names callers use.
 	lastSpent map[string]int64
+	// rebootPendingBootID is the in-RAM mirror of npd-reboot-pending
+	// (guarded by mu) so an ENOSPC/EROFS write failure on boot still
+	// suppresses pre-reboot KernelDeadlock seeding in the current
+	// process until ClearRebootPending runs.
+	rebootPendingBootID string
 	// ramMu guards ramEpochs — a SEPARATE mutex from mu because
 	// Epoch/Exists read it from paths that already hold mu
 	// (rateOKInLocked, enterLocked): a nested lock on mu would

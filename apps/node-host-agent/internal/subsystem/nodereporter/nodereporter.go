@@ -112,6 +112,21 @@ type Reporter struct {
 	// initialization — periodic refreshes are the hygiene
 	// subsystems' job (BUG-H1), the reporter only reads them.
 	heartbeatInit bool
+
+	// bootID caches <ProcRoot>/sys/kernel/random/boot_id once read
+	// (immutable for the OS boot lifetime); bootReconciled and
+	// rebootCleared avoid re-reading boot-id / npd-reboot-pending
+	// on every steady-state cycle once handled.
+	bootID         string
+	bootReconciled bool
+	rebootCleared  bool
+}
+
+func (r *Reporter) hostBootID() string {
+	if r.bootID == "" {
+		r.bootID = procfs.BootID(r.cfg.ProcRoot)
+	}
+	return r.bootID
 }
 
 // New returns a Reporter and registers its metrics on reg. A nil
@@ -287,14 +302,17 @@ func (r *Reporter) Cycle(ctx context.Context) {
 	// startup, so this is a fast same-boot no-op, while standalone
 	// Reporter callers (or fresh dirs created by InitHeartbeatFiles)
 	// still clean up pre-reboot boot-scoped latches in time.
-	if r.state != nil {
-		if bootID := procfs.BootID(r.cfg.ProcRoot); bootID != "" {
+	if r.state != nil && !r.bootReconciled {
+		if bootID := r.hostBootID(); bootID != "" {
 			if res := r.state.ReconcileBoot(bootID); res.Rebooted {
 				logger().Warn("nodereporter: host OS reboot detected — cleared pre-reboot boot-scoped latches",
 					"node", r.cfg.NodeName,
 					"previousBootID", res.PreviousBootID,
 					"currentBootID", res.CurrentBootID,
 					"clearedLatches", res.ClearedLatches)
+			}
+			if r.heartbeatInit {
+				r.bootReconciled = true
 			}
 		}
 	}

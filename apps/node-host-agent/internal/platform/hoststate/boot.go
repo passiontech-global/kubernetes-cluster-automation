@@ -97,12 +97,16 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 		return res
 	}
 
-	// Cross-boot reboot confirmed: persist npd-reboot-pending BEFORE
-	// advancing boot-id so a crash before nodereporter's first sync
-	// never loses the signal to skip pre-reboot KernelDeadlock seeding.
+	// Cross-boot reboot confirmed: record RAM fallback AND persist
+	// npd-reboot-pending BEFORE advancing boot-id so neither a disk
+	// write error (ENOSPC/EROFS) nor a crash before nodereporter's
+	// first sync loses the signal to skip pre-reboot KernelDeadlock
+	// seeding.
+	s.shared.rebootPendingBootID = currentBootID
 	pendingPath := filepath.Join(s.Dir, rebootPendingFile)
-	if werr := fsx.WriteFileAtomicBytes(pendingPath, []byte(currentBootID+"\n")); werr != nil {
-		s.log().Warn("npd-reboot-pending marker write failed", "path", pendingPath, "error", werr)
+	pendingErr := fsx.WriteFileAtomicBytes(pendingPath, []byte(currentBootID+"\n"))
+	if pendingErr != nil {
+		s.log().Warn("npd-reboot-pending marker write failed", "path", pendingPath, "error", pendingErr)
 	}
 	for _, name := range latchdefs.BootScopedLatches() {
 		if s.shared.owners != nil {
@@ -116,8 +120,13 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	if rerr := os.Remove(fsErrPath); rerr != nil && !os.IsNotExist(rerr) {
 		s.log().Debug("pre-reboot kmsg-fs-error remove failed", "path", fsErrPath, "error", rerr)
 	}
-	if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
-		s.log().Warn("boot-id marker update failed", "path", bootIDPath, "error", werr)
+	// Only advance boot-id once npd-reboot-pending is safely persisted on
+	// disk: if pendingPath failed to write, keep the old boot-id on disk
+	// so a crash before nodereporter syncs still re-detects the reboot.
+	if pendingErr == nil {
+		if werr := fsx.WriteFileAtomicBytes(bootIDPath, []byte(currentBootID+"\n")); werr != nil {
+			s.log().Warn("boot-id marker update failed", "path", bootIDPath, "error", werr)
+		}
 	}
 	res.Rebooted = true
 	res.ClearedLatches = cleared
@@ -141,6 +150,9 @@ func (s *Store) IsRebootPending(currentBootID string) bool {
 	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
+	if s.shared.rebootPendingBootID == currentBootID {
+		return true
+	}
 	raw, err := os.ReadFile(filepath.Join(s.Dir, rebootPendingFile))
 	if err != nil {
 		return false
@@ -156,6 +168,7 @@ func (s *Store) ClearRebootPending() {
 	}
 	s.shared.mu.Lock()
 	defer s.shared.mu.Unlock()
+	s.shared.rebootPendingBootID = ""
 	p := filepath.Join(s.Dir, rebootPendingFile)
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		s.log().Debug("npd-reboot-pending remove failed", "path", p, "error", err)

@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -248,8 +247,15 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	// reporter re-reads the node every cycle and never acts on
 	// stale-vs-current ordering (the PATCH below is unconditional),
 	// so the Kine/etcd load cut is free.
-	bootID := procfs.BootID(r.cfg.ProcRoot)
-	rebootPending := r.state != nil && r.state.IsRebootPending(bootID)
+	rebootPending := false
+	if r.state != nil && !r.rebootCleared {
+		if bootID := r.hostBootID(); bootID != "" {
+			rebootPending = r.state.IsRebootPending(bootID)
+			if !rebootPending && r.bootReconciled {
+				r.rebootCleared = true
+			}
+		}
+	}
 	node, getErr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
 		metav1.GetOptions{ResourceVersion: "0"})
 	if getErr == nil {
@@ -318,6 +324,7 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	if !changed && !heartbeatDue {
 		if rebootPending {
 			r.state.ClearRebootPending()
+			r.rebootCleared = true
 		}
 		return nil
 	}
@@ -364,6 +371,7 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	}
 	if rebootPending {
 		r.state.ClearRebootPending()
+		r.rebootCleared = true
 	}
 	return nil
 }

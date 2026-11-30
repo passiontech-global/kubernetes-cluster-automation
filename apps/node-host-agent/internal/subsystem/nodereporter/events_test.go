@@ -1111,3 +1111,24 @@ func TestSplitLogLineCRLF(t *testing.T) {
 		t.Fatalf("msg2=%q ts2=%v want %q zero", msg2, ts2, "no-ts")
 	}
 }
+
+// TestBootScopedClearActionLinesDoNotMatchEventRules guards against
+// adding a BootScoped latch whose bare name matches a legacy
+// unanchored rule in logRules (which would emit a false Warning Event
+// when hoststate.ReconcileBoot logs "ACTION: cleared pre-reboot latch").
+func TestBootScopedClearActionLinesDoNotMatchEventRules(t *testing.T) {
+	for _, name := range latchdefs.BootScopedLatches() {
+		line := fmt.Sprintf("ACTION: cleared pre-reboot latch %s%s (old_boot=boot-1 new_boot=boot-2)",
+			latchdefs.LatchFilePrefix, name)
+		for _, r := range logRules {
+			if r.re.MatchString(line) {
+				t.Errorf("boot-scoped clear log line %q matched warning logRule %q", line, r.reason)
+			}
+		}
+		for _, r := range exitLogRules {
+			if r.re.MatchString(line) {
+				t.Errorf("boot-scoped clear log line %q matched exitLogRule %q", line, r.reason)
+			}
+		}
+	}
+}
