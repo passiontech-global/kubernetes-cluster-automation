@@ -97,6 +97,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/criticalns"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/orphansweep"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/postureaudit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/timeoutclamp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/unmeshed"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -169,6 +170,7 @@ type webhookGuard struct {
 	timeoutClamp timeoutclamp.Sweeper
 	critical     criticalns.Sweeper
 	celPolicy    celpolicy.Sweeper
+	postureAudit postureaudit.Sweeper
 	auditor      unmeshed.Auditor
 }
 
@@ -252,6 +254,7 @@ func (g *webhookGuard) run(ctx context.Context) error {
 	// subpackage — so they read post-breaker webhook state.
 	g.critical.Sweep(snap)
 	celErr := g.celPolicy.Sweep(ctx, snap)
+	postureErr := g.postureAudit.Sweep(ctx, snap)
 	unmeshedErr := g.auditor.Sweep(ctx, snap)
-	return errors.Join(orphanErr, breakerErr, conversionErr, bootErr, timeoutErr, celErr, unmeshedErr)
+	return errors.Join(orphanErr, breakerErr, conversionErr, bootErr, timeoutErr, celErr, postureErr, unmeshedErr)
 }

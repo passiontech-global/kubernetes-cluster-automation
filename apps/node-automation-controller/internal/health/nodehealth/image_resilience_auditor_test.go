@@ -9,9 +9,11 @@ package nodehealth
 import (
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -351,4 +353,131 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 			t.Fatalf("expected victoria-metrics mutable_tag risk gauge=1, got (%v, %v)", v, ok)
 		}
 	})
+}
+
+func TestImageResilienceAuditor_UnboundedEmptyDir(t *testing.T) {
+	t.Cleanup(func() { unboundedEmptyDirGauge.Reset() })
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	memDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "cache-oom", UID: "uid-mem"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+					Volumes: []corev1.Volume{{
+						Name:         "shm",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+					}},
+				},
+			},
+		},
+	}
+	diskSTS := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "scratch-disk", UID: "uid-disk"},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+					Volumes: []corev1.Volume{{
+						Name:         "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					}},
+				},
+			},
+		},
+	}
+	boundedDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "bounded"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+					Volumes: []corev1.Volume{{
+						Name: "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+							Medium:    corev1.StorageMediumMemory,
+							SizeLimit: ptr.To(resource.MustParse("256Mi")),
+						}},
+					}},
+				},
+			},
+		},
+	}
+	scaledZeroDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "scaled-zero"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(0)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+					Volumes: []corev1.Volume{{
+						Name:         "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					}},
+				},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(memDep, diskSTS, boundedDep, scaledZeroDep)
+	p := testProber(cs)
+	p.Now = func() time.Time { return now }
+	ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
+
+	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("default mode must return PASS, got %+v", res)
+	}
+
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "user-app", "workload": "Deployment/cache-oom", "medium": "memory"}); !ok || v != 1 {
+		t.Fatalf("expected memory unbounded_emptydir=1, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "user-app", "workload": "StatefulSet/scratch-disk", "medium": "disk"}); !ok || v != 1 {
+		t.Fatalf("expected disk unbounded_emptydir=1, got (%v, %v)", v, ok)
+	}
+	for _, excluded := range []string{"Deployment/bounded", "Deployment/scaled-zero"} {
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+			map[string]string{"namespace": "user-app", "workload": excluded, "medium": "memory"}); ok {
+			t.Fatalf("workload %s must not be flagged", excluded)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+			map[string]string{"namespace": "user-app", "workload": excluded, "medium": "disk"}); ok {
+			t.Fatalf("workload %s must not be flagged", excluded)
+		}
+	}
+
+	evs, err := cs.EventsV1().Events("user-app").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 2 {
+		t.Fatalf("expected 2 UnboundedEmptyDirRisk Warning events, got %d", len(evs.Items))
+	}
+	for _, ev := range evs.Items {
+		if ev.Reason != "UnboundedEmptyDirRisk" {
+			t.Fatalf("unexpected event reason %q", ev.Reason)
+		}
+	}
+
+	// Second sweep within 1h rate-limits events; fixing sizeLimit prunes gauge.
+	now = now.Add(10 * time.Minute)
+	memDep.Spec.Template.Spec.Volumes[0].EmptyDir.SizeLimit = ptr.To(resource.MustParse("128Mi"))
+	if _, err := cs.AppsV1().Deployments("user-app").Update(ctx, memDep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "user-app", "workload": "Deployment/cache-oom", "medium": "memory"}); ok {
+		t.Fatal("stale memory unbounded_emptydir series not pruned after setting sizeLimit")
+	}
+	evsAfter, _ := cs.EventsV1().Events("user-app").List(ctx, metav1.ListOptions{})
+	if len(evsAfter.Items) != 2 {
+		t.Fatalf("expected UnboundedEmptyDirRisk rate-limited at 2 events, got %d", len(evsAfter.Items))
+	}
 }

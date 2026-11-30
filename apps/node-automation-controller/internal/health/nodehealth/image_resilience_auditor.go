@@ -14,11 +14,15 @@ package nodehealth
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -34,15 +38,26 @@ const (
 
 	imageRiskPullPolicyAlways = "pull_policy_always"
 	imageRiskMutableTag       = "mutable_tag"
+
+	emptyDirMediumMemory  = "memory"
+	emptyDirMediumDisk    = "disk"
+	emptyDirEventCooldown = time.Hour
 )
 
-var workloadImageResilienceRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_workload_image_resilience_risk",
-	Help: "1 while a critical-namespace workload uses imagePullPolicy=Always or a mutable/unpinned image tag.",
-}, []string{"namespace", "workload", "reason"})
+var (
+	workloadImageResilienceRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_workload_image_resilience_risk",
+		Help: "1 while a critical-namespace workload uses imagePullPolicy=Always or a mutable/unpinned image tag.",
+	}, []string{"namespace", "workload", "reason"})
+
+	unboundedEmptyDirGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_unbounded_emptydir",
+		Help: "1 while an active workload uses an emptyDir volume without sizeLimit (memory = host OOM vector, disk = inode/DiskPressure vector).",
+	}, []string{"namespace", "workload", "medium"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(workloadImageResilienceRiskGauge)
+	ctrlmetrics.Registry.MustRegister(workloadImageResilienceRiskGauge, unboundedEmptyDirGauge)
 }
 
 type imageResilienceAuditorCheck struct {
@@ -51,6 +66,8 @@ type imageResilienceAuditorCheck struct {
 	auditNamespaces map[string]bool
 	failOnRisk      bool
 	emitted         state.GaugeLedger[string]
+	emptyDirEmitted state.GaugeLedger[string]
+	emptyDirEvents  state.CooldownSet
 }
 
 // NewImageResilienceAuditorCheck builds the image-resilience-auditor check,
@@ -82,10 +99,16 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var rep probefw.SweepReport
-	flagged := map[string]bool{}
+	now := c.Now()
+	log := logf.FromContext(ctx)
+	c.emptyDirEvents.PruneExpired(now, 2*emptyDirEventCooldown)
 
-	audit := func(ns, kind, name string, spec corev1.PodSpec) {
+	var rep probefw.SweepReport
+	var emptyDirRep probefw.SweepReport
+	flagged := map[string]bool{}
+	emptyDirFlagged := map[string]bool{}
+
+	auditImages := func(ns, kind, name string, spec corev1.PodSpec) {
 		workload := kind + "/" + name
 		checkContainer := func(ctr corev1.Container) {
 			if ctr.ImagePullPolicy == corev1.PullAlways {
@@ -103,30 +126,105 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	auditEmptyDirs := func(ns, kind, name string, uid types.UID, spec corev1.PodSpec) {
+		var memVols, diskVols []string
+		for i := range spec.Volumes {
+			v := &spec.Volumes[i]
+			if v.EmptyDir == nil {
+				continue
+			}
+			if v.EmptyDir.SizeLimit != nil && !v.EmptyDir.SizeLimit.IsZero() {
+				continue
+			}
+			if v.EmptyDir.Medium == corev1.StorageMediumMemory {
+				memVols = append(memVols, v.Name)
+			} else {
+				diskVols = append(diskVols, v.Name)
+			}
+		}
+		if len(memVols) == 0 && len(diskVols) == 0 {
+			return
+		}
+		workload := kind + "/" + name
+		emitMedium := func(medium string, vols []string) {
+			if len(vols) == 0 {
+				return
+			}
+			slices.Sort(vols)
+			key := ns + "/" + workload + "/" + medium
+			if emptyDirFlagged[key] {
+				return
+			}
+			emptyDirFlagged[key] = true
+			emptyDirRep.Flag(unboundedEmptyDirGauge, key, []string{ns, workload, medium})
+			if c.failOnRisk {
+				rep.Find(fmt.Sprintf("%s/%s (unbounded_emptydir_%s)", ns, workload, medium))
+			}
+			var riskDesc string
+			if medium == emptyDirMediumMemory {
+				riskDesc = "with medium=Memory and no sizeLimit (host OOM vector)"
+			} else {
+				riskDesc = "with no sizeLimit (inode/DiskPressure vector)"
+			}
+			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
+				"emptydir/"+key, emptyDirEventCooldown, now, kube.WarningEvent{
+					Name:      kube.TruncatedEventName("unbounded-emptydir."+name, key, now),
+					Namespace: ns,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "apps/v1",
+						Kind:       kind,
+						Namespace:  ns,
+						Name:       name,
+						UID:        uid,
+					},
+					Reason: "UnboundedEmptyDirRisk",
+					Note: fmt.Sprintf("Workload %s/%s mounts unbounded emptyDir volume(s) [%s] %s",
+						ns, workload, strings.Join(vols, ", "), riskDesc),
+					ReportingInstance: CheckNameImageResilienceAuditor,
+					Now:               now,
+				})
+		}
+		emitMedium(emptyDirMediumMemory, memVols)
+		emitMedium(emptyDirMediumDisk, diskVols)
+	}
+
 	for i := range deps {
 		dep := &deps[i]
-		if !c.auditNamespaces[dep.Namespace] || dep.DeletionTimestamp != nil || isMutableImageExempt(ctx, dep) {
+		if dep.DeletionTimestamp != nil {
 			continue
 		}
-		audit(dep.Namespace, "Deployment", dep.Name, dep.Spec.Template.Spec)
+		if c.auditNamespaces[dep.Namespace] && !isMutableImageExempt(ctx, dep) {
+			auditImages(dep.Namespace, "Deployment", dep.Name, dep.Spec.Template.Spec)
+		}
+		if dep.Spec.Replicas == nil || *dep.Spec.Replicas > 0 {
+			auditEmptyDirs(dep.Namespace, "Deployment", dep.Name, dep.UID, dep.Spec.Template.Spec)
+		}
 	}
 	for i := range stss {
 		sts := &stss[i]
-		if !c.auditNamespaces[sts.Namespace] || sts.DeletionTimestamp != nil || isMutableImageExempt(ctx, sts) {
+		if sts.DeletionTimestamp != nil {
 			continue
 		}
-		audit(sts.Namespace, "StatefulSet", sts.Name, sts.Spec.Template.Spec)
+		if c.auditNamespaces[sts.Namespace] && !isMutableImageExempt(ctx, sts) {
+			auditImages(sts.Namespace, "StatefulSet", sts.Name, sts.Spec.Template.Spec)
+		}
+		if sts.Spec.Replicas == nil || *sts.Spec.Replicas > 0 {
+			auditEmptyDirs(sts.Namespace, "StatefulSet", sts.Name, sts.UID, sts.Spec.Template.Spec)
+		}
 	}
 	for i := range dss {
 		ds := &dss[i]
-		if !c.auditNamespaces[ds.Namespace] || ds.DeletionTimestamp != nil || isMutableImageExempt(ctx, ds) {
+		if ds.DeletionTimestamp != nil {
 			continue
 		}
-		audit(ds.Namespace, "DaemonSet", ds.Name, ds.Spec.Template.Spec)
+		if c.auditNamespaces[ds.Namespace] && !isMutableImageExempt(ctx, ds) {
+			auditImages(ds.Namespace, "DaemonSet", ds.Name, ds.Spec.Template.Spec)
+		}
+		auditEmptyDirs(ds.Namespace, "DaemonSet", ds.Name, ds.UID, ds.Spec.Template.Spec)
 	}
 	for i := range pods {
 		pod := &pods[i]
-		if !c.auditNamespaces[pod.Namespace] || pod.DeletionTimestamp != nil || isMutableImageExempt(ctx, pod) {
+		if pod.DeletionTimestamp != nil {
 			continue
 		}
 		if metav1.GetControllerOf(pod) != nil {
@@ -138,9 +236,13 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		if _, mirror := pod.Annotations["kubernetes.io/config.mirror"]; mirror {
 			continue
 		}
-		audit(pod.Namespace, "Pod", pod.Name, pod.Spec)
+		if c.auditNamespaces[pod.Namespace] && !isMutableImageExempt(ctx, pod) {
+			auditImages(pod.Namespace, "Pod", pod.Name, pod.Spec)
+		}
+		auditEmptyDirs(pod.Namespace, "Pod", pod.Name, pod.UID, pod.Spec)
 	}
 
+	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, workloadImageResilienceRiskGauge.DeleteLabelValues,
 		"workload image resilience risk: ", ", ")
 }

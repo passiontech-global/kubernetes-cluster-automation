@@ -6,6 +6,7 @@ package nodehealth
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,9 +14,11 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -44,6 +47,9 @@ type imagePullStormCheck struct {
 
 	recoverySeen  state.FirstSeenLedger
 	recoveryHeals state.CooldownSet
+
+	rateLimitEmitted state.GaugeLedger[string]
+	rateLimitEvents  state.CooldownSet
 }
 
 // NewImagePullStormCheck builds the image-pull-storm check.
@@ -64,6 +70,10 @@ const (
 	imagePullRecoveryCooldown   = 15 * time.Minute
 	imagePullTransientClearAge  = 3 * time.Minute
 	imagePullRecentEventGrace   = 6 * time.Minute
+
+	rateLimitEventCooldown   = time.Hour
+	annoImagePull429Pause    = "passiontech.dev/image-pull-429-pause"
+	annoImagePull429PausedAt = "passiontech.dev/image-pull-429-paused-at"
 )
 
 // pullWaitingReasons are the container waiting reasons that
@@ -101,13 +111,19 @@ var (
 		Name: "node_automation_image_pull_recovery_deletes_total",
 		Help: "Total pods deleted for transient or secret-rotated ImagePullBackOff fast recovery.",
 	}, []string{"namespace", "reason"})
+
+	imagePullRateLimitGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_image_pull_ratelimit",
+		Help: "1 while a workload has pods waiting in ImagePullBackOff/ErrImagePull due to registry 429 rate-limiting.",
+	}, []string{"namespace", "workload"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		imagePullBackoffPodsGauge,
 		registryPullOutageGauge,
-		imagePullRecoveryDeletesTotal)
+		imagePullRecoveryDeletesTotal,
+		imagePullRateLimitGauge)
 }
 
 // checkImagePullStorm scans all non-Succeeded pods for containers
@@ -121,6 +137,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.recoveryHeals.PruneExpired(now, imagePullRecoveryCooldown)
+	p.rateLimitEvents.PruneExpired(now, 2*rateLimitEventCooldown)
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
@@ -129,6 +146,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 		ns, name, reason, message string
 	}
 	var offenders []offender
+	var rateLimitPods []*corev1.Pod
 	namespaces := map[string]bool{}
 	outage := false
 	live := map[string]bool{} // container keys still storming this sweep
@@ -138,10 +156,15 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 			pod.DeletionTimestamp != nil {
 			continue
 		}
+		podRateLimited := false
 		checkState := func(cs corev1.ContainerStatus) {
 			w := cs.State.Waiting
 			if w == nil || !pullWaitingReasons[w.Reason] {
 				return
+			}
+			if (w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull") &&
+				isRateLimitPullMessage(w.Message) {
+				podRateLimited = true
 			}
 			// ContainerStateWaiting carries no timestamp in the
 			// Kubernetes API (the plan's waiting.startedAt does not
@@ -180,6 +203,9 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 		for _, s := range pod.Status.EphemeralContainerStatuses {
 			checkState(s)
 		}
+		if podRateLimited {
+			rateLimitPods = append(rateLimitPods, pod)
+		}
 	}
 	// Resolved/removed containers re-arm — a later storm restarts
 	// the window instead of inheriting the stale stamp.
@@ -199,6 +225,7 @@ func (p *imagePullStormCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		registryPullOutageGauge.Set(0)
 	}
+	p.handleRegistryRateLimits(ctx, log, rateLimitPods, now)
 	if p.recoveryEnabled {
 		p.recoverTransientImagePullBackOff(ctx, log, pods, now)
 	}
@@ -473,5 +500,255 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		imagePullRecoveryDeletesTotal.WithLabelValues(pod.Namespace, reason).Inc()
 		log.Info("ACTION: deleted ImagePullBackOff pod for fast recovery",
 			"pod", pod.Namespace+"/"+pod.Name, "reason", reason)
+	}
+}
+
+var rateLimitPullErrorMarkers = []string{
+	"429 too many requests",
+	"too many requests",
+	"toomanyrequests",
+	"rate limit",
+	"http 429",
+	"status: 429",
+	"status code 429",
+}
+
+func isRateLimitPullMessage(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	for _, perm := range permanentPullErrorMarkers {
+		if strings.Contains(lower, perm) {
+			return false
+		}
+	}
+	for _, m := range rateLimitPullErrorMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *imagePullStormCheck) handleRegistryRateLimits(
+	ctx context.Context,
+	log logr.Logger,
+	rateLimitPods []*corev1.Pod,
+	now time.Time,
+) {
+	var rlRep probefw.SweepReport
+	if len(rateLimitPods) == 0 && !p.recoveryEnabled {
+		rlRep.Close(&p.rateLimitEmitted, imagePullRateLimitGauge.DeleteLabelValues)
+		return
+	}
+
+	var deps []appsv1.Deployment
+	var depsErr error
+	depByKey := map[string]*appsv1.Deployment{}
+	rsToDep := map[string]string{}
+	var rssErr error
+
+	if len(rateLimitPods) > 0 || p.recoveryEnabled {
+		deps, depsErr = p.AllDeployments(ctx)
+		if depsErr != nil {
+			if !apierrors.IsForbidden(depsErr) {
+				metrics.IncError(p.Name)
+				log.Error(depsErr, "list deployments for 429 image-pull guard failed")
+			}
+		} else {
+			for i := range deps {
+				d := &deps[i]
+				depByKey[d.Namespace+"/"+d.Name] = d
+			}
+		}
+	}
+
+	if len(rateLimitPods) > 0 {
+		rss, err := p.AllReplicaSets(ctx)
+		rssErr = err
+		if err != nil {
+			if !apierrors.IsForbidden(err) {
+				metrics.IncError(p.Name)
+				log.Error(err, "list replicasets for 429 image-pull guard failed")
+			}
+		} else {
+			for i := range rss {
+				rs := &rss[i]
+				if owner := metav1.GetControllerOf(rs); owner != nil && owner.Kind == "Deployment" && owner.Name != "" {
+					rsToDep[rs.Namespace+"/"+rs.Name] = owner.Name
+				}
+			}
+		}
+	}
+
+	rateLimitedDeps := map[string]*appsv1.Deployment{}
+	seenWorkloads := map[string]bool{}
+	for _, pod := range rateLimitPods {
+		workload := "Pod/" + pod.Name
+		var ownerDep *appsv1.Deployment
+		if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
+			if ref.Kind == "ReplicaSet" {
+				if depName := rsToDep[pod.Namespace+"/"+ref.Name]; depName != "" {
+					workload = "Deployment/" + depName
+					ownerDep = depByKey[pod.Namespace+"/"+depName]
+				} else {
+					workload = "ReplicaSet/" + ref.Name
+				}
+			} else {
+				workload = ref.Kind + "/" + ref.Name
+			}
+		}
+		if ownerDep != nil {
+			rateLimitedDeps[ownerDep.Namespace+"/"+ownerDep.Name] = ownerDep
+		}
+
+		wk := pod.Namespace + "/" + workload
+		if seenWorkloads[wk] {
+			continue
+		}
+		seenWorkloads[wk] = true
+		rlRep.Flag(imagePullRateLimitGauge, wk, []string{pod.Namespace, workload})
+
+		regarding := corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Pod",
+			Namespace:  pod.Namespace,
+			Name:       pod.Name,
+			UID:        pod.UID,
+		}
+		if ownerDep != nil {
+			regarding = corev1.ObjectReference{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Namespace:  ownerDep.Namespace,
+				Name:       ownerDep.Name,
+				UID:        ownerDep.UID,
+			}
+		}
+		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.rateLimitEvents,
+			"ratelimit/"+wk, rateLimitEventCooldown, now, kube.WarningEvent{
+				Name:              kube.TruncatedEventName("image-ratelimit."+workload, wk, now),
+				Namespace:         pod.Namespace,
+				Regarding:         regarding,
+				Reason:            "ImageRegistryRateLimited",
+				Note:              fmt.Sprintf("Workload %s/%s is experiencing container registry 429 rate-limiting (ImagePullBackOff/ErrImagePull)", pod.Namespace, workload),
+				ReportingInstance: CheckNameImagePullStorm,
+				Now:               now,
+			})
+	}
+	rlRep.Close(&p.rateLimitEmitted, imagePullRateLimitGauge.DeleteLabelValues)
+
+	if !p.recoveryEnabled || depsErr != nil {
+		return
+	}
+
+	// Pause opt-in rolling Deployments hitting 429 to stop kubelet pull storms.
+	pauseKeys := make([]string, 0, len(rateLimitedDeps))
+	for k := range rateLimitedDeps {
+		pauseKeys = append(pauseKeys, k)
+	}
+	slices.Sort(pauseKeys)
+	for _, dk := range pauseKeys {
+		dep := rateLimitedDeps[dk]
+		if dep.DeletionTimestamp != nil || dep.Spec.Paused {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, dep, annoImagePull429Pause)), "true") {
+			continue
+		}
+		p.patchDeploymentPause429(ctx, log, dep, true, now)
+	}
+
+	// Auto-unpause Deployments we previously paused once 429 clears.
+	if rssErr != nil {
+		return // fail closed: cannot confirm 429 cleared without RS ownership map
+	}
+	for i := range deps {
+		dep := &deps[i]
+		if dep.DeletionTimestamp != nil || !dep.Spec.Paused {
+			continue
+		}
+		if kube.EffectiveAnno(ctx, dep, annoImagePull429PausedAt) == "" {
+			continue
+		}
+		if rateLimitedDeps[dep.Namespace+"/"+dep.Name] != nil {
+			continue
+		}
+		p.patchDeploymentPause429(ctx, log, dep, false, now)
+	}
+}
+
+func (p *imagePullStormCheck) patchDeploymentPause429(
+	ctx context.Context,
+	log logr.Logger,
+	dep *appsv1.Deployment,
+	pause bool,
+	now time.Time,
+) {
+	action := "unpause-deployment-429"
+	fluxKey := "unpause429/" + dep.Namespace + "/" + dep.Name
+	ck := probefw.SelfHealKey(CheckNameImagePullStorm, fluxKey)
+	var pausedAtVal any
+	if pause {
+		action = "pause-deployment-429"
+		fluxKey = "pause429/" + dep.Namespace + "/" + dep.Name
+		ck = probefw.SelfHealKey(CheckNameImagePullStorm, fluxKey)
+		pausedAtVal = now.UTC().Format(time.RFC3339)
+	}
+	proceed, unverifiable := p.HealAllowed(ctx, log, &p.recoveryHeals, ck, 0, now)
+	if unverifiable {
+		metrics.IncError(p.Name)
+		return
+	}
+	if !proceed {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]any{
+				annoImagePull429PausedAt: pausedAtVal,
+			},
+		},
+		"spec": map[string]any{
+			"paused": pause,
+		},
+	})
+	if err != nil {
+		heal.RefundGrant(now)
+		metrics.IncError(p.Name)
+		return
+	}
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           dep,
+		Action:        action,
+		Now:           now,
+		BudgetGranted: true,
+		FluxKind:      "Deployment",
+		FluxKey:       fluxKey,
+	}, func(ctx context.Context) error {
+		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
+			ctx, dep.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
+		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) {
+			metrics.IncError(p.Name)
+		}
+		log.Error(perr, "deployment 429 pause/unpause patch failed",
+			"deployment", dep.Namespace+"/"+dep.Name, "pause", pause)
+		return
+	}
+	if !executed {
+		return
+	}
+	p.InvalidateDeployments(ctx)
+	if pause {
+		log.Info("ACTION: paused Deployment rollout due to registry 429 rate-limit",
+			"deployment", dep.Namespace+"/"+dep.Name)
+	} else {
+		log.Info("ACTION: auto-unpaused Deployment rollout after registry 429 cleared",
+			"deployment", dep.Namespace+"/"+dep.Name)
 	}
 }

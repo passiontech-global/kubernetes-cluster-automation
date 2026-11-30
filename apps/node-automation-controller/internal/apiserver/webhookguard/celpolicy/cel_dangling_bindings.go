@@ -43,7 +43,7 @@ func init() {
 }
 
 func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstate.Snapshot,
-	censuses []*kindCensus, errPolicies map[string]bool, promErrs map[string]error) {
+	censuses []*kindCensus, errPolicies, eventErrPolicies map[string]bool, promErrs map[string]error) {
 
 	g := snap.G
 	log := logf.FromContext(ctx)
@@ -126,6 +126,18 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "typechecking")
 				s.emitCELExprWarning(ctx, g, p, "typechecking",
 					fmt.Sprintf("%s %q has %d status.typeChecking expression warning(s)", policyObjectKind(c.kind), p.Name, p.TypeCheckingWarnings), now)
+			}
+			if p.StatusCostBudgetErr {
+				seriesKey := p.key() + "/cost_budget_status"
+				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_status")
+				s.emitCELExprWarning(ctx, g, p, "cost_budget_status",
+					fmt.Sprintf("%s %q status reports CEL cost-budget/evaluation error: %s", policyObjectKind(c.kind), p.Name, p.StatusCostDetail), now)
+			}
+			if eventErrPolicies[p.key()] {
+				seriesKey := p.key() + "/cost_budget_events"
+				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_events")
+				s.emitCELExprWarning(ctx, g, p, "cost_budget_events",
+					fmt.Sprintf("%s %q has recent Kubernetes Events reporting CEL cost-budget/evaluation errors", policyObjectKind(c.kind), p.Name), now)
 			}
 		}
 	}

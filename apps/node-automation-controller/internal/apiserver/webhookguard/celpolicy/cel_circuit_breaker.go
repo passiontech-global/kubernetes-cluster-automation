@@ -33,9 +33,11 @@ const (
 	// with Flux (cicd shipwright-build-controller incident 2026-11-26).
 	celVAPErrorRateQuery = `sum by (policy) (rate(apiserver_validating_admission_policy_check_total{error_type!~"no_error|invalid_error"}[5m])) > 0`
 	celMAPErrorRateQuery = `sum by (policy) (rate(apiserver_mutating_admission_policy_check_total{error_type!~"no_error|invalid_error"}[5m])) > 0`
+
+	celEventLookback = 15 * time.Minute
 )
 
-func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) (map[string]bool, map[string]error, error) {
+func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) (map[string]bool, map[string]bool, map[string]error, error) {
 	s.brokenEmitted.Begin()
 	g := snap.G
 	log := logf.FromContext(ctx)
@@ -50,6 +52,17 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 		if joined := errors.Join(promErrs[KindValidatingPolicy], promErrs[KindMutatingPolicy]); joined != nil {
 			metrics.IncError(g.Queue)
 			log.Error(joined, "CEL policy evaluation error-rate Prometheus query failed")
+		}
+	}
+
+	var eventErrPolicies map[string]bool
+	evErrUnverifiable := false
+	if hasAnyPolicy(censuses) {
+		var evListErr error
+		eventErrPolicies, evErrUnverifiable, evListErr = listCELErrorEvents(ctx, g, now)
+		if evListErr != nil {
+			metrics.IncError(g.Queue)
+			log.Error(evListErr, "list Kubernetes Events for CEL cost-budget/evaluation errors failed")
 		}
 	}
 
@@ -83,7 +96,9 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 			}
 
 			paramMissing, paramUnverifiable := checkMissingParamRef(ctx, g, p, c.bindings[p.Name], &discoveryMemo)
-			celErrActive := errPolicies[key]
+			promActive := errPolicies[key]
+			costBudgetActive := p.StatusCostBudgetErr || eventErrPolicies[key]
+			celErrActive := promActive || costBudgetActive
 
 			var paramTripped, celErrTripped bool
 			if allowTrips {
@@ -103,7 +118,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 					celErrFaultSeen[key] = true
 					since, _ := s.celErrorSince.Observe(key, now)
 					celErrTripped = now.Sub(since) >= s.effTripWindow()
-				case !kindPromErr:
+				case !kindPromErr && !evErrUnverifiable:
 					s.celErrorSince.Forget(key)
 				default:
 					celErrFaultSeen[key] = true
@@ -112,15 +127,20 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 
 			faultActive := paramMissing || celErrActive
 			faultTripped := paramTripped || celErrTripped
-			faultUnverifiable := paramUnverifiable || kindPromErr
+			faultUnverifiable := paramUnverifiable || kindPromErr || evErrUnverifiable
 
 			if !broken {
 				s.recoverStreak.Reset(key)
 				if !allowTrips || !guardstate.FailClosed(p.FailurePolicy) || !faultTripped {
 					continue
 				}
-				reason := tripReason(paramTripped, celErrTripped)
-				tripped, vanished, err := s.tripPolicy(ctx, snap, p, reason, now)
+				reason := tripReason(paramTripped, promActive && celErrTripped, costBudgetActive && celErrTripped)
+				var fluxKind, fluxKey string
+				if costBudgetActive && !paramTripped && !promActive {
+					fluxKind = p.Kind
+					fluxKey = "cel_cost_breaker/" + key
+				}
+				tripped, vanished, err := s.tripPolicyWithFlux(ctx, snap, p, reason, fluxKind, fluxKey, now)
 				if err != nil {
 					patchErrs = append(patchErrs, err)
 					continue
@@ -142,12 +162,17 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 				s.recoverStreak.Reset(key)
 				vanished := false
 				if allowTrips && guardstate.FailClosed(p.FailurePolicy) {
-					reason := tripReason(paramMissing, celErrActive)
+					reason := tripReason(paramMissing, promActive, costBudgetActive)
 					if reason == "" {
 						reason = "fault_reassert"
 					}
+					var fluxKind, fluxKey string
+					if costBudgetActive && !paramMissing && !promActive {
+						fluxKind = p.Kind
+						fluxKey = "cel_cost_breaker/" + key
+					}
 					var err error
-					_, vanished, err = s.tripPolicy(ctx, snap, p, reason, now)
+					_, vanished, err = s.tripPolicyWithFlux(ctx, snap, p, reason, fluxKind, fluxKey, now)
 					if err != nil {
 						patchErrs = append(patchErrs, err)
 					}
@@ -200,7 +225,56 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 		s.paramMissingStreak.Prune(func(string) bool { return false })
 		s.celErrorSince.Prune(func(string) bool { return false })
 	}
-	return errPolicies, promErrs, errors.Join(patchErrs...)
+	return errPolicies, eventErrPolicies, promErrs, errors.Join(patchErrs...)
+}
+
+func hasAnyPolicy(censuses []*kindCensus) bool {
+	for _, c := range censuses {
+		if c.absent || c.skipped {
+			continue
+		}
+		if len(c.policies) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time) (map[string]bool, bool, error) {
+	if g == nil || g.CS == nil {
+		return nil, false, nil
+	}
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize}
+	events, err := kube.ListAll(ctx, opts, kube.Events(g.CS, metav1.NamespaceAll))
+	if err != nil {
+		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
+			return nil, false, nil
+		}
+		return nil, true, fmt.Errorf("list events for CEL policy errors: %w", err)
+	}
+	out := map[string]bool{}
+	for i := range events {
+		ev := &events[i]
+		if ev.InvolvedObject.Name == "" {
+			continue
+		}
+		var kind string
+		switch ev.InvolvedObject.Kind {
+		case "ValidatingAdmissionPolicy":
+			kind = KindValidatingPolicy
+		case "MutatingAdmissionPolicy":
+			kind = KindMutatingPolicy
+		default:
+			continue
+		}
+		if d := now.Sub(kube.EventTime(ev)); d < -time.Minute || d > celEventLookback {
+			continue
+		}
+		if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {
+			out[kind+"/"+ev.InvolvedObject.Name] = true
+		}
+	}
+	return out, false, nil
 }
 
 func hasAnyBrokenPolicy(censuses []*kindCensus) bool {
@@ -225,17 +299,17 @@ func (s *Sweeper) carryBrokenKind(kind string) {
 	}
 }
 
-func tripReason(paramFault, celErrFault bool) string {
-	switch {
-	case paramFault && celErrFault:
-		return "missing_param_ref+cel_eval_error"
-	case paramFault:
-		return "missing_param_ref"
-	case celErrFault:
-		return "cel_eval_error"
-	default:
-		return ""
+func tripReason(paramFault, celErrFault, costBudgetFault bool) string {
+	var parts []string
+	if paramFault {
+		parts = append(parts, "missing_param_ref")
 	}
+	if celErrFault {
+		parts = append(parts, "cel_eval_error")
+	} else if costBudgetFault {
+		parts = append(parts, "cel_cost_budget")
+	}
+	return strings.Join(parts, "+")
 }
 
 func queryCELErrorPolicies(ctx context.Context, g *guardstate.Guard) (map[string]bool, map[string]error) {
@@ -422,12 +496,18 @@ func checkMissingParamRef(ctx context.Context, g *guardstate.Guard,
 
 func (s *Sweeper) tripPolicy(ctx context.Context, snap *guardstate.Snapshot,
 	p *policyView, reason string, now time.Time) (tripped bool, vanished bool, err error) {
+	return s.tripPolicyWithFlux(ctx, snap, p, reason, "", "", now)
+}
+
+func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snapshot,
+	p *policyView, reason, fluxKind, fluxKey string, now time.Time) (tripped bool, vanished bool, err error) {
 
 	g := snap.G
 	log := logf.FromContext(ctx)
 	gateKey := "cel_breaker/" + p.key()
 	// Emergency Fail -> Ignore flip bypasses FluxPatchGate (matches
-	// circuitbreaker/circuit_sweep.go emergencyPatch).
+	// circuitbreaker/circuit_sweep.go emergencyPatch); cost-budget trips
+	// opt into FluxPatchGate via fluxKind/fluxKey to avoid GitOps ping-pong.
 	proceed, unverifiable := heal.AllowedV(ctx, log, g.Verdict, g.CS, g.Dyn, &s.heals, gateKey, 0, now)
 	if unverifiable {
 		metrics.IncError(g.Queue)
@@ -461,6 +541,8 @@ func (s *Sweeper) tripPolicy(ctx context.Context, snap *guardstate.Snapshot,
 		Action:        "trip-cel-policy",
 		Now:           now,
 		BudgetGranted: true,
+		FluxKind:      fluxKind,
+		FluxKey:       fluxKey,
 	}, func(ctx context.Context) error {
 		var perr error
 		patched, perr = p.patchFn(ctx, payload)

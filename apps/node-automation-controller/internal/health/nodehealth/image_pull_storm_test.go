@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func TestImagePullStormSingleNamespace(t *testing.T) {
@@ -365,4 +367,104 @@ func TestImagePullStormFastRecovery(t *testing.T) {
 			t.Fatalf("expected sibling pod del-ok deleted after 403 refund+disruption release, got err=%v", err)
 		}
 	})
+}
+
+func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
+	t.Cleanup(func() {
+		imagePullRateLimitGauge.Reset()
+		imagePullBackoffPodsGauge.Reset()
+		registryPullOutageGauge.Set(0)
+	})
+
+	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	depOptIn := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "api",
+			UID:         "uid-dep-api",
+			Annotations: map[string]string{annoImagePull429Pause: "true"},
+		},
+	}
+	depNoOptIn := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "worker", UID: "uid-dep-worker"},
+	}
+	rsOptIn := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "api-rs",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "api", Controller: ptr.To(true)}},
+		},
+	}
+	rsNoOptIn := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "worker-rs",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "worker", Controller: ptr.To(true)}},
+		},
+	}
+
+	podAPI := imagePullWaitingPod("apps", "api-pod", "ImagePullBackOff",
+		"toomanyrequests: You have reached your pull rate limit", 2*time.Minute)
+	podAPI.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-rs", Controller: ptr.To(true)}}
+	podWorker := imagePullWaitingPod("apps", "worker-pod", "ErrImagePull",
+		"429 Too Many Requests", 2*time.Minute)
+	podWorker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "worker-rs", Controller: ptr.To(true)}}
+
+	t.Setenv("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", "true")
+	heal.ConfigureBudget(10, time.Hour)
+	heal.ConfigureFluxConflictLoop(2, 30*time.Minute)
+	t.Cleanup(func() {
+		heal.ConfigureBudget(0, 0)
+		heal.ConfigureFluxConflictLoop(0, 0)
+	})
+
+	cs := fake.NewSimpleClientset(depOptIn, depNoOptIn, rsOptIn, rsNoOptIn, podAPI, podWorker)
+	p := testProber(cs)
+	p.Now = func() time.Time { return base }
+	chk := probetest.MustCheck[*imagePullStormCheck](t, p)
+
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_image_pull_ratelimit",
+		map[string]string{"namespace": "apps", "workload": "Deployment/api"}); !ok || v != 1 {
+		t.Fatalf("expected ratelimit gauge=1 for Deployment/api, got (%v, %v)", v, ok)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_image_pull_ratelimit",
+		map[string]string{"namespace": "apps", "workload": "Deployment/worker"}); !ok || v != 1 {
+		t.Fatalf("expected ratelimit gauge=1 for Deployment/worker, got (%v, %v)", v, ok)
+	}
+
+	gotAPI, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if !gotAPI.Spec.Paused || gotAPI.Annotations[annoImagePull429PausedAt] == "" {
+		t.Fatalf("expected opt-in Deployment/api paused with paused-at annotation, got paused=%v annos=%v",
+			gotAPI.Spec.Paused, gotAPI.Annotations)
+	}
+	gotWorker, _ := cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	if gotWorker.Spec.Paused {
+		t.Fatal("non-opt-in Deployment/worker must NOT be paused")
+	}
+
+	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	if len(evs.Items) != 2 {
+		t.Fatalf("expected 2 ImageRegistryRateLimited events, got %d", len(evs.Items))
+	}
+
+	// Clear 429 on podAPI -> auto-unpause Deployment/api and prune ratelimit gauge.
+	podAPI.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(ctx, podAPI, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	base = base.Add(5 * time.Minute)
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+
+	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if gotAPI.Spec.Paused || gotAPI.Annotations[annoImagePull429PausedAt] != "" {
+		t.Fatalf("expected Deployment/api auto-unpaused and annotation cleared, got paused=%v annos=%v",
+			gotAPI.Spec.Paused, gotAPI.Annotations)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_image_pull_ratelimit",
+		map[string]string{"namespace": "apps", "workload": "Deployment/api"}); ok {
+		t.Fatal("expected ratelimit gauge pruned for Deployment/api after recovery")
+	}
 }

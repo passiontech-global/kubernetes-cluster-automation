@@ -38,6 +38,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
@@ -171,6 +172,13 @@ type externalSecretNudge struct {
 	// persistence clock for the connect-sync auto-heal trigger (a
 	// pod back to healthy or gone re-arms the window).
 	syncDegradedSince state.FirstSeenLedger
+	// passStores holds per-pass SecretStore/ClusterSecretStore metadata
+	// and status 429 markers for ratelimit_guard.go; cleared after nudge().
+	passStores            map[string]esoStoreInfo
+	storeRateLimitEmitted state.GaugeLedger[string]
+	shortRefreshEmitted   state.GaugeLedger[string]
+	storeRateLimitEvents  state.CooldownSet
+	shortRefreshEvents    state.CooldownSet
 }
 
 // secretRead is one memoized Secrets().Get result — errors included
@@ -215,6 +223,11 @@ func (n *externalSecretNudge) resetESOState() {
 	if n.secretVerdicts != nil {
 		n.secretVerdicts = map[string]esSecretVerdict{}
 	}
+	n.passStores = nil
+	n.storeRateLimitEmitted.Begin()
+	n.storeRateLimitEmitted.Prune(esoStoreRateLimitedGauge.DeleteLabelValues)
+	n.shortRefreshEmitted.Begin()
+	n.shortRefreshEmitted.Prune(esoShortRefreshIntervalGauge.DeleteLabelValues)
 }
 
 func (n *externalSecretNudge) run(ctx context.Context) error {
@@ -260,7 +273,21 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 
 	recovered := false
 	seen := map[string]bool{}
+	n.passStores = map[string]esoStoreInfo{}
 	now := n.now.Now()
+	recordStore := func(kind, ns, name string, s *unstructured.Unstructured) {
+		key := kind + "/" + ns + "/" + name
+		rtl, rtlMsg := storeConditionRateLimited(s)
+		n.passStores[key] = esoStoreInfo{
+			kind:              kind,
+			namespace:         ns,
+			name:              name,
+			apiVersion:        s.GetAPIVersion(),
+			uid:               s.GetUID(),
+			statusRateLimited: rtl,
+			statusReason:      rtlMsg,
+		}
+	}
 	track := func(kind, ns, name string, isReady bool) {
 		key := kind + "/" + ns + "/" + name
 		seen[key] = true
@@ -284,6 +311,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 	// bounce the connect pod on a freshly created store.
 	for i := range stores.Items {
 		s := &stores.Items[i]
+		recordStore("ClusterSecretStore", "", s.GetName(), s)
 		c, ok := kube.ConditionOf(s.Object, "Ready")
 		if !ok {
 			continue
@@ -293,6 +321,7 @@ func (n *externalSecretNudge) run(ctx context.Context) error {
 	if namespacedStores != nil {
 		for i := range namespacedStores.Items {
 			s := &namespacedStores.Items[i]
+			recordStore("SecretStore", s.GetNamespace(), s.GetName(), s)
 			c, ok := kube.ConditionOf(s.Object, "Ready")
 			if !ok {
 				continue

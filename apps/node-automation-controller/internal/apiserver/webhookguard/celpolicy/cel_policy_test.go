@@ -1611,3 +1611,82 @@ func TestCELPolicyClusterScopedParamKind(t *testing.T) {
 		t.Fatalf("expected Fail after cluster-scoped param created, got %v", *got.Spec.FailurePolicy)
 	}
 }
+
+func TestCELPolicyCostBudgetStatusAndEventsCircuitBreaker(t *testing.T) {
+	t.Run("VAP status cost-limit trips under gate and respects dry-run", func(t *testing.T) {
+		vap := testVAP("vap-cost-status", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+		vap.Status.TypeChecking = &admissionv1.TypeChecking{
+			ExpressionWarnings: []admissionv1.ExpressionWarning{{
+				FieldRef: "spec.validations[0].expression",
+				Warning:  "estimated cost limit exceeded budget",
+			}},
+		}
+		cs := fake.NewSimpleClientset(vap)
+		s, g, now := newTestSweeperAndGuard(t, cs)
+
+		// Dry-run suppresses trip even past tripWindow.
+		heal.ConfigureDryRun(false, map[string]bool{"admission-webhook-guard": true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+		dctx := heal.WithModule(ctx, "admission-webhook-guard")
+		if err := s.Sweep(dctx, makeSnap(dctx, g)); err != nil {
+			t.Fatalf("dryrun Sweep 1: %v", err)
+		}
+		*now = now.Add(6 * time.Minute)
+		if err := s.Sweep(dctx, makeSnap(dctx, g)); err != nil {
+			t.Fatalf("dryrun Sweep 2: %v", err)
+		}
+		got, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-cost-status", metav1.GetOptions{})
+		if *got.Spec.FailurePolicy != admissionv1.Fail {
+			t.Fatalf("dry-run must not trip policy, got %v", *got.Spec.FailurePolicy)
+		}
+
+		// Live sweep trips to Ignore and emits celPolicyExpressionError{source=cost_budget_status}.
+		heal.ConfigureDryRun(false, nil)
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("live Sweep: %v", err)
+		}
+		got, _ = cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-cost-status", metav1.GetOptions{})
+		if *got.Spec.FailurePolicy != admissionv1.Ignore {
+			t.Fatalf("expected Ignore after cost-limit status persisted, got %v", *got.Spec.FailurePolicy)
+		}
+		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-cost-status", "cost_budget_status")); v != 1 {
+			t.Fatalf("expected cost_budget_status expression error gauge=1, got %v", v)
+		}
+	})
+
+	t.Run("MAP event evaluation error respects FluxPatchGate", func(t *testing.T) {
+		heal.ConfigureFluxConflictLoop(2, 30*time.Minute)
+		t.Cleanup(func() { heal.ConfigureFluxConflictLoop(0, 0) })
+
+		mapObj := testMAP("map-cost-event", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+		mapObj.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kustomize-controller"}}
+		nowTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+		ev := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-map-cost"},
+			InvolvedObject: corev1.ObjectReference{Kind: "MutatingAdmissionPolicy", Name: "map-cost-event"},
+			Reason:         "EvaluationError",
+			Message:        "CEL evaluation error: runtime cost budget exceeded",
+			LastTimestamp:  metav1.NewTime(nowTime),
+		}
+		cs := fake.NewSimpleClientset(mapObj, ev)
+		s, g, now := newTestSweeperAndGuard(t, cs)
+
+		// Pre-record 1 Flux conflict sighting so the 2nd hits FluxPatchGate limit (max=2).
+		_ = heal.FluxPatchGate(KindMutatingPolicy, mapObj, "cel_cost_breaker/"+KindMutatingPolicy+"/map-cost-event", *now)
+
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("Sweep 1: %v", err)
+		}
+		*now = now.Add(6 * time.Minute)
+		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
+			t.Fatalf("Sweep 2: %v", err)
+		}
+		got, _ := cs.AdmissionregistrationV1().MutatingAdmissionPolicies().Get(ctx, "map-cost-event", metav1.GetOptions{})
+		if *got.Spec.FailurePolicy != admissionv1.Fail {
+			t.Fatalf("FluxPatchGate should defer cost-budget trip on repeat conflict, got %v", *got.Spec.FailurePolicy)
+		}
+		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-cost-event", "cost_budget_events")); v != 1 {
+			t.Fatalf("expected cost_budget_events expression error gauge=1, got %v", v)
+		}
+	})
+}

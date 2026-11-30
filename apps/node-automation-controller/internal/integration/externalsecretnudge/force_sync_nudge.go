@@ -60,6 +60,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		n.secretReads = nil
 		n.secretIndex = nil
 		n.secretIndexOK = nil
+		n.passStores = nil
 	}()
 	list, esGVR, err := n.listES(ctx)
 	if err != nil {
@@ -134,6 +135,10 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 	// not blind it — the early returns below come after it.
 	n.auditEmptySecretKeys(ctx, list)
 
+	// Per-store 429 rate-limit anti-storm guard + short refreshInterval audit
+	// run on every census before storm / no-store-signal early returns.
+	rateLimitedStores := n.auditRateLimitsAndShortRefresh(ctx, list, now)
+
 	if storm {
 		log.Info("sweep done", "nudged", 0, "storm", true)
 		return nil
@@ -165,6 +170,10 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		// store gets nothing by design: a force-sync against a
 		// down store just burns a reconcile and re-fails.
 		if !n.esStoreReady(es) {
+			continue
+		}
+		if esUsesAnyStore(es, rateLimitedStores) {
+			log.Info("skip: store under 429 rate-limit pressure — suppressing force-sync nudge", "es", key)
 			continue
 		}
 		// Persisted cooldown — survives restarts: a force-sync /

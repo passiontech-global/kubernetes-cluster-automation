@@ -7,6 +7,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -58,8 +59,10 @@ type Sweeper struct {
 	critNSEmitted          state.GaugeLedger[string]
 	danglingBindingEmitted state.GaugeLedger[string]
 	celExprErrEmitted      state.GaugeLedger[string]
+	psaDriftEmitted        state.GaugeLedger[string]
 	heals                  state.CooldownSet
 	celAuditEventCooldown  state.CooldownSet
+	psaEventCooldown       state.CooldownSet
 
 	// Test seams (zero = production defaults).
 	tripWindow       time.Duration
@@ -99,6 +102,8 @@ type policyView struct {
 	MatchConstraints     *admissionv1.MatchResources
 	ParamKind            *admissionv1.ParamKind
 	TypeCheckingWarnings int
+	StatusCostBudgetErr  bool
+	StatusCostDetail     string
 	patchFn              func(ctx context.Context, payload []byte) (*policyView, error)
 }
 
@@ -113,6 +118,8 @@ func (p *policyView) applyPatched(next *policyView) {
 	p.MatchConstraints = next.MatchConstraints
 	p.ParamKind = next.ParamKind
 	p.TypeCheckingWarnings = next.TypeCheckingWarnings
+	p.StatusCostBudgetErr = next.StatusCostBudgetErr
+	p.StatusCostDetail = next.StatusCostDetail
 }
 
 type bindingView struct {
@@ -156,12 +163,15 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	}
 
 	censuses := []*kindCensus{&valCensus, &mutCensus}
-	errPolicies, promErrs, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
+	errPolicies, eventErrPolicies, promErrs, breakerErr := s.sweepCircuitBreaker(ctx, snap, censuses)
 	if breakerErr != nil {
 		errs = append(errs, breakerErr)
 	}
 	s.sweepCriticalNS(ctx, snap, censuses)
-	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, promErrs)
+	s.sweepDanglingAndCELErrors(ctx, snap, censuses, errPolicies, eventErrPolicies, promErrs)
+	if psaErr := s.sweepPSADrift(ctx, snap); psaErr != nil {
+		errs = append(errs, psaErr)
+	}
 	return errors.Join(errs...)
 }
 
@@ -231,8 +241,29 @@ func loadValidatingPolicies(ctx context.Context, g *guardstate.Guard) kindCensus
 
 func validatingPolicyView(g *guardstate.Guard, p *admissionv1.ValidatingAdmissionPolicy) policyView {
 	var warnings int
+	var statusCostErr bool
+	var statusCostDetail string
 	if p.Status.TypeChecking != nil {
 		warnings = len(p.Status.TypeChecking.ExpressionWarnings)
+		for _, ew := range p.Status.TypeChecking.ExpressionWarnings {
+			if hasCostBudgetOrEvalError(ew.Warning) {
+				statusCostErr = true
+				statusCostDetail = ew.Warning
+				break
+			}
+		}
+	}
+	if !statusCostErr {
+		for _, c := range p.Status.Conditions {
+			if hasCostBudgetOrEvalError(c.Reason + " " + c.Message) {
+				statusCostErr = true
+				statusCostDetail = c.Message
+				if statusCostDetail == "" {
+					statusCostDetail = c.Reason
+				}
+				break
+			}
+		}
 	}
 	return policyView{
 		Kind:                 KindValidatingPolicy,
@@ -245,6 +276,8 @@ func validatingPolicyView(g *guardstate.Guard, p *admissionv1.ValidatingAdmissio
 		MatchConstraints:     p.Spec.MatchConstraints,
 		ParamKind:            p.Spec.ParamKind,
 		TypeCheckingWarnings: warnings,
+		StatusCostBudgetErr:  statusCostErr,
+		StatusCostDetail:     statusCostDetail,
 		patchFn: func(ctx context.Context, payload []byte) (*policyView, error) {
 			patched, err := g.CS.AdmissionregistrationV1().ValidatingAdmissionPolicies().
 				Patch(ctx, p.Name, types.MergePatchType, payload, metav1.PatchOptions{})
@@ -255,6 +288,16 @@ func validatingPolicyView(g *guardstate.Guard, p *admissionv1.ValidatingAdmissio
 			return &v, nil
 		},
 	}
+}
+
+func hasCostBudgetOrEvalError(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "cost limit") ||
+		strings.Contains(lower, "budget") ||
+		strings.Contains(lower, "evaluation error")
 }
 
 func convertFailurePolicy[S ~string](fp *S) *admissionv1.FailurePolicyType {

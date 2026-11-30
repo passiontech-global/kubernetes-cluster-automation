@@ -1,0 +1,259 @@
+// posture_audit_test.go — unit tests for webhook rolling-update posture audit.
+package postureaudit
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+)
+
+func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
+	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "cert-manager-webhook"},
+		Webhooks: []admissionv1.ValidatingWebhook{
+			{
+				Name:          "webhook.cert-manager.io",
+				FailurePolicy: ptr.To(admissionv1.Fail),
+				ClientConfig: admissionv1.WebhookClientConfig{
+					Service: &admissionv1.ServiceReference{Namespace: "cert-manager", Name: "cert-manager-webhook"},
+				},
+			},
+			{
+				Name:          "ignored.example.com",
+				FailurePolicy: ptr.To(admissionv1.Ignore),
+				ClientConfig: admissionv1.WebhookClientConfig{
+					Service: &admissionv1.ServiceReference{Namespace: "cert-manager", Name: "ignored-svc"},
+				},
+			},
+		},
+	}
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "ds-webhook"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:          "ds.example.com",
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "kube-system", Name: "ds-svc"},
+			},
+		}},
+	}
+
+	svcCM := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cert-manager", Name: "cert-manager-webhook"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "cm-webhook"}},
+	}
+	svcIgnored := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cert-manager", Name: "ignored-svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "ignored"}},
+	}
+	svcDS := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "ds-svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "ds-hook"}},
+	}
+
+	depCM := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cert-manager", Name: "cm-webhook", UID: "uid-cm"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "cm-webhook"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "webhook", Image: "cm:v1"},
+						// Mesh sidecar having preStop must not mask missing preStop on webhook container.
+						{Name: "linkerd-proxy", Image: "proxy:v1", Lifecycle: &corev1.Lifecycle{
+							PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}},
+						}},
+					},
+				},
+			},
+		},
+	}
+	depIgnored := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cert-manager", Name: "ignored-dep"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "ignored"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "w", Image: "w:v1"}}},
+			},
+		},
+	}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "ds-hook", UID: "uid-ds"},
+		Spec: appsv1.DaemonSetSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "ds-hook"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hook", Image: "ds:v1"}}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(vwc, mwc, svcCM, svcIgnored, svcDS, depCM, depIgnored, ds)
+	g := &guardstate.Guard{
+		CS:    cs,
+		Queue: "admission-webhook-guard",
+		Now:   func() time.Time { return now },
+	}
+	var s Sweeper
+
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+
+	for _, reason := range []string{reasonReplicasLT2, reasonMissingPreStop, reasonMissingPDB} {
+		if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+			"webhook.cert-manager.io", "cert-manager", "Deployment/cm-webhook", reason)); v != 1 {
+			t.Fatalf("expected gauge=1 for cm-webhook %s, got %v", reason, v)
+		}
+	}
+	if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+		"ds.example.com", "kube-system", "DaemonSet/ds-hook", reasonMissingPreStop)); v != 1 {
+		t.Fatalf("expected gauge=1 for ds-hook missing_prestop, got %v", v)
+	}
+	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 4 {
+		t.Fatalf("expected 4 gauge series (ignored hook excluded), got %d", n)
+	}
+
+	cmEvs, err := cs.EventsV1().Events("cert-manager").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmEvs.Items) != 1 || cmEvs.Items[0].Reason != "WebhookRolloutPostureRisk" {
+		t.Fatalf("unexpected cert-manager events: %+v", cmEvs.Items)
+	}
+
+	// Second sweep within 1h rate-limits Warning Event.
+	now = now.Add(10 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	cmEvs, _ = cs.EventsV1().Events("cert-manager").List(ctx, metav1.ListOptions{})
+	if len(cmEvs.Items) != 1 {
+		t.Fatalf("expected Warning Event rate-limited to 1, got %d", len(cmEvs.Items))
+	}
+
+	// Upgrade cm-webhook to 2 replicas WITHOUT topologySpread/anti-affinity -> only missing_spread_or_anti_affinity + prestop + pdb.
+	depCM.Spec.Replicas = ptr.To(int32(2))
+	if _, err := cs.AppsV1().Deployments("cert-manager").Update(ctx, depCM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 3: %v", err)
+	}
+	if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+		"webhook.cert-manager.io", "cert-manager", "Deployment/cm-webhook", reasonMissingSpreadAA)); v != 1 {
+		t.Fatalf("expected missing_spread_or_anti_affinity=1 for replicas=2, got %v", v)
+	}
+
+	// Harden everything -> all posture series must prune cleanly.
+	depCM.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}},
+	}
+	depCM.Spec.Template.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{
+		MaxSkew:           1,
+		TopologyKey:       "kubernetes.io/hostname",
+		WhenUnsatisfiable: corev1.DoNotSchedule,
+	}}
+	if _, err := cs.AppsV1().Deployments("cert-manager").Update(ctx, depCM, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pdb := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cert-manager", Name: "cm-webhook"},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromInt32(1)),
+			Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "cm-webhook"}},
+		},
+	}
+	if _, err := cs.PolicyV1().PodDisruptionBudgets("cert-manager").Create(ctx, pdb, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ds.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}},
+	}
+	if _, err := cs.AppsV1().DaemonSets("kube-system").Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 4: %v", err)
+	}
+	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 0 {
+		t.Fatalf("expected 0 gauge series after hardening, got %d", n)
+	}
+}
+
+func TestPostureAuditCarriesForwardOnListError(t *testing.T) {
+	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "v"},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name: "hook.example.com",
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "hooks", Name: "svc"},
+			},
+		}},
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "hook"}},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "hook"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "hook"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hook", Image: "h:v1"}}},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(vwc, svc, dep)
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 3 {
+		t.Fatalf("expected 3 series, got %d", n)
+	}
+
+	failList := true
+	cs.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failList {
+			return true, nil, errors.New("transient apiserver 500")
+		}
+		return false, nil, nil
+	})
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err == nil {
+		t.Fatal("expected Sweep to return deployment list error")
+	}
+	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 3 {
+		t.Fatalf("expected 3 series carried forward on transient list error, got %d", n)
+	}
+}
