@@ -7,8 +7,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -185,5 +187,48 @@ func TestLivenessProbeCascadeGuardRespectsDryRunAndProtectedSystemNS(t *testing.
 	}
 	if gotDep.Spec.Paused {
 		t.Fatalf("dry-run must suppress Deployment pause")
+	}
+}
+
+func TestLivenessProbeCascadeGuardSkipsNoOpHoldClear(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_LIVENESS_CASCADE_BREAK_ENABLED", "true")
+
+	stsWithPausedBy := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "prod",
+			Name:        "db",
+			UID:         "sts-1",
+			Annotations: map[string]string{kube.AnnoLivenessCascadePausedBy: CheckNameLivenessProbeCascadeGuard},
+		},
+		Spec:   appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))},
+		Status: appsv1.StatefulSetStatus{ReadyReplicas: 1},
+	}
+	depForeignPausedBy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "prod",
+			Name:        "web",
+			UID:         "dep-foreign",
+			Annotations: map[string]string{kube.AnnoLivenessCascadePausedBy: "external-operator"},
+		},
+		Spec:   appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
+		Status: appsv1.DeploymentStatus{ReadyReplicas: 1},
+	}
+
+	cs := fake.NewSimpleClientset(stsWithPausedBy, depForeignPausedBy)
+	var patchCount int
+	cs.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		patchCount++
+		return false, nil, nil
+	})
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass, got %+v", res)
+	}
+	if patchCount != 0 {
+		t.Fatalf("expected 0 no-op patches for StatefulSet / foreign pausedBy Deployment without hold annotation, got %d", patchCount)
 	}
 }

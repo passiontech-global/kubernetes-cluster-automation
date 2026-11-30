@@ -368,7 +368,6 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 		})
 		if err != nil {
 			heal.RefundTarget(CheckNameApiserverNodeReachability, n.Name, now)
-			heal.RefundGrant(now)
 			rep.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
 			continue
 		}

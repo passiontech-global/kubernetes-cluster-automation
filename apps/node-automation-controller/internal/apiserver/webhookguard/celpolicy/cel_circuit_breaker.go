@@ -555,7 +555,6 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, false, nil
 		case kube.IsCRDAbsent(err):
-			heal.RefundGrant(now)
 			log.V(1).Info("WARN: CEL circuit-breaker trip patch target not found (404) — skipping",
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, true, nil
@@ -624,7 +623,6 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, false, nil
 		case kube.IsCRDAbsent(err):
-			heal.RefundGrant(now)
 			log.V(1).Info("WARN: CEL circuit-breaker restore patch target not found (404) — skipping",
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, true, nil

@@ -481,3 +481,40 @@ func TestImageResilienceAuditor_UnboundedEmptyDir(t *testing.T) {
 		t.Fatalf("expected UnboundedEmptyDirRisk rate-limited at 2 events, got %d", len(evsAfter.Items))
 	}
 }
+
+func TestImageResilienceAuditor_StandalonePodEmptyDirEventAPIVersion(t *testing.T) {
+	t.Cleanup(func() { unboundedEmptyDirGauge.Reset() })
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	standalonePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "scratch-pod", UID: "pod-uid-1"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+			Volumes: []corev1.Volume{{
+				Name:         "tmp",
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	cs := fake.NewSimpleClientset(standalonePod)
+	p := testProber(cs)
+	p.Now = func() time.Time { return now }
+	ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
+
+	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("default mode must return PASS, got %+v", res)
+	}
+	evs, err := cs.EventsV1().Events("user-app").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 1 UnboundedEmptyDirRisk event for standalone Pod, got %d", len(evs.Items))
+	}
+	if evs.Items[0].Regarding.Kind != "Pod" || evs.Items[0].Regarding.APIVersion != "v1" {
+		t.Fatalf("standalone Pod event Regarding = %+v, want Kind=Pod APIVersion=v1", evs.Items[0].Regarding)
+	}
+}

@@ -335,7 +335,6 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 		return cerr
 	})
 	if err != nil {
-		heal.RefundGrant(now)
 		metrics.IncError(a.queue)
 		log.Error(err, "failed to create retry velero backup",
 			"schedule", schedKey, "failedBackup", latestBackup.GetName(),

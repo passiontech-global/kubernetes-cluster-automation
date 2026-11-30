@@ -274,7 +274,10 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 			continue
 		}
 		ns, name := rt.GetNamespace(), rt.GetName()
-		ownerRolloutMissing := argoRollOwnerRolloutGone(rt, rolloutByKey)
+		hasProvenance, ownerRolloutMissing := argoRollRouteProvenance(rt, rolloutByKey)
+		if !hasProvenance {
+			continue
+		}
 
 		rawRules, found, _ := unstructured.NestedSlice(rt.Object, "spec", "rules")
 		if !found || len(rawRules) == 0 {
@@ -291,7 +294,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 				newRules = append(newRules, rawRule)
 				continue
 			}
-			updatedRule, ruleOrphans, changed := argoRollInspectRule(ns, ruleMap, readyEndpointsBySvc, claimedCanarySvcs, ownerRolloutMissing)
+			updatedRule, ruleOrphans, changed := argoRollInspectRule(ns, ruleMap, readyEndpointsBySvc, claimedCanarySvcs, hasProvenance, ownerRolloutMissing)
 			if changed {
 				anyRuleChanged = true
 				orphanCanaries = append(orphanCanaries, ruleOrphans...)
@@ -335,14 +338,32 @@ func argoRollCountReadyEndpoints(slicesList []discoveryv1.EndpointSlice) map[str
 	return counts
 }
 
-func argoRollOwnerRolloutGone(rt *unstructured.Unstructured, rolloutByKey map[string]*unstructured.Unstructured) bool {
+// argoRollRouteProvenance verifies Argo Rollouts provenance before an HTTPRoute
+// is eligible for canary weight cleanup: either an OwnerReference to a missing
+// Rollout (returning ownerRolloutMissing=true), or an Argo Rollouts label or
+// annotation (without an active owning Rollout).
+func argoRollRouteProvenance(rt *unstructured.Unstructured, rolloutByKey map[string]*unstructured.Unstructured) (hasProvenance, ownerRolloutMissing bool) {
 	ns := rt.GetNamespace()
 	for _, ref := range rt.GetOwnerReferences() {
-		if ref.Kind == "Rollout" {
-			return rolloutByKey[ns+"/"+ref.Name] == nil
+		if ref.Kind == "Rollout" && (ref.APIVersion == "" || strings.HasPrefix(ref.APIVersion, "argoproj.io/")) {
+			if rolloutByKey[ns+"/"+ref.Name] == nil {
+				return true, true
+			}
+			return false, false
 		}
 	}
-	return false
+	for k, v := range rt.GetLabels() {
+		if strings.Contains(k, "argo-rollouts") || strings.Contains(k, "rollouts.argoproj.io") ||
+			(k == "app.kubernetes.io/managed-by" && v == "argo-rollouts") {
+			return true, false
+		}
+	}
+	for k := range rt.GetAnnotations() {
+		if strings.Contains(k, "argo-rollouts") || strings.Contains(k, "rollouts.argoproj.io") {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 func argoRollInspectRule(
@@ -350,8 +371,12 @@ func argoRollInspectRule(
 	ruleMap map[string]any,
 	readyEndpoints map[string]int,
 	claimedCanarySvcs map[string]bool,
+	hasProvenance bool,
 	ownerRolloutMissing bool,
 ) (map[string]any, []string, bool) {
+	if !hasProvenance {
+		return ruleMap, nil, false
+	}
 	rawRefs, ok := ruleMap["backendRefs"].([]any)
 	if !ok || len(rawRefs) < 2 {
 		return ruleMap, nil, false
@@ -368,7 +393,8 @@ func argoRollInspectRule(
 	}
 
 	metas := make([]refMeta, len(rawRefs))
-	hasHealthyStable := false
+	var healthyStableIdxs []int
+	var healthyStableTotal int64
 	hasOrphanCanary := false
 
 	for i, rr := range rawRefs {
@@ -403,21 +429,42 @@ func argoRollInspectRule(
 			isCanary:  isCanary,
 		}
 		if readyCnt > 0 && !isCanary {
-			hasHealthyStable = true
+			healthyStableIdxs = append(healthyStableIdxs, i)
+			healthyStableTotal += wt
 		}
 		if isCanary && wt > 0 && readyCnt == 0 && !claimedCanarySvcs[svcKey] {
 			hasOrphanCanary = true
 		}
 	}
 
-	if !hasHealthyStable || !hasOrphanCanary {
+	if len(healthyStableIdxs) == 0 || !hasOrphanCanary {
 		return ruleMap, nil, false
 	}
 
-	// Build updated rule resetting orphaned canary refs to weight 0 and first healthy stable ref to weight 100.
+	// Rebalance weights across healthy stable Services only when needed:
+	// - 1 healthy stable Service -> weight 100 (legacy 100/0 normalization)
+	// - >=2 healthy stable Services with positive total -> preserve their weights
+	// - >=2 healthy stable Services all at weight 0 -> split 100 evenly
+	rebalancedStable := map[int]int64{}
+	switch {
+	case len(healthyStableIdxs) == 1:
+		rebalancedStable[healthyStableIdxs[0]] = 100
+	case healthyStableTotal == 0:
+		n := int64(len(healthyStableIdxs))
+		base, rem := int64(100)/n, int64(100)%n
+		for pos, idx := range healthyStableIdxs {
+			w := base
+			if int64(pos) < rem {
+				w++
+			}
+			rebalancedStable[idx] = w
+		}
+	}
+
+	// Build updated rule resetting orphaned canary refs to weight 0 while
+	// preserving/rebalancing weights across all healthy stable Services.
 	newRefs := make([]any, len(rawRefs))
 	var orphanNames []string
-	stableAssigned := false
 	for i, rr := range rawRefs {
 		rm, ok := rr.(map[string]any)
 		if !ok {
@@ -432,11 +479,8 @@ func argoRollInspectRule(
 		if m.isService && m.isCanary && m.weight > 0 && m.readyCnt == 0 && !claimedCanarySvcs[m.svcKey] {
 			cloned["weight"] = int64(0)
 			orphanNames = append(orphanNames, m.svcName)
-		} else if m.isService && !m.isCanary && m.readyCnt > 0 && !stableAssigned {
-			cloned["weight"] = int64(100)
-			stableAssigned = true
-		} else if m.isService && !m.isCanary {
-			cloned["weight"] = int64(0)
+		} else if w, set := rebalancedStable[i]; set {
+			cloned["weight"] = w
 		}
 		newRefs[i] = cloned
 	}

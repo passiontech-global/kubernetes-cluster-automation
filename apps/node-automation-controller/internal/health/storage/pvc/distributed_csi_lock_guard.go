@@ -146,10 +146,24 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	liveFirstSeen := map[string]bool{}
 
-	bounceCandidates := c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
+	var bounceCandidates []distCSIBounceCandidate
+	if evErr != nil {
+		if !apierrors.IsForbidden(evErr) {
+			rep.CarryLedgerWhere(&c.emitted, "events list error", func(_ string, lv []string) bool {
+				return len(lv) > 3 && lv[3] == distCSIReasonCephRBDLocked
+			})
+		}
+	} else {
+		bounceCandidates = c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
+	}
 	c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	c.firstSeen.Prune(func(k string) bool {
+		if evErr != nil && !apierrors.IsForbidden(evErr) && strings.HasPrefix(k, "rbd/") {
+			return true
+		}
+		return liveFirstSeen[k]
+	})
 
 	if c.healEnabled && len(bounceCandidates) > 0 {
 		c.healCSIRBDPlugins(ctx, log, now, pods, bounceCandidates)

@@ -74,6 +74,14 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 			"namespace": "shop",
 			"name":      "payments-route",
 			"uid":       "hr-1",
+			"ownerReferences": []any{
+				map[string]any{
+					"apiVersion": "argoproj.io/v1alpha1",
+					"kind":       "Rollout",
+					"name":       "payments-deleted",
+					"uid":        "ro-deleted",
+				},
+			},
 		},
 		"spec": map[string]any{
 			"rules": []any{
@@ -137,4 +145,220 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 	// Dry-run suppresses HTTPRoute patch.
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameArgoRolloutsGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+}
+
+func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_ARGO_ROLLOUTS_HEAL_ENABLED", "true")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("preserves_multiple_healthy_stable_backends", func(t *testing.T) {
+		rt := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"namespace": "shop",
+				"name":      "multi-stable-route",
+				"uid":       "hr-multi",
+				"ownerReferences": []any{
+					map[string]any{
+						"apiVersion": "argoproj.io/v1alpha1",
+						"kind":       "Rollout",
+						"name":       "payments-deleted",
+						"uid":        "ro-deleted",
+					},
+				},
+			},
+			"spec": map[string]any{
+				"rules": []any{
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"kind": "Service", "name": "stable-primary", "port": int64(80), "weight": int64(70)},
+							map[string]any{"kind": "Service", "name": "stable-secondary", "port": int64(80), "weight": int64(20)},
+							map[string]any{"kind": "Service", "name": "payments-canary", "port": int64(80), "weight": int64(10)},
+						},
+					},
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"kind": "Service", "name": "stable-primary", "port": int64(80), "weight": int64(0)},
+							map[string]any{"kind": "Service", "name": "stable-secondary", "port": int64(80), "weight": int64(0)},
+							map[string]any{"kind": "Service", "name": "payments-canary", "port": int64(80), "weight": int64(100)},
+						},
+					},
+				},
+			},
+		}}
+		es1 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "shop",
+				Name:      "stable-primary-1",
+				Labels:    map[string]string{discoveryv1.LabelServiceName: "stable-primary"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.0.0.1"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		es2 := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "shop",
+				Name:      "stable-secondary-1",
+				Labels:    map[string]string{discoveryv1.LabelServiceName: "stable-secondary"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.0.0.2"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		// Seed a Rollout CRD object in another namespace so Rollout list succeeds.
+		liveRollout := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "other", "name": "healthy", "uid": "ro-ok"},
+		}}
+
+		cs := fake.NewSimpleClientset(es1, es2)
+		dyn := probetest.OpDyn(liveRollout, rt)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass || res.Infra != nil {
+			t.Fatalf("expected FAIL on orphaned canary route, got %+v", res)
+		}
+
+		updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "multi-stable-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get httproute: %v", err)
+		}
+		rules, _, _ := unstructured.NestedSlice(updated.Object, "spec", "rules")
+
+		refs0 := rules[0].(map[string]any)["backendRefs"].([]any)
+		if w0, w1, w2 := argoRollBackendWeight(refs0[0].(map[string]any)), argoRollBackendWeight(refs0[1].(map[string]any)), argoRollBackendWeight(refs0[2].(map[string]any)); w0 != 70 || w1 != 20 || w2 != 0 {
+			t.Fatalf("rule 0 weights = %d/%d/%d, want 70/20/0 (must not zero 2nd healthy Service)", w0, w1, w2)
+		}
+
+		refs1 := rules[1].(map[string]any)["backendRefs"].([]any)
+		if w0, w1, w2 := argoRollBackendWeight(refs1[0].(map[string]any)), argoRollBackendWeight(refs1[1].(map[string]any)), argoRollBackendWeight(refs1[2].(map[string]any)); w0 != 50 || w1 != 50 || w2 != 0 {
+			t.Fatalf("rule 1 weights = %d/%d/%d, want 50/50/0 when all healthy stable Services were 0", w0, w1, w2)
+		}
+	})
+
+	t.Run("skips_canary_without_rollout_provenance", func(t *testing.T) {
+		nonArgoRoute := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"namespace": "shop",
+				"name":      "flagger-route",
+				"uid":       "hr-flagger",
+				"labels":    map[string]any{"app.kubernetes.io/managed-by": "flagger"},
+			},
+			"spec": map[string]any{
+				"rules": []any{
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"kind": "Service", "name": "app-primary", "port": int64(80), "weight": int64(90)},
+							map[string]any{"kind": "Service", "name": "app-canary", "port": int64(80), "weight": int64(10)},
+						},
+					},
+				},
+			},
+		}}
+		es := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "shop",
+				Name:      "app-primary-1",
+				Labels:    map[string]string{discoveryv1.LabelServiceName: "app-primary"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.0.0.10"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		liveRollout := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "other", "name": "healthy", "uid": "ro-ok"},
+		}}
+
+		cs := fake.NewSimpleClientset(es)
+		dyn := probetest.OpDyn(liveRollout, nonArgoRoute)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected PASS for non-Argo *-canary HTTPRoute without Rollout provenance, got %+v", res)
+		}
+		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "flagger-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get httproute: %v", err)
+		}
+		rules, _, _ := unstructured.NestedSlice(got.Object, "spec", "rules")
+		refs := rules[0].(map[string]any)["backendRefs"].([]any)
+		if w1 := argoRollBackendWeight(refs[1].(map[string]any)); w1 != 10 {
+			t.Fatalf("non-Argo canary weight was modified to %d, want 10", w1)
+		}
+	})
+
+	t.Run("argo_annotation_provenance_allows_cleanup", func(t *testing.T) {
+		argoAnnotatedRoute := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"namespace":   "shop",
+				"name":        "argo-anno-route",
+				"uid":         "hr-anno",
+				"annotations": map[string]any{"argo-rollouts.argoproj.io/managed": "true"},
+			},
+			"spec": map[string]any{
+				"rules": []any{
+					map[string]any{
+						"backendRefs": []any{
+							map[string]any{"kind": "Service", "name": "web-stable", "port": int64(80), "weight": int64(80)},
+							map[string]any{"kind": "Service", "name": "web-canary", "port": int64(80), "weight": int64(20)},
+						},
+					},
+				},
+			},
+		}}
+		es := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "shop",
+				Name:      "web-stable-1",
+				Labels:    map[string]string{discoveryv1.LabelServiceName: "web-stable"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.0.0.11"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		liveRollout := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "other", "name": "healthy", "uid": "ro-ok"},
+		}}
+
+		cs := fake.NewSimpleClientset(es)
+		dyn := probetest.OpDyn(liveRollout, argoAnnotatedRoute)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL for Argo-annotated orphaned canary HTTPRoute")
+		}
+		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "argo-anno-route", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get httproute: %v", err)
+		}
+		rules, _, _ := unstructured.NestedSlice(got.Object, "spec", "rules")
+		refs := rules[0].(map[string]any)["backendRefs"].([]any)
+		if w0, w1 := argoRollBackendWeight(refs[0].(map[string]any)), argoRollBackendWeight(refs[1].(map[string]any)); w0 != 100 || w1 != 0 {
+			t.Fatalf("expected weights 100/0 for Argo-annotated route, got %d/%d", w0, w1)
+		}
+	})
 }

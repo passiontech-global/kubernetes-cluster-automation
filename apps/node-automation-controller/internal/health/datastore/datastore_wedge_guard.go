@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -174,30 +175,48 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 		return
 	}
 
-	nsMinFree := map[string]float64{}
+	pods, err := c.AllPods(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "pod list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "elasticsearch"
+			})
+			return
+		}
+		rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "elasticsearch"
+		})
+		rep.InfraErr(fmt.Errorf("list pods: %w", err))
+		return
+	}
+	podsByNS := map[string][]*corev1.Pod{}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
+	}
+
+	pvcFreeRatio := map[string]float64{}
 	for _, s := range pvcSamples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
 			continue
 		}
 		ns := s.Metric["namespace"]
 		pvcName := s.Metric["persistentvolumeclaim"]
-		if ns == "" {
+		if ns == "" || pvcName == "" {
 			continue
 		}
-		if pvcName != "" && !strings.Contains(strings.ToLower(pvcName), "elastic") &&
-			!strings.Contains(strings.ToLower(pvcName), "opensearch") &&
-			!strings.Contains(strings.ToLower(pvcName), "es-") &&
-			!strings.Contains(strings.ToLower(pvcName), "data") {
-			continue
-		}
-		if cur, ok := nsMinFree[ns]; !ok || s.Value < cur {
-			nsMinFree[ns] = s.Value
+		key := ns + "/" + pvcName
+		if cur, ok := pvcFreeRatio[key]; !ok || s.Value < cur {
+			pvcFreeRatio[key] = s.Value
 		}
 	}
 
 	liveStreaks := map[string]bool{}
 	for _, ep := range endpoints {
-		freeRatio, hasPVC := nsMinFree[ep.ns]
+		freeRatio, hasPVC := dsWedgeESPVCMinFree(ep, podsByNS, pvcFreeRatio)
 		if !hasPVC || freeRatio < dsWedgeESMinFreeRatio {
 			continue
 		}
@@ -242,6 +261,31 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 			delete(c.esStreaks, k)
 		}
 	}
+}
+
+func dsWedgeESPVCMinFree(ep dsWedgeESEndpoint, podsByNS map[string][]*corev1.Pod, pvcFreeRatio map[string]float64) (float64, bool) {
+	if ep.svc == nil || len(ep.svc.Spec.Selector) == 0 {
+		return 0, false
+	}
+	sel := labels.SelectorFromSet(ep.svc.Spec.Selector)
+	var minFree float64
+	hasPVC := false
+	for _, pod := range podsByNS[ep.ns] {
+		if !sel.Matches(labels.Set(pod.Labels)) {
+			continue
+		}
+		for _, claimName := range kube.PodClaimedPVCs(pod) {
+			ratio, ok := pvcFreeRatio[ep.ns+"/"+claimName]
+			if !ok {
+				continue
+			}
+			if !hasPVC || ratio < minFree {
+				minFree = ratio
+				hasPVC = true
+			}
+		}
+	}
+	return minFree, hasPVC
 }
 
 func dsWedgeIsESService(svc *corev1.Service) bool {

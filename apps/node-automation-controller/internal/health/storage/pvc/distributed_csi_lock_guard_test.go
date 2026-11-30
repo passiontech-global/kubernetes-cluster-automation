@@ -1,6 +1,7 @@
 package pvc
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -8,7 +9,9 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -187,4 +190,83 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	// Verify dry-run suppresses delete.
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameDistributedCSILockGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+}
+
+func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	stuckPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "db",
+			Name:              "pg-0",
+			UID:               "pg-uid",
+			CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{NodeName: "w-new"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "postgres",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-0"},
+		Message:        "rbd: image csi-vol-123 is locked by other client",
+		LastTimestamp:  metav1.NewTime(base.Add(-1 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(stuckPod, ev)
+	var failEvents bool
+	cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failEvents {
+			return true, nil, errors.New("apiserver timeout")
+		}
+		return false, nil, nil
+	})
+	p := testProber(cs)
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	// Sweep 1 at base: pod <10m old -> seeds firstSeen["rbd/db/pg-0"] = base.
+	probetest.FreezeNow(p.Deps, base)
+	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		t.Fatalf("sweep 1 expected Pass while seeding 10m timer, got %+v", res)
+	}
+
+	// Sweep 2 at +5m: transient AllEvents error must preserve "rbd/db/pg-0" in firstSeen.
+	failEvents = true
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Infra == nil {
+		t.Fatalf("sweep 2 expected Infra error on events list failure")
+	}
+
+	// Sweep 3 at +11m: events recover -> 10m timer must fire immediately without resetting!
+	failEvents = false
+	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res3.Pass {
+		t.Fatalf("sweep 3 expected FAIL once 10m persisted across transient events error")
+	}
+	g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
+		map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-0", "reason": distCSIReasonCephRBDLocked})
+	if g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected ceph_rbd_locked gauge=1 on sweep 3, got %v", g)
+	}
+
+	// Sweep 4 at +12m: another transient AllEvents error must carry active ceph_rbd_locked gauge.
+	failEvents = true
+	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
+	res4 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res4.Pass || res4.Infra == nil {
+		t.Fatalf("sweep 4 expected FAIL+Infra (carried ceph_rbd_locked gauge), got %+v", res4)
+	}
+	g4 := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
+		map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-0", "reason": distCSIReasonCephRBDLocked})
+	if g4 == nil || g4.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected carried ceph_rbd_locked gauge=1 during transient events error, got %v", g4)
+	}
 }

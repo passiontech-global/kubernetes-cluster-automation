@@ -71,12 +71,30 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		},
 	}
+	esPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "logging",
+			Name:      "elasticsearch-data-0",
+			Labels:    map[string]string{"app": "elasticsearch"},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "data",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "elasticsearch-data-0"},
+				},
+			}},
+		},
+	}
 	esSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "elasticsearch-http"},
-		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.50"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.50",
+			Selector:  map[string]string{"app": "elasticsearch"},
+		},
 	}
 
-	cs := fake.NewSimpleClientset(kafkaPod, esSvc)
+	cs := fake.NewSimpleClientset(kafkaPod, esPod, esSvc)
 	p := testProber(cs)
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
@@ -126,4 +144,103 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	if putCount.Load() != 1 {
 		t.Fatalf("dry-run must suppress ES unblock PUT, got puts=%d", putCount.Load())
 	}
+}
+
+func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_ES_UNBLOCK_ENABLED", "true")
+
+	newServers := func(t *testing.T, promPayload string) (*httptest.Server, *httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var puts atomic.Int32
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && r.URL.Path == "/_all/_settings" {
+				puts.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"acknowledged":true}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"logs-2026":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+		}))
+		t.Cleanup(esSrv.Close)
+
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.FormValue("query")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(q, "kubelet_volume_stats_available_bytes") {
+				_, _ = fmt.Fprint(w, promPayload)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(promSrv.Close)
+		return esSrv, promSrv, &puts
+	}
+
+	esSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "elasticsearch-http"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.50",
+			Selector:  map[string]string{"app": "es"},
+		},
+	}
+	esPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "logging",
+			Name:      "es-node-0",
+			Labels:    map[string]string{"app": "es"},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "store",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "my-custom-store-0"},
+				},
+			}},
+		},
+	}
+
+	t.Run("ignores_empty_pvc_name_and_unrelated_namespace_pvc", func(t *testing.T) {
+		payload := `{"status":"success","data":{"resultType":"vector","result":[` +
+			`{"metric":{"namespace":"logging","persistentvolumeclaim":""},"value":[1700000000,"0.90"]},` +
+			`{"metric":{"namespace":"logging","persistentvolumeclaim":"app-data"},"value":[1700000000,"0.85"]},` +
+			`{"metric":{"namespace":"logging","persistentvolumeclaim":"my-custom-store-0"},"value":[1700000000,"0.05"]}]}}`
+		esSrv, promSrv, puts := newServers(t, payload)
+
+		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+
+		for i := range 2 {
+			res := probetest.RunCheck(ctx, p.Deps, chk)
+			if !res.Pass || puts.Load() != 0 {
+				t.Fatalf("sweep %d must PASS without ES unblock when ES PVC is 5%% free: res=%+v puts=%d", i+1, res, puts.Load())
+			}
+		}
+	})
+
+	t.Run("correlates_custom_named_es_pvc_and_unblocks", func(t *testing.T) {
+		payload := `{"status":"success","data":{"resultType":"vector","result":[` +
+			`{"metric":{"namespace":"logging","persistentvolumeclaim":"my-custom-store-0"},"value":[1700000000,"0.35"]}]}}`
+		esSrv, promSrv, puts := newServers(t, payload)
+
+		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res1.Pass || puts.Load() != 0 {
+			t.Fatalf("sweep 1 expected detect without PUT, got res=%+v puts=%d", res1, puts.Load())
+		}
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Pass || puts.Load() != 1 {
+			t.Fatalf("sweep 2 expected ES unblock PUT=1, got res=%+v puts=%d", res2, puts.Load())
+		}
+	})
 }

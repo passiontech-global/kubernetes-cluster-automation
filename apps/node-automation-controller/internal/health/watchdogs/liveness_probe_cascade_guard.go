@@ -574,7 +574,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		w := workloads[wk]
 		holdVal := kube.EffectiveAnno(ctx, w.obj, kube.AnnoLivenessCascadeHold)
 		pausedBy := kube.EffectiveAnno(ctx, w.obj, kube.AnnoLivenessCascadePausedBy)
-		if holdVal == "" && pausedBy == "" {
+		if holdVal == "" && !(w.kind == "Deployment" && pausedBy == CheckNameLivenessProbeCascadeGuard) {
 			continue
 		}
 		// Require zero active liveness-failure events on pods and ready replicas >= desired (when desired > 0).

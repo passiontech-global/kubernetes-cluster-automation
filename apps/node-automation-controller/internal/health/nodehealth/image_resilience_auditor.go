@@ -166,12 +166,16 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 			} else {
 				riskDesc = "with no sizeLimit (inode/DiskPressure vector)"
 			}
+			apiVersion := "apps/v1"
+			if kind == "Pod" {
+				apiVersion = "v1"
+			}
 			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
 				"emptydir/"+key, emptyDirEventCooldown, now, kube.WarningEvent{
 					Name:      kube.TruncatedEventName("unbounded-emptydir."+name, key, now),
 					Namespace: ns,
 					Regarding: corev1.ObjectReference{
-						APIVersion: "apps/v1",
+						APIVersion: apiVersion,
 						Kind:       kind,
 						Namespace:  ns,
 						Name:       name,

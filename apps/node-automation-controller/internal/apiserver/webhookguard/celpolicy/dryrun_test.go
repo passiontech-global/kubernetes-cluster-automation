@@ -6,10 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -69,5 +72,54 @@ func TestCELPolicyDryRunSuppressesCriticalNSAndCircuitBreaker(t *testing.T) {
 	tripped, _, err = s.tripPolicy(t.Context(), snap, &pv, "param-missing", *now)
 	if err != nil || !tripped {
 		t.Fatalf("tripPolicy live after dry-run refund = (%v,%v), want (true,nil)", tripped, err)
+	}
+}
+
+func TestCELCircuitBreaker404DoesNotDoubleRefundBudget(t *testing.T) {
+	vap := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny-all"},
+		Spec:       admissionv1.ValidatingAdmissionPolicySpec{FailurePolicy: ptr.To(admissionv1.Fail)},
+	}
+	cs := fake.NewSimpleClientset(vap)
+	s, g, now := newTestSweeperAndGuard(t, cs)
+	cs.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, "deny-all")
+	})
+
+	for _, name := range []string{"tripPolicyWithFlux_404", "restorePolicy_404"} {
+		t.Run(name, func(t *testing.T) {
+			heal.ConfigureBudget(2, time.Hour)
+			t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+			dctx := heal.WithModule(t.Context(), "webhook-guard")
+			snap := makeSnap(dctx, g)
+
+			// Consume 1 sibling grant at the exact same `now`.
+			ok, unverifiable := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "sibling-grant", 0, *now)
+			if !ok || unverifiable {
+				t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
+			}
+
+			census := loadValidatingPolicies(dctx, g)
+			pv := census.policies[0]
+			if name == "tripPolicyWithFlux_404" {
+				_, vanished, err := s.tripPolicyWithFlux(dctx, snap, &pv, "param-missing", "", "", *now)
+				if err != nil || !vanished {
+					t.Fatalf("tripPolicyWithFlux 404 = (vanished=%v, err=%v), want (true, nil)", vanished, err)
+				}
+			} else {
+				_, vanished, err := s.restorePolicy(dctx, snap, &pv, *now)
+				if err != nil || !vanished {
+					t.Fatalf("restorePolicy 404 = (vanished=%v, err=%v), want (true, nil)", vanished, err)
+				}
+			}
+
+			// Exactly 1 grant must remain free (max=2 minus sibling=1); a double-refund would have popped sibling's grant and allowed 2 more.
+			ok1, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-1", 0, *now)
+			ok2, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-2", 0, *now)
+			if !ok1 || ok2 {
+				t.Fatalf("budget grants after 404: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
+			}
+		})
 	}
 }

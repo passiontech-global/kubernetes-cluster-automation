@@ -9,8 +9,10 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kfake "k8s.io/client-go/kubernetes/fake"
 	dtesting "k8s.io/client-go/testing"
@@ -87,5 +89,41 @@ func TestVeleroDryRunSuppressesAllMutations(t *testing.T) {
 	a.reinitStaleRepo(t.Context(), repo, "velero", "repo-1")
 	if mutations.Load() != 1 {
 		t.Fatalf("expected 1 live mutation after dry-run refund, got %d", mutations.Load())
+	}
+}
+
+func TestVeleroRetryBackupConflictDoesNotDoubleRefundBudget(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(2, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	sched := veleroScheduleWithTemplate("velero", "nightly", false, "default", nil)
+	bsl := veleroBSL("velero", "default", "Available")
+	failedBackup := testutil.Unstructured(veleroBackupGVR.GroupVersion().WithKind("Backup"), "velero", "nightly-failed", map[string]any{
+		"status": map[string]any{"phase": "Failed"},
+	})
+
+	cs := kfake.NewSimpleClientset()
+	dyn := testutil.NewDynamicClient(sched, bsl, failedBackup)
+	dyn.PrependReactor("create", "backups", func(dtesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Group: "velero.io", Resource: "backups"}, "nightly-retry")
+	})
+
+	a := &veleroBackupAuditor{
+		cs: cs, dyn: dyn, queue: "velero-backup-auditor", veleroNS: "velero",
+		now: shared.NewClock(func() time.Time { return now }),
+	}
+
+	ok, unverifiable := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "sibling-grant", 0, now)
+	if !ok || unverifiable {
+		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
+	}
+
+	a.maybeRetryFailedBackup(t.Context(), sched, failedBackup, "velero", "nightly", nil, map[string]bool{}, logr.Discard())
+
+	ok1, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-1", 0, now)
+	ok2, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-2", 0, now)
+	if !ok1 || ok2 {
+		t.Fatalf("budget grants after AlreadyExists create failure: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 	}
 }

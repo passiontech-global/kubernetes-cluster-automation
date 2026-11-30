@@ -301,6 +301,27 @@ func extDNSSampleKey(m map[string]string) string {
 	return ns
 }
 
+func extDNSSortedLabelKey(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(m[k])
+	}
+	return b.String()
+}
+
 func extDNSDetectCounterIncrease(samples []promq.Sample, prev map[string]float64, out map[string]bool) {
 	seen := make(map[string]bool, len(samples))
 	for _, s := range samples {
@@ -311,15 +332,19 @@ func extDNSDetectCounterIncrease(samples []promq.Sample, prev map[string]float64
 		if k == "" {
 			continue
 		}
-		seen[k] = true
-		if old, ok := prev[k]; ok && s.Value > old {
+		seriesKey := extDNSSortedLabelKey(s.Metric)
+		if seriesKey == "" {
+			continue
+		}
+		seen[seriesKey] = true
+		if old, ok := prev[seriesKey]; ok && s.Value > old {
 			out[k] = true
 		}
-		prev[k] = s.Value
+		prev[seriesKey] = s.Value
 	}
-	for k := range prev {
-		if !seen[k] {
-			delete(prev, k)
+	for seriesKey := range prev {
+		if !seen[seriesKey] {
+			delete(prev, seriesKey)
 		}
 	}
 }
@@ -401,16 +426,19 @@ func extDNSClassifyLine(line string) (string, string) {
 	case strings.Contains(low, "txt record ownership") ||
 		strings.Contains(low, "does not have txt") ||
 		strings.Contains(low, "already owned by") ||
-		(strings.Contains(low, "txt") && strings.Contains(low, "owner")):
+		(strings.Contains(low, "txt") && strings.Contains(low, "owner") &&
+			(strings.Contains(low, "conflict") || strings.Contains(low, "mismatch") ||
+				strings.Contains(low, "not owned") || strings.Contains(low, "wrong owner") ||
+				strings.Contains(low, "cannot") || strings.Contains(low, "denied"))):
 		return extDNSReasonTXTConflict, "TXT record ownership conflict"
-	case strings.Contains(low, "401") ||
-		strings.Contains(low, "403") ||
+	case extDNSHasHTTPStatus(low, "401") ||
+		extDNSHasHTTPStatus(low, "403") ||
 		strings.Contains(low, "unauthorized") ||
 		strings.Contains(low, "forbidden") ||
 		strings.Contains(low, "invalid token") ||
 		strings.Contains(low, "authentication failed"):
 		return extDNSReasonAuthError, "provider authentication/authorization error (401/403)"
-	case strings.Contains(low, "429") ||
+	case extDNSHasHTTPStatus(low, "429") ||
 		strings.Contains(low, "too many requests") ||
 		strings.Contains(low, "rate limit"):
 		return extDNSReasonRateLimited, "provider rate limit (429)"
@@ -424,6 +452,60 @@ func extDNSClassifyLine(line string) (string, string) {
 	default:
 		return "", ""
 	}
+}
+
+func extDNSHasHTTPStatus(low, code string) bool {
+	for idx := 0; idx < len(low); {
+		pos := strings.Index(low[idx:], code)
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		end := abs + len(code)
+		prevOK := abs == 0 || !extDNSIsCodeBoundaryChar(low[abs-1])
+		nextOK := end == len(low) || !extDNSIsCodeBoundaryChar(low[end])
+		if prevOK && nextOK && extDNSHasHTTPContext(low, abs, end) {
+			return true
+		}
+		idx = end
+	}
+	return false
+}
+
+func extDNSIsCodeBoundaryChar(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.'
+}
+
+func extDNSHasHTTPContext(low string, start, end int) bool {
+	after := strings.TrimLeft(low[end:], " :=")
+	for _, noun := range []string{"record", "change", "entr", "item", "zone", "dns", "host", "ip", "port", "ms", "sec"} {
+		if strings.HasPrefix(after, noun) {
+			return false
+		}
+	}
+
+	prefixStart := max(0, start-32)
+	prefix := low[prefixStart:start]
+	for _, cue := range []string{
+		"http", "status", "code", "returned", "response", "replied", "responded",
+		"api error", "err:", "err=", "error:", "error=",
+	} {
+		if strings.Contains(prefix, cue) {
+			return true
+		}
+	}
+
+	suffixEnd := min(len(low), end+32)
+	suffix := low[end:suffixEnd]
+	for _, cue := range []string{
+		"unauthorized", "forbidden", "too many requests", "rate limit",
+		"ratelimit", "throttl", "access denied", "auth",
+	} {
+		if strings.Contains(suffix, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *extDNSGuardCheck) emitWarning(
