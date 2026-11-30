@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
@@ -215,7 +217,73 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// the etcd snapshot verifier dir ("" = the k0s defaults).
 		envx.IntKnob(envnames.EnvTotalControllers, &cfg.TotalControllers, 0),
 		envx.StringKnob(envnames.EnvEtcdSnapshotDir, &cfg.EtcdSnapshotDir, ""),
+		// ccm-lease-loss guard knobs (env > watchdogconf > defaults).
+		{Name: envnames.EnvCCMLeaseLossEnabled, Resolve: func(name string) {
+			cfg.CCMLeaseLoss.Enabled = wd.CCMLeaseLossEnabled
+			if v := strings.TrimSpace(envx.String(name, "")); v != "" {
+				if b, err := strconv.ParseBool(v); err == nil {
+					cfg.CCMLeaseLoss.Enabled = b
+					cfg.CCMLeaseLoss.enabledEnvSet = true
+				} else {
+					envx.Warnf("invalid %s (want bool): %q — using conf/default", name, v)
+				}
+			}
+		}},
+		{Name: envnames.EnvCCMLeaseLossWindow, Resolve: func(name string) {
+			cfg.CCMLeaseLoss.Window = defaultCCMLeaseLossWindow
+			if wd.CCMLeaseLossWindow != "" {
+				if dur, err := time.ParseDuration(wd.CCMLeaseLossWindow); err == nil && dur > 0 {
+					cfg.CCMLeaseLoss.Window = dur
+				}
+			}
+			if v := strings.TrimSpace(envx.String(name, "")); v != "" {
+				if dur, err := time.ParseDuration(v); err == nil && dur > 0 {
+					cfg.CCMLeaseLoss.Window = dur
+					cfg.CCMLeaseLoss.windowEnvSet = true
+				} else {
+					envx.Warnf("invalid %s (want duration > 0): %q — using conf/default", name, v)
+				}
+			}
+		}},
+		{Name: envnames.EnvCCMLeaseLossMaxFailures, Resolve: func(name string) {
+			cfg.CCMLeaseLoss.MaxFailures = defaultCCMLeaseLossMaxFailures
+			if wd.CCMLeaseLossMaxFailures > 0 {
+				cfg.CCMLeaseLoss.MaxFailures = wd.CCMLeaseLossMaxFailures
+			}
+			if v := strings.TrimSpace(envx.String(name, "")); v != "" {
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					cfg.CCMLeaseLoss.MaxFailures = n
+					cfg.CCMLeaseLoss.maxFailuresEnvSet = true
+				} else {
+					envx.Warnf("invalid %s (want int > 0): %q — using conf/default", name, v)
+				}
+			}
+		}},
+		{Name: envnames.EnvCCMLeaseLossAutofix, Resolve: func(name string) {
+			cfg.CCMLeaseLoss.Mode = ModeObserve
+			if wd.CCMLeaseLossAutofix != "" {
+				cfg.CCMLeaseLoss.Mode = wd.CCMLeaseLossAutofix
+			}
+			if v := strings.TrimSpace(envx.String(name, "")); v != "" {
+				cfg.CCMLeaseLoss.Mode = v
+				cfg.CCMLeaseLoss.modeEnvSet = true
+			}
+		}},
 	})
+	sockPath := "/run/api-local-lb-admin.sock"
+	if wd.APILBSocket != "" {
+		sockPath = wd.APILBSocket
+	}
+	cfg.CCMLeaseLoss.SocketPath = d.PathJoin(sockPath)
+	cfg.CCMLeaseLoss.BackendName = defaultCCMLeaseLossBackend
+	if wd.APILBBackend != "" {
+		cfg.CCMLeaseLoss.BackendName = wd.APILBBackend
+	}
+	if len(wd.APILBServers) > 0 {
+		cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APILBServers...)
+	} else if len(wd.APIBackends) > 0 {
+		cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APIBackends...)
+	}
 	cfg.AdminKubeconfig = filepath.Join(cfg.K0sDir, "pki", "admin.conf")
 	cfg.AdminCert = filepath.Join(cfg.K0sDir, "pki", "admin.crt")
 	cfg.AdminKey = filepath.Join(cfg.K0sDir, "pki", "admin.key")

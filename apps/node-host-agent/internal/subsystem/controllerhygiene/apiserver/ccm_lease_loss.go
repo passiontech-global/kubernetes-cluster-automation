@@ -1,0 +1,337 @@
+// ccm_lease_loss.go — k0scontroller embedded CCM leader-lease loss
+// restart-loop detector and optional local HAProxy drain.
+//
+// Background: k0scontroller supervises kube-controller-manager and
+// cloud-controller-manager as child processes. When CCM loses its
+// kube-system/cloud-controller-manager Lease due to transient apiserver
+// congestion, CCM exits and k0s enters a restart loop; meanwhile,
+// external traffic routed through local HAProxy (api-local-lb) keeps
+// hammering this controller. This ungated check:
+//   - tails k0scontroller journal over Window (default 30m),
+//   - counts lines matching both "Failed to renew lease" and
+//     "cloud-controller-manager",
+//   - latches StateCCMLeaseLoss + sets node_host_agent_controllerhygiene_ccm_lease_loss=1
+//     when hits >= MaxFailures (default 3),
+//   - in enforce mode (default is observe-only), drains the local
+//     controller backend + companion backends (:6443/:8132/:9443) via
+//     the shared HAProxy admin socket Client, guarded by a
+//     last-standing safety fence (never drains if no other UP peer
+//     backend exists or on a single-controller node),
+//   - recovers after RecoverCycles (default 2) clean cycles,
+//     re-enabling ONLY the server recorded in FileCCMLeaseDrained.
+//
+// It NEVER restarts k0scontroller and NEVER deletes Lease objects.
+package apiserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/haproxy"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
+)
+
+const (
+	ccmLeaseRenewFailSubstr = "Failed to renew lease"
+	ccmComponentSubstr      = "cloud-controller-manager"
+	haproxyDiagTimeout      = 5 * time.Second
+)
+
+// CCMLeaseLossCheck detects repeated embedded CCM lease-renewal failures
+// in k0scontroller logs and optionally drains local HAProxy traffic.
+type CCMLeaseLossCheck struct {
+	d           *cdeps.Deps
+	cleanCycles int
+	missingSock bool
+}
+
+// NewCCMLeaseLoss constructs the ungated CCM lease-loss detector.
+func NewCCMLeaseLoss(d *cdeps.Deps) *CCMLeaseLossCheck {
+	return &CCMLeaseLossCheck{d: d}
+}
+
+// Name returns the check label / log context.
+func (c *CCMLeaseLossCheck) Name() string { return cdeps.CheckCCMLeaseLoss }
+
+// Run executes one CCM lease-loss detection + optional drain/recovery cycle.
+func (c *CCMLeaseLossCheck) Run(ctx context.Context) {
+	cfg := c.d.Cfg.CCMLeaseLoss
+	if !cfg.Enabled || cfg.Mode == cdeps.ModeOff {
+		c.cleanCycles = 0
+		if c.d.State.ReadString(cdeps.FileCCMLeaseDrained) != "" {
+			c.maybeRecoverDrain(ctx, cfg)
+		}
+		c.d.StateExit(cdeps.StateCCMLeaseLoss)
+		c.setGauge(0)
+		c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "disabled").Inc()
+		return
+	}
+
+	now := c.d.Cfg.Clock.Now()
+	text, err := c.d.JournalText(ctx, now.Add(-cfg.Window))
+	if err != nil {
+		// Unreadable journal is inconclusive — fail closed (do not clear
+		// an active latch or re-enable a drained backend blindly).
+		c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "aborted").Inc()
+		return
+	}
+
+	hits := countCCMLeaseLossLines(text)
+	maxFails := cfg.MaxFailures
+	if maxFails <= 0 {
+		maxFails = 3
+	}
+	if hits < maxFails {
+		c.handleCleanCycle(ctx, cfg)
+		return
+	}
+
+	// Triggered: reset clean recovery streak, enter latch, publish metric.
+	c.cleanCycles = 0
+	detail := fmt.Sprintf("hits=%d window=%s", hits, cfg.Window)
+	c.d.State.Enter(cdeps.StateCCMLeaseLoss, detail)
+	c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss,
+		fmt.Sprintf("suspect: ccm-lease-loss %s mode=%s", detail, cfg.Mode),
+		c.d.Cfg.SuspectLogCadence)
+	c.setGauge(1)
+
+	switch cfg.Mode {
+	case cdeps.ModeEnforce:
+		c.enforceDrain(ctx, cfg)
+	case cdeps.ModeDryRun:
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-dryrun",
+			"dry-run: ccm-lease-loss would drain local HAProxy backend "+cfg.BackendName,
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "dry_run_drain").Inc()
+	default:
+		// ModeObserve (or unknown non-enforce value): latch + metric + Event only.
+	}
+	c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "triggered").Inc()
+}
+
+func (c *CCMLeaseLossCheck) handleCleanCycle(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
+	latched := c.d.State.Exists(cdeps.StateCCMLeaseLoss)
+	drained := c.d.State.ReadString(cdeps.FileCCMLeaseDrained) != ""
+	if !latched && !drained {
+		c.cleanCycles = 0
+		c.setGauge(0)
+		c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "ok").Inc()
+		return
+	}
+
+	c.cleanCycles++
+	needed := cfg.RecoverCycles
+	if needed <= 0 {
+		needed = 2
+	}
+	if c.cleanCycles < needed {
+		if latched {
+			c.setGauge(1)
+		}
+		c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "recovering").Inc()
+		return
+	}
+
+	c.maybeRecoverDrain(ctx, cfg)
+	c.cleanCycles = 0
+	c.d.StateExit(cdeps.StateCCMLeaseLoss)
+	c.setGauge(0)
+	c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "ok").Inc()
+}
+
+func (c *CCMLeaseLossCheck) haproxyClient(cfg cdeps.CCMLeaseLossConfig) haproxy.Client {
+	return haproxy.Client{
+		SocketPath: cfg.SocketPath,
+		Timeout:    haproxyDiagTimeout,
+		DialSocket: c.d.Cfg.HAProxyDialFn,
+	}
+}
+
+func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
+	if c.d.State.ReadString(cdeps.FileCCMLeaseDrained) != "" {
+		// Already drained by us in an earlier cycle — keep drained.
+		return
+	}
+	if c.d.HoldEmergencyHeal(ctx) {
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-hold",
+			"suspect: ccm-lease-loss but cluster maintenance in progress — holding HAProxy drain",
+			c.d.Cfg.SuspectLogCadence)
+		return
+	}
+	if c.d.SingleController() {
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-fence",
+			"suspect: ccm-lease-loss drain fenced — single-controller topology",
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "fence_skip").Inc()
+		return
+	}
+
+	client := c.haproxyClient(cfg)
+	serverMap := make(map[string]string, len(cfg.Servers))
+	for _, s := range cfg.Servers {
+		serverMap[s.Name] = s.Addr
+	}
+	resolveAddr := func(svname string) string { return serverMap[svname] }
+
+	rows, err := client.Discover(ctx, cfg.BackendName, resolveAddr, true)
+	if err != nil {
+		if isSocketAbsent(err) {
+			if !c.missingSock {
+				c.missingSock = true
+				c.d.State.AppendLog(fmt.Sprintf(
+					"ccm-lease-loss: HAProxy admin socket %s absent — skipping drain", cfg.SocketPath))
+			}
+			return
+		}
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-sockerr",
+			fmt.Sprintf("suspect: ccm-lease-loss HAProxy discover failed (%s): %v", cfg.SocketPath, err),
+			c.d.Cfg.SuspectLogCadence)
+		return
+	}
+	c.missingSock = false
+
+	target := c.pickLocalServer(cfg, rows)
+	if target == "" {
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-notarget",
+			fmt.Sprintf("suspect: ccm-lease-loss could not resolve local server in %s — skipping drain", cfg.BackendName),
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "fence_skip").Inc()
+		return
+	}
+
+	otherUP := 0
+	for _, r := range rows {
+		if r.Name == target || r.Name == "_lb" {
+			continue
+		}
+		if strings.HasPrefix(r.Status, "UP") {
+			otherUP++
+		}
+	}
+	if otherUP < 1 {
+		c.d.State.SuspectLog(cdeps.StateCCMLeaseLoss+"-fence",
+			fmt.Sprintf("suspect: ccm-lease-loss drain fenced — %s has no other UP peer backend", cfg.BackendName),
+			c.d.Cfg.SuspectLogCadence)
+		c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "fence_skip").Inc()
+		return
+	}
+
+	if err := client.ServerAction(ctx, cfg.BackendName, cfg.CompanionBackends, "disable", target, false); err != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"suspect: ccm-lease-loss HAProxy drain %s/%s failed: %v", cfg.BackendName, target, err))
+		return
+	}
+	if err := c.d.State.WriteString(cdeps.FileCCMLeaseDrained, target); err != nil {
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"suspect: ccm-lease-loss failed to persist drain marker %s: %v", cdeps.FileCCMLeaseDrained, err))
+	}
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: ccm-lease-loss drained HAProxy server %s in %s (+%d companion backends)",
+		target, cfg.BackendName, len(cfg.CompanionBackends)))
+	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "drain").Inc()
+}
+
+func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
+	target := c.d.State.ReadString(cdeps.FileCCMLeaseDrained)
+	if target == "" {
+		return
+	}
+	client := c.haproxyClient(cfg)
+	if err := client.ServerAction(ctx, cfg.BackendName, cfg.CompanionBackends, "enable", target, false); err != nil {
+		if isSocketAbsent(err) {
+			c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
+			return
+		}
+		c.d.State.AppendLogWarn(fmt.Sprintf(
+			"suspect: ccm-lease-loss HAProxy re-enable %s/%s failed: %v", cfg.BackendName, target, err))
+		return
+	}
+	c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
+	c.d.State.AppendLog(fmt.Sprintf(
+		"ACTION: ccm-lease-loss re-enabled HAProxy server %s in %s", target, cfg.BackendName))
+	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "enable").Inc()
+}
+
+func (c *CCMLeaseLossCheck) pickLocalServer(cfg cdeps.CCMLeaseLossConfig, rows []haproxy.StatRow) string {
+	if cfg.ServerName != "" {
+		for _, r := range rows {
+			if r.Name == cfg.ServerName {
+				return r.Name
+			}
+		}
+		return ""
+	}
+
+	selfHost := hostOfAddr(c.d.HubConf().SelfAPI)
+	if selfHost != "" {
+		for _, r := range rows {
+			if r.Name == "_lb" {
+				continue
+			}
+			if hostOfAddr(r.Addr) == selfHost {
+				return r.Name
+			}
+		}
+		for _, s := range cfg.Servers {
+			if s.Name == "_lb" {
+				continue
+			}
+			if hostOfAddr(s.Addr) == selfHost {
+				for _, r := range rows {
+					if r.Name == s.Name {
+						return r.Name
+					}
+				}
+			}
+		}
+	}
+
+	if host, err := os.Hostname(); err == nil && host != "" {
+		for _, r := range rows {
+			if r.Name == host {
+				return r.Name
+			}
+		}
+	}
+	return ""
+}
+
+func (c *CCMLeaseLossCheck) setGauge(v float64) {
+	if c.d.CCMLeaseLoss != nil {
+		c.d.CCMLeaseLoss.Set(v)
+	}
+}
+
+func countCCMLeaseLossLines(text string) int {
+	hits := 0
+	for rest := text; rest != ""; {
+		line, after, _ := strings.Cut(rest, "\n")
+		rest = after
+		if strings.Contains(line, ccmLeaseRenewFailSubstr) &&
+			strings.Contains(line, ccmComponentSubstr) {
+			hits++
+		}
+	}
+	return hits
+}
+
+func hostOfAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+func isSocketAbsent(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT)
+}

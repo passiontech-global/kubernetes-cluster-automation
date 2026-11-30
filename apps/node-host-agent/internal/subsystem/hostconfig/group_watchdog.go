@@ -119,6 +119,14 @@ func (c *cyc) groupWatchdog() {
 		fmt.Fprintf(&b, "K0S_OOMLOOP_AUTOFIX=\"%s\"\n", wval("k0s_oomloop_autofix", defStr(c.v("k0s_oomloop_autofix"), "off")))
 		fmt.Fprintf(&b, "K0S_OOMLOOP_MIN_KILLS=\"%s\"\n", wval("k0s_oomloop_min_kills", defStr(c.v("k0s_oomloop_min_kills"), "3")))
 		fmt.Fprintf(&b, "K0S_OOMLOOP_WINDOW_S=\"%s\"\n", wval("k0s_oomloop_window_s", defStr(c.v("k0s_oomloop_window_s"), "3600")))
+		ccmEnabled := "false"
+		if c.vb("ccm_lease_loss_enabled") {
+			ccmEnabled = "true"
+		}
+		fmt.Fprintf(&b, "CCM_LEASE_LOSS_ENABLED=\"%s\"\n", ccmEnabled)
+		fmt.Fprintf(&b, "CCM_LEASE_LOSS_WINDOW=\"%s\"\n", wval("ccm_lease_loss_window", defStr(c.v("ccm_lease_loss_window"), "30m")))
+		fmt.Fprintf(&b, "CCM_LEASE_LOSS_MAX_FAILURES=\"%s\"\n", wval("ccm_lease_loss_max_failures", defStr(c.v("ccm_lease_loss_max_failures"), "3")))
+		fmt.Fprintf(&b, "CCM_LEASE_LOSS_AUTOFIX=\"%s\"\n", wval("ccm_lease_loss_autofix", defStr(c.v("ccm_lease_loss_autofix"), "observe")))
 	}
 	// Fail closed: a refused value means arbitrary conf/shell
 	// injection, so the WHOLE conf is skipped — the previous on-disk

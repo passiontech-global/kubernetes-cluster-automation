@@ -107,6 +107,10 @@ func TestRefreshWatchdogConfMovesAllKnobs(t *testing.T) {
 		d.Cfg.OOMLoop.Window != 30*time.Minute {
 		t.Fatalf("oomloop knobs not moved: %+v", d.Cfg.OOMLoop)
 	}
+	if d.Cfg.CCMLeaseLoss.Mode != ModeObserve || d.Cfg.CCMLeaseLoss.MaxFailures != 3 ||
+		d.Cfg.CCMLeaseLoss.Window != 30*time.Minute {
+		t.Fatalf("ccm-lease-loss defaults not refreshed: %+v", d.Cfg.CCMLeaseLoss)
+	}
 	// WdApplied now holds the parse the reloader handed out — a
 	// second refresh re-reads an identical conf and every knob only
 	// re-applies its own value (idempotent).

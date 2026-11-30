@@ -246,6 +246,9 @@ type Config struct {
 	// PKIDrift is the pki-cert-drift on-disk-vs-served PKI cert drift check —
 	// no env wiring; package defaults unless set programmatically.
 	PKIDrift PKIDriftConfig
+	// CCMLeaseLoss is the k0s embedded CCM leader-lease loss guard
+	// (NODE_HOST_AGENT_CCM_LEASE_LOSS_*).
+	CCMLeaseLoss CCMLeaseLossConfig
 	// TotalControllers is the spof-streak topology override: >0 pins
 	// the control-plane size explicitly; 0 (default) = auto — an
 	// unset Hub.PeerAPI means a single-controller cluster.
@@ -331,6 +334,7 @@ func (c *Config) ApplyDefaults() {
 	}
 	c.applyCPFreezeDefaults()
 	c.applyPKIDriftDefaults()
+	c.applyCCMLeaseLossDefaults()
 	// The seam defaults are the tail of the old flat pass — same
 	// nil → production impl rules, grouped in seams.go.
 	c.Seams.applyDefaults(c)

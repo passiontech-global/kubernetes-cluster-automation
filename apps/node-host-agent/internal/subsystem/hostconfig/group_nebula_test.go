@@ -10,8 +10,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
 // ---------- hub hairpin route prune ----------
@@ -1069,5 +1074,126 @@ func TestNebulaHairpinDeleteFailureWarns(t *testing.T) {
 	c.nebulaRouting()
 	if c.errs != 0 {
 		t.Fatalf("errs = %d — the hairpin prune is best-effort", c.errs)
+	}
+}
+
+func TestNebulaReloadRetryCooldownAndMaintHold(t *testing.T) {
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	clk := timex.NewCell(func() time.Time { return now })
+
+	cfgFor := func(sr *testutil.FakeRunner, coord *nodecoord.Coord) Config {
+		return Config{
+			Base:           subframe.Base{Clock: clk, HostRoot: hostRoot},
+			NodeName:       "node-b",
+			VarsDir:        vars,
+			NebulaCertsDir: certs,
+			Runner:         sr,
+			DownloadDir:    dl,
+			Coord:          coord,
+		}
+	}
+
+	// Phase 1: converge initially so config/unit/cert land and sha256 records.
+	sr1 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r1, err := New(cfgFor(sr1, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r1, vars, "node-b").groupNebula()
+	firstSHA := r1.state.ReadString("nebula-cert-sha256-interdc")
+	if firstSHA == "" {
+		t.Fatal("initial start did not record nebula-cert-sha256-interdc")
+	}
+
+	// Rotate cert while reload fails on first attempt.
+	if err := os.WriteFile(filepath.Join(certs, "nebula-b.crt"), []byte("ROTATED-CERT-V2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sr2 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	sr2.FailOn("systemctl reload nebula@interdc.service", nil)
+	r2, err := New(cfgFor(sr2, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-b").groupNebula()
+	if got := r2.state.ReadString("nebula-cert-sha256-interdc"); got != firstSHA {
+		t.Fatalf("sha updated on failed reload: got %q, want %q", got, firstSHA)
+	}
+
+	// Within 15m cooldown (t+5m): retry must NOT reload.
+	now = now.Add(5 * time.Minute)
+	sr3 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r3, err := New(cfgFor(sr3, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r3, vars, "node-b").groupNebula()
+	if len(sr3.CallsMatching("systemctl reload nebula@interdc.service")) != 0 {
+		t.Fatalf("reloaded inside 15m cooldown: %v", sr3.Calls())
+	}
+
+	// Past 15m cooldown (t+16m) but maintenance held: must NOT reload or spend cooldown.
+	now = now.Add(11 * time.Minute)
+	maintCoord := &nodecoord.Coord{
+		Now: clk.Now,
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{
+				nodecond.AnnoClusterMaintenanceUntil: now.Add(time.Hour).UTC().Format(time.RFC3339),
+			}, nil
+		},
+	}
+	sr4 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r4, err := New(cfgFor(sr4, maintCoord), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r4, vars, "node-b").groupNebula()
+	if len(sr4.CallsMatching("systemctl reload nebula@interdc.service")) != 0 {
+		t.Fatalf("reloaded during HoldEmergencyHeal: %v", sr4.Calls())
+	}
+
+	// Maintenance lifts: retry succeeds immediately and updates sha256.
+	sr5 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r5, err := New(cfgFor(sr5, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r5, vars, "node-b").groupNebula()
+	if len(sr5.CallsMatching("systemctl reload nebula@interdc.service")) != 1 {
+		t.Fatalf("expected 1 reload retry, got %v", sr5.Calls())
+	}
+	newSHA := r5.state.ReadString("nebula-cert-sha256-interdc")
+	if newSHA == "" || newSHA == firstSHA {
+		t.Fatalf("sha not updated after successful reload retry: %q", newSHA)
+	}
+
+	// Subsequent steady-state cycle sees matching sha -> no extra reload.
+	now = now.Add(20 * time.Minute)
+	sr6 := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+		"is-active nebula@interdc":       "active",
+	}, nil)
+	r6, err := New(cfgFor(sr6, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r6, vars, "node-b").groupNebula()
+	if len(sr6.CallsMatching("systemctl reload nebula@interdc.service")) != 0 {
+		t.Fatalf("spurious reload when sha matches: %v", sr6.Calls())
 	}
 }

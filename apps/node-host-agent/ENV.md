@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (224 knobs
+source location of every reference in that package (231 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -100,53 +100,57 @@ subsystem has no env gate.
 
 ### `internal/subsystem/controllerhygiene/cdeps`
 
-- `NODE_HOST_AGENT_API_PEER` — `env.go:101`
-- `NODE_HOST_AGENT_API_SELF` — `env.go:100`
-- `NODE_HOST_AGENT_CONTROLLER_INSECURE_TLS` — `env.go:135`
-- `NODE_HOST_AGENT_CONTROLLER_INTERVAL` — `env.go:94`
-- `NODE_HOST_AGENT_ETCD_DB_SIZE_LIMIT` — `env.go:147`
-- `NODE_HOST_AGENT_ETCD_DEFRAG_COOLDOWN` — `env.go:182`
-- `NODE_HOST_AGENT_ETCD_DEFRAG_FRAG_RATIO` — `env.go:171`
-- `NODE_HOST_AGENT_ETCD_DEFRAG_MIN_SIZE_MIB` — `env.go:162`
-- `NODE_HOST_AGENT_ETCD_ENDPOINT` — `env.go:146`
-- `NODE_HOST_AGENT_ETCD_FSYNC_P99_MAX_SECONDS` — `env.go:149`
-- `NODE_HOST_AGENT_ETCD_LEARNER_MAX_AGE` — `env.go:148`
-- `NODE_HOST_AGENT_ETCD_METRICS_URL` — `env.go:160`
-- `NODE_HOST_AGENT_ETCD_SNAPSHOT_DIR` — `env.go:217`
-- `NODE_HOST_AGENT_FROZEN_CYCLES` — `env.go:110`
-- `NODE_HOST_AGENT_GAP_CYCLES` — `env.go:108`
-- `NODE_HOST_AGENT_GAP_MIN` — `env.go:106`
-- `NODE_HOST_AGENT_K0S_DIR` — `env.go:144`
-- `NODE_HOST_AGENT_KINE_DB_PROBE` — `env.go:102`
-- `NODE_HOST_AGENT_KINE_MAX_RSS_MIB` — `env.go:203`
-- `NODE_HOST_AGENT_KINE_POOL_AUTOFIX` — `env.go:123`
-- `NODE_HOST_AGENT_KINE_POOL_CYCLES` — `env.go:126`
-- `NODE_HOST_AGENT_KINE_POOL_MAX_CONNS` — `env.go:124`
-- `NODE_HOST_AGENT_KINE_POOL_MIN_RESTART_S` — `env.go:128`
-- `NODE_HOST_AGENT_KINE_RSS_COOLDOWN` — `env.go:212`
-- `NODE_HOST_AGENT_KINE_TTL_AUTOFIX` — `env.go:116`
-- `NODE_HOST_AGENT_KINE_TTL_CTL_RESTART_S` — `env.go:119`
-- `NODE_HOST_AGENT_KINE_TTL_MIN_RESTART_S` — `env.go:117`
-- `NODE_HOST_AGENT_KINE_TTL_REWEDGE_CYCLES` — `env.go:121`
-- `NODE_HOST_AGENT_KONNECTIVITY_MAX_GOROUTINES` — `env.go:184`
-- `NODE_HOST_AGENT_KONNECTIVITY_MAX_RSS_MIB` — `env.go:193`
-- `NODE_HOST_AGENT_OOMLOOP_AUTOFIX` — `env.go:130`
-- `NODE_HOST_AGENT_OOMLOOP_MIN_KILLS` — `env.go:131`
-- `NODE_HOST_AGENT_OOMLOOP_WINDOW_S` — `env.go:133`
-- `NODE_HOST_AGENT_PROC_ROOT` — `env.go:95`
-- `NODE_HOST_AGENT_SIG13_AUTOFIX` — `env.go:103`
-- `NODE_HOST_AGENT_SIG13_MIN_RESTART_S` — `env.go:114`
-- `NODE_HOST_AGENT_SOLO_CYCLES` — `env.go:112`
-- `NODE_HOST_AGENT_STALE_MIN_ERRS` — `env.go:104`
-- `NODE_HOST_AGENT_TOTAL_CONTROLLERS` — `env.go:216`
+- `NODE_HOST_AGENT_API_PEER` — `env.go:103`
+- `NODE_HOST_AGENT_API_SELF` — `env.go:102`
+- `NODE_HOST_AGENT_CCM_LEASE_LOSS_AUTOFIX` — `env.go:262`
+- `NODE_HOST_AGENT_CCM_LEASE_LOSS_ENABLED` — `env.go:221`
+- `NODE_HOST_AGENT_CCM_LEASE_LOSS_MAX_FAILURES` — `env.go:248`
+- `NODE_HOST_AGENT_CCM_LEASE_LOSS_WINDOW` — `env.go:232`
+- `NODE_HOST_AGENT_CONTROLLER_INSECURE_TLS` — `env.go:137`
+- `NODE_HOST_AGENT_CONTROLLER_INTERVAL` — `env.go:96`
+- `NODE_HOST_AGENT_ETCD_DB_SIZE_LIMIT` — `env.go:149`
+- `NODE_HOST_AGENT_ETCD_DEFRAG_COOLDOWN` — `env.go:184`
+- `NODE_HOST_AGENT_ETCD_DEFRAG_FRAG_RATIO` — `env.go:173`
+- `NODE_HOST_AGENT_ETCD_DEFRAG_MIN_SIZE_MIB` — `env.go:164`
+- `NODE_HOST_AGENT_ETCD_ENDPOINT` — `env.go:148`
+- `NODE_HOST_AGENT_ETCD_FSYNC_P99_MAX_SECONDS` — `env.go:151`
+- `NODE_HOST_AGENT_ETCD_LEARNER_MAX_AGE` — `env.go:150`
+- `NODE_HOST_AGENT_ETCD_METRICS_URL` — `env.go:162`
+- `NODE_HOST_AGENT_ETCD_SNAPSHOT_DIR` — `env.go:219`
+- `NODE_HOST_AGENT_FROZEN_CYCLES` — `env.go:112`
+- `NODE_HOST_AGENT_GAP_CYCLES` — `env.go:110`
+- `NODE_HOST_AGENT_GAP_MIN` — `env.go:108`
+- `NODE_HOST_AGENT_K0S_DIR` — `env.go:146`
+- `NODE_HOST_AGENT_KINE_DB_PROBE` — `env.go:104`
+- `NODE_HOST_AGENT_KINE_MAX_RSS_MIB` — `env.go:205`
+- `NODE_HOST_AGENT_KINE_POOL_AUTOFIX` — `env.go:125`
+- `NODE_HOST_AGENT_KINE_POOL_CYCLES` — `env.go:128`
+- `NODE_HOST_AGENT_KINE_POOL_MAX_CONNS` — `env.go:126`
+- `NODE_HOST_AGENT_KINE_POOL_MIN_RESTART_S` — `env.go:130`
+- `NODE_HOST_AGENT_KINE_RSS_COOLDOWN` — `env.go:214`
+- `NODE_HOST_AGENT_KINE_TTL_AUTOFIX` — `env.go:118`
+- `NODE_HOST_AGENT_KINE_TTL_CTL_RESTART_S` — `env.go:121`
+- `NODE_HOST_AGENT_KINE_TTL_MIN_RESTART_S` — `env.go:119`
+- `NODE_HOST_AGENT_KINE_TTL_REWEDGE_CYCLES` — `env.go:123`
+- `NODE_HOST_AGENT_KONNECTIVITY_MAX_GOROUTINES` — `env.go:186`
+- `NODE_HOST_AGENT_KONNECTIVITY_MAX_RSS_MIB` — `env.go:195`
+- `NODE_HOST_AGENT_OOMLOOP_AUTOFIX` — `env.go:132`
+- `NODE_HOST_AGENT_OOMLOOP_MIN_KILLS` — `env.go:133`
+- `NODE_HOST_AGENT_OOMLOOP_WINDOW_S` — `env.go:135`
+- `NODE_HOST_AGENT_PROC_ROOT` — `env.go:97`
+- `NODE_HOST_AGENT_SIG13_AUTOFIX` — `env.go:105`
+- `NODE_HOST_AGENT_SIG13_MIN_RESTART_S` — `env.go:116`
+- `NODE_HOST_AGENT_SOLO_CYCLES` — `env.go:114`
+- `NODE_HOST_AGENT_STALE_MIN_ERRS` — `env.go:106`
+- `NODE_HOST_AGENT_TOTAL_CONTROLLERS` — `env.go:218`
 
 ### `internal/subsystem/hostconfig`
 
-- `NODE_HOST_AGENT_HOSTCONFIG_INTERVAL` — `config_env.go:52`
-- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:48`
-- `NODE_HOST_AGENT_THP_DEFRAG` — `config_env.go:55`
-- `NODE_HOST_AGENT_THP_ENABLED` — `config_env.go:54`
-- `NODE_HOST_AGENT_WATCHDOG_SCRIPTS_DIR` — `config_env.go:50`
+- `NODE_HOST_AGENT_HOSTCONFIG_INTERVAL` — `config_env.go:55`
+- `NODE_HOST_AGENT_NEBULA_CERTS_DIR` — `config_env.go:51`
+- `NODE_HOST_AGENT_THP_DEFRAG` — `config_env.go:58`
+- `NODE_HOST_AGENT_THP_ENABLED` — `config_env.go:57`
+- `NODE_HOST_AGENT_WATCHDOG_SCRIPTS_DIR` — `config_env.go:53`
 
 ### `internal/subsystem/hostmetrics`
 
@@ -257,7 +261,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_COREDUMP_DIR` — `config_disk.go:144`
 - `NODE_HOST_AGENT_CPU_CFS_THROTTLE_RATIO` — `config_wave3.go:43`
 - `NODE_HOST_AGENT_CPU_HOST_IDLE_MIN_RATIO` — `config_wave3.go:44`
-- `NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED` — `config_ctr.go:75`
+- `NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED` — `config_ctr.go:89`
 - `NODE_HOST_AGENT_CSI_GUARD_BOUNCE_COOLDOWN_MIN` — `config_wave2.go:108`
 - `NODE_HOST_AGENT_CSI_GUARD_ECONNREFUSED_CYCLES` — `config_wave2.go:106`
 - `NODE_HOST_AGENT_CSI_GUARD_MISSING_MINUTES` — `config_wave2.go:107`
@@ -283,6 +287,9 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_HYGIENE_MIN_RESTART_INTERVAL` — `config.go:262`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_DELETE_AGE` — `config_teardown.go:36`
 - `NODE_HOST_AGENT_HYGIENE_STUCK_WEDGE_AGE` — `config_teardown.go:37`
+- `NODE_HOST_AGENT_IMAGE_GC_COOLDOWN` — `config_ctr.go:92`
+- `NODE_HOST_AGENT_IMAGE_GC_MIN_AGE` — `config_ctr.go:91`
+- `NODE_HOST_AGENT_IMAGE_GC_WATERMARK` — `config_ctr.go:90`
 - `NODE_HOST_AGENT_INOTIFY_EVICT_RUNAWAY_POD` — `config_pressure.go:64`
 - `NODE_HOST_AGENT_INOTIFY_MAX_INSTANCES_CEILING` — `config_pressure.go:62`
 - `NODE_HOST_AGENT_INOTIFY_MAX_WATCHES_CEILING` — `config_pressure.go:63`
@@ -311,7 +318,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_NETFILTER_GUARD_STUCK_CONFIRM_CYCLES` — `config_wave2.go:126`
 - `NODE_HOST_AGENT_NETFILTER_KILL_HUNG` — `config_wave2.go:128`
 - `NODE_HOST_AGENT_NETFILTER_MAX_AGE` — `config_wave2.go:125`
-- `NODE_HOST_AGENT_ORPHAN_POD_VOLS_MIN_AGE` — `config_ctr.go:74`
+- `NODE_HOST_AGENT_ORPHAN_POD_VOLS_MIN_AGE` — `config_ctr.go:88`
 - `NODE_HOST_AGENT_ORPHAN_SNAPSHOT_PRUNE_ENABLED` — `config_disk.go:148`
 - `NODE_HOST_AGENT_PORT_CLOSE_WAIT_MAX` — `config_wave2.go:93`
 - `NODE_HOST_AGENT_PORT_DESTROY_SYN_SENT` — `config_wave2.go:83`

@@ -158,6 +158,13 @@ const (
 	// dir must be this old (mtime AND opv-seen marker) before its
 	// volumes tree is reaped.
 	defaultOrphanPodVolsMinAge = 60 * time.Minute
+
+	// imagefs-preemptive-gc: triggers at 78% k0s imagefs usage (well
+	// below kubelet's 92% eviction threshold) to prune unreferenced
+	// images older than 24h on a 1h cooldown.
+	defaultImageGCWatermark = 0.78
+	defaultImageGCMinAge    = 24 * time.Hour
+	defaultImageGCCooldown  = 1 * time.Hour
 )
 
 // CtrImageRmInterval is the shared last-ctr-image-rm budget — the

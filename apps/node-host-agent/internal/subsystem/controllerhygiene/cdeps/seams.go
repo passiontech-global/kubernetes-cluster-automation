@@ -71,6 +71,10 @@ type Probe struct {
 	// non-blocking connect + HTTP/2 preface exchange. nil →
 	// probeKMSv2Socket.
 	KMSProbeFn func(ctx context.Context, sockPath string) error
+	// HAProxyDialFn dials the local api-local-lb HAProxy admin UNIX
+	// socket for ccm-lease-loss enforce drains/recovery. nil →
+	// net.Dialer{Timeout: 5s}.DialContext(ctx, "unix", path).
+	HAProxyDialFn func(ctx context.Context, sockPath string) (net.Conn, error)
 }
 
 // Host holds the host-primitive seams — the calls that touch the

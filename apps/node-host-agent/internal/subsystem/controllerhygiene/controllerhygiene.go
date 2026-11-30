@@ -266,6 +266,11 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Help: "konnectivity-server ready backend connections " +
 			"(-1 when the :8091 metrics scrape fails).",
 	})
+	d.CCMLeaseLoss = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_controllerhygiene_ccm_lease_loss",
+		Help: "1 when k0scontroller cloud-controller-manager has hit " +
+			"repeated lease renewal failures inside the observation window.",
+	})
 
 	h := &Hygiene{Deps: d}
 	if err := subframe.RegisterAll(reg,
@@ -273,7 +278,8 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		d.OOMWindow, d.Feeding,
 		d.EtcdDBSize, d.EtcdDBUse, d.EtcdNospace,
 		d.EtcdCorrupt, d.EtcdWALFsyncP99, d.EtcdIsLearner,
-		d.TerminatedWatchers, d.EtcdSnapAge, d.KonnReadyBackends); err != nil {
+		d.TerminatedWatchers, d.EtcdSnapAge, d.KonnReadyBackends,
+		d.CCMLeaseLoss); err != nil {
 		return nil, fmt.Errorf("register controllerhygiene metrics: %w", err)
 	}
 	h.initChecks()

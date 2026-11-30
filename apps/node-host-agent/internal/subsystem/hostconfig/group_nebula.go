@@ -3,14 +3,28 @@
 package hostconfig
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
+
+const nebulaReloadCooldown = 15 * time.Minute
+
+func fileSHA256Hex(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
 
 // ---------- T5b nebula mesh ----------
 
@@ -201,24 +215,50 @@ WantedBy=multi-user.target
 	if !certOK {
 		return
 	}
+	certSHA := fileSHA256Hex(r.hp("/etc/nebula/" + net + "/host.crt"))
+	certStateKey := "nebula-cert-sha256-" + net
+	reloadCooldownKey := "last-nebula-reload-" + net
+
 	wasActive := r.isActive(ctx, unit)
-	r.ensureService(ctx, unit, true, true)
+	startErr := r.ensureServiceErr(ctx, unit, true, true)
+	if !wasActive && startErr == nil && certSHA != "" {
+		_ = r.state.WriteString(certStateKey, certSHA)
+	}
 	// binStale catches skew onInstalled cannot see: a binary written
 	// by an earlier converge that never restarted the unit
 	// (pre-onInstalled builds installed nebula 1.12.0 while the
 	// daemon kept running 1.11.2). Only probed while the unit was
 	// already active — a fresh start execs the on-disk binary anyway.
 	binStale := wasActive && c.binaryNewerThanService("/usr/local/bin/nebula", unit)
-	if wasActive && (certChanged || cfgChanged || binChanged || binStale) {
+	certMismatch := certSHA != "" && r.state.ReadString(certStateKey) != certSHA
+	switch {
+	case wasActive && (certChanged || cfgChanged || binChanged || binStale):
 		r.daemonReload(ctx)
 		if needRestart || binChanged || binStale {
 			// A swapped binary only takes effect on exec — SIGHUP
 			// reloads config inside the OLD image, so a version-pin
 			// install must force a real restart even when the
 			// rendered config diff says reload suffices.
-			r.restartService(ctx, unit)
+			if err := r.restartServiceErr(ctx, unit); err == nil && certSHA != "" {
+				_ = r.state.WriteString(certStateKey, certSHA)
+			}
+		} else if err := r.reloadServiceErr(ctx, unit); err == nil {
+			if certSHA != "" {
+				_ = r.state.WriteString(certStateKey, certSHA)
+			}
 		} else {
-			r.reloadService(ctx, unit)
+			// Reload failed on this change cycle: arm the 15m cooldown
+			// so watch bursts do not hammer systemctl reload.
+			_ = r.state.RateTrySpend(reloadCooldownKey, nebulaReloadCooldown)
+		}
+	case wasActive && certMismatch:
+		if r.holdEmergencyHeal(ctx) {
+			logger().Warn("T5b: nebula reload retry held — cluster maintenance in progress", "unit", unit)
+		} else if r.state.RateTrySpend(reloadCooldownKey, nebulaReloadCooldown) {
+			r.daemonReload(ctx)
+			if err := r.reloadServiceErr(ctx, unit); err == nil {
+				_ = r.state.WriteString(certStateKey, certSHA)
+			}
 		}
 	}
 

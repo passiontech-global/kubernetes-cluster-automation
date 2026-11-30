@@ -158,6 +158,19 @@ func TestConfigFromEnvConfMiddleLayer(t *testing.T) {
 		cfg.OOMLoop.Window != 30*time.Minute {
 		t.Errorf("oomloop conf chain: %+v", cfg.OOMLoop)
 	}
+
+	wd.CCMLeaseLossEnabled = true
+	wd.CCMLeaseLossWindow = "45m"
+	wd.CCMLeaseLossMaxFailures = 5
+	wd.CCMLeaseLossAutofix = "enforce"
+	wd.APILBBackend = "custom_back"
+	wd.APILBServers = []watchdogconf.APIBackend{{Name: "ctl-01", Addr: "10.9.0.1:6443"}}
+	cfg = cdeps.ConfigFromEnv(envDeps(wd, nil))
+	if !cfg.CCMLeaseLoss.Enabled || cfg.CCMLeaseLoss.Window != 45*time.Minute ||
+		cfg.CCMLeaseLoss.MaxFailures != 5 || cfg.CCMLeaseLoss.Mode != "enforce" ||
+		cfg.CCMLeaseLoss.BackendName != "custom_back" || len(cfg.CCMLeaseLoss.Servers) != 1 {
+		t.Errorf("ccm-lease-loss conf chain: %+v", cfg.CCMLeaseLoss)
+	}
 }
 
 func TestConfigFromEnvWinsOverConf(t *testing.T) {

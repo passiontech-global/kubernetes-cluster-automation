@@ -17,6 +17,11 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
 )
 
+const (
+	k0scontrollerKillModeDropIn = "/etc/systemd/system/k0scontroller.service.d/10-killmode.conf"
+	managedDropInPrefix         = "# Managed by node-config-agent"
+)
+
 func (c *cyc) convergeLimitsDropIn(unit, varName, label string) {
 	_ = c.r.ensureDir(fmt.Sprintf("/etc/systemd/system/%s.service.d", unit), 0o755)
 	if nofile := c.v(varName); nofile != "" && c.cfgLimitNOFILE(varName, nofile) {
@@ -29,6 +34,30 @@ LimitNPROC=infinity
 TasksMax=infinity
 `, label, nofile)), 0o644); ch {
 			c.r.daemonReload(c.ctx)
+		}
+	}
+}
+
+// k0scontrollerKillModeDropIn manages 10-killmode.conf gated behind
+// k0scontroller_killmode_control_group (default false for canary rollout).
+// When disabled, manually placed canary drop-ins (without the managed
+// header) are preserved; only files created by this agent are removed.
+func (c *cyc) k0scontrollerKillModeDropIn() {
+	r := c.r
+	if c.vb("k0scontroller_killmode_control_group") {
+		_ = r.ensureDir("/etc/systemd/system/k0scontroller.service.d", 0o755)
+		ch, _ := r.writeManaged(k0scontrollerKillModeDropIn,
+			[]byte(managedDropInPrefix+" - k0scontroller KillMode=control-group\n[Service]\nKillMode=control-group\n"),
+			0o644)
+		if ch {
+			r.daemonReload(c.ctx)
+		}
+		return
+	}
+	if b, err := os.ReadFile(r.hp(k0scontrollerKillModeDropIn)); err == nil &&
+		strings.HasPrefix(string(b), managedDropInPrefix) {
+		if ch, _ := r.removeManaged(k0scontrollerKillModeDropIn); ch {
+			r.daemonReload(c.ctx)
 		}
 	}
 }
@@ -151,6 +180,7 @@ ProcessSizeMax=0
 	// count below kernel pid_max during reconcile bursts.
 	if c.controller() {
 		c.convergeLimitsDropIn("k0scontroller", "k0scontroller_limit_nofile", "k0s controller")
+		c.k0scontrollerKillModeDropIn()
 		// gomemlimit-sum: clamp GOMEMLIMIT so the per-child soft cap can
 		// never leave the unit's sibling processes without room under
 		// MemoryMax (the multi-child cgroup OOMKill shape).

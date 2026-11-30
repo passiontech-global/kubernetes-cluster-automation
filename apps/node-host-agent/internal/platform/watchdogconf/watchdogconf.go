@@ -62,6 +62,9 @@ type Config struct {
 	OverlayActive          string            // OVERLAY_ACTIVE (nebula|tinc; default tinc)
 	DNSFallback            []DNSEntry        // DNS_FALLBACK_MAP
 	APIBackends            []APIBackend      // API_BACKENDS (per-controller ip:port, never via VIP)
+	APILBServers           []APIBackend      // API_LB_SERVERS (name=ip:port for local HAProxy servers)
+	APILBSocket            string            // API_LB_SOCKET
+	APILBBackend           string            // API_LB_BACKEND
 	NebulaNet              string            // NEBULA_NET (default interdc)
 	NebulaDev              string            // NEBULA_DEV (default neb1)
 	NebulaPort             int               // NEBULA_PORT (default 45670)
@@ -74,27 +77,31 @@ type Config struct {
 	// verbatim ("off"/"dry-run"/"enforce", counts in seconds) —
 	// consumers apply their own defaults on empty/0, exactly like
 	// the shell's ${VAR:-def} expansions.
-	APISelf             string // API_SELF "ip:port" — first-hub ordering identity
-	APIPeer             string // API_PEER "ip:port" — empty = single-hub
-	KineDBProbe         string // KINE_DB_PROBE "host:port" — pg-wire probe
-	Sig13Autofix        string // SIG13_AUTOFIX (off|dry-run|enforce)
-	Sig13MinRestartS    int    // SIG13_MIN_RESTART_S
-	Sig13StaleMinErrs   int    // APISERVER_STALE_MIN_ERRS
-	Sig13SoloCycles     int    // APISERVER_SOLO_CYCLES
-	Sig13GapMin         int64  // APISERVER_GAP_MIN
-	Sig13GapCycles      int    // APISERVER_GAP_CYCLES
-	Sig13FrozenCycles   int    // APISERVER_FROZEN_CYCLES
-	KineTTLAutofix      string // KINE_TTL_AUTOFIX
-	KineTTLMinRestartS  int    // KINE_TTL_MIN_RESTART_S
-	KineTTLRewedgeCycle int    // KINE_TTL_REWEDGE_CYCLES
-	KineTTLCtlRestartS  int    // KINE_TTL_CTL_RESTART_S
-	KinePoolAutofix     string // KINE_POOL_AUTOFIX
-	KinePoolMaxConns    int    // KINE_POOL_MAX_CONNS
-	KinePoolCycles      int    // KINE_POOL_CYCLES
-	KinePoolMinRestartS int    // KINE_POOL_MIN_RESTART_S
-	OOMLoopAutofix      string // K0S_OOMLOOP_AUTOFIX
-	OOMLoopMinKills     int    // K0S_OOMLOOP_MIN_KILLS
-	OOMLoopWindowS      int    // K0S_OOMLOOP_WINDOW_S
+	APISelf                 string // API_SELF "ip:port" — first-hub ordering identity
+	APIPeer                 string // API_PEER "ip:port" — empty = single-hub
+	KineDBProbe             string // KINE_DB_PROBE "host:port" — pg-wire probe
+	Sig13Autofix            string // SIG13_AUTOFIX (off|dry-run|enforce)
+	Sig13MinRestartS        int    // SIG13_MIN_RESTART_S
+	Sig13StaleMinErrs       int    // APISERVER_STALE_MIN_ERRS
+	Sig13SoloCycles         int    // APISERVER_SOLO_CYCLES
+	Sig13GapMin             int64  // APISERVER_GAP_MIN
+	Sig13GapCycles          int    // APISERVER_GAP_CYCLES
+	Sig13FrozenCycles       int    // APISERVER_FROZEN_CYCLES
+	KineTTLAutofix          string // KINE_TTL_AUTOFIX
+	KineTTLMinRestartS      int    // KINE_TTL_MIN_RESTART_S
+	KineTTLRewedgeCycle     int    // KINE_TTL_REWEDGE_CYCLES
+	KineTTLCtlRestartS      int    // KINE_TTL_CTL_RESTART_S
+	KinePoolAutofix         string // KINE_POOL_AUTOFIX
+	KinePoolMaxConns        int    // KINE_POOL_MAX_CONNS
+	KinePoolCycles          int    // KINE_POOL_CYCLES
+	KinePoolMinRestartS     int    // KINE_POOL_MIN_RESTART_S
+	OOMLoopAutofix          string // K0S_OOMLOOP_AUTOFIX
+	OOMLoopMinKills         int    // K0S_OOMLOOP_MIN_KILLS
+	OOMLoopWindowS          int    // K0S_OOMLOOP_WINDOW_S
+	CCMLeaseLossEnabled     bool   // CCM_LEASE_LOSS_ENABLED
+	CCMLeaseLossWindow      string // CCM_LEASE_LOSS_WINDOW
+	CCMLeaseLossMaxFailures int    // CCM_LEASE_LOSS_MAX_FAILURES
+	CCMLeaseLossAutofix     string // CCM_LEASE_LOSS_AUTOFIX
 
 	// Disabled holds normalized signal names turned off via
 	// WD_SIG_<NAME> — lowercase with '-' separators ("overlay-egress").
@@ -250,6 +257,13 @@ func parseBackendsBlock(vars map[string]string, c *Config) {
 			c.APIBackends = append(c.APIBackends, b)
 		}
 	}
+	for _, e := range wordList(vars["API_LB_SERVERS"]) {
+		if b, ok := parseAPIBackend(e); ok {
+			c.APILBServers = append(c.APILBServers, b)
+		}
+	}
+	c.APILBSocket = vars["API_LB_SOCKET"]
+	c.APILBBackend = vars["API_LB_BACKEND"]
 }
 
 // parseNebulaBlock fills the NEBULA_* fields (net name, tun device,
@@ -303,6 +317,13 @@ func parseControllerBlock(vars map[string]string, c *Config) {
 	c.OOMLoopAutofix = vars["K0S_OOMLOOP_AUTOFIX"]
 	c.OOMLoopMinKills = int(num(vars["K0S_OOMLOOP_MIN_KILLS"], 0))
 	c.OOMLoopWindowS = int(num(vars["K0S_OOMLOOP_WINDOW_S"], 0))
+	switch strings.ToLower(strings.TrimSpace(vars["CCM_LEASE_LOSS_ENABLED"])) {
+	case "true", "1", "yes", "on":
+		c.CCMLeaseLossEnabled = true
+	}
+	c.CCMLeaseLossWindow = strings.TrimSpace(vars["CCM_LEASE_LOSS_WINDOW"])
+	c.CCMLeaseLossMaxFailures = int(num(vars["CCM_LEASE_LOSS_MAX_FAILURES"], 0))
+	c.CCMLeaseLossAutofix = strings.TrimSpace(vars["CCM_LEASE_LOSS_AUTOFIX"])
 }
 
 // parseSigKillSwitches scans every WD_SIG_<NAME> key: a value of

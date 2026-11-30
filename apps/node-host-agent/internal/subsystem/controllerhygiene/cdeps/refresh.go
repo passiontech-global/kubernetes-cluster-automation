@@ -90,5 +90,37 @@ func (d *Deps) RefreshWatchdogConf() {
 	applyField(&d.Cfg.KineTTL.CtlRestart, dur(old.KineTTLCtlRestartS, defaultTTLCtlRestart), dur(wd.KineTTLCtlRestartS, defaultTTLCtlRestart))
 	applyField(&d.Cfg.KinePool.MinRestart, dur(old.KinePoolMinRestartS, defaultPoolMinRestart), dur(wd.KinePoolMinRestartS, defaultPoolMinRestart))
 	applyField(&d.Cfg.OOMLoop.Window, dur(old.OOMLoopWindowS, defaultOOMWindow), dur(wd.OOMLoopWindowS, defaultOOMWindow))
+
+	// ccm-lease-loss knobs (preserve explicit env overrides).
+	if !d.Cfg.CCMLeaseLoss.enabledEnvSet {
+		d.Cfg.CCMLeaseLoss.Enabled = wd.CCMLeaseLossEnabled
+	}
+	if !d.Cfg.CCMLeaseLoss.windowEnvSet {
+		win := defaultCCMLeaseLossWindow
+		if wd.CCMLeaseLossWindow != "" {
+			if parsed, err := time.ParseDuration(wd.CCMLeaseLossWindow); err == nil && parsed > 0 {
+				win = parsed
+			}
+		}
+		d.Cfg.CCMLeaseLoss.Window = win
+	}
+	if !d.Cfg.CCMLeaseLoss.maxFailuresEnvSet {
+		d.Cfg.CCMLeaseLoss.MaxFailures = intOf(wd.CCMLeaseLossMaxFailures, defaultCCMLeaseLossMaxFailures)
+	}
+	if !d.Cfg.CCMLeaseLoss.modeEnvSet {
+		if wd.CCMLeaseLossAutofix != "" {
+			d.Cfg.CCMLeaseLoss.Mode = wd.CCMLeaseLossAutofix
+		} else {
+			d.Cfg.CCMLeaseLoss.Mode = ModeObserve
+		}
+	}
+	if wd.APILBBackend != "" && d.Cfg.CCMLeaseLoss.BackendName == old.APILBBackend {
+		d.Cfg.CCMLeaseLoss.BackendName = wd.APILBBackend
+	}
+	if len(wd.APILBServers) > 0 {
+		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APILBServers...)
+	} else if len(wd.APIBackends) > 0 {
+		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APIBackends...)
+	}
 	d.WdApplied = wd
 }

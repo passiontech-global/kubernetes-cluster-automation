@@ -105,6 +105,9 @@ type Deps struct {
 	// gauge — konnectivity_network_proxy_server_ready_backend_
 	// connections scraped each cycle, -1 on scrape failure.
 	KonnReadyBackends prometheus.Gauge
+	// CCMLeaseLoss is 1 while the ccm-lease-loss guard is latched
+	// (k0scontroller embedded CCM leader-lease loss restart loop).
+	CCMLeaseLoss prometheus.Gauge
 }
 
 // HubConf returns a copy of the Hub knobs safe for the feeder

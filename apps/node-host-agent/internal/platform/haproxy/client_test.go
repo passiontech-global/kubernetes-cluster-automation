@@ -1,0 +1,92 @@
+// client_test.go — unit tests for the shared HAProxy admin-socket client.
+package haproxy
+
+import (
+	"context"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestParseShowStatAndDiscover(t *testing.T) {
+	csv := "#pxname,svname,status,addr\n" +
+		"api_local_back,FRONTEND,OPEN,\n" +
+		"api_local_back,api_ctrl_1,UP,10.0.0.1:6443\n" +
+		"api_local_back,api_ctrl_2,MAINT,10.0.0.2:6443\n" +
+		"api_local_back,BACKEND,UP,\n" +
+		"other_back,other1,UP,10.0.0.3:6443\n"
+
+	c := Client{
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				buf := make([]byte, 128)
+				_, _ = c2.Read(buf)
+				_, _ = io.WriteString(c2, csv)
+			}()
+			return c1, nil
+		},
+		Timeout: time.Second,
+	}
+	rows, err := c.Discover(context.Background(), "api_local_back", nil, false)
+	if err != nil {
+		t.Fatalf("Discover err=%v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows=%+v want 2", rows)
+	}
+	if rows[0].Name != "api_ctrl_1" || rows[0].Status != "UP" || rows[0].Addr != "10.0.0.1:6443" {
+		t.Fatalf("row[0]=%+v", rows[0])
+	}
+	if rows[1].Name != "api_ctrl_2" || rows[1].Status != "MAINT" {
+		t.Fatalf("row[1]=%+v", rows[1])
+	}
+}
+
+func TestServerActionDisablesAndShutsDownAllLanes(t *testing.T) {
+	var mu sync.Mutex
+	var cmds []string
+	c := Client{
+		DialSocket: func(_ context.Context, _ string) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				defer func() { _ = c2.Close() }()
+				buf := make([]byte, 256)
+				n, _ := c2.Read(buf)
+				cmd := strings.TrimSpace(string(buf[:n]))
+				mu.Lock()
+				cmds = append(cmds, cmd)
+				mu.Unlock()
+				if strings.Contains(cmd, "k0sjoin_local_back") {
+					_, _ = io.WriteString(c2, "No such server\n")
+				}
+			}()
+			return c1, nil
+		},
+		Timeout: time.Second,
+	}
+	if err := c.ServerAction(context.Background(),
+		"api_local_back",
+		[]string{"konnectivity_local_back", "k0sjoin_local_back"},
+		"disable", "api_ctrl_1", false); err != nil {
+		t.Fatalf("ServerAction err=%v", err)
+	}
+	want := []string{
+		"disable server api_local_back/api_ctrl_1",
+		"shutdown sessions server api_local_back/api_ctrl_1",
+		"disable server konnectivity_local_back/api_ctrl_1",
+		"shutdown sessions server konnectivity_local_back/api_ctrl_1",
+		"disable server k0sjoin_local_back/api_ctrl_1",
+		"shutdown sessions server k0sjoin_local_back/api_ctrl_1",
+	}
+	mu.Lock()
+	got := append([]string(nil), cmds...)
+	mu.Unlock()
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("cmds=%v want %v", got, want)
+	}
+}

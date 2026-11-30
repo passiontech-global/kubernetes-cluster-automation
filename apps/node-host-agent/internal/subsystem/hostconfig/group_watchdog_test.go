@@ -571,3 +571,40 @@ func TestControllerTuningSkipsNonController(t *testing.T) {
 		t.Fatal("sshd drop-in written without the controller unit")
 	}
 }
+
+func TestWatchdogCCMLeaseLossKnobs(t *testing.T) {
+	vars := writeVarsDir(t, "ccm_lease_loss_enabled: true\nccm_lease_loss_window: 20m\nccm_lease_loss_max_failures: 4\nccm_lease_loss_autofix: enforce\n")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-a")
+	c.groupWatchdog()
+	conf := hostRead(t, r, "/etc/node-watchdog.conf")
+	for _, want := range []string{
+		`CCM_LEASE_LOSS_ENABLED="true"`,
+		`CCM_LEASE_LOSS_WINDOW="20m"`,
+		`CCM_LEASE_LOSS_MAX_FAILURES="4"`,
+		`CCM_LEASE_LOSS_AUTOFIX="enforce"`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("missing %q in /etc/node-watchdog.conf:\n%s", want, conf)
+		}
+	}
+
+	// Non-controller (node-b) omits controller-only CCM_LEASE_LOSS_* knobs.
+	rW, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cW := loadCyc(t, rW, vars, "node-b")
+	cW.groupWatchdog()
+	if wconf := hostRead(t, rW, "/etc/node-watchdog.conf"); strings.Contains(wconf, "CCM_LEASE_LOSS_") {
+		t.Fatalf("worker rendered controller-only CCM_LEASE_LOSS_*:\n%s", wconf)
+	}
+}

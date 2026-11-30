@@ -131,4 +131,9 @@ const (
 
 	// Wave-8 self-healing guards: CSI stale globalmount opt-in unmount.
 	EnvCSIGlobalMountUnmountEnabled = "NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED"
+
+	// Preemptive imagefs GC (prunes unreferenced old images before kubelet eviction).
+	EnvImageGCWatermark = "NODE_HOST_AGENT_IMAGE_GC_WATERMARK"
+	EnvImageGCMinAge    = "NODE_HOST_AGENT_IMAGE_GC_MIN_AGE"
+	EnvImageGCCooldown  = "NODE_HOST_AGENT_IMAGE_GC_COOLDOWN"
 )

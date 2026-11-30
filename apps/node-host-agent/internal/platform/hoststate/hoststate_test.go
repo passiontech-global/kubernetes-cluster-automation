@@ -821,3 +821,20 @@ func TestRAMLatchesEnumeratesPrefixAndFixedUnderDir(t *testing.T) {
 		t.Fatalf("RAMLatches after Exit = %v, want [%q]", gotAfter, fixedLatch)
 	}
 }
+
+func TestReadWriteClearString(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	if got := s.ReadString("nebula-cert-sha256-interdc"); got != "" {
+		t.Fatalf("initial ReadString = %q, want empty", got)
+	}
+	if err := s.WriteString("nebula-cert-sha256-interdc", "deadbeef"); err != nil {
+		t.Fatalf("WriteString err=%v", err)
+	}
+	if got := s.ReadString("nebula-cert-sha256-interdc"); got != "deadbeef" {
+		t.Fatalf("ReadString = %q, want deadbeef", got)
+	}
+	s.ClearFile("nebula-cert-sha256-interdc")
+	if got := s.ReadString("nebula-cert-sha256-interdc"); got != "" {
+		t.Fatalf("after ClearFile ReadString = %q, want empty", got)
+	}
+}

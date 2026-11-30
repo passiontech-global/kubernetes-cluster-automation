@@ -51,4 +51,9 @@ const (
 	// HA-gated kine RSS leak guard.
 	EnvKineMaxRSSMiB   = "NODE_HOST_AGENT_KINE_MAX_RSS_MIB"
 	EnvKineRSSCooldown = "NODE_HOST_AGENT_KINE_RSS_COOLDOWN"
+	// k0s embedded CCM leader-lease loss guard (ccm-lease-loss).
+	EnvCCMLeaseLossEnabled     = "NODE_HOST_AGENT_CCM_LEASE_LOSS_ENABLED"
+	EnvCCMLeaseLossWindow      = "NODE_HOST_AGENT_CCM_LEASE_LOSS_WINDOW"
+	EnvCCMLeaseLossMaxFailures = "NODE_HOST_AGENT_CCM_LEASE_LOSS_MAX_FAILURES"
+	EnvCCMLeaseLossAutofix     = "NODE_HOST_AGENT_CCM_LEASE_LOSS_AUTOFIX"
 )

@@ -1132,3 +1132,27 @@ func TestBootScopedClearActionLinesDoNotMatchEventRules(t *testing.T) {
 		}
 	}
 }
+
+func TestCCMLeaseLossEventOnlyNoCondition(t *testing.T) {
+	if _, ok := latchdefs.CondDefs[latchdefs.LatchCCMLeaseLoss]; ok {
+		t.Fatal("LatchCCMLeaseLoss must NOT map to a NodeCondition (never trigger SNR fencing)")
+	}
+	e := fixture(t)
+	e.appendLog(t, latchdefs.StateEnterPrefix+latchdefs.LatchCCMLeaseLoss+" hits=3 window=30m")
+	e.cycle()
+
+	if got := e.counter("CCMLeaseLossRestartLoop"); got != 1 {
+		t.Fatalf("problem_counter{CCMLeaseLossRestartLoop} = %v, want 1", got)
+	}
+	enterEvs := eventsByReason(t, e, "CCMLeaseLossRestartLoop")
+	if len(enterEvs) != 1 || enterEvs[0].Type != "Warning" || !strings.Contains(enterEvs[0].Note, "hits=3") {
+		t.Fatalf("enter events = %+v, want 1 Warning event with hits=3", enterEvs)
+	}
+
+	e.appendLog(t, latchdefs.StateExitPrefix+latchdefs.LatchCCMLeaseLoss)
+	e.cycle()
+	exitEvs := eventsByReason(t, e, "CCMLeaseHealthy")
+	if len(exitEvs) != 1 || exitEvs[0].Type != "Normal" {
+		t.Fatalf("exit events = %+v, want 1 Normal event", exitEvs)
+	}
+}

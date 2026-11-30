@@ -851,3 +851,61 @@ func TestSysctlPtyMaxOverride(t *testing.T) {
 		t.Fatalf("refused pty_max rendered into sysctl drop-in:\n%s", f)
 	}
 }
+
+func TestK0sControllerKillModeDropIn(t *testing.T) {
+	t.Run("disabled_preserves_manual_canary", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, nil)
+		r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/systemd/system/k0scontroller.service", "[Service]\n")
+		manual := "[Service]\nKillMode=control-group\n"
+		hostWrite(t, r, k0scontrollerKillModeDropIn, manual)
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupBase()
+		if got := hostRead(t, r, k0scontrollerKillModeDropIn); got != manual {
+			t.Fatalf("manual canary drop-in modified: %q", got)
+		}
+	})
+
+	t.Run("enabled_writes_and_rollback_removes_managed", func(t *testing.T) {
+		vars := writeVarsDir(t, "k0scontroller_killmode_control_group: true\n")
+		sr := newScripted(nil, nil)
+		hostRoot := t.TempDir()
+		r, err := New(Config{NodeName: "node-a", HostRoot: hostRoot,
+			VarsDir: vars, Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostWrite(t, r, "/etc/systemd/system/k0scontroller.service", "[Service]\n")
+		c := loadCyc(t, r, vars, "node-a")
+		c.groupBase()
+		got := hostRead(t, r, k0scontrollerKillModeDropIn)
+		if !strings.Contains(got, "[Service]\nKillMode=control-group\n") {
+			t.Fatalf("unexpected 10-killmode.conf content:\n%s", got)
+		}
+		if len(sr.CallsMatching("systemctl daemon-reload")) == 0 {
+			t.Fatal("expected daemon-reload after writing 10-killmode.conf")
+		}
+
+		// Toggle back to false: managed file is cleanly rolled back.
+		patchVarsFile(t, vars, "cluster.yaml", "k0scontroller_killmode_control_group: false\n")
+		sr2 := newScripted(nil, nil)
+		r2, err := New(Config{NodeName: "node-a", HostRoot: hostRoot,
+			VarsDir: vars, Runner: sr2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2 := loadCyc(t, r2, vars, "node-a")
+		c2.groupBase()
+		if hostExists(r2, k0scontrollerKillModeDropIn) {
+			t.Fatal("managed 10-killmode.conf was not removed on toggle to false")
+		}
+		if len(sr2.CallsMatching("systemctl daemon-reload")) == 0 {
+			t.Fatal("expected daemon-reload after removing 10-killmode.conf")
+		}
+	})
+}

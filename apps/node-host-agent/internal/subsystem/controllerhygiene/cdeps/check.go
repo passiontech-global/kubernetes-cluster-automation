@@ -22,17 +22,18 @@ import (
 
 // Check names — prometheus `check` label + log context.
 const (
-	CheckHub         = "apiserver-hub"
-	CheckKineTTL     = "kine-ttl"
-	CheckKinePool    = "kine-pool"
-	CheckOOMLoop     = "oomloop"
-	CheckFeeder      = "feeder"
-	CheckEtcd        = "etcd-quota" // etcdguard
-	CheckCPFreeze    = "cp-freeze"  // cp-freeze-heal KCM/scheduler freeze auto-heal
-	CheckKineStorage = "kine-storage"
-	CheckPKIDrift    = "cp-cert-drift" // pki-cert-drift PKI reload drift
-	CheckKubeCert    = "kubeconfig-cert"
-	CheckKMSv2       = "kmsv2-guard" // K10 KMSv2 encryption plugin socket & healthz guard
+	CheckHub          = "apiserver-hub"
+	CheckKineTTL      = "kine-ttl"
+	CheckKinePool     = "kine-pool"
+	CheckOOMLoop      = "oomloop"
+	CheckFeeder       = "feeder"
+	CheckEtcd         = "etcd-quota" // etcdguard
+	CheckCPFreeze     = "cp-freeze"  // cp-freeze-heal KCM/scheduler freeze auto-heal
+	CheckKineStorage  = "kine-storage"
+	CheckPKIDrift     = "cp-cert-drift" // pki-cert-drift PKI reload drift
+	CheckKubeCert     = "kubeconfig-cert"
+	CheckKMSv2        = "kmsv2-guard"    // K10 KMSv2 encryption plugin socket & healthz guard
+	CheckCCMLeaseLoss = "ccm-lease-loss" // k0s embedded CCM leader-lease loss restart-loop guard
 	// CheckJournal is the pseudo-check label the journal-unreadable
 	// blindness accounting counts under — journald readability is a
 	// cross-cutting witness, not one of the gated checks.
@@ -81,6 +82,9 @@ const (
 	// StateKMSv2Unhealthy latches when the KMSv2 unix socket is hung/
 	// unreachable or /healthz/kms-provider-* reports unhealthy.
 	StateKMSv2Unhealthy = latchdefs.LatchKMSv2Unhealthy
+	// StateCCMLeaseLoss latches when k0scontroller's embedded CCM
+	// repeatedly fails to renew kube-system/cloud-controller-manager lease.
+	StateCCMLeaseLoss = latchdefs.LatchCCMLeaseLoss
 )
 
 // On-disk bookkeeping file names under WatchdogStateDir — same names
@@ -141,6 +145,9 @@ const (
 	// FileFirstSeenEtcdLearner tracks when the embedded etcd member
 	// first entered isLearner=true (Wave-3 #8).
 	FileFirstSeenEtcdLearner = "first-seen-etcd-learner"
+	// FileCCMLeaseDrained records the HAProxy server name drained by
+	// ccm-lease-loss so recovery re-enables only our own drain.
+	FileCCMLeaseDrained = "ccm-lease-loss-drained"
 	// LogKeyDeadFallbk keys the dead-fallback hold lines —
 	// suspectLog dedupe budget keys are dropped by stateExit when
 	// they match a latch name; the dead-fallback lines have no

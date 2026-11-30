@@ -1,0 +1,233 @@
+// client.go — shared HAProxy admin-socket client (show stat CSV
+// discovery, server enable/disable, and shutdown sessions). Extracted
+// from apiprober so both apiprober and controllerhygiene (ccm-lease-loss)
+// share one bounded, context-aware runtime-socket implementation without
+// cross-importing sibling subsystems.
+package haproxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"time"
+)
+
+// ReplyMaxBytes caps one admin-socket reply read — `show stat` CSV is
+// the big one, and a wedged HAProxy answering garbage forever must not
+// slurp unbounded bytes into the agent's heap.
+const ReplyMaxBytes = 4 << 20
+
+const defaultTimeout = 5 * time.Second
+
+// StatRow is one server row parsed from HAProxy `show stat` CSV.
+type StatRow struct {
+	Name   string
+	Addr   string
+	Status string
+}
+
+// Client talks to a HAProxy admin UNIX socket.
+type Client struct {
+	SocketPath string
+	Timeout    time.Duration
+	DialSocket func(ctx context.Context, path string) (net.Conn, error)
+	Log        *slog.Logger
+}
+
+func (c Client) log() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
+
+func (c Client) timeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return defaultTimeout
+}
+
+// Dial connects to the HAProxy admin socket.
+func (c Client) Dial(ctx context.Context) (net.Conn, error) {
+	if c.DialSocket != nil {
+		return c.DialSocket(ctx, c.SocketPath)
+	}
+	d := net.Dialer{Timeout: c.timeout()}
+	return d.DialContext(ctx, "unix", c.SocketPath)
+}
+
+// SocketCmd sends one admin command and returns the response body.
+// HAProxy runtime commands are newline-terminated and the server closes
+// the connection after answering.
+func (c Client) SocketCmd(ctx context.Context, cmd string) (string, error) {
+	conn, err := c.Dial(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = conn.Close() }()
+	dl := time.Now().Add(c.timeout())
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	_ = conn.SetDeadline(dl)
+	cbDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cbDone)
+		_ = conn.Close()
+	})
+	defer func() {
+		if !stopCancel() {
+			<-cbDone
+		}
+	}()
+	if _, err := io.WriteString(conn, cmd+"\n"); err != nil {
+		return "", err
+	}
+	out, err := io.ReadAll(io.LimitReader(conn, ReplyMaxBytes))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// Discover lists servers of backendName via `show stat` CSV. When a row
+// has no addr column value and resolveAddr != nil, resolveAddr(svname)
+// supplies the fallback; rows with no resolved addr are skipped (logged
+// via c.Log) unless keepEmptyAddr is true.
+func (c Client) Discover(ctx context.Context, backendName string,
+	resolveAddr func(svname string) string, keepEmptyAddr bool) ([]StatRow, error) {
+	out, err := c.SocketCmd(ctx, "show stat")
+	if err != nil {
+		return nil, fmt.Errorf("show stat: %w", err)
+	}
+	return ParseShowStat(out, backendName, resolveAddr, keepEmptyAddr, c.log())
+}
+
+// ParseShowStat parses `show stat` CSV output for backendName.
+func ParseShowStat(out, backendName string, resolveAddr func(string) string,
+	keepEmptyAddr bool, log *slog.Logger) ([]StatRow, error) {
+	var header map[string]int
+	var rows []StatRow
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			cols := strings.Split(
+				strings.TrimSpace(strings.TrimPrefix(line, "#")), ",")
+			header = make(map[string]int, len(cols))
+			for i, col := range cols {
+				header[strings.TrimSpace(col)] = i
+			}
+			for _, req := range []string{"pxname", "svname", "status"} {
+				if _, ok := header[req]; !ok {
+					return nil, fmt.Errorf("show stat: header missing %q column", req)
+				}
+			}
+			continue
+		}
+		if header == nil {
+			return nil, errors.New("show stat: data row before header")
+		}
+		if !strings.HasPrefix(line, backendName+",") {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		get := func(col string) string {
+			i, ok := header[col]
+			if !ok || i >= len(fields) {
+				return ""
+			}
+			return fields[i]
+		}
+		if get("pxname") != backendName {
+			continue
+		}
+		svname := get("svname")
+		if svname == "" || svname == "BACKEND" || svname == "FRONTEND" {
+			continue
+		}
+		addr := get("addr")
+		if addr == "" && resolveAddr != nil {
+			addr = resolveAddr(svname)
+		}
+		if addr == "" && !keepEmptyAddr {
+			if log != nil {
+				log.Warn("show stat: server has no addr column value and no API_BACKENDS match — skipping it",
+					"server", svname, "backend", backendName)
+			}
+			continue
+		}
+		rows = append(rows, StatRow{
+			Name:   strings.Clone(svname),
+			Addr:   strings.Clone(addr),
+			Status: strings.Clone(get("status")),
+		})
+	}
+	if header == nil {
+		return nil, errors.New("show stat: no CSV header found")
+	}
+	return rows, nil
+}
+
+// ServerAction issues "<action> server <be>/<name>" on the admin socket
+// for every backend in [primary]+companions. Only primary's result
+// propagates as an error; companion errors and "No such server" replies
+// are tolerated. When action == "disable", active long-lived sessions
+// are terminated via ShutdownSessions.
+func (c Client) ServerAction(ctx context.Context, primary string,
+	companions []string, action, name string, tolerateMissingPrimary bool) error {
+	backends := make([]string, 0, 1+len(companions))
+	backends = append(backends, primary)
+	backends = append(backends, companions...)
+	for i, be := range backends {
+		out, err := c.SocketCmd(ctx, fmt.Sprintf("%s server %s/%s", action, be, name))
+		if err != nil {
+			if i == 0 {
+				return err
+			}
+			c.log().Warn("haproxy companion backend command failed — tolerated",
+				"command", action, "backend", be, "server", name, "error", err)
+			continue
+		}
+		s := strings.TrimSpace(out)
+		switch {
+		case s == "":
+			// Command accepted.
+		case i > 0:
+			if !strings.Contains(s, "No such server") {
+				c.log().Warn("haproxy companion backend rejected command — tolerated",
+					"command", action, "backend", be, "server", name, "reply", s)
+			}
+		case strings.Contains(s, "No such server") && tolerateMissingPrimary:
+			// Expected miss on primary for static-only entries.
+		default:
+			return fmt.Errorf("%s server %s/%s: %s", action, be, name, s)
+		}
+		if action == "disable" {
+			c.ShutdownSessions(ctx, be, name)
+		}
+	}
+	return nil
+}
+
+// ShutdownSessions issues `shutdown sessions server <be>/<name>` on the
+// admin socket so long-lived HTTP/2 watch streams detach immediately.
+func (c Client) ShutdownSessions(ctx context.Context, be, name string) {
+	out, err := c.SocketCmd(ctx, fmt.Sprintf("shutdown sessions server %s/%s", be, name))
+	if err != nil {
+		c.log().Warn("haproxy shutdown sessions failed — tolerated",
+			"backend", be, "server", name, "error", err)
+		return
+	}
+	if s := strings.TrimSpace(out); s != "" && !strings.Contains(s, "No such server") {
+		c.log().Warn("haproxy shutdown sessions rejected — tolerated",
+			"backend", be, "server", name, "reply", s)
+	}
+}

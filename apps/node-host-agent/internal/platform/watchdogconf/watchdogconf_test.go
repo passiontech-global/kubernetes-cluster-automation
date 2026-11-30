@@ -196,6 +196,13 @@ KINE_POOL_MIN_RESTART_S="1200"
 K0S_OOMLOOP_AUTOFIX="enforce"
 K0S_OOMLOOP_MIN_KILLS="3"
 K0S_OOMLOOP_WINDOW_S="3600"
+CCM_LEASE_LOSS_ENABLED="true"
+CCM_LEASE_LOSS_WINDOW="30m"
+CCM_LEASE_LOSS_MAX_FAILURES="3"
+CCM_LEASE_LOSS_AUTOFIX="enforce"
+API_LB_SERVERS="api_ctrl1=10.0.0.1:6443 api_lb=10.0.0.10:6443"
+API_LB_SOCKET="/run/api-local-lb-admin.sock"
+API_LB_BACKEND="api_local_back"
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -220,6 +227,14 @@ K0S_OOMLOOP_WINDOW_S="3600"
 	if c.OOMLoopAutofix != "enforce" || c.OOMLoopMinKills != 3 ||
 		c.OOMLoopWindowS != 3600 {
 		t.Fatalf("oom=%+v", c)
+	}
+	if !c.CCMLeaseLossEnabled || c.CCMLeaseLossWindow != "30m" ||
+		c.CCMLeaseLossMaxFailures != 3 || c.CCMLeaseLossAutofix != "enforce" {
+		t.Fatalf("ccmLeaseLoss=%+v", c)
+	}
+	if len(c.APILBServers) != 2 || c.APILBSocket != "/run/api-local-lb-admin.sock" ||
+		c.APILBBackend != "api_local_back" {
+		t.Fatalf("apilb=%+v %q %q", c.APILBServers, c.APILBSocket, c.APILBBackend)
 	}
 }
 

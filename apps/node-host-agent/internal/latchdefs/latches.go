@@ -131,6 +131,10 @@ const (
 	LatchCPComponentFrozen      = "cp-component-frozen"      // cp-freeze-heal
 	LatchCPCertReloadStale      = "cp-cert-reload-stale"     // pki-cert-drift
 	LatchKubeconfigCertExpiring = "kubeconfig-cert-expiring" // kubeconfig-cert-expiry
+	// LatchCCMLeaseLoss latches when k0scontroller's embedded CCM repeatedly fails
+	// to renew kube-system/cloud-controller-manager leader lease within Window.
+	// Event-only (nodereporter emits CCMLeaseLossRestartLoop; no NodeCondition / SNR).
+	LatchCCMLeaseLoss = "ccm-lease-loss"
 
 	// nodereporter — the kernel monitor's permanent-class evidence
 	// latches, Entered on a soft-lockup / RCU-stall kmsg signature
@@ -351,6 +355,7 @@ var LatchDefs = []LatchDef{
 	{Name: LatchCPComponentFrozen, Owner: "controllerhygiene"},
 	{Name: LatchCPCertReloadStale, Owner: "controllerhygiene"},
 	{Name: LatchKubeconfigCertExpiring, Owner: "controllerhygiene"},
+	{Name: LatchCCMLeaseLoss, Owner: "controllerhygiene"},
 
 	// nodereporter
 	{Name: LatchKernelSoftLockup, Owner: "nodereporter", BootScoped: true},

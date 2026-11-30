@@ -29,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -134,6 +135,9 @@ type Config struct {
 	// host_thp_{enabled,defrag} > compiled defaults madvise / defer+madvise).
 	THPEnabled string
 	THPDefrag  string
+	// Coord checks cluster maintenance windows before retry heals (e.g.
+	// Nebula SIGHUP reload retry). Nil in standalone mode / unit tests.
+	Coord *nodecoord.Coord
 }
 
 func (c *Config) applyDefaults() {
@@ -467,15 +471,26 @@ func (r *Reconciler) serviceState(ctx context.Context, unit string) string {
 // ensureService ports systemd_service enabled+state. Routed through
 // the per-verb wrappers (not converge.Systemd.EnsureService) so each
 // failed verb keeps its own actions metric + noteErr.
+func (r *Reconciler) holdEmergencyHeal(ctx context.Context) bool {
+	if r.cfg.Coord == nil {
+		return false
+	}
+	return r.cfg.Coord.HoldEmergencyHeal(ctx)
+}
+
 func (r *Reconciler) ensureService(ctx context.Context, unit string, enable, start bool) {
+	_ = r.ensureServiceErr(ctx, unit, enable, start)
+}
+
+func (r *Reconciler) ensureServiceErr(ctx context.Context, unit string, enable, start bool) error {
 	if enable {
 		r.enableService(ctx, unit)
 	}
 	if start {
-		r.startService(ctx, unit)
-	} else {
-		r.stopService(ctx, unit)
+		return r.startServiceErr(ctx, unit)
 	}
+	r.stopService(ctx, unit)
+	return nil
 }
 
 func (r *Reconciler) enableService(ctx context.Context, unit string) {
@@ -487,11 +502,17 @@ func (r *Reconciler) enableService(ctx context.Context, unit string) {
 }
 
 func (r *Reconciler) startService(ctx context.Context, unit string) {
+	_ = r.startServiceErr(ctx, unit)
+}
+
+func (r *Reconciler) startServiceErr(ctx context.Context, unit string) error {
 	r.actions.WithLabelValues("start:" + unit).Inc()
 	if err := r.sysd().StartService(ctx, unit); err != nil {
 		logger().Warn("hostconfig: start failed", "unit", unit, "error", err)
 		r.noteErr(err)
+		return err
 	}
+	return nil
 }
 
 func (r *Reconciler) stopService(ctx context.Context, unit string) {
@@ -503,18 +524,29 @@ func (r *Reconciler) stopService(ctx context.Context, unit string) {
 }
 
 func (r *Reconciler) restartService(ctx context.Context, unit string) {
+	_ = r.restartServiceErr(ctx, unit)
+}
+
+func (r *Reconciler) restartServiceErr(ctx context.Context, unit string) error {
 	r.actions.WithLabelValues("restart:" + unit).Inc()
 	if err := r.sysd().RestartService(ctx, unit); err != nil {
 		logger().Warn("hostconfig: restart failed", "unit", unit, "error", err)
 		r.noteErr(err)
+		return err
 	}
+	return nil
 }
 
 func (r *Reconciler) reloadService(ctx context.Context, unit string) {
+	_ = r.reloadServiceErr(ctx, unit)
+}
+
+func (r *Reconciler) reloadServiceErr(ctx context.Context, unit string) error {
 	r.actions.WithLabelValues("reload:" + unit).Inc()
 	if err := r.sysd().ReloadService(ctx, unit); err != nil {
 		logger().Warn("hostconfig: reload failed", "unit", unit, "error", err)
 		r.noteErr(err)
+		return err
 	}
-
+	return nil
 }

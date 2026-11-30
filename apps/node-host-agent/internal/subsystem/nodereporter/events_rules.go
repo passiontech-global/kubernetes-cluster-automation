@@ -226,6 +226,8 @@ var logRules = []logRule{
 	{nodecond.CgroupMemoryHighThrottle, latchdefs.StateEnterRe(latchdefs.LatchCgroupMemoryHighThrottle)},
 	// --- wave-8 self-healing latch→event surface ---
 	{nodecond.CondCSIStaleGlobalMount, latchdefs.StateEnterRe(latchdefs.LatchCSIStaleGlobalMount)},
+	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
+	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 }
 
 // exitLogRules — STATE-EXIT lines that earn an informational (Normal)
@@ -259,4 +261,5 @@ var exitLogRules = []logRule{
 	{"CgroupMemoryHighNormal", latchdefs.StateExitRe(latchdefs.LatchCgroupMemoryHighThrottle)},
 	// Wave-8 self-healing recovery events (DefaultReason spellings).
 	{"CSIGlobalMountsHealthy", latchdefs.StateExitRe(latchdefs.LatchCSIStaleGlobalMount)},
+	{"CCMLeaseHealthy", latchdefs.StateExitRe(latchdefs.LatchCCMLeaseLoss)},
 }

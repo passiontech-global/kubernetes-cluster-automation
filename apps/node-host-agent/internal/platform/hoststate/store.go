@@ -466,6 +466,45 @@ func (s *Store) ReapStaleLatch(name string) bool {
 	return s.exitLocked(name)
 }
 
+// ReadString reads a trimmed non-epoch string marker <Dir>/<name>, returning ""
+// when absent or unreadable. Never hits ENOSPC/EROFS RAM fallback.
+func (s *Store) ReadString(name string) string {
+	if s == nil || s.Dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(s.Dir, name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// WriteString atomically persists val+"\n" to <Dir>/<name> under the shared
+// mutex. Used for non-latch metadata (e.g. sha256 of last reloaded Nebula cert).
+func (s *Store) WriteString(name, val string) error {
+	if s == nil || s.Dir == "" {
+		return nil
+	}
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		return err
+	}
+	return fsx.WriteFileAtomic(filepath.Join(s.Dir, name), val+"\n")
+}
+
+// ClearFile removes a non-latch metadata file <Dir>/<name> under the shared mutex.
+func (s *Store) ClearFile(name string) {
+	if s == nil || s.Dir == "" {
+		return
+	}
+	s.shared.mu.Lock()
+	defer s.shared.mu.Unlock()
+	if err := os.Remove(filepath.Join(s.Dir, name)); err != nil && !os.IsNotExist(err) {
+		s.log().Debug("hoststate: failed to clear state file", "name", name, "error", err)
+	}
+}
+
 // ExitFrom releases one owner's hold on a shared latch: the
 // state-<name> file is removed (plain Exit semantics — STATE-EXIT
 // line + cleanup hook) only when no owner still holds it. When no

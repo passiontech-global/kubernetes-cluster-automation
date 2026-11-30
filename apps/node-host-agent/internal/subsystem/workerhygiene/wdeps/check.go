@@ -102,6 +102,9 @@ const (
 	// Wave-8 self-healing guards — appended at the tail so existing
 	// check labels keep their dispatch order.
 	CheckCSIGlobalMount = "csi-stale-globalmount" // stale CSI globalmount without active pods or containerd tasks
+
+	// Tail check — preemptive imagefs GC above 78% watermark before kubelet eviction (92%).
+	CheckPreemptiveImageGC = "imagefs-preemptive-gc"
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

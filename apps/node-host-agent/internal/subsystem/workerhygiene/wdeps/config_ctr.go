@@ -35,6 +35,11 @@ type CtrConfig struct {
 	// CSIGlobalMountUnmountEnabled opts in lazy umount -l for confirmed
 	// stale CSI globalmounts (default false = detect/latch only).
 	CSIGlobalMountUnmountEnabled bool
+	// ImageGC* configures preemptive containerd image GC when /var/lib/k0s
+	// reaches ImageGCWatermark (default 0.78, below kubelet 0.92 eviction).
+	ImageGCWatermark float64
+	ImageGCMinAge    time.Duration
+	ImageGCCooldown  time.Duration
 	// MetaJournalFn is the KR3 journal probe — the cycle-shared
 	// journal snapshot (`journalctl -u k0sworker -u containerd`,
 	// fetched once per cycle through e.JournalOnce). nil → the
@@ -65,6 +70,15 @@ func (g *CtrConfig) applyDefaults() {
 	if g.OrphanPodVolsMinAge <= 0 {
 		g.OrphanPodVolsMinAge = defaultOrphanPodVolsMinAge
 	}
+	if g.ImageGCWatermark <= 0 {
+		g.ImageGCWatermark = defaultImageGCWatermark
+	}
+	if g.ImageGCMinAge <= 0 {
+		g.ImageGCMinAge = defaultImageGCMinAge
+	}
+	if g.ImageGCCooldown <= 0 {
+		g.ImageGCCooldown = defaultImageGCCooldown
+	}
 }
 
 // envKnobs returns the ctr domain's env rows — the orphan-pod-
@@ -73,5 +87,8 @@ func (g *CtrConfig) envKnobs() []envx.Knob {
 	return []envx.Knob{
 		envx.DurationKnob(envnames.EnvOrphanPodVolsMinAge, &g.OrphanPodVolsMinAge, defaultOrphanPodVolsMinAge),
 		envx.BoolKnob(envnames.EnvCSIGlobalMountUnmountEnabled, &g.CSIGlobalMountUnmountEnabled, false),
+		envx.Float64RatioKnob(envnames.EnvImageGCWatermark, &g.ImageGCWatermark, defaultImageGCWatermark),
+		envx.DurationKnob(envnames.EnvImageGCMinAge, &g.ImageGCMinAge, defaultImageGCMinAge),
+		envx.DurationKnob(envnames.EnvImageGCCooldown, &g.ImageGCCooldown, defaultImageGCCooldown),
 	}
 }

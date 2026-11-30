@@ -112,6 +112,17 @@ func TestApplyDefaultsFullTable(t *testing.T) {
 	if c.SuspectLogCadence != time.Hour {
 		t.Errorf("SuspectLogCadence=%s", c.SuspectLogCadence)
 	}
+	// CCMLeaseLoss (config_ccm_lease).
+	if c.CCMLeaseLoss.Enabled != false ||
+		c.CCMLeaseLoss.Window != 30*time.Minute ||
+		c.CCMLeaseLoss.MaxFailures != 3 ||
+		c.CCMLeaseLoss.Mode != cdeps.ModeObserve ||
+		c.CCMLeaseLoss.RecoverCycles != 2 ||
+		c.CCMLeaseLoss.SocketPath != "/host/run/api-local-lb-admin.sock" ||
+		c.CCMLeaseLoss.BackendName != "api_local_back" ||
+		len(c.CCMLeaseLoss.CompanionBackends) != 2 {
+		t.Errorf("CCMLeaseLoss=%+v", c.CCMLeaseLoss)
+	}
 	// CPFreeze (config_cpfreeze).
 	if c.CPFreeze.KCMHealthURL != "https://127.0.0.1:10257/healthz" ||
 		c.CPFreeze.SchedHealthURL != "https://127.0.0.1:10259/healthz" ||

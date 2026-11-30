@@ -380,7 +380,13 @@ func (w *wiring) descriptors() []Descriptor {
 			},
 			Build: func(w *wiring, _ kubernetes.Interface) ([]agent.Subsystem, error) {
 				hostname, _ := os.Hostname()
-				return std(w, hostconfig.EnvDeps{Deps: w.Deps, Hostname: hostname},
+				var coord *nodecoord.Coord
+				if w.NodeName != "" {
+					if cs, err := w.csOnce(); err == nil {
+						coord = w.coordOnce(cs)
+					}
+				}
+				return std(w, hostconfig.EnvDeps{Deps: w.Deps, Hostname: hostname, Coord: coord},
 					hostconfig.ConfigFromEnv, hostconfig.New)
 			},
 		},

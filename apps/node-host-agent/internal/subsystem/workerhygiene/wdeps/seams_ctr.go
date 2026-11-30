@@ -6,6 +6,7 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -173,6 +174,130 @@ func ParseCtrLeases(out string) []CtrLease {
 		leases = append(leases, l)
 	}
 	return leases
+}
+
+// CtrImage is one `k0s ctr -n k8s.io images ls` row.
+type CtrImage struct {
+	Ref    string
+	Type   string
+	Digest string
+}
+
+// Images lists images in the k8s.io containerd namespace via `k0s ctr -n k8s.io images ls`.
+func (s *Ctr) Images(ctx context.Context) ([]CtrImage, error) {
+	out, err := s.ExecOut(ctx,
+		"k0s", "ctr", "-n", "k8s.io", "images", "ls")
+	if err != nil {
+		return nil, err
+	}
+	return ParseCtrImages(out), nil
+}
+
+// ParseCtrImages parses `ctr images ls` table output (`REF TYPE DIGEST SIZE PLATFORMS LABELS`).
+func ParseCtrImages(out string) []CtrImage {
+	var imgs []CtrImage
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 3 || (f[0] == "REF" && f[1] == "TYPE") {
+			continue
+		}
+		imgs = append(imgs, CtrImage{
+			Ref:    f[0],
+			Type:   f[1],
+			Digest: f[2],
+		})
+	}
+	return imgs
+}
+
+// ContentAges queries `k0s ctr -n k8s.io content ls` and parses AGE per digest.
+func (s *Ctr) ContentAges(ctx context.Context) (map[string]time.Duration, error) {
+	out, err := s.ExecOut(ctx,
+		"k0s", "ctr", "-n", "k8s.io", "content", "ls")
+	if err != nil {
+		return nil, err
+	}
+	return ParseCtrContentAges(out), nil
+}
+
+// ParseCtrContentAges parses `ctr content ls` table output (`DIGEST SIZE AGE LABELS`)
+// into a map from digest (`sha256:...`) to parsed age. Unparseable rows are omitted.
+func ParseCtrContentAges(out string) map[string]time.Duration {
+	ages := make(map[string]time.Duration)
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 3 || f[0] == "DIGEST" || !strings.Contains(f[0], ":") {
+			continue
+		}
+		// f[0] = DIGEST, f[1] = SIZE, f[2..len-1] = AGE + LABELS (optional).
+		// Drop trailing LABELS field when >= 4 tokens and last token looks like k=v or "-".
+		ageFields := f[2:]
+		if len(ageFields) > 1 {
+			last := ageFields[len(ageFields)-1]
+			if last == "-" || strings.Contains(last, "=") {
+				ageFields = ageFields[:len(ageFields)-1]
+			}
+		}
+		if d, ok := parseHumanAge(strings.Join(ageFields, " ")); ok {
+			ages[f[0]] = d
+		}
+	}
+	return ages
+}
+
+func parseHumanAge(s string) (time.Duration, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return 0, false
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return d, true
+	}
+	switch s {
+	case "less than a second", "now":
+		return 0, true
+	case "about a minute", "a minute":
+		return time.Minute, true
+	case "about an hour", "an hour":
+		return time.Hour, true
+	case "a day":
+		return 24 * time.Hour, true
+	}
+	f := strings.Fields(s)
+	if len(f) < 2 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(f[0])
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	u := f[1]
+	switch {
+	case strings.HasPrefix(u, "second"):
+		return time.Duration(n) * time.Second, true
+	case strings.HasPrefix(u, "minute"):
+		return time.Duration(n) * time.Minute, true
+	case strings.HasPrefix(u, "hour"):
+		return time.Duration(n) * time.Hour, true
+	case strings.HasPrefix(u, "day"):
+		return time.Duration(n) * 24 * time.Hour, true
+	case strings.HasPrefix(u, "week"):
+		return time.Duration(n) * 7 * 24 * time.Hour, true
+	case strings.HasPrefix(u, "month"):
+		return time.Duration(n) * 30 * 24 * time.Hour, true
+	case strings.HasPrefix(u, "year"):
+		return time.Duration(n) * 365 * 24 * time.Hour, true
+	default:
+		return 0, false
+	}
 }
 
 func (s *Ctr) applyDefaults(c *Config) {

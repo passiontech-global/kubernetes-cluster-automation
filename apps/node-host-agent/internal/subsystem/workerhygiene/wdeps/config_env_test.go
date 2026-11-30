@@ -46,6 +46,9 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv(envnames.EnvCalicoOrphanVethThreshold, "77")
 	t.Setenv(envnames.EnvCgroupRoot, "/custom/cgroup")
 	t.Setenv(envnames.EnvSystemdSessionsDir, "/custom/sessions")
+	t.Setenv(envnames.EnvImageGCWatermark, "0.80")
+	t.Setenv(envnames.EnvImageGCMinAge, "12h")
+	t.Setenv(envnames.EnvImageGCCooldown, "30m")
 
 	d := testEnvDeps(t)
 	cfg := wdeps.ConfigFromEnv(d)
@@ -107,6 +110,10 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if cfg.Runtime.SessionsDir != "/custom/sessions" {
 		t.Fatalf("Runtime.SessionsDir=%q", cfg.Runtime.SessionsDir)
+	}
+	if cfg.Ctr.ImageGCWatermark != 0.80 || cfg.Ctr.ImageGCMinAge != 12*time.Hour ||
+		cfg.Ctr.ImageGCCooldown != 30*time.Minute {
+		t.Fatalf("Ctr.ImageGC* = %+v", cfg.Ctr)
 	}
 	// APIBackends derives from the watchdog conf, not env.
 	if !reflect.DeepEqual(cfg.APIBackends, []string{"10.0.0.1"}) {
@@ -184,6 +191,10 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	}
 	if cfg.Cilium.MetricsURL != "http://127.0.0.1:9962/metrics" {
 		t.Fatalf("Cilium.MetricsURL=%q want http://127.0.0.1:9962/metrics", cfg.Cilium.MetricsURL)
+	}
+	if cfg.Ctr.ImageGCWatermark != 0.78 || cfg.Ctr.ImageGCMinAge != 24*time.Hour ||
+		cfg.Ctr.ImageGCCooldown != time.Hour {
+		t.Fatalf("Ctr.ImageGC* defaults = %+v", cfg.Ctr)
 	}
 }
 
