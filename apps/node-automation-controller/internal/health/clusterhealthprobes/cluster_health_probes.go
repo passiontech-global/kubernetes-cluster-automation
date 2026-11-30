@@ -105,7 +105,10 @@ type checkEntry struct {
 // controller names that die with the workload, so the sweep prunes
 // stamps older than the widest cooldown the ledger serves (1h: the
 // mesh watchdog's cilium-operator bounce; every other stamp is 30m).
-const sharedHealsMaxAge = time.Hour
+// sharedHealsMaxAge bounds the shared probe cooldown ledger without
+// truncating multi-hour per-check cooldowns (e.g. 2h cnpg_standby_reseed,
+// 6h pvc-auto-expand, and 6h/24h linkerd-endpoint-sync escalation).
+const sharedHealsMaxAge = 24 * time.Hour
 
 // clusterHealthProber is the thin sweep runner: the shared deps, the
 // check registry run() iterates (built once at construction in the
@@ -163,7 +166,7 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 	deps.Meta = d.Meta
 	p := &clusterHealthProber{
 		Deps:     deps,
-		boot:     time.Now(),
+		boot:     deps.Now(),
 		lastPass: map[string]time.Time{},
 	}
 	p.appendCheckRegs(d.CheckRegs)

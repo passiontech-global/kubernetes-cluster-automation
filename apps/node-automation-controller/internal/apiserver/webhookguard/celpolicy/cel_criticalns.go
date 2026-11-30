@@ -110,11 +110,21 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 
 			log.Info("PATCH: injecting critical-ns NotIn exclusion into fail-closed CEL policy",
 				"kind", p.Kind, "policy", p.Name, "namespaces", exposed)
-			patched, err := p.patchFn(ctx, payload)
+			var patched *policyView
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:            g.CS,
+				Obj:           p.Object,
+				Action:        "patch-cel-critical-ns",
+				Now:           now,
+				BudgetGranted: true,
+			}, func(ctx context.Context) error {
+				var perr error
+				patched, perr = p.patchFn(ctx, payload)
+				return perr
+			})
 			if err != nil {
 				switch {
 				case apierrors.IsForbidden(err):
-					heal.RefundGrant(now)
 					log.V(1).Info("WARN: CEL critical-NS exclusion patch forbidden (403) — skipping",
 						"kind", p.Kind, "policy", p.Name, "error", err)
 					emitExposed()
@@ -128,6 +138,10 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 					log.Error(err, "CEL critical-NS exclusion patch failed", "kind", p.Kind, "policy", p.Name)
 					emitExposed()
 				}
+				continue
+			}
+			if !executed {
+				emitExposed()
 				continue
 			}
 			p.applyPatched(patched)

@@ -258,18 +258,29 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 		case !proceed:
 			continue
 		}
+		targetObj := metav1.Object(hr)
+		if heal.ObjectSelfHealMode(ctx, hr) == "" && heal.ObjectSelfHealMode(ctx, dep) != "" {
+			targetObj = dep
+		}
+		if heal.CheckDryRunAt(ctx, u.cs, targetObj, "unwedge-helmrelease", now) {
+			heal.RefundGrant(now)
+			continue
+		}
+		prevStamp, hadPrevStamp := u.stall.unwedged.Last(key)
 		acted, err := u.unwedgeAct(ctx, gvr, hr, dep, plan, jobCache)
-		if err == nil {
+		newStamp, hasNewStamp := u.stall.unwedged.Last(key)
+		rsScaled := hasNewStamp && (!hadPrevStamp || !newStamp.Equal(prevStamp))
+		if err == nil || rsScaled {
 			att.count++
 			att.last = now
-			if !acted {
-				// The Gate grant above bought no heal — hand it
-				// back (same contract as heal.EvictPodV's
-				// PDB-429 refund). Errors keep the grant — an
-				// attempted actuation that failed mid-patch is
-				// the documented "spent a cheap token" case.
-				heal.RefundGrant(now)
-			}
+		}
+		if err == nil && !acted {
+			// The Gate grant above bought no heal — hand it
+			// back (same contract as heal.EvictPodV's
+			// PDB-429 refund). Errors keep the grant — an
+			// attempted actuation that failed mid-patch is
+			// the documented "spent a cheap token" case.
+			heal.RefundGrant(now)
 		}
 		switch {
 		case err != nil:
@@ -352,11 +363,28 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	if _, err := u.cs.AppsV1().ReplicaSets(dep.Namespace).Patch(ctx, plan.target.Name,
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	actNow := u.now.Now()
+	rsExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     u.cs,
+		Obj:    dep,
+		Action: "scale-down-stalled-rs",
+		Now:    actNow,
+	}, func(ctx context.Context) error {
+		_, perr := u.cs.AppsV1().ReplicaSets(dep.Namespace).Patch(ctx, plan.target.Name,
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		return false, fmt.Errorf("scale down replicaset %s/%s: %w",
 			dep.Namespace, plan.target.Name, err)
 	}
+	if !rsExecuted {
+		return false, nil
+	}
+	// Stamp the cooldown as soon as the RS scale-down lands so a failure
+	// on the subsequent HR annotation patch cannot re-scale another replica
+	// without cooldown/attempt accounting.
+	u.stall.unwedged.Stamp(key, actNow)
 	// helm-stall-unwedge: the failed upgrade usually left a Failed helm-hook Job
 	// behind in the release namespace — helm refuses to re-run a
 	// hook while its Job object still exists, so the retry would
@@ -370,7 +398,7 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	// forceAt runs the upgrade even with no drift. Without the
 	// reset token a stalled HR would consume the freed scheduling
 	// window and stay parked.
-	token := u.now.Now().UTC().Format(time.RFC3339)
+	token := actNow.UTC().Format(time.RFC3339)
 	patch, err = kube.MergePatchAnnos(map[string]any{
 		fluxReconcileAnno:        token,
 		fluxResetAnno:            token,
@@ -380,19 +408,27 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	if _, err := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		// The 24h cooldown stamps ONLY on a landed HR patch — a
-		// failed patch means the retry token never persisted, so
-		// the next sweep must re-plan rather than sit out a
-		// cooldown for an unwedge that did not happen. Reap the
-		// failed hook Jobs once more on the way out so a partial
-		// earlier pass cannot leave the wedge in place.
+	hrExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     u.cs,
+		Obj:    hr,
+		Action: "annotate-helmrelease-unwedge",
+		Now:    actNow,
+	}, func(ctx context.Context) error {
+		_, perr := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
+		// Reap failed hook Jobs once more on the way out so a partial
+		// earlier pass cannot leave the wedge in place; cooldown was
+		// already stamped when RS scale-down landed.
 		u.cleanFailedHookJobs(ctx, jobCache, hrReleaseNS(hr), hrReleaseName(hr))
 		return false, fmt.Errorf("annotate helmrelease %s: %w", key, err)
 	}
-	// The HR patch landed — NOW the 24h cooldown may stamp (RAM +
-	// persisted anno went out in the same merge patch above).
+	if !hrExecuted {
+		return false, nil
+	}
+	// Persist/refresh RAM stamp for full completion as well.
 	u.stall.unwedged.Stamp(key, u.now.Now())
 	log.Info("ACTION: requested HR reconcile + failure-counter reset",
 		"hr", key, "deployment", dep.Namespace+"/"+dep.Name)

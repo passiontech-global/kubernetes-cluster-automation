@@ -124,7 +124,15 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 				"kind", job.Kind, "config", job.Name)
 			continue
 		}
-		if err := job.Patch(ctx, types.StrategicMergePatchType, payload); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     s.g.CS,
+			Obj:    job.Object,
+			Action: "circuit-breaker-patch",
+			Now:    s.now,
+		}, func(ctx context.Context) error {
+			return job.Patch(ctx, types.StrategicMergePatchType, payload)
+		})
+		if err != nil {
 			// The post-patch annotation state is unverifiable —
 			// carry the config's last-emitted tuples forward so
 			// the sweep-end prune does not flap a still-broken
@@ -137,6 +145,10 @@ func (s *circuitSweep) runJobs(ctx context.Context) {
 			s.log.Error(err, "circuit breaker patch failed",
 				"kind", job.Kind, "config", job.Name)
 			s.failed = append(s.failed, job.Name)
+			continue
+		}
+		if !executed {
+			s.b.carryBrokenForward(job.Kind, job.Name, job.Hooks)
 			continue
 		}
 		// The patch landed — the stale-annotation drops are durable,

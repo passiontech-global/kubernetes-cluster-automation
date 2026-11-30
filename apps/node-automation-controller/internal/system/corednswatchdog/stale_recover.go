@@ -172,9 +172,22 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		if err != nil {
 			return err
 		}
-		if _, err := w.cs.AppsV1().Deployments(corednsNS).Patch(ctx, "coredns",
-			types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            w.cs,
+			Obj:           deploy,
+			Action:        "rollout-restart-coredns",
+			Now:           gateNow,
+			BudgetGranted: true,
+		}, func(ctx context.Context) error {
+			_, perr := w.cs.AppsV1().Deployments(corednsNS).Patch(ctx, "coredns",
+				types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			return fmt.Errorf("rollout-restart patch deployment %s/coredns: %w", corednsNS, err)
+		}
+		if !executed {
+			return nil
 		}
 	} else {
 		// Evict only the stale pods through the PDB-respecting
@@ -293,8 +306,16 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 		if err != nil {
 			return err
 		}
-		if _, err := w.cs.AppsV1().Deployments(corednsNS).Patch(ctx, "coredns",
-			types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    deploy,
+			Action: "stamp-coredns-cooldown",
+			Now:    gateNow,
+		}, func(ctx context.Context) error {
+			_, perr := w.cs.AppsV1().Deployments(corednsNS).Patch(ctx, "coredns",
+				types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		}); err != nil {
 			return fmt.Errorf("stamp cooldown annotation on deployment %s/coredns: %w", corednsNS, err)
 		}
 		if evictErr != nil {
@@ -348,6 +369,12 @@ func (w *coreDNSWatchdog) loopNodeRemediationHold(ctx context.Context, nodeName 
 // same node every minute.
 func (w *coreDNSWatchdog) recoverLoopCrashPods(ctx context.Context, loopPods []string,
 	podUID map[string]types.UID, loopNode map[string]string, totalPods int) error {
+	return w.recoverLoopCrashPodsWithPods(ctx, loopPods, podUID, loopNode, nil, totalPods)
+}
+
+func (w *coreDNSWatchdog) recoverLoopCrashPodsWithPods(ctx context.Context, loopPods []string,
+	podUID map[string]types.UID, loopNode map[string]string,
+	podMap map[string]*corev1.Pod, totalPods int) error {
 	log := logf.FromContext(ctx)
 	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
@@ -434,8 +461,26 @@ loopPods:
 				"pod", corednsNS+"/"+name, "node", nodeName, "reason", reason)
 			continue
 		}
-		err := w.cs.CoreV1().Pods(corednsNS).Delete(ctx, name, kube.UIDDeleteOptions(podUID[name], metav1.DeletePropagationBackground))
+		pod := podMap[name]
+		if pod == nil {
+			pod = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: corednsNS, UID: podUID[name]},
+				Spec:       corev1.PodSpec{NodeName: nodeName},
+			}
+		}
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    pod,
+			Action: "delete-loop-coredns-pod",
+			Now:    gateNow,
+		}, func(ctx context.Context) error {
+			return w.cs.CoreV1().Pods(corednsNS).Delete(ctx, name,
+				kube.UIDDeleteOptions(podUID[name], metav1.DeletePropagationBackground))
+		})
 		switch {
+		case err == nil && !executed:
+			heal.RefundTarget(w.queue, coolKey, gateNow)
+			continue
 		case apierrors.IsNotFound(err), apierrors.IsConflict(err):
 			// Already gone, or a concurrent controller changed the
 			// object between our census and the preconditioned

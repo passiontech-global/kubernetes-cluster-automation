@@ -362,6 +362,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// The loop-recovery cooldown and target breaker are node-keyed —
 	// capture the node from the SAME census as the UID precondition.
 	loopNode := map[string]string{}
+	loopPodMap := map[string]*corev1.Pod{}
 	for i := range podItems {
 		p := &podItems[i]
 		if p.DeletionTimestamp == nil {
@@ -371,6 +372,16 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 				crashLoopPods = append(crashLoopPods, cp)
 				loopUID[p.Name] = p.UID
 				loopNode[p.Name] = p.Spec.NodeName
+				loopPodMap[p.Name] = &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            p.Name,
+						Namespace:       p.Namespace,
+						UID:             p.UID,
+						Annotations:     maps.Clone(p.Annotations),
+						OwnerReferences: slices.Clone(p.OwnerReferences),
+					},
+					Spec: corev1.PodSpec{NodeName: p.Spec.NodeName},
+				}
 			}
 		}
 		// Only a pod that can actually answer :53 belongs in the probe
@@ -423,7 +434,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		}
 		if len(loopSuspects) > 0 {
 			slices.Sort(loopSuspects)
-			loopErr = w.recoverLoopCrashPods(ctx, loopSuspects, loopUID, loopNode, totalPods)
+			loopErr = w.recoverLoopCrashPodsWithPods(ctx, loopSuspects, loopUID, loopNode, loopPodMap, totalPods)
 		}
 	}
 	crashLoopPods = nil

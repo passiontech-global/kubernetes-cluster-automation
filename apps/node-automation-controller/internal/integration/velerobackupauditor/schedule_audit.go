@@ -323,13 +323,26 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 	}
 
 	retryBackup := buildRetryBackup(s, latestBackup, ns, schedule, now)
-	if _, err := a.dyn.Resource(veleroBackupGVR).Namespace(ns).Create(
-		ctx, retryBackup, metav1.CreateOptions{}); err != nil {
+	executed, err := heal.CreateObject(ctx, heal.MutationOpts{
+		CS:            a.cs,
+		Obj:           s,
+		Action:        "retry-velero-backup",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, cerr := a.dyn.Resource(veleroBackupGVR).Namespace(ns).Create(
+			ctx, retryBackup, metav1.CreateOptions{})
+		return cerr
+	})
+	if err != nil {
 		heal.RefundGrant(now)
 		metrics.IncError(a.queue)
 		log.Error(err, "failed to create retry velero backup",
 			"schedule", schedKey, "failedBackup", latestBackup.GetName(),
 			"retryBackup", retryBackup.GetName())
+		return
+	}
+	if !executed {
 		return
 	}
 	a.backupRetried.Stamp(cooldownKey, now)
@@ -343,8 +356,16 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 			"schedule", schedKey)
 		return
 	}
-	if _, err := a.dyn.Resource(veleroScheduleGVR).Namespace(ns).Patch(
-		ctx, schedule, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     a.cs,
+		Obj:    s,
+		Action: "stamp-velero-backup-retry",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := a.dyn.Resource(veleroScheduleGVR).Namespace(ns).Patch(
+			ctx, schedule, types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	}); err != nil {
 		metrics.IncError(a.queue)
 		log.Error(err, "failed to patch retry annotation on velero schedule",
 			"schedule", schedKey, "failedBackup", latestBackup.GetName())

@@ -140,15 +140,26 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 	case !proceed:
 		return // cooldown or maintenance — detection already flagged
 	}
-	if err := a.dyn.Resource(veleroRepoGVR).Namespace(ns).Delete(ctx,
-		name, kube.UIDDeleteOptions(repo.GetUID(), "")); err != nil {
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:            a.cs,
+		Obj:           repo,
+		Action:        "reinit-velero-backup-repo",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		return a.dyn.Resource(veleroRepoGVR).Namespace(ns).Delete(ctx,
+			name, kube.UIDDeleteOptions(repo.GetUID(), ""))
+	})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
-			heal.RefundGrant(now)
 			return
 		}
 		log.Error(err, "stale backup repository delete failed",
 			"repo", ns+"/"+name)
 		metrics.IncError(a.queue)
+		return
+	}
+	if !executed {
 		return
 	}
 	a.repoHealed.Stamp(key, now)

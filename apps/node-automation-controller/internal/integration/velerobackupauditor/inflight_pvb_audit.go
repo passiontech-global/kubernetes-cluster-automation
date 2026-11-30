@@ -298,9 +298,19 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 		return false, false
 	}
 	uid := obj.GetUID()
-	err = a.dyn.Resource(gvr).Namespace(ns).Delete(ctx, name,
-		kube.UIDDeleteOptions(uid, ""))
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:     a.cs,
+		Obj:    obj,
+		Action: "delete-wedged-velero-transfer",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		return a.dyn.Resource(gvr).Namespace(ns).Delete(ctx, name,
+			kube.UIDDeleteOptions(uid, ""))
+	})
 	switch {
+	case err == nil && !executed:
+		heal.RefundGrant(now)
+		return false, false
 	case apierrors.IsNotFound(err):
 		// Already deleted between list and heal — no mutation delivered here.
 	case err != nil:
@@ -315,7 +325,7 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 			"kind", kind, "object", ns+"/"+name,
 			"agentPod", agentPodName(agent))
 	}
-	objDeleted := err == nil
+	objDeleted := executed && err == nil
 
 	// Bounce the node-agent pod ONLY when it is not already a fresh
 	// incarnation. pvbAgentWedged proves the wedge through evidence

@@ -186,8 +186,16 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 	key string) bool {
 
 	patch := []byte(`{"spec":{"unhealthyPodEvictionPolicy":"AlwaysAllow"}}`)
-	_, err := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Patch(
-		ctx, pdb.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     w.cs,
+		Obj:    pdb,
+		Action: "patch-pdb-unhealthy-eviction-policy",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := w.cs.PolicyV1().PodDisruptionBudgets(pdb.Namespace).Patch(
+			ctx, pdb.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.Info("WARN: PDB unhealthyPodEvictionPolicy patch forbidden (RBAC) — falling back to pod delete",
@@ -197,6 +205,10 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 		metrics.IncError(w.queue)
 		log.Error(err, "PDB unhealthyPodEvictionPolicy patch failed",
 			"pdb", pdb.Namespace+"/"+pdb.Name)
+		return true
+	}
+	if !executed {
+		// Suppressed by dry-run / self-heal; do not fall through to pod delete.
 		return true
 	}
 	w.heals.Stamp(key, now)

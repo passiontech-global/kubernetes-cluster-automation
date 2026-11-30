@@ -6,6 +6,7 @@
 package criticalns
 
 import (
+	"context"
 	json "encoding/json/v2"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -145,10 +146,20 @@ func (s *Sweeper) auditExclusions(snap *guardstate.Snapshot) {
 		log.Info("PATCH: injecting critical-ns NotIn exclusion into fail-closed webhook(s)",
 			"kind", cfg.Kind, "config", cfg.Name, "webhooks", names,
 			"namespaces", criticalSelfHealingNamespaces)
-		if err := cfg.Patch(snap.Ctx, types.StrategicMergePatchType, payload); err != nil {
+		executed, err := heal.PatchObject(snap.Ctx, heal.MutationOpts{
+			CS:     g.CS,
+			Obj:    cfg.Object,
+			Action: "patch-critical-ns-exclusion",
+			Now:    g.Now.Now(),
+		}, func(ctx context.Context) error {
+			return cfg.Patch(ctx, types.StrategicMergePatchType, payload)
+		})
+		if err != nil {
 			metrics.IncError(g.Queue)
 			log.Error(err, "critical-ns exclusion patch failed — webhook left fail-closed against critical namespaces",
 				"kind", cfg.Kind, "config", cfg.Name)
+			onFail()
+		} else if !executed {
 			onFail()
 		}
 	}

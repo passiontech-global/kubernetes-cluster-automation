@@ -14,6 +14,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -101,12 +102,23 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 				"ns", ns, "job", j.Name)
 		},
 		Delete: func(ctx context.Context, j *batchv1.Job) error {
-			if err := u.cs.BatchV1().Jobs(ns).Delete(ctx, j.Name,
-				kube.UIDDeleteOptions(j.UID, metav1.DeletePropagationBackground)); err != nil {
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     u.cs,
+				Obj:    j,
+				Action: "delete-failed-helm-hook-job",
+				Now:    u.now.Now(),
+			}, func(ctx context.Context) error {
+				return u.cs.BatchV1().Jobs(ns).Delete(ctx, j.Name,
+					kube.UIDDeleteOptions(j.UID, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
 				if apierrors.IsNotFound(err) && cache != nil {
 					cache.deleted[ns+"/"+j.Name] = true
 				}
 				return err
+			}
+			if !executed {
+				return nil
 			}
 			if cache != nil {
 				cache.deleted[ns+"/"+j.Name] = true

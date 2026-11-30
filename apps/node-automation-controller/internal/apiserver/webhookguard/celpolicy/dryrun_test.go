@@ -1,0 +1,73 @@
+// dryrun_test.go — regression coverage for dry-run / self-heal enforcement in celpolicy.
+package celpolicy
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+)
+
+func TestCELPolicyDryRunSuppressesCriticalNSAndCircuitBreaker(t *testing.T) {
+	vap := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny-all"},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			MatchConstraints: &admissionv1.MatchResources{
+				ResourceRules: []admissionv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionv1.RuleWithOperations{
+						Rule: admissionv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+					},
+				}},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}, vap)
+	s, g, now := newTestSweeperAndGuard(t, cs)
+	var patches atomic.Int32
+	cs.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		patches.Add(1)
+		return false, nil, nil
+	})
+
+	heal.ConfigureDryRun(false, map[string]bool{"webhook-guard": true})
+	heal.ConfigureBudget(1, time.Minute)
+	t.Cleanup(func() {
+		heal.ConfigureDryRun(false, nil)
+		heal.ConfigureBudget(0, 0)
+	})
+
+	dctx := heal.WithModule(t.Context(), "webhook-guard")
+	snap := makeSnap(dctx, g)
+	if err := s.Sweep(dctx, snap); err != nil {
+		t.Fatalf("dry-run Sweep: %v", err)
+	}
+	census := loadValidatingPolicies(dctx, g)
+	if len(census.policies) != 1 {
+		t.Fatalf("expected 1 validating policy, got %d", len(census.policies))
+	}
+	pv := census.policies[0]
+	tripped, _, err := s.tripPolicy(dctx, snap, &pv, "param-missing", *now)
+	if err != nil || tripped {
+		t.Fatalf("tripPolicy under dry-run = (%v,%v), want (false,nil)", tripped, err)
+	}
+	if patches.Load() != 0 {
+		t.Fatalf("expected 0 CEL policy patches under dry-run, got %d", patches.Load())
+	}
+
+	// Budget must have been refunded after dry-run suppressions: disabling dry-run lets tripPolicy execute!
+	heal.ConfigureDryRun(false, nil)
+	tripped, _, err = s.tripPolicy(t.Context(), snap, &pv, "param-missing", *now)
+	if err != nil || !tripped {
+		t.Fatalf("tripPolicy live after dry-run refund = (%v,%v), want (true,nil)", tripped, err)
+	}
+}

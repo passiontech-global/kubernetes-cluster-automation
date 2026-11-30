@@ -21,13 +21,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 const (
@@ -38,6 +46,10 @@ const (
 	// EventReasonDryRun is the Kubernetes Event reason emitted when a
 	// mutation is suppressed by dry-run, audit, or disabled mode.
 	EventReasonDryRun = "SelfHealDryRun"
+	// dryRunEventCooldown bounds dry-run Normal Event emission per
+	// (module, action, target) so permanently audit/disabled objects do
+	// not flood the apiserver every sweep.
+	dryRunEventCooldown = 15 * time.Minute
 )
 
 type dryRunConfig struct {
@@ -66,12 +78,14 @@ var (
 	defaultDryRunConfig atomic.Pointer[dryRunConfig]
 	dryRunHook          atomic.Pointer[func(DryRunSignal)]
 	dryRunEventCS       atomic.Pointer[kubernetes.Interface]
+	dryRunEventLimiter  state.CooldownSet
 )
 
 // ConfigureDryRun installs the process-global dry-run module allowlist
 // resolved from NODE_AUTOMATION_DRY_RUN_MODULES. Passing all=false and an
 // empty modules map clears dry-run mode.
 func ConfigureDryRun(all bool, modules map[string]bool) {
+	dryRunEventLimiter.Prune(func(string, time.Time) bool { return false })
 	if !all && len(modules) == 0 {
 		defaultDryRunConfig.Store(nil)
 		return
@@ -175,10 +189,7 @@ func IsDryRunContext(ctx context.Context) bool {
 			if st.forceDryRun {
 				return true
 			}
-			if st.module != "" && IsDryRunModule(st.module) {
-				return true
-			}
-			return false
+			return IsDryRunModule(st.module)
 		}
 	}
 	cfg := defaultDryRunConfig.Load()
@@ -219,14 +230,19 @@ func DryRunReason(ctx context.Context, obj metav1.Object) (string, bool) {
 // returns true so the caller skips the mutation.
 func CheckDryRun(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string) bool {
-	return checkDryRunAt(ctx, cs, obj, action, time.Now())
+	return CheckDryRunAt(ctx, cs, obj, action, time.Now())
 }
 
-func checkDryRunAt(ctx context.Context, cs kubernetes.Interface,
+// CheckDryRunAt is CheckDryRun using an injected clock instant for
+// Event timestamps and duplicate-Event rate-limiting.
+func CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string, now time.Time) bool {
 	reason, active := DryRunReason(ctx, obj)
 	if !active {
 		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
 	}
 	module := ModuleFromContext(ctx)
 	if module == "" {
@@ -252,6 +268,11 @@ func checkDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	return true
 }
 
+func checkDryRunAt(ctx context.Context, cs kubernetes.Interface,
+	obj metav1.Object, action string, now time.Time) bool {
+	return CheckDryRunAt(ctx, cs, obj, action, now)
+}
+
 func dryRunTarget(obj metav1.Object) string {
 	if obj == nil {
 		return "cluster"
@@ -272,6 +293,11 @@ func emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 	if cs == nil {
 		return
 	}
+	dryRunEventLimiter.PruneExpired(now, dryRunEventCooldown)
+	eventKey := module + "\x00" + action + "\x00" + target
+	if dryRunEventLimiter.CooledDown(eventKey, dryRunEventCooldown, now) {
+		return
+	}
 	ns := "default"
 	var regarding corev1.ObjectReference
 	if obj != nil {
@@ -287,17 +313,7 @@ func emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 			regarding.Kind = gvk.Kind
 		}
 		if regarding.Kind == "" {
-			switch obj.(type) {
-			case *corev1.Pod:
-				regarding.APIVersion = "v1"
-				regarding.Kind = "Pod"
-			case *corev1.PersistentVolumeClaim:
-				regarding.APIVersion = "v1"
-				regarding.Kind = "PersistentVolumeClaim"
-			case *corev1.Node:
-				regarding.APIVersion = "v1"
-				regarding.Kind = "Node"
-			}
+			regarding.APIVersion, regarding.Kind = inferTypedGVK(obj)
 		}
 	}
 	namePrefix := fmt.Sprintf("dryrun.%s.%s", module, action)
@@ -314,5 +330,64 @@ func emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 	}); err != nil {
 		logf.FromContext(ctx).V(1).Info("dry-run event emit failed",
 			"module", module, "action", action, "target", target, "error", err)
+		return
+	}
+	dryRunEventLimiter.Stamp(eventKey, now)
+}
+
+func inferTypedGVK(obj metav1.Object) (apiVersion, kind string) {
+	switch obj.(type) {
+	case *corev1.Pod:
+		return "v1", "Pod"
+	case *corev1.PersistentVolumeClaim:
+		return "v1", "PersistentVolumeClaim"
+	case *corev1.Node:
+		return "v1", "Node"
+	case *corev1.Service:
+		return "v1", "Service"
+	case *corev1.ConfigMap:
+		return "v1", "ConfigMap"
+	case *corev1.Secret:
+		return "v1", "Secret"
+	case *corev1.Namespace:
+		return "v1", "Namespace"
+	case *corev1.Endpoints: //nolint:staticcheck // SA1019: still needed for typed Endpoints dry-run Event GVK inference
+		return "v1", "Endpoints"
+	case *appsv1.Deployment:
+		return "apps/v1", "Deployment"
+	case *appsv1.StatefulSet:
+		return "apps/v1", "StatefulSet"
+	case *appsv1.DaemonSet:
+		return "apps/v1", "DaemonSet"
+	case *appsv1.ReplicaSet:
+		return "apps/v1", "ReplicaSet"
+	case *batchv1.Job:
+		return "batch/v1", "Job"
+	case *batchv1.CronJob:
+		return "batch/v1", "CronJob"
+	case *policyv1.PodDisruptionBudget:
+		return "policy/v1", "PodDisruptionBudget"
+	case *admissionv1.ValidatingWebhookConfiguration:
+		return "admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration"
+	case *admissionv1.MutatingWebhookConfiguration:
+		return "admissionregistration.k8s.io/v1", "MutatingWebhookConfiguration"
+	case *admissionv1.ValidatingAdmissionPolicy:
+		return "admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy"
+	case *admissionv1.ValidatingAdmissionPolicyBinding:
+		return "admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding"
+	case *admissionv1.MutatingAdmissionPolicy:
+		return "admissionregistration.k8s.io/v1", "MutatingAdmissionPolicy"
+	case *admissionv1.MutatingAdmissionPolicyBinding:
+		return "admissionregistration.k8s.io/v1", "MutatingAdmissionPolicyBinding"
+	case *discoveryv1.EndpointSlice:
+		return "discovery.k8s.io/v1", "EndpointSlice"
+	case *coordinationv1.Lease:
+		return "coordination.k8s.io/v1", "Lease"
+	case *networkingv1.Ingress:
+		return "networking.k8s.io/v1", "Ingress"
+	case *networkingv1.NetworkPolicy:
+		return "networking.k8s.io/v1", "NetworkPolicy"
+	default:
+		return "", ""
 	}
 }

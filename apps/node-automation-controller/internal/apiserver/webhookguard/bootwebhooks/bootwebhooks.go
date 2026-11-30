@@ -57,6 +57,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -200,13 +201,26 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 			errs = append(errs, fmt.Errorf("boot-webhook fail-open: marshal patch %s: %w", cfg.Name, err))
 			continue
 		}
-		patched, err := snap.G.CS.AdmissionregistrationV1().ValidatingWebhookConfigurations().Patch(
-			ctx, cfg.Name, types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "")
+		var patched *admissionv1.ValidatingWebhookConfiguration
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     snap.G.CS,
+			Obj:    cfg,
+			Action: "boot-webhook-fail-open",
+			Now:    snap.G.Now.Now(),
+		}, func(ctx context.Context) error {
+			var perr error
+			patched, perr = snap.G.CS.AdmissionregistrationV1().ValidatingWebhookConfigurations().Patch(
+				ctx, cfg.Name, types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "")
+			return perr
+		})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				continue // deleted between list and patch — next sweep sees the truth
 			}
 			errs = append(errs, fmt.Errorf("boot-webhook fail-open: patch %s: %w", cfg.Name, err))
+			continue
+		}
+		if !executed {
 			continue
 		}
 		// Sync the in-memory snapshot so the critical.Sweep reading

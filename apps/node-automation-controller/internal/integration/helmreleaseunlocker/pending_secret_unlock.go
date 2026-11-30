@@ -226,17 +226,30 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		return false, nil
 	}
 
+	if heal.CheckDryRunAt(ctx, u.cs, hr, "unlock-pending-helmrelease", nowT) {
+		heal.RefundGrant(nowT)
+		return false, nil
+	}
+
 	log.Info("ACTION: delete stuck pending release secret",
 		"hr", key, "secret", pending.Name, "status", pending.Labels["status"], "rev", pendingRev)
-	if err := u.cs.CoreV1().Secrets(pending.Namespace).Delete(ctx, pending.Name,
-		kube.UIDDeleteOptions(pending.UID, "")); err != nil {
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:            u.cs,
+		Obj:           pending,
+		Action:        "delete-pending-helm-secret",
+		Now:           nowT,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		return u.cs.CoreV1().Secrets(pending.Namespace).Delete(ctx, pending.Name,
+			kube.UIDDeleteOptions(pending.UID, ""))
+	})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// Raced with helm-controller's own cleanup (or a prior
 			// unlock) — the object this sweep vetted is already gone.
 			// A benign race is a skip, not an error, and not an
 			// unlock: no cooldown stamp, the next sweep re-evaluates.
 			// No mutation executed, so the gate grant goes back.
-			heal.RefundGrant(nowT)
 			log.Info("skip: pending release secret already gone — raced with helm-controller",
 				"hr", key, "secret", pending.Namespace+"/"+pending.Name)
 			return false, nil
@@ -244,6 +257,9 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 		// An attempted delete that errored is a spent grant —
 		// refund only on the no-mutation paths.
 		return false, fmt.Errorf("delete pending secret %s/%s: %w", pending.Namespace, pending.Name, err)
+	}
+	if !executed {
+		return false, nil
 	}
 	// reconcile.fluxcd.io/requestedAt is flux's "reconcile now" hint —
 	// only the value changing matters; RFC3339 is the convention. The
@@ -257,8 +273,16 @@ func (u *helmReleaseUnlocker) unlockWithJobs(ctx context.Context, gvr schema.Gro
 	if err != nil {
 		return false, err
 	}
-	if _, err := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     u.cs,
+		Obj:    hr,
+		Action: "annotate-helmrelease-unlock",
+		Now:    nowT,
+	}, func(ctx context.Context) error {
+		_, perr := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	}); err != nil {
 		// The pending secret is already gone but the reconcile
 		// nudge + persisted cooldown never landed — still sweep
 		// the failed hook Jobs so the next attempt is not

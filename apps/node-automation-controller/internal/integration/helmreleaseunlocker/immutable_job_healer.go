@@ -131,6 +131,13 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 				"kustomization", key, "job", jobNS+"/"+job.Name)
 			continue
 		}
+		targetObj := metav1.Object(job)
+		if heal.ObjectSelfHealMode(ctx, k) != "" {
+			targetObj = k
+		}
+		if heal.CheckDryRunAt(ctx, u.cs, targetObj, "delete-immutable-job", now) {
+			continue
+		}
 		log.Info("ACTION: delete completed/failed immutable Job — apply can recreate it",
 			"kustomization", key, "job", jobNS+"/"+job.Name)
 		if err := u.cs.BatchV1().Jobs(jobNS).Delete(ctx, job.Name,
@@ -158,8 +165,16 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 		if err != nil {
 			continue
 		}
-		if _, err := u.dyn.Resource(fluxKustomizationGVR).Namespace(k.GetNamespace()).
-			Patch(ctx, k.GetName(), types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     u.cs,
+			Obj:    k,
+			Action: "stamp-immutable-job-heal",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			_, perr := u.dyn.Resource(fluxKustomizationGVR).Namespace(k.GetNamespace()).
+				Patch(ctx, k.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+			return perr
+		}); err != nil {
 			metrics.IncError(u.queue)
 			log.Error(err, "immutable-job heal stamp failed", "kustomization", key)
 		}

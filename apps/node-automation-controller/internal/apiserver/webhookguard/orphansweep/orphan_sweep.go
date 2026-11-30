@@ -158,7 +158,14 @@ func Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		}
 		log.Info("PATCH: drop orphan entries by merge key",
 			"kind", p.cfg.Kind, "config", p.cfg.Name)
-		if err := p.cfg.Patch(ctx, types.StrategicMergePatchType, p.payload); err != nil {
+		if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     g.CS,
+			Obj:    p.cfg.Object,
+			Action: "drop-orphan-webhook",
+			Now:    g.Now.Now(),
+		}, func(ctx context.Context) error {
+			return p.cfg.Patch(ctx, types.StrategicMergePatchType, p.payload)
+		}); err != nil {
 			log.Error(err, "webhook config patch failed",
 				"kind", p.cfg.Kind, "config", p.cfg.Name)
 			failed = true

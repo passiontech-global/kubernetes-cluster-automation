@@ -454,11 +454,21 @@ func (s *Sweeper) tripPolicy(ctx context.Context, snap *guardstate.Snapshot,
 
 	log.Info("PATCH: circuit-breaking CEL policy to failurePolicy=Ignore",
 		"kind", p.Kind, "policy", p.Name, "reason", reason)
-	patched, err := p.patchFn(ctx, payload)
+	var patched *policyView
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            g.CS,
+		Obj:           p.Object,
+		Action:        "trip-cel-policy",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		var perr error
+		patched, perr = p.patchFn(ctx, payload)
+		return perr
+	})
 	if err != nil {
 		switch {
 		case apierrors.IsForbidden(err):
-			heal.RefundGrant(now)
 			log.V(1).Info("WARN: CEL circuit-breaker trip patch forbidden (403) — skipping",
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, false, nil
@@ -471,6 +481,9 @@ func (s *Sweeper) tripPolicy(ctx context.Context, snap *guardstate.Snapshot,
 			log.Error(err, "CEL circuit-breaker trip patch failed", "kind", p.Kind, "policy", p.Name)
 			return false, false, fmt.Errorf("trip CEL policy %s: %w", p.key(), err)
 		}
+	}
+	if !executed {
+		return false, false, nil
 	}
 	p.applyPatched(patched)
 	metrics.CELPolicyActionsTotal.WithLabelValues(p.Kind, "trip").Inc()
@@ -510,11 +523,21 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 
 	log.Info("PATCH: restoring CEL policy to failurePolicy=Fail",
 		"kind", p.Kind, "policy", p.Name)
-	patched, err := p.patchFn(ctx, payload)
+	var patched *policyView
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            g.CS,
+		Obj:           p.Object,
+		Action:        "restore-cel-policy",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		var perr error
+		patched, perr = p.patchFn(ctx, payload)
+		return perr
+	})
 	if err != nil {
 		switch {
 		case apierrors.IsForbidden(err):
-			heal.RefundGrant(now)
 			log.V(1).Info("WARN: CEL circuit-breaker restore patch forbidden (403) — skipping",
 				"kind", p.Kind, "policy", p.Name, "error", err)
 			return false, false, nil
@@ -527,6 +550,9 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 			log.Error(err, "CEL circuit-breaker restore patch failed", "kind", p.Kind, "policy", p.Name)
 			return false, false, fmt.Errorf("restore CEL policy %s: %w", p.key(), err)
 		}
+	}
+	if !executed {
+		return false, false, nil
 	}
 	p.applyPatched(patched)
 	metrics.CELPolicyActionsTotal.WithLabelValues(p.Kind, "restore").Inc()

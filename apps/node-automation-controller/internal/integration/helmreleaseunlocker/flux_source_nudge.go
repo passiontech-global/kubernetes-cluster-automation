@@ -198,10 +198,22 @@ func (u *helmReleaseUnlocker) nudgeSource(ctx context.Context,
 	if err != nil {
 		return false
 	}
-	if _, err := u.dyn.Resource(gvr).Namespace(ref.namespace).Patch(ctx, ref.name,
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     u.cs,
+		Obj:    src,
+		Action: "nudge-flux-source",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := u.dyn.Resource(gvr).Namespace(ref.namespace).Patch(ctx, ref.name,
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		metrics.IncError(u.queue)
 		log.Error(err, "flux source nudge patch failed", "kind", ref.kind, "source", key)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	metrics.FluxSourceReconcilesTriggeredTotal.

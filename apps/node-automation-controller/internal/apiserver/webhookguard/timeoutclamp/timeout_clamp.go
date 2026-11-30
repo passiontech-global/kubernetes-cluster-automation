@@ -123,14 +123,21 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 				if err != nil {
 					metrics.IncError(g.Queue)
 					log.Error(err, "marshal webhook timeout clamp patch", "config", cfg.Name)
-				} else if err := cfg.Patch(ctx, types.StrategicMergePatchType, payload); err != nil {
-					if apierrors.IsNotFound(err) {
+				} else if executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+					CS:     g.CS,
+					Obj:    cfg.Object,
+					Action: "clamp-webhook-timeout",
+					Now:    now,
+				}, func(ctx context.Context) error {
+					return cfg.Patch(ctx, types.StrategicMergePatchType, payload)
+				}); perr != nil {
+					if apierrors.IsNotFound(perr) {
 						return // config deleted mid-sweep — nothing left to audit
 					}
-					log.Error(err, "webhook timeout clamp patch failed",
+					log.Error(perr, "webhook timeout clamp patch failed",
 						"kind", cfg.Kind, "config", cfg.Name)
 					failed = append(failed, cfg.Kind+"/"+cfg.Name)
-				} else {
+				} else if executed {
 					clamped = true
 					log.Info("CLAMP-TIMEOUT: lowered excessive fail-closed webhook timeoutSeconds",
 						"kind", cfg.Kind, "config", cfg.Name, "entries", len(merges),

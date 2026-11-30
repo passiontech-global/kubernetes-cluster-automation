@@ -14,6 +14,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -99,6 +101,9 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 	}
 	if len(candidates) == 0 {
+		if len(listErrs) == 0 {
+			j.orphanFirstSeen.Prune(func(string) bool { return false })
+		}
 		return errors.Join(listErrs...)
 	}
 
@@ -115,15 +120,19 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 	var pvcsByKey map[string]*corev1.PersistentVolumeClaim
 	var pvsByName map[string]*corev1.PersistentVolume
 	storageLoaded := false
+	var storageErr error
 	ensureStorage := func() error {
 		if storageLoaded {
 			return nil
 		}
-		storageLoaded = true
+		if storageErr != nil {
+			return storageErr
+		}
 		pvcs, perr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
 			kube.PersistentVolumeClaims(j.cs, metav1.NamespaceAll))
 		if perr != nil {
-			return fmt.Errorf("list pvcs for orphan run check: %w", perr)
+			storageErr = fmt.Errorf("list pvcs for orphan run check: %w", perr)
+			return storageErr
 		}
 		pvcsByKey = make(map[string]*corev1.PersistentVolumeClaim, len(pvcs))
 		for i := range pvcs {
@@ -132,23 +141,34 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		pvs, verr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
 			kube.PersistentVolumes(j.cs))
 		if verr != nil {
-			return fmt.Errorf("list pvs for orphan run check: %w", verr)
+			storageErr = fmt.Errorf("list pvs for orphan run check: %w", verr)
+			return storageErr
 		}
 		pvsByName = make(map[string]*corev1.PersistentVolume, len(pvs))
 		for i := range pvs {
 			pvsByName[pvs[i].Name] = &pvs[i]
 		}
+		storageLoaded = true
 		return nil
 	}
 
 	healed := 0
+	capReached := false
+	seenOrphanKeys := make(map[string]struct{}, len(candidates))
 	for _, c := range candidates {
 		if healed >= orphanedRunHealCap {
+			capReached = true
 			log.Info("SKIP rest: orphaned run cancel cap reached", "cap", orphanedRunHealCap)
 			break
 		}
 		ledgerKey := c.kind + "/" + c.ns + "/" + c.name
+		seenOrphanKeys[ledgerKey] = struct{}{}
 		if j.orphanHeals.CooledDown(ledgerKey, orphanedRunCooldown, now) {
+			continue
+		}
+
+		if c.kind == "pipelinerun" && hasActiveCustomRunChild(ctx, j.dyn, c.ns, c.obj) {
+			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
 
@@ -172,6 +192,12 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 		orphaned, reason := runIsOrphaned(backing, nodesByName, pvcsByKey, pvsByName, now)
 		if !orphaned {
+			j.orphanFirstSeen.Forget(ledgerKey)
+			continue
+		}
+
+		firstSeen, seen := j.orphanFirstSeen.Observe(ledgerKey, now)
+		if !seen || !kube.AgeAtLeast(firstSeen, now, orphanedRunMinAge) {
 			continue
 		}
 
@@ -185,10 +211,16 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 		if liveRun.GetUID() != c.uid || liveRun.GetDeletionTimestamp() != nil ||
 			runTerminal(liveRun) || runAlreadyCancelled(liveRun, c.kind) {
+			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
 		liveStart, ok := kube.NestedTime(liveRun.Object, "status", "startTime")
 		if !ok || !kube.AgeAtLeast(liveStart, now, orphanedRunMinAge) {
+			j.orphanFirstSeen.Forget(ledgerKey)
+			continue
+		}
+		if c.kind == "pipelinerun" && hasActiveCustomRunChild(ctx, j.dyn, c.ns, liveRun) {
+			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
 
@@ -206,6 +238,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 		liveOrphaned, liveReason := runIsOrphaned(liveBacking, nodesByName, pvcsByKey, pvsByName, now)
 		if !liveOrphaned {
+			j.orphanFirstSeen.Forget(ledgerKey)
 			continue
 		}
 		if liveReason != "" {
@@ -245,6 +278,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		}
 
 		j.orphanHeals.Stamp(ledgerKey, now)
+		j.orphanFirstSeen.Forget(ledgerKey)
 		healed++
 		orphanedRunsCancelledTotal.WithLabelValues(c.kind, c.ns).Inc()
 		_ = kube.EmitWarningEvent(ctx, j.cs, kube.WarningEvent{
@@ -264,6 +298,12 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		})
 		log.Info("ACTION: cancelled orphaned run",
 			"kind", c.kind, "run", c.ns+"/"+c.name, "reason", reason)
+	}
+	if len(listErrs) == 0 && !capReached {
+		j.orphanFirstSeen.Prune(func(k string) bool {
+			_, ok := seenOrphanKeys[k]
+			return ok
+		})
 	}
 	return errors.Join(listErrs...)
 }
@@ -354,9 +394,17 @@ func runIsOrphaned(
 	}
 	lastReason := "terminal_backing_pods"
 	for _, p := range backing {
-		if p.DeletionTimestamp != nil ||
-			p.Status.Phase == corev1.PodSucceeded ||
-			p.Status.Phase == corev1.PodFailed {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			if finishedAt, ok := terminalPodFinishedAt(p); ok && !kube.AgeAtLeast(finishedAt, now, orphanedRunMinAge) {
+				// Terminal backing pod just finished (<20m): PipelineRun may be between sequential Tasks.
+				return false, ""
+			}
+			continue
+		}
+		if p.DeletionTimestamp != nil {
+			if !kube.AgeAtLeast(p.DeletionTimestamp.Time, now, orphanedRunMinAge) {
+				return false, ""
+			}
 			continue
 		}
 		if p.Spec.NodeName != "" {
@@ -439,18 +487,102 @@ func pendingPodDeadNodePVCReason(
 		if pv == nil || pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
 			continue
 		}
+		pinnedCount := 0
+		allDead := true
+		firstDeadReason := ""
 		for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
 			for _, expr := range term.MatchExpressions {
 				if expr.Key != corev1.LabelHostname || expr.Operator != corev1.NodeSelectorOpIn {
 					continue
 				}
 				for _, nodeName := range expr.Values {
-					if r := deadNodeReason(nodesByName[nodeName]); r != "" {
-						return r
+					pinnedCount++
+					if r := deadNodeReason(nodesByName[nodeName]); r == "" {
+						allDead = false
+					} else if firstDeadReason == "" {
+						firstDeadReason = r
 					}
 				}
 			}
 		}
+		if pinnedCount > 0 && allDead {
+			return firstDeadReason
+		}
 	}
 	return ""
+}
+
+func hasActiveCustomRunChild(ctx context.Context, dyn dynamic.Interface, ns string, r *unstructured.Unstructured) bool {
+	refs, found, err := unstructured.NestedSlice(r.Object, "status", "childReferences")
+	if err != nil || !found {
+		return false
+	}
+	for _, raw := range refs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		kind, _ := m["kind"].(string)
+		if !strings.EqualFold(kind, "CustomRun") {
+			continue
+		}
+		name, _ := m["name"].(string)
+		if name == "" {
+			return true
+		}
+		gvr := schema.GroupVersionResource{Group: "tekton.dev", Version: "v1beta1", Resource: "customruns"}
+		if apiVer, _ := m["apiVersion"].(string); apiVer != "" {
+			if gv, perr := schema.ParseGroupVersion(apiVer); perr == nil && gv.Group != "" && gv.Version != "" {
+				gvr = schema.GroupVersionResource{Group: gv.Group, Version: gv.Version, Resource: "customruns"}
+			}
+		}
+		cr, gerr := dyn.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if gerr != nil {
+			if apierrors.IsNotFound(gerr) && !kube.IsCRDAbsent(gerr) {
+				continue
+			}
+			// Fail closed on API/CRD read errors so active CustomRuns are not falsely cancelled.
+			return true
+		}
+		if cr.GetDeletionTimestamp() == nil && !runTerminal(cr) {
+			return true
+		}
+	}
+	return false
+}
+
+func terminalPodFinishedAt(p *corev1.Pod) (time.Time, bool) {
+	var latest time.Time
+	record := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if latest.IsZero() || t.After(latest) {
+			latest = t
+		}
+	}
+	for _, csList := range [][]corev1.ContainerStatus{
+		p.Status.ContainerStatuses,
+		p.Status.InitContainerStatuses,
+		p.Status.EphemeralContainerStatuses,
+	} {
+		for i := range csList {
+			if csList[i].State.Terminated != nil {
+				record(csList[i].State.Terminated.FinishedAt.Time)
+			}
+		}
+	}
+	if !latest.IsZero() {
+		return latest, true
+	}
+	for _, c := range p.Status.Conditions {
+		if (c.Type == corev1.PodReady || c.Type == corev1.ContainersReady) &&
+			c.Status == corev1.ConditionFalse {
+			record(c.LastTransitionTime.Time)
+		}
+	}
+	if !latest.IsZero() {
+		return latest, true
+	}
+	return time.Time{}, false
 }

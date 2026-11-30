@@ -213,3 +213,52 @@ func TestPreviousLoopLogPinsCorednsContainer(t *testing.T) {
 		t.Fatalf("Previous log options = %+v, want Previous=true Container=coredns", seen)
 	}
 }
+
+func TestCoreDNSDryRunSuppressesRolloutAndLoopDelete(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureDryRun(false, map[string]bool{"coredns-stale-watchdog": true})
+	heal.ConfigureBudget(1, time.Minute)
+	heal.ConfigureTargetBreaker(1, time.Hour)
+	t.Cleanup(func() {
+		heal.ConfigureDryRun(false, nil)
+		heal.ConfigureBudget(0, 0)
+		heal.ConfigureTargetBreaker(0, 0)
+	})
+
+	cs, w := loopRecoveryFixture(now, 1, readyLoopNode("node-1"))
+	p := loopPod("p1", "uid-1", "node-1")
+	_, _ = cs.CoreV1().Pods(corednsNS).Create(t.Context(), p, metav1.CreateOptions{})
+
+	ctx := heal.WithModule(t.Context(), "coredns-stale-watchdog")
+	// 1. Rollout restart dry-run suppression refunds fleet budget.
+	if err := w.recoverWithPods(ctx, []string{"p1"}, map[string]types.UID{"p1": p.UID},
+		map[string]string{"p1": "node-1"}, map[string]*corev1.Pod{"p1": p}, 1); err != nil {
+		t.Fatalf("recoverWithPods dry-run: %v", err)
+	}
+	dep, _ := cs.AppsV1().Deployments(corednsNS).Get(t.Context(), "coredns", metav1.GetOptions{})
+	if dep.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] != "" {
+		t.Fatal("dry-run must suppress coredns deployment rollout restart patch")
+	}
+
+	// 2. Loop crash pod delete dry-run suppression keeps pod and refunds target breaker + budget.
+	if err := w.recoverLoopCrashPodsWithPods(ctx, []string{"p1"},
+		map[string]types.UID{"p1": p.UID}, map[string]string{"p1": "node-1"},
+		map[string]*corev1.Pod{"p1": p}, 2); err != nil {
+		t.Fatalf("recoverLoopCrashPodsWithPods dry-run: %v", err)
+	}
+	if podGone(t, cs, "p1") {
+		t.Fatal("dry-run must suppress loop crash pod delete")
+	}
+
+	// Disable dry-run immediately at same `now`: if target breaker or budget were not refunded,
+	// this live delete would be blocked!
+	heal.ConfigureDryRun(false, nil)
+	if err := w.recoverLoopCrashPodsWithPods(ctx, []string{"p1"},
+		map[string]types.UID{"p1": p.UID}, map[string]string{"p1": "node-1"},
+		map[string]*corev1.Pod{"p1": p}, 2); err != nil {
+		t.Fatalf("live recoverLoopCrashPodsWithPods after dry-run: %v", err)
+	}
+	if !podGone(t, cs, "p1") {
+		t.Fatal("expected live delete to succeed when budget & target breaker were refunded during dry-run")
+	}
+}

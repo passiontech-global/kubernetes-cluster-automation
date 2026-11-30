@@ -796,3 +796,45 @@ func TestRunCheckIsolatedPanicCapturesStack(t *testing.T) {
 		t.Fatalf("captured stack missing caller frame: %q", out.stack)
 	}
 }
+
+func TestSharedHealsRetainsMultiHourCooldownsAndBootUsesInjectedClock(t *testing.T) {
+	cur := time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset()
+	p := testProber(cs)
+	if p.boot.IsZero() {
+		t.Fatal("expected non-zero boot timestamp from deps.Now()")
+	}
+	p.Now = func() time.Time { return cur }
+	p.boot = cur
+
+	p.checks = []checkEntry{{
+		name:  "noop-check",
+		check: funcCheck{fn: func(context.Context) probefw.Result { return probefw.Result{Pass: true} }},
+	}}
+
+	// Seed 2h, 6h, and 24h cooldown entries via sharedHeals ledger.
+	p.Heals.Stamp("cnpg/standby-1", cur)
+	p.Heals.Stamp("pvc-expand/ns/claim", cur)
+	p.Heals.Stamp("linkerd-sync/ns/svc", cur)
+
+	// Advance +5h (exceeds old 1h sharedHealsMaxAge, still inside 6h and 24h cooldowns).
+	cur = cur.Add(5 * time.Hour)
+	if err := p.run(t.Context()); err != nil {
+		t.Fatalf("prober run at +5h: %v", err)
+	}
+	if !p.Heals.CooledDown("pvc-expand/ns/claim", 6*time.Hour, cur) {
+		t.Fatal("6h cooldown entry was prematurely pruned by sharedHealsMaxAge")
+	}
+	if !p.Heals.CooledDown("linkerd-sync/ns/svc", 24*time.Hour, cur) {
+		t.Fatal("24h cooldown entry was prematurely pruned by sharedHealsMaxAge")
+	}
+
+	// Advance past 24h (now +25h from seed) -> entries are pruned.
+	cur = cur.Add(20 * time.Hour)
+	if err := p.run(t.Context()); err != nil {
+		t.Fatalf("prober run at +25h: %v", err)
+	}
+	if p.Heals.CooledDown("linkerd-sync/ns/svc", 24*time.Hour, cur) {
+		t.Fatal("expired 24h entry should be pruned at +25h")
+	}
+}
