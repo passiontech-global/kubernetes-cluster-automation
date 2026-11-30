@@ -33,6 +33,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install toolchain (go + moon pinned in mise.toml)
@@ -51,7 +52,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       # .moon/cache holds moon's task cache + the per-project
@@ -62,7 +63,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
           restore-keys: moon-${{ runner.os }}-
 
       - name: Check go.work is in sync
@@ -152,6 +153,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install toolchain (go + moon pinned in mise.toml)
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
@@ -169,7 +172,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       # Same cache scheme as the PR job above.
@@ -177,7 +180,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
           restore-keys: moon-${{ runner.os }}-
 
       - name: Check go.work is in sync
@@ -222,6 +225,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Detect affected apps
@@ -272,6 +276,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

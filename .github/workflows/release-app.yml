@@ -95,14 +95,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       - name: Cache moon workspace cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ inputs.app }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          key: moon-${{ runner.os }}-${{ inputs.app }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
           restore-keys: moon-${{ runner.os }}-
 
       - name: Compute version and changelog
@@ -304,7 +304,7 @@ jobs:
         env:
           VERSION: ${{ env.REL_VERSION }}
         run: |
-          moon run "$APP:lint" "$APP:vet" "$APP:test" "$APP:build"
+          moon run "$APP:format" "$APP:lint" "$APP:lint-dockerfile" "$APP:vet" "$APP:test" "$APP:build"
           file "apps/$APP/bin/$APP"
           "apps/$APP/bin/$APP" --version
 
@@ -413,6 +413,10 @@ jobs:
               --prefer-index=false \
               -t "${IMAGE}:latest" "${IMAGE}:${REL_DOCKER_VERSION}"
           fi
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io || true
 
       - name: Prune moon cache
         run: moon clean --lifetime "3 days"

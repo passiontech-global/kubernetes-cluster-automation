@@ -465,8 +465,12 @@ linters:
     # guard the test suite too. SA1019 stays exempt for the
     # deliberately-deprecated fake.NewSimpleClientset fixtures.
     rules:
-      - linters: [errcheck, depguard, perfsprint, unconvert, usestdlibvars, unused]
+      - linters: [errcheck, perfsprint, unconvert, usestdlibvars, unused]
         path: _test\.go$
+      # Keep leaf allow-list checks (hostkit-stdlib-only, jinja-allowed-deps)
+      # active on test files; only exclude app test scaffolding rules.
+      - linters: [depguard]
+        path: ^apps/.*_test\.go$
       - linters: [staticcheck]
         path: _test\.go$
         text: "SA1019"
