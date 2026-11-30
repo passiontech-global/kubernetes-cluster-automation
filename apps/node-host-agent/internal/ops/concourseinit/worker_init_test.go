@@ -121,10 +121,14 @@ func TestWorkerInitSelectiveWipe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Top level: only shared-cache + the dotfile remain.
-	for _, d := range []string{"volumes", "overlays", "dead-containers", "lost+found"} {
+	// Top level: volumes, dead-containers, lost+found are gone;
+	// overlays/ was wiped (stale state removed) and overlays/work was
+	// recreated empty; shared-cache + the dotfile remain.
+	for _, d := range []string{"volumes", "dead-containers", "lost+found"} {
 		assertMissing(t, filepath.Join(cfg.WorkDir, d))
 	}
+	assertMissing(t, filepath.Join(cfg.WorkDir, "overlays", "state"))
+	assertPresent(t, filepath.Join(cfg.WorkDir, "overlays", "work"))
 	assertPresent(t, filepath.Join(cfg.WorkDir, ".work-dotfile"))
 	assertPresent(t, sc)
 
@@ -342,6 +346,40 @@ func TestWorkerInitMissingWorkDir(t *testing.T) {
 	}
 	for _, d := range ScaffoldCacheDirs {
 		assertPresent(t, filepath.Join(cfg.WorkDir, sharedCacheName, d))
+	}
+	assertPresent(t, filepath.Join(cfg.WorkDir, "overlays", "work"))
+}
+
+// overlays/work is pre-created (0755) after wiping stale overlays/ state so
+// Concourse baggageclaim's overlay orphan sweeper does not log ENOENT before
+// the first CoW volume is created; re-running WorkerInit is idempotent.
+func TestWorkerInitOverlaysWorkDir(t *testing.T) {
+	cfg := testConfig(t, nil)
+	seedWorkDir(t, cfg.WorkDir)
+	mustFile(t, filepath.Join(cfg.WorkDir, "overlays", "work", "stale-layer", "x"), "1")
+
+	for range 2 {
+		if err := WorkerInit(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		overlaysWork := filepath.Join(cfg.WorkDir, "overlays", "work")
+		fi, err := os.Stat(overlaysWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fi.IsDir() {
+			t.Fatalf("%s is not a directory", overlaysWork)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("%s mode %o, want 0755", overlaysWork, fi.Mode().Perm())
+		}
+		entries, err := os.ReadDir(overlaysWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("%s not empty after wipe: %v", overlaysWork, entryNames(entries))
+		}
 	}
 }
 

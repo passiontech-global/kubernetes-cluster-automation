@@ -168,6 +168,13 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 		map[string]bool{sharedCacheName: true}); err != nil {
 		return err
 	}
+	// Pre-create <WorkDir>/overlays/work after wiping overlays/: Concourse's
+	// baggageclaim overlay driver creates overlays/work lazily on the first CoW
+	// volume, so its orphan sweeper (every sweepInterval) logs ENOENT until
+	// the first container runs.
+	if err := os.MkdirAll(filepath.Join(cfg.WorkDir, "overlays", "work"), 0o755); err != nil {
+		return fmt.Errorf("mkdir overlays/work: %w", err)
+	}
 	if err := wipeExcept(ctx, sc, persistentSet); err != nil {
 		return err
 	}

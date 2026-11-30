@@ -147,6 +147,17 @@ func (c *cyc) nebulaRouting() {
 		dev, dev, pubIP, pub, nodeIPV, mb, dev, nodeIPV, mark, mark)
 
 	if t.Overlay == "nebula" {
+		// pref-1499 Direct-Underlay TCP bypass MUST precede pref-1500:
+		// management/CP TCP dport+sport must never be asymmetric-routed
+		// into the tunnel while pref-1500 rules are active (nethealth
+		// also re-adds lost ones).
+		for _, p := range c.nebulaDirectTCPPorts() {
+			for _, dir := range []string{"dport", "sport"} {
+				fmt.Fprintf(&rs,
+					`ip rule list pref 1499 | grep -q "ipproto tcp %s %s " || ip rule add pref 1499 ipproto tcp %s %s lookup main`+"\n",
+					dir, p, dir, p)
+			}
+		}
 		// converge ip rules: prune stale lookups for mesh dsts, ensure
 		// targets + marker CIDR → $pub, marker CIDR → $mark (pref 1490).
 		targets := append(append([]string{}, t.Targets...), t.EgressRelays...)
@@ -178,32 +189,23 @@ func (c *cyc) nebulaRouting() {
 				`ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null || true`+"\n",
 				mb, mark)
 		}
-		// pref-1499 Direct-Underlay TCP bypass: management/CP TCP
-		// dport+sport must never be asymmetric-routed into the tunnel
-		// — rule them into the main table (nethealth re-adds lost ones).
-		for _, p := range c.nebulaDirectTCPPorts() {
-			for _, dir := range []string{"dport", "sport"} {
-				fmt.Fprintf(&rs,
-					`ip rule list pref 1499 | grep -q "ipproto tcp %s %s " || ip rule add pref 1499 ipproto tcp %s %s lookup main`+"\n",
-					dir, p, dir, p)
-			}
-		}
 		// flush foreign dev tables (stale nebula-era tables).
 		fmt.Fprintf(&rs,
 			`ip -o route show table all dev %s 2>/dev/null | sed -n "s|.* table \([0-9]*\) .*|\1|p" | sort -u | while read -r t; do [ "$t" = "%s" ] || [ "$t" = "%s" ] || ip route flush table "$t" 2>/dev/null; done`+"\n",
 			dev, pub, mark)
 	} else {
-		// overlay=tinc: pref-1499 bypass rules go too.
+		// overlay=tinc rollback: drop nebula-owned pref-1500/1490 rules
+		// first, then drop the pref-1499 bypass so no window exists
+		// where pref-1500 is active without pref-1499.
+		fmt.Fprintf(&rs,
+			`ip rule list pref 1500 | sed -n "s/.*to \([0-9./]*\).*/\1/p" | while read -r d; do ip rule del pref 1500 to "$d" lookup %s 2>/dev/null; done; ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null; true`+"\n",
+			pub, mb, mark)
 		for _, p := range c.nebulaDirectTCPPorts() {
 			for _, dir := range []string{"dport", "sport"} {
 				fmt.Fprintf(&rs,
 					`ip rule del pref 1499 ipproto tcp %s %s lookup main 2>/dev/null || true`+"\n", dir, p)
 			}
 		}
-		// overlay=tinc rollback: drop nebula-owned rules.
-		fmt.Fprintf(&rs,
-			`ip rule list pref 1500 | sed -n "s/.*to \([0-9./]*\).*/\1/p" | while read -r d; do ip rule del pref 1500 to "$d" lookup %s 2>/dev/null; done; ip rule del pref 1490 to %s.0/24 lookup %s 2>/dev/null; true`+"\n",
-			pub, mb, mark)
 	}
 	_, _ = r.run(ctx, "sh", "-c", rs.String()+"\ntrue")
 	// nebnat nft — replayed via a generated script (idempotent guard

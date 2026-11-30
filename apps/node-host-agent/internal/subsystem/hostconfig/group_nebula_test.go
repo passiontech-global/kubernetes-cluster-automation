@@ -1197,3 +1197,79 @@ func TestNebulaReloadRetryCooldownAndMaintHold(t *testing.T) {
 		t.Fatalf("spurious reload when sha matches: %v", sr6.Calls())
 	}
 }
+
+// TestNebulaPref1499OrderingAndRestartRetention verifies that:
+//  1. Rendered nebula-down.sh leaves pref-1499 intact across restarts.
+//  2. Rendered nebula-up.sh adds pref-1499 strictly before pref-1500.
+//  3. nebulaRouting() adds pref-1499 strictly before pref-1500 on
+//     overlay=nebula, and deletes pref-1500 before pref-1499 on rollback.
+func TestNebulaPref1499OrderingAndRestartRetention(t *testing.T) {
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").groupNebula()
+
+	down := hostRead(t, r, "/etc/nebula/interdc/nebula-down.sh")
+	if strings.Contains(down, "ip rule del pref 1499") {
+		t.Fatalf("nebula-down.sh must leave pref 1499 intact across restarts:\n%s", down)
+	}
+	if !strings.Contains(down, "ip rule del pref 1500") || !strings.Contains(down, "ip rule del pref 1490") {
+		t.Fatalf("nebula-down.sh missing pref 1500/1490 teardown:\n%s", down)
+	}
+
+	up := hostRead(t, r, "/etc/nebula/interdc/nebula-up.sh")
+	idxUp1499 := strings.Index(up, "ip rule add pref 1499")
+	idxUp1500 := strings.Index(up, "ip rule add pref 1500")
+	if idxUp1499 < 0 || idxUp1500 < 0 {
+		t.Fatalf("nebula-up.sh missing pref 1499 (%d) or pref 1500 (%d):\n%s", idxUp1499, idxUp1500, up)
+	}
+	if idxUp1499 >= idxUp1500 {
+		t.Fatalf("nebula-up.sh adds pref 1500 (%d) before pref 1499 (%d)", idxUp1500, idxUp1499)
+	}
+	if !strings.Contains(up, `ip rule list pref 1499 | grep -q "ipproto tcp $dir $p "`) {
+		t.Fatalf("nebula-up.sh missing idempotency check for pref 1499:\n%s", up)
+	}
+
+	srRouting := newScripted(nil, nil)
+	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: srRouting}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-b").nebulaRouting()
+	routingCalls := srRouting.CallsMatching("ip rule add pref 1499")
+	if len(routingCalls) == 0 {
+		t.Fatalf("nebulaRouting did not emit pref 1499 rule add: %v", srRouting.Calls())
+	}
+	script := routingCalls[0]
+	idxR1499 := strings.Index(script, "ip rule add pref 1499")
+	idxR1500 := strings.Index(script, "ip rule add pref 1500")
+	if idxR1499 < 0 || idxR1500 < 0 || idxR1499 >= idxR1500 {
+		t.Fatalf("nebulaRouting must add pref 1499 (%d) before pref 1500 (%d)", idxR1499, idxR1500)
+	}
+
+	varsTinc := writeVarsDir(t, "interdc_overlay_default: tinc\n")
+	srTinc := newScripted(nil, nil)
+	r3, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: varsTinc, NebulaCertsDir: t.TempDir(), Runner: srTinc}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r3, varsTinc, "node-b").nebulaRouting()
+	tincCalls := srTinc.CallsMatching("ip rule del pref 1499")
+	if len(tincCalls) == 0 {
+		t.Fatalf("tinc rollback did not emit pref 1499 delete: %v", srTinc.Calls())
+	}
+	tincScript := tincCalls[0]
+	idxDel1500 := strings.Index(tincScript, "ip rule del pref 1500")
+	idxDel1499 := strings.Index(tincScript, "ip rule del pref 1499")
+	if idxDel1500 < 0 || idxDel1499 < 0 || idxDel1500 >= idxDel1499 {
+		t.Fatalf("tinc rollback must delete pref 1500 (%d) before pref 1499 (%d)", idxDel1500, idxDel1499)
+	}
+}
