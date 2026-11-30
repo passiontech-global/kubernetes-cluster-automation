@@ -24,7 +24,8 @@ of guaranteeing 401s/502s at request time.
 | `CONCOURSE_URL` | `http://concourse-web:8080` | Base URL of the Concourse ATC (web/landing endpoint, not a worker). All index fetches and check-webhook POSTs go here. |
 | `CONCOURSE_TEAM` | `main` | Team whose pipelines form the resource index and receive the fan-out. Path-escaped into every ATC API path. |
 | `LISTEN_ADDR` | `:8080` | PUBLIC listener: `POST /webhook`, `GET /healthz` (liveness), `GET /readyz` (readiness — `ok` once both listeners are serving). Keep this as what the GitHub-facing service/ingress exposes; `/metrics` was deliberately moved off it. |
-| `METRICS_ADDR` | `:9115` | INTERNAL listener: `GET /metrics` (Prometheus, served from a dedicated `prometheus.Registry` — never the default one) and `net/http/pprof` under `/debug/pprof/`. Operational surface for the cluster's scrape/observability tooling; must not be reachable from GitHub's side (pipeline topology and ATC error rates leak through it). |
+| `METRICS_ADDR` | `:9115` | INTERNAL listener: `GET /metrics` (Prometheus, served from a dedicated `prometheus.Registry` — never the default one). Operational surface for the cluster's scrape tooling; must not be reachable from GitHub's side (pipeline topology and ATC error rates leak through it). |
+| `PPROF_ADDR` | `127.0.0.1:9116` | LOOPBACK-ONLY diagnostic listener: `net/http/pprof` under `/debug/pprof/` (validated via `httpx.ValidateLoopbackAddr` — wildcard or non-loopback binds fail boot; empty string disables the listener). |
 
 ## Not env-tunable (for completeness)
 

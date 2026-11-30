@@ -13,9 +13,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -155,17 +153,10 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("GET %s: unexpected status %d", e.path, e.status)
 }
 
-// stripURLError unwraps *url.Error — it embeds the full request URL,
-// and a BaseURL carrying userinfo (or any future credential-bearing
-// query) would leak it into error logs. Non-url errors pass through
-// unchanged. CheckWebhook and getJSON both route transport failures
-// through here.
+// stripURLError unwraps *url.Error via httpx.StripURLError so query
+// credentials/userinfo never leak into error logs.
 func stripURLError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return ue.Err
-	}
-	return err
+	return httpx.StripURLError(err)
 }
 
 func (c *Client) initURLCache() {
@@ -202,30 +193,14 @@ func (c *Client) webhookTokenQuery() string {
 }
 
 // SameOriginRedirectPolicy builds an http.Client CheckRedirect that
-// allows redirects only back to the origin of base. CheckWebhook
-// carries the CI webhook token in the query string, so a redirect to
-// another host (a 30x a compromised/misconfigured ATC or an inline
-// proxy emits) would replay the credential to that host — never
-// follow one. Same-origin redirects stay allowed: a web node may
-// legitimately route /api/v1/... through a path rewrite on its own
-// host.
+// allows redirects only back to the origin of base (via
+// httpx.SameOriginRedirectPolicy).
 func SameOriginRedirectPolicy(base string) func(*http.Request, []*http.Request) error {
 	bu, err := url.Parse(base)
-	scheme, host := "", ""
-	if err == nil {
-		scheme, host = bu.Scheme, bu.Host
+	if err != nil {
+		bu = nil
 	}
-	return func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		if req.URL.Scheme != scheme || !strings.EqualFold(req.URL.Host, host) {
-			return fmt.Errorf(
-				"refusing cross-origin redirect from %s to %s — webhook_token would leak",
-				via[len(via)-1].URL.Host, req.URL.Host)
-		}
-		return nil
-	}
+	return httpx.SameOriginRedirectPolicy(bu)
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -284,14 +259,13 @@ func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
 		// URL — webhook_token included. Unwrap like the Do path.
 		return 0, stripURLError(err)
 	}
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.httpClient().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		// Do wraps transport failures in *url.Error, which embeds the
 		// full request URL — webhook_token included — and would leak
 		// the token into error logs. Return only the wrapped error.
 		return 0, stripURLError(err)
 	}
-	defer func() { _ = resp.Body.Close() }()
 	defer httpx.DrainAndClose(resp.Body, maxDrainBytes)
 	return resp.StatusCode, nil
 }
@@ -327,7 +301,7 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 			return err
 		}
 		req.Header.Set("Accept", "application/json")
-		resp, err := c.httpClient().Do(req)
+		resp, err := c.httpClient().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 		if err != nil {
 			return stripURLError(err)
 		}
@@ -337,7 +311,6 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 				// connection survives into the retry instead of being
 				// dropped by the transport over unconsumed bytes.
 				httpx.DrainAndClose(resp.Body, maxDrainBytes)
-				_ = resp.Body.Close()
 				// Invalidate only the token THIS request carried — a
 				// fresher token another worker already minted survives.
 				c.invalidateToken(usedToken)
@@ -345,19 +318,21 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 			}
 			if c.recoverBasicOn401() {
 				httpx.DrainAndClose(resp.Body, maxDrainBytes)
-				_ = resp.Body.Close()
 				continue
 			}
 		}
-		defer func() { _ = resp.Body.Close() }()
 		defer httpx.DrainAndClose(resp.Body, maxDrainBytes)
 		if resp.StatusCode/100 != 2 {
 			return &statusError{status: resp.StatusCode, path: path}
 		}
-		// Bound the decode: without LimitReader a 2xx body longer than
-		// maxJSONBody (an ATC streaming forever) would be buffered whole.
-		return json.UnmarshalRead(
-			io.LimitReader(resp.Body, maxJSONBody),
+		// Bound the read so an ATC body exceeding maxJSONBody errors
+		// cleanly instead of buffering unboundedly or silently truncating.
+		data, err := httpx.ReadAllBounded(resp.Body, maxJSONBody)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(
+			data,
 			out,
 			jsontext.AllowInvalidUTF8(true),
 			jsontext.AllowDuplicateNames(true),

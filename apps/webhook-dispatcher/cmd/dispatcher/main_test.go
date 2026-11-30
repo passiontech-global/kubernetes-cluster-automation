@@ -116,6 +116,7 @@ func setValidRunEnv(t *testing.T) {
 	t.Setenv("LOCAL_USERS", "admin:pw")
 	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
 	t.Setenv("METRICS_ADDR", "127.0.0.1:0")
+	t.Setenv("PPROF_ADDR", "127.0.0.1:0")
 }
 
 func TestRunFlags(t *testing.T) {
@@ -288,6 +289,47 @@ func TestRunBindErrors(t *testing.T) {
 			t.Fatal("expected metrics port-in-use error")
 		}
 	})
+
+	t.Run("non_loopback_pprof_addr_rejected", func(t *testing.T) {
+		for _, bad := range []string{":9116", "0.0.0.0:9116", "[::]:9116", "10.0.0.1:9116"} {
+			setValidRunEnv(t)
+			t.Setenv("PPROF_ADDR", bad)
+			if err := run(t.Context(), nil); err == nil {
+				t.Fatalf("expected non-loopback PPROF_ADDR=%q to be rejected", bad)
+			}
+		}
+	})
+
+	t.Run("port_in_use_pprof_addr_closes_listeners", func(t *testing.T) {
+		setValidRunEnv(t)
+		probePub, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubAddr := probePub.Addr().String()
+		_ = probePub.Close()
+
+		probeMet, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		metAddr := probeMet.Addr().String()
+		_ = probeMet.Close()
+
+		t.Setenv("LISTEN_ADDR", pubAddr)
+		t.Setenv("METRICS_ADDR", metAddr)
+		t.Setenv("PPROF_ADDR", occupyPort(t))
+		if err := run(t.Context(), nil); err == nil {
+			t.Fatal("expected pprof port-in-use error")
+		}
+		for _, addr := range []string{pubAddr, metAddr} {
+			rebind, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", addr)
+			if err != nil {
+				t.Fatalf("socket %s leaked after pprof bind failure: %v", addr, err)
+			}
+			_ = rebind.Close()
+		}
+	})
 }
 
 func TestRunGracefulShutdown(t *testing.T) {
@@ -318,8 +360,9 @@ func TestRunGracefulShutdown(t *testing.T) {
 		})
 
 		type addrs struct {
-			pub string
-			met string
+			pub   string
+			met   string
+			pprof string
 		}
 		addrCh := make(chan addrs, 1)
 		scanDone := make(chan struct{})
@@ -335,9 +378,10 @@ func TestRunGracefulShutdown(t *testing.T) {
 					Msg         string `json:"msg"`
 					Addr        string `json:"addr"`
 					MetricsAddr string `json:"metrics_addr"`
+					PprofAddr   string `json:"pprof_addr"`
 				}
 				if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.Msg == "starting webhook-dispatcher" {
-					addrCh <- addrs{pub: rec.Addr, met: rec.MetricsAddr}
+					addrCh <- addrs{pub: rec.Addr, met: rec.MetricsAddr, pprof: rec.PprofAddr}
 					sent = true
 				}
 			}
@@ -390,8 +434,17 @@ func TestRunGracefulShutdown(t *testing.T) {
 		if code, _ := getStatus("http://" + bound.met + "/metrics"); code != http.StatusOK {
 			t.Fatalf("internal /metrics = %d, want 200", code)
 		}
+		if code, _ := getStatus("http://" + bound.met + "/debug/pprof/"); code != http.StatusNotFound {
+			t.Fatalf("internal /debug/pprof/ = %d, want 404 (pprof split to PPROF_ADDR)", code)
+		}
 		if code, _ := getStatus("http://" + bound.met + "/healthz"); code != http.StatusNotFound {
 			t.Fatalf("internal /healthz = %d, want 404", code)
+		}
+		if code, _ := getStatus("http://" + bound.pprof + "/debug/pprof/"); code != http.StatusOK {
+			t.Fatalf("pprof /debug/pprof/ = %d, want 200", code)
+		}
+		if code, _ := getStatus("http://" + bound.pprof + "/metrics"); code != http.StatusNotFound {
+			t.Fatalf("pprof /metrics = %d, want 404", code)
 		}
 
 		cancel()
@@ -405,6 +458,16 @@ func TestRunGracefulShutdown(t *testing.T) {
 		}
 		_ = pw.Close()
 		<-scanDone
+	})
+
+	t.Run("pprof_disabled_when_empty", func(t *testing.T) {
+		setValidRunEnv(t)
+		t.Setenv("PPROF_ADDR", "")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := run(ctx, nil); err != nil {
+			t.Fatalf("run(PPROF_ADDR='') = %v, want nil", err)
+		}
 	})
 }
 

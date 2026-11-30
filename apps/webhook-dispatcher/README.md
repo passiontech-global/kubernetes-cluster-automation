@@ -12,8 +12,9 @@ the raw body); a single resource failure never fails the delivery.
 ## Interface contract
 
 - Public listener (`LISTEN_ADDR`, default `:8080`): `POST /webhook`, `GET /healthz` (liveness, returns `ok`), `GET /readyz` (readiness, returns `ok` once both listeners are serving).
-- Internal listener (`METRICS_ADDR`, default `:9115`): `GET /metrics` (Prometheus, dedicated registry) and `net/http/pprof` under `/debug/pprof/` — operational endpoints, never exposed to GitHub's side.
-- Shutdown: on SIGTERM/SIGINT both listeners drain (10s), then in-flight fan-out POSTs get a 15s wait budget — ~25s worst case, under the pod's 30s SIGKILL grace.
+- Internal listener (`METRICS_ADDR`, default `:9115`): `GET /metrics` (Prometheus, dedicated registry) — operational endpoint, never exposed to GitHub's side.
+- Pprof listener (`PPROF_ADDR`, default `127.0.0.1:9116`, loopback-only, empty disables): `net/http/pprof` under `/debug/pprof/`.
+- Shutdown: on SIGTERM/SIGINT listeners drain (10s public, 5s internal/pprof), then in-flight fan-out POSTs get a 15s wait budget — ~25s worst case, under the pod's 30s SIGKILL grace.
 - Flags: `--version`.
 - Env (full catalog with rationale: [docs/env.md](docs/env.md)):
 
@@ -25,4 +26,5 @@ the raw body); a single resource failure never fails the delivery.
 | `CONCOURSE_URL`         |          | `http://concourse-web:8080` | ATC base URL                                      |
 | `CONCOURSE_TEAM`        |          | `main`                      | Team to index and fan out to                      |
 | `LISTEN_ADDR`           |          | `:8080`                     | Public listen address                             |
-| `METRICS_ADDR`          |          | `:9115`                     | Internal listen address (`/metrics`, `/debug/pprof/*`) |
+| `METRICS_ADDR`          |          | `:9115`                     | Internal metrics listen address (`/metrics`)      |
+| `PPROF_ADDR`            |          | `127.0.0.1:9116`            | Loopback-only pprof address (`/debug/pprof/*`; empty disables) |

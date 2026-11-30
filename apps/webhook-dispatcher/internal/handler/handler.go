@@ -200,8 +200,9 @@ type summary struct {
 
 // Handler verifies and dispatches webhook deliveries.
 type Handler struct {
-	secret  string
-	backend Backend
+	secret   string
+	verifier verify.Verifier
+	backend  Backend
 	// sem bounds concurrent check-webhook POSTs across ALL in-flight
 	// fan-outs — allocated once here, not per dispatch: a per-request
 	// semaphore would still let N concurrent deliveries fire
@@ -245,6 +246,7 @@ type Handler struct {
 func New(secret string, b Backend) *Handler {
 	return &Handler{
 		secret:          secret,
+		verifier:        verify.NewVerifier(secret),
 		backend:         b,
 		sem:             make(chan struct{}, fanoutWorkers),
 		budget:          fanoutBudget,
@@ -358,7 +360,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// port scanners and unauthenticated probes must not force a body
 	// buffer allocation. The HMAC check below still runs on the full
 	// body for well-formed headers.
-	if !verify.HasValidSignatureFormat(h.secret, sig) {
+	if !h.verifier.HasValidSignatureFormat(sig) {
 		deliveriesTotal.WithLabelValues(eventMetric, "unauthorized").Inc()
 		logger().Warn("webhook rejected: malformed signature",
 			"remote_addr", r.RemoteAddr,
@@ -370,8 +372,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Reject declared-oversized payloads immediately after signature
 	// format validation (preserving 401 for unsigned probes) and before
-	// touching bodyPool, reqSem, or reading r.Body.
+	// touching bodyPool, reqSem, or reading r.Body. Wrap r.Body with
+	// MaxBytesReader and mark Connection: close so net/http does not
+	// drain an oversized body on keep-alive.
 	if r.ContentLength > maxBodyBytes {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		w.Header().Set("Connection", "close")
 		h.failBodyRead(w, r, delivery, event, eventMetric,
 			&http.MaxBytesError{Limit: maxBodyBytes})
 		return
@@ -448,6 +454,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // tracking, and acknowledges 202.
 func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 	delivery, event, eventMetric, sig string) {
+	// Gate unauthenticated streaming HMAC reads behind preAuthSem so an
+	// unhandled-event flood cannot bypass pre-auth concurrency limits.
+	select {
+	case h.preAuthSem <- struct{}{}:
+	default:
+		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthSem)
+		return
+	}
+	preAuthHeld := true
+	releasePreAuth := func() {
+		if !preAuthHeld {
+			return
+		}
+		preAuthHeld = false
+		<-h.preAuthSem
+	}
+	defer releasePreAuth()
+
 	// Events outside the four handled types are acknowledged on
 	// the signature alone — the payload is never parsed, so
 	// stream it through the HMAC instead of buffering up to
@@ -455,8 +479,9 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 	// ordering is identical to the buffered path: the
 	// MaxBytesReader still produces 413/400 before the 401
 	// verdict, and the metric outcomes are the same.
-	matched, err := verify.SignatureReader(h.secret,
+	matched, err := h.verifier.SignatureReader(
 		http.MaxBytesReader(w, r.Body, maxBodyBytes), sig)
+	releasePreAuth()
 	if err != nil {
 		h.failBodyRead(w, r, delivery, event, eventMetric, err)
 		return
@@ -535,7 +560,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	}
 	defer releasePreAuth()
 
-	matched, err := verify.SignatureTee(h.secret,
+	matched, err := h.verifier.SignatureTee(
 		http.MaxBytesReader(w, r.Body, maxBodyBytes), &cw, sig)
 	if err != nil {
 		if errors.Is(err, errPreAuthBudget) {

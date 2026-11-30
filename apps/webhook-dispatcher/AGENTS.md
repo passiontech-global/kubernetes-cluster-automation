@@ -28,25 +28,27 @@ Two listeners, deliberately split:
   `GET /metrics` — served from a DEDICATED `prometheus.Registry`
   (`handler.RegisterMetrics` + `concourse.RegisterMetrics`; never
   `prometheus.DefaultRegisterer`, so index/fan-out internals cannot
-  leak to GitHub's side) — and pprof under `/debug/pprof/` wired
-  through hostkit's `httpx/pprofx` (`pprofx.Register` in
-  `cmd/dispatcher/main.go`; the only importer of `net/http/pprof`,
-  so there is no DefaultServeMux side effect). Even this trusted
-  listener caps header reads at 5s / 8 KiB; WriteTimeout stays 0
-  because `/debug/pprof/profile` streams until the client disconnects.
+  leak to GitHub's side). Caps header reads at 5s / 8 KiB.
+- PPROF (`PPROF_ADDR`, default `127.0.0.1:9116`, validated via
+  `httpx.ValidateLoopbackAddr`; empty disables): loopback-only
+  `/debug/pprof/*` wired through hostkit's `httpx/pprofx`
+  (`pprofx.NewMux` in `cmd/dispatcher/main.go`; the only importer of
+  `net/http/pprof`, so there is no DefaultServeMux side effect).
+  WriteTimeout stays 0 because `/debug/pprof/profile` streams until
+  the client disconnects.
 
-Shutdown contract: on SIGINT/SIGTERM both listeners drain (10s
-budget), then `Handler.Wait` waits for in-flight fan-outs with
+Shutdown contract: on SIGINT/SIGTERM listeners drain (10s public, 5s
+internal/pprof), then `Handler.Wait` waits for in-flight fan-outs with
 `WaitBudget` (15s) — ~25s worst case, under the pod's 30s SIGKILL
-grace, so the process exits on its own terms. Both listeners bind
+grace, so the process exits on its own terms. All listeners bind
 BEFORE the signal loop: a port collision aborts boot, not readiness.
 
 Env surface: `GITHUB_WEBHOOK_SECRET`, `CI_WEBHOOK_TOKEN`,
 `LOCAL_USERS` required (missing vars abort boot with a logged list);
-`CONCOURSE_URL`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`
-optional via `envx.String`. Env is read in exactly one place —
-`cmd/dispatcher/main.go`; the full operator-facing catalog lives in
-`docs/env.md` (hand-maintained; update it when adding a knob).
+`CONCOURSE_URL`, `CONCOURSE_TEAM`, `LISTEN_ADDR`, `METRICS_ADDR`,
+`PPROF_ADDR` optional via `envx.String`. Env is read in exactly one
+place — `cmd/dispatcher/main.go`; the full operator-facing catalog
+lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 
 ## Directory map
 

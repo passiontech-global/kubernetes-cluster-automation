@@ -17,18 +17,19 @@
 // A single resource failure never fails the delivery — GitHub
 // redelivery would re-trigger every resource, not just the failed one.
 //
-// Two listeners, deliberately split: the public one (:8080, LISTEN_ADDR)
+// Listeners, deliberately split: the public one (:8080, LISTEN_ADDR)
 // serves only what GitHub needs — POST /webhook, GET /healthz (the
 // liveness probe, manifest-compatible), GET /readyz (readiness). The
 // internal one (:9115, METRICS_ADDR) serves GET /metrics (from a
-// dedicated Prometheus registry) and net/http/pprof under
-// /debug/pprof/ — operational endpoints that must never be reachable
-// from GitHub's side. Both listeners are BOUND before the process
-// waits on signals, so a port collision or typo'd address aborts boot
-// instead of surfacing asynchronously.
+// dedicated Prometheus registry). A third loopback-only listener
+// (127.0.0.1:9116, PPROF_ADDR, empty disables) serves net/http/pprof
+// under /debug/pprof/ so profiling endpoints are never reachable
+// off-node. All listeners are BOUND before the process waits on
+// signals, so a port collision or typo'd address aborts boot instead
+// of surfacing asynchronously.
 //
-// Shutdown contract: on SIGINT/SIGTERM the public listener drains for
-// at most 10s, then the in-flight fan-out wait gets at most 15s
+// Shutdown contract: on SIGINT/SIGTERM the listeners drain for at
+// most 10s, then the in-flight fan-out wait gets at most 15s
 // (Handler.Wait logs abandoned fan-outs) — ~25s worst case, under the
 // pod's 30s SIGKILL grace period.
 //
@@ -41,6 +42,7 @@
 //	CONCOURSE_TEAM         (default main)
 //	LISTEN_ADDR            (default :8080)
 //	METRICS_ADDR           (default :9115)
+//	PPROF_ADDR             (default 127.0.0.1:9116; loopback-only, empty disables)
 //
 // See docs/env.md for the full catalog.
 package main
@@ -237,14 +239,10 @@ func run(ctx context.Context, args []string) error {
 	handler.RegisterMetrics(reg)
 	concourse.RegisterMetrics(reg)
 
-	// Internal listener: metrics scrape + pprof. Trusted-network
-	// surface — keep everything operational off LISTEN_ADDR. The
-	// pprof handlers come from hostkit's pprofx — the only package
-	// allowed to import net/http/pprof (its init() would otherwise
-	// grow a DefaultServeMux surface every binary inherits).
+	// Internal listener: metrics scrape only. Trusted-network
+	// surface — keep everything operational off LISTEN_ADDR.
 	internalMux := http.NewServeMux()
 	internalMux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	pprofx.Register(internalMux)
 
 	publicMux := http.NewServeMux()
 	publicMux.Handle("POST /webhook", wh)
@@ -268,11 +266,18 @@ func run(ctx context.Context, args []string) error {
 
 	listenAddr := envx.String("LISTEN_ADDR", ":8080")
 	metricsAddr := envx.String("METRICS_ADDR", ":9115")
+	pprofAddr := envx.String("PPROF_ADDR", "127.0.0.1:9116")
+	if pprofAddr != "" {
+		if err := httpx.ValidateLoopbackAddr(pprofAddr); err != nil {
+			logger().Error("invalid PPROF_ADDR", "addr", pprofAddr, "error", err)
+			return fmt.Errorf("invalid PPROF_ADDR %q: %w", pprofAddr, err)
+		}
+	}
 
 	// Bind BEFORE entering the wait-on-signal loop: a port collision
 	// or typo'd address must abort boot (log + exit), not surface
 	// asynchronously from a goroutine after readiness. httpx.New does
-	// the bind synchronously for BOTH listeners.
+	// the bind synchronously for ALL listeners.
 	//
 	// Public-server timeouts (the hostile-peer posture):
 	//   - ReadTimeout covers the whole request incl. the body (bounded
@@ -294,11 +299,9 @@ func run(ctx context.Context, args []string) error {
 		logger().Error("binding public listener", "addr", listenAddr, "error", err)
 		return fmt.Errorf("binding public listener %q: %w", listenAddr, err)
 	}
-	// Internal listener (metrics + pprof): loopback-only peers, so the
-	// hostile-peer posture is lighter — but still bound header read
-	// time and size (a stalled scrape conn must not park a goroutine
-	// forever). WriteTimeout stays 0: /debug/pprof/profile streams
-	// until the client disconnects.
+	// Internal listener (metrics): trusted cluster network surface, so
+	// still bound header read time and size (a stalled scrape conn
+	// must not park a goroutine forever).
 	internalSrv, err := httpx.New(metricsAddr, internalMux, httpx.Opts{
 		ReadHeaderTimeout: 5 * time.Second,
 		MaxHeaderBytes:    8 << 10,
@@ -309,14 +312,38 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("binding metrics listener %q: %w", metricsAddr, err)
 	}
 
+	// Dedicated loopback-only pprof listener (PPROF_ADDR, empty disables):
+	// handlers come from hostkit's pprofx (the only package allowed to
+	// import net/http/pprof). WriteTimeout stays 0 because
+	// /debug/pprof/profile streams until the client disconnects.
+	var pprofSrv *httpx.Server
+	var pprofBound string
+	if pprofAddr != "" {
+		pprofSrv, err = httpx.New(pprofAddr, pprofx.NewMux(), httpx.Opts{
+			ReadHeaderTimeout: 5 * time.Second,
+			MaxHeaderBytes:    8 << 10,
+		})
+		if err != nil {
+			logger().Error("binding pprof listener", "addr", pprofAddr, "error", err)
+			_ = internalSrv.Close()
+			_ = publicSrv.Close()
+			return fmt.Errorf("binding pprof listener %q: %w", pprofAddr, err)
+		}
+		pprofBound = pprofSrv.Addr()
+	}
+
 	logger().Info("starting webhook-dispatcher",
 		"version", version, "addr", publicSrv.Addr(),
 		"routes", "POST /webhook, GET /healthz, GET /readyz",
 		"metrics_addr", internalSrv.Addr(),
-		"internal_routes", "GET /metrics, /debug/pprof/*",
+		"internal_routes", "GET /metrics",
+		"pprof_addr", pprofBound,
 		"concourse_url", client.SafeBaseURL(), "concourse_team", client.Team)
 
-	return serveAndShutdown(ctx, publicSrv, internalSrv, wh, &ready, client)
+	if pprofSrv == nil {
+		return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, &ready, client)
+	}
+	return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, pprofSrv, wh, &ready, client)
 }
 
 type listenerServer interface {
@@ -331,17 +358,27 @@ type listenerServer interface {
 // and closes idle client connections.
 func serveAndShutdown(ctx context.Context, publicSrv, internalSrv listenerServer,
 	wh *handler.Handler, ready *atomic.Bool, client *concourse.Client) error {
+	return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, ready, client)
+}
+
+func serveAndShutdownWithPprof(ctx context.Context, publicSrv, internalSrv, pprofSrv listenerServer,
+	wh *handler.Handler, ready *atomic.Bool, client *concourse.Client) error {
 	// A serve-loop failure (accept error) is fatal: log and exit
 	// non-zero. The httpx channels fold ErrServerClosed away (nil
 	// result, channel then closed); a result can only arrive here on a
 	// REAL failure — Shutdown has not run yet.
 	publicErr := publicSrv.Serve()
 	internalErr := internalSrv.Serve() // <-chan error; ErrServerClosed folded
+	var pprofErr <-chan error
+	if pprofSrv != nil {
+		pprofErr = pprofSrv.Serve()
+	}
 	ready.Store(true)
 
 	var exitErr error
 	drainPublic := true
 	drainInternal := true
+	drainPprof := pprofSrv != nil
 	select {
 	case err := <-publicErr:
 		logger().Error("public server exited", "error", err)
@@ -351,6 +388,10 @@ func serveAndShutdown(ctx context.Context, publicSrv, internalSrv listenerServer
 		logger().Error("metrics server exited", "error", err)
 		drainInternal = false
 		exitErr = fmt.Errorf("metrics server exited: %w", err)
+	case err := <-pprofErr:
+		logger().Error("pprof server exited", "error", err)
+		drainPprof = false
+		exitErr = fmt.Errorf("pprof server exited: %w", err)
 	case <-ctx.Done():
 		logger().Info("shutdown signal received — draining connections")
 	}
@@ -359,8 +400,8 @@ func serveAndShutdown(ctx context.Context, publicSrv, internalSrv listenerServer
 	// the pod leaves the load-balancer's targets and any keep-alive
 	// request arriving during listener shutdown gets 503 instead of
 	// spawning a fresh 7s index wait / 30s fan-out. Then drain surviving
-	// listeners in PARALLEL (10s public, 5s internal), then wait for
-	// in-flight fan-outs (Handler.WaitBudget, 15s). Total ~25s worst
+	// listeners in PARALLEL (10s public, 5s internal/pprof), then wait
+	// for in-flight fan-outs (Handler.WaitBudget, 15s). Total ~25s worst
 	// case — under the pod's 30s SIGKILL grace period.
 	ready.Store(false)
 	wh.StartDrain()
@@ -373,6 +414,12 @@ func serveAndShutdown(ctx context.Context, publicSrv, internalSrv listenerServer
 		shutdownListener(internalSrv, 5*time.Second, drainInternal,
 			"metrics server shutdown failed")
 	})
+	if pprofSrv != nil {
+		wg.Go(func() {
+			shutdownListener(pprofSrv, 5*time.Second, drainPprof,
+				"pprof server shutdown failed")
+		})
+	}
 	wg.Wait()
 	// srv.Shutdown only drains listeners and request handlers — the
 	// detached fan-out goroutines outlive the requests that spawned

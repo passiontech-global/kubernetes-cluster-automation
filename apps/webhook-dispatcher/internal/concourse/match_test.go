@@ -463,6 +463,9 @@ func TestInstanceVarsQuery(t *testing.T) {
 			// Rendered refs sort byte-wise like Concourse's
 			// Ref.String(): the quoted `"m.n"` (0x22) precedes `a`.
 		}, `vars.%22m.n%22=%223%22&vars.a=%222%22&vars.z=%221%22`},
+		{"empty segment quoted", map[string]any{
+			"": "top", "parent": map[string]any{"": "nested", "k": "v"},
+		}, `vars.%22%22=%22top%22&vars.parent.%22%22=%22nested%22&vars.parent.k=%22v%22`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

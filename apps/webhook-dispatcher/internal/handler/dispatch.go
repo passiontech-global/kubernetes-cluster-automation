@@ -15,12 +15,20 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 )
 
-// fanoutStart registers a delivery's would-be fan-out with the
-// WaitGroup — MUST run before the index fetch (see Wait for the race
-// this closes). fanoutDone releases it; every exit path that started
-// a registration Dones exactly once.
-func (h *Handler) fanoutStart() {
+// fanoutReserve registers a delivery's would-be fan-out with the
+// WaitGroup BEFORE the index fetch (closing the Handler.Wait race).
+// fanoutCancel releases a reserved slot when no fan-out goroutine is
+// spawned; fanoutStart promotes the reservation into an active
+// in-flight fan-out tracked by inFlight until fanoutDone runs.
+func (h *Handler) fanoutReserve() {
 	h.wg.Add(1)
+}
+
+func (h *Handler) fanoutCancel() {
+	h.wg.Done()
+}
+
+func (h *Handler) fanoutStart() {
 	h.inFlight.Add(1)
 }
 
@@ -113,13 +121,13 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 	// was still starting, and the process could exit with check POSTs
 	// unlanded. Every exit below either spawns the goroutine (which
 	// Dones) or Dones explicitly.
-	h.fanoutStart()
+	h.fanoutReserve()
 	// The index slice itself is not needed — Match consults the
 	// backend's published (type, repo) lookup — but the fetch must
 	// run: it owns the TTL/singleflight decision that populates the
 	// lookup this match reads.
 	if err := h.backend.EnsureIndex(ctx); err != nil {
-		h.fanoutDone() // fetch failed — no fan-out will start
+		h.fanoutCancel() // fetch failed — no fan-out will start
 		// With no index (and no stale copy) nothing can be checked —
 		// a 502 lets GitHub redeliver once the ATC is back instead of
 		// silently dropping the delivery.
@@ -156,12 +164,13 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 	// redelivery would re-trigger every resource, not just the one).
 	deliveriesTotal.WithLabelValues(eventMetric, "dispatched").Inc()
 	if len(matched) > 0 {
+		h.fanoutStart()
 		go func() {
 			defer h.fanoutDone()
 			h.dispatch(matched, delivery, event, p.Repository.FullName)
 		}()
 	} else {
-		h.fanoutDone() // nothing matched — no fan-out to wait for
+		h.fanoutCancel() // nothing matched — no fan-out to wait for
 	}
 
 	logger().Info("webhook delivery accepted",

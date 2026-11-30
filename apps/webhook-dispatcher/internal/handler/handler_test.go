@@ -1411,11 +1411,11 @@ func TestPreAuthConcurrencyCapRejectsWith503(t *testing.T) {
 		t.Fatalf("overloaded metric=%v want %v", got, overloadedBefore+1)
 	}
 
-	// Unhandled event (ping) streams without preAuthSem and still succeeds.
+	// Unhandled event (ping) also shares preAuthSem and is rejected 503 while saturated.
 	pingRec := httptest.NewRecorder()
 	h.ServeHTTP(pingRec, signedRequest(t, "ping", `{}`))
-	if pingRec.Code != http.StatusAccepted {
-		t.Fatalf("ping status=%d want 202 while preAuthSem saturated", pingRec.Code)
+	if pingRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ping status=%d want 503 while preAuthSem saturated", pingRec.Code)
 	}
 
 	for _, pw := range pipes {
@@ -1434,11 +1434,16 @@ func TestPreAuthConcurrencyCapRejectsWith503(t *testing.T) {
 		t.Fatalf("h.preAuthBytes=%d want 0 after release", got)
 	}
 
-	// Subsequent valid delivery succeeds.
+	// Subsequent valid delivery (handled and unhandled) succeeds.
 	okRec := httptest.NewRecorder()
 	h.ServeHTTP(okRec, signedRequest(t, "push", pushBody))
 	if okRec.Code != http.StatusAccepted {
 		t.Fatalf("post-drain valid push status=%d want 202", okRec.Code)
+	}
+	pingOKRec := httptest.NewRecorder()
+	h.ServeHTTP(pingOKRec, signedRequest(t, "ping", `{}`))
+	if pingOKRec.Code != http.StatusAccepted {
+		t.Fatalf("post-drain valid ping status=%d want 202", pingOKRec.Code)
 	}
 	if dropped := h.Wait(t.Context()); dropped != 0 {
 		t.Fatalf("dropped=%d want 0", dropped)
@@ -1727,4 +1732,42 @@ func TestRefuseAdmissionLogsStructuredReason(t *testing.T) {
 			t.Fatalf("log missing reason=preauth_bytes: %s", buf.String())
 		}
 	})
+}
+
+func TestInFlightCountsOnlySpawnedFanouts(t *testing.T) {
+	var inEnsureInFlight atomic.Int64
+	inEnsureInFlight.Store(-1)
+	var inCheckInFlight atomic.Int64
+	inCheckInFlight.Store(-1)
+	var h *Handler
+	b := &fakeBackend{
+		resources: testIndex(),
+		status:    http.StatusCreated,
+		ensureFn: func(context.Context) error {
+			inEnsureInFlight.Store(h.inFlight.Load())
+			return nil
+		},
+		checkFn: func(context.Context, concourse.Resource) (int, error) {
+			inCheckInFlight.Store(h.inFlight.Load())
+			return http.StatusCreated, nil
+		},
+	}
+	h = New(testSecret, b)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, signedRequest(t, "push", pushBody))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d want 202", rec.Code)
+	}
+	if dropped := h.Wait(t.Context()); dropped != 0 {
+		t.Fatalf("dropped=%d want 0", dropped)
+	}
+	if got := inEnsureInFlight.Load(); got != 0 {
+		t.Fatalf("inFlight during EnsureIndex = %d, want 0", got)
+	}
+	if got := inCheckInFlight.Load(); got != 1 {
+		t.Fatalf("inFlight during CheckWebhook = %d, want 1", got)
+	}
+	if got := h.inFlight.Load(); got != 0 {
+		t.Fatalf("post-Wait inFlight = %d, want 0", got)
+	}
 }

@@ -77,20 +77,23 @@ func reqStartDispatcher(t *testing.T, bin, concourseURL string) *runningDispatch
 	})
 }
 
-func reqShouldRetryBindCollision(logs string, autoListen, autoMetrics bool) bool {
+func reqShouldRetryBindCollision(logs string, autoListen, autoMetrics, autoPprof bool) bool {
 	if !strings.Contains(logs, "bind: address already in use") {
 		return false
 	}
 	return (autoListen && strings.Contains(logs, "binding public listener")) ||
-		(autoMetrics && strings.Contains(logs, "binding metrics listener"))
+		(autoMetrics && strings.Contains(logs, "binding metrics listener")) ||
+		(autoPprof && strings.Contains(logs, "binding pprof listener"))
 }
 
 func reqStartDispatcherEnv(t *testing.T, bin string, envOverrides map[string]string) *runningDispatcher {
 	t.Helper()
 	pinnedListen := envOverrides["LISTEN_ADDR"]
 	pinnedMetrics := envOverrides["METRICS_ADDR"]
+	pinnedPprof, hasPprof := envOverrides["PPROF_ADDR"]
 	autoListen := pinnedListen == ""
 	autoMetrics := pinnedMetrics == ""
+	autoPprof := !hasPprof
 
 	const maxBindAttempts = 5
 	for attempt := range maxBindAttempts {
@@ -102,6 +105,10 @@ func reqStartDispatcherEnv(t *testing.T, bin string, envOverrides map[string]str
 		if autoMetrics {
 			metricsAddr = reserveLoopbackAddr(t)
 		}
+		pprofAddr := pinnedPprof
+		if autoPprof {
+			pprofAddr = reserveLoopbackAddr(t)
+		}
 		envMap := map[string]string{
 			"GITHUB_WEBHOOK_SECRET": e2eSecret,
 			"CI_WEBHOOK_TOKEN":      e2eWebhookToken,
@@ -110,8 +117,13 @@ func reqStartDispatcherEnv(t *testing.T, bin string, envOverrides map[string]str
 			"CONCOURSE_TEAM":        "main",
 			"LISTEN_ADDR":           listenAddr,
 			"METRICS_ADDR":          metricsAddr,
+			"PPROF_ADDR":            pprofAddr,
 		}
 		for k, v := range envOverrides {
+			if k == "PPROF_ADDR" {
+				envMap[k] = v
+				continue
+			}
 			if v == "" {
 				delete(envMap, k)
 			} else {
@@ -135,6 +147,7 @@ func reqStartDispatcherEnv(t *testing.T, bin string, envOverrides map[string]str
 			cmd:         cmd,
 			listenAddr:  listenAddr,
 			metricsAddr: metricsAddr,
+			pprofAddr:   pprofAddr,
 			logs:        logs,
 			doneCh:      doneCh,
 		}
@@ -153,7 +166,7 @@ func reqStartDispatcherEnv(t *testing.T, bin string, envOverrides map[string]str
 			select {
 			case <-rd.doneCh:
 				logStr := logs.String()
-				if attempt+1 < maxBindAttempts && reqShouldRetryBindCollision(logStr, autoListen, autoMetrics) {
+				if attempt+1 < maxBindAttempts && reqShouldRetryBindCollision(logStr, autoListen, autoMetrics, autoPprof) {
 					retryBind = true
 				} else {
 					cancelCmd()
@@ -965,15 +978,23 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 				t.Fatalf("public %s = %d, want 404", route, resp.StatusCode)
 			}
 		}
-		for _, route := range []string{"/metrics", "/debug/pprof/"} {
-			resp, err := doGet(t.Context(), client, "http://"+rd.metricsAddr+route)
+		for _, check := range []struct {
+			addr, route string
+			wantCode    int
+		}{
+			{rd.metricsAddr, "/metrics", http.StatusOK},
+			{rd.metricsAddr, "/debug/pprof/", http.StatusNotFound},
+			{rd.pprofAddr, "/debug/pprof/", http.StatusOK},
+			{rd.pprofAddr, "/metrics", http.StatusNotFound},
+		} {
+			resp, err := doGet(t.Context(), client, "http://"+check.addr+check.route)
 			if err != nil {
-				t.Fatalf("GET internal %s: %v", route, err)
+				t.Fatalf("GET %s%s: %v", check.addr, check.route, err)
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("internal %s = %d, want 200", route, resp.StatusCode)
+			if resp.StatusCode != check.wantCode {
+				t.Fatalf("%s%s = %d, want %d", check.addr, check.route, resp.StatusCode, check.wantCode)
 			}
 		}
 		for _, route := range []string{"/healthz", "/readyz"} {
@@ -1114,6 +1135,7 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 			"CONCOURSE_TEAM",
 			"LISTEN_ADDR",
 			"METRICS_ADDR",
+			"PPROF_ADDR",
 			"-version",
 		} {
 			re := regexp.MustCompile(`(?m)(^|[^A-Za-z0-9_-])` + regexp.QuoteMeta(tok) + `([^A-Za-z0-9_-]|$)`)

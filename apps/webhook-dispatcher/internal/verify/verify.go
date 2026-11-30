@@ -35,6 +35,46 @@ func signatureDigest(header string, dst *[sha256.Size]byte) bool {
 	return err == nil && n == sha256.Size
 }
 
+// Verifier caches the []byte conversion of the webhook secret so
+// per-request HMAC verification avoids allocating a key slice.
+type Verifier struct {
+	key []byte
+}
+
+// NewVerifier constructs a Verifier for secret. An empty secret
+// creates a Verifier that always fails closed.
+func NewVerifier(secret string) Verifier {
+	if secret == "" {
+		return Verifier{}
+	}
+	return Verifier{key: []byte(secret)}
+}
+
+// Signature reports whether header is the expected
+// "sha256=<hex HMAC-SHA256 of body>" value. Fails closed on empty secret.
+func (v Verifier) Signature(body []byte, header string) bool {
+	return signatureBytes(v.key, body, header)
+}
+
+// SignatureReader verifies header against r incrementally.
+func (v Verifier) SignatureReader(r io.Reader, header string) (bool, error) {
+	return signatureTeeBytes(v.key, r, nil, header)
+}
+
+// SignatureTee verifies header against r while copying r into dst.
+func (v Verifier) SignatureTee(r io.Reader, dst io.Writer, header string) (bool, error) {
+	return signatureTeeBytes(v.key, r, dst, header)
+}
+
+// HasValidSignatureFormat reports whether sigHeader has the
+// "sha256=<64 hex>" format and a secret is configured.
+func (v Verifier) HasValidSignatureFormat(sigHeader string) bool {
+	if len(v.key) == 0 {
+		return false
+	}
+	return hasValidSignatureFormat(sigHeader)
+}
+
 // Signature reports whether header is the expected
 // "sha256=<hex HMAC-SHA256 of body keyed by secret>" value GitHub
 // sends in X-Hub-Signature-256. The comparison is constant-time.
@@ -47,11 +87,18 @@ func Signature(secret string, body []byte, header string) bool {
 	if secret == "" {
 		return false
 	}
+	return signatureBytes([]byte(secret), body, header)
+}
+
+func signatureBytes(key, body []byte, header string) bool {
+	if len(key) == 0 {
+		return false
+	}
 	var sig [sha256.Size]byte
 	if !signatureDigest(header, &sig) {
 		return false
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
+	mac := hmac.New(sha256.New, key)
 	mac.Write(body)
 	var digest [sha256.Size]byte
 	mac.Sum(digest[:0])
@@ -77,11 +124,18 @@ func SignatureTee(secret string, r io.Reader, dst io.Writer, header string) (boo
 	if secret == "" {
 		return false, nil
 	}
+	return signatureTeeBytes([]byte(secret), r, dst, header)
+}
+
+func signatureTeeBytes(key []byte, r io.Reader, dst io.Writer, header string) (bool, error) {
+	if len(key) == 0 {
+		return false, nil
+	}
 	var sig [sha256.Size]byte
 	if !signatureDigest(header, &sig) {
 		return false, nil
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
+	mac := hmac.New(sha256.New, key)
 	var sink io.Writer = mac
 	if dst != nil {
 		sink = io.MultiWriter(dst, mac)
@@ -107,6 +161,10 @@ func HasValidSignatureFormat(secret, sigHeader string) bool {
 	if secret == "" {
 		return false
 	}
+	return hasValidSignatureFormat(sigHeader)
+}
+
+func hasValidSignatureFormat(sigHeader string) bool {
 	got, ok := strings.CutPrefix(sigHeader, "sha256=")
 	if !ok || len(got) != sha256.Size*2 {
 		return false

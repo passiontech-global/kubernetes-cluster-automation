@@ -202,3 +202,26 @@ func TestSignatureTeeLargeBodyConcurrent(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+func TestVerifierCachedSecret(t *testing.T) {
+	body := []byte(`{"zen":"Keep it simple."}`)
+	valid := sign("s3cret", body)
+	v := NewVerifier("s3cret")
+	if !v.HasValidSignatureFormat(valid) || v.HasValidSignatureFormat("bad") {
+		t.Fatal("Verifier.HasValidSignatureFormat mismatch")
+	}
+	if !v.Signature(body, valid) || v.Signature(body, sign("other", body)) {
+		t.Fatal("Verifier.Signature mismatch")
+	}
+	if ok, err := v.SignatureReader(bytes.NewReader(body), valid); err != nil || !ok {
+		t.Fatalf("Verifier.SignatureReader = (%v, %v), want (true, nil)", ok, err)
+	}
+	var dst bytes.Buffer
+	if ok, err := v.SignatureTee(bytes.NewReader(body), &dst, valid); err != nil || !ok || !bytes.Equal(dst.Bytes(), body) {
+		t.Fatalf("Verifier.SignatureTee = (%v, %v, %q), want (true, nil, %q)", ok, err, dst.String(), body)
+	}
+	empty := NewVerifier("")
+	if empty.HasValidSignatureFormat(valid) || empty.Signature(body, sign("", body)) {
+		t.Fatal("empty Verifier must fail closed")
+	}
+}

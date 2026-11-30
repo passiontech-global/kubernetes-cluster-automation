@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -337,13 +338,24 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 	// entries the new instance does not have. (Copied from c.index
 	// under c.mu by the caller before this fetch started, so no
 	// lock is needed here.)
+	// Lazily index the previous snapshot per (pipeline, varsQuery)
+	// only if an unchanged pipeline reuses cached resources or a
+	// per-pipeline config fetch fails. Full/forced refreshes with all
+	// listings succeeding pay zero map/slice allocation.
+	var prevOnce sync.Once
 	var prevByPipeline map[pipelineKey][]Resource
-	if len(prev) > 0 {
-		prevByPipeline = make(map[pipelineKey][]Resource)
-		for _, r := range prev {
-			k := pipelineKey{name: r.Pipeline, varsQuery: r.InstanceVarsQuery}
-			prevByPipeline[k] = append(prevByPipeline[k], r)
-		}
+	getPrevByPipeline := func() map[pipelineKey][]Resource {
+		prevOnce.Do(func() {
+			if len(prev) == 0 {
+				return
+			}
+			prevByPipeline = make(map[pipelineKey][]Resource)
+			for _, r := range prev {
+				k := pipelineKey{name: r.Pipeline, varsQuery: r.InstanceVarsQuery}
+				prevByPipeline[k] = append(prevByPipeline[k], r)
+			}
+		})
+		return prevByPipeline
 	}
 
 	results := make([][]Resource, len(pipelines))
@@ -369,7 +381,7 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 		if !forced && p.LastUpdated > 0 && !prevFetchedAt.IsZero() &&
 			p.LastUpdated < prevFetchedAt.Unix()-1 {
 			if prevTS, ok := prevUpdated[k]; ok && prevTS == p.LastUpdated {
-				results[i] = prevByPipeline[k]
+				results[i] = getPrevByPipeline()[k]
 				nextUpdated[i] = p.LastUpdated
 				continue
 			}
@@ -426,7 +438,7 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 						// re-instanced pipeline under different vars must
 						// not leak into the new instance's index.
 						carryKey := keys[i]
-						carried := prevByPipeline[carryKey]
+						carried := getPrevByPipeline()[carryKey]
 						results[i] = append(results[i], carried...)
 						failed[i] = true
 						if prevTS, ok := prevUpdated[carryKey]; ok {
@@ -616,37 +628,30 @@ type instanceVarPair struct {
 // recurse — every other value (including lists and nil) is a leaf.
 // An empty map contributes zero pairs.
 func flattenInstanceVars(vars map[string]any) []instanceVarPair {
-	var pairs []instanceVarPair
+	pairs := make([]instanceVarPair, 0, len(vars))
 	for k, v := range vars {
-		pairs = append(pairs, flattenInstanceVar(k, nil, v)...)
+		appendFlattenedVar(&pairs, instanceVarSegment(k), v)
 	}
 	return pairs
 }
 
-func flattenInstanceVar(path string, fields []string, value any) []instanceVarPair {
+func appendFlattenedVar(dst *[]instanceVarPair, prefix string, value any) {
 	if m, ok := value.(map[string]any); ok {
-		var out []instanceVarPair
 		for k, v := range m {
-			out = append(out, flattenInstanceVar(path, append(fields, k), v)...)
+			appendFlattenedVar(dst, prefix+"."+instanceVarSegment(k), v)
 		}
-		return out
+		return
 	}
-	var b strings.Builder
-	b.WriteString(instanceVarSegment(path))
-	for _, f := range fields {
-		b.WriteByte('.')
-		b.WriteString(instanceVarSegment(f))
-	}
-	return []instanceVarPair{{ref: b.String(), value: value}}
+	*dst = append(*dst, instanceVarPair{ref: prefix, value: value})
 }
 
-// instanceVarSegment quotes a path segment exactly like Concourse's
-// refSegmentString: segments containing a separator char (",.:/ ")
-// are wrapped in Go quoting so the ATC's dot-notation parser keeps
-// them as ONE field.
+// instanceVarSegment quotes a path segment like Concourse's
+// refSegmentString: empty segments or segments containing a separator
+// char (",.:/ \"\\") are wrapped in Go quoting so the ATC's dot-notation
+// parser keeps them as ONE unambiguous field.
 func instanceVarSegment(seg string) string {
-	if strings.ContainsAny(seg, ",.:/ \"\\") {
-		return fmt.Sprintf("%q", seg)
+	if seg == "" || strings.ContainsAny(seg, ",.:/ \"\\") {
+		return strconv.Quote(seg)
 	}
 	return seg
 }

@@ -326,28 +326,26 @@ func (a *atcAuth) mint(ctx context.Context) (string, time.Time, bool, error) {
 		req.Header.Set("Accept", "application/json")
 		// The fly CLI's client pair on the token endpoint.
 		req.SetBasicAuth("fly", "Zmx5")
-		resp, err := a.client.Do(req)
+		resp, err := a.client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 		if err != nil {
 			return "", time.Time{}, false, stripURLError(err)
 		}
-		body, truncated, err := httpx.ReadBounded(resp.Body, maxTokenBody)
-		httpx.DrainAndClose(resp.Body, maxDrainBytes)
-		_ = resp.Body.Close()
-		if err != nil {
-			return "", time.Time{}, false, err
-		}
-		if truncated {
-			return "", time.Time{}, false,
-				fmt.Errorf("token endpoint %s: response exceeds %d bytes", path, maxTokenBody)
-		}
 		if resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusMethodNotAllowed {
-			// This endpoint doesn't exist here — try the legacy path.
+			// Check 404/405 fallback BEFORE reading/enforcing maxTokenBody
+			// so a verbose proxy/ingress 404 page cannot block legacy fallback.
+			httpx.DrainAndClose(resp.Body, maxDrainBytes)
 			continue
 		}
 		if resp.StatusCode/100 != 2 {
+			httpx.DrainAndClose(resp.Body, maxDrainBytes)
 			return "", time.Time{}, false,
 				fmt.Errorf("token endpoint %s: status %d", path, resp.StatusCode)
+		}
+		body, err := httpx.ReadAllBounded(resp.Body, maxTokenBody)
+		httpx.DrainAndClose(resp.Body, maxDrainBytes)
+		if err != nil {
+			return "", time.Time{}, false, fmt.Errorf("token endpoint %s: %w", path, err)
 		}
 		var tr struct {
 			AccessToken string `json:"access_token"`

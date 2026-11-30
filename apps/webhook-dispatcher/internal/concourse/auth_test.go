@@ -819,3 +819,26 @@ func TestMintOversizedBodyRejected(t *testing.T) {
 		t.Fatalf("mint oversized body err = %v, want exceeds error", err)
 	}
 }
+
+func TestMint404WithOversizedBodyStillFallsBack(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sky/issuer/token" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(strings.Repeat("x", maxTokenBody+1024)))
+			return
+		}
+		if r.URL.Path == "/sky/token" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(strings.Repeat("y", maxTokenBody+1024)))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	tok, _, basic, err := mintAuth(srv).mint(t.Context())
+	if err != nil || !basic || tok != "" {
+		t.Fatalf("mint oversized 404/405 = (%q, basic=%v, err=%v), want (\"\", true, nil)", tok, basic, err)
+	}
+}

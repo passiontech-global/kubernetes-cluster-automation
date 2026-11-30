@@ -110,7 +110,8 @@ func cleanChildEnv(extra map[string]string) []string {
 		}
 		switch k {
 		case "GITHUB_WEBHOOK_SECRET", "CI_WEBHOOK_TOKEN", "LOCAL_USERS",
-			"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR":
+			"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
+			"PPROF_ADDR":
 			continue
 		}
 		env = append(env, kv)
@@ -125,6 +126,7 @@ type runningDispatcher struct {
 	cmd         *exec.Cmd
 	listenAddr  string
 	metricsAddr string
+	pprofAddr   string
 	logs        *syncBuffer
 	doneCh      chan struct{}
 	waitErr     error
@@ -135,6 +137,7 @@ func startDispatcher(t *testing.T, bin string, concourseURL string) *runningDisp
 	t.Helper()
 	listenAddr := reserveLoopbackAddr(t)
 	metricsAddr := reserveLoopbackAddr(t)
+	pprofAddr := reserveLoopbackAddr(t)
 	logs := &syncBuffer{}
 
 	cmdCtx, cancelCmd := context.WithCancel(context.Background())
@@ -147,6 +150,7 @@ func startDispatcher(t *testing.T, bin string, concourseURL string) *runningDisp
 		"CONCOURSE_TEAM":        "main",
 		"LISTEN_ADDR":           listenAddr,
 		"METRICS_ADDR":          metricsAddr,
+		"PPROF_ADDR":            pprofAddr,
 	})
 	cmd.Stdout = logs
 	cmd.Stderr = logs
@@ -161,6 +165,7 @@ func startDispatcher(t *testing.T, bin string, concourseURL string) *runningDisp
 		cmd:         cmd,
 		listenAddr:  listenAddr,
 		metricsAddr: metricsAddr,
+		pprofAddr:   pprofAddr,
 		logs:        logs,
 		doneCh:      doneCh,
 	}
@@ -458,18 +463,28 @@ func TestE2EDispatcher(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 		}
 
-		pprofResp, err := doGet(t.Context(), client, "http://"+rd.metricsAddr+"/debug/pprof/")
+		pprofResp, err := doGet(t.Context(), client, "http://"+rd.pprofAddr+"/debug/pprof/")
 		if err != nil {
-			t.Fatalf("GET metrics /debug/pprof/ failed: %v", err)
+			t.Fatalf("GET pprof /debug/pprof/ failed: %v", err)
 		}
 		_, _ = io.Copy(io.Discard, pprofResp.Body)
 		_ = pprofResp.Body.Close()
 		if pprofResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET metrics /debug/pprof/ = %d, want 200", pprofResp.StatusCode)
+			t.Fatalf("GET pprof /debug/pprof/ = %d, want 200", pprofResp.StatusCode)
 		}
 
 		// Verify isolation: /debug/pprof/ and /metrics MUST return 404 on LISTEN_ADDR,
-		// and /healthz, /readyz, POST /webhook MUST return 404 on METRICS_ADDR.
+		// /debug/pprof/ MUST return 404 on METRICS_ADDR, and /healthz, /readyz, POST /webhook
+		// MUST return 404 on METRICS_ADDR.
+		metPprofResp, err := doGet(t.Context(), client, "http://"+rd.metricsAddr+"/debug/pprof/")
+		if err != nil {
+			t.Fatalf("GET metrics /debug/pprof/ failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, metPprofResp.Body)
+		_ = metPprofResp.Body.Close()
+		if metPprofResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("metrics listener /debug/pprof/ status = %d, want 404", metPprofResp.StatusCode)
+		}
 		for _, isolated := range []string{"/debug/pprof/", "/metrics"} {
 			isoResp, err := doGet(t.Context(), client, "http://"+rd.listenAddr+isolated)
 			if err != nil {
