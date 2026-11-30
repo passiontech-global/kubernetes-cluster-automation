@@ -13,6 +13,8 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -203,4 +205,98 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 			t.Fatalf("ConntrackPodCIDRs = %v", cfg.ConntrackPodCIDRs)
 		}
 	})
+
+	t.Run("IPv6 canonicalization spares live pods, passes -f ipv6 on flush, and drops ResourceVersion=0 on Pods list", func(t *testing.T) {
+		e := fixture(t, nil)
+		e.n.cfg.ConntrackDeadPodUDPFlush = true
+		e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
+		cs := testutil.FakeKube(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+				Spec:       corev1.NodeSpec{PodCIDRs: []string{"fd00:10:244::/48"}},
+			},
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "live-v6", Namespace: "default"},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "fd00:10:244::10"},
+			},
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dead-v6", Namespace: "default"},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "fd00:10:244::20"},
+			},
+		)
+		var podListRVs []string
+		e.n.cfg.Client = &podListOptsClient{
+			Interface: cs,
+			onListPods: func(opts metav1.ListOptions) {
+				podListRVs = append(podListRVs, opts.ResourceVersion)
+			},
+		}
+
+		// nf_conntrack formats IPv6 addresses uncollapsed.
+		v6Row := func(origSrc, origDst, replySrc, replyDst string) string {
+			return fmt.Sprintf("ipv6     10 udp      17 115 src=%s dst=%s sport=45678 dport=53 src=%s dst=%s sport=53 dport=45678 [ASSURED] mark=0 zone=0 use=2\n",
+				origSrc, origDst, replySrc, replyDst)
+		}
+		table := v6Row("fd00:0010:0244:0000:0000:0000:0000:0005", "fd00:0096:0000:0000:0000:0000:0000:000a", "fd00:0010:0244:0000:0000:0000:0000:0010", "fd00:0010:0244:0000:0000:0000:0000:0005") + // live pod
+			v6Row("fd00:0010:0244:0000:0000:0000:0000:0005", "fd00:0096:0000:0000:0000:0000:0000:000a", "fd00:0010:0244:0000:0000:0000:0000:0020", "fd00:0010:0244:0000:0000:0000:0000:0005") + // dead pod
+			v6Row("fd00:0010:0244:0000:0000:0000:0000:0005", "fd00:0010:0244:0000:0000:0000:0000:0099", "fd00:10:244::99", "fd00:0010:0244:0000:0000:0000:0000:0005") // non-DNAT (same addr diff form)
+		testutil.WriteFile(t, e.n.cfg.ConntrackTableFile, table)
+
+		e.n.Cycle(context.Background())
+		e.n.Cycle(context.Background())
+
+		if !e.host.Ran("conntrack -D -f ipv6 -p udp --reply-src fd00:10:244::20") {
+			t.Fatalf("expected IPv6 -f ipv6 canonical flush for fd00:10:244::20, cmds=%v", e.host.Cmds())
+		}
+		if e.host.Ran("fd00:10:244::10") || e.host.Ran("fd00:0010:0244:0000:0000:0000:0000:0010") {
+			t.Fatalf("live IPv6 pod was flushed despite canonical match: %v", e.host.Cmds())
+		}
+		if e.host.Ran("fd00:10:244::99") {
+			t.Fatalf("non-DNAT IPv6 entry with mixed notation was flushed: %v", e.host.Cmds())
+		}
+		if len(podListRVs) != 2 {
+			t.Fatalf("expected 2 Pods().List calls, got %d", len(podListRVs))
+		}
+		for i, rv := range podListRVs {
+			if rv != "" {
+				t.Fatalf("Pods().List call %d used ResourceVersion=%q, want empty (quorum read)", i, rv)
+			}
+		}
+	})
+}
+
+type podListOptsClient struct {
+	kubernetes.Interface
+	onListPods func(metav1.ListOptions)
+}
+
+func (c *podListOptsClient) CoreV1() typedcorev1.CoreV1Interface {
+	return &podListOptsCoreV1{
+		CoreV1Interface: c.Interface.CoreV1(),
+		onListPods:      c.onListPods,
+	}
+}
+
+type podListOptsCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	onListPods func(metav1.ListOptions)
+}
+
+func (c *podListOptsCoreV1) Pods(ns string) typedcorev1.PodInterface {
+	return &podListOptsPods{
+		PodInterface: c.CoreV1Interface.Pods(ns),
+		onListPods:   c.onListPods,
+	}
+}
+
+type podListOptsPods struct {
+	typedcorev1.PodInterface
+	onListPods func(metav1.ListOptions)
+}
+
+func (p *podListOptsPods) List(ctx context.Context, opts metav1.ListOptions) (*corev1.PodList, error) {
+	if p.onListPods != nil {
+		p.onListPods(opts)
+	}
+	return p.PodInterface.List(ctx, opts)
 }

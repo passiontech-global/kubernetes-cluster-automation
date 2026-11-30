@@ -49,25 +49,28 @@ const pidFDCountFile = "pid-fd-pressure-count"
 func (r *Runner) kernelProcRatios() (pids, threads, filefd, pty float64,
 	pidsOK, threadsOK, fdOK, ptyOK, ok bool) {
 	seen := false
+	procCount, procOK := 0, false
 	if r.deps.ProcCount != nil {
-		if n, ok := r.deps.ProcCount(); ok {
-			if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
-				pids, pidsOK, seen = float64(n)/max, true, true
+		procCount, procOK = r.deps.ProcCount()
+	}
+	if !procOK {
+		procCount = 0
+		if d, err := os.Open(r.deps.ProcRoot); err == nil {
+			names, rerr := d.Readdirnames(-1)
+			_ = d.Close()
+			if rerr == nil {
+				for _, name := range names {
+					if procfs.IsDigits(name) {
+						procCount++
+					}
+				}
+				procOK = true
 			}
 		}
-	} else if d, err := os.Open(r.deps.ProcRoot); err == nil {
-		names, rerr := d.Readdirnames(-1)
-		_ = d.Close()
-		if rerr == nil {
-			tasks := 0
-			for _, name := range names {
-				if procfs.IsDigits(name) {
-					tasks++
-				}
-			}
-			if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
-				pids, pidsOK, seen = float64(tasks)/max, true, true
-			}
+	}
+	if procOK {
+		if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
+			pids, pidsOK, seen = float64(procCount)/max, true, true
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(r.deps.ProcRoot, "loadavg")); err == nil {

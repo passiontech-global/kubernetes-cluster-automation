@@ -389,4 +389,121 @@ func TestCtrIngestGCStalledActivePullUnwedge(t *testing.T) {
 			t.Fatalf("activeDir removed after recent growth: %v", err)
 		}
 	})
+
+	t.Run("reads ref file for RmIngest, skips RemoveAll when RmIngest fails on stalledBySize, respects updatedat, and breaks cleanly on cap/hold", func(t *testing.T) {
+		e := fixture(t)
+		e.DiskUsed = 0.10
+		e.H.Cfg.Ctr.MaxTaskClean = 1
+
+		// 1. Stalled dir named by hash with <dir>/ref file: RmIngest fails -> must NOT os.RemoveAll.
+		hashDir := filepath.Join(e.IngestDir, "0123456789abcdef")
+		wdepstest.WriteFile(t, filepath.Join(hashDir, "ref"), "layer-sha256:abc123\n")
+		wdepstest.WriteFile(t, filepath.Join(hashDir, "data"), "payload")
+
+		// 2. Active dir with recent updatedat mtime -> must NOT be flagged stalled even after 20m.
+		updatedDir := filepath.Join(e.IngestDir, "fedcba9876543210")
+		wdepstest.WriteFile(t, filepath.Join(updatedDir, "ref"), "layer-sha256:def456\n")
+		wdepstest.WriteFile(t, filepath.Join(updatedDir, "data"), "payload")
+		wdepstest.WriteFile(t, filepath.Join(updatedDir, "updatedat"), "")
+
+		// 3. Two more stalled dirs alphabetically after hashDir to test break + nextSizes preservation.
+		stalledA := filepath.Join(e.IngestDir, "z-stalled-a")
+		stalledB := filepath.Join(e.IngestDir, "z-stalled-b")
+		wdepstest.WriteFile(t, filepath.Join(stalledA, "ref"), "ref-z-a\n")
+		wdepstest.WriteFile(t, filepath.Join(stalledA, "data"), "a")
+		wdepstest.WriteFile(t, filepath.Join(stalledB, "ref"), "ref-z-b\n")
+		wdepstest.WriteFile(t, filepath.Join(stalledB, "data"), "b")
+
+		var rmRefs []string
+		failHashRef := true
+		e.H.Cfg.Seams.Ctr.Exec = func(_ context.Context, argv ...string) error {
+			if len(argv) >= 9 && argv[5] == "ingest" && argv[6] == "rm" {
+				ref := argv[len(argv)-1]
+				rmRefs = append(rmRefs, ref)
+				if failHashRef && ref == "layer-sha256:abc123" {
+					return errors.New("ingest locked")
+				}
+			}
+			return nil
+		}
+
+		// Cycle 1: seed sizes.
+		e.H.Cycle(context.Background())
+
+		// Advance 20m, touching updatedDir/updatedat at t=15m so it is only 5m old.
+		e.Now = e.Now.Add(15 * time.Minute)
+		touchAt := e.Now
+		if err := os.Chtimes(filepath.Join(updatedDir, "updatedat"), touchAt, touchAt); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(5 * time.Minute)
+
+		// Verify HoldLocalAction is called ONCE and breaks immediately.
+		holdCalls := 0
+		held := true
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				holdCalls++
+				if held {
+					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+				}
+				return map[string]string{}, nil
+			},
+		}
+		e.H.Cycle(context.Background())
+		if holdCalls != 1 {
+			t.Fatalf("HoldLocalAction GetAnnos calls = %d, want 1 (break on hold)", holdCalls)
+		}
+
+		// Clear hold and advance past Coord CacheTTL; RmIngest fails for hashDir (no RemoveAll!),
+		// succeeds for z-stalled-a (cap=1), and breaks cleanly on z-stalled-b with only one cap log.
+		held = false
+		e.Now = e.Now.Add(nodecoord.CacheTTL + time.Second)
+		e.H.Cycle(context.Background())
+
+		if _, err := os.Stat(hashDir); err != nil {
+			t.Fatalf("hashDir was directly os.RemoveAll'd despite RmIngest failure on stalledBySize: %v", err)
+		}
+		if _, err := os.Stat(updatedDir); err != nil {
+			t.Fatalf("updatedDir with recent updatedat was removed: %v", err)
+		}
+		if _, err := os.Stat(stalledA); !os.IsNotExist(err) {
+			t.Fatal("stalledA was not removed via <dir>/ref")
+		}
+		if _, err := os.Stat(stalledB); err != nil {
+			t.Fatalf("stalledB removed past MaxTaskClean=1: %v", err)
+		}
+		if !strings.Contains(strings.Join(rmRefs, ","), "layer-sha256:abc123") ||
+			!strings.Contains(strings.Join(rmRefs, ","), "ref-z-a") {
+			t.Fatalf("RmIngest did not receive <dir>/ref contents, got %v", rmRefs)
+		}
+		if strings.Contains(strings.Join(rmRefs, ","), "layer-sha256:def456") {
+			t.Fatalf("RmIngest called for updatedDir with fresh updatedat: %v", rmRefs)
+		}
+		if cnt := strings.Count(e.LogLines(t), "still pending cap=1"); cnt != 1 {
+			t.Fatalf("cap suspect lines = %d, want 1 (loop must break)", cnt)
+		}
+
+		// Verify z-stalled-b kept its unchangedSince across the break (wait past 15m cooldown -> unwedges immediately without re-seeding).
+		e.Now = e.Now.Add(16 * time.Minute)
+		if err := os.Chtimes(filepath.Join(updatedDir, "updatedat"), e.Now, e.Now); err != nil {
+			t.Fatal(err)
+		}
+		failHashRef = false
+		e.H.Cycle(context.Background())
+		if _, err := os.Stat(hashDir); !os.IsNotExist(err) {
+			t.Fatal("hashDir did not retry after preserving nextSizes")
+		}
+		if _, err := os.Stat(stalledB); err != nil {
+			t.Fatalf("stalledB should wait for cap=1 behind hashDir, got err=%v", err)
+		}
+
+		// RmIngest rejects invalid ref values from untrusted <dir>/ref files.
+		for _, bad := range []string{"", "-force", "foo\nbar"} {
+			if err := e.H.Cfg.Seams.Ctr.RmIngest(context.Background(), bad); err == nil {
+				t.Fatalf("RmIngest(%q) succeeded, want validation error", bad)
+			}
+		}
+	})
 }

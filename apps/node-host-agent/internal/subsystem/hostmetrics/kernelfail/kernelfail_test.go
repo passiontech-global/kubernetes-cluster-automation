@@ -199,6 +199,20 @@ func TestKernelProcRatios(t *testing.T) {
 	if threads != 2.0 {
 		t.Fatalf("threads ratio=%v want 2.0 (loadavg total 200 / threads-max 100)", threads)
 	}
+
+	// ProcCount returning (nonzero, false) must fall back to scanning ProcRoot.
+	f.r.deps.ProcCount = func() (int, bool) { return 99, false }
+	pids, _, _, _, pOK, _, _, _, ok = f.r.kernelProcRatios()
+	if !ok || !pOK || pids != 0.5 {
+		t.Fatalf("ProcCount false fallback: pids=%v pOK=%v ok=%v, want (0.5, true, true)", pids, pOK, ok)
+	}
+
+	// ProcCount returning (8, true) uses cached count without scanning ProcRoot.
+	f.r.deps.ProcCount = func() (int, bool) { return 8, true }
+	pids, _, _, _, pOK, _, _, _, ok = f.r.kernelProcRatios()
+	if !ok || !pOK || pids != 0.8 {
+		t.Fatalf("ProcCount true: pids=%v pOK=%v ok=%v, want (0.8, true, true)", pids, pOK, ok)
+	}
 }
 
 func TestPidFDPressureLatch(t *testing.T) {

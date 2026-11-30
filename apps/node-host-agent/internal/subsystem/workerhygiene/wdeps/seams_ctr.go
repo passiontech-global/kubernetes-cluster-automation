@@ -43,8 +43,12 @@ func (s *Ctr) RmImage(ctx context.Context, image string) error {
 }
 
 // RmIngest removes one stale ingest ref — `k0s ctr -n k8s.io
-// content ingest rm -- <ref>` over the Exec seam (A3).
+// content ingest rm -- <ref>` over the Exec seam (A3). Rejects empty,
+// leading-'-', or control-newline refs to block flag/arg injection.
 func (s *Ctr) RmIngest(ctx context.Context, ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
+		return errors.New("wdeps: invalid ingest ref for ctr content ingest rm")
+	}
 	return s.Exec(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", ref)
 }

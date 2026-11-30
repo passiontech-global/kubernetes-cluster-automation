@@ -589,6 +589,32 @@ func TestK8s135ReadinessWave9IPVSAndSerializeImagePulls(t *testing.T) {
 			}
 		})
 
+		t.Run("stale down kube-ipvs0 with empty ip_vs without config file does not false positive", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, filepath.Join(cfg.SysClassNet, "kube-ipvs0", "operstate"), "down\n")
+			testutil.WriteFile(t, cfg.IPVSFile,
+				"IP Virtual Server version 1.2.1 (size=4096)\n"+
+					"Prot LocalAddress:Port Scheduler Flags\n")
+			c := New(cfg)
+			if _, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); ok {
+				t.Fatal("stale down kube-ipvs0 with empty ip_vs falsely flagged")
+			}
+		})
+
+		t.Run("down kube-ipvs0 with active ip_vs services still flags IPVS", func(t *testing.T) {
+			cfg, _ := fixture(t)
+			cfg.applyDefaults()
+			testutil.WriteFile(t, filepath.Join(cfg.SysClassNet, "kube-ipvs0", "operstate"), "down\n")
+			testutil.WriteFile(t, cfg.IPVSFile,
+				"IP Virtual Server version 1.2.1 (size=4096)\n"+
+					"TCP  0A600001:01BB rr\n")
+			c := New(cfg)
+			if v, ok := k8s135DriftMetric(t, c, "kube-proxy-ipvs-deprecated", "kube-proxy-mode"); !ok || v != 1 {
+				t.Fatalf("down kube-ipvs0 with active ip_vs = (%v, %v), want (1, true)", v, ok)
+			}
+		})
+
 		t.Run("active ip_vs service table without config file", func(t *testing.T) {
 			cfg, _ := fixture(t)
 			cfg.applyDefaults()

@@ -19,6 +19,22 @@ func seedCPUFreq(t *testing.T, sysCPU, cpu string, curKHz, maxKHz uint64) {
 	testutil.WriteFile(t, filepath.Join(dir, "cpuinfo_max_freq"), fmt.Sprintf("%d\n", maxKHz))
 }
 
+func seedCPUFreqCapAndGov(t *testing.T, sysCPU, cpu string, curKHz, scalingMaxKHz, cpuinfoMaxKHz uint64, gov string) {
+	t.Helper()
+	seedCPUFreq(t, sysCPU, cpu, curKHz, cpuinfoMaxKHz)
+	dir := filepath.Join(sysCPU, cpu, "cpufreq")
+	testutil.WriteFile(t, filepath.Join(dir, "scaling_max_freq"), fmt.Sprintf("%d\n", scalingMaxKHz))
+	if gov != "" {
+		testutil.WriteFile(t, filepath.Join(dir, "scaling_governor"), gov+"\n")
+	}
+}
+
+func seedThermalProcStat(t *testing.T, procRoot string, busy, idle uint64) {
+	t.Helper()
+	testutil.WriteFile(t, filepath.Join(procRoot, "stat"),
+		fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0 0 0\n", busy, idle))
+}
+
 func seedThermalCount(t *testing.T, sysCPU, cpu, file string, count uint64) {
 	t.Helper()
 	p := filepath.Join(sysCPU, cpu, "thermal_throttle", file)
@@ -36,9 +52,9 @@ func TestThermalFreqPinningSustainedAndHysteresis(t *testing.T) {
 	f.deps.Clock.Set(func() time.Time { return now })
 	sysCPU := f.r.deps.SysCPUDir
 
-	// Pin both CPUs to 800 MHz / 3000 MHz = 0.267 (< 0.60).
-	seedCPUFreq(t, sysCPU, "cpu0", 800000, 3000000)
-	seedCPUFreq(t, sysCPU, "cpu1", 800000, 3000000)
+	// Pin both CPUs via scaling_max_freq to 800 MHz / 3000 MHz = 0.267 (< 0.60).
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 800000, 800000, 3000000, "schedutil")
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu1", 800000, 800000, 3000000, "schedutil")
 
 	// Tick 1 (t=0): starts timer, must not latch yet.
 	f.r.updateThermal()
@@ -64,19 +80,20 @@ func TestThermalFreqPinningSustainedAndHysteresis(t *testing.T) {
 		t.Fatalf("missing STATE-ENTER log:\n%s", log)
 	}
 
-	// Move into hysteresis band [0.60, 0.70): 1950 MHz / 3000 MHz = 0.65.
+	// Move scaling_max_freq into hysteresis band [0.60, 0.70): 1950 MHz / 3000 MHz = 0.65.
 	// Latch must remain held across multiple ticks.
-	seedCPUFreq(t, sysCPU, "cpu0", 1950000, 3000000)
-	seedCPUFreq(t, sysCPU, "cpu1", 1950000, 3000000)
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 800000, 1950000, 3000000, "schedutil")
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu1", 800000, 1950000, 3000000, "schedutil")
 	now = now.Add(1 * time.Minute)
 	f.r.updateThermal()
 	if !thermalLatchExists(f) {
 		t.Fatal("latch cleared inside hysteresis band [0.60, 0.70)")
 	}
 
-	// Recover >= 0.70 (2400 / 3000 = 0.80): 1st clean tick keeps latch, 2nd clears.
-	seedCPUFreq(t, sysCPU, "cpu0", 2400000, 3000000)
-	seedCPUFreq(t, sysCPU, "cpu1", 2400000, 3000000)
+	// Recover scaling_max_freq >= 0.70 (2400 / 3000 = 0.80) even while idle cur_freq stays 800 MHz:
+	// 1st clean tick keeps latch, 2nd clears.
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 800000, 2400000, 3000000, "schedutil")
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu1", 800000, 2400000, 3000000, "schedutil")
 	now = now.Add(30 * time.Second)
 	f.r.updateThermal()
 	if !thermalLatchExists(f) {
@@ -151,15 +168,15 @@ func TestThermalTransientSpikeResetsAndInconclusivePreservesLatch(t *testing.T) 
 	// Non-cpu dirs (cpufreq/cpuidle) must be ignored cleanly.
 	testutil.WriteFile(t, filepath.Join(sysCPU, "cpufreq", "scaling_cur_freq"), "100\n")
 
-	// Transient 3m freq drop -> recovers -> drops 3m again -> never latches.
-	seedCPUFreq(t, sysCPU, "cpu0", 900000, 3000000)
+	// Transient 3m freq drop under performance governor -> recovers -> drops 3m again -> never latches.
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 900000, 3000000, 3000000, "performance")
 	f.r.updateThermal()
 	now = now.Add(3 * time.Minute)
 	f.r.updateThermal()
-	seedCPUFreq(t, sysCPU, "cpu0", 2500000, 3000000)
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 2500000, 3000000, 3000000, "performance")
 	now = now.Add(30 * time.Second)
 	f.r.updateThermal()
-	seedCPUFreq(t, sysCPU, "cpu0", 900000, 3000000)
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 900000, 3000000, 3000000, "performance")
 	now = now.Add(3 * time.Minute)
 	f.r.updateThermal()
 	if thermalLatchExists(f) {
@@ -181,4 +198,94 @@ func TestThermalTransientSpikeResetsAndInconclusivePreservesLatch(t *testing.T) 
 	if !thermalLatchExists(f) {
 		t.Fatal("inconclusive missing sysfs cleared active latch")
 	}
+}
+
+func TestThermalIdleGovernorsDoNotFalsePositiveAndLoadOrPerfGatesDetectThrottling(t *testing.T) {
+	for _, gov := range []string{"powersave", "schedutil", "ondemand", ""} {
+		t.Run("idle node low scaling_cur_freq never latches under governor="+gov, func(t *testing.T) {
+			f := kfixture(t)
+			now := time.Unix(1760000000, 0)
+			f.deps.Clock.Set(func() time.Time { return now })
+			sysCPU := f.r.deps.SysCPUDir
+
+			if gov == "" {
+				// No scaling_governor, no scaling_max_freq, idle /proc/stat (10% busy).
+				seedCPUFreq(t, sysCPU, "cpu0", 800000, 3000000)
+				seedCPUFreq(t, sysCPU, "cpu1", 900000, 3000000)
+			} else {
+				seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 800000, 3000000, 3000000, gov)
+				seedCPUFreqCapAndGov(t, sysCPU, "cpu1", 900000, 3000000, 3000000, gov)
+			}
+			// Seed /proc/stat baseline, then advance with 10% busy (<25%).
+			seedThermalProcStat(t, f.deps.ProcRoot, 100, 900)
+			f.r.updateThermal()
+			now = now.Add(3 * time.Minute)
+			seedThermalProcStat(t, f.deps.ProcRoot, 200, 1800)
+			f.r.updateThermal()
+			now = now.Add(10 * time.Minute)
+			seedThermalProcStat(t, f.deps.ProcRoot, 300, 2700)
+			f.r.updateThermal()
+			if thermalLatchExists(f) {
+				t.Fatalf("idle node under governor=%q falsely latched CPUThermalThrottled", gov)
+			}
+		})
+	}
+
+	t.Run("busy /proc/stat (>25%) + low cur_freq under schedutil latches and clears when idle", func(t *testing.T) {
+		f := kfixture(t)
+		now := time.Unix(1760000000, 0)
+		f.deps.Clock.Set(func() time.Time { return now })
+		sysCPU := f.r.deps.SysCPUDir
+
+		seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 900000, 3000000, 3000000, "schedutil")
+		seedThermalProcStat(t, f.deps.ProcRoot, 100, 900)
+		f.r.updateThermal() // seeds /proc/stat baseline -> must not start throttle timer on baseline
+
+		// Tick 2: 60% busy (>25%) + low cur_freq starts sustain window.
+		now = now.Add(30 * time.Second)
+		seedThermalProcStat(t, f.deps.ProcRoot, 700, 1300) // delta busy=600, total=1000 -> 60%
+		f.r.updateThermal()
+		if thermalLatchExists(f) {
+			t.Fatal("latched on first busy tick")
+		}
+
+		// Tick 3 at +5m: still 60% busy + low cur_freq -> latches.
+		now = now.Add(5 * time.Minute)
+		seedThermalProcStat(t, f.deps.ProcRoot, 1300, 1700) // delta busy=600, total=1000 -> 60%
+		f.r.updateThermal()
+		if !thermalLatchExists(f) {
+			t.Fatal("expected latch when busy >25% and cur_freq < minRatio for >=5m")
+		}
+
+		// Workload stops (5% busy) while schedutil leaves cur_freq low: clears after 2 clean ticks.
+		now = now.Add(30 * time.Second)
+		seedThermalProcStat(t, f.deps.ProcRoot, 1350, 2650) // delta busy=50, total=1000 -> 5%
+		f.r.updateThermal()
+		if !thermalLatchExists(f) {
+			t.Fatal("cleared on single idle tick")
+		}
+		now = now.Add(30 * time.Second)
+		seedThermalProcStat(t, f.deps.ProcRoot, 1400, 3600)
+		f.r.updateThermal()
+		if thermalLatchExists(f) {
+			t.Fatal("latch remained after CPU returned idle for 2 ticks")
+		}
+	})
+
+	t.Run("performance governor + low cur_freq latches even when CPU is idle", func(t *testing.T) {
+		f := kfixture(t)
+		now := time.Unix(1760000000, 0)
+		f.deps.Clock.Set(func() time.Time { return now })
+		sysCPU := f.r.deps.SysCPUDir
+
+		seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 900000, 3000000, 3000000, "performance")
+		seedThermalProcStat(t, f.deps.ProcRoot, 100, 9900)
+		f.r.updateThermal()
+		now = now.Add(5 * time.Minute)
+		seedThermalProcStat(t, f.deps.ProcRoot, 110, 19890)
+		f.r.updateThermal()
+		if !thermalLatchExists(f) {
+			t.Fatal("expected latch when scaling_governor==performance and cur_freq < minRatio")
+		}
+	})
 }

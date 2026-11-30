@@ -313,9 +313,11 @@ func (c *Collector) auditKubeProxyIPVS(add func(reason, key string)) {
 		return
 	}
 	if c.cfg.SysClassNet != "" {
-		if _, err := os.Stat(filepath.Join(c.cfg.SysClassNet, "kube-ipvs0")); err == nil {
-			add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
-			return
+		if data, err := os.ReadFile(filepath.Join(c.cfg.SysClassNet, "kube-ipvs0", "operstate")); err == nil {
+			if state := strings.ToLower(strings.TrimSpace(string(data))); state != "" && state != "down" {
+				add("kube-proxy-ipvs-deprecated", "kube-proxy-mode")
+				return
+			}
 		}
 	}
 	if hasActiveIPVSServices(c.cfg.IPVSFile) {

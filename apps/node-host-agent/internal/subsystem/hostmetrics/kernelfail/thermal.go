@@ -1,13 +1,17 @@
 // thermal.go — Wave-9 #16A: CPU thermal throttling and frequency-pinning guard.
 //
 // Monitors /sys/devices/system/cpu/cpu*/thermal_throttle/*_throttle_count
-// deltas and cpufreq scaling_cur_freq / cpuinfo_max_freq ratios. When either
-// thermal throttle events increment or average CPU frequency stays pinned
-// below CPUThermalFreqMinRatio (default 0.60) for >= CPUThermalThrottleWindow
+// deltas, cpufreq scaling_max_freq / cpuinfo_max_freq capping, and
+// scaling_cur_freq / cpuinfo_max_freq under active load (/proc/stat busy >25%
+// or scaling_governor == "performance"). Idle CPUs under powersave/schedutil/
+// ondemand governors naturally drop scaling_cur_freq and must never trigger
+// CPUThermalThrottled on raw scaling_cur_freq alone. When either thermal
+// throttle events increment, scaling_max_freq is capped below
+// CPUThermalFreqMinRatio (default 0.60), or non-idle/performance CPU
+// frequency stays below CPUThermalFreqMinRatio for >= CPUThermalThrottleWindow
 // (default 5m) across >= 2 samples, sets state-cpu-thermal-throttled
 // (CPUThermalThrottled NodeCondition). Clears with hysteresis once throttle
-// deltas stop AND (cpufreq absent or avg ratio >= minRatio+0.10) for 2
-// consecutive ticks.
+// deltas stop AND capping/active low-freq clear for 2 consecutive ticks.
 package kernelfail
 
 import (
@@ -24,15 +28,16 @@ import (
 )
 
 const (
-	// DefaultCPUThermalFreqMinRatio is the scaling_cur_freq/cpuinfo_max_freq
-	// floor below which the node is considered frequency-pinned.
+	// DefaultCPUThermalFreqMinRatio is the frequency ratio floor below which
+	// a capped or non-idle/performance CPU is considered throttled.
 	DefaultCPUThermalFreqMinRatio = 0.60
 	// DefaultCPUThermalThrottleWindow is the minimum sustained duration of
 	// thermal throttling or frequency pinning before latching.
 	DefaultCPUThermalThrottleWindow = 5 * time.Minute
 
-	thermalHysteresisBand = 0.10
-	thermalClearTicks     = 2
+	thermalCPUBusyThreshold = 0.25
+	thermalHysteresisBand   = 0.10
+	thermalClearTicks       = 2
 )
 
 // ThermalSnapshot is the read-only CPU thermal/frequency census exposed to
@@ -43,6 +48,10 @@ type ThermalSnapshot struct {
 	FreqReadable     bool
 	AvgFreqRatio     float64
 	MinFreqRatio     float64
+	MaxFreqReadable  bool
+	AvgMaxFreqRatio  float64
+	GovernorReadable bool
+	PerfGovernor     bool
 	ThrottleReadable bool
 	ThrottleTotal    uint64
 	ThrottleDelta    uint64
@@ -52,6 +61,9 @@ type thermalState struct {
 	mu             sync.Mutex
 	latest         ThermalSnapshot
 	prevCounts     map[string]uint64
+	prevStatIdle   uint64
+	prevStatTotal  uint64
+	prevStatOK     bool
 	throttledSince time.Time
 	throttledTicks int
 	cleanTicks     int
@@ -74,8 +86,9 @@ func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) 
 		return snap, nil
 	}
 	counts := map[string]uint64{}
-	var freqSum float64
-	var freqCount int
+	var freqSum, maxFreqSum float64
+	var freqCount, maxFreqCount int
+	var govCount, perfGovCount int
 	minRatio := 0.0
 
 	for _, e := range ents {
@@ -109,9 +122,11 @@ func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) 
 			}
 		}
 
-		// 2. cpufreq/scaling_cur_freq & cpufreq/cpuinfo_max_freq
-		cur, curOK := readUintSysfsFile(filepath.Join(cpuDir, "cpufreq", "scaling_cur_freq"))
-		maxF, maxOK := readUintSysfsFile(filepath.Join(cpuDir, "cpufreq", "cpuinfo_max_freq"))
+		// 2. cpufreq/scaling_cur_freq, scaling_max_freq, cpuinfo_max_freq, scaling_governor
+		cpufreqDir := filepath.Join(cpuDir, "cpufreq")
+		cur, curOK := readUintSysfsFile(filepath.Join(cpufreqDir, "scaling_cur_freq"))
+		scalingMax, scalingMaxOK := readUintSysfsFile(filepath.Join(cpufreqDir, "scaling_max_freq"))
+		maxF, maxOK := readUintSysfsFile(filepath.Join(cpufreqDir, "cpuinfo_max_freq"))
 		if curOK && maxOK && maxF > 0 {
 			ratio := float64(cur) / float64(maxF)
 			if !snap.FreqReadable || ratio < minRatio {
@@ -121,14 +136,87 @@ func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) 
 			freqSum += ratio
 			freqCount++
 		}
+		if scalingMaxOK && maxOK && maxF > 0 {
+			snap.MaxFreqReadable = true
+			maxFreqSum += float64(scalingMax) / float64(maxF)
+			maxFreqCount++
+		}
+		if govData, gerr := os.ReadFile(filepath.Join(cpufreqDir, "scaling_governor")); gerr == nil {
+			if gov := strings.TrimSpace(string(govData)); gov != "" {
+				govCount++
+				if gov == "performance" {
+					perfGovCount++
+				}
+			}
+		}
 	}
 
 	if snap.FreqReadable && freqCount > 0 {
 		snap.AvgFreqRatio = freqSum / float64(freqCount)
 		snap.MinFreqRatio = minRatio
 	}
-	snap.Sampled = snap.ThrottleReadable || snap.FreqReadable
+	if snap.MaxFreqReadable && maxFreqCount > 0 {
+		snap.AvgMaxFreqRatio = maxFreqSum / float64(maxFreqCount)
+	}
+	if govCount > 0 {
+		snap.GovernorReadable = true
+		snap.PerfGovernor = perfGovCount == govCount
+	}
+	snap.Sampled = snap.ThrottleReadable || snap.FreqReadable || snap.MaxFreqReadable
 	return snap, counts
+}
+
+// procStatCPUBusy reads the aggregate "cpu " line of /proc/stat and returns
+// (idle+iowait, total, ok). Uses the same 8-column contract as procStatCPUSums
+// so guest/guest_nice subsets never inflate total.
+func procStatCPUBusy(path string) (idle, total uint64, ok bool) {
+	if path == "" {
+		return 0, 0, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 || f[0] != "cpu" {
+			continue
+		}
+		var rowIdle, rowTotal uint64
+		for i := 0; i < cpuTotalThru && i < len(f)-1; i++ {
+			v, perr := strconv.ParseUint(f[i+1], 10, 64)
+			if perr != nil {
+				return 0, 0, false
+			}
+			rowTotal += v
+			if i == 3 || i == 4 { // idle + iowait
+				rowIdle += v
+			}
+		}
+		return rowIdle, rowTotal, rowTotal > 0
+	}
+	return 0, 0, false
+}
+
+func (s *thermalState) busyRatioLocked(procRoot string) (float64, bool) {
+	if procRoot == "" {
+		return 0, false
+	}
+	idle, total, ok := procStatCPUBusy(filepath.Join(procRoot, "stat"))
+	if !ok {
+		return 0, false
+	}
+	if !s.prevStatOK || total <= s.prevStatTotal || idle < s.prevStatIdle {
+		s.prevStatIdle, s.prevStatTotal, s.prevStatOK = idle, total, true
+		return 0, false
+	}
+	dTotal := total - s.prevStatTotal
+	dIdle := idle - s.prevStatIdle
+	s.prevStatIdle, s.prevStatTotal = idle, total
+	if dIdle > dTotal {
+		dIdle = dTotal
+	}
+	return float64(dTotal-dIdle) / float64(dTotal), true
 }
 
 func readUintSysfsFile(path string) (uint64, bool) {
@@ -169,9 +257,10 @@ func (r *Runner) updateThermal() {
 	}
 	snap.ThrottleDelta = throttleDelta
 	r.thermal.latest = snap
+	busyRatio, busyOK := r.thermal.busyRatioLocked(r.deps.ProcRoot)
 	r.thermal.mu.Unlock()
 
-	if !snap.ThrottleReadable && !snap.FreqReadable {
+	if !snap.ThrottleReadable && !snap.FreqReadable && !snap.MaxFreqReadable {
 		// Inconclusive (missing sysfs cpu dirs): preserve state and any held latch.
 		return
 	}
@@ -189,8 +278,14 @@ func (r *Runner) updateThermal() {
 		sustain = DefaultCPUThermalThrottleWindow
 	}
 
-	throttledNow := throttleDelta > 0 || (snap.FreqReadable && snap.AvgFreqRatio < minRatio)
-	recoveredNow := throttleDelta == 0 && (!snap.FreqReadable || snap.AvgFreqRatio >= clearRatio)
+	cpuBusy := busyOK && busyRatio > thermalCPUBusyThreshold
+	capThrottled := snap.MaxFreqReadable && snap.AvgMaxFreqRatio < minRatio
+	curThrottled := snap.FreqReadable && snap.AvgFreqRatio < minRatio && (cpuBusy || snap.PerfGovernor)
+	throttledNow := throttleDelta > 0 || capThrottled || curThrottled
+
+	capClear := !snap.MaxFreqReadable || snap.AvgMaxFreqRatio >= clearRatio
+	curClear := !snap.FreqReadable || (!cpuBusy && !snap.PerfGovernor) || snap.AvgFreqRatio >= clearRatio
+	recoveredNow := throttleDelta == 0 && capClear && curClear
 
 	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchCPUThermalThrottled
 	latchPath := r.statePath(latchName)
@@ -206,6 +301,9 @@ func (r *Runner) updateThermal() {
 			ev := fmt.Sprintf("throttle_delta=%d", throttleDelta)
 			if snap.FreqReadable {
 				ev += fmt.Sprintf(" avg_freq_ratio=%.3f min_freq_ratio=%.3f", snap.AvgFreqRatio, snap.MinFreqRatio)
+			}
+			if snap.MaxFreqReadable {
+				ev += fmt.Sprintf(" avg_max_freq_ratio=%.3f", snap.AvgMaxFreqRatio)
 			}
 			r.ensureStateLatch(latchPath, latchName, ev)
 		} else {

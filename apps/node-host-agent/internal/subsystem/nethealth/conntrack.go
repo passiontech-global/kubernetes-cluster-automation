@@ -388,8 +388,11 @@ func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 		if !n.state.RateTrySpend(budgetKey, conntrackFlushCooldown) {
 			continue
 		}
-		out, err := n.cfg.runHostCmd(ctx,
-			[]string{"conntrack", "-D", "-p", "udp", "--reply-src", ip})
+		args := []string{"conntrack", "-D", "-p", "udp", "--reply-src", ip}
+		if addr, perr := netip.ParseAddr(ip); perr == nil && addr.Is6() {
+			args = []string{"conntrack", "-D", "-f", "ipv6", "-p", "udp", "--reply-src", ip}
+		}
+		out, err := n.cfg.runHostCmd(ctx, args)
 		if err != nil {
 			n.state.AppendLog(fmt.Sprintf("conntrack dead-pod udp flush %s skipped: %v (%s)",
 				ip, err, trimRunErr(out)))
@@ -457,14 +460,27 @@ func parseUDPConntrackDNATLine(line string) (string, bool) {
 			break
 		}
 	}
-	if origDst == "" || replySrc == "" || replySrc == origDst {
+	if origDst == "" || replySrc == "" {
 		return "", false
 	}
-	return replySrc, true
+	origAddr, errO := netip.ParseAddr(origDst)
+	replyAddr, errR := netip.ParseAddr(replySrc)
+	if errO != nil || errR != nil || replyAddr == origAddr {
+		return "", false
+	}
+	return replyAddr.String(), true
+}
+
+func canonicalIP(raw string) (string, netip.Addr, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return "", netip.Addr{}, false
+	}
+	return addr.String(), addr, true
 }
 
 func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[string]bool) (map[string]bool, bool) {
-	podList, err := n.cfg.Client.CoreV1().Pods("").List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	podList, err := n.cfg.Client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, false
 	}
@@ -492,9 +508,9 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 	for i := range podList.Items {
 		p := &podList.Items[i]
 		isTerminal := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
-		recordPodIP := func(ip string) {
-			ip = strings.TrimSpace(ip)
-			if ip == "" {
+		recordPodIP := func(raw string) {
+			ip, _, ok := canonicalIP(raw)
+			if !ok {
 				return
 			}
 			if !p.Spec.HostNetwork {
@@ -515,9 +531,9 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 	liveEndpointIPs := make(map[string]bool)
 	for i := range sliceList.Items {
 		for _, ep := range sliceList.Items[i].Endpoints {
-			for _, addr := range ep.Addresses {
-				if addr = strings.TrimSpace(addr); addr != "" {
-					liveEndpointIPs[addr] = true
+			for _, raw := range ep.Addresses {
+				if ip, _, ok := canonicalIP(raw); ok {
+					liveEndpointIPs[ip] = true
 				}
 			}
 		}
@@ -528,8 +544,8 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 	for i := range nodeList.Items {
 		nd := &nodeList.Items[i]
 		for _, a := range nd.Status.Addresses {
-			if addr := strings.TrimSpace(a.Address); addr != "" {
-				nodeIPs[addr] = true
+			if ip, _, ok := canonicalIP(a.Address); ok {
+				nodeIPs[ip] = true
 			}
 		}
 		if pfx, perr := netip.ParsePrefix(strings.TrimSpace(nd.Spec.PodCIDR)); perr == nil {
@@ -561,9 +577,9 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 	}
 
 	dead := make(map[string]bool)
-	for ip := range candidates {
-		addr, perr := netip.ParseAddr(ip)
-		if perr != nil || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+	for raw := range candidates {
+		ip, addr, ok := canonicalIP(raw)
+		if !ok || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
 			continue
 		}
 		if livePodIPs[ip] || liveEndpointIPs[ip] || nodeIPs[ip] {

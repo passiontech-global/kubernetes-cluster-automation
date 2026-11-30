@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -85,31 +86,59 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.lastScan = now
 	}
 
-	nextSizes := make(map[string]ingestProgress, len(entries))
-	n := 0
-	stalledCleaned := false
-	stalledCooldownOK := c.d.State.RateOK(stalledIngestBudget, stalledIngestCooldown)
+	type ingestCandidate struct {
+		dirName string
+		path    string
+		modTime time.Time
+		size    int64
+		prog    ingestProgress
+	}
 
+	nextSizes := make(map[string]ingestProgress, len(entries))
+	candidates := make([]ingestCandidate, 0, len(entries))
 	for _, ent := range entries {
 		if !ent.IsDir() {
 			continue
 		}
-		ref := ent.Name()
-		d := filepath.Join(c.d.Cfg.Ctr.IngestDir, ref)
+		dirName := ent.Name()
+		d := filepath.Join(c.d.Cfg.Ctr.IngestDir, dirName)
 		size := ingestDirBytes(d)
-		prog, seen := c.ingestSizes[ref]
+		prog, seen := c.ingestSizes[dirName]
 		if !seen || prog.size != size {
 			prog = ingestProgress{size: size, unchangedSince: now}
 		}
-		nextSizes[ref] = prog
-
 		fi, err := ent.Info()
 		if err != nil {
+			nextSizes[dirName] = prog
 			continue
 		}
-		age := now.Sub(fi.ModTime())
+		modTime := fi.ModTime()
+		if ufi, uerr := os.Stat(filepath.Join(d, "updatedat")); uerr == nil {
+			if ufi.ModTime().After(modTime) {
+				modTime = ufi.ModTime()
+			}
+			if ufi.ModTime().After(prog.unchangedSince) {
+				prog.unchangedSince = ufi.ModTime()
+			}
+		}
+		nextSizes[dirName] = prog
+		candidates = append(candidates, ingestCandidate{
+			dirName: dirName,
+			path:    d,
+			modTime: modTime,
+			size:    size,
+			prog:    prog,
+		})
+	}
+
+	n := 0
+	stalledCleaned := false
+	stalledCooldownOK := c.d.State.RateOK(stalledIngestBudget, stalledIngestCooldown)
+
+	for _, cand := range candidates {
+		age := now.Sub(cand.modTime)
 		staleByAge := (diskHigh || due) && age >= c.d.Cfg.Ctr.IngestMaxAge
-		stalledBySize := !staleByAge && now.Sub(prog.unchangedSince) >= stalledIngestTimeout
+		stalledBySize := !staleByAge && now.Sub(cand.prog.unchangedSince) >= stalledIngestTimeout
 		if !staleByAge && !stalledBySize {
 			continue
 		}
@@ -119,38 +148,45 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if n >= c.d.Cfg.Ctr.MaxTaskClean {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: ctr-ingest-gc still pending cap=%d", c.d.Cfg.Ctr.MaxTaskClean))
-			continue
+			break
 		}
 		if c.d.HoldLocalAction(ctx) {
 			c.d.State.SuspectLog("ctr-ingest-gc-hold",
 				"suspect: ctr-ingest-gc held — cluster maintenance in progress",
 				time.Hour)
-			continue
+			break
 		}
-		if rerr := c.d.Cfg.Seams.Ctr.RmIngest(ctx, ref); rerr != nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: ctr content ingest rm %s failed: %v — removing dir directly", ref, rerr))
-		}
-		if _, serr := os.Stat(d); serr == nil {
-			if rerr := os.RemoveAll(d); rerr != nil {
+		ingestRef := readIngestRef(cand.path, cand.dirName)
+		if rerr := c.d.Cfg.Seams.Ctr.RmIngest(ctx, ingestRef); rerr != nil {
+			if !staleByAge {
 				c.d.State.AppendLog(fmt.Sprintf(
-					"suspect: rm orphan ingest dir %s failed: %v", d, rerr))
+					"suspect: ctr content ingest rm %s (dir=%s) failed: %v — skipping direct remove for stalled ingest",
+					ingestRef, cand.dirName, rerr))
+				continue
+			}
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: ctr content ingest rm %s failed: %v — removing dir directly", ingestRef, rerr))
+		}
+		if _, serr := os.Stat(cand.path); serr == nil {
+			if rerr := os.RemoveAll(cand.path); rerr != nil {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: rm orphan ingest dir %s failed: %v", cand.path, rerr))
 				continue
 			}
 		}
-		delete(nextSizes, ref)
+		delete(nextSizes, cand.dirName)
 		n++
 		c.d.CtrIngestsCleaned.Inc()
 		if stalledBySize {
 			stalledCleaned = true
 			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: ctr-ingest-gc unwedged stalled ingest %s (size=%d unchanged=%.0fm)",
-				ref, size, now.Sub(prog.unchangedSince).Minutes()))
+				"ACTION: ctr-ingest-gc unwedged stalled ingest %s (dir=%s size=%d unchanged=%.0fm)",
+				ingestRef, cand.dirName, cand.size, now.Sub(cand.prog.unchangedSince).Minutes()))
 			c.d.Actions.WithLabelValues(wdeps.CheckIngestGC, "ingest_stalled_rm").Inc()
 		} else {
 			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: ctr-ingest-gc removed stale ingest %s (age=%.1fh disk_high=%v)",
-				ref, age.Hours(), diskHigh))
+				"ACTION: ctr-ingest-gc removed stale ingest %s (dir=%s age=%.1fh disk_high=%v)",
+				ingestRef, cand.dirName, age.Hours(), diskHigh))
 			c.d.Actions.WithLabelValues(wdeps.CheckIngestGC, "ingest_rm").Inc()
 		}
 	}
@@ -159,6 +195,17 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.State.RateTrySpend(stalledIngestBudget, stalledIngestCooldown)
 	}
 	c.d.CycleResult(wdeps.CheckIngestGC, "ok")
+}
+
+func readIngestRef(dir, fallback string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "ref"))
+	if err != nil {
+		return fallback
+	}
+	if ref := strings.TrimSpace(string(b)); ref != "" {
+		return ref
+	}
+	return fallback
 }
 
 func ingestDirBytes(dir string) int64 {

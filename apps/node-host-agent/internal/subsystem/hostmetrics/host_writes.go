@@ -53,16 +53,22 @@ func (c *Collector) attemptHostWrite(path string, content string) bool {
 }
 
 func (c *Collector) attemptHostWriteCooldown(path, content string, cooldown time.Duration) bool {
+	return c.attemptHostWriteFn(path, cooldown, func() error {
+		return os.WriteFile(path, []byte(content), 0o644)
+	})
+}
+
+func (c *Collector) attemptHostWriteFn(key string, cooldown time.Duration, writeFn func() error) bool {
 	now := c.cfg.Clock.Now()
-	if c.wr.tried.CooledDown(path, cooldown, now) {
+	if c.wr.tried.CooledDown(key, cooldown, now) {
 		return false
 	}
 	// Stamp BEFORE the write — unlike heal's successful-action-only
 	// rule, this cooldown covers failures too (see writeState).
-	c.wr.tried.Stamp(path, now)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	c.wr.tried.Stamp(key, now)
+	if err := writeFn(); err != nil {
 		logger().Warn("hostmetrics: host write failed",
-			"path", path, "error", err)
+			"path", key, "error", err)
 		return false
 	}
 	return true
@@ -89,12 +95,22 @@ func (c *Collector) holdLocalAction(ctx context.Context) bool {
 // maybeProactiveCompactMemory triggers /proc/sys/vm/compact_memory=1 when
 // /proc/buddyinfo reports a Normal zone with 0 free blocks at order >= 4
 // while MemAvailable > 15%, proactively defragmenting memory before
-// KernelPageAllocFailure fires. Respects HoldLocalAction and a 15m cooldown.
+// KernelPageAllocFailure fires. Checks NeedsProactiveCompaction and cooldown
+// BEFORE HoldLocalAction so healthy/cooled-down nodes never hit the apiserver;
+// writes via PID-1 runHostCmd (NSAll) in pod mode (HostRoot != "/") and
+// falls back to os.WriteFile in standalone/tests.
 func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
 	if !c.cfg.ProactiveMemoryCompact {
 		return
 	}
 	if _, err := os.Stat(c.cfg.CompactMemoryFile); err != nil {
+		return
+	}
+	needed, detail := kernelfail.NeedsProactiveCompaction(c.cfg.BuddyinfoFile, c.cfg.MeminfoFile)
+	if !needed {
+		return
+	}
+	if c.wr.tried.CooledDown(c.cfg.CompactMemoryFile, proactiveCompactCooldown, c.cfg.Clock.Now()) {
 		return
 	}
 	if c.holdLocalAction(ctx) {
@@ -103,11 +119,18 @@ func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
 			time.Hour)
 		return
 	}
-	needed, detail := kernelfail.NeedsProactiveCompaction(c.cfg.BuddyinfoFile, c.cfg.MeminfoFile)
-	if !needed {
-		return
+	writeFn := func() error {
+		if c.cfg.HostRoot != "/" && c.cfg.runHostCmd != nil {
+			out, err := c.cfg.runHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"",
+				"sh", "1", "/proc/sys/vm/compact_memory")
+			if err != nil && strings.TrimSpace(out) != "" {
+				return fmt.Errorf("%w (%s)", err, strings.TrimSpace(out))
+			}
+			return err
+		}
+		return os.WriteFile(c.cfg.CompactMemoryFile, []byte("1"), 0o644)
 	}
-	if c.attemptHostWriteCooldown(c.cfg.CompactMemoryFile, "1", proactiveCompactCooldown) {
+	if c.attemptHostWriteFn(c.cfg.CompactMemoryFile, proactiveCompactCooldown, writeFn) {
 		msg := fmt.Sprintf("%sproactive-memory-compact triggered vm.compact_memory=1 (%s)",
 			latchdefs.ActionPrefix, detail)
 		c.state.AppendLog(msg)
