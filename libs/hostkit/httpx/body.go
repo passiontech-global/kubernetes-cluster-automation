@@ -4,9 +4,14 @@
 package httpx
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"math"
 )
+
+// ErrBodyTooLarge is returned by ReadAllBounded when a stream exceeds maxBytes.
+var ErrBodyTooLarge = errors.New("body exceeds max size")
 
 // DrainAndClose reads and discards up to maxBytes from rc before
 // closing it so HTTP keep-alive connections can be reused without
@@ -42,4 +47,21 @@ func ReadBounded(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 		return data[:maxBytes], true, err
 	}
 	return data, false, err
+}
+
+// ReadAllBounded reads up to maxBytes from r and returns an error wrapping
+// ErrBodyTooLarge if the stream exceeds maxBytes. Nil-safe: a nil reader
+// returns (nil, nil); negative maxBytes is treated as 0.
+func ReadAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	data, truncated, err := ReadBounded(r, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("httpx: %w (%d bytes)", ErrBodyTooLarge, maxBytes)
+	}
+	return data, nil
 }

@@ -110,6 +110,25 @@ func TestLivenessFloorExemptAndNilSafe(t *testing.T) {
 	if nilLive.Register("x", time.Second) != nil || nilLive.Check() != nil || nilLive.IsExempt() || nilLive.Beats() != nil {
 		t.Fatal("nil Liveness methods misbehaved")
 	}
+
+	// Unowned Beat behaves consistently across Beat/Age/Liveness.Beat.
+	unowned := &Beat{name: "orphan"}
+	unowned.Beat()
+	l.Beat(unowned)
+	if unowned.lastBeat.Load() != 0 || unowned.Age() != 0 {
+		t.Fatalf("unowned Beat mutated lastBeat=%d age=%v, want 0/0", unowned.lastBeat.Load(), unowned.Age())
+	}
+
+	// Unregister zeroes the trailing slot in the backing slice.
+	b2 := l.Register("extra", time.Minute)
+	l.Unregister(b)
+	l.Unregister(b2)
+	backing := l.loops[:cap(l.loops)]
+	for i, slot := range backing {
+		if slot != nil {
+			t.Fatalf("backing slot %d still retains %v after Unregister", i, slot)
+		}
+	}
 }
 
 func TestLivenessConcurrentRace(t *testing.T) {

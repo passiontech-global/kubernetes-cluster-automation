@@ -187,22 +187,18 @@ func (l *Liveness) Unregister(b *Beat) {
 	l.mu.Lock()
 	for i, existing := range l.loops {
 		if existing == b {
-			l.loops = append(l.loops[:i], l.loops[i+1:]...)
+			copy(l.loops[i:], l.loops[i+1:])
+			l.loops[len(l.loops)-1] = nil
+			l.loops = l.loops[:len(l.loops)-1]
 			break
 		}
 	}
 	l.mu.Unlock()
 }
 
-// Beat records monotonic progress for b. Nil-safe.
+// Beat records monotonic progress for b. Nil-safe (and a no-op on
+// unowned Beats, matching b.Beat and b.Age).
 func (l *Liveness) Beat(b *Beat) {
-	if b == nil {
-		return
-	}
-	if b.owner == nil && l != nil {
-		b.lastBeat.Store(int64(l.monoNow()))
-		return
-	}
 	b.Beat()
 }
 

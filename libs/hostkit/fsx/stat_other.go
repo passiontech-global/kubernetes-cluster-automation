@@ -6,7 +6,12 @@
 // instead of returning a bogus fingerprint.
 package fsx
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+)
 
 // isBindMountRenameErr is always false off unix — the EBUSY/EXDEV
 // fallback exists for Linux bind mounts only.
@@ -22,6 +27,36 @@ type fileIdentity struct {
 }
 
 func statFileIdentity(string) (fileIdentity, bool) { return fileIdentity{}, false }
+
+func openDirectWrite(path string) (*os.File, bool, error) {
+	const attempts = 3
+	for range attempts {
+		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if rerr := os.Remove(path); rerr != nil {
+				return nil, false, rerr
+			}
+		}
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, true, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, false, err
+		}
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err == nil {
+			return f, false, nil
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		return nil, false, err
+	}
+	return nil, false, fmt.Errorf("open direct write %s: concurrent target churn", path)
+}
 
 // FileStatKey has no syscall.Stat_t to fingerprint on this
 // platform; failing loudly beats a key that cannot detect change.

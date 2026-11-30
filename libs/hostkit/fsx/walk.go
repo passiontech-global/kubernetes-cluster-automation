@@ -24,9 +24,6 @@ func WalkBytesBounded(root string, budget *int, maxEntries int) (bytes int64, tr
 	}
 	entries := 0
 	err = filepath.WalkDir(root, func(_ string, de fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil //nolint:nilerr // missing/unreadable entries are skipped best-effort
-		}
 		entries++
 		if maxEntries > 0 && entries > maxEntries {
 			truncated = true
@@ -38,6 +35,9 @@ func WalkBytesBounded(root string, budget *int, maxEntries int) (bytes int64, tr
 				return fs.SkipAll
 			}
 			*budget--
+		}
+		if walkErr != nil {
+			return nil //nolint:nilerr // missing/unreadable entries are skipped best-effort
 		}
 		if de.Type().IsRegular() {
 			if fi, ierr := de.Info(); ierr == nil {

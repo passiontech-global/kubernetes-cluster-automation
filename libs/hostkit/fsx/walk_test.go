@@ -73,4 +73,31 @@ func TestWalkBytesBounded(t *testing.T) {
 	if err != nil || truncated || got != 0 {
 		t.Fatalf("symlink root = (%d, %v, %v), want (0, false, nil)", got, truncated, err)
 	}
+
+	// walkErr != nil entries must still count against maxEntries and *budget.
+	if os.Geteuid() != 0 {
+		errTree := filepath.Join(t.TempDir(), "errtree")
+		locked := filepath.Join(errTree, "locked")
+		if err := os.MkdirAll(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(errTree, "z.txt"), []byte("1234"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+		// Entries: errTree (1), locked (2, walkErr!=nil), z.txt (3).
+		budget := 2
+		_, truncated, err = WalkBytesBounded(errTree, &budget, 100)
+		if err != nil || !truncated || budget != 0 {
+			t.Fatalf("walkErr budget = (truncated=%v, err=%v, rem=%d), want (true, nil, 0)", truncated, err, budget)
+		}
+		_, truncated, err = WalkBytesBounded(errTree, nil, 2)
+		if err != nil || !truncated {
+			t.Fatalf("walkErr maxEntries = (truncated=%v, err=%v), want (true, nil)", truncated, err)
+		}
+	}
 }

@@ -98,3 +98,22 @@ func TestReadBounded(t *testing.T) {
 		t.Fatalf("errAfterReader = (%q, %v, %v), want (abc, false, boom)", data, truncated, err)
 	}
 }
+
+func TestReadAllBounded(t *testing.T) {
+	if data, err := ReadAllBounded(nil, 10); data != nil || err != nil {
+		t.Fatalf("ReadAllBounded(nil) = (%v, %v), want (nil, nil)", data, err)
+	}
+	if data, err := ReadAllBounded(strings.NewReader("hello"), 5); err != nil || string(data) != "hello" {
+		t.Fatalf("exact fit = (%q, %v), want (hello, nil)", data, err)
+	}
+	if data, err := ReadAllBounded(strings.NewReader("hello!"), 5); !errors.Is(err, ErrBodyTooLarge) || data != nil {
+		t.Fatalf("over cap = (%v, %v), want (nil, ErrBodyTooLarge)", data, err)
+	}
+	if data, err := ReadAllBounded(strings.NewReader("x"), -1); !errors.Is(err, ErrBodyTooLarge) || data != nil {
+		t.Fatalf("negative cap non-empty = (%v, %v), want (nil, ErrBodyTooLarge)", data, err)
+	}
+	wantErr := errors.New("read fail")
+	if _, err := ReadAllBounded(&errAfterReader{payload: []byte("ab"), err: wantErr}, 10); !errors.Is(err, wantErr) {
+		t.Fatalf("errAfterReader = %v, want %v", err, wantErr)
+	}
+}

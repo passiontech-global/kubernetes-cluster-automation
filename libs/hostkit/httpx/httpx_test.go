@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -558,5 +559,91 @@ func TestCloseBeforeServeClosesListener(t *testing.T) {
 	}
 	if err := srv.Shutdown(t.Context()); err != nil {
 		t.Fatalf("Shutdown after Close = %v, want nil", err)
+	}
+}
+
+func TestTimeoutNonPositiveDisabled(t *testing.T) {
+	called := false
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+	for _, dt := range []time.Duration{0, -time.Second} {
+		called = false
+		rec := httptest.NewRecorder()
+		Timeout(inner, dt, "boom").ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+		if !called || rec.Code != http.StatusOK {
+			t.Fatalf("Timeout(%v) called=%v code=%d, want called=true code=200", dt, called, rec.Code)
+		}
+	}
+}
+
+func TestStripURLError(t *testing.T) {
+	if StripURLError(nil) != nil {
+		t.Fatal("StripURLError(nil) != nil")
+	}
+	plain := errors.New("plain error")
+	if got := StripURLError(plain); !errors.Is(got, plain) {
+		t.Fatalf("StripURLError(plain) = %v, want %v", got, plain)
+	}
+	inner := errors.New("dial tcp: connection refused")
+	uerr := &url.Error{Op: "Post", URL: "https://user:pass@atc.internal/hook?webhook_token=secret", Err: inner}
+	got := StripURLError(fmt.Errorf("wrapped: %w", uerr))
+	if !errors.Is(got, inner) {
+		t.Fatalf("StripURLError = %v, want %v", got, inner)
+	}
+	if strings.Contains(got.Error(), "secret") || strings.Contains(got.Error(), "pass") {
+		t.Fatalf("StripURLError leaked credentials: %v", got)
+	}
+	nilInner := &url.Error{Op: "Get", URL: "https://user:pass@atc.internal/?token=secret"}
+	if gotNil := StripURLError(nilInner); gotNil == nil || strings.Contains(gotNil.Error(), "secret") {
+		t.Fatalf("StripURLError(nil inner) = %v", gotNil)
+	}
+}
+
+func TestSameOriginRedirectPolicy(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	via := []*http.Request{httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://atc.internal/a?token=secret", nil)}
+
+	cases := []struct {
+		name    string
+		base    *url.URL
+		target  string
+		viaLen  int
+		wantErr bool
+	}{
+		{"exact match", mustURL("https://atc.internal/base"), "https://atc.internal/next", 1, false},
+		{"https default port equivalence base->443", mustURL("https://atc.internal"), "https://ATC.INTERNAL:443/next", 1, false},
+		{"https default port equivalence 443->omitted", mustURL("https://atc.internal:443"), "https://atc.internal/next", 1, false},
+		{"http default port equivalence", mustURL("http://atc.internal:80"), "http://atc.internal/next", 1, false},
+		{"ipv6 default port equivalence", mustURL("http://[::1]"), "http://[::1]:80/next", 1, false},
+		{"non-default port mismatch", mustURL("https://atc.internal:8443"), "https://atc.internal/next", 1, true},
+		{"scheme mismatch", mustURL("https://atc.internal"), "http://atc.internal:443/next", 1, true},
+		{"cross host", mustURL("https://atc.internal"), "https://evil.example/next?token=secret", 1, true},
+		{"nil base", nil, "https://atc.internal/next", 1, true},
+		{"too many redirects", mustURL("https://atc.internal"), "https://atc.internal/next", 10, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := SameOriginRedirectPolicy(tc.base)
+			chain := make([]*http.Request, tc.viaLen)
+			for i := range chain {
+				chain[i] = via[0]
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+			err := policy(req, chain)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr=%v", err, tc.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Fatalf("redirect error leaked query token: %v", err)
+			}
+		})
 	}
 }

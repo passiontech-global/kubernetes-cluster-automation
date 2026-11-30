@@ -485,3 +485,65 @@ func TestWriteFileAtomicEXDEVCreateModeNotMaskedByUmask(t *testing.T) {
 		t.Fatalf("existing file mode = %#o, want preserved 0o600", got)
 	}
 }
+
+func TestWriteFileDirectReplacesSymlinkWithoutTouchingTarget(t *testing.T) {
+	resetBindMountMemoForTest(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(target, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := WriteFileDirect(link, "replaced\n"); err != nil {
+		t.Fatalf("WriteFileDirect on symlink: %v", err)
+	}
+	// Symlink target must be untouched.
+	gotTarget, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotTarget) != "keep-me" {
+		t.Fatalf("symlink target clobbered: %q, want keep-me", gotTarget)
+	}
+	// link must now be a regular file with the new content.
+	lfi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		t.Fatalf("link mode = %v, want regular file (symlink replaced)", lfi.Mode())
+	}
+	gotLink, err := os.ReadFile(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotLink) != "replaced\n" {
+		t.Fatalf("link content = %q, want replaced\\n", gotLink)
+	}
+
+	// Dangling symlink under EXDEV fallback must also be replaced cleanly.
+	dangling := filepath.Join(dir, "dangling.txt")
+	missingTarget := filepath.Join(dir, "does-not-exist")
+	if err := os.Symlink(missingTarget, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := statFileIdentity(dangling); ok {
+		t.Fatal("statFileIdentity unexpectedly succeeded on symlink")
+	}
+	restore := SetRenameFile(func(string, string) error { return syscall.EXDEV })
+	t.Cleanup(restore)
+	if err := WriteFileAtomic(dangling, "exdev-ok\n"); err != nil {
+		t.Fatalf("WriteFileAtomic(EXDEV) on dangling symlink: %v", err)
+	}
+	if _, err := os.Stat(missingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target was created: %v", err)
+	}
+	gotDangling, err := os.ReadFile(dangling)
+	if err != nil || string(gotDangling) != "exdev-ok\n" {
+		t.Fatalf("dangling content = (%q, %v), want exdev-ok\\n", gotDangling, err)
+	}
+}

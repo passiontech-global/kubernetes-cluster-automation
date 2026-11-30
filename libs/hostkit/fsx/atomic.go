@@ -63,24 +63,19 @@ func SetRenameFile(fn func(oldpath, newpath string) error) func() {
 }
 
 func currentRenameFile() func(oldpath, newpath string) error {
-	renameSeamMu.RLock()
-	fn := RenameFile
-	renameSeamMu.RUnlock()
-	if fn == nil {
-		return os.Rename
-	}
+	fn, _, _ := currentRenameState()
 	return fn
 }
 
-func currentRenameSig() (uintptr, uint64) {
+func currentRenameState() (func(oldpath, newpath string) error, uintptr, uint64) {
 	renameSeamMu.RLock()
 	fn := RenameFile
 	gen := renameGen.Load()
 	renameSeamMu.RUnlock()
 	if fn == nil {
-		return 0, gen
+		return os.Rename, 0, gen
 	}
-	return reflect.ValueOf(fn).Pointer(), gen
+	return fn, reflect.ValueOf(fn).Pointer(), gen
 }
 
 // memoizedDirectWrite services a WriteFileAtomic* call whose target
@@ -218,7 +213,7 @@ func WriteFileAtomic(path, content string) error {
 // create unless noSync is set).
 func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 	cleanPath := filepath.Clean(path)
-	rptr, rgen := currentRenameSig()
+	renameFn, rptr, rgen := currentRenameState()
 	directWrite := func() error {
 		// The fallback must honor NoSync too — a sync on the
 		// bind-mount branch would sneak fsync back onto every
@@ -229,8 +224,9 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 		return err
 	}
 	opts := Opts{
-		Stage: StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
-		Mode:  0o644,
+		Stage:  StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
+		Mode:   0o644,
+		Rename: renameFn,
 	}
 	if noSync {
 		opts.NoSync = true
@@ -257,9 +253,7 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 // and the target did not exist beforehand (EXDEV on an absent target),
 // the parent directory is fsynced too to match WriteFile's DirSync contract.
 func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) error {
-	_, statErr := os.Lstat(path)
-	created := os.IsNotExist(statErr)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, created, err := openDirectWrite(path)
 	if err != nil {
 		return err
 	}

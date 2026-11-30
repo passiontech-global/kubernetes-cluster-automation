@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -339,11 +340,81 @@ func (s *Server) Close() error {
 // the per-route budget for slow collectors so one hung probe route
 // cannot hold the server's worker slots forever. On expiry the client
 // gets 503 with msg as the body ("" → a generic message).
+// When dt <= 0, h is returned unchanged (no timeout).
 func Timeout(h http.Handler, dt time.Duration, msg string) http.Handler {
+	if dt <= 0 {
+		return h
+	}
 	if msg == "" {
 		msg = "request timed out"
 	}
 	return http.TimeoutHandler(h, dt, msg)
+}
+
+// StripURLError unwraps *url.Error — it embeds the full request URL,
+// which can leak basic-auth userinfo or credential-bearing query
+// parameters into error logs. Non-*url.Error errors pass through
+// unchanged.
+func StripURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err != nil {
+			return ue.Err
+		}
+		return errors.New("http request failed")
+	}
+	return err
+}
+
+func canonicalOrigin(u *url.URL) (scheme, hostPort string, ok bool) {
+	if u == nil {
+		return "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme == "" || u.Host == "" {
+		return "", "", false
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme, net.JoinHostPort(hostname, port), true
+}
+
+// SameOriginRedirectPolicy builds an http.Client CheckRedirect hook that
+// permits redirects only back to the same origin (scheme + host + port) as
+// base, treating default ports (:80 for http, :443 for https) as equivalent
+// to an omitted port and comparing hosts case-insensitively. Caps chains at
+// 10 redirects. Error messages never embed the full URL (preventing query
+// token or userinfo leaks).
+func SameOriginRedirectPolicy(base *url.URL) func(*http.Request, []*http.Request) error {
+	baseScheme, baseHostPort, baseOK := canonicalOrigin(base)
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if !baseOK || req == nil || req.URL == nil {
+			return errors.New("refusing redirect: invalid origin")
+		}
+		reqScheme, reqHostPort, reqOK := canonicalOrigin(req.URL)
+		if !reqOK || reqScheme != baseScheme || reqHostPort != baseHostPort {
+			fromHost := ""
+			if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+				fromHost = via[len(via)-1].URL.Host
+			}
+			return fmt.Errorf("refusing cross-origin redirect from %s to %s", fromHost, req.URL.Host)
+		}
+		return nil
+	}
 }
 
 // PooledTransport returns an *http.Transport cloned from

@@ -51,6 +51,9 @@ func main() {
 		k = dynName()
 		_ = envx.Getenv(k, "")
 	}
+	for _, k := range []string{prefix + "RANGE_CONCAT"} {
+		_ = envx.Getenv(k, "")
+	}
 	_ = envx.Getenv("DYN_" + dynName(), "")
 }
 
@@ -66,6 +69,7 @@ func dynName() string { return "X" }
 	}
 	for _, want := range []string{
 		"MY_APP_RATIO",
+		"MY_APP_RANGE_CONCAT",
 		"KNOB_RESOLVE_ENV",
 		"SLICE_KNOB_ENV",
 		"UNKEYED_KNOB_ENV",

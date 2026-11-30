@@ -9,6 +9,7 @@ package fsx
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"syscall"
 )
@@ -44,10 +45,11 @@ type fileIdentity struct {
 }
 
 // statFileIdentity fingerprints path for the bind-mount memo — see
-// fileIdentity for why the fingerprint is wider than dev+ino.
+// fileIdentity for why the fingerprint is wider than dev+ino. Uses
+// os.Lstat and requires a regular file so symlinks are never memoized.
 func statFileIdentity(path string) (fileIdentity, bool) {
-	fi, err := os.Stat(path)
-	if err != nil {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
 		return fileIdentity{}, false
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
@@ -60,6 +62,43 @@ func statFileIdentity(path string) (fileIdentity, bool) {
 		size:  fi.Size(),
 		mtime: fi.ModTime().UnixNano(),
 	}, true
+}
+
+// openDirectWrite opens path for writeFileDirect without TOCTOU between
+// existence detection and open, and without following symlinks (O_NOFOLLOW).
+// If path is an existing symlink, it is unlinked and recreated as a regular
+// file (matching rename(2) replacement semantics) without touching the
+// symlink target. Returns (file, created, err).
+func openDirectWrite(path string) (*os.File, bool, error) {
+	const attempts = 3
+	for range attempts {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+		if err == nil {
+			return f, true, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, false, err
+		}
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+		if err == nil {
+			return f, false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			// Symlink at path: rename(2) replaces symlinks rather than
+			// following them. Remove only the symlink entry so the next
+			// iteration creates a regular file without touching its target.
+			if rerr := os.Remove(path); rerr != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			// Target vanished between O_EXCL and O_TRUNC; retry create.
+			continue
+		}
+		return nil, false, err
+	}
+	return nil, false, fmt.Errorf("open direct write %s: concurrent target churn", path)
 }
 
 // FileStatKey fingerprints a file's identity+generation WITHOUT

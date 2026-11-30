@@ -77,6 +77,7 @@ func CheckDocCoverage(res Result, doc []byte, opts DocCheckOptions) DocReport {
 	}
 	slices.Sort(names)
 
+	tokens := docWordTokens(doc)
 	for _, name := range names {
 		if reason, exempt := opts.KnownGaps[name]; exempt {
 			rep.Exempted = append(rep.Exempted,
@@ -85,7 +86,7 @@ func CheckDocCoverage(res Result, doc []byte, opts DocCheckOptions) DocReport {
 		}
 		// Whole-token match: a bare strings.Contains would let FOO
 		// pass on the strength of FOO_BAR's row.
-		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).Match(doc) {
+		if !docContainsWholeToken(tokens, doc, name) {
 			rep.Missing = append(rep.Missing,
 				fmt.Sprintf("env var %s (read at %s) is not documented in %s", name, res.Referenced[name], label))
 		}
@@ -121,4 +122,47 @@ func AssertDocCoverage(t testing.TB, res Result, docPath string, opts DocCheckOp
 	for _, msg := range rep.Failures() {
 		t.Error(msg)
 	}
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isAllWordBytes(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if !isWordByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func docWordTokens(doc []byte) map[string]struct{} {
+	tokens := make(map[string]struct{})
+	start := -1
+	for i, b := range doc {
+		if isWordByte(b) {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			tokens[string(doc[start:i])] = struct{}{}
+			start = -1
+		}
+	}
+	if start >= 0 {
+		tokens[string(doc[start:])] = struct{}{}
+	}
+	return tokens
+}
+
+func docContainsWholeToken(tokens map[string]struct{}, doc []byte, name string) bool {
+	if isAllWordBytes(name) {
+		_, ok := tokens[name]
+		return ok
+	}
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).Match(doc)
 }

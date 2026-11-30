@@ -474,6 +474,12 @@ func (s *fileScan) scanRangeCover(elts []ast.Expr) (cover, dyn bool) {
 			} else {
 				dyn = true
 			}
+		case *ast.BinaryExpr, *ast.ParenExpr:
+			if _, ok := evalStaticStringExpr(v, s.resolvePkgConst); ok {
+				cover = true
+			} else {
+				dyn = true
+			}
 		default:
 			dyn = true
 		}
@@ -504,6 +510,10 @@ func (s *fileScan) scanRangeElt(elt ast.Expr, pos token.Pos) {
 		}
 	case *ast.Ident:
 		if c, ok := s.resolvePkgConst(v); ok {
+			s.record(s.fset, c, pos)
+		}
+	case *ast.BinaryExpr, *ast.ParenExpr:
+		if c, ok := evalStaticStringExpr(v, s.resolvePkgConst); ok {
 			s.record(s.fset, c, pos)
 		}
 	}
