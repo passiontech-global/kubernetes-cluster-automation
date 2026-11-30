@@ -51,7 +51,7 @@ type procScanCache struct {
 // didn't list (collectors then emit nothing, pre-cache parity).
 func (c *Collector) procSnapshot() (map[string]procScan, bool) {
 	c.proc.mu.Lock()
-	if c.proc.scanned && c.cfg.Clock.Now().Sub(c.proc.at) < defaultProcScanInterval {
+	if age := c.cfg.Clock.Now().Sub(c.proc.at); c.proc.scanned && age >= 0 && age < defaultProcScanInterval {
 		procs, ok := c.proc.procs, c.proc.scanned
 		c.proc.mu.Unlock()
 		return procs, ok

@@ -405,4 +405,43 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 			t.Fatalf("sdCalls = %v, want is-active + restart via systemd.Client", sdCalls)
 		}
 	})
+
+	t.Run("rate-limits timedatectl timesync-status cross-check to 5m on healthy host", func(t *testing.T) {
+		f := kfixture(t)
+		now := time.Unix(1700000000, 0)
+		f.deps.Clock.Set(func() time.Time { return now })
+		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
+		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+			tx.Offset = 5_000_000
+			tx.Status = unix.STA_NANO
+			return 0, nil
+		}
+		forks := 0
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			if strings.Join(argv, " ") == "timedatectl timesync-status" {
+				forks++
+				return "       Server: 162.159.200.1\n       Offset: +2.000ms\n Packet count: 10\n", nil
+			}
+			return "", nil
+		}
+
+		// Tick 1 forks once.
+		if _, synced, ok := f.r.clockSkewProbe(context.Background()); !ok || !synced {
+			t.Fatalf("expected healthy probe on tick 1")
+		}
+		// Tick 2 at +30s skips fork (rate-limited to 5m).
+		now = now.Add(30 * time.Second)
+		if _, synced, ok := f.r.clockSkewProbe(context.Background()); !ok || !synced {
+			t.Fatalf("expected healthy probe on tick 2")
+		}
+		if forks != 1 {
+			t.Fatalf("forks=%d want 1 within 5m rate limit", forks)
+		}
+		// Tick 3 at +5m re-probes once.
+		now = now.Add(5 * time.Minute)
+		_, _, _ = f.r.clockSkewProbe(context.Background())
+		if forks != 2 {
+			t.Fatalf("forks=%d want 2 after 5m elapsed", forks)
+		}
+	})
 }

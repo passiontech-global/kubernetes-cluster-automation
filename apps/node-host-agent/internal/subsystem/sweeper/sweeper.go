@@ -47,7 +47,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -57,6 +56,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -64,10 +64,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
-// pvcNameRe is the last-deletion-belt name check — exactly pvc-<uuid>,
-// matching the shell version's grep -Eq pattern.
-var pvcNameRe = regexp.MustCompile(
-	`^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// pvcNameRe is the last-deletion-belt name check — shared via kubeutil.PVCNameRe.
+var pvcNameRe = kubeutil.PVCNameRe
 
 // Default values mirror the DaemonSet env defaults. The base-dir
 // default is envnames.DefaultSweepBaseDir — shared with

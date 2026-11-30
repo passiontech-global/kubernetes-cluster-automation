@@ -215,8 +215,7 @@ func (r *Runner) nvmeSmartPages(ctx context.Context) []nvmeSmart {
 	// for a signal that cannot have changed. An empty (but probed)
 	// result caches too: "no nvme-cli installed" is just as stable.
 	now := r.deps.Clock.Now()
-	if !r.nvmeCLIAt.IsZero() &&
-		now.Sub(r.nvmeCLIAt) < nvmeCLITTL {
+	if age := now.Sub(r.nvmeCLIAt); !r.nvmeCLIAt.IsZero() && age >= 0 && age < nvmeCLITTL {
 		return r.nvmeCLI
 	}
 	ctrlDirs, _ := filepath.Glob(filepath.Dir(r.deps.NVMeSmartGlob))

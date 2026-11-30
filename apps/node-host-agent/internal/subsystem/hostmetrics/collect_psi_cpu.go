@@ -139,7 +139,10 @@ func (p *cpuDeliveredProbe) rearm(now time.Time,
 	interval time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.running || now.Sub(p.last) < interval {
+	if p.running || (!p.last.IsZero() && func() bool {
+		age := now.Sub(p.last)
+		return age >= 0 && age < interval
+	}()) {
 		return false
 	}
 	p.running = true

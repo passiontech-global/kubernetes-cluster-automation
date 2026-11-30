@@ -27,10 +27,11 @@ import (
 // clockSkew thresholds (clock-skew): makestep fires above 0.5s or
 // on "Not synchronised"; the latch needs >2.0s for 5 ticks.
 const (
-	clockSkewStepOffset  = 0.5
-	clockSkewLatchOffset = 2.0
-	clockSkewLatchNeeded = 5
-	clockSkewMakestepGap = 10 * time.Minute
+	clockSkewStepOffset            = 0.5
+	clockSkewLatchOffset           = 2.0
+	clockSkewLatchNeeded           = 5
+	clockSkewMakestepGap           = 10 * time.Minute
+	clockSkewTimesyncCrossCheckGap = 5 * time.Minute
 )
 
 // Marker/state file names inside the watchdog state dir.
@@ -136,22 +137,37 @@ func (r *Runner) clockSkewProbe(ctx context.Context) (float64, bool, bool) {
 		txSynced = tx.Status&unix.STA_UNSYNC == 0
 	}
 	hasChronyc := r.hostHasChronyc()
+	now := r.deps.Clock.Now()
 	if txOK && txSynced && math.Abs(txOff) <= clockSkewStepOffset {
 		if hasChronyc {
 			return txOff, true, true
 		}
 		// Without chronyc, systemd-timesyncd can silently stall under CPU
 		// steal while adjtimex still reports STA_UNSYNC==0 and a tiny offset.
-		// Cross-check timedatectl timesync-status when available.
+		// Cross-check timedatectl timesync-status when available, rate-limited
+		// to clockSkewTimesyncCrossCheckGap (5m) when healthy to avoid a
+		// 30s nsenter fork storm.
+		if !r.timesyncHealthyAt.IsZero() {
+			if age := now.Sub(r.timesyncHealthyAt); age >= 0 && age < clockSkewTimesyncCrossCheckGap {
+				return txOff, true, true
+			}
+		}
 		if tsOff, tsSynced, tsOK := r.probeTimesyncdOffset(ctx); tsOK {
 			off := txOff
 			if math.Abs(tsOff) > math.Abs(txOff) {
 				off = tsOff
 			}
-			return off, txSynced && tsSynced, true
+			synced := txSynced && tsSynced
+			if synced && math.Abs(off) <= clockSkewStepOffset {
+				r.timesyncHealthyAt = now
+			} else {
+				r.timesyncHealthyAt = time.Time{}
+			}
+			return off, synced, true
 		}
 		return txOff, true, true
 	}
+	r.timesyncHealthyAt = time.Time{}
 	if hasChronyc {
 		out, err := r.deps.RunHostCmd(ctx, "chronyc", "tracking")
 		if err == nil {

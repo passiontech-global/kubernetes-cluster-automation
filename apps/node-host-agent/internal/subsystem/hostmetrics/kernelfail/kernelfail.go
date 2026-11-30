@@ -199,6 +199,8 @@ type Deps struct {
 	EBPFSnapshot func() (progs, maps int, scanned bool, scanAt time.Time)
 	EBPFProgsMax int
 	EBPFMapsMax  int
+	// ProcCount reuses the Collector's cached /proc PID count when available.
+	ProcCount func() (int, bool)
 
 	// Wave-4 #9: host kernel drift (THP + rp_filter) auto-heal gate
 	// and target THP posture. THPEnabled / THPDefrag override VarsDir
@@ -302,6 +304,7 @@ type Runner struct {
 	kernelDriftStreak int       // Wave-4 #9 consecutive ticks with THP or rp_filter drift
 	thpVars           thpVarsCache
 	gpuPCI            gpuPCICache
+	timesyncHealthyAt time.Time
 }
 
 // defaultTickInterval is the latch ticker cadence the warp detector

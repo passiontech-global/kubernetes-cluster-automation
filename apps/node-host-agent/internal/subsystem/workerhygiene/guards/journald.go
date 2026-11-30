@@ -2,6 +2,7 @@ package guards
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -40,15 +41,18 @@ const (
 // blindness — the rotate+vacuum remedy only covers the CORRUPT
 // subset, a dead or mute journald needs surfacing, not vacuuming.
 
+var errJournalSnapshotFailed = errors.New("k0sworker journal snapshot failed")
+
 // JournaldCheck is the A5 probe as a Check. The corrupt/empty streak
 // lives inside the shared integrity helper (ex-c.fails).
 type JournaldCheck struct {
 	d  *wdeps.Deps
 	ig *journalwatch.Integrity
-	// once is the cycle-shared k0sworker snapshot handle (05/06's
-	// e.JournalOnce), swapped in at Run — nil (hand-built envs) falls
-	// back to a direct JournalFn read.
+	// once/ok are the cycle-shared k0sworker snapshot handle (05/06's
+	// e.JournalOnce / e.JournalOK), swapped in at Run — nil (hand-built
+	// envs) falls back to a direct JournalFn read.
 	once func() string
+	ok   func() bool
 }
 
 // newJournaldIntegrity wires the shared pipeline to this check's
@@ -99,9 +103,11 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 		// hand-built env without the snapshot always direct-reads.
 		Probe: func(ctx context.Context) (string, error) {
 			if c.once != nil {
-				if out := c.once(); strings.TrimSpace(out) != "" {
-					return out, nil
+				out := c.once()
+				if c.ok != nil && !c.ok() {
+					return out, errJournalSnapshotFailed
 				}
+				return out, nil
 			}
 			return d.Cfg.Seams.Host.JournalFn(ctx)
 		},
@@ -202,22 +208,20 @@ func (c *JournaldCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// e.JournalOnce) — nil in hand-built envs keeps the direct seam
 	// read.
 	c.once = e.JournalOnce
+	c.ok = e.JournalOK
 	v := c.ig.Classify(ctx)
-	// journal-unreadable accounting: a "corrupt" notice means
-	// journald ANSWERED (A5's remedy owns that path) — only a read
-	// that produced literally nothing while journald should be
-	// talking counts as blindness. A stood empty read is blindness
-	// exactly when the disambiguation gave a reason (the "" detail is
-	// the corrupt-warning answer — journald talked, A5 owns it).
-	// Shared blindness tracking via journalwatch.ClassifyAndTrack:
-	// exec-error and files-gone map directly; an empty read uses the
-	// integrity classifier's disambiguated detail.
-	c.d.ClassifyAndTrackJournal(ctx, v.Out, v.Err, func(context.Context) (bool, string) {
-		if v.Empty && v.Detail != "" {
-			return false, v.Detail
-		}
-		return true, ""
-	})
+	// journal-unreadable accounting: when e.JournalOnce ran, it already
+	// fed JournalReads on ClassOK, ClassFailed, and ClassFilesGone. Only
+	// ClassEmpty (quiet/empty window disambiguated by JournalAnyFn) or a
+	// hand-built env with c.once == nil has not yet been accounted.
+	if c.once == nil || (v.Empty && v.Err == nil) {
+		c.d.ClassifyAndTrackJournal(ctx, v.Out, v.Err, func(context.Context) (bool, string) {
+			if v.Empty && v.Detail != "" {
+				return false, v.Detail
+			}
+			return true, ""
+		})
+	}
 	switch c.ig.Act(ctx, v) {
 	case journalwatch.OutcomePending, journalwatch.OutcomeHealthy,
 		journalwatch.OutcomeBudget, journalwatch.OutcomeRemediated:

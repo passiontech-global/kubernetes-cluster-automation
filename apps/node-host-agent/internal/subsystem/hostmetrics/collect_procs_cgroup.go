@@ -205,7 +205,7 @@ type scopesCache struct {
 func (s *scopesCache) get(now time.Time, root string) (float64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.seen && now.Sub(s.at) < defaultScopesScanInterval {
+	if age := now.Sub(s.at); s.seen && age >= 0 && age < defaultScopesScanInterval {
 		return s.count, true
 	}
 	n, ok := walkSystemdScopes(root)

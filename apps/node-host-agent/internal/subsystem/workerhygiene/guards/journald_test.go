@@ -131,14 +131,13 @@ func TestJournalUnreadableLatchesAfterConsecFails(t *testing.T) {
 	e := fixture(t)
 	e.SDReply["is-active k0sworker.service"] = "active"
 	e.JournalErr = errors.New("signal: killed") // journalctl dies every read
-	// Each cycle feeds up to two reads into the tracker (the lazy
-	// journalOnce snapshot + the A5 probe) — one cycle is a streak
-	// below Needed, three must have latched.
+	// One cycle counts as one failed journal read (not double-counted), so
+	// 1 cycle stays below Needed and DefaultJournalUnreadableNeeded cycles latch.
 	e.H.Cycle(context.Background())
 	if e.H.State.Exists(latchdefs.LatchJournalUnreadable) {
 		t.Fatal("latched before the streak reached Needed")
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < wdeps.DefaultJournalUnreadableNeeded-1; i++ {
 		e.H.Cycle(context.Background())
 	}
 	if !e.H.State.Exists(latchdefs.LatchJournalUnreadable) {

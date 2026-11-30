@@ -38,24 +38,19 @@ package concoursecache
 import (
 	"context"
 	"os"
-	"regexp"
 	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
-// pvcNameRe is the last-deletion-belt name check — exactly
-// pvc-<uuid>, duplicated from sweeper (the orphan-dir sweeper owns
-// the same contract). Kept as a copy rather than an exported symbol
-// so this package carries no sweeper dependency; the regexp is one
-// line and the openebs pvc-* naming convention is stable.
-var pvcNameRe = regexp.MustCompile(
-	`^pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// pvcNameRe is the last-deletion-belt name check — shared via kubeutil.PVCNameRe.
+var pvcNameRe = kubeutil.PVCNameRe
 
 // DefaultInterval is the cadence the caller should
 // schedule — 15m vs the 30m the prune ran inside the janitor.

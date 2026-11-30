@@ -55,7 +55,7 @@ func (s *localpvCache) get(now time.Time, interval time.Duration,
 	walk func() map[string]int64) (bytes map[string]int64, stopped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.bytes != nil && now.Sub(s.at) < interval {
+	if age := now.Sub(s.at); s.bytes != nil && age >= 0 && age < interval {
 		return s.bytes, false
 	}
 	if walked := walk(); walked != nil {

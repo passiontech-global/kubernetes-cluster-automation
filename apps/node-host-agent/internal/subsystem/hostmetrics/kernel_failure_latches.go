@@ -111,6 +111,13 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		EBPFSnapshot: c.ebpfSnapshotAt,
 		EBPFProgsMax: c.cfg.EBPFProgsMax,
 		EBPFMapsMax:  c.cfg.EBPFMapsMax,
+		ProcCount: func() (int, bool) {
+			if c.cfg.collectCacheTTL < 0 {
+				return 0, false
+			}
+			procs, ok := c.procSnapshot()
+			return len(procs), ok
+		},
 		// Wave-4 #9: host kernel drift (THP + rp_filter).
 		KernelDriftHeal: c.cfg.KernelDriftHeal,
 		THPEnabled:      c.cfg.THPEnabled,

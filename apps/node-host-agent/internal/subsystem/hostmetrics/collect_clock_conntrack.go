@@ -255,22 +255,10 @@ var descARPEntries = prometheus.NewDesc(
 // outbound packets while every other signal stays green). Emits
 // only when the file reads.
 func (c *Collector) collectARP(ch chan<- prometheus.Metric) {
-	data, err := os.ReadFile(c.cfg.ARPTableFile)
-	if err != nil {
+	entries, ok := procfs.ReadARPTable(c.cfg.ARPTableFile)
+	if !ok {
 		return
 	}
-	var n float64
-	headerSkipped := false
-	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
-		if !headerSkipped {
-			headerSkipped = true
-			continue
-		}
-		if len(strings.Fields(line)) == 0 {
-			continue
-		}
-		n++
-	}
 	ch <- prometheus.MustNewConstMetric(descARPEntries,
-		prometheus.GaugeValue, n, c.cfg.NodeName)
+		prometheus.GaugeValue, float64(len(entries)), c.cfg.NodeName)
 }

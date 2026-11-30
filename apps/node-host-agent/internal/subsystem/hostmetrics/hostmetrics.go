@@ -188,6 +188,7 @@ type Collector struct {
 	fdscan fdLinkCache       // collect_fdlinks.go — shared inotify+ebpf /proc fd sweep (singleflight)
 	proc   procScanCache     // collect_procs_scan.go — shared /proc walk (daemon-fd + zombies)
 	scopes scopesCache       // collect_procs_cgroup.go — systemd scope-count TTL cache
+	k8s135 k8s135Cache       // collect_k8s135_readiness.go — k8s 1.35 readiness cache
 	certs  certNotAfterCache // certcache.go — stat-key memoized X.509 notAfter (pki + nebula)
 	// wr is the host-sysctl write bookkeeping (host_writes.go) —
 	// clocksource restore + aio-max-nr bump run on the latch tick,
@@ -292,8 +293,8 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	c.snapMu.Lock()
 	defer c.snapMu.Unlock()
 	now := c.cfg.Clock.Now()
-	if c.cfg.collectCacheTTL > 0 && c.snapMetrics != nil &&
-		now.Sub(c.snapAt) < c.cfg.collectCacheTTL {
+	if age := now.Sub(c.snapAt); c.cfg.collectCacheTTL > 0 && c.snapMetrics != nil &&
+		age >= 0 && age < c.cfg.collectCacheTTL {
 		for _, m := range c.snapMetrics {
 			ch <- m
 		}

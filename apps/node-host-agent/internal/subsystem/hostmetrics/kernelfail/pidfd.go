@@ -49,15 +49,25 @@ const pidFDCountFile = "pid-fd-pressure-count"
 func (r *Runner) kernelProcRatios() (pids, threads, filefd, pty float64,
 	pidsOK, threadsOK, fdOK, ptyOK, ok bool) {
 	seen := false
-	if entries, err := os.ReadDir(r.deps.ProcRoot); err == nil {
-		tasks := 0
-		for _, e := range entries {
-			if e.IsDir() && procfs.IsDigits(e.Name()) {
-				tasks++
+	if r.deps.ProcCount != nil {
+		if n, ok := r.deps.ProcCount(); ok {
+			if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
+				pids, pidsOK, seen = float64(n)/max, true, true
 			}
 		}
-		if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
-			pids, pidsOK, seen = float64(tasks)/max, true, true
+	} else if d, err := os.Open(r.deps.ProcRoot); err == nil {
+		names, rerr := d.Readdirnames(-1)
+		_ = d.Close()
+		if rerr == nil {
+			tasks := 0
+			for _, name := range names {
+				if procfs.IsDigits(name) {
+					tasks++
+				}
+			}
+			if max, mok := r.readProcFloat("sys/kernel/pid_max"); mok && max > 0 {
+				pids, pidsOK, seen = float64(tasks)/max, true, true
+			}
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(r.deps.ProcRoot, "loadavg")); err == nil {

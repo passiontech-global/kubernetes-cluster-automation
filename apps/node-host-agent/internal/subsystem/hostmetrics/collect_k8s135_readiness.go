@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -53,12 +54,34 @@ type k8s135ReadinessFinding struct {
 	Key    string
 }
 
+const defaultK8s135ReadinessTTL = 60 * time.Second
+
+type k8s135Cache struct {
+	mu       sync.Mutex
+	at       time.Time
+	scanned  bool
+	findings []k8s135ReadinessFinding
+}
+
 // auditK8s135Readiness inspects cgroup v2 posture, the first existing
 // kubelet config YAML, and k0s.yaml spec.workerProfiles[*].values
 // (when present, on both controllers and workers) for Kubernetes 1.35+
 // upgrade blockers. Missing files and inconclusive sandboxes auto-skip
 // cleanly; findings are deduplicated by (Reason, Key) and sorted.
-func (c *Collector) auditK8s135Readiness() []k8s135ReadinessFinding {
+// Results are cached for defaultK8s135ReadinessTTL on scrape reads unless
+// fresh is true or collectCacheTTL < 0.
+func (c *Collector) auditK8s135Readiness(fresh bool) []k8s135ReadinessFinding {
+	now := c.cfg.Clock.Now()
+	if !fresh && c.cfg.collectCacheTTL >= 0 {
+		c.k8s135.mu.Lock()
+		if age := now.Sub(c.k8s135.at); c.k8s135.scanned && age >= 0 && age < defaultK8s135ReadinessTTL {
+			out := slices.Clone(c.k8s135.findings)
+			c.k8s135.mu.Unlock()
+			return out
+		}
+		c.k8s135.mu.Unlock()
+	}
+
 	seen := make(map[k8s135ReadinessFinding]bool)
 	var findings []k8s135ReadinessFinding
 	add := func(reason, key string) {
@@ -82,6 +105,13 @@ func (c *Collector) auditK8s135Readiness() []k8s135ReadinessFinding {
 		}
 		return strings.Compare(a.Key, b.Key)
 	})
+	if c.cfg.collectCacheTTL >= 0 {
+		c.k8s135.mu.Lock()
+		c.k8s135.at = now
+		c.k8s135.scanned = true
+		c.k8s135.findings = slices.Clone(findings)
+		c.k8s135.mu.Unlock()
+	}
 	return findings
 }
 
@@ -248,7 +278,7 @@ func auditKubeletConfigMap(m map[string]any, add func(reason, key string)) {
 // collectK8s135Readiness emits node_host_agent_k8s135_readiness_drift{node,reason,key} = 1
 // ONLY when readiness drift findings exist (omitted completely on clean hosts).
 func (c *Collector) collectK8s135Readiness(ch chan<- prometheus.Metric) {
-	findings := c.auditK8s135Readiness()
+	findings := c.auditK8s135Readiness(false)
 	for _, f := range findings {
 		ch <- prometheus.MustNewConstMetric(descK8s135ReadinessDrift,
 			prometheus.GaugeValue, 1, c.cfg.NodeName, f.Reason, f.Key)
@@ -258,7 +288,7 @@ func (c *Collector) collectK8s135Readiness(ch chan<- prometheus.Metric) {
 // updateK8s135ReadinessLatch enters state-k8s135-readiness-drift when
 // drift findings exist and exits cleanly once resolved.
 func (c *Collector) updateK8s135ReadinessLatch() {
-	findings := c.auditK8s135Readiness()
+	findings := c.auditK8s135Readiness(true)
 	if len(findings) == 0 {
 		if c.state.Exit(latchdefs.LatchK8s135ReadinessDrift, nil) {
 			c.invalidateSnapshot()
