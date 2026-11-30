@@ -205,6 +205,14 @@ var LeaderLeasePreemptionsTotal = prometheus.NewCounterVec(prometheus.CounterOpt
 	Help: "Leader-election LeaseDuration shortenings applied after the holder proved dead, by holder-dead evidence.",
 }, []string{"reason"})
 
+// DryRunActionsTotal counts self-healing mutations suppressed by
+// NODE_AUTOMATION_DRY_RUN_MODULES or passiontech.dev/self-heal
+// ("audit" / "disabled"), by module and action.
+var DryRunActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_dry_run_actions_total",
+	Help: "Self-healing mutations suppressed by dry-run module allowlist or passiontech.dev/self-heal annotation, by module and action.",
+}, []string{"module", "action"})
+
 // operationsCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -221,6 +229,7 @@ var operationsCollectors = []prometheus.Collector{
 	StatefulSetOnDeleteDragonflyUnsyncedSkipped,
 	DeadNodeUnfencedStatefulSkipped, DeadNodeFencedWithoutSNRTotal,
 	LeaderLeasePreemptionsTotal,
+	DryRunActionsTotal,
 }
 
 func init() {

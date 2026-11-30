@@ -455,6 +455,14 @@ var goldenMetricFamilies = []string{
 	"node_automation_service_endpoints_over_capacity",
 	"node_automation_service_lb_vip_conflict",
 	"node_automation_succeeded_jobs_collected_total",
+	"node_automation_dry_run_actions_total",
+	"node_automation_cnpg_standby_reseeds_total",
+	"node_automation_nebula_cert_rotator_triggers_total",
+	"node_automation_orphaned_runs_cancelled_total",
+	"node_automation_observability_ring_stale_peers",
+	"node_automation_observability_ring_peers_forgotten_total",
+	"node_automation_vmagent_queue_evictions_total",
+	"node_automation_cftunnel_gateway_sync_heals_total",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key
@@ -548,6 +556,9 @@ var goldenAnnoKeys = []struct{ Key, Value string }{
 	{"AnnoMutableImageExempt", "passiontech.dev/mutable-image-exempt"},
 	{"AnnoLastVeleroBackupRetry", "passiontech.dev/last-velero-backup-retry"},
 	{"LabelVeleroRetryOf", "passiontech.dev/retry-of"},
+	{"AnnoSelfHeal", "passiontech.dev/self-heal"},
+	{"AnnoLastCNPGReseed", "passiontech.dev/last-cnpg-reseed"},
+	{"AnnoLastNebulaRotatorTrigger", "passiontech.dev/last-nebula-rotator-trigger"},
 }
 
 func TestGoldenRegistryRows(t *testing.T) {
@@ -867,6 +878,12 @@ func annoKeyFor(t *testing.T, name string) string {
 		return kube.AnnoLastVeleroBackupRetry
 	case "LabelVeleroRetryOf":
 		return kube.LabelVeleroRetryOf
+	case "AnnoSelfHeal":
+		return kube.AnnoSelfHeal
+	case "AnnoLastCNPGReseed":
+		return kube.AnnoLastCNPGReseed
+	case "AnnoLastNebulaRotatorTrigger":
+		return kube.AnnoLastNebulaRotatorTrigger
 	default:
 		t.Fatalf("golden key %s no longer exists as an exported const in internal/platform/kube/annos.go — update the golden consciously", name)
 		return ""

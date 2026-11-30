@@ -187,6 +187,19 @@ type WarningEvent struct {
 // and the caller logs its EVENT line.
 func EmitWarningEvent(ctx context.Context, cs kubernetes.Interface,
 	we WarningEvent) error {
+	return emitEvent(ctx, cs, we, corev1.EventTypeWarning)
+}
+
+// EmitNormalEvent creates one events.k8s.io/v1 Normal Event from we —
+// used by dry-run/audit suppression records so dry-run activity is
+// observable on the target object without alarming Warning alerts.
+func EmitNormalEvent(ctx context.Context, cs kubernetes.Interface,
+	we WarningEvent) error {
+	return emitEvent(ctx, cs, we, corev1.EventTypeNormal)
+}
+
+func emitEvent(ctx context.Context, cs kubernetes.Interface,
+	we WarningEvent, eventType string) error {
 
 	ev := &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
@@ -196,7 +209,7 @@ func EmitWarningEvent(ctx context.Context, cs kubernetes.Interface,
 		EventTime:           metav1.NewMicroTime(we.Now),
 		Reason:              we.Reason,
 		Note:                clipEventField(we.Note, 1024),
-		Type:                corev1.EventTypeWarning,
+		Type:                eventType,
 		ReportingController: "node-automation-controller",
 		ReportingInstance:   we.ReportingInstance,
 		Action:              we.Reason,

@@ -37,7 +37,8 @@ const cnpgUnhealthyDefaultMinAge = 15 * time.Minute
 type postgresWALArchiveGuardCheck struct {
 	*probefw.Deps
 
-	cnpgUnhealthyMinAge time.Duration
+	cnpgUnhealthyMinAge      time.Duration
+	cnpgStandbyReseedEnabled bool
 
 	// emitted is the emitted-gauge ledger — a tuple that stops
 	// being reported gets DeleteLabelValues'd rather than leaking a
@@ -69,8 +70,9 @@ type postgresWALArchiveGuardCheck struct {
 // HEALTH_CNPG_UNHEALTHY_MIN_AGE.
 func NewPostgresWALArchiveGuardCheck(d *probefw.Deps) probefw.Check {
 	return &postgresWALArchiveGuardCheck{
-		Deps:                d,
-		cnpgUnhealthyMinAge: envx.GetenvDuration("HEALTH_CNPG_UNHEALTHY_MIN_AGE", cnpgUnhealthyDefaultMinAge),
+		Deps:                     d,
+		cnpgUnhealthyMinAge:      envx.GetenvDuration("HEALTH_CNPG_UNHEALTHY_MIN_AGE", cnpgUnhealthyDefaultMinAge),
+		cnpgStandbyReseedEnabled: envx.Gate("NODE_AUTOMATION_CNPG_STANDBY_RESEED_ENABLED", true),
 	}
 }
 

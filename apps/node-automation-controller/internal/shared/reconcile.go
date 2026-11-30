@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // ReconcileFunc is the reconcile.Reconciler shape the sweep
@@ -48,7 +49,7 @@ func (r countedReconciler) Reconcile(ctx context.Context, req reconcile.Request)
 			res, err = ctrl.Result{}, fmt.Errorf("panic in reconcile: %v", recovered)
 		}
 	}()
-	res, err = r.fn(ctx, req)
+	res, err = r.fn(heal.WithModule(ctx, r.queue), req)
 	if err != nil {
 		metrics.IncError(r.queue)
 	}

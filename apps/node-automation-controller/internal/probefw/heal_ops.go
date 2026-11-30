@@ -127,6 +127,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 	heals *state.CooldownSet, key string, cooldown time.Duration,
 	now time.Time) (deleted int) {
 
+	ctx = heal.WithModuleIfUnset(ctx, checkName)
 	// Confirm a heal target EXISTS before spending the global heal
 	// budget: a selector that matches nothing (rollout in flight,
 	// stale census) must not burn one of the cluster-wide tokens.

@@ -1,0 +1,190 @@
+package watchdogs
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
+)
+
+func TestObservabilityRingHealer(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	t.Run("observes UNHEALTHY/LEAVING stale peer >15m when heal disabled, forgets via POST /ring when enabled", func(t *testing.T) {
+		var forgotten []string
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		freshTS := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+		ringSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				if err := r.ParseForm(); err == nil && r.FormValue("forget") != "" {
+					forgotten = append(forgotten, r.FormValue("forget"))
+				} else if strings.Contains(string(body), "forget=") {
+					forgotten = append(forgotten, strings.TrimPrefix(string(body), "forget="))
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"shards":[
+				{"id":"loki-stale-0","state":"UNHEALTHY","address":"10.0.0.10:9095","timestamp":%q},
+				{"id":"loki-fresh-1","state":"LEAVING","address":"10.0.0.11:9095","timestamp":%q},
+				{"id":"loki-live-2","state":"UNHEALTHY","address":"10.0.0.12:9095","timestamp":%q}
+			]}`, staleTS, freshTS, staleTS)
+		}))
+		defer ringSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+
+		// loki-live-2 has a Running pod so it must NOT be flagged or forgotten.
+		livePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "loki", Name: "loki-live-2"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.12"},
+		}
+		cs := fake.NewSimpleClientset(livePod)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = ringSrv.Client()
+		probetest.FreezeNow(p.Deps, now)
+
+		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk.ringEndpoints = []obsRingEndpoint{{
+			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
+		}}
+
+		// Default observe mode (ringHealEnabled=false): flags stale peer without POST /ring.
+		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if res.Pass {
+			t.Fatal("stale ring peer must fail check")
+		}
+		if len(forgotten) != 0 {
+			t.Fatalf("expected 0 POST /ring when heal disabled, got %v", forgotten)
+		}
+		if !obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-0", "UNHEALTHY") {
+			t.Fatal("missing stale peer gauge for loki-stale-0")
+		}
+		if obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-live-2", "UNHEALTHY") {
+			t.Fatal("loki-live-2 with live pod must not be marked stale")
+		}
+
+		// Opt-in heal enabled -> sends POST /ring forget=loki-stale-0.
+		chk.ringHealEnabled = true
+		before := testutil.ToFloat64(obsRingPeersForgottenTotal.WithLabelValues("loki"))
+		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if len(forgotten) != 1 || forgotten[0] != "loki-stale-0" {
+			t.Fatalf("forgotten = %v, want [loki-stale-0]", forgotten)
+		}
+		if after := testutil.ToFloat64(obsRingPeersForgottenTotal.WithLabelValues("loki")); after != before+1 {
+			t.Fatalf("obsRingPeersForgottenTotal = %v, want %v", after, before+1)
+		}
+		_ = obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-0", "UNHEALTHY")
+	})
+
+	t.Run("evicts vmagent pod on sustained vm_persistentqueue_bytes_pending when vmsingle/vmauth healthy", func(t *testing.T) {
+		promq.InvalidateAutoDetectCache()
+		t.Cleanup(promq.InvalidateAutoDetectCache)
+
+		vmAgentPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "victoria-metrics", Name: "vmagent-0", UID: types.UID("vmagent-uid-0"),
+				Labels: map[string]string{"app.kubernetes.io/name": "vmagent"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		vmSinglePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "victoria-metrics", Name: "vmsingle-0",
+				Labels: map[string]string{"app.kubernetes.io/name": "vmsingle"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(vmAgentPod, vmSinglePod)
+		// client-go EvictV1 invokes create on "pods" with Subresource == "eviction"
+		var evicted atomic.Int32
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				evicted.Add(1)
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			q := r.FormValue("query")
+			body := `{"status":"success","data":{"resultType":"vector","result":[]}}`
+			switch {
+			case strings.Contains(q, "vm_app_version"):
+				body = `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"1"]}]}}`
+			case strings.Contains(q, "Watchdog"):
+				body = `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"1"]}]}}`
+			case strings.Contains(q, "vm_persistentqueue_bytes_pending"):
+				body = `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"victoria-metrics","pod":"vmagent-0"},"value":[1,"1048576"]}]}}`
+			}
+			_, _ = w.Write([]byte(body))
+		}))
+		defer srv.Close()
+
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL + "/health"
+		p.Cfg.HTTPContent.URLExplicit = true
+		p.Cfg.ObsBackendMode = promq.ObsBackendVictoriaMetrics
+		p.HTTPClient = srv.Client()
+
+		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk.vmQueueEvictEnabled = true
+
+		// Sweep 1 at t0: seeds first-seen, no eviction yet.
+		probetest.FreezeNow(p.Deps, now)
+		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if evicted.Load() != 0 {
+			t.Fatalf("expected 0 evictions on first sight, got %d", evicted.Load())
+		}
+
+		// Sweep 2 at t0+16m: sustained >15m with healthy vmsingle -> evicts pod.
+		probetest.FreezeNow(p.Deps, now.Add(16*time.Minute))
+		before := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent-0"))
+		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if res.Pass {
+			t.Fatal("sustained vm_persistentqueue_bytes_pending must fail check")
+		}
+		if evicted.Load() != 1 {
+			t.Fatalf("expected 1 eviction after 16m, got %d", evicted.Load())
+		}
+		if after := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent-0")); after != before+1 {
+			t.Fatalf("obsVMAgentQueueEvictionsTotal = %v, want %v", after, before+1)
+		}
+
+		// Sweep 3 at t0+30m: inside 1h cooldown -> no second eviction.
+		probetest.FreezeNow(p.Deps, now.Add(30*time.Minute))
+		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if evicted.Load() != 1 {
+			t.Fatalf("expected 1 total eviction inside 1h cooldown, got %d", evicted.Load())
+		}
+		_ = heal.ModuleFromContext(ctx)
+	})
+}

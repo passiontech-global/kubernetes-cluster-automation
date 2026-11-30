@@ -313,6 +313,20 @@ func run(sigCtx context.Context, args []string) error {
 	// healthy (RecordTargetHealthy from each module's recovery path).
 	shared.WireTargetBreaker(cs)
 
+	dryRunRaw := envx.Getenv("NODE_AUTOMATION_DRY_RUN_MODULES", "")
+	dryRunSel, err := registry.ResolveDryRunModules(dryRunRaw)
+	if err != nil {
+		log.Error(err, "invalid NODE_AUTOMATION_DRY_RUN_MODULES", "value", dryRunRaw)
+		return err
+	}
+	heal.ConfigureDryRun(dryRunSel.All, dryRunSel.Modules)
+	shared.WireDryRun(cs)
+	if dryRunSel.All || len(dryRunSel.Modules) > 0 {
+		log.Info("dry-run self-heal mode active",
+			"all", dryRunSel.All, "moduleCount", len(dryRunSel.Modules),
+			"raw", dryRunRaw)
+	}
+
 	// NodeReader on the shared verdict: the maintenance mutex's node
 	// census (active-cordon signal) rides the manager's informer
 	// cache — the same CachedNodeReader posture clusterhealthprobes

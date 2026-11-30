@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -280,6 +281,7 @@ func (p *Periodic) invokeOnce(ctx context.Context, log logr.Logger) {
 // failed" line logs the recovered value plus stack under the
 // module's named logger.
 func (p *Periodic) runOnce(ctx context.Context) (err error) {
+	ctx = heal.WithModule(ctx, p.Name)
 	// Default run budget for modules that declare none:
 	// max(2*Interval, 3m) — a wedged sweep must not park its
 	// goroutine forever, and a run legitimately longer than its

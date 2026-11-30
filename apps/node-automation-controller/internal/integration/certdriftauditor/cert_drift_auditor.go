@@ -256,6 +256,10 @@ type certDriftAuditor struct {
 	caInjectorHeals         state.CooldownSet
 	liveRunInjectDrifted    map[string]bool
 
+	// P1 nebula-pki rotator trigger: 24h cooldown ledger paired with
+	// AnnoLastNebulaRotatorTrigger on CronJob/nebula-cert-rotator.
+	nebulaRotatorHeals state.CooldownSet
+
 	// Per-run read sharing: run() orders the webhook/TLS audits before
 	// auditLiveSockets, which lets the latter reuse the already-read
 	// TLS Secret meta, webhook configs and CRD conversion refs instead
@@ -357,12 +361,14 @@ func (a *certDriftAuditor) run(ctx context.Context) error {
 	a.liveDriftEventSent.PruneExpired(now, liveDriftEventCooldown)
 	a.liveDriftRolloutHeals.PruneExpired(now, liveDriftRolloutCooldown)
 	a.caInjectorHeals.PruneExpired(now, caInjectorBounceCooldown)
+	a.nebulaRotatorHeals.PruneExpired(now, nebulaRotatorCooldown)
 	webhookErr := a.auditWebhookCABundles(ctx)
 	tlsErr := a.auditTLSSecrets(ctx)
 	trustErr := a.auditTrustBundles(ctx)
 	liveErr := a.auditLiveSockets(ctx)
 	issuerErr := a.auditIssuers(ctx)
-	return errors.Join(webhookErr, tlsErr, trustErr, liveErr, issuerErr)
+	nebulaErr := a.auditNebulaPKI(ctx)
+	return errors.Join(webhookErr, tlsErr, trustErr, liveErr, issuerErr, nebulaErr)
 }
 
 // ---------------------------------------------------------------------------

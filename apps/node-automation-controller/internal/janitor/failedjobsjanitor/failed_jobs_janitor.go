@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -70,6 +71,10 @@ type failedJobsJanitor struct {
 	// vanished) gets its series deleted so /metrics never leaks a
 	// stale "stuck" series.
 	stuckEmitted state.GaugeLedger[stuckTerminatingKey]
+	// verdict + orphanHeals gate orphaned Tekton/Shipwright run
+	// cancellations (orphaned_run_heal.go).
+	verdict     *maintenance.Verdict
+	orphanHeals state.CooldownSet
 	// succeededJobGCDisabled opts out of the default-ON Wave 8 #6b
 	// Complete-Job >7d TTL GC (NODE_AUTOMATION_SUCCEEDED_JOB_GC_ENABLED=false).
 	succeededJobGCDisabled bool
@@ -87,6 +92,7 @@ func Setup(d shared.Deps) error {
 			cs:                     d.CS,
 			dyn:                    d.Dyn,
 			meta:                   d.Meta,
+			verdict:                d.Maintenance,
 			queue:                  d.Name,
 			now:                    shared.SystemClock,
 			succeededJobGCDisabled: !succeededGC,
@@ -111,6 +117,7 @@ func (j *failedJobsJanitor) run(ctx context.Context) error {
 	// one pod scan per namespace per run, not two.
 	census := &pvcCensus{}
 	return errors.Join(j.sweepCompletedRuns(ctx),
+		j.healOrphanedRuns(ctx),
 		j.sweepOrphanWorkspacePVCs(ctx, census),
 		j.auditStuckTerminating(ctx, census))
 }

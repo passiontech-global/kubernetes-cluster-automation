@@ -105,6 +105,47 @@ func ValidGroups() []string {
 	return groups
 }
 
+// DryRunSelection holds the resolved NODE_AUTOMATION_DRY_RUN_MODULES
+// allowlist: All is true when "*" is present, otherwise Modules holds
+// the expanded registry module names.
+type DryRunSelection struct {
+	All     bool
+	Modules map[string]bool
+}
+
+// ResolveDryRunModules parses NODE_AUTOMATION_DRY_RUN_MODULES ("*" or
+// comma-separated module names / "@group" selectors) against Modules.
+// Empty/whitespace input returns an empty selection (dry-run off).
+func ResolveDryRunModules(raw string) (DryRunSelection, error) {
+	entries := ParseModulesFlag(raw)
+	if len(entries) == 0 {
+		return DryRunSelection{}, nil
+	}
+	var filtered []string
+	hasWildcard := false
+	for _, e := range entries {
+		if e == "*" {
+			hasWildcard = true
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	if len(filtered) > 0 {
+		mods, err := FilterModules(filtered)
+		if err != nil {
+			return DryRunSelection{}, err
+		}
+		if !hasWildcard {
+			out := make(map[string]bool, len(mods))
+			for _, m := range mods {
+				out[m.Name] = true
+			}
+			return DryRunSelection{Modules: out}, nil
+		}
+	}
+	return DryRunSelection{All: true}, nil
+}
+
 // SetupModules wires the allowlisted modules on the manager,
 // registry order. The queue's error-metric series are predeclared
 // for the FULL registry first — /metrics must expose the complete

@@ -6,8 +6,6 @@ package cronjobcatchup
 import (
 	"context"
 	"fmt"
-	"maps"
-	"strings"
 
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
@@ -15,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 // capped enforces the in-memory 1-catchup-per-cronjob-per-day limit
@@ -73,43 +72,10 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 	// the daily-cap stamp — a pinned now (tests) must pin both,
 	// and on a real clock the two can never straddle midnight.
 	now := c.now.Now()
-	labels := maps.Clone(liveCJ.Spec.JobTemplate.Labels)
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	labels[catchupLabel] = liveCJ.Name
-	annotations := maps.Clone(liveCJ.Spec.JobTemplate.Annotations)
-	if annotations == nil {
-		annotations = map[string]string{}
-	}
-	annotations["cronjob.kubernetes.io/instantiate"] = "manual"
-	// DNS-1123 subdomain caps the Job name at 63 chars but a CronJob
-	// name can reach 52 — a naive "<cj>-catchup-<unix>" overflows and
-	// Create fails Invalid forever. Truncate the CronJob-name portion
-	// so the always-meaningful suffix fits, and drop trailing
-	// separators so the name still ends alphanumeric.
 	suffix := fmt.Sprintf("-catchup-%d", now.Unix())
-	name := liveCJ.Name
-	if max := catchupJobNameMax - len(suffix); len(name) > max {
-		name = strings.TrimRight(name[:max], "-.")
-	}
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        name + suffix,
-			Namespace:   liveCJ.Namespace,
-			Labels:      labels,
-			Annotations: annotations,
-			// Owner the catch-up Job to its CronJob: the Job
-			// controller's concurrencyPolicy (Forbid/Replace)
-			// counts only owned Jobs, and ownerRef GC reaps the
-			// catch-up with its CronJob instead of stranding it.
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(liveCJ,
-					batchv1.SchemeGroupVersion.WithKind("CronJob")),
-			},
-		},
-		Spec: *liveCJ.Spec.JobTemplate.Spec.DeepCopy(),
-	}
+	job := kube.ManualJobFromCronJob(liveCJ, suffix, map[string]string{
+		catchupLabel: liveCJ.Name,
+	})
 	if _, err := c.cs.BatchV1().Jobs(liveCJ.Namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
 		metrics.IncError(c.queue)
 		log.Error(err, "create catch-up job failed",

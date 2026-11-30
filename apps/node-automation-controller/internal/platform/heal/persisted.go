@@ -83,6 +83,9 @@ func StampPersistedMulti(ctx context.Context, obj metav1.Object,
 	patch func(ctx context.Context, data []byte) error,
 	annoKeys []string, ledger *state.CooldownSet, ledgerKey string,
 	now time.Time) error {
+	if checkDryRunAt(ctx, nil, obj, "stamp-annotation", now) {
+		return nil
+	}
 	annos := make(map[string]any, len(annoKeys))
 	stamp := now.UTC().Format(time.RFC3339)
 	for _, k := range annoKeys {
@@ -140,6 +143,10 @@ func AllowedVPersisted(ctx context.Context, log logr.Logger,
 		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
 		return false, false
 	}
+	if ObjectSelfHealMode(ctx, obj) != "" {
+		checkDryRunAt(ctx, cs, obj, "heal", now)
+		return false, false
+	}
 	// The ledger half is already checked — pass a nil heals so
 	// AllowedV runs only its mutex + budget gates.
 	return AllowedV(ctx, log, v, cs, dyn, nil, key, cooldown, now)
@@ -161,6 +168,10 @@ func AllowedOnNodePersisted(ctx context.Context, log logr.Logger,
 	}
 	if PersistedCooledDown(ctx, heals, obj, annoKey, key, cooldown, now) {
 		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
+		return false, false
+	}
+	if ObjectSelfHealMode(ctx, obj) != "" {
+		checkDryRunAt(ctx, cs, obj, "heal", now)
 		return false, false
 	}
 	return AllowedOnNode(ctx, log, v, cs, dyn, nil, key, nodeName, 0, now)
@@ -186,6 +197,10 @@ func AllowedUpgradeOnlyPersisted(ctx context.Context, log logr.Logger,
 	}
 	if PersistedCooledDown(ctx, heals, obj, annoKey, key, cooldown, now) {
 		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
+		return false, false
+	}
+	if ObjectSelfHealMode(ctx, obj) != "" {
+		checkDryRunAt(ctx, cs, obj, "heal", now)
 		return false, false
 	}
 	return AllowedUpgradeOnly(ctx, log, v, cs, dyn, key, now)

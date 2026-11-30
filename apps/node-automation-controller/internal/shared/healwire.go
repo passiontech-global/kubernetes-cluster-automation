@@ -183,3 +183,14 @@ func WireTargetBreaker(cs kubernetes.Interface) {
 			metrics.HealTargetCircuitBrokenTotal.DeleteLabelValues)
 	})
 }
+
+// WireDryRun installs the process-global dry-run hook bridging
+// platform/heal's central dry-run/audit/disabled enforcement to
+// node_automation_dry_run_actions_total and a fallback Kubernetes
+// clientset for callers that do not pass cs directly.
+func WireDryRun(cs kubernetes.Interface) {
+	heal.SetDryRunEventCS(cs)
+	heal.SetDryRunHook(func(sig heal.DryRunSignal) {
+		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
+	})
+}

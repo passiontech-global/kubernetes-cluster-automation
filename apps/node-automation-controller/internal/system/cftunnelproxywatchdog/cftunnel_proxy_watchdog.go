@@ -37,6 +37,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -110,12 +111,15 @@ const (
 	// "authentication error" (dead API token). The watchdog's 5m
 	// sweep reads a bounded log tail and mirrors the finding to the
 	// gauge; a clean tail for a full clear-window resets it.
-	cfTunnelGatewayCtrlSelector = "app.kubernetes.io/name=cloudflare-tunnel-gateway-controller"
-	cfTunnelSyncErrSinceSeconds = int64(300)
-	cfTunnelSyncErrTailLines    = int64(200)
-	cfTunnelSyncErrClearAfter   = 5 * time.Minute
-	cfTunnelSyncErrLogTimeout   = 8 * time.Second
-	cfTunnelSyncErrLogMaxBytes  = 256 << 10
+	cfTunnelGatewayCtrlSelector   = "app.kubernetes.io/name=cloudflare-tunnel-gateway-controller"
+	cfTunnelGatewayCtrlDeployName = "cloudflare-tunnel-gateway-controller"
+	cfTunnelSyncErrSinceSeconds   = int64(300)
+	cfTunnelSyncErrTailLines      = int64(200)
+	cfTunnelSyncErrClearAfter     = 5 * time.Minute
+	cfTunnelSyncErrHealCooldown   = time.Hour
+	cfTunnelSyncErrMinSweeps      = 2
+	cfTunnelSyncErrLogTimeout     = 8 * time.Second
+	cfTunnelSyncErrLogMaxBytes    = 256 << 10
 )
 
 type cfTunnelProxyWatchdog struct {
@@ -159,7 +163,11 @@ type cfTunnelProxyWatchdog struct {
 	// state.CooldownSet is the shared last-stamp ledger — the
 	// hand-rolled map it replaced did exactly its Stamp/CooledDown/
 	// Forget job.
-	syncErrLast state.CooldownSet
+	syncErrLast      state.CooldownSet
+	syncErrStreak    state.StreakLedger
+	syncHealCooldown state.CooldownSet
+	syncHealEnabled  bool
+	syncHealMode     string
 	// podCensus memoizes the per-sweep pod lists — the three duties
 	// (resync, wedge scan, sync-error audit) each used to LIST the
 	// same namespaces under different selectors; one unfiltered
@@ -226,16 +234,27 @@ func matchPodSelector(pods []corev1.Pod, selStr string) ([]corev1.Pod, error) {
 func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, configFromEnv, func(cfg watchdogConfig) error {
 		logf.Log.WithName(d.Name).Info("registered",
-			"namespace", cfg.namespace, "interval", cfg.interval)
-		w := &cfTunnelProxyWatchdog{cs: d.CS, dyn: d.Dyn, queue: d.Name, namespace: cfg.namespace, verdict: d.Maintenance}
+			"namespace", cfg.namespace, "interval", cfg.interval,
+			"syncHealEnabled", cfg.syncHealEnabled, "syncHealMode", cfg.syncHealMode)
+		w := &cfTunnelProxyWatchdog{
+			cs:              d.CS,
+			dyn:             d.Dyn,
+			queue:           d.Name,
+			namespace:       cfg.namespace,
+			verdict:         d.Maintenance,
+			syncHealEnabled: cfg.syncHealEnabled,
+			syncHealMode:    cfg.syncHealMode,
+		}
 		return shared.AddPeriodic(d.Mgr, w.queue, cfg.interval, w.run)
 	})
 }
 
 // watchdogConfig is the module's env-resolved knob set.
 type watchdogConfig struct {
-	namespace string
-	interval  time.Duration
+	namespace       string
+	interval        time.Duration
+	syncHealEnabled bool
+	syncHealMode    string
 }
 
 // configFromEnv resolves the CF_TUNNEL_WATCHDOG_* knobs.
@@ -244,9 +263,16 @@ type watchdogConfig struct {
 // is disabled (CF_TUNNEL_WATCHDOG_ENABLED=false, resolved by
 // setupModules into Deps.Disabled).
 func configFromEnv() watchdogConfig {
+	mode := strings.ToLower(strings.TrimSpace(envx.Getenv("CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE", "evict")))
+	if mode != "evict" && mode != "resync" {
+		logf.Log.Info("WARN: invalid CF_TUNNEL_GATEWAY_SYNC_HEAL_MODE — falling back to evict", "value", mode)
+		mode = "evict"
+	}
 	return watchdogConfig{
-		namespace: envx.Getenv("CF_TUNNEL_WATCHDOG_NAMESPACE", "cloudflare-tunnel-system"),
-		interval:  envx.GetenvDuration("CF_TUNNEL_WATCHDOG_INTERVAL", 5*time.Minute),
+		namespace:       envx.Getenv("CF_TUNNEL_WATCHDOG_NAMESPACE", "cloudflare-tunnel-system"),
+		interval:        envx.GetenvDuration("CF_TUNNEL_WATCHDOG_INTERVAL", 5*time.Minute),
+		syncHealEnabled: envx.Gate("CF_TUNNEL_GATEWAY_SYNC_HEAL_ENABLED", false),
+		syncHealMode:    mode,
 	}
 }
 

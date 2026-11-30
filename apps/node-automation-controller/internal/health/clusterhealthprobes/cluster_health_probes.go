@@ -71,6 +71,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/ported"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
@@ -295,7 +296,11 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				// the dying pod never ran — the surviving leader's
 				// next cycle reports it.
 				if ctx.Err() == nil {
-					outcomes[idx] = runCheckIsolated(p.checks[idx], ctx,
+					checkCtx := ctx
+					if heal.IsDryRunModule(p.Name) {
+						checkCtx = heal.WithForceDryRun(checkCtx)
+					}
+					outcomes[idx] = runCheckIsolated(p.checks[idx], checkCtx,
 						p.Cfg.Timeouts.PerCheck)
 				}
 				finished <- idx
@@ -430,6 +435,7 @@ func runCheckIsolated(entry checkEntry, ctx context.Context,
 	}()
 	cctx, cancel := context.WithTimeout(ctx, perCheck)
 	defer cancel()
+	cctx = heal.WithModule(cctx, entry.name)
 	res := entry.check.Run(cctx)
 	// An Infra error or per-check timeout is "can't tell", never
 	// "healthy": a check that ignores cctx.Done and returns Pass:true

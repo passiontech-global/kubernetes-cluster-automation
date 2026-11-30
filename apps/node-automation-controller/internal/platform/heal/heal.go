@@ -276,6 +276,9 @@ func DeletePod(ctx context.Context, cs kubernetes.Interface,
 	heals *state.CooldownSet, key string, pod *corev1.Pod,
 	now time.Time) (bool, error) {
 
+	if checkDryRunAt(ctx, cs, pod, "delete-pod", now) {
+		return false, nil
+	}
 	deferred, err := preparePodDisruption(ctx, cs, pod, now)
 	if err != nil || deferred {
 		return false, err
@@ -332,6 +335,9 @@ func ForceDeletePod(ctx context.Context, cs kubernetes.Interface,
 	now time.Time) (bool, error) {
 
 	if len(kube.PodClaimedPVCs(pod)) > 0 {
+		return false, nil
+	}
+	if checkDryRunAt(ctx, cs, pod, "force-delete-pod", now) {
 		return false, nil
 	}
 	deferred, err := preparePodDisruption(ctx, cs, pod, now)
@@ -419,6 +425,9 @@ func evictPod(ctx context.Context, cs kubernetes.Interface,
 	heals *state.CooldownSet, key string, pod *corev1.Pod,
 	now time.Time) (evicted, refused, notFound bool, err error) {
 
+	if checkDryRunAt(ctx, cs, pod, "evict-pod", now) {
+		return false, true, false, nil
+	}
 	deferred, err := preparePodDisruption(ctx, cs, pod, now)
 	if err != nil {
 		return false, false, false, err

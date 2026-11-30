@@ -183,6 +183,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGClusterHealth(
 	p.checkCNPGFencedInstances(ctx, log, clusters, now, minAge,
 		emit, live)
 
+	// (6) standby-only CNPG LocalPV reseed: deletes stranded standby
+	// PVC+Pod on confirmed-dead nodes when quorum + fresh backup hold.
+	p.checkCNPGStandbyReseed(ctx, log, clusters, now)
+
 	// Resolved signatures re-arm: a phase that lands or a count that
 	// catches up drops its first-seen entry so a later flap measures
 	// a fresh window, and the emitted ledger prunes the series.

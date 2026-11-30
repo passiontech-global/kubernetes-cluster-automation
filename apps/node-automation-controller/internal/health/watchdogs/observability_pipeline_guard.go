@@ -52,6 +52,16 @@ type observabilityPipelineCheck struct {
 	culpritEmitted state.GaugeLedger[culpritKey]
 	growthStreak   state.StreakLedger
 	cardEvented    state.SeenSet
+
+	// Ring & vmagent persistent-queue healer config & state (observability_ring_healer.go).
+	ringHealEnabled     bool
+	vmQueueEvictEnabled bool
+	ringEndpoints       []obsRingEndpoint
+	ringPeerSeen        state.FirstSeenLedger
+	ringEmitted         state.GaugeLedger[ringPeerKey]
+	ringHeals           state.CooldownSet
+	vmQueueSeen         state.FirstSeenLedger
+	vmQueueHeals        state.CooldownSet
 }
 
 // NewObservabilityPipelineGuardCheck builds the
@@ -63,6 +73,8 @@ func NewObservabilityPipelineGuardCheck(d *probefw.Deps) probefw.Check {
 			headSeriesWarn:    envx.GetenvFloatPositive("NODE_AUTOMATION_OBS_HEAD_SERIES_WARN", defaultObsHeadSeriesWarn),
 			growthPerHourWarn: envx.GetenvFloatPositive("NODE_AUTOMATION_OBS_HEAD_SERIES_GROWTH_PER_HOUR", defaultObsHeadSeriesGrowthPerHour),
 		},
+		ringHealEnabled:     envx.Gate("NODE_AUTOMATION_OBS_RING_HEAL_ENABLED", false),
+		vmQueueEvictEnabled: envx.Gate("NODE_AUTOMATION_VMAGENT_QUEUE_EVICT_ENABLED", false),
 	}
 }
 
@@ -190,7 +202,8 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 	degraded := map[string]bool{}
 	inconclusive := false
 
-	backend := p.PromBackend(ctx)
+	rawBackend := p.PromBackend(ctx)
+	backend := rawBackend
 	if backend == promq.BackendUnknown {
 		// Fall back to Prometheus queries when the backend could not be
 		// determined (e.g. generic mock or transport failure), so
@@ -276,6 +289,10 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 	p.evalCardinality(ctx, log, &rep, backend, last, degraded, &inconclusive,
 		results[headIdx].series, results[headIdx].err,
 		results[growthIdx].series, results[growthIdx].err)
+	p.reconcileObsRings(ctx, log, &rep, p.Now())
+	if rawBackend == promq.BackendVictoriaMetrics {
+		p.reconcileVMAgentQueue(ctx, log, &rep, p.Now())
+	}
 	// Recovery prune — a conclusive cycle in which a component is no
 	// longer degraded clears its episode marker so a later relapse
 	// emits a fresh Warning Event instead of being deduped against

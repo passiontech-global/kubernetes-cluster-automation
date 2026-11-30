@@ -244,6 +244,18 @@ const (
 	// LabelVeleroRetryOf labels an auto-retried Velero Backup with the name
 	// of the failed Backup it replaces.
 	LabelVeleroRetryOf = "passiontech.dev/retry-of"
+	// AnnoSelfHeal controls per-object self-healing mode: "audit" or
+	// "disabled" suppresses live mutations, emits
+	// node_automation_dry_run_actions_total and records a k8s Event.
+	AnnoSelfHeal = "passiontech.dev/self-heal"
+	// AnnoLastCNPGReseed records the RFC3339 timestamp of the last
+	// standby-only CNPG LocalPV PVC+Pod reseed on the CNPG Cluster CR
+	// (2h cooldown).
+	AnnoLastCNPGReseed = "passiontech.dev/last-cnpg-reseed"
+	// AnnoLastNebulaRotatorTrigger records the RFC3339 timestamp of
+	// the last manual nebula-cert-rotator Job triggered by
+	// cert-drift-auditor on CronJob/nebula-cert-rotator (24h cooldown).
+	AnnoLastNebulaRotatorTrigger = "passiontech.dev/last-nebula-rotator-trigger"
 )
 
 // ---------------------------------------------------------------------------

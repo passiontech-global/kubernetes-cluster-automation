@@ -8,12 +8,20 @@ package cftunnelproxywatchdog
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -47,7 +55,9 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 			"error", err.Error())
 		return
 	}
+	w.syncHealCooldown.PruneExpired(now, cfTunnelSyncErrHealCooldown)
 	errSeen := false
+	var erroredPod *corev1.Pod
 	readOK := false
 	readFailed := false
 	for i := range pods {
@@ -70,23 +80,154 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 		readOK = true
 		if controllerSyncErrors(logs) {
 			errSeen = true
+			erroredPod = &pods[i]
 			break
 		}
 	}
 	if errSeen {
 		w.syncErrLast.Stamp(w.namespace, now)
+		streak := w.syncErrStreak.Hit(w.namespace)
 		metrics.CFTunnelGatewaySyncError.WithLabelValues(w.namespace).Set(1)
 		log.Info("gateway controller sync error detected",
-			"namespace", w.namespace, "pods", len(pods))
+			"namespace", w.namespace, "pods", len(pods), "streak", streak)
+		if w.syncHealEnabled && streak >= cfTunnelSyncErrMinSweeps {
+			w.healSustainedSyncError(ctx, log, pods, erroredPod, now)
+		}
 		return
 	}
 	if _, stamped := w.syncErrLast.Last(w.namespace); stamped && readOK && !readFailed &&
 		!w.syncErrLast.CooledDown(w.namespace, cfTunnelSyncErrClearAfter, now) {
 		metrics.CFTunnelGatewaySyncError.WithLabelValues(w.namespace).Set(0)
 		w.syncErrLast.Forget(w.namespace)
+		w.syncErrStreak.Reset(w.namespace)
 		log.Info("gateway controller sync error cleared",
 			"namespace", w.namespace)
 	}
+}
+
+func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
+	ctx context.Context, log logr.Logger, pods []corev1.Pod,
+	erroredPod *corev1.Pod, now time.Time) {
+
+	if w.syncHealCooldown.CooledDown(w.namespace, cfTunnelSyncErrHealCooldown, now) {
+		log.Info("skip gateway sync heal: inside 1h cooldown", "namespace", w.namespace)
+		return
+	}
+	dep, err := w.cs.AppsV1().Deployments(w.namespace).Get(ctx, cfTunnelGatewayCtrlDeployName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	if err != nil {
+		metrics.IncError(w.queue)
+		log.Error(err, "get gateway controller deployment failed — sync heal skipped",
+			"namespace", w.namespace, "deployment", cfTunnelGatewayCtrlDeployName)
+		return
+	}
+	if dep.Status.ReadyReplicas < 1 {
+		log.Info("skip gateway sync heal: readyReplicas < 1",
+			"namespace", w.namespace, "readyReplicas", dep.Status.ReadyReplicas)
+		return
+	}
+
+	if w.syncHealMode == "resync" {
+		if w.dyn != nil {
+			proceed, unverifiable := heal.AllowedUpgradeOnly(ctx, log, w.verdict,
+				w.cs, w.dyn, w.namespace, now)
+			if unverifiable {
+				metrics.IncError(w.queue)
+				return
+			}
+			if !proceed {
+				return
+			}
+		}
+		if heal.CheckDryRun(ctx, w.cs, dep, "stamp-force-resync") {
+			return
+		}
+		patch, err := kube.MergePatchAnnos(map[string]any{
+			cfTunnelResyncAnno: strconv.FormatInt(now.Unix(), 10),
+		})
+		if err != nil {
+			metrics.IncError(w.queue)
+			return
+		}
+		if _, err := w.cs.AppsV1().Deployments(w.namespace).Patch(
+			ctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			metrics.IncError(w.queue)
+			log.Error(err, "stamp gateway force-resync failed", "deployment", w.namespace+"/"+dep.Name)
+			return
+		}
+		w.syncHealCooldown.Stamp(w.namespace, now)
+		metrics.CFTunnelGatewaySyncHealsTotal.WithLabelValues(w.namespace, "force-resync").Inc()
+		log.Info("ACTION: stamped force-resync on gateway controller deployment after sustained sync errors",
+			"namespace", w.namespace, "deployment", dep.Name)
+		return
+	}
+
+	target := pickSyncHealPod(pods, erroredPod)
+	if target == nil {
+		return
+	}
+	var evicted, refused bool
+	var evictErr error
+	if w.dyn != nil {
+		var proceed, unverifiable bool
+		proceed, unverifiable, evicted, refused, evictErr = heal.EvictPodV(
+			ctx, log, w.verdict, w.cs, w.dyn, &w.syncHealCooldown,
+			w.namespace, cfTunnelSyncErrHealCooldown, target, now)
+		if unverifiable {
+			metrics.IncError(w.queue)
+			return
+		}
+		if !proceed || refused {
+			return
+		}
+	} else {
+		evicted, refused, evictErr = heal.EvictPod(
+			ctx, w.cs, &w.syncHealCooldown, w.namespace, target, now)
+		if refused {
+			return
+		}
+	}
+	if evictErr != nil {
+		metrics.IncError(w.queue)
+		log.Error(evictErr, "gateway controller pod eviction failed",
+			"pod", target.Namespace+"/"+target.Name)
+		return
+	}
+	if evicted {
+		metrics.CFTunnelGatewaySyncHealsTotal.WithLabelValues(w.namespace, "evict-pod").Inc()
+		_ = kube.EmitWarningEvent(ctx, w.cs, kube.WarningEvent{
+			Name:      kube.TruncatedEventName("cf-gateway-sync-heal."+target.Name, w.namespace+"/"+target.Name, now),
+			Namespace: w.namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  target.Namespace,
+				Name:       target.Name,
+				UID:        target.UID,
+			},
+			Reason:            "CFTunnelGatewaySyncHeal",
+			Note:              fmt.Sprintf("Evicted gateway controller pod %s after >=2 sweeps of cf-gateway-sync-error", target.Name),
+			ReportingInstance: w.queue,
+			Now:               now,
+		})
+		log.Info("ACTION: evicted gateway controller pod after sustained sync errors",
+			"namespace", w.namespace, "pod", target.Name)
+	}
+}
+
+func pickSyncHealPod(pods []corev1.Pod, preferred *corev1.Pod) *corev1.Pod {
+	if preferred != nil && preferred.DeletionTimestamp == nil && preferred.Status.Phase == corev1.PodRunning {
+		return preferred
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning {
+			return p
+		}
+	}
+	return nil
 }
 
 // controllerLogTail is the bounded GetLogs tail of one controller

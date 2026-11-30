@@ -60,9 +60,6 @@ const (
 	// keeps a */5-minute job from being flagged during a routine
 	// apiserver blip — one missed tick is normal controller behavior.
 	catchupMinStaleGrace = 30 * time.Minute
-	// catchupJobNameMax is the DNS-1123 subdomain ceiling a Job name
-	// must fit — "<cj>-catchup-<unix>" is truncated to stay under it.
-	catchupJobNameMax = 63
 
 	// missedStartsLimit mirrors the CronJob controller's hard cap:
 	// more than 100 missed start times and kube-controller-manager

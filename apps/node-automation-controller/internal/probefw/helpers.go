@@ -434,6 +434,7 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
 	checkName, targetKey string, pod *corev1.Pod,
 	cooldown time.Duration, now time.Time) bool {
 
+	ctx = heal.WithModuleIfUnset(ctx, checkName)
 	key := SelfHealKey(checkName, targetKey)
 	proceed, unverifiable := d.HealAllowed(ctx, log,
 		&d.Heals, key, cooldown, now)
@@ -488,6 +489,7 @@ func (d *Deps) DeletePodHealOnNode(ctx context.Context, log logr.Logger,
 	checkName, targetKey string, pod *corev1.Pod,
 	cooldown time.Duration, now time.Time) bool {
 
+	ctx = heal.WithModuleIfUnset(ctx, checkName)
 	key := SelfHealKey(checkName, targetKey)
 	proceed, unverifiable := d.HealAllowedOnNode(ctx, log,
 		&d.Heals, key, pod.Spec.NodeName, cooldown, now)
