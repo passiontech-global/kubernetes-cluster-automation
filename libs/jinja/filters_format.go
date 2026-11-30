@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // pyFormat implements the python printf-style subset used by the
@@ -87,6 +88,9 @@ func pyFormat(format string, args []any) (string, error) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
 			if iv, ok := ToInt(a); ok {
+				if iv < 0 || iv > utf8.MaxRune {
+					return "", fmt.Errorf("format: %%c arg %d out of Unicode range", iv)
+				}
 				b.WriteString(string(rune(iv)))
 			} else if sv := Stringify(a); sv != "" {
 				// First RUNE, not first byte — sv[:1] split a

@@ -539,26 +539,7 @@ func regexFindallBounded(entry *regexEntry, s string) (*List, error) {
 				if len(out) >= maxSeqElems {
 					return nil, fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
 				}
-				switch {
-				case len(m) > 4:
-					grps := make([]any, 0, len(m)/2-1)
-					for k := 2; k < len(m); k += 2 {
-						if m[k] >= 0 {
-							grps = append(grps, s[m[k]+startPos:m[k+1]+startPos])
-						} else {
-							grps = append(grps, "")
-						}
-					}
-					out = append(out, &List{grps})
-				case len(m) == 4:
-					if m[2] >= 0 {
-						out = append(out, s[m[2]+startPos:m[3]+startPos])
-					} else {
-						out = append(out, "")
-					}
-				default:
-					out = append(out, s[m0:m1])
-				}
+				out = appendSubmatchIndices(out, s, m, startPos)
 			}
 			if len(batch) < batchSize {
 				break
@@ -585,32 +566,42 @@ func regexFindallBounded(entry *regexEntry, s string) (*List, error) {
 		return &List{out}, nil
 	}
 
-	// Capture groups present with left anchor: count matches with FindAllString first
-	// so inputs exceeding maxSeqElems fail without allocating 1,000,001 []string slices.
-	strs := re.FindAllString(s, maxSeqElems+1)
-	if len(strs) > maxSeqElems {
+	// Single-pass bounded submatch index scan avoids running two regex passes
+	// or allocating intermediate []string slices when matches exceed maxSeqElems.
+	matches := re.FindAllStringSubmatchIndex(s, maxSeqElems+1)
+	if len(matches) > maxSeqElems {
 		return nil, fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
 	}
-	if len(strs) == 0 {
+	if len(matches) == 0 {
 		return &List{}, nil
 	}
-	matches := re.FindAllStringSubmatch(s, len(strs))
 	out := make([]any, 0, len(matches))
 	for _, m := range matches {
-		switch {
-		case len(m) > 2:
-			// Multiple capture groups — python findall yields a
-			// tuple of ALL groups per match, not just group 1.
-			grps := make([]any, 0, len(m)-1)
-			for _, g := range m[1:] {
-				grps = append(grps, g)
-			}
-			out = append(out, &List{grps})
-		case len(m) == 2:
-			out = append(out, m[1])
-		default:
-			out = append(out, m[0])
-		}
+		out = appendSubmatchIndices(out, s, m, 0)
 	}
 	return &List{out}, nil
+}
+
+func appendSubmatchIndices(out []any, s string, m []int, offset int) []any {
+	switch {
+	case len(m) > 4:
+		// Multiple capture groups — python findall yields a
+		// tuple of ALL groups per match, not just group 1.
+		grps := make([]any, 0, len(m)/2-1)
+		for k := 2; k < len(m); k += 2 {
+			if m[k] >= 0 {
+				grps = append(grps, s[m[k]+offset:m[k+1]+offset])
+			} else {
+				grps = append(grps, "")
+			}
+		}
+		return append(out, &List{grps})
+	case len(m) == 4:
+		if m[2] >= 0 {
+			return append(out, s[m[2]+offset:m[3]+offset])
+		}
+		return append(out, "")
+	default:
+		return append(out, s[m[0]+offset:m[1]+offset])
+	}
 }

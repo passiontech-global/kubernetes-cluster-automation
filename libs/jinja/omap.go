@@ -124,6 +124,14 @@ func (m *OMap) Str(k string) string {
 // scalarStr coerces one jinja value to the scalar string form the
 // registry helpers expect. Shared by Str and StrMap.
 func scalarStr(v any) string {
+	steps := 0
+	return scalarStrAt(v, 0, &steps)
+}
+
+func scalarStrAt(v any, depth int, steps *int) string {
+	if stepBudgetExhausted(steps) || depth > walkMaxDepth {
+		return ""
+	}
 	switch t := v.(type) {
 	case nil:
 		return ""
@@ -177,9 +185,13 @@ func scalarStr(v any) string {
 		// through to fmt.Sprint's "[a b]" repr. Coerce element-wise —
 		// the same scalar treatment []any elements get — joined
 		// with ',' like the registry list spellings (join(',')).
-		parts := make([]string, rv.Len())
+		n := rv.Len()
+		if n > maxSeqElems {
+			return ""
+		}
+		parts := make([]string, n)
 		for i := range parts {
-			parts[i] = scalarStr(rv.Index(i).Interface())
+			parts[i] = scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
 		}
 		return strings.Join(parts, ",")
 	} else if rv.Kind() == reflect.Map {

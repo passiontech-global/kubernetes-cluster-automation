@@ -666,9 +666,9 @@ func TestBinOpIntegerFastPathExcludesFloats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MinInt64 // -1: %v", err)
 	}
-	qf, ok := q.(float64)
-	if !ok || qf != 9223372036854775808.0 {
-		t.Fatalf("MinInt64 // -1 = %#v, want float64 9223372036854775808", q)
+	qu, ok := q.(uint64)
+	if !ok || qu != uint64(1)<<63 {
+		t.Fatalf("MinInt64 // -1 = %T(%#v), want uint64(1<<63)", q, q)
 	}
 	m, err := binOp("%", mi, i(-1))
 	if err != nil {

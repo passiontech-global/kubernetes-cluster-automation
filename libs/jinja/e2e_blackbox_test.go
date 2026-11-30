@@ -629,7 +629,7 @@ func TestE2ETier2_MinInt64AndUint64Arithmetic(t *testing.T) {
 	}{
 		{"min64_plus_ubig", `{{ min64 + u_big }}`, "1"},
 		{"ubig_plus_neg5", `{{ u_big + (-5) }}`, "9223372036854775804"},
-		{"min64_floordiv_neg1", `{{ min64 // -1 }}`, "9.223372036854776e+18"},
+		{"min64_floordiv_neg1", `{{ min64 // -1 }}`, "9223372036854775808"},
 		{"min64_floordiv_neg1_eq_2pow63", `{{ (min64 // -1) == (max64 + 1) }}`, "True"},
 		{"min64_mod_neg1", `{{ min64 % -1 }}`, "0"},
 		{"min64_negate_unary", `{{ -min64 }}`, "9223372036854775808"},

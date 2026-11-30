@@ -188,9 +188,9 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		if len(args) > 0 {
 			sep = Stringify(args[0])
 		}
-		items := ToIter(v)
-		if len(items) > maxSeqElems {
-			return nil, fmt.Errorf("join: %d elements exceeds cap %d", len(items), maxSeqElems)
+		items, err := toIterBounded(v, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("join: %w", err)
 		}
 		parts := make([]string, 0, len(items))
 		total := 0
@@ -217,7 +217,11 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		// Clone: ToIter hands back the LIVE backing slice of a
 		// *List/[]any — wrapping it unchecked let .pop()/.append()
 		// on the result mutate the caller's original value.
-		return &List{slices.Clone(ToIter(v))}, nil
+		items, err := toIterBounded(v, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("list: %w", err)
+		}
+		return &List{slices.Clone(items)}, nil
 	case "length", "count":
 		switch t := v.(type) {
 		case string:
@@ -243,12 +247,26 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		}
 		return int64(0), nil
 	case "first":
+		if s, ok := v.(string); ok {
+			if s == "" {
+				return Undefined{"first"}, nil
+			}
+			r, _ := utf8.DecodeRuneInString(s)
+			return string(r), nil
+		}
 		l := ToIter(v)
 		if len(l) == 0 {
 			return Undefined{"first"}, nil
 		}
 		return l[0], nil
 	case "last":
+		if s, ok := v.(string); ok {
+			if s == "" {
+				return Undefined{"last"}, nil
+			}
+			r, _ := utf8.DecodeLastRuneInString(s)
+			return string(r), nil
+		}
 		l := ToIter(v)
 		if len(l) == 0 {
 			return Undefined{"last"}, nil

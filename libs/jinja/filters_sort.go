@@ -31,7 +31,11 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 	} else if len(args) > 2 && !IsNilOrUndef(args[2]) {
 		attribute = Stringify(args[2])
 	}
-	elems := append([]any{}, ToIter(v)...)
+	rawItems, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("sort: %w", err)
+	}
+	elems := append([]any{}, rawItems...)
 	// Schwartzian transform — decorate once, sort, undecorate.
 	// The old comparator re-resolved attribute paths and
 	// re-stringified operands on EVERY comparison, O(n log n)

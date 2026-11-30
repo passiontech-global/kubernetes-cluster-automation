@@ -8,11 +8,13 @@
 package jinja
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ---------------- value helpers ----------------
@@ -107,13 +109,68 @@ func ToIter(v any) []any {
 	case map[string]string:
 		return sortedMapKeys(t)
 	case string:
-		out := make([]any, 0, len(t))
+		// Bound string iteration against maxSeqElems so a 16 MiB string
+		// cannot pre-allocate a 256 MiB []any slice before callers check caps.
+		capLen := min(len(t), maxSeqElems+1)
+		out := make([]any, 0, capLen)
 		for _, r := range t {
 			out = append(out, string(r))
+			if len(out) > maxSeqElems {
+				break
+			}
 		}
 		return out
 	}
 	return nil
+}
+
+// toIterBounded converts v to []any while enforcing maxElems BEFORE
+// allocating a multi-megabyte element slice for huge strings or containers.
+func toIterBounded(v any, maxElems int) ([]any, error) {
+	switch t := v.(type) {
+	case *List:
+		if t == nil {
+			return nil, nil
+		}
+		if len(t.V) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return t.V, nil
+	case []any:
+		if len(t) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return t, nil
+	case []string:
+		if len(t) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return ToIter(t), nil
+	case *OMap:
+		if t == nil {
+			return nil, nil
+		}
+		if t.Len() > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return ToIter(t), nil
+	case map[string]any:
+		if len(t) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return ToIter(t), nil
+	case map[string]string:
+		if len(t) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return ToIter(t), nil
+	case string:
+		if len(t) > maxElems && utf8.RuneCountInString(t) > maxElems {
+			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return ToIter(t), nil
+	}
+	return nil, nil
 }
 
 // sortedMapKeys yields a plain Go map's keys in sorted order — jinja

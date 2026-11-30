@@ -210,7 +210,10 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// scope linked via parent — shared *List/*OMap values still mutate
 	// through (append-in-loop keeps working), only rebindings are
 	// block-local, without cloning the outer map.
-	items := ToIter(v)
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return fmt.Errorf("for: %w", err)
+	}
 	if len(items) == 0 {
 		return nil
 	}

@@ -116,15 +116,25 @@ func getIndex(v any, k any) (any, error) {
 		if !ok {
 			return Undefined{"index"}, nil
 		}
-		// Same negative-index semantics as the []any branch, in runes.
-		runes := []rune(t)
+		// Rune-based indexing without allocating []rune(t).
 		if i < 0 {
-			i += int64(len(runes))
+			n := int64(utf8.RuneCountInString(t))
+			i += n
+			if i < 0 || i >= n {
+				return Undefined{"index"}, nil
+			}
+			if n == int64(len(t)) {
+				return t[i : i+1], nil
+			}
 		}
-		if i < 0 || i >= int64(len(runes)) {
-			return Undefined{"index"}, nil
+		var cur int64
+		for _, r := range t {
+			if cur == i {
+				return string(r), nil
+			}
+			cur++
 		}
-		return string(runes[i]), nil
+		return Undefined{"index"}, nil
 	}
 	return Undefined{"index"}, nil
 }
@@ -174,7 +184,10 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			return nil, errors.New("extend: cannot mutate a []string value")
 		}
 		if l, ok := m.obj.(*List); ok && l != nil {
-			exts := ToIter(args[0])
+			exts, err := toIterBounded(args[0], maxSeqElems)
+			if err != nil {
+				return nil, fmt.Errorf("extend: %w", err)
+			}
 			if len(l.V)+len(exts) > maxSeqElems {
 				return nil, fmt.Errorf("extend: list exceeds %d elements", maxSeqElems)
 			}
@@ -240,7 +253,11 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 		if len(args) == 0 {
 			return nil, errors.New("index: missing argument")
 		}
-		for i, it := range ToIter(m.obj) {
+		items, err := toIterBounded(m.obj, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("index: %w", err)
+		}
+		for i, it := range items {
 			if deepEq(it, args[0]) {
 				return int64(i), nil
 			}

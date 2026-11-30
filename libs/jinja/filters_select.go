@@ -10,10 +10,25 @@ import (
 	"strings"
 )
 
+func seqElemLen(v any) int {
+	switch t := v.(type) {
+	case *List:
+		if t == nil {
+			return 0
+		}
+		return len(t.V)
+	case []any:
+		return len(t)
+	case []string:
+		return len(t)
+	}
+	return 0
+}
+
 func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
-	items := ToIter(v)
-	if len(items) > maxSeqElems {
-		return nil, fmt.Errorf("map: input exceeds max %d elements", maxSeqElems)
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("map: %w", err)
 	}
 	// map(attribute='x'[, default=y]) — presence decides, not
 	// nil-ness: default=none maps missing attributes to a literal
@@ -43,7 +58,7 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 	// runtime error inside a known filter (bad regex, bad JSON,
 	// divide by zero) must surface, not degrade to Undefined.
 	out := make([]any, 0, len(items))
-	var totalBytes int
+	var totalBytes, totalElems int
 	for _, it := range items {
 		fv, err := applyFilter(name, it, args[1:], kw, s)
 		if err != nil {
@@ -57,6 +72,11 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 			totalBytes += len(str)
 			if totalBytes > maxStringBytes {
 				return nil, fmt.Errorf("map(%s): cumulative output exceeds %d bytes", name, maxStringBytes)
+			}
+		} else if n := seqElemLen(fv); n > 0 {
+			totalElems += n
+			if totalElems > maxSeqElems {
+				return nil, fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)
 			}
 		}
 		out = append(out, fv)
@@ -76,13 +96,13 @@ func selectAttrKey(v any, path string) any {
 }
 
 func filterSelectAttr(v any, args []any, keep bool) (any, error) {
-	items := ToIter(v)
-	if len(items) > maxSeqElems {
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
 		name := "rejectattr"
 		if keep {
 			name = "selectattr"
 		}
-		return nil, fmt.Errorf("%s: input exceeds max %d elements", name, maxSeqElems)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if len(args) == 0 {
 		return &List{slices.Clone(items)}, nil
@@ -115,13 +135,13 @@ func filterSelectAttr(v any, args []any, keep bool) (any, error) {
 }
 
 func filterTest(v any, args []any, keep bool) (any, error) {
-	items := ToIter(v)
-	if len(items) > maxSeqElems {
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
 		name := "reject"
 		if keep {
 			name = "select"
 		}
-		return nil, fmt.Errorf("%s: input exceeds max %d elements", name, maxSeqElems)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	var out []any
 	if len(args) == 0 {

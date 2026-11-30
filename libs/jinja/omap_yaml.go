@@ -22,6 +22,9 @@ func DecodeYAML(data []byte) (any, error) {
 	var node yaml3.Node
 	dec := yaml3.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&node); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	// One shared step budget for the whole decode — alias
@@ -101,45 +104,41 @@ func yamlNodeAt(n *yaml3.Node, depth int, steps *int) (any, error) {
 	}
 	switch n.Kind {
 	case yaml3.MappingNode:
-		m := NewOMapCap(len(n.Content) / 2)
-		// Pass 1 (only when a merge key exists): collect every
-		// EXPLICIT (non-merge) key so merge sources can skip them
-		// no matter where `<<` sits in the document — an explicit
-		// key always wins over a merged one. 99% of mappings carry
-		// no `<<` at all, so a cheap pre-scan skips the explicit-set
-		// alloc entirely on the common path (a nil map reads as
-		// empty anyway, and yamlMergeInto is unreachable without a
-		// merge key).
+		nPairs := len(n.Content) / 2
+		m := NewOMapCap(nPairs)
+		// Resolve each key once via yamlScalarKey into a stack-backed
+		// buffer for normal mappings (<=16 keys) instead of re-resolving
+		// alias chains up to 3x across merge detection, explicit collection,
+		// and value decoding.
+		var keyBuf [16]*yaml3.Node
+		var keys []*yaml3.Node
+		if nPairs <= len(keyBuf) {
+			keys = keyBuf[:nPairs]
+		} else {
+			keys = make([]*yaml3.Node, nPairs)
+		}
 		hasMerge := false
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			kn, err := yamlScalarKey(n.Content[i])
+		for i := range nPairs {
+			kn, err := yamlScalarKey(n.Content[2*i])
 			if err != nil {
 				return nil, err
 			}
+			keys[i] = kn
 			if isYAMLMergeKey(kn) {
 				hasMerge = true
-				break
 			}
 		}
 		var explicit map[string]bool
 		if hasMerge {
-			explicit = make(map[string]bool, len(n.Content)/2)
-			for i := 0; i+1 < len(n.Content); i += 2 {
-				kn, err := yamlScalarKey(n.Content[i])
-				if err != nil {
-					return nil, err
-				}
+			explicit = make(map[string]bool, nPairs)
+			for _, kn := range keys {
 				if !isYAMLMergeKey(kn) {
 					explicit[kn.Value] = true
 				}
 			}
 		}
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			kn, err := yamlScalarKey(n.Content[i])
-			if err != nil {
-				return nil, err
-			}
-			vn := n.Content[i+1]
+		for i, kn := range keys {
+			vn := n.Content[2*i+1]
 			if isYAMLMergeKey(kn) {
 				if err := yamlMergeInto(m, vn, explicit, depth+1, steps); err != nil {
 					return nil, err

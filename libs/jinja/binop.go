@@ -122,12 +122,10 @@ func binOp(op string, l, r any) (any, error) {
 					return nil, errors.New("division by zero")
 				}
 				if li == math.MinInt64 && ri == -1 {
-					// The only int64 divide whose quotient
-					// overflows: the hardware divide would raise
-					// SIGFPE. MinInt64 is exact as a float64 and
-					// /-1 gives exactly 2^63, so the float path
-					// answers exactly.
-					return math.Floor(lf / rf), nil
+					// The only int64 divide whose quotient overflows:
+					// the hardware divide would raise SIGFPE. The exact
+					// integer quotient is 2^63, which fits uint64.
+					return uint64(1) << 63, nil
 				}
 				// python // FLOORS: -7//2 = -4, 7//-2 = -4 — Go's
 				// truncating division would give -3 for both.
@@ -234,15 +232,26 @@ func binOp(op string, l, r any) (any, error) {
 				// answer nonsense.
 				return false, nil
 			}
-			switch op {
-			case "<":
-				return c < 0, nil
-			case "<=":
-				return c <= 0, nil
-			case ">":
-				return c > 0, nil
-			case ">=":
-				return c >= 0, nil
+			return cmpOpResult(op, c), nil
+		}
+		// Consistent with numEq: when one non-bool operand is numeric and
+		// the other is a numeric string (e.g. 10 and "2" or "010"), compare
+		// numerically so `10 == "010"` and `10 > "010"` cannot both hold.
+		// String-vs-string stays lexicographic.
+		_, lBool := l.(bool)
+		_, rBool := r.(bool)
+		if !lBool && !rBool && ((isNum(l) && isStr(r)) || (isStr(l) && isNum(r))) {
+			if c, ok := numCmp(l, r); ok {
+				return cmpOpResult(op, c), nil
+			}
+			// If the numeric operand is NaN, ordering is always false.
+			if isFloatNum(l) || isFloatNum(r) {
+				if _, ok := toArithFloat(l); !ok && isNum(l) {
+					return false, nil
+				}
+				if _, ok := toArithFloat(r); !ok && isNum(r) {
+					return false, nil
+				}
 			}
 		}
 		ls, rs := Stringify(l), Stringify(r)
@@ -307,4 +316,18 @@ func binOp(op string, l, r any) (any, error) {
 		return false, nil
 	}
 	return nil, fmt.Errorf("unsupported op %q", op)
+}
+
+func cmpOpResult(op string, c int) bool {
+	switch op {
+	case "<":
+		return c < 0
+	case "<=":
+		return c <= 0
+	case ">":
+		return c > 0
+	case ">=":
+		return c >= 0
+	}
+	return false
 }
