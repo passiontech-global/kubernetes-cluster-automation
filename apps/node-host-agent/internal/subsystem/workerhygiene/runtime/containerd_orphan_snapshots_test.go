@@ -12,6 +12,7 @@ import (
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	bolt "go.etcd.io/bbolt"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	whruntime "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -408,6 +409,53 @@ func TestOrphanContainerdSnapshotsThrottleHonoredBelowMinBytesAndOnCooldown(t *t
 		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
 		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 1 {
 			t.Fatalf("expected cooldown to honor 15m throttle instead of rescanning at +1m, got %v", got)
+		}
+	})
+
+	t.Run("disk_pressure_throttles_rescans_to_5m_instead_of_every_cycle", func(t *testing.T) {
+		oldMinBytes := whruntime.OrphanSnapshotMinBytes
+		whruntime.OrphanSnapshotMinBytes = 100
+		t.Cleanup(func() { whruntime.OrphanSnapshotMinBytes = oldMinBytes })
+
+		e := fixture(t)
+		tmp := t.TempDir()
+		snapRoot := filepath.Join(tmp, "snapshots")
+		metaDB := filepath.Join(tmp, "metadata.db")
+		mi := filepath.Join(tmp, "mountinfo")
+		wdepstest.WriteFile(t, mi, "")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.MountinfoFile = mi
+		// Simulate disk usage above watermark (95% used -> 5% available).
+		e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+			st.Blocks = 100
+			st.Bavail = 5
+			st.Bsize = 4096
+			return nil
+		}
+		seedSnapshotMetaDB(t, metaDB, map[string]uint64{})
+
+		// Seed a tiny orphan on initial scan.
+		seedSnapshotDir(t, snapRoot, "50", "tiny", e.Now.Add(-2*time.Hour))
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+			t.Fatalf("initial small orphan count = %v, want 0", got)
+		}
+
+		// Under disk pressure, adding a large orphan 2m later must NOT trigger
+		// an immediate full metadata.db copy + walk every cycle.
+		seedSnapshotDir(t, snapRoot, "51", strings.Repeat("z", 200), e.Now.Add(-2*time.Hour))
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 0 {
+			t.Fatalf("disk pressure rescanned at +2m instead of honoring 5m throttle, got count=%v", got)
+		}
+
+		// Once 5m elapses since lastScan, pressureDue fires before the 15m idle period.
+		e.Now = e.Now.Add(3 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.OrphanSnapshotCount); got != 2 {
+			t.Fatalf("expected 2 orphans at +5m under disk pressure, got %v", got)
 		}
 	})
 }

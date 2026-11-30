@@ -452,6 +452,45 @@ func TestKernelShimHelpers(t *testing.T) {
 	if got := readProcInt(d.Cfg.ProcRoot, "sys/nope"); got != "?" {
 		t.Fatalf("unreadable readProcInt=%q want ?", got)
 	}
+
+	// parseShimArgs: supports -flag val, --flag val, -flag=val, --flag=val.
+	for _, argv := range [][]string{
+		{"shim", "-namespace", "concourse", "-id", "c1"},
+		{"shim", "--namespace", "concourse", "--id", "c1"},
+		{"shim", "-namespace=concourse", "-id=c1"},
+		{"shim", "--namespace=concourse", "--id=c1"},
+	} {
+		ns, task := parseShimArgs(argv)
+		if ns != "concourse" || task != "c1" {
+			t.Fatalf("parseShimArgs(%v)=(%q,%q) want (concourse,c1)", argv, ns, task)
+		}
+	}
+
+	// isKubepodsCgroup: matches kubepods hierarchy segments, rejects host units.
+	for _, tc := range []struct {
+		cg   string
+		want bool
+	}{
+		{"0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podabc.slice/cri-containerd-1.scope/garden/x\n", true},
+		{"0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podabc.slice/x\n", true},
+		{"0::/kubepods.slice/kubepods-podabc.slice/x\n", true},
+		{"11:memory:/kubepods/burstable/podabc/x\n", true},
+		{"0::/system.slice/docker.service\n", false},
+		{"0::/system.slice/kubepods.service\n", false},
+		{"0::/user.slice/user-1000.slice\n", false},
+		{"", false},
+	} {
+		if got := isKubepodsCgroup(tc.cg); got != tc.want {
+			t.Fatalf("isKubepodsCgroup(%q)=%v want %v", tc.cg, got, tc.want)
+		}
+	}
+
+	// inspectNonK8sShimCgroup: both cgroup and stat/comm missing -> exited=true.
+	inKubepods, exited, readErr := inspectNonK8sShimCgroup(d, 999999)
+	if inKubepods || !exited || readErr {
+		t.Fatalf("missing pid inspectNonK8sShimCgroup=(%v,%v,%v) want (false,true,false)",
+			inKubepods, exited, readErr)
+	}
 }
 
 // --- checks.go + every Run's gate head ---

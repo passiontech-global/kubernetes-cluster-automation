@@ -29,6 +29,14 @@ const (
 	// to 4096 dropped TX drops immediately to 0).
 	nebulaMinTxQueueLen       = 4096
 	nebulaTxQueueHealCooldown = 10 * time.Minute
+
+	// consecutiveNebulaDPRestartsCounter persists back-to-back
+	// dataplane-only restarts so an external lighthouse/mesh outage
+	// (socket/tun/stats healthy, dataplane dead) backs off instead of
+	// cycling nebula@interdc + flushing UDP conntrack every 30m.
+	consecutiveNebulaDPRestartsCounter = "consecutive-nebula-dp-restarts"
+	maxNebulaDPRestartShift            = 3
+	maxNebulaDPRestartCooldown         = 4 * time.Hour
 )
 
 // udpSocketBound parses /proc/net/udp[6] for a socket bound to port —
@@ -126,6 +134,7 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 		n.NebulaFails, n.NebulaDpFail, n.NebulaDeg = 0, 0, 0
 		n.PMTUFails = 0
 		n.SiteedgeRun = 0
+		n.resetDPRestartStreak()
 		n.Cycles.WithLabelValues(checkNebula, "gated").Inc()
 		return
 	}
@@ -157,6 +166,7 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 	} else {
 		if wd.OverlayActive != "nebula" {
 			n.clearAlivePeers()
+			n.resetDPRestartStreak()
 		}
 		// overlay != nebula (or no probe config): don't probe through
 		// the other overlay — clear leftover dataplane states.
@@ -172,6 +182,7 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 
 	if reason == "" {
 		n.NebulaFails, n.NebulaDpFail = 0, 0
+		n.resetDPRestartStreak()
 		n.Cycles.WithLabelValues(checkNebula, "ok").Inc()
 		return
 	}
@@ -197,7 +208,8 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 		n.Cycles.WithLabelValues(checkNebula, "ok").Inc()
 		return
 	}
-	if n.State.RateOK("last-nebula-restart", n.MinRestart()) {
+	cooldown := n.nebulaRestartCooldown(dpFail)
+	if n.State.RateOK("last-nebula-restart", cooldown) {
 		if n.holdEmergencyHeal(ctx) {
 			n.State.SuspectLog(latchdefs.LatchNebulaIsolated,
 				"suspect: nebula unhealthy but cluster maintenance in progress — holding restart",
@@ -206,6 +218,11 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 			n.State.AppendLog(fmt.Sprintf(latchdefs.ActionNebulaRestart+
 				"%s - %s (persisted %dx)", net, reason, *fails))
 			n.State.RateSpend("last-nebula-restart")
+			if dpFail {
+				n.incrDPRestartStreak()
+			} else {
+				n.resetDPRestartStreak()
+			}
 			n.NebulaFails, n.NebulaDpFail = 0, 0
 		}
 	} else {
@@ -215,6 +232,53 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 			checkkit.Progress(*fails, n.ConsecNeeded()))
 	}
 	n.Cycles.WithLabelValues(checkNebula, "ok").Inc()
+}
+
+func (n *Deps) dpRestartStreak() int {
+	if !n.dpRestartsKnown && n.State != nil {
+		n.dpRestarts = n.State.Counter(consecutiveNebulaDPRestartsCounter)
+		n.dpRestartsKnown = true
+	}
+	return n.dpRestarts
+}
+
+func (n *Deps) incrDPRestartStreak() {
+	if n.State != nil {
+		n.dpRestarts = n.State.Incr(consecutiveNebulaDPRestartsCounter)
+	} else {
+		n.dpRestarts++
+	}
+	n.dpRestartsKnown = true
+}
+
+func (n *Deps) resetDPRestartStreak() {
+	if n.State != nil && (!n.dpRestartsKnown || n.dpRestarts != 0) {
+		n.State.ResetCounter(consecutiveNebulaDPRestartsCounter)
+	}
+	n.dpRestarts = 0
+	n.dpRestartsKnown = true
+}
+
+// nebulaRestartCooldown keeps local daemon failures (unbound UDP socket, missing
+// tun address, dead stats endpoint) at MinRestart, while exponentially backing
+// off back-to-back dataplane-only restarts (MinRestart -> 2x -> 4x -> 8x, capped
+// at max(4h, MinRestart)) so unreachable upstream peers do not trigger disruptive
+// nebula restarts and conntrack flushes every 30m.
+func (n *Deps) nebulaRestartCooldown(dpFail bool) time.Duration {
+	base := n.MinRestart()
+	if !dpFail || base <= 0 || n.State == nil {
+		return base
+	}
+	restarts := n.dpRestartStreak()
+	if restarts <= 0 {
+		return base
+	}
+	shift := min(restarts, maxNebulaDPRestartShift)
+	capCooldown := max(maxNebulaDPRestartCooldown, base)
+	if base > capCooldown>>shift {
+		return capCooldown
+	}
+	return base << shift
 }
 
 // ensureNebulaTxQueueLen checks <hostRoot>/sys/class/net/<dev>/tx_queue_len

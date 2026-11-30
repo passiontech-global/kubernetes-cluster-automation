@@ -154,12 +154,28 @@ func (c *KernelNetShimCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 		if ns != "" && ns != k8sContainerdNamespace {
-			nonK8sCount++
-			if nonK8sPID == 0 || rss > nonK8sRSS {
-				nonK8sPID = pid
-				nonK8sNS = ns
-				nonK8sTask = task
-				nonK8sRSS = rss
+			inKubepods, exited, cgroupErr := inspectNonK8sShimCgroup(d, pid)
+			if cgroupErr {
+				shimInconclusive = true
+				continue
+			}
+			if exited {
+				continue
+			}
+			if inKubepods {
+				// Embedded containerd runtime inside a Kubernetes pod (e.g.
+				// Concourse worker ns=concourse in kubepods.slice): still
+				// monitored for per-shim/total RSS leaks and counted in the
+				// dynamic totalLimit budget, without triggering rogue-shim.
+				k8sShimCount++
+			} else {
+				nonK8sCount++
+				if nonK8sPID == 0 || rss > nonK8sRSS {
+					nonK8sPID = pid
+					nonK8sNS = ns
+					nonK8sTask = task
+					nonK8sRSS = rss
+				}
 			}
 		} else {
 			k8sShimCount++
@@ -393,14 +409,94 @@ func inspectContainerdShim(d *wdeps.Deps, e *wdeps.CycleEnv, pid int) (ns, task 
 
 func parseShimArgs(args []string) (ns, task string) {
 	task = "unknown"
-	for i, a := range args {
-		if a == "-namespace" && i+1 < len(args) {
-			ns = args[i+1]
-		} else if a == "-id" && i+1 < len(args) {
-			task = args[i+1]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-namespace" || a == "--namespace":
+			if i+1 < len(args) {
+				ns = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "-namespace="):
+			ns = strings.TrimPrefix(a, "-namespace=")
+		case strings.HasPrefix(a, "--namespace="):
+			ns = strings.TrimPrefix(a, "--namespace=")
+		case a == "-id" || a == "--id":
+			if i+1 < len(args) {
+				task = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "-id="):
+			task = strings.TrimPrefix(a, "-id=")
+		case strings.HasPrefix(a, "--id="):
+			task = strings.TrimPrefix(a, "--id=")
 		}
 	}
 	return ns, task
+}
+
+// inspectNonK8sShimCgroup checks whether a non-k8s.io containerd-shim belongs to
+// a Kubernetes pod cgroup (e.g. Concourse worker's embedded containerd running
+// inside kubepods.slice). Distinguishes mid-scan process exit (both cgroup and
+// stat/comm ENOENT) from host shims or test fixtures that have stat/comm
+// without a kubepods cgroup.
+func inspectNonK8sShimCgroup(d *wdeps.Deps, pid int) (inKubepods, exited, readErr bool) {
+	data, err := os.ReadFile(d.Proc.File(pid, "cgroup"))
+	if err == nil {
+		return isKubepodsCgroup(string(data)), false, false
+	}
+	if !os.IsNotExist(err) {
+		return false, false, true
+	}
+	_, statErr := os.Stat(d.Proc.File(pid, "stat"))
+	_, commErr := os.Stat(d.Proc.File(pid, "comm"))
+	if (statErr != nil && !os.IsNotExist(statErr)) || (commErr != nil && !os.IsNotExist(commErr)) {
+		return false, false, true
+	}
+	if os.IsNotExist(statErr) && os.IsNotExist(commErr) {
+		return false, true, false
+	}
+	return false, false, false
+}
+
+// isKubepodsCgroup reports true when any cgroup line's path contains a
+// Kubernetes kubepods hierarchy segment (systemd kubepods*.slice or cgroupfs
+// kubepods). Matches exact hierarchy segments so spoofed host units such as
+// /system.slice/kubepods.service do not qualify.
+func isKubepodsCgroup(data string) bool {
+	for ln := range strings.SplitSeq(data, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		_, rest, ok := strings.Cut(ln, ":")
+		if !ok {
+			continue
+		}
+		_, cgPath, ok := strings.Cut(rest, ":")
+		if !ok {
+			continue
+		}
+		for seg := range strings.SplitSeq(cgPath, "/") {
+			if isKubepodsSegment(seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isKubepodsSegment(seg string) bool {
+	switch seg {
+	case "kubepods", "kubepods.slice", "kubepods-burstable.slice", "kubepods-besteffort.slice":
+		return true
+	}
+	if !strings.HasSuffix(seg, ".slice") {
+		return false
+	}
+	return strings.HasPrefix(seg, "kubepods-pod") ||
+		strings.HasPrefix(seg, "kubepods-burstable-pod") ||
+		strings.HasPrefix(seg, "kubepods-besteffort-pod")
 }
 
 // shimRSSBytes reads VmRSS out of /proc/<pid>/status — bytes; ok=false
@@ -438,16 +534,7 @@ func shimTaskMeta(d *wdeps.Deps, pid int) (ns, task string) {
 	} else if shimFileReadNonENOENT(d.Proc.File(pid, "stat")) {
 		return "", "unknown"
 	}
-	args := d.Proc.Cmdline(pid)
-	task = "unknown"
-	for i, a := range args {
-		if a == "-namespace" && i+1 < len(args) {
-			ns = args[i+1]
-		} else if a == "-id" && i+1 < len(args) {
-			task = args[i+1]
-		}
-	}
-	return ns, task
+	return parseShimArgs(d.Proc.Cmdline(pid))
 }
 
 // shimTaskID pulls the containerd task id out of the shim argv —

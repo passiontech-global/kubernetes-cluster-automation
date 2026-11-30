@@ -210,3 +210,143 @@ func TestKernelNetShimDetectsNonK8sRogueDockerShim(t *testing.T) {
 		t.Fatalf("watchdog warning missing rogue non-k8s shim details:\n%s", log)
 	}
 }
+
+func mkShimNSCgroup(t *testing.T, e *env, pid, rssKB int, ns, task, cgroup string) {
+	t.Helper()
+	mkShimNS(t, e, pid, rssKB, ns, task)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprint(pid), "cgroup"), cgroup)
+}
+
+// TestKernelNetShimAllowsEmbeddedConcourseShimsInKubepods — Concourse workers
+// run embedded containerd (-namespace concourse) inside their Kubernetes pod
+// cgroup (/kubepods.slice/.../garden/...). Those shims must NOT trigger the
+// rogue non-k8s shim latch, must count toward k8sShimCount for the dynamic
+// totalLimit budget, and must STILL trip the >200MiB individual RSS leak check.
+func TestKernelNetShimAllowsEmbeddedConcourseShimsInKubepods(t *testing.T) {
+	e := fixture(t)
+	writeNetstat(t, e.ProcDir, 10, 0)
+	writeSoftnet(t, e.ProcDir, "00000064 00000000 00000000 00000000 00000000")
+
+	// 75 k8s.io shims at 18 MiB (1350 MiB) + 35 concourse shims at 11 MiB (385 MiB)
+	// = 1735 MiB total: exceeds the 1536 MiB floor and 75*20=1500 MiB, while staying
+	// under (75+35)*20 = 2200 MiB when embedded pod shims are counted.
+	for i := range 75 {
+		mkShim(t, e, 4000+i, 18*1024, fmt.Sprintf("k8s-task-%d", i))
+	}
+	cgroups := []string{
+		"0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1234.slice/cri-containerd-abcd.scope/garden/handle-1\n",
+		"12:pids:/kubepods/burstable/pod1234/garden/handle-2\n0::/kubepods/burstable/pod1234/garden/handle-2\n",
+		"0::/kubepods.slice/kubepods-pod5678.slice/cri-containerd-ef01.scope/garden/handle-3\n",
+	}
+	for i := range 35 {
+		mkShimNSCgroup(t, e, 5000+i, 11*1024, "concourse",
+			fmt.Sprintf("concourse-step-%d", i), cgroups[i%len(cgroups)])
+	}
+
+	latchPath := filepath.Join(e.StateDir,
+		latchdefs.LatchFilePrefix+latchdefs.LatchKernelNetShim)
+	e.H.Cycle(context.Background())
+	if _, err := os.Stat(latchPath); !os.IsNotExist(err) {
+		t.Fatalf("embedded concourse shims in kubepods falsely latched:\n%s", e.LogLines(t))
+	}
+	if log := e.LogLines(t); strings.Contains(log, "rogue non-k8s containerd-shim") {
+		t.Fatalf("unexpected rogue-shim log for embedded concourse shims:\n%s", log)
+	}
+
+	// Individual RSS leak guard (>200 MiB) still covers embedded pod shims.
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5000", "status"),
+		fmt.Sprintf("Name:\tcontainerd-shim\nVmRSS:\t%d kB\n", 210*1024))
+	e.H.Cycle(context.Background())
+	if _, err := os.Stat(latchPath); err != nil {
+		t.Fatal("leaking embedded concourse shim (>200MiB) failed to latch")
+	}
+	if log := e.LogLines(t); !strings.Contains(log, "pid=5000") ||
+		!strings.Contains(log, "task=concourse-step-0") {
+		t.Fatalf("leak watchdog warning missing concourse shim pid/task:\n%s", log)
+	}
+}
+
+func TestKernelNetShimDetectsRogueNonK8sShimsWithHostCgroups(t *testing.T) {
+	cases := []struct {
+		name   string
+		ns     string
+		cgroup string
+	}{
+		{
+			name:   "host-docker",
+			ns:     "moby",
+			cgroup: "0::/system.slice/docker.service\n",
+		},
+		{
+			name:   "host-concourse-outside-kubepods",
+			ns:     "concourse",
+			cgroup: "0::/system.slice/concourse-worker.service\n",
+		},
+		{
+			name:   "spoofed-unit-name-kubepods.service",
+			ns:     "default",
+			cgroup: "0::/system.slice/kubepods.service\n",
+		},
+		{
+			name:   "user-slice-session",
+			ns:     "moby",
+			cgroup: "0::/user.slice/user-1000.slice/session-1.scope\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			writeNetstat(t, e.ProcDir, 10, 0)
+			writeSoftnet(t, e.ProcDir, "00000064 00000000 00000000 00000000 00000000")
+			mkShim(t, e, 6001, 14*1024, "k8s-task")
+			mkShimNSCgroup(t, e, 6002, 11*1024, tc.ns, "rogue-task", tc.cgroup)
+
+			e.H.Cycle(context.Background())
+			latchPath := filepath.Join(e.StateDir,
+				latchdefs.LatchFilePrefix+latchdefs.LatchKernelNetShim)
+			if _, err := os.Stat(latchPath); err != nil {
+				t.Fatalf("%s: expected KernelNetShimDegraded latch", tc.name)
+			}
+			if log := e.LogLines(t); !strings.Contains(log, "ns="+tc.ns) ||
+				!strings.Contains(log, "pid=6002") {
+				t.Fatalf("%s: missing rogue shim evidence in log:\n%s", tc.name, log)
+			}
+		})
+	}
+}
+
+func TestKernelNetShimUnreadableCgroupPreservesLatch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root reads")
+	}
+	e := fixture(t)
+	writeNetstat(t, e.ProcDir, 10, 0)
+	writeSoftnet(t, e.ProcDir, "00000064 00000000 00000000 00000000 00000000")
+	mkShimNS(t, e, 7001, 11*1024, "moby", "rogue-1")
+
+	latchPath := filepath.Join(e.StateDir,
+		latchdefs.LatchFilePrefix+latchdefs.LatchKernelNetShim)
+	e.H.Cycle(context.Background())
+	if _, err := os.Stat(latchPath); err != nil {
+		t.Fatal("initial rogue shim cycle did not latch")
+	}
+
+	// Replace rogue shim with a non-k8s shim whose cgroup file cannot be read:
+	// shimInconclusive must prevent clearing the existing latch.
+	delete(e.Live, 7001)
+	if err := os.RemoveAll(filepath.Join(e.ProcDir, "7001")); err != nil {
+		t.Fatal(err)
+	}
+	mkShimNSCgroup(t, e, 7002, 11*1024, "concourse", "conc-1",
+		"0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1.slice/garden/conc-1\n")
+	cgPath := filepath.Join(e.ProcDir, "7002", "cgroup")
+	if err := os.Chmod(cgPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cgPath, 0o600) })
+
+	e.H.Cycle(context.Background())
+	if _, err := os.Stat(latchPath); err != nil {
+		t.Fatal("unreadable cgroup cleared existing KernelNetShimDegraded latch")
+	}
+}

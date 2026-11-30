@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vishvananda/netlink"
 
@@ -946,5 +947,129 @@ func TestNebulaRestartFailureDoesNotSpendBudgetOrResetStreak(t *testing.T) {
 	}
 	if e.n.neb.NebulaFails == 0 {
 		t.Fatal("NebulaFails reset to 0 despite NebulaRestart failure")
+	}
+}
+
+func TestNebulaDataplaneDeadExponentialBackoffAndReset(t *testing.T) {
+	e := nebulaEnv(t, nil)
+	for _, ip := range []string{"10.8.0.1", "10.8.0.2"} {
+		e.pingOK[ip+"|false"] = false
+	}
+
+	restartCount := func() int {
+		n := 0
+		for _, cmd := range e.sd.Cmds() {
+			if strings.Contains(strings.Join(cmd, " "), "restart nebula@interdc") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1st dataplane-only restart fires after ConsecNeeded at t=0.
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 1 {
+		t.Fatalf("after initial dp-dead streak restarts=%d want 1", got)
+	}
+	if got := e.n.state.Counter("consecutive-nebula-dp-restarts"); got != 1 {
+		t.Fatalf("consecutive-nebula-dp-restarts=%d want 1", got)
+	}
+
+	// +31m (> 30m MinRestart, < 1h 2x backoff): must NOT restart again.
+	e.now = e.now.Add(31 * time.Minute)
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 1 {
+		t.Fatalf("2nd dp-dead restart fired too early at +31m: restarts=%d", got)
+	}
+
+	// +30m (total +61m > 1h): 2nd restart fires; cooldown scales to 2h.
+	e.now = e.now.Add(30 * time.Minute)
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 2 {
+		t.Fatalf("2nd dp-dead restart did not fire at +61m: restarts=%d", got)
+	}
+
+	// +61m (< 2h): held by 2h backoff.
+	e.now = e.now.Add(61 * time.Minute)
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 2 {
+		t.Fatalf("3rd dp-dead restart fired too early at +61m: restarts=%d", got)
+	}
+
+	// +60m (total +121m > 2h): 3rd restart fires; cooldown scales to 4h cap.
+	e.now = e.now.Add(60 * time.Minute)
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 3 {
+		t.Fatalf("3rd dp-dead restart did not fire at +121m: restarts=%d", got)
+	}
+
+	// Simulate agent restart preserving the hoststate dir: 4h cap must persist.
+	restarted, err := New(e.n.cfg, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatalf("reconstruct NetHealth: %v", err)
+	}
+	e.n = restarted
+	e.now = e.now.Add(180 * time.Minute) // +3h < 4h cap
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 3 {
+		t.Fatalf("4th dp-dead restart bypassed persisted 4h backoff at +3h: restarts=%d", got)
+	}
+
+	e.now = e.now.Add(65 * time.Minute) // +4h5m > 4h cap
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 4 {
+		t.Fatalf("4th dp-dead restart did not fire past 4h cap: restarts=%d", got)
+	}
+
+	// Dataplane recovery resets backoff back to MinRestart (30m).
+	for _, ip := range []string{"10.8.0.1", "10.8.0.2"} {
+		e.pingOK[ip+"|false"] = true
+	}
+	e.n.Cycle(context.Background())
+	if got := e.n.state.Counter("consecutive-nebula-dp-restarts"); got != 0 {
+		t.Fatalf("consecutive-nebula-dp-restarts=%d want 0 after recovery", got)
+	}
+
+	for _, ip := range []string{"10.8.0.1", "10.8.0.2"} {
+		e.pingOK[ip+"|false"] = false
+	}
+	e.now = e.now.Add(31 * time.Minute)
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := restartCount(); got != 5 {
+		t.Fatalf("fresh outage after recovery did not restart at MinRestart (30m): restarts=%d", got)
+	}
+}
+
+func TestNebulaLocalDaemonFaultNotDelayedByDataplaneBackoff(t *testing.T) {
+	e := nebulaEnv(t, nil)
+	for _, ip := range []string{"10.8.0.1", "10.8.0.2"} {
+		e.pingOK[ip+"|false"] = false
+	}
+	// Arm dp backoff (1st dp-dead restart -> next dp-dead cooldown is 1h).
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := e.n.state.Counter("consecutive-nebula-dp-restarts"); got != 1 {
+		t.Fatalf("consecutive-nebula-dp-restarts=%d want 1", got)
+	}
+
+	// +31m (< 1h dp backoff, > 30m MinRestart): local socket loss must restart
+	// on base MinRestart without waiting for the dataplane backoff.
+	e.now = e.now.Add(31 * time.Minute)
+	testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st\n")
+	e.n.Cycle(context.Background())
+	e.n.Cycle(context.Background())
+	if got := promtest.ToFloat64(e.n.actions.WithLabelValues(nebula.CheckNebula, "restart")); got != 2 {
+		t.Fatalf("local socket fault delayed by dp backoff: restarts=%v want 2", got)
+	}
+	if got := e.n.state.Counter("consecutive-nebula-dp-restarts"); got != 0 {
+		t.Fatalf("consecutive-nebula-dp-restarts=%d want 0 after local restart", got)
 	}
 }

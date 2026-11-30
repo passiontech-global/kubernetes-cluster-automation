@@ -68,6 +68,12 @@ type Deps struct {
 	// waits for ConsecNeeded confirmed runs like the degraded path.
 	SiteedgeRun int
 
+	// dpRestarts mirrors hoststate consecutive-nebula-dp-restarts so
+	// healthy cycles avoid repeated os.Remove syscalls while preserving
+	// exponential dataplane-dead restart backoff across agent restarts.
+	dpRestarts      int
+	dpRestartsKnown bool
+
 	// MTU is the nebula-mtu-blackhole prober state (see
 	// mtu_blackhole.go) — per-instance, so its lifetime is the
 	// parent NetHealth's own and no global keyed map is needed.

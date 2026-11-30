@@ -46,8 +46,9 @@ var (
 )
 
 const (
-	metaDBCopyAttempts         = 3 // initial copy + up to 2 retries on mid-copy change
-	orphanSnapshotScanInterval = 15 * time.Minute
+	metaDBCopyAttempts             = 3 // initial copy + up to 2 retries on mid-copy change
+	orphanSnapshotScanInterval     = 15 * time.Minute
+	orphanSnapshotPressureInterval = 5 * time.Minute
 )
 
 // OrphanContainerdSnapshotsCheck detects (and optionally prunes when enabled)
@@ -85,11 +86,14 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
 	due := c.lastScan.IsZero() || now.Sub(c.lastScan) >= orphanSnapshotScanInterval
+	pressureDue := !c.lastScan.IsZero() &&
+		now.Sub(c.lastScan) >= orphanSnapshotPressureInterval &&
+		c.d.DiskUsageAboveWatermark(snapRoot)
 	canPruneFollowup := c.d.Cfg.Disk.OrphanSnapshotPruneEnabled &&
 		len(c.prevOrphans) > 0 &&
 		c.d.State.RateOK("last-orphan-snapshot-prune", orphanSnapshotPruneCooldown) &&
 		!c.d.HoldLocalAction(ctx)
-	if !due && !canPruneFollowup && !c.d.DiskUsageAboveWatermark(snapRoot) {
+	if !due && !pressureDue && !canPruneFollowup {
 		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
 	}
