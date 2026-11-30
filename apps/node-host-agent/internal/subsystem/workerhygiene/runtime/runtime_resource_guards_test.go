@@ -18,9 +18,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // runActive invokes one check the way Cycle does on an active worker.
@@ -306,6 +308,86 @@ func TestOverlayFSStaleMountSkipsUnmatched(t *testing.T) {
 	if h.OverlayFSStaleMounts != 0 {
 		t.Fatal("counter incremented on unmatched pod")
 	}
+}
+
+func TestOverlayFSStaleHoldRunningPodAndFailedUID(t *testing.T) {
+	t.Run("hold_local_action_preserves_budget", func(t *testing.T) {
+		e := fixture(t)
+		hold := true
+		e.H.Cfg.Coord = &nodecoord.Coord{
+			Now: func() time.Time { return e.Now },
+			GetAnnos: func(context.Context) (map[string]string, error) {
+				if hold {
+					return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+				}
+				return nil, nil
+			},
+		}
+		p := staleOverlayPod(e, "stale-held", wdepstest.UIDA)
+		chk := wdepstest.Check[*runtime.OverlayFSStaleCheck](e.H, wdeps.CheckOverlayFSStale)
+		ce := &wdeps.CycleEnv{Pods: []corev1.Pod{*p}, APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if e.SDRan("images rm") {
+			t.Fatal("images rm ran despite HoldLocalAction")
+		}
+		hold = false
+		e.Now = e.Now.Add(time.Minute)
+		chk.Run(context.Background(), ce)
+		if !e.SDRan("images rm --sync -- docker.io/library/nginx:1.25") {
+			t.Fatalf("expected rm after HoldLocalAction cleared, sdcmds=%v", e.SDCmds)
+		}
+	})
+
+	t.Run("skips_image_used_by_running_pod", func(t *testing.T) {
+		e := fixture(t)
+		stalePod := staleOverlayPod(e, "stale-app", wdepstest.UIDA)
+		runningPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "live-app", Namespace: "default", UID: types.UID(wdepstest.UIDB)},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-a",
+				Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25"}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		chk := wdepstest.Check[*runtime.OverlayFSStaleCheck](e.H, wdeps.CheckOverlayFSStale)
+		ce := &wdeps.CycleEnv{Pods: []corev1.Pod{*stalePod, *runningPod}, APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if e.SDRan("images rm") {
+			t.Fatalf("removed image actively referenced by Running pod, sdcmds=%v", e.SDCmds)
+		}
+	})
+
+	t.Run("retained_failed_pod_heals_only_once", func(t *testing.T) {
+		e := fixture(t)
+		failedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "failed-stale", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+			Status: corev1.PodStatus{
+				Phase:   corev1.PodFailed,
+				Message: "failed to mount overlay: stale file handle",
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "app",
+					Image: "nginx:1.25",
+				}},
+			},
+		}
+		chk := wdepstest.Check[*runtime.OverlayFSStaleCheck](e.H, wdeps.CheckOverlayFSStale)
+		ce := &wdeps.CycleEnv{Pods: []corev1.Pod{*failedPod}, APIOK: true, WorkerActive: true}
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if !e.SDRan("images rm --sync -- docker.io/library/nginx:1.25") {
+			t.Fatalf("expected initial rm for PodFailed, sdcmds=%v", e.SDCmds)
+		}
+		e.SDCmds = nil
+		e.Now = e.Now.Add(20 * time.Minute)
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if e.SDRan("images rm") {
+			t.Fatalf("retained PodFailed re-triggered RmImage after cooldown: %v", e.SDCmds)
+		}
+	})
 }
 
 // --- io-pressure-throttler ---
@@ -627,6 +709,32 @@ func TestOrphanHostPathEarlyReturnSkipsPVList(t *testing.T) {
 	}
 	if !sawPVList {
 		t.Fatal("PV list skipped while candidates exist")
+	}
+}
+
+func TestOrphanHostPathHoldLocalAction(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	prov := t.TempDir()
+	orphanDir := filepath.Join(prov, "pvc-held-123")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := e.Now.Add(-48 * time.Hour)
+	if err := os.Chtimes(orphanDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Cfg.Disk.OrphanHostPathDirs = []string{prov}
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	wdepstest.Check[*runtime.OrphanHPCheck](e.H, wdeps.CheckOrphanHP).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if _, err := os.Stat(orphanDir); err != nil {
+		t.Fatalf("orphan hostpath dir removed despite HoldLocalAction: %v", err)
 	}
 }
 

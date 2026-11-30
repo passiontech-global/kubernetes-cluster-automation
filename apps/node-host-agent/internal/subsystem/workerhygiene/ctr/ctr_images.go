@@ -221,6 +221,13 @@ func (c *CtrImagesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		images = append(images, img)
 	}
 	slices.Sort(images) // deterministic order — same convention as dnsStale
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: ctr-image-healer corrupted image(s) %s - cluster maintenance hold, skip",
+			strings.Join(images, " ")))
+		c.d.CycleResult(wdeps.CheckCtrImages, "ok")
+		return
+	}
 	if !c.d.State.RateTrySpend("last-ctr-image-rm", wdeps.CtrImageRmInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-image-healer corrupted image(s) %s - in rm cooldown (<15m), skip",

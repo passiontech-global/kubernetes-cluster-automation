@@ -1547,3 +1547,92 @@ func TestSyncTargetStaleRunningProcessRestarts(t *testing.T) {
 		})
 	}
 }
+
+func TestStaleProcessProbeIgnoresFutureMtimeAndCooldown(t *testing.T) {
+	// Future mtimes (> remote now) caused by clock skew must NOT trigger stale restart.
+	if parseStaleProcessProbe("state=active\npid=1234\nexe=/usr/local/bin/node-host-agent\nstart=1000\nnow=1100\nbin_mtime=9999\nunit_mtime=1000\n") {
+		t.Fatal("future bin_mtime (> now) triggered staleRunning")
+	}
+	if parseStaleProcessProbe("state=active\npid=1234\nexe=/usr/local/bin/node-host-agent\nstart=1000\nnow=1100\nbin_mtime=1000\nunit_mtime=9999\n") {
+		t.Fatal("future unit_mtime (> now) triggered staleRunning")
+	}
+	// Normal newer mtime (<= now) still triggers stale.
+	if !parseStaleProcessProbe("state=active\npid=1234\nexe=/usr/local/bin/node-host-agent\nstart=1000\nnow=1100\nbin_mtime=1050\nunit_mtime=1000\n") {
+		t.Fatal("valid newer bin_mtime (<= now) did not trigger staleRunning")
+	}
+
+	// Per-target cooldown prevents repeated systemctl restart loops across cycles.
+	local := []byte("same-binary")
+	tg := Target{Name: "hub-controller-01", IP: "10.0.0.25", SSHUser: "root", InterDC: true}
+	now := time.Unix(1700000000, 0)
+	cfg := testConfig(t, newClientsetWithSecret(), newFakeDialer(), local)
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Clock.Set(func() time.Time { return now })
+	c := newFakeConn()
+	c.seedFile("/usr/local/bin/node-host-agent", local)
+	unitBytes, err := systemdUnit(tg, s.cfg.RemoteBinary, s.cfg.RemoteVarsDir, s.cfg.RemoteCertsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.seedFile("/etc/systemd/system/node-host-agent.service", []byte(unitBytes))
+	fc := &failConn{
+		fakeConn: c,
+		passOn: map[string]string{
+			"ExecMainStartTimestamp": "state=active\npid=1234\nexe=/usr/local/bin/node-host-agent\nstart=1000\nnow=1100\nbin_mtime=1050\nunit_mtime=1000\n",
+		},
+	}
+	s.dialer = fnDialer{fn: func(Target) (Conn, error) { return fc, nil }}
+
+	if err := s.syncTarget(context.Background(), tg, nil, nil, ""); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	// Cycle 2 within cooldown: must NOT call systemctl restart again.
+	now = now.Add(10 * time.Minute)
+	c.mu.Lock()
+	c.ops = nil
+	c.mu.Unlock()
+	if err := s.syncTarget(context.Background(), tg, nil, nil, ""); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	ops := strings.Join(fc.opsLog(), "\n")
+	if strings.Contains(ops, "systemctl restart") {
+		t.Fatalf("systemctl restart looped inside cooldown:\n%s", ops)
+	}
+}
+
+func TestBatchRmStaleAndOrphanEntries(t *testing.T) {
+	s, err := New(testConfig(t, newClientsetWithSecret(), newFakeDialer(), []byte("bin")), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newFakeConn()
+	c.seedFile("/d/keep.yaml", []byte("k"))
+	c.seedFile("/d/stale1.yaml", []byte("1"))
+	c.seedFile("/d/stale2.yaml", []byte("2"))
+	c.seedFile("/d/.orphan1.tmp", []byte("o1"))
+	c.seedFile("/d/.orphan2.tmp", []byte("o2"))
+	c.staleTmp["/d/.orphan1.tmp"] = true
+	c.staleTmp["/d/.orphan2.tmp"] = true
+
+	if err := s.pruneRemoteDir(context.Background(), c, "/d", []string{"keep.yaml"}); err != nil {
+		t.Fatalf("pruneRemoteDir: %v", err)
+	}
+	rmCalls := 0
+	for _, op := range c.opsLog() {
+		if strings.HasPrefix(op, "run:rm -f ") {
+			rmCalls++
+		}
+	}
+	// 1 batched rm for stale files + 1 batched rm for orphan tmps = 2 total, not 4.
+	if rmCalls != 2 {
+		t.Fatalf("rmCalls=%d want 2 batched calls, ops=%v", rmCalls, c.opsLog())
+	}
+	for _, gone := range []string{"/d/stale1.yaml", "/d/stale2.yaml", "/d/.orphan1.tmp", "/d/.orphan2.tmp"} {
+		if _, ok := c.fileContent(gone); ok {
+			t.Fatalf("%s was not removed", gone)
+		}
+	}
+}

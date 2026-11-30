@@ -33,6 +33,7 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 		st := p.states[vip.Name]
 		if wantVIPDisable {
 			if p.eff.mode == ModeEnforce {
+				st.dryRunDrained = false
 				if !st.drained || vip.up() {
 					if err := p.haproxyServer(ctx, "disable",
 						vip.Name, false); err != nil {
@@ -45,14 +46,15 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 					log.Info("ACTION: disabled VIP backend — direct controller wedged while fresh controller available",
 						"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
 				}
-			} else if !st.drained {
-				st.drained = true
+			} else if !st.drained && !st.dryRunDrained {
+				st.dryRunDrained = true
 				log.Info("DRY-RUN: would disable VIP backend — direct controller wedged",
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
 				p.actions.WithLabelValues(vip.Name, "dryrun_disable").Inc()
 			}
-		} else if st.drained || vip.maint() {
+		} else if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
 			if p.eff.mode == ModeEnforce {
+				st.dryRunDrained = false
 				if err := p.haproxyServer(ctx, "enable",
 					vip.Name, false); err != nil {
 					log.Error("enable VIP via HAProxy socket failed",
@@ -63,8 +65,8 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 				p.actions.WithLabelValues(vip.Name, "enable").Inc()
 				log.Info("ACTION: enabled VIP backend",
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
-			} else {
-				st.drained = false
+			} else if st.dryRunDrained {
+				st.dryRunDrained = false
 				log.Info("DRY-RUN: would enable VIP backend",
 					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
 				p.actions.WithLabelValues(vip.Name, "dryrun_enable").Inc()

@@ -358,6 +358,67 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 				t.Fatalf("stale count = %v, want 1 (only gmStale, not gmPending)", got)
 			}
 		})
+
+		t.Run("non_csi_pending_pvc_does_not_abort_and_caches_lookups", func(t *testing.T) {
+			localPVC := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "local-claim"},
+				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-local-1"},
+			}
+			localPV := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-local-1"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						HostPath: &corev1.HostPathVolumeSource{Path: "/var/openebs/local/pv-local-1"},
+					},
+				},
+			}
+			e := fixture(t, localPVC, localPV)
+			kubeletRoot := filepath.Dir(e.H.Cfg.PodsDir)
+			gmStale := filepath.Join(kubeletRoot, "plugins", "kubernetes.io", "csi", "ebs.csi.aws.com", "volhash-noncsi-stale", "globalmount")
+			wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+				"233 1 259:33 / "+gmStale+" rw - ext4 /dev/nvme33n1 rw\n")
+
+			// Two Pending pods sharing the same non-CSI LocalPV PVC must only
+			// issue 1 PVC Get and 1 PV Get per cycle, and must NOT abort or
+			// shield an unrelated stale CSI globalmount without vol_data.json.
+			pend1 := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "local-pend-1", UID: types.UID(wdepstest.UIDA)},
+				Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+					Name:         "data",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "local-claim"}},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			pend2 := pend1
+			pend2.Name = "local-pend-2"
+			pend2.UID = types.UID(wdepstest.UIDB)
+
+			e.CS.ClearActions()
+			chk := e.H.Check(wdeps.CheckCSIGlobalMount)
+			ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{pend1, pend2}}
+			chk.Run(context.Background(), ce)
+			if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCSIGlobalMount, "abort")); got != 0 {
+				t.Fatalf("non-CSI Pending PVC aborted scan: abort=%v", got)
+			}
+			pvcGets, pvGets := 0, 0
+			for _, a := range e.CS.Actions() {
+				if a.GetVerb() == "get" && a.GetResource().Resource == "persistentvolumeclaims" {
+					pvcGets++
+				}
+				if a.GetVerb() == "get" && a.GetResource().Resource == "persistentvolumes" {
+					pvGets++
+				}
+			}
+			if pvcGets != 1 || pvGets != 1 {
+				t.Fatalf("expected cached 1 PVC get and 1 PV get, got pvc=%d pv=%d", pvcGets, pvGets)
+			}
+
+			e.Now = e.Now.Add(35 * time.Minute)
+			chk.Run(context.Background(), ce)
+			if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
+				t.Fatal("expected LatchCSIStaleGlobalMount even with non-CSI Pending PVC pod")
+			}
+		})
 	})
 
 	t.Run("source_none_csi_submount_correlates_without_plugin_voldata", func(t *testing.T) {

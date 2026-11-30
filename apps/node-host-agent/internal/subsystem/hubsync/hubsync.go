@@ -110,6 +110,12 @@ type Syncer struct {
 	// target_up{...} series to 0 instead of leaving stale 1s.
 	lastTargets []string
 
+	// staleRestartAt bounds stale-process-only restarts per target so
+	// clock skew or a stuck systemd start timestamp cannot cause an
+	// infinite SSH `systemctl restart` loop across cycles.
+	staleMu        sync.Mutex
+	staleRestartAt map[string]time.Time
+
 	lastSuccess *prometheus.GaugeVec   // labels: target
 	targetUp    *prometheus.GaugeVec   // labels: target
 	cycles      *prometheus.CounterVec // labels: target, result

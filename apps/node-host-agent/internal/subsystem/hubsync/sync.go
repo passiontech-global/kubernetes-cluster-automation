@@ -13,10 +13,13 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
+
+const staleRestartCooldown = 30 * time.Minute
 
 // dirProber is an optional fast path implemented by sshConn: one SSH
 // session batches all mirror `ls -1pA` listings and orphan-tmp `find`
@@ -256,12 +259,27 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 			return err
 		}
 	}
-	if binaryUpdated || (unitChanged && !freshUnit) || staleRunning {
+	realUpdate := binaryUpdated || (unitChanged && !freshUnit)
+	doRestart := realUpdate
+	if !doRestart && staleRunning {
+		if s.staleRestartCooling(t.Name) {
+			s.cfg.Log.Warn("hubsync: skipping stale-process restart — target in cooldown",
+				"target", t.Name, "unit", svc)
+		} else {
+			doRestart = true
+		}
+	}
+	if doRestart {
 		if _, err := conn.Run(tctx, "systemctl enable "+fsx.ShellQuote(svc)); err != nil {
 			return err
 		}
 		if _, err := conn.Run(tctx, "systemctl restart "+fsx.ShellQuote(svc)); err != nil {
 			return err
+		}
+		if staleRunning && !realUpdate {
+			s.stampStaleRestart(t.Name)
+		} else {
+			s.clearStaleRestart(t.Name)
 		}
 		s.cfg.Log.Info("hubsync: service restarted after update",
 			"target", t.Name, "unit", svc, "stale_running", staleRunning)
@@ -271,6 +289,39 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 		}
 	}
 	return nil
+}
+
+func (s *Syncer) staleRestartCooling(target string) bool {
+	now := s.cfg.Clock.Now()
+	s.staleMu.Lock()
+	defer s.staleMu.Unlock()
+	last, ok := s.staleRestartAt[target]
+	if !ok {
+		return false
+	}
+	age := now.Sub(last)
+	if age < 0 {
+		// Backward clock step — reset baseline instead of latching cooldown.
+		s.staleRestartAt[target] = now
+		return true
+	}
+	return age < staleRestartCooldown
+}
+
+func (s *Syncer) stampStaleRestart(target string) {
+	now := s.cfg.Clock.Now()
+	s.staleMu.Lock()
+	defer s.staleMu.Unlock()
+	if s.staleRestartAt == nil {
+		s.staleRestartAt = map[string]time.Time{}
+	}
+	s.staleRestartAt[target] = now
+}
+
+func (s *Syncer) clearStaleRestart(target string) {
+	s.staleMu.Lock()
+	defer s.staleMu.Unlock()
+	delete(s.staleRestartAt, target)
 }
 
 // staleProcessProbeScript builds a read-only shell snippet checking whether
@@ -289,15 +340,16 @@ func staleProcessProbeScript(svc, remoteBinary, unitPath string) string {
 			`ts=$(systemctl show -p ExecMainStartTimestamp --value %s 2>/dev/null || true); `+
 			`if [ -n "$ts" ]; then start_s=$(date -d "$ts" +%%s 2>/dev/null || true); fi; `+
 			`fi; `+
+			`now_s=$(date +%%s 2>/dev/null || true); `+
 			`bin_mtime=$(stat -c %%Y %s 2>/dev/null || true); `+
 			`unit_mtime=$(stat -c %%Y %s 2>/dev/null || true); `+
-			`printf 'state=%%s\npid=%%s\nexe=%%s\nstart=%%s\nbin_mtime=%%s\nunit_mtime=%%s\n' "$state" "$pid" "$exe" "$start_s" "$bin_mtime" "$unit_mtime"`,
+			`printf 'state=%%s\npid=%%s\nexe=%%s\nstart=%%s\nnow=%%s\nbin_mtime=%%s\nunit_mtime=%%s\n' "$state" "$pid" "$exe" "$start_s" "$now_s" "$bin_mtime" "$unit_mtime"`,
 		qSvc, qSvc, qSvc, qBin, qUnit)
 }
 
 func parseStaleProcessProbe(out string) bool {
 	var state, exe string
-	var startS, binMtime, unitMtime int64
+	var startS, nowS, binMtime, unitMtime int64
 	for line := range strings.SplitSeq(out, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
@@ -310,6 +362,8 @@ func parseStaleProcessProbe(out string) bool {
 			exe = v
 		case "start":
 			startS, _ = strconv.ParseInt(v, 10, 64)
+		case "now":
+			nowS, _ = strconv.ParseInt(v, 10, 64)
 		case "bin_mtime":
 			binMtime, _ = strconv.ParseInt(v, 10, 64)
 		case "unit_mtime":
@@ -322,10 +376,10 @@ func parseStaleProcessProbe(out string) bool {
 	if strings.HasSuffix(exe, " (deleted)") {
 		return true
 	}
-	if startS > 0 && (binMtime > startS || unitMtime > startS) {
-		return true
-	}
-	return false
+	// Ignore future mtimes (> remote now) caused by clock skew / NTP step-back.
+	binNewer := startS > 0 && binMtime > startS && (nowS <= 0 || binMtime <= nowS)
+	unitNewer := startS > 0 && unitMtime > startS && (nowS <= 0 || unitMtime <= nowS)
+	return binNewer || unitNewer
 }
 
 func isRunningProcessStale(ctx context.Context, conn Conn, svc, remoteBinary, unitPath string) (bool, error) {

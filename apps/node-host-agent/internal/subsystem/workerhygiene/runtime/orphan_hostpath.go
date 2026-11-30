@@ -171,6 +171,12 @@ func (c *OrphanHPCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue // disk pressure gate — keep the evidence
 		}
 		if ok, why := orphanHPRemovable(cd.path); ok {
+			if c.d.HoldLocalAction(ctx) {
+				c.d.State.SuspectLog(wdeps.CheckOrphanHP+"-hold",
+					fmt.Sprintf("suspect: orphan hostpath %s removable (%s) — cluster maintenance hold, skip", cd.path, why),
+					time.Hour)
+				continue
+			}
 			if rerr := os.RemoveAll(cd.path); rerr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: orphan-hostpath remove %s failed: %v", cd.path, rerr))

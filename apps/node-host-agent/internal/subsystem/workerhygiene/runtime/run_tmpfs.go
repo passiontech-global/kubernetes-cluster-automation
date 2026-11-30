@@ -71,6 +71,12 @@ func (c *RunTmpfsCheck) runTmpfsGuard(ctx context.Context) bool {
 	if used <= runTmpfsHighRatio {
 		return true
 	}
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.SuspectLog("run-tmpfs-hold",
+			fmt.Sprintf("suspect: /run at %.0f%% — cluster maintenance hold, skip cleanup", used*100),
+			runTmpfsCleanEvery)
+		return true
+	}
 	if !c.d.State.RateTrySpend("last-run-tmpfs-clean", runTmpfsCleanEvery) {
 		return true
 	}

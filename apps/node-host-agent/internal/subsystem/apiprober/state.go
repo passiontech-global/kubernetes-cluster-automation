@@ -30,13 +30,14 @@ import (
 // cross-process contract stays state-apiserver-backend-stale-*/
 // apibe-gap-*.
 type backendState struct {
-	qfail     int   // consecutive query failures (TCP alive)
-	frozen    int   // consecutive identical rv_cache while rv_now grows
-	fail      int   // consecutive gap > GapMin
-	ok        int   // consecutive fully-fresh cycles
-	prevCache int64 // last observed rv_cache — the frozen baseline
-	hasPrev   bool
-	drained   bool // we issued disable (or are tracking it)
+	qfail         int   // consecutive query failures (TCP alive)
+	frozen        int   // consecutive identical rv_cache while rv_now grows
+	fail          int   // consecutive gap > GapMin
+	ok            int   // consecutive fully-fresh cycles
+	prevCache     int64 // last observed rv_cache — the frozen baseline
+	hasPrev       bool
+	drained       bool // we issued disable (or are tracking it)
+	dryRunDrained bool // RAM-only dry-run VIP state (never alters enabled gauge or apibe-drained-*)
 	// loaded latches once the on-disk apibe-* files have been folded
 	// in — the load runs at most once per backend per process
 	// lifetime (first cycle with a live watchdog dir); RAM-only

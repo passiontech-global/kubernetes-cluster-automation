@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestRunTmpfsCycleResultOnceWhenRootDevUnreadable(t *testing.T) {
@@ -84,5 +87,24 @@ func TestRunTmpfsVacuumMetricSurvivesUnreadableRootDev(t *testing.T) {
 				t.Fatalf("cleanup log mismatch (want=%d):\n%s", tc.wantClean, log)
 			}
 		})
+	}
+}
+
+func TestRunTmpfsHoldLocalAction(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Disk.HostRunDir = t.TempDir()
+	e.DiskUsed = 0.90
+	e.SDReply["journalctl"] = "ok\n"
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(),
+		&wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if e.SDRan("journalctl") {
+		t.Fatal("journalctl vacuum ran despite HoldLocalAction")
 	}
 }

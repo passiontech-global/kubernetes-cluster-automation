@@ -323,6 +323,16 @@ func collectCSIMounts(entries []wdeps.MountEntry, hostCSIRoot, hostPodsDir strin
 	return gms, subs
 }
 
+type pvcLookupEntry struct {
+	pvc *corev1.PersistentVolumeClaim
+	err error
+}
+
+type pvLookupEntry struct {
+	pv  *corev1.PersistentVolume
+	err error
+}
+
 func collectActiveCSIHandles(
 	ctx context.Context,
 	podsDir string,
@@ -334,6 +344,8 @@ func collectActiveCSIHandles(
 		handles:    map[string]bool{},
 		subDrivers: map[string]string{},
 	}
+	pvcCache := map[string]pvcLookupEntry{}
+	pvCache := map[string]pvLookupEntry{}
 	activeUIDs := map[string]bool{}
 	for i := range e.Pods {
 		p := &e.Pods[i]
@@ -356,8 +368,12 @@ func collectActiveCSIHandles(
 				state.handles[claimName] = true
 			}
 			if pendingPod && (v.PersistentVolumeClaim != nil || v.Ephemeral != nil) {
-				state.hasPendingPVC = true
-				if !resolvePendingPVCHandle(ctx, client, p.Namespace, claimName, state.handles) {
+				resolved, isCSI := resolvePendingPVCHandle(
+					ctx, client, p.Namespace, claimName, state.handles, pvcCache, pvCache)
+				if isCSI {
+					state.hasPendingPVC = true
+				}
+				if !resolved {
 					state.unresolvedPendingPVC = true
 				}
 			}
@@ -410,26 +426,51 @@ func collectActiveCSIHandles(
 	return state, nil
 }
 
+// resolvePendingPVCHandle resolves a Pending pod's PVC/PV volume handle.
+// It returns (resolved, isCSI): a Bound PV with pv.Spec.CSI == nil (e.g.,
+// LocalPV/hostPath) is resolved as non-CSI so it neither aborts the scan
+// nor shields unrelated stale CSI globalmounts. API errors, unbound claims,
+// and CSI PVs missing VolumeHandle fail closed (resolved=false).
 func resolvePendingPVCHandle(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace, claimName string,
 	handles map[string]bool,
-) bool {
+	pvcCache map[string]pvcLookupEntry,
+	pvCache map[string]pvLookupEntry,
+) (resolved, isCSI bool) {
 	if client == nil || namespace == "" || claimName == "" {
-		return false
+		return false, true
 	}
-	pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
-	if err != nil || pvc.Spec.VolumeName == "" {
-		return false
+	pvcKey := namespace + "/" + claimName
+	pvcEnt, cached := pvcCache[pvcKey]
+	if !cached {
+		pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+		pvcEnt = pvcLookupEntry{pvc: pvc, err: err}
+		pvcCache[pvcKey] = pvcEnt
 	}
-	handles[pvc.Spec.VolumeName] = true
-	pv, pvErr := client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
-	if pvErr != nil || pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle == "" {
-		return false
+	if pvcEnt.err != nil || pvcEnt.pvc == nil || pvcEnt.pvc.Spec.VolumeName == "" {
+		return false, true
 	}
-	handles[pv.Spec.CSI.VolumeHandle] = true
-	return true
+	pvName := pvcEnt.pvc.Spec.VolumeName
+	handles[pvName] = true
+	pvEnt, pvCached := pvCache[pvName]
+	if !pvCached {
+		pv, pvErr := client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+		pvEnt = pvLookupEntry{pv: pv, err: pvErr}
+		pvCache[pvName] = pvEnt
+	}
+	if pvEnt.err != nil || pvEnt.pv == nil {
+		return false, true
+	}
+	if pvEnt.pv.Spec.CSI == nil {
+		return true, false
+	}
+	if pvEnt.pv.Spec.CSI.VolumeHandle == "" {
+		return false, true
+	}
+	handles[pvEnt.pv.Spec.CSI.VolumeHandle] = true
+	return true, true
 }
 
 func csiMountReferenced(gm csiGlobalMount, containerCSIRoot string, subs []podSubMount, active activeCSIState) (bool, error) {

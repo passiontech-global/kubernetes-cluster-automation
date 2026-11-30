@@ -32,7 +32,7 @@ func TestCtrIngestGCCleansStaleDirs(t *testing.T) {
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("stale ingest dir should be removed, stat err=%v", err)
 	}
-	if !e.SDRan("content ingest rm deadbeefref") {
+	if !e.SDRan("content ingest rm -- deadbeefref") {
 		t.Fatal("ctr ingest rm should run for the stale ref")
 	}
 	got, err := counterValue(e.H.CtrIngestsCleaned)

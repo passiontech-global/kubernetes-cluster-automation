@@ -135,41 +135,69 @@ func (s *Syncer) pruneRemoteDir(ctx context.Context, c Conn, remoteDir string, n
 	return s.sweepTmpOrphans(ctx, c, remoteDir)
 }
 
+const rmBatchSize = 64
+
 func (s *Syncer) removeStaleEntries(ctx context.Context, c Conn, remoteDir string, names, entries []string) error {
 	local := make(map[string]bool, len(names))
 	for _, n := range names {
 		local[n] = true
 	}
+	var targets []string
 	for _, rname := range entries {
 		rname = strings.TrimSpace(rname)
 		if rname == "" || local[rname] || strings.HasSuffix(rname, "/") ||
 			strings.HasPrefix(rname, ".") {
 			continue
 		}
-		if _, err := c.Run(ctx, "rm -f "+fsx.ShellQuote(path.Join(remoteDir, rname))); err != nil {
-			return fmt.Errorf("rm stale %s/%s: %w", remoteDir, rname, err)
+		targets = append(targets, path.Join(remoteDir, rname))
+	}
+	for start := 0; start < len(targets); start += rmBatchSize {
+		end := min(start+rmBatchSize, len(targets))
+		batch := targets[start:end]
+		if _, err := c.Run(ctx, buildBatchRmCmd(batch)); err != nil {
+			if len(batch) == 1 {
+				return fmt.Errorf("rm stale %s: %w", batch[0], err)
+			}
+			return fmt.Errorf("rm stale %s (+%d more): %w", batch[0], len(batch)-1, err)
 		}
-		s.cfg.Log.Info("hubsync: removed stale remote file",
-			"path", path.Join(remoteDir, rname))
+		for _, p := range batch {
+			s.cfg.Log.Info("hubsync: removed stale remote file", "path", p)
+		}
 	}
 	return nil
 }
 
 func (s *Syncer) removeOrphanEntries(ctx context.Context, c Conn, dir string, entries []string) {
+	var targets []string
 	for _, name := range entries {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		if _, err := c.Run(ctx, "rm -f "+
-			fsx.ShellQuote(path.Join(dir, name))); err != nil {
+		targets = append(targets, path.Join(dir, name))
+	}
+	for start := 0; start < len(targets); start += rmBatchSize {
+		end := min(start+rmBatchSize, len(targets))
+		batch := targets[start:end]
+		if _, err := c.Run(ctx, buildBatchRmCmd(batch)); err != nil {
 			s.cfg.Log.Warn("hubsync: tmp-orphan rm failed",
-				"path", path.Join(dir, name), "error", err)
+				"path", batch[0], "count", len(batch), "error", err)
 			continue
 		}
-		s.cfg.Log.Info("hubsync: removed orphan staging file",
-			"path", path.Join(dir, name))
+		for _, p := range batch {
+			s.cfg.Log.Info("hubsync: removed orphan staging file", "path", p)
+		}
 	}
+}
+
+func buildBatchRmCmd(paths []string) string {
+	var b strings.Builder
+	b.WriteString("rm -f")
+	for _, p := range paths {
+		b.WriteByte(' ')
+		b.WriteString(fsx.ShellQuote(p))
+	}
+	return b.String()
 }
 
 // tmpOrphanMinAge is the in-flight window sweepTmpOrphans honors:

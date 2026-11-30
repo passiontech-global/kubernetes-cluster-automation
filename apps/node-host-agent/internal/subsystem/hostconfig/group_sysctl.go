@@ -241,8 +241,11 @@ func (c *cyc) conntrackHashsize() {
 	if err != nil || cur >= want {
 		return
 	}
-	if err := os.WriteFile(r.hp(p),
-		[]byte(strconv.FormatInt(want, 10)+"\n"), 0o644); err != nil {
+	// Never os.WriteFile on /host/sys/... — DaemonSet mounts /host/sys
+	// read-only; Runner executes inside PID-1's mount namespace.
+	cmd := fmt.Sprintf("printf '%%s\\n' %s > %s",
+		sq(strconv.FormatInt(want, 10)), p)
+	if _, err := r.run(c.ctx, "sh", "-c", cmd); err != nil {
 		c.err("base: nf_conntrack live hashsize grow failed",
 			"path", p, "hashsize", want, "error", err)
 		return

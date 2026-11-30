@@ -139,6 +139,9 @@ func (p *Prober) probeClient() (*http.Client, error) {
 		return nil, err
 	}
 	p.client, p.caKey = cl, key
+	if statKey, serr := fsx.FileStatKey(p.eff.caFile); serr == nil {
+		p.caStat = statKey
+	}
 	logger().Info("apiprober: TLS client built on first probe — CA landed",
 		"ca", p.eff.caFile)
 	return p.client, nil

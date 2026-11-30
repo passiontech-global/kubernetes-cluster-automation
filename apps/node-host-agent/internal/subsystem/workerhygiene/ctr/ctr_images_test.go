@@ -11,9 +11,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestCtrImagesExecFormatHealedPrunedWhenPodGone(t *testing.T) {
@@ -79,5 +81,49 @@ func TestCtrImagesExecFormatHealedPrunedWhenPodGone(t *testing.T) {
 	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod2}})
 	if len(removed) != 2 {
 		t.Fatalf("expected re-heal after pod exit pruned execFormatHealed, removed=%v", removed)
+	}
+}
+
+func TestCtrImagesHoldLocalActionPreservesBudget(t *testing.T) {
+	e := fixture(t)
+	hold := true
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			if hold {
+				return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+			}
+			return nil, nil
+		},
+	}
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "corrupt-1", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "app",
+				Image: "nginx:1.25",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CreateContainerError",
+						Message: "failed to extract layer",
+					},
+				},
+			}},
+		},
+	}
+	chk := wdepstest.Check[*ctr.CtrImagesCheck](e.H, wdeps.CheckCtrImages)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+	chk.Run(context.Background(), ce)
+	if e.SDRan("images rm") {
+		t.Fatal("images rm ran despite HoldLocalAction")
+	}
+
+	// Clearing hold within 1m (less than 15m cooldown) must allow immediate rm.
+	hold = false
+	e.Now = e.Now.Add(time.Minute)
+	chk.Run(context.Background(), ce)
+	if !e.SDRan("images rm --sync -- docker.io/library/nginx:1.25") {
+		t.Fatalf("expected rm after HoldLocalAction cleared without burned cooldown, sdcmds=%v", e.SDCmds)
 	}
 }

@@ -227,8 +227,8 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		latency)) {
 		c.d.State.Enter(latchdefs.LatchSystemdUnresponsive,
 			fmt.Sprintf("is-system-running timeout %.0fs", latency))
-		if c.d.State.RateTrySpend("last-systemd-init-cont",
-			systemdInitContInterval) {
+		if !c.d.HoldLocalAction(ctx) &&
+			c.d.State.RateTrySpend("last-systemd-init-cont", systemdInitContInterval) {
 			if err := c.d.Cfg.Seams.Host.KillFn(1, syscall.SIGCONT); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: systemd-init-unresponsive SIGCONT pid1 failed: %v",
@@ -252,11 +252,9 @@ func (c *SystemdSessionCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	}
 	c.d.State.Enter(latchdefs.LatchSystemdSessionBloat, fmt.Sprintf(
 		"abandoned=%d dbus_latency=%.2fs", len(stale), latency))
-	if sd == nil || probeTimedOut {
-		// No host exec wired — evidence + latch only. A timed-out
-		// probe means PID1 is frozen: every loginctl/systemctl call
-		// below would burn its own timeout, so the reap tail waits
-		// for the manager to answer again.
+	if sd == nil || probeTimedOut || c.d.HoldLocalAction(ctx) {
+		// No host exec wired, PID1 is frozen, or maintenance hold —
+		// evidence + latch only; skip loginctl/systemctl mutations.
 		c.d.CycleResult(wdeps.CheckSystemdSessions, "ok")
 		return
 	}

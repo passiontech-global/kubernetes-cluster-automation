@@ -3,6 +3,8 @@ package apiprober
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -410,11 +412,22 @@ func TestVIPDryRunTransitions(t *testing.T) {
 
 	ctrl1.set(500, 500)
 	ctrl2.set(100, 3000)
+	dir := t.TempDir()
+	p.cfg.WatchdogStateDir = dir
 	for i := 0; i < 3; i++ {
 		p.Cycle(context.Background())
 	}
 	if got := promtest.ToFloat64(p.actions.WithLabelValues("api_datahub_lb", "dryrun_disable")); got != 1 {
 		t.Fatalf("VIP dryrun_disable=%v want 1", got)
+	}
+	if p.states["api_datahub_lb"].drained {
+		t.Fatal("dry-run mutated VIP st.drained=true")
+	}
+	if got := promtest.ToFloat64(p.enabled.WithLabelValues("api_datahub_lb")); got != 1 {
+		t.Fatalf("dry-run VIP enabled gauge=%v want 1", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "apibe-drained-api_datahub_lb")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run wrote apibe-drained file (err=%v)", err)
 	}
 
 	// Controllers healthy again → the (in-memory) drained VIP is

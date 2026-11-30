@@ -17,10 +17,12 @@ import (
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func sigContSent(e *env) bool {
@@ -196,5 +198,28 @@ func TestSystemdSessionWDSigDisablesEvenWhenInactive(t *testing.T) {
 	if got := promtestutil.ToFloat64(h.Cycles.WithLabelValues(
 		wdeps.CheckSystemdSessions, "disabled")); got != 1 {
 		t.Fatalf("disabled=%v want 1", got)
+	}
+}
+
+func TestSystemdSessionHoldLocalAction(t *testing.T) {
+	e := fixture(t)
+	h := e.H
+	dir := t.TempDir()
+	h.Cfg.Runtime.SessionsDir = dir
+	plantStaleSessions(t, e, dir, 25)
+	e.SDReply["is-system-running"] = "running\n"
+	e.SDReply["loginctl"] = ""
+	e.SDReply["reset-failed"] = ""
+	h.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).
+		Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if e.SDRan("terminate-session") || e.SDRan("reset-failed") {
+		t.Fatalf("systemd-session-hygiene mutated despite HoldLocalAction: sdcmds=%v", e.SDCmds)
 	}
 }

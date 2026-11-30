@@ -179,9 +179,12 @@ func (f *fakeConn) Run(_ context.Context, cmd string) (string, error) {
 		slices.Sort(ns)
 		return strings.Join(ns, "\n"), nil
 	case strings.HasPrefix(exec, "rm -f "):
-		p := unshq(strings.TrimPrefix(exec, "rm -f "))
-		delete(f.files, p)
-		delete(f.staleTmp, p)
+		rest := strings.TrimPrefix(exec, "rm -f ")
+		for _, tok := range splitQuotedArgs(rest) {
+			p := unshq(tok)
+			delete(f.files, p)
+			delete(f.staleTmp, p)
+		}
 		return "", nil
 	default:
 		// mkdir/chmod/systemctl/daemon-reload → success no-op.
@@ -211,6 +214,42 @@ func (f *fakeConn) Close() error {
 // StageSuffix stays "" — fakes keep the deterministic `.tmp`
 // staging path the command-sequence assertions pin.
 func (f *fakeConn) StageSuffix() string { return "" }
+
+func splitQuotedArgs(s string) []string {
+	var out []string
+	for len(s) > 0 {
+		s = strings.TrimLeft(s, " ")
+		if s == "" {
+			break
+		}
+		if s[0] != '\'' {
+			end := strings.IndexByte(s, ' ')
+			if end < 0 {
+				out = append(out, s)
+				break
+			}
+			out = append(out, s[:end])
+			s = s[end+1:]
+			continue
+		}
+		// Scan shell-quoted token: '...' possibly with '\'' escapes.
+		i := 1
+		for i < len(s) {
+			if s[i] == '\'' {
+				if strings.HasPrefix(s[i:], `'\''`) {
+					i += 4
+					continue
+				}
+				i++
+				break
+			}
+			i++
+		}
+		out = append(out, s[:i])
+		s = s[i:]
+	}
+	return out
+}
 
 // fakeDialer hands out seeded conns per target IP and records dials.
 type fakeDialer struct {

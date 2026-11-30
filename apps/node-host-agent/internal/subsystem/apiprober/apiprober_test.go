@@ -621,4 +621,20 @@ func TestNewLazyCAAfterGuardConfLands(t *testing.T) {
 	if c, err := p.probeClient(); err != nil || c != p.client {
 		t.Fatalf("probeClient = %v, %v — want the built client", c, err)
 	}
+
+	// probeClient on a fresh Prober must also record caStat so the next
+	// refreshClient sees the file unchanged and skips rebuilding.
+	p2, err := New(Config{InsecureTLS: false, CAFile: pemFile},
+		prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := p2.probeClient()
+	if err != nil || c1 == nil || p2.caStat == "" {
+		t.Fatalf("probeClient did not record caStat: client=%v caStat=%q err=%v", c1, p2.caStat, err)
+	}
+	p2.refreshClient()
+	if p2.client != c1 {
+		t.Fatal("refreshClient unnecessarily rebuilt client after probeClient")
+	}
 }

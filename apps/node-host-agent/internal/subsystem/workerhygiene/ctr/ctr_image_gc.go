@@ -33,7 +33,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
-const preemptiveImageGCCooldownKey = "last-imagefs-preemptive-gc"
+const (
+	preemptiveImageGCCooldownKey = "last-imagefs-preemptive-gc"
+	// preemptiveImageGCMaxRemove bounds per-pass removals so a single GC
+	// pass cannot nuke the entire warm image cache and trigger pull storms.
+	preemptiveImageGCMaxRemove = 20
+)
 
 var coreProtectedImageSubstrs = []string{
 	"pause",
@@ -64,7 +69,7 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckPreemptiveImageGC) {
 		return
 	}
-	used, ok := c.d.DiskUsageRatio(c.d.Cfg.K0sDataDir)
+	used, ok := c.d.DiskMaxUsageRatio(c.d.Cfg.K0sDataDir)
 	if !ok || used < c.d.Cfg.Ctr.ImageGCWatermark {
 		c.d.CycleResult(wdeps.CheckPreemptiveImageGC, "ok")
 		return
@@ -99,7 +104,7 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		return
 	}
 
-	protectedRefs, protectedDigests := activePodImageSets(e.Pods)
+	protectedRefs, protectedDigests := ActivePodImageSets(e.Pods)
 	now := c.d.Cfg.Seams.Host.Clock.Now()
 	minAge := c.d.Cfg.Ctr.ImageGCMinAge
 
@@ -152,6 +157,9 @@ func (c *PreemptiveImageGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	removed := 0
 	for _, cand := range cands {
+		if removed >= preemptiveImageGCMaxRemove {
+			break
+		}
 		if rerr := c.d.Cfg.Seams.Ctr.RmImage(ctx, cand.img.Ref); rerr != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: imagefs-preemptive-gc rm %s failed: %v", cand.img.Ref, rerr))
@@ -188,7 +196,9 @@ func (c *PreemptiveImageGCCheck) imageAge(img wdeps.CtrImage, now time.Time,
 	return 0, false
 }
 
-func activePodImageSets(pods []corev1.Pod) (refs, digests map[string]bool) {
+// ActivePodImageSets returns normalized image refs and sha256 digests
+// referenced by pods in the supplied slice.
+func ActivePodImageSets(pods []corev1.Pod) (refs, digests map[string]bool) {
 	refs = make(map[string]bool)
 	digests = make(map[string]bool)
 	recordRef := func(spec string) {
@@ -238,6 +248,12 @@ func extractSHA256Digest(s string) string {
 		rest = rest[:end]
 	}
 	return rest
+}
+
+// IsImageRefProtected reports whether an image ref matches the protected
+// ref or sha256 digest sets returned by ActivePodImageSets.
+func IsImageRefProtected(ref string, refs, digests map[string]bool) bool {
+	return isImageProtected(wdeps.CtrImage{Ref: ref}, refs, digests)
 }
 
 func isImageProtected(img wdeps.CtrImage, refs, digests map[string]bool) bool {

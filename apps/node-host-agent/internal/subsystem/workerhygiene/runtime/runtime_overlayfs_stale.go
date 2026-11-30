@@ -29,8 +29,9 @@ var overlayStaleRe = regexp.MustCompile(
 	`ESTALE|stale file handle|failed to mount overlay: no such file or directory|failed to create ?rwlayer`)
 
 type OverlayFSStaleCheck struct {
-	d     *wdeps.Deps
-	fails int
+	d                *wdeps.Deps
+	fails            int
+	healedFailedUIDs map[string]bool
 }
 
 // Name returns the check label / WD_SIG key.
@@ -47,10 +48,23 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckOverlayFSStale, "abort")
 		return
 	}
+	if c.healedFailedUIDs == nil {
+		c.healedFailedUIDs = map[string]bool{}
+	}
 	stale := 0
 	seen := map[string]bool{}
+	activeUIDs := make(map[string]bool, len(e.Pods))
+	var failedUIDs []string
+	var runningPods []corev1.Pod
 	for i := range e.Pods {
 		p := &e.Pods[i]
+		uid := string(p.UID)
+		if uid != "" {
+			activeUIDs[uid] = true
+		}
+		if p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil {
+			runningPods = append(runningPods, *p)
+		}
 		statuses := slices.Concat(p.Status.InitContainerStatuses,
 			p.Status.ContainerStatuses, p.Status.EphemeralContainerStatuses)
 		match := false
@@ -63,10 +77,18 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 		// A pod that exhausted retries reports the same mount
 		// failure at pod level — cover that too (the container
-		// Waiting state is already gone).
+		// Waiting state is already gone). Skip Failed pods whose UID
+		// was already healed so a retained PodFailed object never
+		// triggers Ctr.RmImage every 15m forever.
 		if !match && p.Status.Phase == corev1.PodFailed &&
 			overlayStaleRe.MatchString(p.Status.Message) {
+			if uid != "" && c.healedFailedUIDs[uid] {
+				continue
+			}
 			match = true
+			if uid != "" {
+				failedUIDs = append(failedUIDs, uid)
+			}
 		}
 		if !match {
 			continue
@@ -85,6 +107,11 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			}
 		}
 	}
+	for uid := range c.healedFailedUIDs {
+		if !activeUIDs[uid] {
+			delete(c.healedFailedUIDs, uid)
+		}
+	}
 	if stale == 0 {
 		c.fails = 0
 		c.d.CycleResult(wdeps.CheckOverlayFSStale, "ok")
@@ -96,11 +123,20 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckOverlayFSStale, "ok")
 		return
 	}
+	protectedRefs, protectedDigests := ctr.ActivePodImageSets(runningPods)
+	for img := range seen {
+		if ctr.IsImageRefProtected(img, protectedRefs, protectedDigests) {
+			delete(seen, img)
+		}
+	}
 	if len(seen) == 0 {
-		// Stale evidence but no image ref to act on — counted and
-		// logged, nothing removable.
+		// Stale evidence but no removable image ref (or all refs are
+		// actively used by Running pods) — counted and logged.
+		for _, uid := range failedUIDs {
+			c.healedFailedUIDs[uid] = true
+		}
 		c.d.State.AppendLog(fmt.Sprintf(
-			"suspect: overlayfs-stale-mount stale_pods=%d but no image refs", stale))
+			"suspect: overlayfs-stale-mount stale_pods=%d but no removable image refs", stale))
 		c.d.CycleResult(wdeps.CheckOverlayFSStale, "ok")
 		return
 	}
@@ -109,12 +145,22 @@ func (c *OverlayFSStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		images = append(images, img)
 	}
 	slices.Sort(images)
+	if c.d.HoldLocalAction(ctx) {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: overlayfs-stale-mount image(s) %s - cluster maintenance hold, skip",
+			strings.Join(images, " ")))
+		c.d.CycleResult(wdeps.CheckOverlayFSStale, "ok")
+		return
+	}
 	if !c.d.State.RateTrySpend("last-ctr-image-rm", wdeps.CtrImageRmInterval) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: overlayfs-stale-mount image(s) %s - in rm cooldown (<15m), skip",
 			strings.Join(images, " ")))
 		c.d.CycleResult(wdeps.CheckOverlayFSStale, "ok")
 		return
+	}
+	for _, uid := range failedUIDs {
+		c.healedFailedUIDs[uid] = true
 	}
 	// Budget spent atomically BEFORE acting (lib.sh rate_spend
 	// parity): a failed rm still consumed it.

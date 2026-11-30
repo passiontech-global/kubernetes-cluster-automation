@@ -486,7 +486,7 @@ func TestConntrackHashsizeConverge(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostWrite(t, r, "/etc/hosts", "127.0.0.1 localhost\n")
-	// Live table below the want -> must be grown in place.
+	// Live table below the want -> must be grown in place via PID-1 Runner.
 	hostWrite(t, r, "/sys/module/nf_conntrack/parameters/hashsize", "16384\n")
 
 	c := loadCyc(t, r, vars, "node-b")
@@ -496,15 +496,16 @@ func TestConntrackHashsizeConverge(t *testing.T) {
 	if !strings.Contains(conf, "options nf_conntrack hashsize=131072") {
 		t.Fatalf("modprobe.d hashsize not persisted:\n%s", conf)
 	}
-	if got := hostRead(t, r, "/sys/module/nf_conntrack/parameters/hashsize"); strings.TrimSpace(got) != "131072" {
-		t.Fatalf("live hashsize = %q, want 131072", got)
+	if len(sr.CallsMatching("printf '%s\\n' '131072' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+		t.Fatalf("expected Runner write of hashsize=131072, got calls=%v", sr.Calls())
 	}
 
 	// A live table already at/above the want is never shrunk.
+	sr.ClearLog()
 	hostWrite(t, r, "/sys/module/nf_conntrack/parameters/hashsize", "262144\n")
 	c.conntrackHashsize()
-	if got := hostRead(t, r, "/sys/module/nf_conntrack/parameters/hashsize"); strings.TrimSpace(got) != "262144" {
-		t.Fatalf("live hashsize shrunk to %q, want 262144", got)
+	if len(sr.CallsMatching("/sys/module/nf_conntrack/parameters/hashsize")) != 0 {
+		t.Fatalf("unexpected Runner call when live hashsize >= want: %v", sr.Calls())
 	}
 }
 
@@ -527,8 +528,8 @@ func TestConntrackHashsizeDefault(t *testing.T) {
 	if !strings.Contains(conf, "hashsize=65536") {
 		t.Fatalf("default hashsize want 65536:\n%s", conf)
 	}
-	if got := hostRead(t, r, "/sys/module/nf_conntrack/parameters/hashsize"); strings.TrimSpace(got) != "65536" {
-		t.Fatalf("live hashsize = %q, want 65536", got)
+	if len(sr.CallsMatching("printf '%s\\n' '65536' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+		t.Fatalf("expected Runner write of hashsize=65536, got calls=%v", sr.Calls())
 	}
 }
 
@@ -575,6 +576,30 @@ func TestGroupResolvedTimesyncdRestartGatedOnActive(t *testing.T) {
 	}
 	if len(sr2.CallsMatching("systemctl restart systemd-timesyncd.service")) == 0 {
 		t.Fatal("active timesyncd not restarted after conf change")
+	}
+
+	// Hosts WITHOUT systemd-resolved must still receive timesyncd NTP fallbacks.
+	vars3 := writeVarsDir(t, "")
+	sr3 := newScripted(map[string]string{
+		"systemctl show systemd-resolved.service":  "inactive\n",
+		"systemctl show systemd-timesyncd.service": "active\n",
+	}, nil)
+	r3, err := New(Config{NodeName: "node-no-resolved", HostRoot: t.TempDir(),
+		VarsDir: vars3, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr3}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3 := loadCyc(t, r3, vars3, "node-no-resolved")
+	c3.groupResolved()
+	if !r3.fileExists("/etc/systemd/timesyncd.conf.d/10-fallback.conf") {
+		t.Fatal("timesyncd 10-fallback.conf skipped when systemd-resolved is inactive")
+	}
+	if r3.fileExists("/etc/systemd/resolved.conf.d/99-fallback.conf") {
+		t.Fatal("resolved fallback conf written when systemd-resolved is inactive")
+	}
+	if len(sr3.CallsMatching("systemctl restart systemd-timesyncd.service")) == 0 {
+		t.Fatal("active timesyncd not restarted when systemd-resolved is inactive")
 	}
 }
 
@@ -790,22 +815,26 @@ func TestConntrackHashsizeArms(t *testing.T) {
 		}
 	})
 	t.Run("live_bump", func(t *testing.T) {
-		r, _, c := baseFixture(t, "")
+		r, sr, c := baseFixture(t, "")
 		hostWrite(t, r, "/sys/module/nf_conntrack/parameters/hashsize", "1024\n")
 		c.groupBase()
-		if got := strings.TrimSpace(hostRead(t, r, "/sys/module/nf_conntrack/parameters/hashsize")); got != "65536" {
-			t.Fatalf("live hashsize = %q, want grown to 65536", got)
+		if len(sr.CallsMatching("printf '%s\\n' '65536' > /sys/module/nf_conntrack/parameters/hashsize")) != 1 {
+			t.Fatalf("expected Runner write of hashsize=65536, got calls=%v", sr.Calls())
 		}
 	})
 	t.Run("write_refused", func(t *testing.T) {
-		r, _, c := baseFixture(t, "")
-		p := filepath.Join(r.cfg.HostRoot, "/sys/module/nf_conntrack/parameters/hashsize")
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(nil, map[string]bool{
+			"/sys/module/nf_conntrack/parameters/hashsize": true,
+		})
+		r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+			Runner: sr}, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte("1024\n"), 0o444); err != nil {
-			t.Fatal(err)
-		}
+		hostWrite(t, r, "/sys/module/nf_conntrack/parameters/hashsize", "1024\n")
+		c := loadCyc(t, r, vars, "node-b")
 		c.groupBase()
 		if c.errs == 0 {
 			t.Fatal("refused hashsize grow did not count a cycle error")

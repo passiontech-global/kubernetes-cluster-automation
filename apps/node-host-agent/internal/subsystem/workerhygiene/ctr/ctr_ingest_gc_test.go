@@ -16,9 +16,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // leaseTable renders one `ctr leases ls` output row.
@@ -40,13 +42,13 @@ func TestCtrIngestGCOrphanLeases(t *testing.T) {
 
 	e.H.Cycle(context.Background())
 
-	if !e.SDRan("leases rm moby.orphan1") {
+	if !e.SDRan("leases rm -- moby.orphan1") {
 		t.Fatalf("orphan lease not reaped:\n%s", e.LogLines(t))
 	}
-	if e.SDRan("leases rm moby.young") {
+	if e.SDRan("leases rm -- moby.young") {
 		t.Fatal("fresh label-less lease reaped — age gate broken")
 	}
-	if e.SDRan("leases rm moby.expiring") {
+	if e.SDRan("leases rm -- moby.expiring") {
 		t.Fatal("lease with gc.expire label reaped — label filter broken")
 	}
 	if log := e.LogLines(t); !strings.Contains(log, "reaped orphan lease moby.orphan1") {
@@ -94,7 +96,7 @@ func TestCtrIngestGCDueRescanCapsAndSkipsFresh(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.IngestDir, "a-file")); err != nil {
 		t.Fatal("non-dir ingest entry removed")
 	}
-	if !e.SDRan("content ingest rm ref-stale-1") {
+	if !e.SDRan("content ingest rm -- ref-stale-1") {
 		t.Fatalf("no ctr ingest rm for the stale ref:\n%s", e.LogLines(t))
 	}
 	if !strings.Contains(e.LogLines(t), "still pending cap=1") {
@@ -193,7 +195,7 @@ func TestCtrIngestGCLeaseRmFailureContinues(t *testing.T) {
 		if err := orig(ctx, argv...); err != nil {
 			return err
 		}
-		if strings.Contains(strings.Join(argv, " "), "leases rm moby.first") {
+		if strings.Contains(strings.Join(argv, " "), "leases rm -- moby.first") {
 			return errors.New("lease gone")
 		}
 		return nil
@@ -202,7 +204,7 @@ func TestCtrIngestGCLeaseRmFailureContinues(t *testing.T) {
 	if !strings.Contains(e.LogLines(t), "lease rm moby.first failed") {
 		t.Fatalf("missing lease-rm suspect line:\n%s", e.LogLines(t))
 	}
-	if !e.SDRan("leases rm moby.second") {
+	if !e.SDRan("leases rm -- moby.second") {
 		t.Fatal("reaper stopped at the first failed lease")
 	}
 }
@@ -218,10 +220,10 @@ func TestCtrIngestGCLeaseCapBoundsThePass(t *testing.T) {
 		leaseTable("moby.cap1", stamp, "") +
 			leaseTable("moby.cap2", stamp, "")
 	e.H.Cycle(context.Background())
-	if !e.SDRan("leases rm moby.cap1") {
+	if !e.SDRan("leases rm -- moby.cap1") {
 		t.Fatal("first orphan lease not reaped")
 	}
-	if e.SDRan("leases rm moby.cap2") {
+	if e.SDRan("leases rm -- moby.cap2") {
 		t.Fatal("second lease reaped over the per-cycle cap")
 	}
 	if !strings.Contains(e.LogLines(t), "orphan leases still pending cap=1") {
@@ -259,4 +261,26 @@ func TestCtrIngestGCGated(t *testing.T) {
 	}
 	wdepstest.Check[*ctr.IngestGCCheck](e.H, wdeps.CheckIngestGC).
 		Run(context.Background(), &wdeps.CycleEnv{})
+}
+
+func TestCtrIngestGCHoldLocalAction(t *testing.T) {
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	stale := staleIngestDir(t, e, "ref-held", 4*time.Hour)
+	stamp := e.Now.Add(-3*time.Hour).UTC().Format("2006-01-02 15:04:05") + " +0000 UTC"
+	e.SDReply["k0s ctr -n k8s.io leases ls"] = leaseTable("moby.held", stamp, "")
+	e.H.Cfg.Coord = &nodecoord.Coord{
+		Now: func() time.Time { return e.Now },
+		GetAnnos: func(context.Context) (map[string]string, error) {
+			return map[string]string{nodecond.KuredLockAnno: `{"nodeID":"node-a"}`}, nil
+		},
+	}
+
+	e.H.Cycle(context.Background())
+	if e.SDRan("leases rm") || e.SDRan("content prune") || e.SDRan("content ingest rm") {
+		t.Fatalf("ingest gc acted despite HoldLocalAction: sdcmds=%v", e.SDCmds)
+	}
+	if _, err := os.Stat(stale); err != nil {
+		t.Fatalf("stale ingest dir removed despite HoldLocalAction: %v", err)
+	}
 }
