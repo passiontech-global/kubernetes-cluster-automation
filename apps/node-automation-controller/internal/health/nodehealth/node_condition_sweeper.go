@@ -246,6 +246,10 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 				readyCond.Status == corev1.ConditionTrue &&
 				!readyCond.LastTransitionTime.IsZero() &&
 				readyCond.LastTransitionTime.After(prevBoot.seenAt)
+			rebootCutoff := prevBoot.seenAt
+			if readyTransitionedPostBoot {
+				rebootCutoff = readyCond.LastTransitionTime.Time
+			}
 			rebootCond := func(typ corev1.NodeConditionType) corev1.NodeCondition {
 				return corev1.NodeCondition{
 					Type:   typ,
@@ -259,9 +263,8 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			}
 			if kd := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.KernelDeadlock)); kd != nil &&
 				kd.Status == corev1.ConditionTrue {
-				postBoot := readyTransitionedPostBoot &&
-					!kd.LastTransitionTime.IsZero() &&
-					kd.LastTransitionTime.After(readyCond.LastTransitionTime.Time)
+				postBoot := !kd.LastTransitionTime.IsZero() &&
+					kd.LastTransitionTime.After(rebootCutoff)
 				if !postBoot {
 					seenTypes[kd.Type] = true
 					stale = append(stale, staleCond{
@@ -285,11 +288,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 				if condTime.IsZero() {
 					continue
 				}
-				isPreReboot := !condTime.After(prevBoot.seenAt)
-				if readyTransitionedPostBoot {
-					isPreReboot = !condTime.After(readyCond.LastTransitionTime.Time)
-				}
-				if isPreReboot {
+				if !condTime.After(rebootCutoff) {
 					seenTypes[c.Type] = true
 					stale = append(stale, staleCond{
 						cond:   rebootCond(c.Type),

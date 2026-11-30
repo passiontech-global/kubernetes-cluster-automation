@@ -986,4 +986,39 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 			t.Fatalf("fast-reboot KernelDeadlock = %+v, want Status=False cleared", c)
 		}
 	})
+
+	t.Run("keeps post-reboot KernelDeadlock on fast reboot without Ready transition", func(t *testing.T) {
+		n := probetest.ReadyWorkerNode("w-fast-newkd", "", 0, false)
+		n.Status.NodeInfo.BootID = "boot-1"
+		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-24 * time.Hour))
+		cs := fake.NewSimpleClientset(n)
+		p := testProberDyn(cs, probetest.OpDyn())
+		now := base
+		p.Now = func() time.Time { return now }
+		sweeper := probetest.MustCheck[*nodeCondSweepCheck](t, p)
+
+		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
+
+		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-fast-newkd", metav1.GetOptions{})
+		got.Status.NodeInfo.BootID = "boot-2"
+		// Ready did NOT transition (fast reboot), but KernelDeadlock latched AFTER prevBoot.seenAt.
+		got.Status.Conditions = append(got.Status.Conditions, corev1.NodeCondition{
+			Type:               nodecond.KernelDeadlock,
+			Status:             corev1.ConditionTrue,
+			Reason:             "KernelDeadlock",
+			LastTransitionTime: metav1.NewTime(base.Add(1 * time.Minute)),
+			LastHeartbeatTime:  metav1.NewTime(base.Add(1 * time.Minute)),
+		})
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		now = base.Add(2 * time.Minute)
+		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
+
+		got, _ = cs.CoreV1().Nodes().Get(ctx, "w-fast-newkd", metav1.GetOptions{})
+		if c := kube.NodeCondition(got, nodecond.KernelDeadlock); c == nil || c.Status != corev1.ConditionTrue {
+			t.Fatalf("fast-reboot post-boot KernelDeadlock = %+v, want Status=True preserved", c)
+		}
+	})
 }
