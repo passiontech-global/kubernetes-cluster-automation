@@ -234,6 +234,9 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 	// systemd-oomd is inactive by default so existing tests skip cleanly
 	// without stubbing journalctl -o json.
 	f.SDReply["systemctl is-active systemd-oomd.service"] = "inactive\n"
+	// Empty containerd lease list by default so fail-closed CycleLeases
+	// consumers stay hermetic unless a test stubs leases or an error.
+	f.SDReply["k0s ctr -n k8s.io leases ls"] = ""
 	f.Cfg = wdeps.Config{
 		NodeName:          "node-a",
 		Interval:          time.Hour,

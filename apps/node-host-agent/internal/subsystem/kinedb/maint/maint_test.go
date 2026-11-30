@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -877,4 +878,54 @@ func TestMaintRepackLockHoldFail(t *testing.T) {
 		t.Fatal("MaintMu left locked on repack-lock-hold-fail")
 	}
 	k.d.MaintMu.Unlock()
+	if strings.Contains(fr.Joined(), "DROP EXTENSION IF EXISTS pg_repack CASCADE") {
+		t.Fatalf("dropRepackLeftovers ran before advisory lock was acquired:\n%s", fr.Joined())
+	}
+}
+
+func TestMaintDropRepackLeftoversOrderAndGuard(t *testing.T) {
+	k, _, _ := fixture(t, maintBloatRules)
+	var mu sync.Mutex
+	var order []string
+	record := func(step string) {
+		mu.Lock()
+		order = append(order, step)
+		mu.Unlock()
+	}
+	next := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		joined := strings.Join(argv, " ")
+		switch {
+		case strings.Contains(joined, "pg_locks"):
+			record("hold-lock")
+		case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
+			record("drop-leftovers")
+			idxIf := strings.Index(stdin, "IF NOT EXISTS")
+			idxDropExt := strings.Index(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE")
+			idxEndIf := strings.Index(stdin, "END IF")
+			if idxIf < 0 || idxDropExt < idxIf || idxEndIf < idxDropExt {
+				t.Fatalf("DROP EXTENSION must be guarded inside IF NOT EXISTS block:\n%s", stdin)
+			}
+			if !strings.Contains(stdin, "application_name = 'pg_repack'") {
+				t.Fatalf("missing active pg_repack guard:\n%s", stdin)
+			}
+		case strings.Contains(joined, "CREATE EXTENSION IF NOT EXISTS pg_repack"):
+			record("create-ext")
+		case strings.Contains(joined, "--no-superuser-check"):
+			record("repack")
+		}
+		return next(ctx, env, argv, stdin)
+	}
+
+	res := k.Cycle(context.Background())
+	if !res.okRepack || res.repackState != "done" {
+		t.Fatalf("res=%+v notes=%v", res, res.notes)
+	}
+	want := []string{"hold-lock", "drop-leftovers", "create-ext", "repack"}
+	mu.Lock()
+	got := strings.Join(order, ",")
+	mu.Unlock()
+	if got != strings.Join(want, ",") {
+		t.Fatalf("order=%s, want %v", got, want)
+	}
 }

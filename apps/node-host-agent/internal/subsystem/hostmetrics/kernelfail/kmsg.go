@@ -85,8 +85,10 @@ func (r *Runner) endKmsgBatch(st *kernelScanState) {
 // records (the kernel advances the read offset), so the kmsg-cursor
 // file only matters across agent restarts.
 type kmsgSession struct {
-	tail *kmsg.Tailer
-	seq  uint64 // highest record seq consumed (resume dedup)
+	tail           *kmsg.Tailer
+	seq            uint64 // highest record seq consumed (resume dedup)
+	usec           int64  // highest record usec consumed alongside seq
+	startupBacklog bool   // true while draining >kmsgDrainCap initial backlog before CaughtUp
 }
 
 // checkKernelDmesg runs one scan tick: prefer the persistent /dev/kmsg
@@ -164,25 +166,30 @@ func (r *Runner) drainKmsg(st *kernelScanState) bool {
 	if err != nil {
 		return false
 	}
-	if res.Backlog && !resume {
+	if (res.Backlog && !resume) || sess.startupBacklog {
 		// Backlog replay (first open, post-reboot, or a drain cut at
 		// the cap that will continue next tick): the ring holds
 		// retained history — discard and park at the tail so only
-		// NEW records classify. The gate is Backlog, not First:
-		// First fires on the first read alone, so a backlog bigger
-		// than one DrainCap replayed chunks 2..N as fresh records —
-		// re-emitting the whole retained ring as alert news on
-		// every agent start. (A valid resume cursor skips by seq
-		// instead — those old records were already processed
-		// pre-restart.)
+		// NEW records classify. Do NOT persist kmsg-cursor until
+		// res.CaughtUp == true, and keep startupBacklog armed across
+		// ticks so >8 MiB startup rings never treat chunks 2..N as
+		// live faults.
 		// The cursor is only persisted once a parsed record anchors
-		// it (maxSeq>0): an empty ring on the first open has no tail
+		// it (sess.seq>0): an empty ring on the first open has no tail
 		// to park at — writing seq=0 there would resume-from-0 after
 		// a restart instead of re-priming the (then-populated) ring.
-		sess.seq = maxSeq
-		if maxSeq > 0 {
-			r.writeKmsgCursor(&kmsgCursor{
-				mode: "kmsg", bootID: bootID, seq: sess.seq, usec: maxUsec})
+		if maxSeq > sess.seq {
+			sess.seq = maxSeq
+			sess.usec = maxUsec
+		}
+		if res.CaughtUp {
+			sess.startupBacklog = false
+			if sess.seq > 0 {
+				r.writeKmsgCursor(&kmsgCursor{
+					mode: "kmsg", bootID: bootID, seq: sess.seq, usec: sess.usec})
+			}
+		} else {
+			sess.startupBacklog = true
 		}
 		return true
 	}

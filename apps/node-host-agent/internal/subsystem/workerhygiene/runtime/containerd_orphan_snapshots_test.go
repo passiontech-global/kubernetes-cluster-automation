@@ -524,4 +524,28 @@ func TestOrphanContainerdSnapshotsMaxMetaDBSizeAndTrailingUvarint(t *testing.T) 
 			t.Fatalf("expected corrupt id suspect log, got:\n%s", e.LogLines(t))
 		}
 	})
+
+	t.Run("fails_closed_on_leases_error", func(t *testing.T) {
+		e := fixture(t)
+		snapRoot := filepath.Join(t.TempDir(), "snapshots")
+		metaPath := filepath.Join(filepath.Dir(snapRoot), "metadata.db")
+		e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+		e.H.Cfg.Disk.OrphanSnapshotPruneEnabled = true
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "")
+		orphanDir := seedSnapshotDir(t, snapRoot, "99", strings.Repeat("x", 100), e.Now.Add(-2*time.Hour))
+		seedSnapshotMetaDB(t, metaPath, map[string]uint64{})
+		e.H.Cfg.Seams.Ctr.ExecOut = func(context.Context, ...string) (string, error) {
+			return "", os.ErrPermission
+		}
+
+		chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "abort")); got != 1 {
+			t.Fatalf("expected abort when CycleLeases fails, got %v", got)
+		}
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir must not be deleted on leases error: %v", err)
+		}
+	})
 }

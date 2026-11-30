@@ -125,7 +125,6 @@ func (m *Maint) runRepackIfBloated(
 		res.heapBytes <= m.d.Cfg.RepackMinHeapBytes {
 		return
 	}
-	m.dropRepackLeftovers(ctx, pg, user, pass, note)
 	free, wal, headroom := m.repackHeadroom(ctx, pg, user, pass,
 		res.heapBytes, note)
 	if !headroom {
@@ -159,13 +158,6 @@ func (m *Maint) runRepackIfBloated(
 			"repack-needed-no-binary (heap=%dB dead=%d%%)", res.heapBytes, res.deadPct))
 		return
 	}
-	if _, err := m.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameMaint), m.d.PsqlArgs(pg, user, false,
-		"-qc", "CREATE EXTENSION IF NOT EXISTS pg_repack"), ""); err != nil {
-		res.okRepack = false
-		res.repackState = "fail"
-		note(fmt.Sprintf("repack-ext-fail: %v", err))
-		return
-	}
 	// pg_repack is a separate binary — it cannot carry the advisory
 	// lock inside a psql script, so a dedicated session holds
 	// pg_advisory_lock(20260921) for the whole repack window. The
@@ -186,6 +178,17 @@ func (m *Maint) runRepackIfBloated(
 		return
 	}
 	defer release()
+	// Clear leftovers only after acquiring advisory lock 20260921 and
+	// before recreating the extension, so a concurrent pg_repack or
+	// lock holder is never disrupted.
+	m.dropRepackLeftovers(ctx, pg, user, pass, note)
+	if _, err := m.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameMaint), m.d.PsqlArgs(pg, user, false,
+		"-qc", "CREATE EXTENSION IF NOT EXISTS pg_repack"), ""); err != nil {
+		res.okRepack = false
+		res.repackState = "fail"
+		note(fmt.Sprintf("repack-ext-fail: %v", err))
+		return
+	}
 	rt0 := m.d.Cfg.Clock.Now()
 	if _, err := m.d.ExecLongEnv(ctx, m.d.PsqlMaintEnv(pass, kdeps.AppNameMaint), []string{m.d.Cfg.Runtime, "exec",
 		"-e", "PGPASSWORD", "-e", "PGOPTIONS", pg, repackBin,
@@ -217,16 +220,16 @@ func (m *Maint) runRepackIfBloated(
 // (CREATE EXTENSION IF NOT EXISTS) anyway.
 func (m *Maint) dropRepackLeftovers(ctx context.Context, pg, user, pass string,
 	note func(string)) {
-	// Orphan repack schema: a killed pg_repack can leave the
-	// `repack` schema (log/table shadow objects) behind even after
-	// DROP EXTENSION CASCADE — drop it too, but ONLY when no
-	// pg_repack backend is live (a concurrent repack on another
-	// table owns that schema legitimately).
+	// Orphan repack extension/schema: a killed pg_repack can leave the
+	// extension triggers and `repack` schema (log/table shadow objects)
+	// behind — drop BOTH ONLY when no pg_repack backend is live (a
+	// concurrent repack on another table owns that extension and schema
+	// legitimately).
 	script := "SET lock_timeout = '5s';\n" +
-		"DROP EXTENSION IF EXISTS pg_repack CASCADE;\n" +
 		"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity " +
 		"WHERE application_name = 'pg_repack' AND pid <> pg_backend_pid()) " +
-		"THEN EXECUTE 'DROP SCHEMA IF EXISTS repack CASCADE'; END IF; END $$;"
+		"THEN EXECUTE 'DROP EXTENSION IF EXISTS pg_repack CASCADE'; " +
+		"EXECUTE 'DROP SCHEMA IF EXISTS repack CASCADE'; END IF; END $$;"
 	if _, err := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint, script); err != nil {
 		note(fmt.Sprintf("repack-leftover-cleanup-fail: %v", err))
 		return

@@ -175,11 +175,19 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 			}
 		}
 	}
-	if leases, lerr := c.d.CycleLeases(ctx, e); lerr == nil {
-		for _, l := range leases {
-			if l.ID != "" {
-				ctrKnown[l.ID] = true
-			}
+	leases, lerr := c.d.CycleLeases(ctx, e)
+	if lerr != nil {
+		c.prevOrphans = nil
+		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-leases",
+			fmt.Sprintf("suspect: %s read containerd leases failed: %v — fail closed",
+				wdeps.CheckOrphanContainerdSnapshots, lerr),
+			orphanSnapshotSuspectGap)
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
+		return
+	}
+	for _, l := range leases {
+		if l.ID != "" {
+			ctrKnown[l.ID] = true
 		}
 	}
 

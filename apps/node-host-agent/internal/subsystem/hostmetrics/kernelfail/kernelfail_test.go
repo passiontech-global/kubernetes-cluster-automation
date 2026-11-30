@@ -101,6 +101,63 @@ func TestKmsgFirstOpenPrimesBacklog(t *testing.T) {
 	}
 }
 
+func TestKmsgStartupBacklogOverDrainCapDoesNotReplay(t *testing.T) {
+	f := kfixture(t)
+	bootDir := filepath.Join(f.deps.ProcRoot, "sys", "kernel", "random")
+	_ = os.MkdirAll(bootDir, 0o755)
+	testutil.WriteFile(t, filepath.Join(bootDir, "boot_id"), "testboot\n")
+	devPath := f.deps.KmsgDevicePaths(f.deps.HostRoot)[0]
+	_ = os.MkdirAll(filepath.Dir(devPath), 0o755)
+
+	// Build a >kmsgDrainCap (8 MiB) startup backlog containing fault lines in
+	// both chunk 1 and chunk 2 so multiple Drain calls are required to catch up.
+	var sb strings.Builder
+	pad := strings.Repeat("x", 512)
+	seq := 1
+	for sb.Len() < kmsgDrainCap+512*1024 {
+		sb.WriteString("6,")
+		sb.WriteString(strconv.Itoa(seq))
+		sb.WriteString(",1000,0;EXT4-fs error (device sda1): old ")
+		sb.WriteString(pad)
+		sb.WriteByte('\n')
+		seq++
+	}
+	testutil.WriteFile(t, devPath, sb.String())
+
+	// Tick 1: reads chunk 1 (>8 MiB remains) — must NOT persist cursor or classify.
+	f.r.checkKernelDmesg(context.Background())
+	if _, err := os.Stat(f.r.statePath(kmsgCursorFile)); !os.IsNotExist(err) {
+		t.Fatal("kmsg-cursor persisted before startup backlog caught up")
+	}
+	if _, err := os.Stat(f.r.statePath(kmsgFsErrorFile)); !os.IsNotExist(err) {
+		t.Fatal("chunk 1 backlog classified as live fault")
+	}
+
+	// Tick 2: drains chunk 2 to EOF/CaughtUp — still must NOT classify chunk 2!
+	f.r.checkKernelDmesg(context.Background())
+	if _, err := os.Stat(f.r.statePath(kmsgFsErrorFile)); !os.IsNotExist(err) {
+		t.Fatal("chunk 2 backlog replayed as live fault")
+	}
+	if _, err := os.Stat(f.r.statePath(kmsgCursorFile)); err != nil {
+		t.Fatalf("kmsg-cursor missing after backlog caught up: %v", err)
+	}
+
+	// Tick 3: append a genuinely new fault record after catching up — MUST classify.
+	fh, err := os.OpenFile(devPath, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := fh.WriteString("6," + strconv.Itoa(seq) + ",2000,0;EXT4-fs error (device sdb1): live fault\n")
+	_ = fh.Close()
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	f.r.checkKernelDmesg(context.Background())
+	if _, err := os.Stat(f.r.statePath(kmsgFsErrorFile)); err != nil {
+		t.Fatalf("live post-backlog fault not classified: %v", err)
+	}
+}
+
 // --- pid-fd-pressure: pid/thread/fd pressure ---
 
 func TestKernelProcRatios(t *testing.T) {
