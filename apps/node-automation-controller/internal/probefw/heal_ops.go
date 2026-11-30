@@ -25,12 +25,15 @@ package probefw
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -214,4 +217,150 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 		heal.RefundGrant(now)
 	}
 	return deleted
+}
+
+// WorkloadPatchOpts configures PatchWorkloadAndStamp for typed
+// Deployment, StatefulSet, and DaemonSet template/spec patches.
+type WorkloadPatchOpts struct {
+	Kind      string // "Deployment", "StatefulSet", or "DaemonSet"
+	Namespace string
+	Name      string
+	Obj       metav1.Object
+	Action    string          // dry-run action label (defaults to "patch-workload")
+	PatchType types.PatchType // StrategicMergePatchType or MergePatchType
+	Payload   []byte
+	Now       time.Time
+
+	FluxGateKey   string
+	WorkloadKey   string
+	BudgetGranted bool
+
+	Heals           *state.CooldownSet
+	HealKey         string
+	StampAnno       string
+	RecordAnnoPatch bool
+}
+
+// PatchWorkloadAndStamp unifies workload disruption-slot reservation,
+// Flux conflict gating, dry-run/self-heal suppression, typed
+// Deployment/StatefulSet/DaemonSet Patch + census invalidation, and
+// persisted or in-RAM cooldown stamping.
+func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts WorkloadPatchOpts) (patched bool, attempted bool, err error) {
+	now := opts.Now
+	if now.IsZero() {
+		now = d.Now()
+	}
+	if opts.WorkloadKey != "" && !kube.TryReserveWorkloadKey(ctx, opts.WorkloadKey) {
+		if opts.BudgetGranted {
+			heal.RefundGrant(now)
+		}
+		log.Info("SKIP: workload patch — workload already disrupted this sweep",
+			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
+		return false, false, nil
+	}
+	if opts.FluxGateKey != "" && !heal.FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		if opts.BudgetGranted {
+			heal.RefundGrant(now)
+		}
+		log.Info("SKIP: workload patch — Flux Heal-Revert Loop",
+			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
+		return false, false, nil
+	}
+	action := opts.Action
+	if action == "" {
+		action = "patch-workload"
+	}
+	patchType := opts.PatchType
+	if patchType == "" {
+		patchType = types.StrategicMergePatchType
+	}
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            d.CS,
+		Obj:           opts.Obj,
+		Action:        action,
+		Now:           now,
+		BudgetGranted: opts.BudgetGranted,
+	}, func(ctx context.Context) error {
+		return patchTypedWorkload(ctx, d.CS, opts.Kind, opts.Namespace, opts.Name, patchType, opts.Payload)
+	})
+	if perr != nil {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
+			return false, false, perr
+		}
+		return false, true, perr
+	}
+	if !executed {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		return false, false, nil
+	}
+
+	switch opts.Kind {
+	case "Deployment":
+		d.InvalidateDeployments(ctx)
+	case "StatefulSet":
+		d.InvalidateStatefulSets(ctx)
+	case "DaemonSet":
+		d.InvalidateDaemonSets(ctx)
+	}
+	if opts.RecordAnnoPatch && opts.Obj != nil {
+		kube.RecordAnnoPatch(ctx, opts.Obj, opts.Payload)
+	}
+	if opts.StampAnno != "" {
+		if serr := heal.StampPersisted(ctx, opts.Obj,
+			func(ctx context.Context, data []byte) error {
+				if err := patchTypedWorkload(ctx, d.CS, opts.Kind, opts.Namespace, opts.Name, types.MergePatchType, data); err != nil {
+					return err
+				}
+				if opts.Obj != nil {
+					kube.RecordAnnoPatch(ctx, opts.Obj, data)
+				}
+				return nil
+			}, opts.StampAnno, opts.Heals, opts.HealKey, now); serr != nil {
+			metrics.IncError(d.Name)
+			log.Error(serr, "workload cooldown stamp failed",
+				"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
+		}
+	} else if opts.Heals != nil && opts.HealKey != "" {
+		opts.Heals.Stamp(opts.HealKey, now)
+	}
+	return true, true, nil
+}
+
+// PatchTypedWorkload applies a patch to a Deployment, StatefulSet, or DaemonSet
+// (no-op for unsupported kinds) and updates the sweep annotation overlay when
+// applying a merge patch.
+func PatchTypedWorkload(ctx context.Context, cs kubernetes.Interface,
+	kind, ns, name string, patchType types.PatchType, payload []byte, obj metav1.Object) error {
+	if err := patchTypedWorkload(ctx, cs, kind, ns, name, patchType, payload); err != nil {
+		return err
+	}
+	if obj != nil && patchType == types.MergePatchType {
+		kube.RecordAnnoPatch(ctx, obj, payload)
+	}
+	return nil
+}
+
+func patchTypedWorkload(ctx context.Context, cs kubernetes.Interface,
+	kind, ns, name string, patchType types.PatchType, payload []byte) error {
+	switch kind {
+	case "Deployment":
+		_, err := cs.AppsV1().Deployments(ns).Patch(ctx, name, patchType, payload, metav1.PatchOptions{})
+		return err
+	case "StatefulSet":
+		_, err := cs.AppsV1().StatefulSets(ns).Patch(ctx, name, patchType, payload, metav1.PatchOptions{})
+		return err
+	case "DaemonSet":
+		_, err := cs.AppsV1().DaemonSets(ns).Patch(ctx, name, patchType, payload, metav1.PatchOptions{})
+		return err
+	default:
+		return nil
+	}
 }

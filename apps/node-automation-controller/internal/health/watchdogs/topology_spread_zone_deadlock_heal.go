@@ -7,9 +7,9 @@ package watchdogs
 import (
 	"context"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -18,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -143,94 +142,89 @@ func (c *topologySpreadZoneDeadlockCheck) restorePatchFor(tscs []corev1.Topology
 	return dropTopologyRelaxAnno()
 }
 
-func (c *topologySpreadZoneDeadlockCheck) relaxDeployment(ctx context.Context, log interface {
-	Info(string, ...any)
-	Error(error, string, ...any)
-}, rep *probefw.SweepReport, dep *appsv1.Deployment, deadZones []string, now time.Time) {
-	wKey := dep.Namespace + "/Deployment/" + dep.Name
+func (c *topologySpreadZoneDeadlockCheck) applyTopologyPatch(
+	ctx context.Context,
+	log interface {
+		Info(string, ...any)
+		Error(error, string, ...any)
+	},
+	rep *probefw.SweepReport,
+	kind, ns, name string,
+	obj metav1.Object,
+	payload []byte,
+	verb, actionLog string,
+	now time.Time,
+) {
+	wKey := ns + "/" + kind + "/" + name
 	proceed, unverifiable := c.HealAllowedClusterWideOnly(ctx, logf.FromContext(ctx),
 		&c.healCooldowns, wKey, topologyPatchCooldown, now)
 	if !proceed {
 		if unverifiable {
-			infraErr := errors.New("maintenance mutex unverifiable — relax deployment deferred")
+			infraErr := fmt.Errorf("maintenance mutex unverifiable — %s %s deferred", verb, strings.ToLower(kind))
 			rep.InfraErr(infraErr)
-			log.Error(infraErr, "skip relax deployment", "workload", wKey)
+			log.Error(infraErr, "skip "+verb, "workload", wKey)
 		}
 		return
 	}
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
+	patched, _, err := c.PatchWorkloadAndStamp(ctx, logf.FromContext(ctx), probefw.WorkloadPatchOpts{
+		Kind:            kind,
+		Namespace:       ns,
+		Name:            name,
+		Obj:             obj,
+		Action:          verb + "-topology-zone",
+		PatchType:       types.MergePatchType,
+		Payload:         payload,
+		Now:             now,
+		FluxGateKey:     CheckNameTopologyZoneDeadlock + ":" + wKey,
+		WorkloadKey:     wKey,
+		BudgetGranted:   true,
+		Heals:           &c.healCooldowns,
+		HealKey:         wKey,
+		RecordAnnoPatch: true,
+	})
+	if err != nil {
+		rep.InfraErr(fmt.Errorf("topology zone %s %s %s: %w", verb, kind, wKey, err))
+		log.Error(err, "topology zone "+verb+" patch failed", "workload", wKey)
 		return
 	}
-	if !heal.FluxPatchGate("deployment", dep, CheckNameTopologyZoneDeadlock+":"+wKey, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
-		return
+	if patched {
+		log.Info(actionLog, "workload", wKey)
 	}
+}
+
+func (c *topologySpreadZoneDeadlockCheck) relaxDeployment(ctx context.Context, log interface {
+	Info(string, ...any)
+	Error(error, string, ...any)
+}, rep *probefw.SweepReport, dep *appsv1.Deployment, deadZones []string, now time.Time) {
 	payload, _, ok := relaxZoneConstraintsPatch(dep.Spec.Template.Spec.TopologySpreadConstraints, deadZones)
 	if !ok {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
 		return
 	}
-	if _, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(ctx, dep.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		rep.InfraErr(fmt.Errorf("topology zone relax Deployment %s: %w", wKey, err))
-		log.Error(err, "topology zone relax Deployment patch failed", "workload", wKey)
-		return
-	}
-	c.healCooldowns.Stamp(wKey, now)
-	kube.RecordAnnoPatch(ctx, dep, payload)
-	c.InvalidateDeployments(ctx)
-	log.Info("ACTION: relaxed zone TopologySpreadConstraints DoNotSchedule -> ScheduleAnyway during dead zone", "workload", wKey)
+	c.applyTopologyPatch(ctx, log, rep, "Deployment", dep.Namespace, dep.Name, dep, payload,
+		"relax",
+		"ACTION: relaxed zone TopologySpreadConstraints DoNotSchedule -> ScheduleAnyway during dead zone",
+		now)
 }
 
 func (c *topologySpreadZoneDeadlockCheck) relaxStatefulSet(ctx context.Context, log interface {
 	Info(string, ...any)
 	Error(error, string, ...any)
 }, rep *probefw.SweepReport, sts *appsv1.StatefulSet, deadZones []string, now time.Time) {
-	wKey := sts.Namespace + "/StatefulSet/" + sts.Name
-	proceed, unverifiable := c.HealAllowedClusterWideOnly(ctx, logf.FromContext(ctx),
-		&c.healCooldowns, wKey, topologyPatchCooldown, now)
-	if !proceed {
-		if unverifiable {
-			infraErr := errors.New("maintenance mutex unverifiable — relax statefulset deferred")
-			rep.InfraErr(infraErr)
-			log.Error(infraErr, "skip relax statefulset", "workload", wKey)
-		}
-		return
-	}
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
-		return
-	}
-	if !heal.FluxPatchGate("statefulset", sts, CheckNameTopologyZoneDeadlock+":"+wKey, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
-		return
-	}
 	payload, _, ok := relaxZoneConstraintsPatch(sts.Spec.Template.Spec.TopologySpreadConstraints, deadZones)
 	if !ok {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
 		return
 	}
-	if _, err := c.CS.AppsV1().StatefulSets(sts.Namespace).Patch(ctx, sts.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		rep.InfraErr(fmt.Errorf("topology zone relax StatefulSet %s: %w", wKey, err))
-		log.Error(err, "topology zone relax StatefulSet patch failed", "workload", wKey)
-		return
-	}
-	c.healCooldowns.Stamp(wKey, now)
-	kube.RecordAnnoPatch(ctx, sts, payload)
-	c.InvalidateStatefulSets(ctx)
-	log.Info("ACTION: relaxed zone TopologySpreadConstraints DoNotSchedule -> ScheduleAnyway during dead zone", "workload", wKey)
+	c.applyTopologyPatch(ctx, log, rep, "StatefulSet", sts.Namespace, sts.Name, sts, payload,
+		"relax",
+		"ACTION: relaxed zone TopologySpreadConstraints DoNotSchedule -> ScheduleAnyway during dead zone",
+		now)
 }
 
 func (c *topologySpreadZoneDeadlockCheck) restoreRelaxedWorkloads(ctx context.Context, log interface {
 	Info(string, ...any)
 	Error(error, string, ...any)
 }, rep *probefw.SweepReport, deploys []appsv1.Deployment, stss []appsv1.StatefulSet, healthyZoneCount int, now time.Time) {
+	const restoreLog = "ACTION: restored zone TopologySpreadConstraints ScheduleAnyway -> DoNotSchedule after zone recovery"
 	for i := range deploys {
 		dep := &deploys[i]
 		anno := kube.EffectiveAnnos(ctx, dep)[kube.AnnoTopologyRelaxedBy]
@@ -241,36 +235,8 @@ func (c *topologySpreadZoneDeadlockCheck) restoreRelaxedWorkloads(ctx context.Co
 		if !ok {
 			continue
 		}
-		wKey := dep.Namespace + "/Deployment/" + dep.Name
-		proceed, unverifiable := c.HealAllowedClusterWideOnly(ctx, logf.FromContext(ctx),
-			&c.healCooldowns, wKey, topologyPatchCooldown, now)
-		if !proceed {
-			if unverifiable {
-				infraErr := errors.New("maintenance mutex unverifiable — restore deployment deferred")
-				rep.InfraErr(infraErr)
-				log.Error(infraErr, "skip restore deployment", "workload", wKey)
-			}
-			continue
-		}
-		if !kube.TryReserveWorkloadKey(ctx, wKey) {
-			heal.RefundGrant(now)
-			continue
-		}
-		if !heal.FluxPatchGate("deployment", dep, CheckNameTopologyZoneDeadlock+":"+wKey, now) {
-			kube.ReleaseWorkloadKey(ctx, wKey)
-			heal.RefundGrant(now)
-			continue
-		}
-		if _, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(ctx, dep.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-			kube.ReleaseWorkloadKey(ctx, wKey)
-			rep.InfraErr(fmt.Errorf("topology zone restore Deployment %s: %w", wKey, err))
-			log.Error(err, "topology zone restore Deployment patch failed", "workload", wKey)
-			continue
-		}
-		c.healCooldowns.Stamp(wKey, now)
-		kube.RecordAnnoPatch(ctx, dep, payload)
-		c.InvalidateDeployments(ctx)
-		log.Info("ACTION: restored zone TopologySpreadConstraints ScheduleAnyway -> DoNotSchedule after zone recovery", "workload", wKey)
+		c.applyTopologyPatch(ctx, log, rep, "Deployment", dep.Namespace, dep.Name, dep, payload,
+			"restore", restoreLog, now)
 	}
 	for i := range stss {
 		sts := &stss[i]
@@ -282,35 +248,7 @@ func (c *topologySpreadZoneDeadlockCheck) restoreRelaxedWorkloads(ctx context.Co
 		if !ok {
 			continue
 		}
-		wKey := sts.Namespace + "/StatefulSet/" + sts.Name
-		proceed, unverifiable := c.HealAllowedClusterWideOnly(ctx, logf.FromContext(ctx),
-			&c.healCooldowns, wKey, topologyPatchCooldown, now)
-		if !proceed {
-			if unverifiable {
-				infraErr := errors.New("maintenance mutex unverifiable — restore statefulset deferred")
-				rep.InfraErr(infraErr)
-				log.Error(infraErr, "skip restore statefulset", "workload", wKey)
-			}
-			continue
-		}
-		if !kube.TryReserveWorkloadKey(ctx, wKey) {
-			heal.RefundGrant(now)
-			continue
-		}
-		if !heal.FluxPatchGate("statefulset", sts, CheckNameTopologyZoneDeadlock+":"+wKey, now) {
-			kube.ReleaseWorkloadKey(ctx, wKey)
-			heal.RefundGrant(now)
-			continue
-		}
-		if _, err := c.CS.AppsV1().StatefulSets(sts.Namespace).Patch(ctx, sts.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-			kube.ReleaseWorkloadKey(ctx, wKey)
-			rep.InfraErr(fmt.Errorf("topology zone restore StatefulSet %s: %w", wKey, err))
-			log.Error(err, "topology zone restore StatefulSet patch failed", "workload", wKey)
-			continue
-		}
-		c.healCooldowns.Stamp(wKey, now)
-		kube.RecordAnnoPatch(ctx, sts, payload)
-		c.InvalidateStatefulSets(ctx)
-		log.Info("ACTION: restored zone TopologySpreadConstraints ScheduleAnyway -> DoNotSchedule after zone recovery", "workload", wKey)
+		c.applyTopologyPatch(ctx, log, rep, "StatefulSet", sts.Namespace, sts.Name, sts, payload,
+			"restore", restoreLog, now)
 	}
 }

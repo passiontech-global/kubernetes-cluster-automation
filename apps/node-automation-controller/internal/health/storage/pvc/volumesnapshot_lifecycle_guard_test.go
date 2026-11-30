@@ -525,4 +525,70 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatalf("evicted = %v, want [kube-system/snapshot-controller-0] (tenant pod must be ignored)", *evWedge)
 		}
 	})
+
+	t.Run("volumesnapshot_failed metric (>2h, excludes terminating/ready/<=2h) and 403/404 handling", func(t *testing.T) {
+		volumeSnapshotStuckGauge.Reset()
+		volumeSnapshotFailedGauge.Reset()
+		t.Cleanup(func() {
+			volumeSnapshotStuckGauge.Reset()
+			volumeSnapshotFailedGauge.Reset()
+		})
+
+		tooOld := now.Add(-3 * time.Hour)
+		fresh := now.Add(-time.Hour)
+		delAt := now.Add(-time.Minute)
+
+		vsFailed := makeVSObj("apps", "vs-failed", &tooOld, nil, nil, false, map[string]any{"message": "snapshot error"})
+		vsReadyOK := makeVSObj("apps", "vs-ok", &tooOld, nil, nil, true, nil)
+		vsFresh := makeVSObj("apps", "vs-fresh", &fresh, nil, nil, false, nil)
+		vsTerm := makeVSObj("apps", "vs-term", &tooOld, &delAt, []any{"snap.finalizer"}, false, nil)
+
+		cs := fake.NewSimpleClientset()
+		dyn := probetest.OpDyn(vsFailed, vsReadyOK, vsFresh, vsTerm)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+		res := chk.Run(sctx)
+		probetest.VerifySweep(sctx)
+		if res.Pass {
+			t.Fatal("expected FAIL on failed VolumeSnapshot")
+		}
+
+		failedSeries := func(snap string) (float64, bool) {
+			return testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_failed",
+				map[string]string{"namespace": "apps", "snapshot": snap})
+		}
+		if v, ok := failedSeries("vs-failed"); !ok || v != 1 {
+			t.Fatalf("missing volumesnapshot_failed series for vs-failed: v=%v ok=%v", v, ok)
+		}
+		for _, skip := range []string{"vs-ok", "vs-fresh", "vs-term"} {
+			if _, ok := failedSeries(skip); ok {
+				t.Fatalf("%s must not emit volumesnapshot_failed", skip)
+			}
+		}
+
+		// 403 carries held volumesnapshot_failed series.
+		dyn403 := probetest.OpDyn()
+		dyn403.PrependReactor("list", "volumesnapshots", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "", errors.New("forbidden"))
+		})
+		chk.Dyn = dyn403
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if _, ok := failedSeries("vs-failed"); !ok {
+			t.Fatal("403 on VolumeSnapshot must carry held vs-failed series")
+		}
+
+		// 404 (CRD absent) prunes stale volumesnapshot_failed series.
+		dyn404 := probetest.OpDyn()
+		dyn404.PrependReactor("list", "volumesnapshots", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "")
+		})
+		chk.Dyn = dyn404
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if _, ok := failedSeries("vs-failed"); ok {
+			t.Fatal("404 on VolumeSnapshot must prune stale vs-failed series")
+		}
+	})
 }

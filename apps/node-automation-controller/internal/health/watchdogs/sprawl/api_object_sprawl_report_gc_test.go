@@ -388,7 +388,7 @@ func TestSprawlGCHelmFailedAndBase64JSONSizePrune(t *testing.T) {
 	}
 
 	// Second sweep: all oversized superseded/failed revisions are gone -> passes cleanly.
-	chk.kineCycle = 0
+	chk.kineCadence.Reset()
 	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if !res2.Pass {
 		t.Fatalf("second sweep after auto-GC must pass: %+v", res2)
@@ -453,7 +453,7 @@ func TestSprawlGCKineLargeObjects(t *testing.T) {
 	if err := cs.CoreV1().Secrets("apps").Delete(ctx, "big-secret", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	chk.kineCycle = 0
+	chk.kineCadence.Reset()
 	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if !res2.Pass {
 		t.Fatalf("check must pass once the large objects are gone: %+v", res2)
@@ -594,7 +594,7 @@ func TestSprawlGCKineLargeObjectsCRDInfraErrorKeepsSeries(t *testing.T) {
 		func(a ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, fmt.Errorf("apiserver down")
 		})
-	chk.kineCycle = 0
+	chk.kineCadence.Reset()
 	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if res.Infra == nil {
 		t.Fatalf("failed dynamic read must be Infra, got %+v", res)

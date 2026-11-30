@@ -49,14 +49,10 @@ type apiObjectSprawlReportGCCheck struct {
 	// the top of every Run.
 	ownerSeen map[string]bool
 
-	// kineCycle counts Runs for the HeavyScanCycles cadence — the
-	// kine large-object census (cluster-wide ConfigMap+Secret pages
-	// plus CRD schemas) is the heaviest read in the sweep, so it
-	// audits every 6th cycle (~30m) and carries its last tuples +
-	// findings forward between audits: the bloat objects are not
-	// self-remediating, so the verdict stays honest without paying
-	// the census every 5m.
-	kineCycle        uint64
+	// kineCadence gates the kine large-object census on
+	// HeavyScanCycles (~30m) and carries its last tuples + findings
+	// forward between audits.
+	kineCadence      probefw.HeavyCadence
 	kineLastFindings []string
 
 	// historyGCEnabled is NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED
@@ -71,11 +67,11 @@ type apiObjectSprawlReportGCCheck struct {
 	// emittedHistorySprawl tracks node_automation_api_object_sprawl_count
 	// tuples by kind so resolved sprawl kinds prune cleanly.
 	emittedHistorySprawl state.GaugeLedger[string]
-	// historyCycle / historyLastCarry / historyLastFindings / historyCarry403
+	// historyCadence / historyLastCarry / historyLastFindings / historyCarry403
 	// gate gcWorkloadHistorySprawl on probefw.HeavyScanCycles (~30m) and
 	// carry only remaining (un-deleted) counts/findings + 403 holds across
 	// skipped cycles 2..HeavyScanCycles.
-	historyCycle        uint64
+	historyCadence      probefw.HeavyCadence
 	historyLastCarry    []historyCarry
 	historyLastFindings []string
 	historyCarry403     map[string]bool
@@ -87,6 +83,8 @@ type apiObjectSprawlReportGCCheck struct {
 func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
 	return &apiObjectSprawlReportGCCheck{
 		Deps:                  d,
+		kineCadence:           probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
+		historyCadence:        probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
 		historyGCEnabled:      envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
 		orphanScrapeGCEnabled: envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
 	}
@@ -307,6 +305,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		}
 		perNS := map[string]int{}
 		completed := 0
+		deletedCount := 0
 		deletedAny := false
 		for i := range items {
 			obj := &items[i]
@@ -331,6 +330,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			if p.deleteOrphanReport(ctx, log,
 				sprawlKindRef{rk.gvr, rk.kind, rk.resource}, obj) {
 				orphanBudget--
+				deletedCount++
 				deletedAny = true
 			}
 		}
@@ -343,10 +343,15 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		}
 		if completed > 0 {
 			// Same evidence surface as the report GC: the per-kind
-			// orphaned gauge and a sweep finding per surviving batch.
+			// orphaned gauge and a sweep finding only when GC actually deleted
+			// objects (or flagging remaining when orphanBudget is exhausted).
 			orphans.Set(ephemeralReportsOrphanedGauge, float64(completed),
 				rk.kind, []string{rk.kind})
-			objects.Find(fmt.Sprintf("%d completed %s GC'd", completed, rk.resource))
+			if deletedCount > 0 {
+				objects.Find(fmt.Sprintf("%d completed %s GC'd", deletedCount, rk.resource))
+			} else {
+				objects.Find(fmt.Sprintf("%d completed %s pending GC (budget exhausted)", completed, rk.resource))
+			}
 		}
 	}
 	if ciTotal > sprawlCIMax {
@@ -363,12 +368,14 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: err}
 	}
 
-	p.historyCycle++
-	if p.historyCycle%probefw.HeavyScanCycles == 1 {
+	if p.historyCadence.Cycles == 0 && p.historyCadence.Interval == 0 {
+		p.historyCadence.Cycles = probefw.HeavyScanCycles
+	}
+	if due, _ := p.historyCadence.Due(now); due {
 		if err := p.gcWorkloadHistorySprawl(ctx, log, now, &objects, &historyRep); err != nil {
-			p.historyCycle--
 			return probefw.Result{Infra: err}
 		}
+		p.historyCadence.Record(now, probefw.Result{Pass: true})
 	} else {
 		for kind := range p.historyCarry403 {
 			p.carryHistoryKind(&historyRep, kind)
@@ -392,25 +399,17 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	// objects. Same failed-read posture as the report census above:
 	// bail before any ledger Prune so live series are not dropped on
 	// a flap.
-	//
-	// Cadence: the census is the sweep's heaviest read, so it runs
-	// every HeavyScanCycles-th sweep (~30m). Between audits the last
-	// audit's tuples Carry (series keep their byte values — nothing
-	// re-measures them) and its findings re-Find (the bloat objects
-	// persist until someone shrinks them, so the verdict must not
-	// flap to pass on a cycle that simply didn't look). A FAILED
-	// audit gives its cadence slot back (kineCycle--) so the next
-	// sweep retries the census — otherwise a pass-1 failure would
-	// carry stale tuples for five more sweeps and mask fresh bloat.
-	p.kineCycle++
-	if p.kineCycle%probefw.HeavyScanCycles == 1 {
+	if p.kineCadence.Cycles == 0 && p.kineCadence.Interval == 0 {
+		p.kineCadence.Cycles = probefw.HeavyScanCycles
+	}
+	if due, _ := p.kineCadence.Due(now); due {
 		before := len(objects.Findings())
 		if err := p.auditKineLargeObjects(ctx, &objects, &kineRep); err != nil {
-			p.kineCycle--
 			return probefw.Result{Infra: err}
 		}
 		p.kineLastFindings = append([]string(nil),
 			objects.Findings()[before:]...)
+		p.kineCadence.Record(now, probefw.Result{Pass: true})
 	} else {
 		for k, lv := range p.emittedLargeObjects.Last() {
 			kineRep.Carry(k, lv)

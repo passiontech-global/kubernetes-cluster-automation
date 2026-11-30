@@ -42,6 +42,7 @@ const (
 	CheckNameVolumeSnapshotLifecycleGuard = "volumesnapshot-lifecycle-guard"
 
 	volumeSnapshotStuckDefaultMinAge = 15 * time.Minute
+	volumeSnapshotFailedMinAge       = 2 * time.Hour
 	volumeSnapshotEventCooldown      = 30 * time.Minute
 	volumeSnapshotControllerCooldown = 30 * time.Minute
 	volumeSnapshotEventReason        = "VolumeSnapshotStuck"
@@ -51,13 +52,23 @@ const (
 	vsReasonTerminatingStuck = "terminating_stuck"
 )
 
-var volumeSnapshotStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_volumesnapshot_stuck",
-	Help: "1 while a VolumeSnapshot or VolumeSnapshotContent is stuck not-ready, errored, or terminating past min age.",
-}, []string{"kind", "namespace", "name", "reason"})
+var (
+	volumeSnapshotStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_volumesnapshot_stuck",
+		Help: "1 while a VolumeSnapshot or VolumeSnapshotContent is stuck not-ready, errored, or terminating past min age.",
+	}, []string{"kind", "namespace", "name", "reason"})
+
+	volumeSnapshotFailedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_volumesnapshot_failed",
+		Help: "1 while a non-terminating VolumeSnapshot has readyToUse!=true or status.error set past 2h.",
+	}, []string{"namespace", "snapshot"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(volumeSnapshotStuckGauge)
+	ctrlmetrics.Registry.MustRegister(
+		volumeSnapshotStuckGauge,
+		volumeSnapshotFailedGauge,
+	)
 }
 
 type volumeSnapshotLifecycleGuardCheck struct {
@@ -66,9 +77,10 @@ type volumeSnapshotLifecycleGuardCheck struct {
 	minAge      time.Duration
 	healEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen       state.FirstSeenLedger
+	emitted         state.GaugeLedger[string]
+	vsFailedEmitted state.GaugeLedger[string]
+	eventCooldown   state.CooldownSet
 }
 
 // NewVolumeSnapshotLifecycleGuardCheck constructs the
@@ -98,12 +110,12 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 	}
 	c.eventCooldown.PruneExpired(now, volumeSnapshotEventCooldown)
 
-	var rep probefw.SweepReport
+	var rep, vsFailedRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
 	carriedKinds := map[string]bool{}
 
-	vsStuck, vsWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshot, "VolumeSnapshot", &rep, liveFirstSeen, carriedKinds)
-	vscStuck, vscWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, liveFirstSeen, carriedKinds)
+	vsStuck, vsWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds)
+	vscStuck, vscWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -121,6 +133,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 		c.maybeBounceSnapshotController(ctx, log, now, vsWedge+vscWedge > 0)
 	}
 
+	vsFailedRep.Close(&c.vsFailedEmitted, volumeSnapshotFailedGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, volumeSnapshotStuckGauge.DeleteLabelValues,
 		"volumesnapshot lifecycle guard: ", ", ")
 }
@@ -133,6 +146,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 	gvr schema.GroupVersionResource,
 	kind string,
 	rep *probefw.SweepReport,
+	vsFailedRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 	carriedKinds map[string]bool,
 ) (int, int) {
@@ -144,11 +158,17 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		log.V(1).Info("snapshot resource list skipped (403)", "kind", kind, "error", err)
 		carriedKinds[kind] = true
 		c.carryKindTuples(kind, rep)
+		if vsFailedRep != nil {
+			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list forbidden (403)")
+		}
 		return 0, 0
 	case err != nil:
 		rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 		carriedKinds[kind] = true
 		c.carryKindTuples(kind, rep)
+		if vsFailedRep != nil {
+			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list error")
+		}
 		return 0, 0
 	}
 
@@ -186,13 +206,16 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 			if readyToUse && !hasErr {
 				continue
 			}
+			ct := obj.GetCreationTimestamp().Time
+			if vsFailedRep != nil && !ct.IsZero() && now.Sub(ct) > volumeSnapshotFailedMinAge {
+				vsFailedRep.Flag(volumeSnapshotFailedGauge, objID, []string{ns, name})
+			}
 			if hasErr {
 				reason = vsReasonStatusError
 			} else {
 				reason = vsReasonNotReady
 			}
 			fsKey := kind + "/" + objID + "/" + reason
-			ct := obj.GetCreationTimestamp().Time
 			if !ct.IsZero() {
 				persisted = now.Sub(ct) >= minAge
 			} else {

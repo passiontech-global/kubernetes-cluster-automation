@@ -40,7 +40,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -81,7 +80,7 @@ type envSecretConfigDriftCheck struct {
 	reloadHeals state.CooldownSet
 	hashes      map[string]string
 	driftSince  map[string]time.Time
-	lastScan    time.Time
+	cadence     probefw.HeavyCadence
 }
 
 // NewEnvSecretConfigDrift constructs the env-secret-config-drift check,
@@ -92,6 +91,7 @@ func NewEnvSecretConfigDrift(d *probefw.Deps) probefw.Check {
 		reloadEnabled: envx.Gate("NODE_AUTOMATION_ENV_CONFIG_DRIFT_RELOAD_ENABLED", false),
 		hashes:        map[string]string{},
 		driftSince:    map[string]time.Time{},
+		cadence:       probefw.HeavyCadence{Interval: envDriftScanInterval},
 	}
 }
 
@@ -227,13 +227,14 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, envDriftEventCooldown)
 	p.reloadHeals.PruneExpired(now, envDriftReloadCooldown)
-	var rep probefw.SweepReport
+	return p.cadence.Run(now, func() probefw.Result {
+		var rep probefw.SweepReport
+		return p.runScan(ctx, log, now, &rep)
+	})
+}
 
-	if now.Sub(p.lastScan) < envDriftScanInterval && !p.lastScan.IsZero() {
-		rep.CarryLedger(&p.emitted, "")
-		return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
-			"env/secret config drift: ", ", ")
-	}
+func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
+	prevScan := p.cadence.LastScan()
 
 	workloads, err := p.collectWorkloads(ctx)
 	if err != nil {
@@ -276,7 +277,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 
 	for ref := range needCMs {
 		eg.Go(func() error {
-			cm, gerr := p.CS.CoreV1().ConfigMaps(ref.ns).Get(egctx, ref.name, metav1.GetOptions{})
+			cm, gerr := p.GetConfigMap(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -301,7 +302,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 
 	for ref := range needSecs {
 		eg.Go(func() error {
-			sec, gerr := p.CS.CoreV1().Secrets(ref.ns).Get(egctx, ref.name, metav1.GetOptions{})
+			sec, gerr := p.GetSecret(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -367,7 +368,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 		refModTime := envDriftLatestRefModTime(w.ns, item.refs, cmModTime, secModTime)
 		if _, ok := p.driftSince[key]; !ok {
 			since := now
-			if !refModTime.IsZero() && refModTime.After(p.lastScan) && !refModTime.After(now) {
+			if !refModTime.IsZero() && refModTime.After(prevScan) && !refModTime.After(now) {
 				since = refModTime
 			}
 			p.driftSince[key] = since
@@ -429,7 +430,6 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	p.lastScan = now
 	p.emitEnvDriftEvent(ctx, log, rep.Findings(), now)
 	return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
 		"env/secret config drift: ", ", ")
@@ -655,19 +655,6 @@ func (p *envSecretConfigDriftCheck) envDriftHealEligible(w envDriftWorkload) boo
 	return strings.EqualFold(strings.TrimSpace(w.annos[annoAutoReloadOnSecretDrift]), "true")
 }
 
-func envDriftGateKind(kind string) string {
-	switch kind {
-	case "Deployment":
-		return "deployment"
-	case "StatefulSet":
-		return "statefulset"
-	case "DaemonSet":
-		return "daemonset"
-	default:
-		return strings.ToLower(kind)
-	}
-}
-
 func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	log logr.Logger, w envDriftWorkload, pods []*corev1.Pod,
 	driftStart, now time.Time, mayPatch bool) (bool, bool) {
@@ -695,46 +682,24 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 	}
 
 	wKey := w.ns + "/" + w.kind + "/" + w.name
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: env/secret config drift nudge — workload already disrupted this sweep",
-			"workload", key)
-		return false, false
-	}
-	if !heal.FluxPatchGate(envDriftGateKind(w.kind), w.obj, CheckNameEnvSecretConfigDrift+":"+key, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
-		log.Info("SKIP: env/secret config drift nudge — Flux Heal-Revert Loop",
-			"workload", key)
-		return false, false
-	}
-
-	patch := kube.RestartTemplatePatch(now)
-	var err error
-	switch w.kind {
-	case "Deployment":
-		_, err = p.CS.AppsV1().Deployments(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateDeployments(ctx)
-		}
-	case "StatefulSet":
-		_, err = p.CS.AppsV1().StatefulSets(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateStatefulSets(ctx)
-		}
-	case "DaemonSet":
-		_, err = p.CS.AppsV1().DaemonSets(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateDaemonSets(ctx)
-		}
-	}
+	patched, attempted, err := p.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+		Kind:          w.kind,
+		Namespace:     w.ns,
+		Name:          w.name,
+		Obj:           w.obj,
+		Action:        "restart-template",
+		PatchType:     types.StrategicMergePatchType,
+		Payload:       kube.RestartTemplatePatch(now),
+		Now:           now,
+		FluxGateKey:   CheckNameEnvSecretConfigDrift + ":" + key,
+		WorkloadKey:   wKey,
+		BudgetGranted: true,
+		Heals:         &p.reloadHeals,
+		HealKey:       ck,
+		StampAnno:     annoLastEnvSecretConfigReload,
+	})
 	if err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
 		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
 			log.Info("WARN: env/secret config drift restart-template patch forbidden (RBAC)",
 				"workload", key, "error", err)
 			return false, false
@@ -742,41 +707,14 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 		metrics.IncError(p.Name)
 		log.Error(err, "env/secret config drift restart-template patch failed",
 			"workload", key)
-		return false, true
+		return false, attempted
 	}
-
-	if err := heal.StampPersisted(ctx, w.obj,
-		func(ctx context.Context, data []byte) error {
-			return p.stampEnvDriftReload(ctx, w, data)
-		}, annoLastEnvSecretConfigReload, &p.reloadHeals, ck, now); err != nil {
-		metrics.IncError(p.Name)
-		log.Error(err, "env/secret config drift reload stamp failed",
-			"workload", key)
+	if !patched {
+		return false, false
 	}
 	log.Info("ACTION: env/secret config drift — restart template nudge",
 		"workload", key)
 	return true, true
-}
-
-func (p *envSecretConfigDriftCheck) stampEnvDriftReload(ctx context.Context,
-	w envDriftWorkload, data []byte) error {
-
-	var err error
-	switch w.kind {
-	case "Deployment":
-		_, err = p.CS.AppsV1().Deployments(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	case "StatefulSet":
-		_, err = p.CS.AppsV1().StatefulSets(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	case "DaemonSet":
-		_, err = p.CS.AppsV1().DaemonSets(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	}
-	if err == nil {
-		kube.RecordAnnoPatch(ctx, w.obj, data)
-	}
-	return err
 }
 
 func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,

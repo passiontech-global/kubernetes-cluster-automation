@@ -39,7 +39,7 @@ const (
 	rootCAReferenceNS    = "kube-system"
 	rootCAMissingMinAge  = 2 * time.Minute
 	rootCAEventReason    = "RootCADrift"
-	rootCAEventCooldown  = 30 * time.Minute
+	rootCAEventCooldown  = time.Hour
 	rootCAMaxEventsSweep = 10
 	rootCAReasonMissing  = "missing"
 	rootCAReasonEmpty    = "empty"
@@ -61,134 +61,143 @@ type rootCADriftCheck struct {
 	driftSeen     state.FirstSeenLedger
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
+	cadence       probefw.HeavyCadence
 }
 
 // NewRootCADriftGuardCheck constructs the root-ca-drift-guard check.
 func NewRootCADriftGuardCheck(d *probefw.Deps) probefw.Check {
-	return &rootCADriftCheck{Deps: d}
+	return &rootCADriftCheck{
+		Deps:    d,
+		cadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
+	}
 }
 
 func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, rootCAEventCooldown)
-
-	var rep probefw.SweepReport
-
-	refCM, err := c.CS.CoreV1().ConfigMaps(rootCAReferenceNS).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			log.V(1).Info("kube-system/kube-root-ca.crt absent — root CA drift check skipped")
-			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
-				"kube-root-ca.crt drift: ", ", ")
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info("kube-system/kube-root-ca.crt unreadable (403) — carrying held state", "error", err)
-			rep.CarryLedger(&c.emitted, "kube-root-ca.crt unreadable (403)")
-			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
-				"kube-root-ca.crt drift: ", ", ")
-		}
-		return rootCACarryOnErr(&c.emitted, fmt.Errorf("get %s/%s: %w", rootCAReferenceNS, rootCAConfigMapName, err))
+	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
+		c.cadence.Interval = probefw.HeavyScanInterval
 	}
 
-	refTrimmed := strings.TrimSpace(refCM.Data["ca.crt"])
-	if refTrimmed == "" {
-		log.V(1).Info("kube-system/kube-root-ca.crt ca.crt empty — root CA drift check skipped")
+	return c.cadence.Run(now, func() probefw.Result {
+		var rep probefw.SweepReport
+
+		refCM, err := c.CS.CoreV1().ConfigMaps(rootCAReferenceNS).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				log.V(1).Info("kube-system/kube-root-ca.crt absent — root CA drift check skipped")
+				return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
+					"kube-root-ca.crt drift: ", ", ")
+			}
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("kube-system/kube-root-ca.crt unreadable (403) — carrying held state", "error", err)
+				rep.CarryLedger(&c.emitted, "kube-root-ca.crt unreadable (403)")
+				return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
+					"kube-root-ca.crt drift: ", ", ")
+			}
+			return rootCACarryOnErr(&c.emitted, fmt.Errorf("get %s/%s: %w", rootCAReferenceNS, rootCAConfigMapName, err))
+		}
+
+		refTrimmed := strings.TrimSpace(refCM.Data["ca.crt"])
+		if refTrimmed == "" {
+			log.V(1).Info("kube-system/kube-root-ca.crt ca.crt empty — root CA drift check skipped")
+			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
+				"kube-root-ca.crt drift: ", ", ")
+		}
+		expectedHash := rootCAHashSHA256(refTrimmed)
+
+		cms, err := kube.ListAll(ctx,
+			metav1.ListOptions{
+				FieldSelector:   "metadata.name=" + rootCAConfigMapName,
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			},
+			kube.ConfigMaps(c.CS, metav1.NamespaceAll))
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.V(1).Info("cluster-wide kube-root-ca.crt list skipped (403)", "error", err)
+				rep.CarryLedger(&c.emitted, "configmaps list forbidden (403)")
+				return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
+					"kube-root-ca.crt drift: ", ", ")
+			}
+			return rootCACarryOnErr(&c.emitted, fmt.Errorf("list %s configmaps: %w", rootCAConfigMapName, err))
+		}
+
+		cmByNS := make(map[string]*corev1.ConfigMap, len(cms))
+		for i := range cms {
+			cm := &cms[i]
+			// Re-filter in code because fake clientsets ignore FieldSelector.
+			if cm.Name != rootCAConfigMapName || cm.DeletionTimestamp != nil {
+				continue
+			}
+			cmByNS[cm.Namespace] = cm
+		}
+
+		namespaces, err := c.AllNamespaces(ctx)
+		if err != nil {
+			return rootCACarryOnErr(&c.emitted, fmt.Errorf("list namespaces: %w", err))
+		}
+
+		sort.Slice(namespaces, func(i, j int) bool {
+			return namespaces[i].Name < namespaces[j].Name
+		})
+
+		eventsSent := 0
+		seenKeep := map[string]bool{}
+		for i := range namespaces {
+			ns := &namespaces[i]
+			if ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
+				continue
+			}
+			if ns.Name == rootCAReferenceNS {
+				continue
+			}
+
+			cm, ok := cmByNS[ns.Name]
+			var reason, detail string
+			switch {
+			case !ok:
+				if !kube.AgeAtLeast(ns.CreationTimestamp.Time, now, rootCAMissingMinAge) {
+					continue
+				}
+				reason = rootCAReasonMissing
+				detail = ns.Name + " (missing)"
+			default:
+				trimmed := strings.TrimSpace(cm.Data["ca.crt"])
+				if trimmed == "" {
+					reason = rootCAReasonEmpty
+					detail = ns.Name + " (empty ca.crt)"
+				} else if actualHash := rootCAHashSHA256(trimmed); actualHash != expectedHash {
+					reason = rootCAReasonMismatch
+					detail = fmt.Sprintf("%s (sha256=%s want=%s)", ns.Name, actualHash[:12], expectedHash[:12])
+				}
+			}
+			if reason == "" {
+				continue
+			}
+
+			tupleKey := ns.Name + "/" + reason
+			// Gate empty & hash_mismatch behind a 2m persistence window
+			// (matching rootCAMissingMinAge) so mid-rotation kube-root-ca.crt
+			// propagation sweeps do not false-alarm.
+			if reason == rootCAReasonEmpty || reason == rootCAReasonMismatch {
+				seenKeep[tupleKey] = true
+				if !probefw.Persisted(&c.driftSeen, tupleKey, now, rootCAMissingMinAge, log) {
+					continue
+				}
+			}
+			rep.Emit(rootCADriftGauge, tupleKey, []string{ns.Name, reason}, detail)
+
+			if eventsSent < rootCAMaxEventsSweep && c.rootCAEmitWarning(ctx, log, now, ns, reason, detail) {
+				eventsSent++
+			}
+		}
+		c.driftSeen.Prune(func(k string) bool { return seenKeep[k] })
+
 		return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
 			"kube-root-ca.crt drift: ", ", ")
-	}
-	expectedHash := rootCAHashSHA256(refTrimmed)
-
-	cms, err := kube.ListAll(ctx,
-		metav1.ListOptions{
-			FieldSelector:   "metadata.name=" + rootCAConfigMapName,
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		},
-		kube.ConfigMaps(c.CS, metav1.NamespaceAll))
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info("cluster-wide kube-root-ca.crt list skipped (403)", "error", err)
-			rep.CarryLedger(&c.emitted, "configmaps list forbidden (403)")
-			return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
-				"kube-root-ca.crt drift: ", ", ")
-		}
-		return rootCACarryOnErr(&c.emitted, fmt.Errorf("list %s configmaps: %w", rootCAConfigMapName, err))
-	}
-
-	cmByNS := make(map[string]*corev1.ConfigMap, len(cms))
-	for i := range cms {
-		cm := &cms[i]
-		// Re-filter in code because fake clientsets ignore FieldSelector.
-		if cm.Name != rootCAConfigMapName || cm.DeletionTimestamp != nil {
-			continue
-		}
-		cmByNS[cm.Namespace] = cm
-	}
-
-	namespaces, err := c.AllNamespaces(ctx)
-	if err != nil {
-		return rootCACarryOnErr(&c.emitted, fmt.Errorf("list namespaces: %w", err))
-	}
-
-	sort.Slice(namespaces, func(i, j int) bool {
-		return namespaces[i].Name < namespaces[j].Name
 	})
-
-	eventsSent := 0
-	seenKeep := map[string]bool{}
-	for i := range namespaces {
-		ns := &namespaces[i]
-		if ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
-			continue
-		}
-		if ns.Name == rootCAReferenceNS {
-			continue
-		}
-
-		cm, ok := cmByNS[ns.Name]
-		var reason, detail string
-		switch {
-		case !ok:
-			if !kube.AgeAtLeast(ns.CreationTimestamp.Time, now, rootCAMissingMinAge) {
-				continue
-			}
-			reason = rootCAReasonMissing
-			detail = ns.Name + " (missing)"
-		default:
-			trimmed := strings.TrimSpace(cm.Data["ca.crt"])
-			if trimmed == "" {
-				reason = rootCAReasonEmpty
-				detail = ns.Name + " (empty ca.crt)"
-			} else if actualHash := rootCAHashSHA256(trimmed); actualHash != expectedHash {
-				reason = rootCAReasonMismatch
-				detail = fmt.Sprintf("%s (sha256=%s want=%s)", ns.Name, actualHash[:12], expectedHash[:12])
-			}
-		}
-		if reason == "" {
-			continue
-		}
-
-		tupleKey := ns.Name + "/" + reason
-		// Gate empty & hash_mismatch behind a 2m persistence window
-		// (matching rootCAMissingMinAge) so mid-rotation kube-root-ca.crt
-		// propagation sweeps do not false-alarm.
-		if reason == rootCAReasonEmpty || reason == rootCAReasonMismatch {
-			seenKeep[tupleKey] = true
-			if !probefw.Persisted(&c.driftSeen, tupleKey, now, rootCAMissingMinAge, log) {
-				continue
-			}
-		}
-		rep.Emit(rootCADriftGauge, tupleKey, []string{ns.Name, reason}, detail)
-
-		if eventsSent < rootCAMaxEventsSweep && c.rootCAEmitWarning(ctx, log, now, ns, reason, detail) {
-			eventsSent++
-		}
-	}
-	c.driftSeen.Prune(func(k string) bool { return seenKeep[k] })
-
-	return rep.Result(&c.emitted, rootCADriftGauge.DeleteLabelValues,
-		"kube-root-ca.crt drift: ", ", ")
 }
 
 func rootCACarryOnErr(ledger *state.GaugeLedger[string], err error) probefw.Result {

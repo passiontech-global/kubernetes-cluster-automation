@@ -319,7 +319,7 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 
 		// Inject 403 on list controllerrevisions for sweep 2 (reset cadence
 		// counter so sweep 2 runs gcWorkloadHistorySprawl).
-		ch.historyCycle = 0
+		ch.historyCadence.Reset()
 		cs.PrependReactor("list", "controllerrevisions", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
 				Status:  metav1.StatusFailure,
@@ -606,8 +606,8 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		if res1.Infra == nil {
 			t.Fatalf("expected Infra error on cycle 1, got %+v", res1)
 		}
-		if ch.historyCycle != 0 {
-			t.Fatalf("historyCycle = %d after Infra error, want 0 (rolled back)", ch.historyCycle)
+		if !ch.historyCadence.LastScan().IsZero() {
+			t.Fatalf("historyCadence.LastScan() = %v after Infra error, want zero (not recorded)", ch.historyCadence.LastScan())
 		}
 
 		// Clear reactor -> immediate next sweep runs gcWorkloadHistorySprawl without waiting 6 cycles.

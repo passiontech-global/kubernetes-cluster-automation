@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
@@ -43,7 +44,7 @@ type subpathConfigDriftCheck struct {
 	reloadHeals state.CooldownSet
 	hashes      map[string]string
 	driftSince  map[string]time.Time
-	lastScan    time.Time
+	cadence     probefw.HeavyCadence
 }
 
 // NewSubPathConfigDriftCheck builds the check.
@@ -52,13 +53,14 @@ func NewSubPathConfigDriftCheck(d *probefw.Deps) probefw.Check {
 		Deps:       d,
 		hashes:     map[string]string{},
 		driftSince: map[string]time.Time{},
+		cadence:    probefw.HeavyCadence{Interval: subPathScanInterval},
 	}
 }
 
 const (
 	CheckNameSubPathConfigDrift = "subpath-config-drift"
 
-	subPathScanInterval      = 30 * time.Minute
+	subPathScanInterval      = probefw.HeavyScanInterval
 	subPathDriftMinAge       = 15 * time.Minute
 	subPathEventCooldown     = time.Hour
 	subPathReloadCooldown    = time.Hour
@@ -110,16 +112,13 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, subPathEventCooldown)
 	p.reloadHeals.PruneExpired(now, subPathReloadCooldown)
-	var rep probefw.SweepReport
+	return p.cadence.Run(now, func() probefw.Result {
+		var rep probefw.SweepReport
+		return p.runScan(ctx, log, now, &rep)
+	})
+}
 
-	if now.Sub(p.lastScan) < subPathScanInterval && !p.lastScan.IsZero() {
-		for k, lv := range p.emitted.Last() {
-			rep.Find(k)
-			rep.Carry(k, lv)
-		}
-		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-			"subpath config drift: ", ", ")
-	}
+func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
 
 	var workloads []subPathWorkload
 
@@ -194,7 +193,7 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	eg.SetLimit(4)
 	for ref := range needCMs {
 		eg.Go(func() error {
-			cm, gerr := p.CS.CoreV1().ConfigMaps(ref.ns).Get(egctx, ref.name, metav1.GetOptions{})
+			cm, gerr := p.GetConfigMap(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -217,7 +216,7 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	forbiddenSecs := map[string]bool{}
 	for ref := range needSecs {
 		eg.Go(func() error {
-			sec, gerr := p.CS.CoreV1().Secrets(ref.ns).Get(egctx, ref.name, metav1.GetOptions{})
+			sec, gerr := p.GetSecret(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -318,7 +317,6 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			delete(p.driftSince, k)
 		}
 	}
-	p.lastScan = now
 	p.emitDriftEvent(ctx, log, rep.Findings(), now)
 	return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
 		"subpath config drift: ", ", ")

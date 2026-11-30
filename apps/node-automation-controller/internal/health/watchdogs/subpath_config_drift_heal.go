@@ -12,12 +12,10 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -125,80 +123,34 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		return false, false
 	}
 	wKey := w.ns + "/" + w.kind + "/" + w.name
-	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: subpath drift nudge — workload already disrupted this sweep",
-			"workload", key)
-		return false, false
-	}
-	if !heal.FluxPatchGate(subPathGateKind(w.kind), w.obj, CheckNameSubPathConfigDrift+":"+key, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
-		log.Info("SKIP: subpath drift nudge — Flux Heal-Revert Loop",
-			"workload", key)
-		return false, false
-	}
-	patch := kube.RestartTemplatePatch(now)
-	var err error
-	switch w.kind {
-	case "Deployment":
-		_, err = p.CS.AppsV1().Deployments(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateDeployments(ctx)
-		}
-	case "StatefulSet":
-		_, err = p.CS.AppsV1().StatefulSets(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateStatefulSets(ctx)
-		}
-	case "DaemonSet":
-		_, err = p.CS.AppsV1().DaemonSets(w.ns).Patch(ctx, w.name,
-			types.StrategicMergePatchType, patch, metav1.PatchOptions{})
-		if err == nil {
-			p.InvalidateDaemonSets(ctx)
-		}
-	}
+	patched, attempted, err := p.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
+		Kind:          w.kind,
+		Namespace:     w.ns,
+		Name:          w.name,
+		Obj:           w.obj,
+		Action:        "restart-template",
+		PatchType:     types.StrategicMergePatchType,
+		Payload:       kube.RestartTemplatePatch(now),
+		Now:           now,
+		FluxGateKey:   CheckNameSubPathConfigDrift + ":" + key,
+		WorkloadKey:   wKey,
+		BudgetGranted: true,
+		Heals:         &p.reloadHeals,
+		HealKey:       ck,
+		StampAnno:     kube.AnnoLastSubPathReload,
+	})
 	if err != nil {
-		kube.ReleaseWorkloadKey(ctx, wKey)
 		metrics.IncError(p.Name)
 		log.Error(err, "subpath drift restart-template patch failed",
 			"workload", key)
-		return false, true
+		return false, attempted
 	}
-	if err := heal.StampPersisted(ctx, w.obj,
-		func(ctx context.Context, data []byte) error {
-			return p.stampSubPathReload(ctx, w, data)
-		}, kube.AnnoLastSubPathReload, &p.reloadHeals, ck, now); err != nil {
-		metrics.IncError(p.Name)
-		log.Error(err, "subpath drift reload stamp failed",
-			"workload", key)
+	if !patched {
+		return false, false
 	}
 	log.Info("ACTION: subpath config drift — restart template nudge",
 		"workload", key)
 	return true, true
-}
-
-func (p *subpathConfigDriftCheck) stampSubPathReload(ctx context.Context,
-	w subPathWorkload, data []byte) error {
-
-	var err error
-	switch w.kind {
-	case "Deployment":
-		_, err = p.CS.AppsV1().Deployments(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	case "StatefulSet":
-		_, err = p.CS.AppsV1().StatefulSets(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	case "DaemonSet":
-		_, err = p.CS.AppsV1().DaemonSets(w.ns).Patch(ctx, w.name,
-			types.MergePatchType, data, metav1.PatchOptions{})
-	}
-	if err == nil {
-		kube.RecordAnnoPatch(ctx, w.obj, data)
-	}
-	return err
 }
 
 func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,

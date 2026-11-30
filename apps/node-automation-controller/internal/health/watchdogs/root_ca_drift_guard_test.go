@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func rootCATestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probetest.Prober {
@@ -109,8 +110,26 @@ func TestRootCADriftGuard(t *testing.T) {
 			t.Fatalf("Terminating namespace must not be flagged: %q", res.Why)
 		}
 
-		// Advance past 2m persistence window: drifted and empty-ca now flag.
+		// Between 30m HeavyScanInterval runs, sweep carries prior findings
+		// without re-listing cluster ConfigMaps.
+		actionsBeforeCarry := len(cs.Actions())
 		probetest.FreezeNow(p.Deps, now.Add(rootCAMissingMinAge+time.Second))
+		sctxCarry := probetest.SweepCtx(context.Background(), chk.Deps)
+		resCarry := chk.Run(sctxCarry)
+		probetest.VerifySweep(sctxCarry)
+		if resCarry.Pass || !strings.Contains(resCarry.Why, "old-missing (missing)") {
+			t.Fatalf("inter-cadence carry should preserve old-missing failure, got %+v", resCarry)
+		}
+		if len(cs.Actions()) != actionsBeforeCarry {
+			t.Fatalf("inter-cadence sweep issued %d unexpected API actions", len(cs.Actions())-actionsBeforeCarry)
+		}
+
+		// Advance past 30m HeavyScanInterval: scan re-runs and drifted/empty-ca pass >2m window.
+		// Keep brand-new <2m old relative to the 30m clock.
+		bn, _ := cs.CoreV1().Namespaces().Get(context.Background(), "brand-new", metav1.GetOptions{})
+		bn.CreationTimestamp = metav1.NewTime(now.Add(probefw.HeavyScanInterval - 30*time.Second))
+		_, _ = cs.CoreV1().Namespaces().Update(context.Background(), bn, metav1.UpdateOptions{})
+		probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval))
 		sctx2 := probetest.SweepCtx(context.Background(), chk.Deps)
 		res2 := chk.Run(sctx2)
 		probetest.VerifySweep(sctx2)
@@ -170,9 +189,9 @@ func TestRootCADriftGuard(t *testing.T) {
 			t.Fatalf("mid-rotation mismatch must pass inside 2m window: %+v", res)
 		}
 
-		// ConfigMap converges before 2m -> rotation completes quietly.
+		// ConfigMap converges before next 30m heavy scan -> rotation completes quietly.
 		_, _ = cs.CoreV1().ConfigMaps("rotating").Update(context.Background(), rootCAConfigMap("rotating", refCA), metav1.UpdateOptions{})
-		probetest.FreezeNow(p.Deps, now.Add(time.Minute))
+		probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval))
 		if res := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps)); !res.Pass {
 			t.Fatalf("converged namespace must pass: %+v", res)
 		}

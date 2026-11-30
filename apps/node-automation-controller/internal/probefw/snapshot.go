@@ -445,6 +445,14 @@ type sweepSnapshot struct {
 	muUnstructs   sync.Mutex
 	unstructReads map[schema.GroupVersionResource]*memo[[]unstructured.Unstructured]
 
+	// Per-object ConfigMap / Secret GET memos keyed by NamespacedName so
+	// multiple drift checks reading the same ConfigMap or Secret in one
+	// sweep pay a single apiserver GET (without cluster-wide Secret LISTs).
+	muConfigMaps sync.Mutex
+	configMaps   map[types.NamespacedName]*memo[*corev1.ConfigMap]
+	muSecrets    sync.Mutex
+	secrets      map[types.NamespacedName]*memo[*corev1.Secret]
+
 	// podView caches the two tombstone-filtered pod views — the
 	// AllPods filtered census and the PodNodes placement map —
 	// keyed by (view-source identity, overlay podTombstoneGen).
@@ -548,6 +556,8 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		s.cronJobsIdx.reset, s.jobsIdx.reset,
 		s.serviceAccountsIdx.reset,
 		s.resetUnstructs,
+		s.resetConfigMaps,
+		s.resetSecrets,
 	}
 	return s
 }
@@ -638,6 +648,50 @@ func (s *sweepSnapshot) resetUnstructGVR(gvr schema.GroupVersionResource) {
 	if m != nil {
 		m.reset()
 	}
+}
+
+func (s *sweepSnapshot) configMapMemo(key types.NamespacedName) *memo[*corev1.ConfigMap] {
+	s.muConfigMaps.Lock()
+	defer s.muConfigMaps.Unlock()
+	if s.configMaps == nil {
+		s.configMaps = map[types.NamespacedName]*memo[*corev1.ConfigMap]{}
+	}
+	m, ok := s.configMaps[key]
+	if !ok {
+		m = &memo[*corev1.ConfigMap]{now: s.nowFn}
+		s.configMaps[key] = m
+	}
+	return m
+}
+
+func (s *sweepSnapshot) secretMemo(key types.NamespacedName) *memo[*corev1.Secret] {
+	s.muSecrets.Lock()
+	defer s.muSecrets.Unlock()
+	if s.secrets == nil {
+		s.secrets = map[types.NamespacedName]*memo[*corev1.Secret]{}
+	}
+	m, ok := s.secrets[key]
+	if !ok {
+		m = &memo[*corev1.Secret]{now: s.nowFn}
+		s.secrets[key] = m
+	}
+	return m
+}
+
+func (s *sweepSnapshot) resetConfigMaps() {
+	s.muConfigMaps.Lock()
+	for _, m := range s.configMaps {
+		m.reset()
+	}
+	s.muConfigMaps.Unlock()
+}
+
+func (s *sweepSnapshot) resetSecrets() {
+	s.muSecrets.Lock()
+	for _, m := range s.secrets {
+		m.reset()
+	}
+	s.muSecrets.Unlock()
 }
 
 // WithSweepSnapshot installs a fresh, empty snapshot on ctx — the

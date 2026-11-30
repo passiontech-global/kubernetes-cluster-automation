@@ -369,8 +369,8 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 			if tc.needPod {
 				// Seed baseline, drift CM, and reach >15m settle window so PodsIn runs.
 				chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-				if !chk.lastScan.Equal(base) {
-					t.Fatalf("initial lastScan=%v, want %v", chk.lastScan, base)
+				if !chk.cadence.LastScan().Equal(base) {
+					t.Fatalf("initial lastScan=%v, want %v", chk.cadence.LastScan(), base)
 				}
 				cm2 := cm.DeepCopy()
 				cm2.Data["flags.yaml"] = "v2"
@@ -380,7 +380,7 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 				scanAt = base.Add(subPathScanInterval + time.Minute)
 				probetest.FreezeNow(d, scanAt)
 				chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-				prevLastScan = chk.lastScan
+				prevLastScan = chk.cadence.LastScan()
 
 				scanAt = scanAt.Add(subPathScanInterval + time.Minute)
 				probetest.FreezeNow(d, scanAt)
@@ -393,8 +393,8 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 			if res.Infra == nil {
 				t.Fatalf("expected Infra error on %s %s, got %+v", tc.verb, tc.resource, res)
 			}
-			if !chk.lastScan.Equal(prevLastScan) {
-				t.Fatalf("lastScan advanced to %v on error, want preserved %v", chk.lastScan, prevLastScan)
+			if !chk.cadence.LastScan().Equal(prevLastScan) {
+				t.Fatalf("lastScan advanced to %v on error, want preserved %v", chk.cadence.LastScan(), prevLastScan)
 			}
 
 			// Clear error and run 1m later (NOT 30m later): must NOT throttle!
@@ -405,8 +405,8 @@ func TestSubPathLastScanPreservedOnCensusError(t *testing.T) {
 			if res2.Infra != nil {
 				t.Fatalf("retry sweep failed unexpectedly: %+v", res2)
 			}
-			if !chk.lastScan.Equal(retryAt) {
-				t.Fatalf("retry sweep throttled: lastScan=%v, want %v", chk.lastScan, retryAt)
+			if !chk.cadence.LastScan().Equal(retryAt) {
+				t.Fatalf("retry sweep throttled: lastScan=%v, want %v", chk.cadence.LastScan(), retryAt)
 			}
 		})
 	}
@@ -1101,7 +1101,7 @@ func TestSubPathStampSubPathReload(t *testing.T) {
 				driftSince: map[string]time.Time{},
 			}
 
-			gotErr := chk.stampSubPathReload(ctx, w, tc.data)
+			gotErr := probefw.PatchTypedWorkload(ctx, chk.CS, w.kind, w.ns, w.name, types.MergePatchType, tc.data, w.obj)
 			if (gotErr != nil) != tc.wantErr {
 				t.Fatalf("stampSubPathReload err = %v, wantErr=%v", gotErr, tc.wantErr)
 			}
@@ -1355,7 +1355,7 @@ func TestSubPathStampReloadRecordsAnnoPatchInOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := chk.stampSubPathReload(sctx, subPathWorkload{kind: "Deployment", ns: "apps", name: "web", obj: dep}, payload); err != nil {
+	if err := probefw.PatchTypedWorkload(sctx, chk.CS, "Deployment", "apps", "web", types.MergePatchType, payload, dep); err != nil {
 		t.Fatalf("stampSubPathReload: %v", err)
 	}
 	if got := kube.EffectiveAnno(sctx, dep, kube.AnnoLastSubPathReload); got != "2026-11-28T10:00:00Z" {

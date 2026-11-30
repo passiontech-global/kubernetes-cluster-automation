@@ -355,3 +355,28 @@ func (d *Deps) AllRuntimeClasses(ctx context.Context) ([]nodev1.RuntimeClass, er
 			})
 	})
 }
+
+// GetConfigMap returns one ConfigMap memoized per (namespace, name) inside the
+// active sweep snapshot so multiple checks sharing a ConfigMap issue one GET.
+// Returned objects alias snapshot state — treat as read-only.
+func (d *Deps) GetConfigMap(ctx context.Context, ns, name string) (*corev1.ConfigMap, error) {
+	s := sweepSnap(ctx)
+	return s.configMapMemo(types.NamespacedName{Namespace: ns, Name: name}).get(func(bool) (*corev1.ConfigMap, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return d.CS.CoreV1().ConfigMaps(ns).Get(lctx, name, metav1.GetOptions{})
+	})
+}
+
+// GetSecret returns one Secret memoized per (namespace, name) inside the
+// active sweep snapshot so multiple checks sharing a Secret issue one GET
+// without cluster-wide Secret LISTs. Returned objects alias snapshot state —
+// treat as read-only.
+func (d *Deps) GetSecret(ctx context.Context, ns, name string) (*corev1.Secret, error) {
+	s := sweepSnap(ctx)
+	return s.secretMemo(types.NamespacedName{Namespace: ns, Name: name}).get(func(bool) (*corev1.Secret, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return d.CS.CoreV1().Secrets(ns).Get(lctx, name, metav1.GetOptions{})
+	})
+}

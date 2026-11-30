@@ -20,7 +20,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -54,12 +53,6 @@ func pvReleasedStaleSeries(t *testing.T, pv, sc string) (float64, bool) {
 	t.Helper()
 	return testutil.GaugeSeriesValue(t, "node_automation_pv_released_stale",
 		map[string]string{"pv": pv, "storageclass": sc})
-}
-
-func volumeSnapshotFailedSeries(t *testing.T, ns, snap string) (float64, bool) {
-	t.Helper()
-	return testutil.GaugeSeriesValue(t, "node_automation_volumesnapshot_failed",
-		map[string]string{"namespace": ns, "snapshot": snap})
 }
 
 func TestPVCLifecyclePendingDeadlockClassificationAndRecovery(t *testing.T) {
@@ -254,7 +247,7 @@ func TestPVCLifecyclePodFSGroupStall(t *testing.T) {
 	}
 }
 
-func TestPVCLifecycleReleasedPVAndVolumeSnapshotAnd403_404(t *testing.T) {
+func TestPVCLifecycleReleasedPVAnd403_DoesNotListVolumeSnapshots(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_PV_RELEASED_MAX_AGE", "24h")
 	now := time.Now()
 
@@ -284,41 +277,15 @@ func TestPVCLifecycleReleasedPVAndVolumeSnapshotAnd403_404(t *testing.T) {
 		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	}
 
-	makeVS := func(name string, age time.Duration, ready bool, errObj map[string]any, terminating bool) *unstructured.Unstructured {
-		meta := map[string]any{
-			"namespace":         "apps",
-			"name":              name,
-			"creationTimestamp": now.Add(-age).UTC().Format(time.RFC3339),
-		}
-		if terminating {
-			meta["deletionTimestamp"] = now.Add(-time.Minute).UTC().Format(time.RFC3339)
-		}
-		status := map[string]any{"readyToUse": ready}
-		if errObj != nil {
-			status["error"] = errObj
-		}
-		return &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "snapshot.storage.k8s.io/v1",
-			"kind":       "VolumeSnapshot",
-			"metadata":   meta,
-			"status":     status,
-		}}
-	}
-
-	vsFailed := makeVS("vs-failed", 3*time.Hour, false, map[string]any{"message": "snapshot error"}, false)
-	vsReadyOK := makeVS("vs-ok", 3*time.Hour, true, nil, false)
-	vsFresh := makeVS("vs-fresh", time.Hour, false, nil, false)
-	vsTerminating := makeVS("vs-term", 5*time.Hour, false, nil, true)
-
 	cs := fake.NewSimpleClientset(pvStale, pvYoung, pvTerminating)
-	dyn := probetest.OpDyn(vsFailed, vsReadyOK, vsFresh, vsTerminating)
+	dyn := probetest.OpDyn()
 	p := testProberDyn(cs, dyn)
 	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
 
 	probetest.FreezeNow(p.Deps, now)
 	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if res.Pass {
-		t.Fatal("expected failure for stale released PV and failed VolumeSnapshot")
+		t.Fatal("expected failure for stale released PV")
 	}
 	if v, ok := pvReleasedStaleSeries(t, "pv-stale", "ceph-block"); !ok || v != 1 {
 		t.Fatalf("missing pv_released_stale series: v=%v ok=%v", v, ok)
@@ -329,33 +296,22 @@ func TestPVCLifecycleReleasedPVAndVolumeSnapshotAnd403_404(t *testing.T) {
 	if _, ok := pvReleasedStaleSeries(t, "pv-terminating", "ceph-block"); ok {
 		t.Fatal("terminating released PV must be skipped")
 	}
-	if v, ok := volumeSnapshotFailedSeries(t, "apps", "vs-failed"); !ok || v != 1 {
-		t.Fatalf("missing volumesnapshot_failed series: v=%v ok=%v", v, ok)
-	}
-	for _, name := range []string{"vs-ok", "vs-fresh", "vs-term"} {
-		if _, ok := volumeSnapshotFailedSeries(t, "apps", name); ok {
-			t.Fatalf("%s must not emit volumesnapshot_failed", name)
+	for _, a := range dyn.Actions() {
+		if a.GetResource().Resource == "volumesnapshots" {
+			t.Fatalf("pvc-lifecycle-guard must not duplicate VolumeSnapshot listing, saw %v", a)
 		}
 	}
 
-	// Next sweep: 403 on PVs carries pv-stale without failing; 404 on VolumeSnapshot prunes vs-failed.
+	// Next sweep: 403 on PVs carries pv-stale without failing.
 	cs.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "", errors.New("forbidden"))
 	})
-	dyn404 := probetest.OpDyn()
-	dyn404.PrependReactor("list", "volumesnapshots", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "")
-	})
-	chk.Dyn = dyn404
 	res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if res403.Pass || res403.Infra != nil || res403.Why == "" {
-		t.Fatalf("403/404 sweep with held pv-stale must FAIL with Why and nil Infra, got %+v", res403)
+		t.Fatalf("403 sweep with held pv-stale must FAIL with Why and nil Infra, got %+v", res403)
 	}
 	if _, ok := pvReleasedStaleSeries(t, "pv-stale", "ceph-block"); !ok {
 		t.Fatal("403 on PVs should carry held pv-stale series")
-	}
-	if _, ok := volumeSnapshotFailedSeries(t, "apps", "vs-failed"); ok {
-		t.Fatal("404 on VolumeSnapshot must prune stale series")
 	}
 
 	// Clean up held PV series.
@@ -797,4 +753,114 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			t.Fatalf("unannotated orphan PVC must NOT be deleted: %v", err)
 		}
 	})
+}
+
+func TestPVCLifecycleHealsCooldownSetsPruneExpired(t *testing.T) {
+	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset()
+	p := testProber(cs)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+	chk.rwoHeals.Stamp("stale-rwo", base.Add(-2*rwoDeadlockHealCooldown))
+	chk.csiHeals.Stamp("stale-csi", base.Add(-2*csiTaintCooldown))
+	chk.orphanSTSHeals.Stamp("stale-orphan", base.Add(-2*orphanSTSPVCCooldown))
+	chk.orphanSTSHeals.Stamp("fresh-orphan", base.Add(-10*time.Minute))
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	if chk.rwoHeals.CooledDown("stale-rwo", rwoDeadlockHealCooldown, base) {
+		t.Fatal("stale rwoHeals entry should have been pruned")
+	}
+	if chk.csiHeals.CooledDown("stale-csi", csiTaintCooldown, base) {
+		t.Fatal("stale csiHeals entry should have been pruned")
+	}
+	if chk.orphanSTSHeals.CooledDown("stale-orphan", orphanSTSPVCCooldown, base) {
+		t.Fatal("stale orphanSTSHeals entry should have been pruned")
+	}
+	if !chk.orphanSTSHeals.CooledDown("fresh-orphan", orphanSTSPVCCooldown, base) {
+		t.Fatal("fresh orphanSTSHeals entry should be retained")
+	}
+}
+
+func TestScanOrphanSTSPVCsPagedAndMemoizedPerNamespace(t *testing.T) {
+	orphanSTSPVCGauge.Reset()
+	t.Cleanup(orphanSTSPVCGauge.Reset)
+	heal.ConfigureBudget(10, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+	t.Setenv("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", "true")
+
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	pvc1 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "db", Name: "data-gone-0", UID: "pvc-1",
+			Annotations: map[string]string{annoOrphanSTSPVCGC: "true"},
+			Labels:      map[string]string{"statefulset.kubernetes.io/pod-name": "gone-0"},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvc2 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "db", Name: "data-gone-1", UID: "pvc-2",
+			Annotations: map[string]string{annoOrphanSTSPVCGC: "true"},
+			Labels:      map[string]string{"statefulset.kubernetes.io/pod-name": "gone-1"},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	cs := fake.NewSimpleClientset(pvc1, pvc2)
+	p := testProber(cs)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	var dbPodPages, dbSTSPages int
+	var podContinueSeen, stsContinueSeen bool
+	cs.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		la, ok := a.(k8stesting.ListAction)
+		if !ok || la.GetNamespace() != "db" {
+			return false, nil, nil
+		}
+		dbPodPages++
+		if dbPodPages == 1 {
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{Continue: "page2"},
+			}, nil
+		}
+		podContinueSeen = true
+		return true, &corev1.PodList{}, nil
+	})
+	cs.PrependReactor("list", "statefulsets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		la, ok := a.(k8stesting.ListAction)
+		if !ok || la.GetNamespace() != "db" {
+			return false, nil, nil
+		}
+		dbSTSPages++
+		if dbSTSPages == 1 {
+			return true, &appsv1.StatefulSetList{
+				ListMeta: metav1.ListMeta{Continue: "page2"},
+			}, nil
+		}
+		stsContinueSeen = true
+		return true, &appsv1.StatefulSetList{}, nil
+	})
+
+	cs.ClearActions()
+	probetest.FreezeNow(p.Deps, base.Add(orphanSTSPVCMinAge+time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	for _, name := range []string{"data-gone-0", "data-gone-1"} {
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("orphan PVC %s should have been deleted, err=%v", name, err)
+		}
+	}
+
+	if !podContinueSeen || !stsContinueSeen {
+		t.Fatalf("expected paged Continue traversal for Pods (%v) and StatefulSets (%v)", podContinueSeen, stsContinueSeen)
+	}
+	// Each ListAll took 2 pages; across 2 orphan PVCs in ns "db", memoization means 2 pages total each (not 4).
+	if dbPodPages != 2 || dbSTSPages != 2 {
+		t.Fatalf("expected 1 memoized 2-page ListAll per resource in ns db across 2 PVCs, got pods=%d sts=%d",
+			dbPodPages, dbSTSPages)
+	}
 }

@@ -50,20 +50,18 @@ type imagePullSecretAuditorCheck struct {
 	// eventCooldown deduplicates MissingImagePullSecret Warning Events.
 	eventCooldown state.CooldownSet
 
-	// cycle counts Runs for the HeavyScanCycles cadence — the
-	// pull-secret census (pods + ServiceAccounts + every workload
-	// pod template, then the typed Secret list) is heavy enough to
-	// audit every 6th sweep (~30m); between audits the last tuples
-	// and findings carry forward so neither the gauge nor the
-	// verdict flaps on "not evaluated this cycle".
-	cycle        uint64
-	lastFindings []string
+	// cadence gates the full pull-secret census on HeavyScanCycles
+	// (~30m) and carries the completed Result forward between scans.
+	cadence probefw.HeavyCadence
 }
 
 // NewImagePullSecretAuditorCheck builds the pullsecret-audit check — the
 // emitted ledgers are zero-value usable.
 func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
-	return &imagePullSecretAuditorCheck{Deps: d}
+	return &imagePullSecretAuditorCheck{
+		Deps:    d,
+		cadence: probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
+	}
 }
 
 const (
@@ -133,118 +131,90 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.eventCooldown.PruneExpired(now, imagePullMissingSecretEventCooldown)
+	if p.cadence.Cycles == 0 && p.cadence.Interval == 0 {
+		p.cadence.Cycles = probefw.HeavyScanCycles
+	}
 
-	// Cadence divider: cycles 2..HeavyScanCycles skip the census
-	// entirely and carry the last audit's tuples + findings — an
-	// unhealthy pull secret does not heal itself in 5 minutes, so a
-	// 30-minute detection bound is the right cost/benefit for the
-	// heaviest read in the gitops tree. A FAILED audit gives its
-	// cadence slot back (cycle--) so the next sweep retries the
-	// census — a pass-1 failure must not carry stale tuples through
-	// passes 2-6 and mask fresh evidence for 25 minutes.
-	p.cycle++
-	if p.cycle%probefw.HeavyScanCycles != 1 {
-		var carried probefw.SweepReport
-		for k, lv := range p.emitted.Last() {
-			carried.Carry(k, lv)
+	return p.cadence.Run(now, func() probefw.Result {
+		census, err := p.collectPullSecretCensus(ctx)
+		if err != nil {
+			return probefw.Result{Infra: err}
 		}
-		for _, f := range p.lastFindings {
-			carried.Find(f)
+
+		// One paginated census of the pull-secret type replaces the
+		// per-reference Get storm — the refs set reaches ~150 entries
+		// (every pod, ServiceAccount and workload template), and each Get
+		// was a separate apiserver round trip. The type field selector
+		// keeps the payload to just the secrets this audit reads;
+		// references to any OTHER type (missing, kubernetes.io/dockercfg,
+		// unexpected_type) fall through to a single Get that resolves
+		// which.
+		secs, err := kube.ListAll(ctx,
+			metav1.ListOptions{
+				Limit:           probefw.HealthListPageSize,
+				ResourceVersion: "0",
+				FieldSelector:   "type=" + string(corev1.SecretTypeDockerConfigJson),
+			},
+			kube.Secrets(p.CS, metav1.NamespaceAll))
+		if err != nil {
+			return probefw.Result{Infra: fmt.Errorf("list pull secrets: %w", err)}
 		}
-		carried.Close(&p.emitted, imagePullSecretUnhealthyGauge.DeleteLabelValues)
-
-		var carriedMissing probefw.SweepReport
-		for k, lv := range p.missingEmitted.Last() {
-			carriedMissing.Carry(k, lv)
+		byRef := make(map[pullSecretRef]*corev1.Secret, len(secs))
+		for i := range secs {
+			byRef[pullSecretRef{ns: secs[i].Namespace, name: secs[i].Name}] = &secs[i]
 		}
-		carriedMissing.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
 
-		return carried.Verdict("unhealthy image pull secrets: ", ", ")
-	}
-
-	census, err := p.collectPullSecretCensus(ctx)
-	if err != nil {
-		p.cycle-- // failed audit — retry next sweep, don't consume the slot
-		return probefw.Result{Infra: err}
-	}
-
-	// One paginated census of the pull-secret type replaces the
-	// per-reference Get storm — the refs set reaches ~150 entries
-	// (every pod, ServiceAccount and workload template), and each Get
-	// was a separate apiserver round trip. The type field selector
-	// keeps the payload to just the secrets this audit reads;
-	// references to any OTHER type (missing, kubernetes.io/dockercfg,
-	// unexpected_type) fall through to a single Get that resolves
-	// which.
-	secs, err := kube.ListAll(ctx,
-		metav1.ListOptions{
-			Limit:           probefw.HealthListPageSize,
-			ResourceVersion: "0",
-			FieldSelector:   "type=" + string(corev1.SecretTypeDockerConfigJson),
-		},
-		kube.Secrets(p.CS, metav1.NamespaceAll))
-	if err != nil {
-		p.cycle-- // failed audit — retry next sweep, don't consume the slot
-		return probefw.Result{Infra: fmt.Errorf("list pull secrets: %w", err)}
-	}
-	byRef := make(map[pullSecretRef]*corev1.Secret, len(secs))
-	for i := range secs {
-		byRef[pullSecretRef{ns: secs[i].Namespace, name: secs[i].Name}] = &secs[i]
-	}
-
-	var rep probefw.SweepReport
-	for ref := range census.refs {
-		sec, ok := byRef[ref]
-		if !ok {
-			var err error
-			sec, err = p.CS.CoreV1().Secrets(ref.ns).
-				Get(ctx, ref.name, metav1.GetOptions{})
-			switch {
-			case apierrors.IsNotFound(err):
-				rep.Emit(imagePullSecretUnhealthyGauge,
-					ref.ns+"/"+ref.name+"/missing",
-					[]string{ref.ns, ref.name, "missing"},
-					fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
-				continue
-			case err != nil:
-				// A single unreadable Secret is a tolerated
-				// sub-failure: the audit continues on the rest and the
-				// sweep still reports the Infra so the error counts.
-				// The ref's last-emitted tuple(s) Carry + re-Find —
-				// "can't tell" is not "resolved": dropping them here
-				// would prune a live series and read the flap as a
-				// healed secret.
-				rep.InfraErr(fmt.Errorf("get secret %s/%s: %w",
-					ref.ns, ref.name, err))
-				for k, lv := range p.emitted.Last() {
-					if len(lv) == 3 && lv[0] == ref.ns && lv[1] == ref.name {
-						rep.Carry(k, lv)
-						rep.Find(fmt.Sprintf("%s/%s(%s)", lv[0], lv[1], lv[2]))
+		var rep probefw.SweepReport
+		for ref := range census.refs {
+			sec, ok := byRef[ref]
+			if !ok {
+				var err error
+				sec, err = p.CS.CoreV1().Secrets(ref.ns).
+					Get(ctx, ref.name, metav1.GetOptions{})
+				switch {
+				case apierrors.IsNotFound(err):
+					rep.Emit(imagePullSecretUnhealthyGauge,
+						ref.ns+"/"+ref.name+"/missing",
+						[]string{ref.ns, ref.name, "missing"},
+						fmt.Sprintf("%s/%s(missing)", ref.ns, ref.name))
+					continue
+				case err != nil:
+					// A single unreadable Secret is a tolerated
+					// sub-failure: the audit continues on the rest and the
+					// sweep still reports the Infra so the error counts.
+					// The ref's last-emitted tuple(s) Carry + re-Find —
+					// "can't tell" is not "resolved": dropping them here
+					// would prune a live series and read the flap as a
+					// healed secret.
+					rep.InfraErr(fmt.Errorf("get secret %s/%s: %w",
+						ref.ns, ref.name, err))
+					for k, lv := range p.emitted.Last() {
+						if len(lv) == 3 && lv[0] == ref.ns && lv[1] == ref.name {
+							rep.Carry(k, lv)
+							rep.Find(fmt.Sprintf("%s/%s(%s)", lv[0], lv[1], lv[2]))
+						}
 					}
+					continue
 				}
+			}
+			reasons := auditPullSecret(sec, now)
+			if len(reasons) == 0 {
 				continue
 			}
+			reason := strings.Join(reasons, "+")
+			rep.Emit(imagePullSecretUnhealthyGauge,
+				ref.ns+"/"+ref.name+"/"+reason,
+				[]string{ref.ns, ref.name, reason},
+				fmt.Sprintf("%s/%s(%s)", ref.ns, ref.name, reason))
 		}
-		reasons := auditPullSecret(sec, now)
-		if len(reasons) == 0 {
-			continue
-		}
-		reason := strings.Join(reasons, "+")
-		rep.Emit(imagePullSecretUnhealthyGauge,
-			ref.ns+"/"+ref.name+"/"+reason,
-			[]string{ref.ns, ref.name, reason},
-			fmt.Sprintf("%s/%s(%s)", ref.ns, ref.name, reason))
-	}
 
-	var missingRep probefw.SweepReport
-	p.auditMissingPullSecrets(ctx, log, now, census, &rep, &missingRep)
-	missingRep.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
+		var missingRep probefw.SweepReport
+		p.auditMissingPullSecrets(ctx, log, now, census, &rep, &missingRep)
+		missingRep.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
 
-	// Snapshot the findings for the carry-forward cycles — rep is
-	// per-Run, lastFindings is what the skipped sweeps re-assert.
-	p.lastFindings = append([]string(nil), rep.Findings()...)
-	return rep.Result(&p.emitted, imagePullSecretUnhealthyGauge.DeleteLabelValues,
-		"unhealthy image pull secrets: ", ", ")
+		return rep.Result(&p.emitted, imagePullSecretUnhealthyGauge.DeleteLabelValues,
+			"unhealthy image pull secrets: ", ", ")
+	})
 }
 
 type pullSecretCensus struct {
