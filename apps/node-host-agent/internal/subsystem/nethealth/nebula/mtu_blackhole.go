@@ -99,7 +99,8 @@ type MTUProbeState struct {
 	// would warn + fork `iptables -C` every probe cycle for the
 	// node's lifetime. The bit dies with the process, and an
 	// operator-flushed rule is re-installed on agent restart.
-	WGClampKnown bool
+	WGClampKnown     bool
+	WGClampCheckedAt time.Time
 }
 
 // SpawnMTUProber single-flights the MTU prober goroutine — the
@@ -495,12 +496,18 @@ func (n *Deps) SysfsMTU(dev string) (int, error) {
 // `iptables -C` for the node's lifetime while the clamp rule sits
 // there already doing its job (WGClampKnown, reset by process
 // restart or a blackhole recovery's unclamp).
+const wgClampRecheckInterval = 10 * time.Minute
+
 func (n *Deps) CheckCiliumWGMTUInvariant(ctx context.Context, nebDev string, st *MTUProbeState) {
+	now := n.nowTime()
 	st.Mu.Lock()
 	known := st.WGClampKnown
+	checkedAt := st.WGClampCheckedAt
 	st.Mu.Unlock()
-	if known {
-		return
+	if known && !checkedAt.IsZero() {
+		if age := now.Sub(checkedAt); age >= 0 && age < wgClampRecheckInterval {
+			return
+		}
 	}
 	cilMTU, err := n.SysfsMTU("cilium_wg0")
 	if err != nil {
@@ -511,6 +518,10 @@ func (n *Deps) CheckCiliumWGMTUInvariant(ctx context.Context, nebDev string, st 
 		return
 	}
 	if cilMTU <= nebMTU-mtuCiliumWGOverhead {
+		st.Mu.Lock()
+		st.WGClampKnown = false
+		st.WGClampCheckedAt = time.Time{}
+		st.Mu.Unlock()
 		return
 	}
 	n.State.AppendLog(fmt.Sprintf(
@@ -524,6 +535,7 @@ func (n *Deps) CheckCiliumWGMTUInvariant(ctx context.Context, nebDev string, st 
 	}
 	st.Mu.Lock()
 	st.WGClampKnown = true
+	st.WGClampCheckedAt = now
 	st.Mu.Unlock()
 }
 

@@ -14,6 +14,7 @@ package procfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -154,6 +155,49 @@ func (f FS) Stat(pid int) (Stat, bool) {
 		return Stat{}, false
 	}
 	return parseStat(string(data))
+}
+
+// Identity reads /proc/<pid>/stat and returns the process comm and
+// starttime (field 22 / Fields[19], "" when stat has fewer fields).
+func (f FS) Identity(pid int) (comm, startTime string, ok bool) {
+	st, ok := f.Stat(pid)
+	if !ok {
+		return "", "", false
+	}
+	if len(st.Fields) > 19 {
+		startTime = st.Fields[19]
+	}
+	return st.Comm, startTime, true
+}
+
+// KillPIDVerified re-reads /proc/<pid>/stat immediately before signalling
+// to eliminate PID-reuse TOCTOU across API calls or subprocesses.
+// When wantComm != "", stat.Comm must match; when wantStartTime != "",
+// stat.Fields[19] (starttime) must match.
+func (f FS) KillPIDVerified(killFn KillFn, pid int, sig syscall.Signal, wantComm, wantStartTime string) error {
+	if pid <= 0 {
+		return fmt.Errorf("procfs: invalid pid %d", pid)
+	}
+	if killFn == nil {
+		return errors.New("procfs: KillFn is nil")
+	}
+	st, ok := f.Stat(pid)
+	if !ok {
+		return fmt.Errorf("procfs: pid %d stat unreadable before signal (exited?)", pid)
+	}
+	if wantComm != "" && (!st.HasComm || st.Comm != wantComm) {
+		return fmt.Errorf("procfs: pid %d comm changed (%q != %q) — refusing signal", pid, st.Comm, wantComm)
+	}
+	if wantStartTime != "" {
+		gotStart := ""
+		if len(st.Fields) > 19 {
+			gotStart = st.Fields[19]
+		}
+		if gotStart != wantStartTime {
+			return fmt.Errorf("procfs: pid %d starttime changed (%q != %q) — refusing signal", pid, gotStart, wantStartTime)
+		}
+	}
+	return killFn(pid, sig)
 }
 
 // Live mirrors the shell liveness check: kill -0 succeeds AND the

@@ -274,7 +274,7 @@ func (r *Runner) updateNeighborTable(ctx context.Context) {
 		// boot — a fresh Runner must not treat the whole history
 		// as one giant delta).
 		fullsDelta := false
-		if r.deps.NeighFlushTableFulls && view.tableFulls > 0 {
+		if r.deps.NeighFlushTableFulls {
 			if r.neighFulls == nil {
 				r.neighFulls = map[string]uint64{}
 			}

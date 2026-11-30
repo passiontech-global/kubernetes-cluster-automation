@@ -602,7 +602,8 @@ func TestRunCanaryFailures(t *testing.T) {
 }
 
 // The standalone log lives in a fresh unpredictable 0700 dir —
-// nothing pre-plantable at a fixed /tmp path is ever opened.
+// nothing pre-plantable at a fixed /tmp path is ever opened, and a
+// Start() failure cleans up the temp log dir cleanly.
 func TestStartTempEtcdUsesPrivateTempDir(t *testing.T) {
 	parent := t.TempDir()
 	// A hostile fixed-path plant must simply never be touched.
@@ -610,16 +611,32 @@ func TestStartTempEtcdUsesPrivateTempDir(t *testing.T) {
 	if err := os.Symlink("/nonexistent-victim", link); err != nil {
 		t.Fatal(err)
 	}
-	_, err := startTempEtcdExec(context.Background(),
-		"/nonexistent/etcd", nil, parent)
-	if err == nil {
+	if _, err := startTempEtcdExec(context.Background(),
+		"/nonexistent/etcd", nil, parent); err == nil {
 		t.Fatal("expected exec failure for missing etcd binary")
+	}
+	// On Start() failure the temp log dir must be cleaned up (only our link remains).
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "etcd-standalone-") {
+			t.Fatalf("leaked temp dir on Start failure: %s", e.Name())
+		}
 	}
 	// The link was ignored (CreateTemp names its own file).
 	if _, err := os.Lstat(link); err != nil {
 		t.Fatalf("pre-existing entry disturbed: %v", err)
 	}
-	ents, err := os.ReadDir(parent)
+
+	proc, err := startTempEtcdExec(context.Background(),
+		"/bin/sh", []string{"-c", "sleep 2"}, parent)
+	if err != nil {
+		t.Fatalf("startTempEtcdExec: %v", err)
+	}
+	defer func() { _ = proc.Kill(); _ = proc.Wait() }()
+	ents, err = os.ReadDir(parent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,16 +658,15 @@ func TestStartTempEtcdUsesPrivateTempDir(t *testing.T) {
 	}
 }
 
-// The log file itself is created O_EXCL (unpredictable name) 0600 —
-// the exec then fails on the missing binary; this only proves the
-// file side.
+// The log file itself is created O_EXCL (unpredictable name) 0600.
 func TestStartTempEtcdCreatesLog0600(t *testing.T) {
 	parent := t.TempDir()
-	_, err := startTempEtcdExec(context.Background(),
-		"/nonexistent/etcd", nil, parent)
-	if err == nil {
-		t.Fatal("expected exec failure for missing etcd binary")
+	proc, err := startTempEtcdExec(context.Background(),
+		"/bin/sh", []string{"-c", "sleep 2"}, parent)
+	if err != nil {
+		t.Fatalf("startTempEtcdExec: %v", err)
 	}
+	defer func() { _ = proc.Kill(); _ = proc.Wait() }()
 	dents, err := os.ReadDir(parent)
 	if err != nil {
 		t.Fatal(err)

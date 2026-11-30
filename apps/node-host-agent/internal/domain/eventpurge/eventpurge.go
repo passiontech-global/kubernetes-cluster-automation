@@ -20,6 +20,7 @@
 package eventpurge
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -160,9 +161,15 @@ type eventList struct {
 		Metadata struct {
 			Namespace         string    `json:"namespace"`
 			Name              string    `json:"name"`
+			UID               string    `json:"uid"`
 			CreationTimestamp time.Time `json:"creationTimestamp"`
 		} `json:"metadata"`
 	} `json:"items"`
+}
+
+type staleTarget struct {
+	path string
+	uid  string
 }
 
 // Run lists every event older than cutoff, deletes them through the
@@ -190,24 +197,25 @@ func Run(ctx context.Context, cfg Config, cutoff time.Time, out io.Writer) error
 			defer t.CloseIdleConnections()
 		}
 	}
-	paths, err := listStale(ctx, client, cfg.API, cutoff)
+	targets, err := listStaleTargets(ctx, client, cfg.API, cutoff, cfg.MaxDeletes)
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(out, "to delete: %d\n", len(paths))
-	// The LIST runs fully, but only the first MaxDeletes stale paths
-	// feed the worker pool — the rest are skipped (next run deletes
-	// them). The cap line only prints when it actually bit, keeping
-	// the script's exact 2-line output otherwise.
-	toDelete := paths
-	capped := len(paths) > cfg.MaxDeletes
+	_, _ = fmt.Fprintf(out, "to delete: %d\n", len(targets))
+	// The LIST stops paging once MaxDeletes is reached, and only the
+	// first MaxDeletes stale paths feed the worker pool — the rest
+	// are skipped (next run deletes them). The cap line only prints
+	// when it actually bit, keeping the script's exact 2-line output
+	// otherwise.
+	toDelete := targets
+	capped := len(targets) > cfg.MaxDeletes
 	if capped {
-		toDelete = paths[:cfg.MaxDeletes]
+		toDelete = targets[:cfg.MaxDeletes]
 	}
-	ok, errs, firstErr := deleteAll(ctx, client, cfg.API, toDelete, cfg.Workers)
+	ok, errs, firstErr := deleteAllTargets(ctx, client, cfg.API, toDelete, cfg.Workers)
 	_, _ = fmt.Fprintf(out, "deleted=%d errors=%d\n", ok, errs)
 	if capped {
-		_, _ = fmt.Fprintf(out, "skipped_by_cap=%d\n", len(paths)-len(toDelete))
+		_, _ = fmt.Fprintf(out, "skipped_by_cap=%d\n", len(targets)-len(toDelete))
 	}
 	if firstErr != "" {
 		// The tally alone cannot say WHY deletes failed — RBAC,
@@ -230,13 +238,20 @@ func Run(ctx context.Context, cfg Config, cutoff time.Time, out io.Writer) error
 // status 0 when the request never reached a response (dial/ctx
 // error). The header rides along so the DELETE retry policy can
 // honor a server-sent Retry-After.
-func doReq(ctx context.Context, client *http.Client, method, u, accept string) (int, http.Header, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u, nil)
+func doReq(ctx context.Context, client *http.Client, method, u, accept string, reqBody ...[]byte) (int, http.Header, []byte, error) {
+	var bodyReader io.Reader
+	if len(reqBody) > 0 && len(reqBody[0]) > 0 {
+		bodyReader = bytes.NewReader(reqBody[0])
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
+	}
+	if bodyReader != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -268,7 +283,20 @@ const eventListAccept = "application/json;as=PartialObjectMetadataList;g=meta.k8
 
 func listStale(ctx context.Context, client *http.Client,
 	base string, cutoff time.Time) ([]string, error) {
-	var paths []string
+	targets, err := listStaleTargets(ctx, client, base, cutoff, 0)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(targets))
+	for i, t := range targets {
+		paths[i] = t.path
+	}
+	return paths, nil
+}
+
+func listStaleTargets(ctx context.Context, client *http.Client,
+	base string, cutoff time.Time, maxDeletes int) ([]staleTarget, error) {
+	var targets []staleTarget
 	cont := ""
 	for {
 		code, _, body, err := doReq(ctx, client, http.MethodGet,
@@ -290,13 +318,16 @@ func listStale(ctx context.Context, client *http.Client,
 			m := it.Metadata
 			// Strict <, the script's `creationTimestamp < CUTOFF`.
 			if m.CreationTimestamp.Before(cutoff) {
-				paths = append(paths, "/api/v1/namespaces/"+
-					url.PathEscape(m.Namespace)+"/events/"+
-					url.PathEscape(m.Name))
+				targets = append(targets, staleTarget{
+					path: "/api/v1/namespaces/" +
+						url.PathEscape(m.Namespace) + "/events/" +
+						url.PathEscape(m.Name),
+					uid: m.UID,
+				})
 			}
 		}
-		if d.Metadata.Continue == "" {
-			return paths, nil
+		if d.Metadata.Continue == "" || (maxDeletes > 0 && len(targets) >= maxDeletes) {
+			return targets, nil
 		}
 		cont = "&continue=" + url.QueryEscape(d.Metadata.Continue)
 	}
@@ -331,8 +362,29 @@ const (
 // `except: err += 1`). detail names the first failure for the
 // summary line.
 func deleteOne(ctx context.Context, client *http.Client, base, p string) (ok bool, detail string) {
+	return deleteOneTarget(ctx, client, base, staleTarget{path: p})
+}
+
+func deleteOneTarget(ctx context.Context, client *http.Client, base string, target staleTarget) (ok bool, detail string) {
+	var body []byte
+	if target.uid != "" {
+		body, _ = json.Marshal(struct {
+			APIVersion    string `json:"apiVersion"`
+			Kind          string `json:"kind"`
+			Preconditions struct {
+				UID string `json:"uid"`
+			} `json:"preconditions"`
+		}{
+			APIVersion: "v1",
+			Kind:       "DeleteOptions",
+			Preconditions: struct {
+				UID string `json:"uid"`
+			}{UID: target.uid},
+		})
+	}
+	p := target.path
 	for attempt := 0; ; attempt++ {
-		code, hdr, _, err := doReq(ctx, client, http.MethodDelete, base+p, "")
+		code, hdr, _, err := doReq(ctx, client, http.MethodDelete, base+p, "", body)
 		if err != nil {
 			// Transport-level (dial, TLS, client timeout, dead ctx):
 			// retrying into a dying run would only burn the budget.
@@ -402,13 +454,22 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // distinguish RBAC denials from a wedged apiserver.
 func deleteAll(ctx context.Context, client *http.Client, base string,
 	paths []string, workers int) (ok, errs int, firstErr string) {
-	jobs := make(chan string)
+	targets := make([]staleTarget, len(paths))
+	for i, p := range paths {
+		targets[i] = staleTarget{path: p}
+	}
+	return deleteAllTargets(ctx, client, base, targets, workers)
+}
+
+func deleteAllTargets(ctx context.Context, client *http.Client, base string,
+	targets []staleTarget, workers int) (ok, errs int, firstErr string) {
+	jobs := make(chan staleTarget)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for range workers {
 		wg.Go(func() {
-			for p := range jobs {
-				good, detail := deleteOne(ctx, client, base, p)
+			for target := range jobs {
+				good, detail := deleteOneTarget(ctx, client, base, target)
 				mu.Lock()
 				if good {
 					ok++
@@ -422,9 +483,9 @@ func deleteAll(ctx context.Context, client *http.Client, base string,
 			}
 		})
 	}
-	for _, p := range paths {
+	for _, target := range targets {
 		select {
-		case jobs <- p:
+		case jobs <- target:
 		case <-ctx.Done():
 			// Stop feeding; jobs is UNBUFFERED so "in-flight" is just
 			// the paths a worker already received — those still settle

@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"syscall"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -128,6 +129,12 @@ func (d *Deps) DeletePodGraceful(ctx context.Context, p *corev1.Pod) error {
 // closed. Nil Coord (tests, unwired builds) never holds.
 func (d *Deps) HoldLocalAction(ctx context.Context) bool {
 	return d.Cfg.Coord != nil && d.Cfg.Coord.HoldLocalAction(ctx)
+}
+
+// KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime
+// immediately before calling KillFn to eliminate PID-reuse TOCTOU.
+func (d *Deps) KillPIDVerified(pid int, sig syscall.Signal, wantComm, wantStartTime string) error {
+	return d.Proc.KillPIDVerified(d.Cfg.Seams.Host.KillFn, pid, sig, wantComm, wantStartTime)
 }
 
 // HoldEmergencyHeal is the fail-open counterpart for self-heal

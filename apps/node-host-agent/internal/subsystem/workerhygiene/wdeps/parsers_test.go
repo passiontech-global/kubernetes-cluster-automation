@@ -52,8 +52,9 @@ func TestParseWGDump(t *testing.T) {
 		b.Handshake != 0 || b.RX != 0 || b.TX != 0 {
 		t.Fatalf("peerB=%+v", b)
 	}
-	if wdeps.ParseWGDump("") != nil {
-		t.Fatal("empty input must parse no peers")
+	empty := wdeps.ParseWGDump("")
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("empty input must parse non-nil empty peers, got %#v", empty)
 	}
 }
 

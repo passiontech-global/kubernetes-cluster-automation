@@ -70,10 +70,13 @@ func ReadARPTable(path string) ([]ARPEntry, bool) {
 	if err != nil {
 		return nil, false
 	}
+	if len(data) == 0 {
+		return nil, false
+	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 	if len(lines) < 2 {
-		// Header-only or empty — readable but no entries.
-		return nil, len(lines) == 1
+		// Header-only is readable with zero entries; blank/empty is inconclusive.
+		return nil, len(lines) == 1 && strings.TrimSpace(lines[0]) != ""
 	}
 	// Skip the header — the first line names the columns.
 	out := make([]ARPEntry, 0, len(lines)-1)

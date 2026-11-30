@@ -101,11 +101,11 @@ func (n *Deps) NebulaRestart(ctx context.Context) bool {
 			suspectLogCadence)
 		return false
 	}
-	n.stampLocalRemediation(ctx)
 	if err := n.Systemd().Restart(ctx, "nebula@"+net); err != nil {
 		n.State.AppendLog(fmt.Sprintf("nebula@%s restart failed: %v", net, err))
 		return false
 	}
+	n.stampLocalRemediation(ctx)
 	n.Actions.WithLabelValues(checkNebula, "restart").Inc()
 	// DNS flows pinned to conntrack entries through the dead tunnel
 	// stay blackholed until expiry — flush them now.

@@ -90,6 +90,10 @@ func (c *LoopCheck) Run(_ context.Context) {
 	// re-baseline rather than counting phantom kills.
 	if oomNow > prev && hadBaseline {
 		d := oomNow - prev
+		const maxOOMKillBurst = 1000
+		if d > maxOOMKillBurst {
+			d = maxOOMKillBurst
+		}
 		f, ferr := os.OpenFile(killsPath,
 			os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		if ferr == nil {

@@ -36,8 +36,17 @@ func (c *cyc) groupTimesync() {
 	// Server drop-in: only what vars provide. Without vars the
 	// distro config (systemd's compiled-in fallback pool) stands —
 	// writing an empty NTP= would WORSEEN a working node.
-	servers := c.vs("ntp_servers")
-	fallback := c.vs("ntp_fallback_servers")
+	var servers, fallback []string
+	for _, s := range c.vs("ntp_servers") {
+		if c.cfgScalar("ntp_servers", s) {
+			servers = append(servers, s)
+		}
+	}
+	for _, s := range c.vs("ntp_fallback_servers") {
+		if c.cfgScalar("ntp_fallback_servers", s) {
+			fallback = append(fallback, s)
+		}
+	}
 	if len(servers) > 0 || len(fallback) > 0 {
 		var b strings.Builder
 		b.WriteString("# Managed by node-config-agent — time-sync converge\n")

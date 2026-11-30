@@ -131,8 +131,10 @@ func equalNS(a, b []string) bool {
 // dnsStale is one drifted DNS pod: the pause pid to SIGKILL and the
 // pod name for logging.
 type dnsStale struct {
-	pod string
-	pid int
+	pod       string
+	pid       int
+	comm      string
+	startTime string
 }
 
 // pausePIDOf finds the live pause (sandbox infra) task pid for a pod
@@ -417,6 +419,10 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		podHasLoopback := slices.ContainsFunc(podNS, isLoopbackNS)
 		hostHasLoopback := slices.ContainsFunc(hostNS, isLoopbackNS)
 
+		addStale := func() {
+			comm, startTime, _ := c.d.Proc.Identity(pid)
+			stale = append(stale, dnsStale{pod: p.Name, pid: pid, comm: comm, startTime: startTime})
+		}
 		switch {
 		case !hostHasExternal:
 			// ABSOLUTE RAIL (Wave-5 P0): the host has no usable
@@ -436,7 +442,7 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			// only a real upstream drift or a loopback-only
 			// sandbox justifies rebuilding the pause.
 			if len(podExt) == 0 || (p.Status.Phase == corev1.PodRunning && !equalNS(podExt, hostExt)) {
-				stale = append(stale, dnsStale{pod: p.Name, pid: pid})
+				addStale()
 			} else {
 				delete(c.loopbackEvented, uid)
 			}
@@ -444,12 +450,12 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			// Host is clean (no loopback at all) while the DNS
 			// pod sandbox still carries one — the stub never got
 			// installed into the pod. Rebuild it.
-			stale = append(stale, dnsStale{pod: p.Name, pid: pid})
+			addStale()
 		case podHasLoopback && len(podExt) == 0:
 			// Pod carries only a loopback nameserver while the
 			// host has usable upstreams: CRI may have filtered
 			// the stub or the sandbox never converged. Rebuild.
-			stale = append(stale, dnsStale{pod: p.Name, pid: pid})
+			addStale()
 		case p.Status.Phase == corev1.PodRunning && !equalNS(podExt, hostExt):
 			// Real drift on the upstream set — the branch the
 			// old 127.0.0.1/127.0.0.53 loopback spam used to hide.
@@ -457,7 +463,7 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			// T9 pod can carry BOTH the systemd stub and a drifted
 			// external upstream, and a suspect is not a rebuild —
 			// the stale upstream would keep serving wrong answers.
-			stale = append(stale, dnsStale{pod: p.Name, pid: pid})
+			addStale()
 		case podStub && !hostStub:
 			// T9 (host 127.0.0.1 + external upstreams) with a DNS
 			// pod still on 127.0.0.53 AND matching upstreams: only
@@ -522,11 +528,12 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"DNS-RESOLV-RESTART: killing pause %d (%s) - dns-resolv-stale, resolv.conf pod stale vs host",
 				s.pid, s.pod))
-			if err := c.d.Cfg.Seams.Host.KillFn(s.pid, syscall.SIGKILL); err != nil {
+			if err := c.d.KillPIDVerified(s.pid, syscall.SIGKILL, s.comm, s.startTime); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: kill pause %d (%s) failed: %v", s.pid, s.pod, err))
+			} else {
+				c.d.Actions.WithLabelValues(wdeps.CheckDNS, "pause_kill").Inc()
 			}
-			c.d.Actions.WithLabelValues(wdeps.CheckDNS, "pause_kill").Inc()
 		}
 		c.fails = 0
 	default:

@@ -97,7 +97,7 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 		return
 	}
-	total, count, holderBytes, holderPids, sweepOK := c.sweep(e)
+	total, count, holderBytes, holderPids, holderIdents, sweepOK := c.sweep(e)
 	if !sweepOK {
 		c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "inconclusive")
 		return
@@ -137,7 +137,8 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// a failed signal still consumed it).
 	slices.Sort(holderPids) // deterministic signal order, same convention as dnsStale sort
 	for _, pid := range holderPids {
-		if err := c.d.Cfg.Seams.Host.KillFn(pid, syscall.SIGHUP); err != nil {
+		ident := holderIdents[pid]
+		if err := c.d.KillPIDVerified(pid, syscall.SIGHUP, ident.comm, ident.startTime); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: unlinked-open-files SIGHUP pid=%d failed: %v", pid, err))
 			continue
@@ -150,20 +151,26 @@ func (c *UnlinkedOpenFilesCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.CycleResult(wdeps.CheckUnlinkedOpenFiles, "ok")
 }
 
+type procIdent struct {
+	comm      string
+	startTime string
+}
+
 // sweep walks <ProcRoot>/<pid>/fd and returns the deduped
 // deleted-file bytes/count plus the per-pid held bytes of the
 // log-shipper comms (holderBytes/holderPids — only comms in
 // unlinkedSighupComms appear, sorted pid list for the caller).
 func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
-	count int, holderBytes map[int]int64, holderPids []int, sweepOK bool) {
+	count int, holderBytes map[int]int64, holderPids []int, holderIdents map[int]procIdent, sweepOK bool) {
 	pids, pidsOK := c.d.CyclePIDs(e)
 	if !pidsOK {
-		return 0, 0, nil, nil, false
+		return 0, 0, nil, nil, nil, false
 	}
 	type inodeKey struct{ dev, ino uint64 }
 	seen := map[inodeKey]bool{}
 	shipperSeen := map[int]map[inodeKey]bool{}
 	holderBytes = map[int]int64{}
+	holderIdents = map[int]procIdent{}
 	nonENOENT := 0
 	for _, pid := range pids {
 		fdDir := c.d.Proc.File(pid, "fd")
@@ -211,6 +218,8 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 			if comm := c.procComm(pid); unlinkedSighupComms[comm] {
 				if shipperSeen[pid] == nil {
 					shipperSeen[pid] = map[inodeKey]bool{}
+					statComm, startTime, _ := c.d.Proc.Identity(pid)
+					holderIdents[pid] = procIdent{comm: statComm, startTime: startTime}
 				}
 				if !shipperSeen[pid][k] {
 					shipperSeen[pid][k] = true
@@ -220,12 +229,12 @@ func (c *UnlinkedOpenFilesCheck) sweep(e *wdeps.CycleEnv) (total int64,
 		}
 	}
 	if nonENOENT > 0 {
-		return 0, 0, nil, nil, false
+		return 0, 0, nil, nil, nil, false
 	}
 	for pid := range holderBytes {
 		holderPids = append(holderPids, pid)
 	}
-	return total, count, holderBytes, holderPids, true
+	return total, count, holderBytes, holderPids, holderIdents, true
 }
 
 // procComm reads /proc/<pid>/comm trimmed — "" on a raced exit.

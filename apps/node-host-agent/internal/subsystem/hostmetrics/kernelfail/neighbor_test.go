@@ -536,3 +536,24 @@ func TestNeighborLatchClearsStaleUnreadableFamily(t *testing.T) {
 		t.Fatal("latch remained stuck after stale ipv6 family became unreadable")
 	}
 }
+
+func TestNeighborZeroToNJumpDetectsOverflow(t *testing.T) {
+	f := kfixture(t)
+	f.r.deps.NeighFlushTableFulls = true
+	nf := seedNeighborFixture(t, f)
+
+	// Tick 1: table_fulls is 0 (baseline must be seeded at 0).
+	f.r.updateNeighborTable(context.Background())
+	if got := neighValue(t, nf.v4dir, "gc_thresh3"); got != "1024" {
+		t.Fatalf("tick 1 bumped unexpectedly: gc_thresh3=%s", got)
+	}
+
+	// Tick 2: ndisc_cache table_fulls jumps 0 -> 5!
+	writePrefailFile(t, nf.ndisc,
+		"entries  allocs   destroys hash_grows lookups  hits     res_failed rcv_probes_mcast rcv_probes_ucast periodic_gc_runs forced_gc_runs unresolved_discards table_fulls\n"+
+			"00000010 00000020 00000001 00000000   00000000 00000000 00000000   00000000         00000000         00000010         00000000       00000000            00000005\n")
+	f.r.updateNeighborTable(context.Background())
+	if got := neighValue(t, nf.v6dir, "gc_thresh3"); got != "2048" {
+		t.Fatalf("0 -> 5 table_fulls jump did not trigger bump: v6 gc_thresh3=%s", got)
+	}
+}

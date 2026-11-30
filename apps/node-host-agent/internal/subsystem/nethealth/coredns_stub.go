@@ -50,6 +50,13 @@ func (n *NetHealth) checkCoreDNSStub(ctx context.Context) {
 		n.cycles.WithLabelValues(checkCoreDNS, "ok").Inc()
 		return
 	}
+	if n.holdEmergencyHeal(ctx) {
+		n.state.SuspectLog("coredns-held",
+			"suspect: coredns stub dead but cluster maintenance in progress, holding restart",
+			suspectLogCadence)
+		n.cycles.WithLabelValues(checkCoreDNS, "ok").Inc()
+		return
+	}
 	if !n.state.RateOK("last-coredns-restart", corednsRestartInterval) {
 		n.state.SuspectLog("coredns-cooldown",
 			"suspect: coredns stub dead but restart cooldown (<5m), skip",

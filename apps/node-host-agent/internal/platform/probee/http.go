@@ -4,7 +4,6 @@
 package probee
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -215,24 +215,15 @@ func HTTPBodyStreamInsecure(ctx context.Context, url string,
 // one pass, kept lines joined with "\n" (the parsers split on it
 // exactly like the old full-body reads did).
 func scanKeptLines(r io.Reader, keep func([]byte) bool, budget int) (string, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), 64<<10)
-	var kept []string
-	size := 0
-	for sc.Scan() {
-		ln := sc.Bytes()
-		if keep(ln) {
-			kept = append(kept, string(ln))
-			size += len(ln) + 1
-			if size >= budget {
-				break
-			}
-		}
-	}
-	if err := sc.Err(); err != nil {
+	out, truncated, err := promfile.ScanLines(r, keep, budget)
+	if err != nil {
 		return "", err
 	}
-	return strings.Join(kept, "\n"), nil
+	if truncated {
+		// Drain trailing bytes so the HTTP/1.1 transport can reuse the connection.
+		_, _ = io.CopyN(io.Discard, r, 1<<20)
+	}
+	return out, nil
 }
 
 // BodyOK GETs url and reports whether the trimmed body is exactly

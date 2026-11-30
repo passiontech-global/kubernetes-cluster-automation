@@ -43,7 +43,7 @@ var (
 	// fallback when environ is unreadable. NEVER grep bare 'host='
 	// (matches --proxy-server-host first — the false positive that
 	// caused the 163x pause-kill loop of 2026-09-19..23).
-	agentHostRe = regexp.MustCompile(`--agent-identifiers=host=([^\s&]+)`)
+	agentHostRe = regexp.MustCompile(`--agent-identifiers=host=([^\s&,]+)`)
 	// DaemonSet pod names only (anchored — see comment block above).
 	KonnPodRe = regexp.MustCompile(`^konnectivity-agent-[a-z0-9]+$`)
 )
@@ -242,6 +242,8 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	healthy := false
 	agentHost := ""
 	stalePID := 0
+	staleComm := ""
+	staleStartTime := ""
 	procInconclusive := false
 	for _, pid := range pids {
 		// Comm pre-filter (fast-path via CycleEnv.StatsOnce): only
@@ -323,6 +325,12 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		if phost != "" && agentHost == "" {
 			agentHost = phost
 			stalePID = pid
+			if stOK {
+				staleComm = st.Comm
+				if len(st.Fields) > 19 {
+					staleStartTime = st.Fields[19]
+				}
+			}
 		}
 	}
 
@@ -374,15 +382,15 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 					// a container restart alone can't fix env baked at
 					// pod create, but it still clears a hung agent
 					// while humans look.
-					if err := c.d.Cfg.Seams.Host.KillFn(stalePID, syscall.SIGKILL); err != nil {
+					if err := c.d.KillPIDVerified(stalePID, syscall.SIGKILL, staleComm, staleStartTime); err != nil {
 						c.d.State.AppendLog(fmt.Sprintf(
 							"suspect: kill stale proxy-agent pid=%d failed: %v", stalePID, err))
 					} else {
 						c.d.State.AppendLog(fmt.Sprintf(
 							"ACTION: killed stale proxy-agent pid=%d — no API pod found",
 							stalePID))
+						c.d.Actions.WithLabelValues(wdeps.CheckKonn, "sigkill").Inc()
 					}
-					c.d.Actions.WithLabelValues(wdeps.CheckKonn, "sigkill").Inc()
 				}
 			default: // KonnHeldOrErr — maintenance hold or delete error; keep the agent
 			}

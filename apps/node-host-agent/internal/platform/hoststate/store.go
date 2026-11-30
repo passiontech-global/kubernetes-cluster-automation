@@ -348,7 +348,7 @@ func (s *Store) Exit(name string, cleanup func()) bool {
 // s.shared.mu. true only when the file existed and was removed.
 func (s *Store) exitLocked(name string) bool {
 	p := s.Path(name)
-	if _, err := os.Stat(p); err != nil {
+	if _, err := os.Lstat(p); err != nil {
 		// RAM-only latch (ENOSPC/EROFS write): clear the fallback
 		// entry — the latch existed, so this IS a real exit.
 		key := filepath.Clean(p)

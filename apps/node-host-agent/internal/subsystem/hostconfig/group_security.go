@@ -133,14 +133,15 @@ func (c *cyc) fail2banIgnoreIP() string {
 		if om == nil {
 			continue
 		}
-		if ip := nodeIPStr(om, "ip"); ip != "" {
+		if ip := nodeIPStr(om, "ip"); ip != "" && c.cfgScalar("fail2ban_node_ip", ip) {
 			mesh = append(mesh, ip)
 		}
 	}
 	slices.Sort(mesh)
 	parts := []string{"127.0.0.1/8", "::1"}
 	parts = append(parts, mesh...)
-	if ex := strings.TrimSpace(c.v("fail2ban_ignoreip_extra")); ex != "" && ex != "None" {
+	if ex := strings.TrimSpace(c.v("fail2ban_ignoreip_extra")); ex != "" && ex != "None" &&
+		c.cfgScalar("fail2ban_ignoreip_extra", ex) {
 		parts = append(parts, ex)
 	}
 	return strings.Join(parts, " ")

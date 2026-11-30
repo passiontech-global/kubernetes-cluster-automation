@@ -43,10 +43,10 @@ func (s *Ctr) RmImage(ctx context.Context, image string) error {
 }
 
 // RmIngest removes one stale ingest ref — `k0s ctr -n k8s.io
-// content ingest rm <ref>` over the Exec seam (A3).
+// content ingest rm -- <ref>` over the Exec seam (A3).
 func (s *Ctr) RmIngest(ctx context.Context, ref string) error {
 	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", ref)
+		"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", ref)
 }
 
 // PruneContent runs the store-wide content GC — `k0s ctr -n k8s.io
@@ -80,11 +80,11 @@ func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 	return ParseCtrLeases(out), nil
 }
 
-// RmLease removes one lease — `k0s ctr -n k8s.io leases rm <id>`
+// RmLease removes one lease — `k0s ctr -n k8s.io leases rm -- <id>`
 // over the Exec seam (no output needed).
 func (s *Ctr) RmLease(ctx context.Context, id string) error {
 	return s.Exec(ctx,
-		"k0s", "ctr", "-n", "k8s.io", "leases", "rm", id)
+		"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", id)
 }
 
 // CtrSnapshot is one `k0s ctr -n k8s.io snapshots ls` row.
@@ -156,14 +156,22 @@ func ParseCtrLeases(out string) []CtrLease {
 		l.ID = f[0]
 		l.HasGCExp = strings.Contains(line, "containerd.io/gc.expire")
 		// The created-at stamp is the first "YYYY-MM-DD" field plus
-		// the time field that follows it; fractional seconds and the
-		// trailing zone fields are optional noise.
+		// the time field that follows it; preserve numeric +/-HHMM
+		// timezone offsets when present instead of coercing local wall
+		// times to UTC.
 		for i := 1; i+1 < len(f); i++ {
 			if len(f[i]) != 10 || f[i][4] != '-' || f[i][7] != '-' {
 				continue
 			}
-			ts := f[i] + " " + f[i+1]
-			if j := strings.Index(ts, "+"); j > 0 {
+			timeStr := f[i+1]
+			if i+2 < len(f) && len(f[i+2]) >= 5 && (f[i+2][0] == '+' || f[i+2][0] == '-') {
+				if t, err := time.Parse("2006-01-02 15:04:05 -0700", f[i]+" "+timeStr+" "+f[i+2]); err == nil {
+					l.Created = t
+					break
+				}
+			}
+			ts := f[i] + " " + timeStr
+			if j := strings.IndexAny(ts, "+"); j > 0 {
 				ts = strings.TrimSpace(ts[:j])
 			}
 			if t, err := time.ParseInLocation("2006-01-02 15:04:05", ts, time.UTC); err == nil {

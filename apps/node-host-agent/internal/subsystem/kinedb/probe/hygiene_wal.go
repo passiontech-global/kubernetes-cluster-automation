@@ -72,24 +72,39 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 		return
 	}
 	h.slotSeen = true // a successful empty read = no inactive slots
-	for _, s := range parseSlotRows(out) {
+	rows := parseSlotRows(out)
+	if p.slotDropStreak == nil {
+		p.slotDropStreak = make(map[string]int)
+	}
+	seenCritical := make(map[string]bool, len(rows))
+	const slotDropNeedStreak = 2
+	for _, s := range rows {
 		h.slotRetained += s.retained
 		switch {
 		case s.retained > slotRetainedDrop:
-			// Past the critical threshold the slot is an orphan
-			// pinning the disk to PANIC — drop it and let the
-			// consumer resync from scratch if it ever returns.
 			if p.d.Cfg.ReadOnly {
 				note(fmt.Sprintf("read-only: inactive slot %s pins %dB WAL (>%dGiB) — drop suppressed",
 					s.name, s.retained, slotRetainedDrop>>30))
 				continue
 			}
+			seenCritical[s.name] = true
+			p.slotDropStreak[s.name]++
+			streak := p.slotDropStreak[s.name]
+			if streak < slotDropNeedStreak {
+				note(fmt.Sprintf("inactive slot %s pins %dB WAL (>%dGiB) — confirming (%d/%d)",
+					s.name, s.retained, slotRetainedDrop>>30, streak, slotDropNeedStreak))
+				continue
+			}
+			// Past the critical threshold the slot is an orphan
+			// pinning the disk to PANIC — drop it and let the
+			// consumer resync from scratch if it ever returns.
 			note(fmt.Sprintf("inactive slot %s pins %dB WAL (>%dGiB) — dropping",
 				s.name, s.retained, slotRetainedDrop>>30))
 			if _, derr := p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe, fmt.Sprintf(
 				"SELECT pg_drop_replication_slot(%s)", kdeps.SQLQuote(s.name))); derr != nil {
 				note(fmt.Sprintf("drop-slot-%s-fail: %v", s.name, derr))
 			} else {
+				delete(p.slotDropStreak, s.name)
 				h.slotsDropped++
 				logger().Warn("kinedb: dropped inactive replication slot",
 					"slot", s.name, "retained_bytes", s.retained)
@@ -97,6 +112,11 @@ func (p *Probe) hygieneWALWithBatch(ctx context.Context, pg, user, pass string,
 		case s.retained > slotRetainedWarn:
 			note(fmt.Sprintf("inactive slot %s pins %dB WAL (>%dGiB)",
 				s.name, s.retained, slotRetainedWarn>>30))
+		}
+	}
+	for name := range p.slotDropStreak {
+		if !seenCritical[name] {
+			delete(p.slotDropStreak, name)
 		}
 	}
 }

@@ -86,6 +86,7 @@ func (c *PoolCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKinePool, "no_kine").Inc()
 		return
 	}
+	kcomm, kstart, _ := c.d.Proc.Identity(kpid)
 	// Shutdown between the discovery scan and the fd/net-table scan:
 	// an aborted cycle must not publish half-read gauges.
 	if err := ctx.Err(); err != nil {
@@ -170,7 +171,7 @@ func (c *PoolCheck) Run(ctx context.Context) {
 			kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 		c.d.State.RateSpend(cdeps.FileRatePoolKill)
 		c.d.State.ResetCounter(cdeps.FileCtrPool)
-		if err := c.d.Cfg.KillFn(kpid, syscall.SIGTERM); err != nil {
+		if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: kill kine pid=%d failed: %v", kpid, err))
 		}

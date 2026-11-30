@@ -214,9 +214,12 @@ func (c *Collector) collectFileFD(ch chan<- prometheus.Metric) {
 				entries++
 			}
 		}
+		scanErr := sc.Err()
 		_ = f.Close()
-		ch <- prometheus.MustNewConstMetric(descMountinfoEntries,
-			prometheus.GaugeValue, entries, c.cfg.NodeName)
+		if scanErr == nil {
+			ch <- prometheus.MustNewConstMetric(descMountinfoEntries,
+				prometheus.GaugeValue, entries, c.cfg.NodeName)
+		}
 	}
 	data, err := os.ReadFile(c.cfg.FileNRFile)
 	if err != nil {
@@ -346,6 +349,9 @@ func (c *Collector) collectSockstat(ch chan<- prometheus.Metric) {
 				sockUsed, sockUsedOK = v, true
 			}
 		}
+	}
+	if sc.Err() != nil {
+		return
 	}
 	if sockUsedOK {
 		ch <- prometheus.MustNewConstMetric(descSockUsed,

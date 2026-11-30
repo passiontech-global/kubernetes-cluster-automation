@@ -838,3 +838,17 @@ func TestReadWriteClearString(t *testing.T) {
 		t.Fatalf("after ClearFile ReadString = %q, want empty", got)
 	}
 }
+
+func TestExitRemovesDanglingSymlinkLatch(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	p := filepath.Join(s.Dir, latchdefs.LatchFilePrefix+"broken-symlink")
+	if err := os.Symlink("/nonexistent/target", p); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Exit("broken-symlink", nil) {
+		t.Fatal("Exit returned false on dangling symlink latch")
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink latch still exists after Exit: err=%v", err)
+	}
+}

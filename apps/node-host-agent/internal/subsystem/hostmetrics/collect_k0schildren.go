@@ -27,8 +27,10 @@ var k0sChildLabels = map[string]string{
 	"kine":                    "kine",
 	"etcd":                    "etcd",
 	"kube-controller-manager": "kube-controller-manager",
+	"kube-controller":         "kube-controller-manager", // 15-char TASK_COMM_LEN truncation
 	"kube-scheduler":          "kube-scheduler",
 	"konnectivity-server":     "konnectivity-server",
+	"konnectivity-se":         "konnectivity-server", // 15-char TASK_COMM_LEN truncation
 	"k0s":                     "k0scontroller",
 }
 

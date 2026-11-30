@@ -28,6 +28,7 @@ import (
 func runDNS(t *testing.T, e *env, p corev1.Pod, uid string, pid int,
 	hostConf, podConf string, cycles int) {
 	t.Helper()
+	e.MkProc(t, pid, "S", "", "")
 	wdepstest.WriteFile(t, e.ResolvConf, hostConf)
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprint(pid), "root", "etc", "resolv.conf"), podConf)
 	chk := e.H.Check(wdeps.CheckDNS)
@@ -211,6 +212,8 @@ func TestDNSResolvCtrTaskRootUnreadableAbortsPreservingLatchAndCache(t *testing.
 		}
 		e := fixture(t, dnsPod, ovPod)
 		wdepstest.WriteFile(t, e.ResolvConf, "nameserver 1.1.1.1\n")
+		e.MkProc(t, 300, "S", "", "")
+		e.MkProc(t, 301, "S", "", "")
 		e.Live[300] = true
 		e.Live[301] = true
 		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "300", "root", "etc", "resolv.conf"), "nameserver 8.8.8.8\n")

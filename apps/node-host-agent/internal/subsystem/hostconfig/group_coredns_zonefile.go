@@ -21,9 +21,15 @@ import (
 // schema {zone, ttl, records:{name:{ip|node}}, node_records}).
 func (c *cyc) renderZoneFile() ([]byte, error) {
 	t, zone := c.t, c.zoneName()
+	if !c.cfgScalar("coredns_zone", zone) {
+		return nil, fmt.Errorf("unsafe coredns zone %q", zone)
+	}
 	ttl := "60"
 	if tv, ok := t.Zone.Get("ttl"); ok && tv != nil {
 		ttl = fmt.Sprint(tv)
+		if !c.cfgScalar("coredns_zone_ttl", ttl) {
+			return nil, fmt.Errorf("unsafe coredns zone ttl %q", ttl)
+		}
 	}
 	var hubs []string
 	for _, k := range t.Nodes.Keys() {
@@ -40,6 +46,9 @@ func (c *cyc) renderZoneFile() ([]byte, error) {
 				// the whole zone — pinZoneRecords guard parity.
 				if nm == "" || t.Markers[nm] == "" {
 					continue
+				}
+				if !c.cfgScalar("coredns_hub_marker", t.Markers[nm]) {
+					return nil, fmt.Errorf("unsafe coredns marker for hub %q", nm)
 				}
 				hubs = append(hubs, nm)
 			}
@@ -61,11 +70,19 @@ func (c *cyc) renderZoneFile() ([]byte, error) {
 	b.WriteString("; service records: interdc_dns_zone.yaml\n")
 	b.WriteString("; (do NOT use '#' — the coredns/miekg zone parser does not accept\n")
 	b.WriteString("; '#' as a comment, only ';' — \"not a TTL\" crashloop 2026-09-16)\n")
+	var zoneErr error
 	c.eachZoneRecord(func(name, ip string) {
+		if !c.cfgScalar("coredns_record_name", name) || !c.cfgScalar("coredns_record_ip", ip) {
+			zoneErr = fmt.Errorf("unsafe coredns zone record %q -> %q", name, ip)
+			return
+		}
 		b.WriteString("\n\n")
 		fmt.Fprintf(&b, "%-30s IN A %s\n", name, ip)
 		b.WriteString("\n")
 	})
+	if zoneErr != nil {
+		return nil, zoneErr
+	}
 	b.WriteString("\n") // {% endfor %}
 	b.WriteString("; node records: <tinc_name>.node.<zone> -> marker\n")
 	if c.zoneNodeRecords() {
@@ -79,6 +96,9 @@ func (c *cyc) renderZoneFile() ([]byte, error) {
 			nm := nodeIPStr(om, "name")
 			if nm == "" || t.Markers[nm] == "" {
 				continue
+			}
+			if !c.cfgScalar("coredns_node_name", nm) || !c.cfgScalar("coredns_node_marker", t.Markers[nm]) {
+				return nil, fmt.Errorf("unsafe coredns node record %q -> %q", nm, t.Markers[nm])
 			}
 			fmt.Fprintf(&b, "\n%-30s IN A %s\n", nm+".node", t.Markers[nm])
 		}

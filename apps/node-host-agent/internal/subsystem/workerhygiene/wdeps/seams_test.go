@@ -44,11 +44,11 @@ func TestCtrMethodsBuildArgv(t *testing.T) {
 		{"RmImage", func() error { return e.D.Cfg.Seams.Ctr.RmImage(ctx, "img:tag") },
 			[]string{"k0s", "ctr", "--namespace", "k8s.io", "images", "rm", "--sync", "--", "img:tag"}},
 		{"RmIngest", func() error { return e.D.Cfg.Seams.Ctr.RmIngest(ctx, "sha256:abc") },
-			[]string{"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "sha256:abc"}},
+			[]string{"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", "sha256:abc"}},
 		{"PruneContent", func() error { return e.D.Cfg.Seams.Ctr.PruneContent(ctx) },
 			[]string{"k0s", "ctr", "-n", "k8s.io", "content", "prune"}},
 		{"RmLease", func() error { return e.D.Cfg.Seams.Ctr.RmLease(ctx, "lease-1") },
-			[]string{"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "lease-1"}},
+			[]string{"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", "lease-1"}},
 	}
 	for _, tc := range cases {
 		if err := tc.run(); err != nil {
@@ -156,9 +156,8 @@ func TestParseCtrLeases(t *testing.T) {
 	if want := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC); !leases[1].Created.Equal(want) {
 		t.Fatalf("bbb created=%v want %v", leases[1].Created, want)
 	}
-	// The +zone suffix is stripped before parsing, so the wall clock
-	// lands as UTC.
-	if want := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC); !leases[2].Created.Equal(want) {
+	// Numeric +/-HHMM timezone offsets are preserved (07:08:09 +0200 == 05:08:09 UTC).
+	if want := time.Date(2026, 5, 6, 5, 8, 9, 0, time.UTC); !leases[2].Created.Equal(want) {
 		t.Fatalf("ccc created=%v want %v", leases[2].Created, want)
 	}
 	// A non-date field between id and stamp is skipped while the

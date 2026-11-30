@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -108,6 +109,12 @@ type Deps struct {
 	// CCMLeaseLoss is 1 while the ccm-lease-loss guard is latched
 	// (k0scontroller embedded CCM leader-lease loss restart loop).
 	CCMLeaseLoss prometheus.Gauge
+}
+
+// KillPIDVerified re-verifies /proc/<pid>/stat comm and starttime
+// immediately before calling KillFn to eliminate PID-reuse TOCTOU.
+func (d *Deps) KillPIDVerified(pid int, sig syscall.Signal, wantComm, wantStartTime string) error {
+	return d.Proc.KillPIDVerified(d.Cfg.KillFn, pid, sig, wantComm, wantStartTime)
 }
 
 // HubConf returns a copy of the Hub knobs safe for the feeder

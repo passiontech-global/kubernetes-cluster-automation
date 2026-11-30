@@ -62,6 +62,9 @@ func LineInFile(content, re, line, insAfter string) string {
 			return content[:end] + line + "\n" + content[end:]
 		}
 	}
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
 	return content + line + "\n"
 }
 

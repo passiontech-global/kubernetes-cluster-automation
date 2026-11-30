@@ -261,4 +261,49 @@ func TestCCMLeaseLossLastStandingFenceAndFailClosed(t *testing.T) {
 			t.Fatalf("aborted cycles = %v, want 1", v)
 		}
 	})
+
+	t.Run("transient_recover_failure_keeps_latch_and_gauge", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Hub.SelfAPI = "10.10.0.11:6443"
+		e.H.Cfg.Hub.PeerAPI = "10.10.0.12:6443"
+		e.H.Cfg.CCMLeaseLoss.Enabled = true
+		e.H.Cfg.CCMLeaseLoss.Mode = cdeps.ModeEnforce
+		e.H.Cfg.CCMLeaseLoss.MaxFailures = 3
+		e.H.Cfg.CCMLeaseLoss.RecoverCycles = 1
+		e.H.Cfg.CCMLeaseLoss.BackendName = "api_local_back"
+		e.H.Cfg.CCMLeaseLoss.Servers = []watchdogconf.APIBackend{
+			{Name: "ctl-01", Addr: "10.10.0.11:6443"},
+			{Name: "ctl-02", Addr: "10.10.0.12:6443"},
+		}
+		hp := &fakeHAProxy{
+			statCSV: "# pxname,svname,status,addr,\n" +
+				"api_local_back,ctl-01,UP,10.10.0.11:6443,\n" +
+				"api_local_back,ctl-02,UP,10.10.0.12:6443,\n" +
+				"api_local_back,BACKEND,UP,,\n",
+		}
+		e.H.Cfg.HAProxyDialFn = hp.dial
+		e.Journal = strings.Join([]string{ccmFailLine(1), ccmFailLine(2), ccmFailLine(3)}, "\n")
+
+		check := apiserver.NewCCMLeaseLoss(e.H.Deps)
+		check.Run(context.Background())
+		if e.H.State.ReadString(cdeps.FileCCMLeaseDrained) != "ctl-01" {
+			t.Fatalf("expected drain marker ctl-01")
+		}
+
+		// Clear journal so recovery is attempted, but fail HAProxy dial transiently.
+		e.Journal = "healthy log line\n"
+		e.H.Cfg.HAProxyDialFn = func(context.Context, string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		}
+		check.Run(context.Background())
+		if !e.H.State.Exists(cdeps.StateCCMLeaseLoss) {
+			t.Fatal("latch cleared while HAProxy backend re-enable failed")
+		}
+		if v := promtest.ToFloat64(e.H.CCMLeaseLoss); v != 1 {
+			t.Fatalf("gauge cleared while backend still drained: got %v, want 1", v)
+		}
+		if e.H.State.ReadString(cdeps.FileCCMLeaseDrained) != "ctl-01" {
+			t.Fatal("drain marker cleared on transient HAProxy error")
+		}
+	})
 }

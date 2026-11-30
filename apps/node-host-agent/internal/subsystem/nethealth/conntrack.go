@@ -157,6 +157,11 @@ const conntrackFlushCooldown = 15 * time.Minute
 // best-effort contract as flushStaleUDPConntrack: runHostCmd seam,
 // a missing conntrack binary logs and moves on.
 func (n *NetHealth) flushStaleUDPConntrackAll(ctx context.Context, check string) {
+	if n.holdEmergencyHeal(ctx) {
+		n.state.SuspectLog(check,
+			"suspect: conntrack udp flush held during cluster maintenance", suspectLogCadence)
+		return
+	}
 	if !n.state.RateTrySpend("last-conntrack-flush", conntrackFlushCooldown) {
 		logger().Debug("conntrack udp flush skipped — cooldown (last-conntrack-flush <" +
 			conntrackFlushCooldown.String() + ")")
@@ -187,7 +192,22 @@ func (n *NetHealth) flushStaleUDPConntrackAll(ctx context.Context, check string)
 // binary or a denied delete logs and moves on, never fails a cycle.
 // check attributes the flush to the calling check (conntrack-guard
 // is only the table-pressure probe).
+func sanitizeConntrackPeerKey(peer string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '.' || r == '-' {
+			return r
+		}
+		return '_'
+	}, peer)
+}
+
 func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, peers ...string) {
+	if n.holdEmergencyHeal(ctx) {
+		n.state.SuspectLog(check,
+			"suspect: conntrack nebula-peer flush held during cluster maintenance", suspectLogCadence)
+		return
+	}
 	port := n.cfg.Watchdog.NebulaPort
 	if port <= 0 {
 		port = 45670
@@ -200,6 +220,9 @@ func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, 
 			continue
 		}
 		seen[p] = true
+		if !n.state.RateTrySpend("last-conntrack-nebula-peer-"+sanitizeConntrackPeerKey(p), conntrackFlushCooldown) {
+			continue
+		}
 		// Both tuple directions must go: `-d <peer>` evicts flows WE
 		// initiated toward the peer; `-s <peer>` evicts peer-initiated
 		// flows (orig src=peer -> our IP:<port>) whose surviving reply

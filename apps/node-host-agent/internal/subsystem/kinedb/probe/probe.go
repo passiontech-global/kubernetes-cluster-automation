@@ -69,6 +69,8 @@ type Probe struct {
 	largeKeysRows []largeKeyRow
 	largeKeysSeen bool
 
+	slotDropStreak map[string]int
+
 	// preparedXactRolledBack is the lifetime count behind
 	// kine_db_orphan_prepared_xacts_rolled_back_total — cumulative
 	// like Metrics.IdleTermTotal (a prometheus Counter resets on

@@ -216,7 +216,7 @@ func (g *Guard) emitGuard(res *Result) {
 	for _, e := range churnTop {
 		p.GaugeLabels("kine_db_top_churn_revisions_5m",
 			"Top-5 resource prefixes by revision count in the last 5-minute window",
-			fmt.Sprintf("resource=%q", e.Resource), float64(e.Revs))
+			`resource="`+promfile.EscapeLabelValue(e.Resource)+`"`, float64(e.Revs))
 		g.d.M.TopChurn.WithLabelValues(e.Resource).Set(float64(e.Revs))
 	}
 	// selfheal-alert-coverage hot-key twin: same window, full Kine keys — the SSA
@@ -227,7 +227,7 @@ func (g *Guard) emitGuard(res *Result) {
 	for _, e := range churnKeys {
 		p.GaugeLabels("kine_db_top_hotkey_revisions_5m",
 			"Top-5 full Kine object keys by revision count in the last 5-minute window (>=50 revs, leases/events excluded)",
-			fmt.Sprintf("key=%q", e.Key), float64(e.Revs))
+			`key="`+promfile.EscapeLabelValue(e.Key)+`"`, float64(e.Revs))
 		g.d.M.TopHotkey.WithLabelValues(e.Key).Set(float64(e.Revs))
 	}
 	// backup-health: physical-backup verifier series — seen-gated like

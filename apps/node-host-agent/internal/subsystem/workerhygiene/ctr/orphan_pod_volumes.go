@@ -102,9 +102,7 @@ func (c *OrphanPodVolsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	tasksOnce := func() (map[string][]wdeps.CtrTask, bool) {
 		if !tasksFetched {
 			tasksFetched = true
-			if e.TasksOnce != nil {
-				tasks, tasksComplete = e.TasksOnce()
-			}
+			tasks, tasksComplete = c.d.CycleTasks(e)
 		}
 		return tasks, tasksComplete
 	}

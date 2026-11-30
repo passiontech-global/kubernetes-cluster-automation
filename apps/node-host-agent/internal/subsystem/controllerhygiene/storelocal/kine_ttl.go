@@ -97,6 +97,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 	// A live in-unit pid clears the never-started latch: whatever
 	// killed the previous pids is no longer winning.
 	c.d.StateExit(cdeps.StateKineDown)
+	kcomm, kstart, _ := c.d.Proc.Identity(kpid)
 	now := c.d.Cfg.Clock.Now()
 	kage, err := c.d.Proc.PIDAgeSeconds(kpid, cdeps.ClkTck)
 	if err != nil {
@@ -238,7 +239,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 				"ACTION: kill kine pid=%d — recovery probe kine-ttl-loop (rewedge=%dx, cadence %ds)",
 				kpid, rew, int(c.d.Cfg.KineTTL.CtlRestart.Seconds())))
 			c.d.State.RateSpend(cdeps.FileRateTTLKill)
-			if err := c.d.Cfg.KillFn(kpid, syscall.SIGTERM); err != nil {
+			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
 			}
@@ -274,7 +275,7 @@ func (c *TTLCheck) Run(ctx context.Context) {
 				"ACTION: kill kine pid=%d — TTL workqueue dead — k0s supervisor respawns",
 				kpid))
 			c.d.State.RateSpend(cdeps.FileRateTTLKill)
-			if err := c.d.Cfg.KillFn(kpid, syscall.SIGTERM); err != nil {
+			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: kill kine pid=%d failed: %v", kpid, err))
 			}

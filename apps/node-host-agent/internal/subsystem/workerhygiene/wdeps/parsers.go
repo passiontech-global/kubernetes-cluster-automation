@@ -59,7 +59,7 @@ func ParseWGAllowedIPs(out string) int {
 // tx bytes, persistent-keepalive. Garbled rows are skipped — a
 // malformed line is never peer evidence (ParseCtrLeases parity).
 func ParseWGDump(out string) []WGDumpPeer {
-	var peers []WGDumpPeer
+	peers := []WGDumpPeer{}
 	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(line, "\t")
 		if len(f) != 8 || f[0] == "" {

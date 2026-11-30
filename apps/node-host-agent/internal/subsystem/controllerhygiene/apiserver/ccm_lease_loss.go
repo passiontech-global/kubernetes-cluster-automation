@@ -138,7 +138,12 @@ func (c *CCMLeaseLossCheck) handleCleanCycle(ctx context.Context, cfg cdeps.CCML
 		return
 	}
 
-	c.maybeRecoverDrain(ctx, cfg)
+	if !c.maybeRecoverDrain(ctx, cfg) {
+		c.cleanCycles = 0
+		c.setGauge(1)
+		c.d.Cycles.WithLabelValues(cdeps.CheckCCMLeaseLoss, "drain_recover_fail").Inc()
+		return
+	}
 	c.cleanCycles = 0
 	c.d.StateExit(cdeps.StateCCMLeaseLoss)
 	c.setGauge(0)
@@ -237,25 +242,26 @@ func (c *CCMLeaseLossCheck) enforceDrain(ctx context.Context, cfg cdeps.CCMLease
 	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "drain").Inc()
 }
 
-func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) {
+func (c *CCMLeaseLossCheck) maybeRecoverDrain(ctx context.Context, cfg cdeps.CCMLeaseLossConfig) bool {
 	target := c.d.State.ReadString(cdeps.FileCCMLeaseDrained)
 	if target == "" {
-		return
+		return true
 	}
 	client := c.haproxyClient(cfg)
 	if err := client.ServerAction(ctx, cfg.BackendName, cfg.CompanionBackends, "enable", target, false); err != nil {
 		if isSocketAbsent(err) {
 			c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
-			return
+			return true
 		}
 		c.d.State.AppendLogWarn(fmt.Sprintf(
 			"suspect: ccm-lease-loss HAProxy re-enable %s/%s failed: %v", cfg.BackendName, target, err))
-		return
+		return false
 	}
 	c.d.State.ClearFile(cdeps.FileCCMLeaseDrained)
 	c.d.State.AppendLog(fmt.Sprintf(
 		"ACTION: ccm-lease-loss re-enabled HAProxy server %s in %s", target, cfg.BackendName))
 	c.d.Actions.WithLabelValues(cdeps.CheckCCMLeaseLoss, "enable").Inc()
+	return true
 }
 
 func (c *CCMLeaseLossCheck) pickLocalServer(cfg cdeps.CCMLeaseLossConfig, rows []haproxy.StatRow) string {

@@ -114,6 +114,7 @@ func restartEnvoyAfterAgentKill(d *wdeps.Deps, e *wdeps.CycleEnv, check, why str
 		return
 	}
 	if killNamedTasks(d, tasks, "cilium-envoy") {
+		d.CiliumEnvoyKilled = true
 		d.State.AppendLog(fmt.Sprintf(
 			"ACTION: killed cilium-envoy container - %s (kubelet will restart -> xDS resync)", why))
 		d.Actions.WithLabelValues(check, "sigkill").Inc()

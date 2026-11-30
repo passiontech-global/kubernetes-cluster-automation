@@ -285,6 +285,7 @@ func startTempEtcdExec(ctx context.Context, bin string,
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
+		_ = os.RemoveAll(d)
 		return nil, err
 	}
 	return &tempEtcdProc{cmd: cmd, log: f}, nil

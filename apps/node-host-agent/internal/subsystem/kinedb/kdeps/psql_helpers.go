@@ -10,6 +10,11 @@ import (
 	"time"
 )
 
+// GuardRateOK checks whether the rate window for name has elapsed.
+func (d *Deps) GuardRateOK(name string, interval time.Duration) bool {
+	return d.State.RateOK(name, interval)
+}
+
 // GuardRateTrySpend ensures GuardStateDir exists before RateTrySpend.
 func (d *Deps) GuardRateTrySpend(name string, interval time.Duration) bool {
 	_ = os.MkdirAll(d.Cfg.GuardStateDir, 0o755)

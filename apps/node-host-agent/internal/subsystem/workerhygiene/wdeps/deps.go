@@ -214,6 +214,11 @@ type Deps struct {
 	// its xDS listener can't hold a stale socket across the agent
 	// restart. Cycle resets it before the checks run.
 	CiliumAgentKilled bool
+	// CiliumEnvoyKilled is set when restartEnvoyAfterAgentKill bounces
+	// cilium-envoy after CiliumEnvoyCheck already ran this cycle, so
+	// CiliumEnvoyCheck resets its xDS baseline and failure streaks on
+	// the next cycle instead of inheriting the dead container's state.
+	CiliumEnvoyKilled bool
 
 	// orphan-hostpath gauge values — shared between OrphanHPCheck
 	// (writes them each cycle) and WriteNodeAgentPromTextfile

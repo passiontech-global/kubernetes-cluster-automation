@@ -745,3 +745,26 @@ func TestHTTPBodyStreamInsecureBudgetAndError(t *testing.T) {
 		t.Fatal("body read error must propagate")
 	}
 }
+
+func TestHTTPBodyStreamInsecureDrainsTruncatedKeepAlive(t *testing.T) {
+	conns := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conns[r.RemoteAddr] = true
+		for i := 0; i < 100; i++ {
+			_, _ = io.WriteString(w, "keep_me 1\n")
+		}
+	}))
+	defer srv.Close()
+
+	c := srv.Client()
+	for range 2 {
+		out, err := HTTPBodyStreamInsecure(context.Background(), srv.URL,
+			5*time.Second, func(ln []byte) bool { return true }, 10, c)
+		if err != nil || out != "keep_me 1" {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+	}
+	if len(conns) != 1 {
+		t.Fatalf("expected HTTP/1.1 connection reuse after truncated body drain, got %d conns", len(conns))
+	}
+}

@@ -100,7 +100,14 @@ func (c *CiliumEnvoyCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		}
 	}
 	// Trigger 1: the agent was SIGKILLed this cycle — envoy may hold
-	// the stale socket, restart it alongside (B1).
+	// the stale socket, restart it alongside (B1). Also reset streaks
+	// if another cilium check bounced envoy inline after us last cycle.
+	if c.d.CiliumEnvoyKilled {
+		c.d.CiliumEnvoyKilled = false
+		c.fails = 0
+		c.xdsFails = 0
+		c.xdsInit = false
+	}
 	if c.d.CiliumAgentKilled {
 		c.killCiliumEnvoy(ctx, tasks, "cilium-agent restarted this cycle")
 		c.d.CycleResult(wdeps.CheckCiliumEnvoy, "ok")

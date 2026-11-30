@@ -204,7 +204,7 @@ func (s *Host) applyDefaults(c *Config) {
 				return errors.New("workerhygiene: no systemd client for loop detach")
 			}
 			_, err := c.Systemd.ExecBounded(ctx, loopDetachBudget,
-				"losetup", "-d", devPath)
+				"losetup", "-d", "--", devPath)
 			return err
 		}
 	}

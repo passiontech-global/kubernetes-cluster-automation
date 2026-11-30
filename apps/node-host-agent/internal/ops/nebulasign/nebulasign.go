@@ -300,17 +300,12 @@ func signAll(ctx context.Context, certBin string, cfg signConfig, jobs []signJob
 			return fmt.Errorf("%s: %w", j.Hostname, err)
 		}
 		dst := filepath.Join(cfg.VarsDir, "nebula-"+j.Name+".crt")
-		// fsx.WriteFile: same-dir staging (the historical fixed
-		// <dst>.tmp shape, kept verbatim), mode forced before the
-		// sync+rename, payload fsync before the rename, staging file
-		// swept on every failure — the tmp+chmod+fsync+rename ladder
-		// this block hand-rolled. No DirSync: the original never
-		// fsynced the dir, and raising that here would be a
-		// durability drift, not a dedup.
+		// fsx.WriteFile: same-dir O_EXCL staging via os.CreateTemp so
+		// concurrent writers or pre-planted symlinks cannot collide.
 		if err := fsx.WriteFile(dst, crt, fsx.Opts{
 			Mode: 0o644,
 			Stage: func(dir string) (*os.File, error) {
-				return os.Create(dst + ".tmp")
+				return os.CreateTemp(dir, ".nebula-*.tmp")
 			},
 		}); err != nil {
 			return fmt.Errorf("%s: %w", j.Hostname, err)

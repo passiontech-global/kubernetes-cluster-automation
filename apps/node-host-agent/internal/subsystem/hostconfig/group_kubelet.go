@@ -44,7 +44,7 @@ var (
 	// closing quote and appended \x20-flags would land OUTSIDE the
 	// value — bare k0s argv with literal backslash-x-2-0 garbage.
 	t7ExtraArgsRe = regexp.MustCompile(`--kubelet-extra-args=("[^"\n]*"|'[^'\n]*'|\S+)`)
-	t7DataDirRe   = regexp.MustCompile(`ExecStart=.*k0s (worker|controller) --data-dir=\S+`)
+	t7DataDirRe   = regexp.MustCompile(`(?m)^[ \t]*ExecStart=.*k0s (worker|controller) --data-dir=\S+`)
 )
 
 // t7AppendExtraArgs appends extra inside the --kubelet-extra-args
@@ -53,23 +53,31 @@ var (
 // ok=false means the value has an UNTERMINATED quote ("abc with no
 // closing ") — appending would merge flags into a string systemd
 // tokenizes differently than intended, so the caller drops the whole
-// rewrite rather than emit a mangled ExecStart.
+// rewrite rather than emit a mangled ExecStart. Comment lines (# / ;)
+// are skipped verbatim.
 func t7AppendExtraArgs(u, extra string) (string, bool) {
 	ok := true
-	out := t7ExtraArgsRe.ReplaceAllStringFunc(u, func(m string) string {
-		v := strings.TrimPrefix(m, "--kubelet-extra-args=")
-		if v != "" && (v[0] == '"' || v[0] == '\'') {
-			if len(v) < 2 || v[len(v)-1] != v[0] {
-				// Quote opened but never closed — leave m untouched
-				// and refuse the rewrite.
-				ok = false
-				return m
-			}
-			return m[:len(m)-1] + extra + m[len(m)-1:]
+	lines := strings.SplitAfter(u, "\n")
+	for idx, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
 		}
-		return m + extra
-	})
-	return out, ok
+		lines[idx] = t7ExtraArgsRe.ReplaceAllStringFunc(ln, func(m string) string {
+			v := strings.TrimPrefix(m, "--kubelet-extra-args=")
+			if v != "" && (v[0] == '"' || v[0] == '\'') {
+				if len(v) < 2 || v[len(v)-1] != v[0] {
+					// Quote opened but never closed — leave m untouched
+					// and refuse the rewrite.
+					ok = false
+					return m
+				}
+				return m[:len(m)-1] + extra + m[len(m)-1:]
+			}
+			return m + extra
+		})
+	}
+	return strings.Join(lines, ""), ok
 }
 
 // maxKubeletCfgBytes caps live kubelet config reads so a hostile or

@@ -90,7 +90,8 @@ const stuckSessionPredicate = "WHERE datname IN ('postgres', 'kine') " +
 	"AND query NOT ILIKE '%VACUUM%' AND query NOT ILIKE '%REINDEX%' " +
 	"AND query NOT ILIKE '%pg_repack%' " +
 	"AND query NOT ILIKE '%repack.%' AND query NOT ILIKE '%ANALYZE%' " +
-	"AND query NOT ILIKE '%DROP INDEX%'))))"
+	"AND query NOT ILIKE '%DROP INDEX%')))) " +
+	"AND pid <> pg_backend_pid()"
 
 func (p *Probe) reapStuckSessions(ctx context.Context, pg, user, pass string,
 	note func(string)) {
@@ -313,15 +314,23 @@ func (p *Probe) checkPGBWedge(ctx context.Context, pg, pgb, user, pass string,
 	// restart` would kill. Saturation/auth wedges skip it: a queue
 	// past WaitMax or a broken auth path wants the full bounce.
 	if starveFire && !saturated && fails < fires {
-		if _, err := p.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{p.d.Cfg.Runtime, "exec",
+		_, err := p.d.ExecEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameProbe), []string{p.d.Cfg.Runtime, "exec",
 			"-e", "PGPASSWORD", pg,
 			"psql", "-h", pgb, "-p", p.d.Cfg.PoolerPort,
-			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT"}, ""); err == nil {
+			"-U", user, "-d", pgbAdminDB, "-Aqc", "RECONNECT"}, "")
+		if err != nil {
+			if u, pw, ok := p.pgbouncerCreds(ctx, pgb, "admin_users"); ok {
+				_, err = p.d.ExecEnv(ctx, []string{"PGPASSWORD=" + pw},
+					[]string{p.d.Cfg.Runtime, "exec", "-e", "PGPASSWORD", pgb,
+						"psql", "-h", "127.0.0.1", "-p", "5432",
+						"-U", u, "-d", pgbAdminDB, "-Aqc", "RECONNECT"}, "")
+			}
+		}
+		if err == nil {
 			p.d.M.Cycles.WithLabelValues("probe", "pgb_reconnect").Inc()
 			return
-		} else {
-			note(fmt.Sprintf("pgb-reconnect-fail: %v — falling back to restart", err))
 		}
+		note(fmt.Sprintf("pgb-reconnect-fail: %v — falling back to restart", err))
 	}
 	if _, err := p.d.Exec(ctx,
 		[]string{p.d.Cfg.Runtime, "restart", pgb}, ""); err != nil {

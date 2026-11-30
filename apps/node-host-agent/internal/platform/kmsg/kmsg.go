@@ -191,7 +191,7 @@ func Drain(r io.Reader, maxBytes int) (data []byte, caughtUp bool, err error) {
 	overruns := 0
 	var out []byte
 	tmp := make([]byte, 32*1024)
-	for len(out) <= maxBytes {
+	for len(out) < maxBytes {
 		n, rerr := readKmsgChunk(r, tmp)
 		if n > 0 {
 			out = append(out, tmp[:n]...)

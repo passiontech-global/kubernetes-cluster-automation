@@ -102,8 +102,12 @@ func (n *Deps) ProbeNebulaOverlay(ctx context.Context,
 	results := map[string]PingResult{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	const maxOverlayPingConcurrency = 16
+	sem := make(chan struct{}, maxOverlayPingConcurrency)
 	for _, t := range targets {
+		sem <- struct{}{}
 		wg.Go(func() {
+			defer func() { <-sem }()
 			ok, rtt := n.Ping(ctx, t, count, wait, false)
 			mu.Lock()
 			results[t] = PingResult{ok, rtt}

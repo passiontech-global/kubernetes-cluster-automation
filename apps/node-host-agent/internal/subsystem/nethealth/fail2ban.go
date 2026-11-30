@@ -65,8 +65,13 @@ func (n *NetHealth) checkFail2ban(ctx context.Context) {
 			suspectLogCadence)
 		n.state.Enter(latchdefs.LatchFail2banDown, "service=inactive")
 		// A stopped jail protects nothing — restart it under the
-		// last-fail2ban-restart budget (30m) instead of only latching.
-		if n.state.RateOK("last-fail2ban-restart", f2bRestartInterval) {
+		// last-fail2ban-restart budget (30m) instead of only latching,
+		// unless cluster maintenance holds emergency healing.
+		if n.holdEmergencyHeal(ctx) {
+			n.state.SuspectLog(latchdefs.LatchFail2banDown,
+				"suspect: fail2ban-down but cluster maintenance in progress — holding restart",
+				suspectLogCadence)
+		} else if n.state.RateOK("last-fail2ban-restart", f2bRestartInterval) {
 			n.state.AppendLog("ACTION: restarting fail2ban.service - unit exists but service inactive")
 			n.state.RateSpend("last-fail2ban-restart")
 			if err := n.cfg.Systemd.Restart(ctx, "fail2ban.service"); err != nil {

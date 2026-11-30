@@ -13,15 +13,25 @@ package ctr
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+)
+
+const (
+	shimWedgeMaxActionsPerCycle = 5
+	shimWedgeCooldown           = 10 * time.Minute
+	shimWedgeCooldownPrefix     = "last-shim-wedge-"
 )
 
 type deadPodMount struct {
@@ -240,7 +250,14 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 
 	held := c.d.HoldLocalAction(ctx)
 	umountResult := map[string]bool{}
+	actions := 0
 	for _, inc := range incidents {
+		if actions >= shimWedgeMaxActionsPerCycle {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: mountinfo-hygiene EBUSY shim-wedge actions capped at %d this cycle",
+				shimWedgeMaxActionsPerCycle))
+			break
+		}
 		if held {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: mountinfo-hygiene EBUSY dead-pod mount %s (uid=%s) pinned by pid=%d held by maintenance",
@@ -254,6 +271,10 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			c.d.Actions.WithLabelValues(wdeps.CheckMountinfo, "ebusy_escalate").Inc()
 			continue
 		}
+		cdKey := shimWedgeCooldownKey(inc.mount, inc.pid)
+		if !c.d.State.RateOK(cdKey, shimWedgeCooldown) {
+			continue
+		}
 		if !inc.isShim || !inc.hostRootVerified {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: mountinfo-hygiene EBUSY dead-pod mount %s (uid=%s) pinned by non-host-root pid=%d — shim kill refused",
@@ -261,6 +282,8 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			if c.d.Cfg.Systemd != nil {
 				if _, attempted := umountResult[inc.mount]; !attempted {
 					umountResult[inc.mount] = c.ebusyLazyUmount(ctx, inc)
+					actions++
+					c.d.State.RateSpend(cdKey)
 				}
 			}
 			continue
@@ -272,6 +295,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 				res = c.ebusyLazyUmount(ctx, inc)
 				umountResult[inc.mount] = res
 				unmounted = res
+				actions++
 			} else {
 				unmounted = res
 			}
@@ -286,6 +310,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 			c.d.State.AppendLog(fmt.Sprintf(
 				"ACTION: mountinfo-hygiene EBUSY kill wedged shim pid=%d mount=%s uid=%s",
 				inc.pid, inc.mount, inc.uid))
+			actions++
 			if kerr := c.d.Cfg.Seams.Host.KillFn(inc.pid, syscall.SIGKILL); kerr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: mountinfo-hygiene EBUSY kill shim pid=%d failed: %v",
@@ -294,9 +319,15 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 				c.d.Actions.WithLabelValues(wdeps.CheckMountinfo, "ebusy_shim_kill").Inc()
 			}
 		}
+		c.d.State.RateSpend(cdKey)
 	}
 
 	return !inconclusive
+}
+
+func shimWedgeCooldownKey(mount string, pid int) string {
+	sum := sha256.Sum256([]byte(mount + "\x00" + strconv.Itoa(pid)))
+	return shimWedgeCooldownPrefix + hex.EncodeToString(sum[:8])
 }
 
 // reverifyShimBeforeKill re-reads /proc/<pid>/stat and host-root proof

@@ -64,7 +64,11 @@ func (n *NetHealth) checkClockSync(ctx context.Context) {
 		return
 	}
 	n.state.Enter(latchdefs.LatchClockUnsync, bad)
-	if n.state.RateOK("last-ntp-restart", ntpRestartInterval) {
+	if n.holdEmergencyHeal(ctx) {
+		n.state.SuspectLog(latchdefs.LatchClockUnsync,
+			"suspect: clock-unsync persists but cluster maintenance in progress — holding ntp restart",
+			suspectLogCadence)
+	} else if n.state.RateOK("last-ntp-restart", ntpRestartInterval) {
 		n.restartNTPDaemon(ctx)
 	} else {
 		n.state.SuspectLog(latchdefs.LatchClockUnsync, "suspect: clock-unsync persists "+

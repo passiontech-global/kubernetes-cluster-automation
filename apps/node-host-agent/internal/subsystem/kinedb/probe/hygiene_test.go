@@ -257,7 +257,12 @@ func TestParseSlotRows(t *testing.T) {
 func TestInactiveSlotDropAndWarn(t *testing.T) {
 	k, fr, dir := fixture(t, hygieneRules)
 	fr.On("pg_replication_slots", "slot-old|16106127360\nslot-warn|7516192768\n")
+	// First observation only confirms — must NOT drop immediately on a transient blip.
 	res := k.Cycle(context.Background())
+	if res.hyg.slotsDropped != 0 {
+		t.Fatalf("expected streak confirmation before dropping slot, got %+v", res.hyg)
+	}
+	res = k.Cycle(context.Background())
 	h := res.hyg
 	if !h.slotSeen || h.slotsDropped != 1 {
 		t.Fatalf("slots=%+v notes=%v", h, res.notes)
@@ -729,6 +734,7 @@ func TestInactiveSlotDropFailure(t *testing.T) {
 	k, fr, _ := fixture(t, hygieneRules)
 	fr.On("pg_replication_slots", "slot-old|16106127360\n")
 	fr.FailOn("pg_drop_replication_slot", errors.New("replication in use"))
+	_ = k.Cycle(context.Background())
 	res := k.Cycle(context.Background())
 	h := res.hyg
 	if h.slotsDropped != 0 || h.slotRetained != 16106127360 {

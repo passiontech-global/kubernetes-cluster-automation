@@ -126,6 +126,9 @@ func (c *cyc) groupAPILBVM() {
 	// tmpfiles.d: recreate the bind-mount source owned by the
 	// container's haproxy uid on every boot (/run is tmpfs — docker
 	// auto-creating it root:root crash-loops the VIP).
+	if !c.cfgScalar("haproxy_sock_dir", sockDir) {
+		return
+	}
 	_, _ = r.writeManaged("/etc/tmpfiles.d/api-lb-guard.conf",
 		[]byte(fmt.Sprintf(`# api-lb-guard: bind-mount source for the haproxy admin socket.
 # owner 99 = uid of the `+"`haproxy`"+` user in the haproxy:*-alpine image.

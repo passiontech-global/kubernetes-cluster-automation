@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -745,5 +746,54 @@ func TestListStaleSendsPartialObjectMetadataAcceptAndPermitsLenientJSON(t *testi
 	}
 	if !strings.Contains(out.String(), "deleted=1 errors=0") {
 		t.Fatalf("unexpected Run output:\n%s", out.String())
+	}
+}
+
+func TestRunUIDPreconditionsAndMultiPageStop(t *testing.T) {
+	var listCalls int
+	var deleteBody string
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet:
+			mu.Lock()
+			listCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{
+				"metadata": map[string]any{"continue": "next-page-token"},
+				"items": []any{
+					map[string]any{"metadata": map[string]any{
+						"namespace": "default", "name": "e1", "uid": "uid-111",
+						"creationTimestamp": "2020-01-01T00:00:00Z"}},
+					map[string]any{"metadata": map[string]any{
+						"namespace": "default", "name": "e2", "uid": "uid-222",
+						"creationTimestamp": "2020-01-01T00:00:00Z"}},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") && r.Method == http.MethodDelete:
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			deleteBody = string(b)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	cutoff, _ := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
+	if err := Run(context.Background(), Config{
+		API: srv.URL, Client: srv.Client(), Workers: 1, MaxDeletes: 1,
+	}, cutoff, &out); err != nil {
+		t.Fatal(err)
+	}
+	if listCalls != 1 {
+		t.Fatalf("listCalls=%d want 1 (early stop at MaxDeletes even with continue token)", listCalls)
+	}
+	if !strings.Contains(deleteBody, `"uid":"uid-111"`) {
+		t.Fatalf("DELETE missing UID precondition body: %s", deleteBody)
 	}
 }

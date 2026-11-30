@@ -523,3 +523,60 @@ func TestBootID(t *testing.T) {
 		t.Fatalf("FS.BootID() = %q", got)
 	}
 }
+
+func TestKillPIDVerifiedAndReadARPTableEmpty(t *testing.T) {
+	root := t.TempDir()
+	// Full 22+-field /proc/<pid>/stat row (field 22 overall = Fields[19] starttime).
+	fields := make([]string, 22)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0] = "S"
+	fields[19] = "998877"
+	statLine := "42 (pause) " + func() string {
+		s := ""
+		for i, f := range fields {
+			if i > 0 {
+				s += " "
+			}
+			s += f
+		}
+		return s
+	}() + "\n"
+	testutil.WriteFile(t, filepath.Join(root, "42", "stat"), statLine)
+
+	fs := New(root)
+	comm, start, ok := fs.Identity(42)
+	if !ok || comm != "pause" || start != "998877" {
+		t.Fatalf("Identity(42) = (%q, %q, %v), want (pause, 998877, true)", comm, start, ok)
+	}
+
+	var killed []int
+	killFn := func(pid int, sig syscall.Signal) error {
+		killed = append(killed, pid)
+		return nil
+	}
+
+	if err := fs.KillPIDVerified(killFn, 42, syscall.SIGKILL, "pause", "111111"); err == nil {
+		t.Fatal("expected KillPIDVerified error on mismatched starttime (PID reuse)")
+	}
+	if err := fs.KillPIDVerified(killFn, 42, syscall.SIGKILL, "coredns", "998877"); err == nil {
+		t.Fatal("expected KillPIDVerified error on mismatched comm")
+	}
+	if len(killed) != 0 {
+		t.Fatalf("unexpected kills on mismatched identity: %v", killed)
+	}
+	if err := fs.KillPIDVerified(killFn, 42, syscall.SIGKILL, "pause", "998877"); err != nil {
+		t.Fatalf("KillPIDVerified matching identity failed: %v", err)
+	}
+	if len(killed) != 1 || killed[0] != 42 {
+		t.Fatalf("killed=%v want [42]", killed)
+	}
+
+	// Empty 0-byte /proc/net/arp returns ok=false (inconclusive).
+	emptyARP := filepath.Join(root, "empty-arp")
+	testutil.WriteFile(t, emptyARP, "")
+	if entries, ok := ReadARPTable(emptyARP); ok || entries != nil {
+		t.Fatalf("ReadARPTable(0-byte) = (%v, %v), want (nil, false)", entries, ok)
+	}
+}

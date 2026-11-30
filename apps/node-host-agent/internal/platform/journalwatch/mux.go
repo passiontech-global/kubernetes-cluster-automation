@@ -258,8 +258,11 @@ func (m *Multiplexer) Requeue(id string, entries []Entry) error {
 		n := len(sub.pending) - sub.cap
 		// The requeued entries are the OLDEST journal positions —
 		// dropping the prefix keeps the same oldest-first policy as
-		// fetch overflow.
-		sub.pending = sub.pending[n:]
+		// fetch overflow. Copy+clear so the dropped prefix does not
+		// pin backing-array memory.
+		copy(sub.pending, sub.pending[n:])
+		clear(sub.pending[sub.cap:])
+		sub.pending = sub.pending[:sub.cap]
 		sub.dropped += n
 	}
 	return nil
