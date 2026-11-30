@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -59,7 +61,13 @@ const (
 	eventChurnEventCooldown        = time.Hour
 	eventChurnEventReason          = "APIServerEventChurn"
 
-	eventChurnWriteQuery = `topk(5, sum by (resource, client) (rate(apiserver_request_total{verb=~"PUT|PATCH"}[5m])))`
+	// Exclude resource="leases": kube-apiserver does not emit a `client`
+	// label on apiserver_request_total, so sum by (resource, client)
+	// aggregates every leader-election and node-lease holder across all
+	// namespaces into one ("leases", "-") bucket and false-triggers on
+	// normal fleet heartbeats. Per-lease flapping is guarded separately
+	// by controller-lease-guard.
+	eventChurnWriteQuery = `topk(5, sum by (resource, client) (rate(apiserver_request_total{verb=~"PUT|PATCH",resource!="leases"}[5m])))`
 )
 
 var (
@@ -87,15 +95,21 @@ func init() {
 	)
 }
 
+type eventCountSample struct {
+	at    time.Time
+	count int
+}
+
 type apiserverEventChurnGuardCheck struct {
 	*probefw.Deps
 
 	gcEnabled      bool
 	totalThreshold int
 
-	flooderEmitted state.GaugeLedger[string]
-	writeEmitted   state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
+	flooderEmitted    state.GaugeLedger[string]
+	writeEmitted      state.GaugeLedger[string]
+	eventCooldown     state.CooldownSet
+	eventCountHistory map[types.UID][]eventCountSample
 }
 
 // NewAPIServerEventChurnGuard constructs the apiserver-event-churn-guard check,
@@ -182,6 +196,7 @@ func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(log logr.Logger, e
 	threshold int, now time.Time, flooderRep, rep *probefw.SweepReport) {
 
 	groupsMap := map[string]*eventFlooderGroup{}
+	nextHistory := make(map[types.UID][]eventCountSample, len(events))
 	for i := range events {
 		e := &events[i]
 		inv := formatEventInvolvedObject(e.InvolvedObject)
@@ -200,14 +215,9 @@ func (p *apiserverEventChurnGuardCheck) evaluateEventFlooders(log logr.Logger, e
 			groupsMap[key] = g
 		}
 		g.objCount++
-		hits := int(e.Count)
-		if hits < 1 {
-			hits = 1
-		}
-		if d := now.Sub(kube.EventTime(e)); d >= 0 && d <= eventChurnRecentWindow {
-			g.recentHits += hits
-		}
+		g.recentHits += p.recentEventHits(e, now, nextHistory)
 	}
+	p.eventCountHistory = nextHistory
 
 	groups := make([]*eventFlooderGroup, 0, len(groupsMap))
 	for _, g := range groupsMap {
@@ -437,4 +447,93 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	}
 	p.eventCooldown.Stamp(ck, now)
 	log.Info("EVENT: APIServerEventChurn", "detail", msg)
+}
+
+func eventTotalHits(e *corev1.Event) int {
+	if e.Count > 0 {
+		return int(e.Count)
+	}
+	if e.Series != nil && e.Series.Count > 0 {
+		return int(e.Series.Count)
+	}
+	return 1
+}
+
+func eventFirstTime(e *corev1.Event) time.Time {
+	if !e.FirstTimestamp.IsZero() {
+		return e.FirstTimestamp.Time
+	}
+	return e.CreationTimestamp.Time
+}
+
+// recentEventHits estimates how many occurrences of e fell inside
+// [now-eventChurnRecentWindow, now]. Long-lived recurring Events accumulate
+// e.Count over days (e.g. a periodic 3m check reaching Count=1223 over 62h);
+// counting lifetime e.Count as 30m hits causes chronic false positives, while
+// per-UID sample delta tracking still catches sudden bursts on old Events.
+func (p *apiserverEventChurnGuardCheck) recentEventHits(e *corev1.Event, now time.Time,
+	nextHistory map[types.UID][]eventCountSample) int {
+
+	last := kube.EventTime(e)
+	if d := now.Sub(last); d < 0 || d > eventChurnRecentWindow {
+		return 0
+	}
+	hits := eventTotalHits(e)
+	first := eventFirstTime(e)
+	winStart := now.Add(-eventChurnRecentWindow)
+
+	// When the Event's whole span fits inside the 30m window (or has no
+	// earlier start timestamp), all hits happened recently.
+	if first.IsZero() || !first.Before(winStart) || !last.After(first) {
+		return hits
+	}
+
+	var kept []eventCountSample
+	if e.UID != "" {
+		for _, s := range p.eventCountHistory[e.UID] {
+			if d := now.Sub(s.at); d > 0 && d <= eventChurnRecentWindow && s.count <= hits {
+				kept = append(kept, s)
+			}
+		}
+		if len(kept) > 0 {
+			nextHistory[e.UID] = append(slices.Clone(kept), eventCountSample{at: now, count: hits})
+		} else {
+			nextHistory[e.UID] = []eventCountSample{{at: now, count: hits}}
+		}
+	}
+
+	if len(kept) > 0 {
+		oldest := kept[0]
+		recent := hits - oldest.count
+		if oldest.at.After(winStart) && oldest.at.After(first) {
+			preSpan := oldest.at.Sub(first)
+			tail := oldest.at.Sub(winStart)
+			recent += int(math.Ceil(float64(oldest.count) * float64(tail) / float64(preSpan)))
+		}
+		if recent < 0 {
+			return 0
+		}
+		if recent > hits {
+			return hits
+		}
+		return recent
+	}
+
+	span := last.Sub(first)
+	overlapEnd := last
+	if now.Before(overlapEnd) {
+		overlapEnd = now
+	}
+	overlap := overlapEnd.Sub(winStart)
+	if overlap <= 0 {
+		return 1
+	}
+	est := int(math.Ceil(float64(hits) * float64(overlap) / float64(span)))
+	if est < 1 {
+		return 1
+	}
+	if est > hits {
+		return hits
+	}
+	return est
 }

@@ -58,6 +58,25 @@ func (r *deschedulerStormGate) nodeStormSignals(ctx context.Context,
 		return nil, errors.New("empty node list (API flap) — refusing to compute a verdict")
 	}
 
+	workers, nebulaIsolated := 0, 0
+	for i := range nodes {
+		n := &nodes[i]
+		if kube.IsControlPlane(n) {
+			continue
+		}
+		workers++
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NebulaIsolated)); c != nil &&
+			c.Status == corev1.ConditionTrue &&
+			kube.CondHeartbeatLive(c, stormCondHeartbeatMaxAge, now) {
+			nebulaIsolated++
+		}
+	}
+	// Match node-hang-precordon / partition-pod-evictor: when >=2 and >=50%
+	// of workers report NebulaIsolated simultaneously, it is a mesh-wide
+	// lighthouse outage rather than a single-node partition, so do not pin
+	// the descheduler at 0/0.
+	meshWideNebulaIsolated := nebulaIsolated >= 2 && nebulaIsolated*2 >= workers
+
 	ev := &stormEvidence{}
 	for i := range nodes {
 		n := &nodes[i]
@@ -85,6 +104,9 @@ func (r *deschedulerStormGate) nodeStormSignals(ctx context.Context,
 			// keep gating on status alone.
 			if nodecond.AgentHeartbeatManaged(string(c.Type)) &&
 				!kube.CondHeartbeatLive(&c, stormCondHeartbeatMaxAge, now) {
+				continue
+			}
+			if string(c.Type) == nodecond.NebulaIsolated && meshWideNebulaIsolated {
 				continue
 			}
 			ev.bad = append(ev.bad, n.Name+" "+string(c.Type))

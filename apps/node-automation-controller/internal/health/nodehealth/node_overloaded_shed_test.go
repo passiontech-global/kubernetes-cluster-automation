@@ -19,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -501,6 +502,58 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted PVC-backed StatefulSet pod: %v", *evicted)
+		}
+	})
+
+	t.Run("skips shedding when receiver worker carries remediation or Cilium taints", func(t *testing.T) {
+		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-ov")
+
+		dep, rs, podOv := makeDeployChain("apps", "web", 2, "w-ov", "web-1")
+		_, _, podOk := makeDeployChain("apps", "web", 2, "w-tainted", "web-2")
+
+		taintedReceiver := probetest.ReadyWorkerNode("w-tainted", "", 0, false)
+		taintedReceiver.Spec.Taints = []corev1.Taint{{
+			Key:    kube.TaintCiliumAgentNotReady,
+			Effect: corev1.TaintEffectNoSchedule,
+		}}
+
+		cs := fake.NewSimpleClientset(
+			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
+			taintedReceiver,
+			dep, rs, podOv, podOk,
+		)
+		evicted := captureEvictions(cs)
+		p := testProberDyn(cs, probetest.OpDyn())
+		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+
+		if len(*evicted) != 0 {
+			t.Fatalf("evicted despite receiver worker carrying Cilium not-ready taint: %v", *evicted)
+		}
+	})
+
+	t.Run("skips pods with generic Ephemeral volume claims", func(t *testing.T) {
+		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-ov")
+
+		dep, rs, podEph := makeDeployChain("apps", "eph-app", 2, "w-ov", "eph-app-1")
+		podEph.Spec.Volumes = []corev1.Volume{{
+			Name: "scratch-pvc",
+			VolumeSource: corev1.VolumeSource{
+				Ephemeral: &corev1.EphemeralVolumeSource{},
+			},
+		}}
+		_, _, podOther := makeDeployChain("apps", "eph-app", 2, "w-ok", "eph-app-2")
+
+		cs := fake.NewSimpleClientset(
+			probetest.ReadyWorkerNode("w-ov", nodecond.NodeOverloaded, 20*time.Minute, false),
+			probetest.ReadyWorkerNode("w-ok", "", 0, false),
+			dep, rs, podEph, podOther,
+		)
+		evicted := captureEvictions(cs)
+		p := testProberDyn(cs, probetest.OpDyn())
+		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+
+		if len(*evicted) != 0 {
+			t.Fatalf("evicted pod with generic Ephemeral volume: %v", *evicted)
 		}
 	})
 }

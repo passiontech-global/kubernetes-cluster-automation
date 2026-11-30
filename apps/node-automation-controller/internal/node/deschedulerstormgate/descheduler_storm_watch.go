@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
 
@@ -25,11 +26,12 @@ var nodeSweepRequests = shared.SweepRequests("descheduler-storm-gate-sweep")
 
 // stormSignalChanges is the Node watch predicate — fire only when the
 // fields the verdict reads actually changed (bash jqFilter
-// equivalent: {conds: type=status, taints: keys}). Comparing raw
+// equivalent: {conds: type=status, taints: keys, precordoned-by}). Comparing raw
 // Status.Conditions would fire on every kubelet heartbeat —
 // lastHeartbeatTime/Reason/Message churn constantly.
 var stormSignalChanges = shared.NodeUpdatePredicate(true, func(oldN, newN *corev1.Node) bool {
 	return oldN.Spec.Unschedulable != newN.Spec.Unschedulable ||
+		oldN.Annotations[kube.AnnoPreCordonedBy] != newN.Annotations[kube.AnnoPreCordonedBy] ||
 		!maps.Equal(condStatusMap(oldN), condStatusMap(newN)) ||
 		!slices.Equal(taintKeys(oldN), taintKeys(newN))
 })

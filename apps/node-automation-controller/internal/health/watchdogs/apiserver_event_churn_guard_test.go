@@ -94,6 +94,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		}
 		if *lastQ != eventChurnWriteQuery ||
 			!strings.Contains(*lastQ, `verb=~"PUT|PATCH"`) ||
+			!strings.Contains(*lastQ, `resource!="leases"`) ||
 			!strings.Contains(*lastQ, `sum by (resource, client)`) {
 			t.Fatalf("unexpected PromQL query: %q", *lastQ)
 		}
@@ -293,6 +294,63 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		}
 		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Node", "NodeNotReady")); got != 0 {
 			t.Fatalf("stale Node gauge = %v, want 0", got)
+		}
+	})
+
+	t.Run("prorates long-lived recurring events and tracks intra-window burst deltas", func(t *testing.T) {
+		eventChurnFlooderGauge.Reset()
+		eventChurnWriteChurnGauge.Reset()
+
+		// Simulate a 62h-old single Event with Count=1223 firing every ~3m:
+		// lifetime count exceeds 1000, but 30m rate is ~10 — must NOT trip flooder.
+		longLived := makeCoreEvent("kube-system", "vmi3507437.long",
+			corev1.EventTypeWarning, "FailedNetworkChecks", "Node", "", "vmi3507437",
+			base.Add(-time.Minute), 1223)
+		longLived.FirstTimestamp = metav1.NewTime(base.Add(-62 * time.Hour))
+		longLived.CreationTimestamp = metav1.NewTime(base.Add(-62 * time.Hour))
+
+		cs := fake.NewSimpleClientset(longLived)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+
+		res1 := chk.Run(probetest.SweepCtx(ctx, d))
+		if !res1.Pass {
+			t.Fatalf("long-lived 62h event at ~10 hits/30m must not trigger flooder: %+v", res1)
+		}
+
+		// Sweep 2 at +5m with +1100 sudden burst on the same long-lived Event MUST trigger via delta tracking.
+		burst := longLived.DeepCopy()
+		burst.Count = 2323
+		burst.LastTimestamp = metav1.NewTime(base.Add(4 * time.Minute))
+		if _, err := cs.CoreV1().Events("kube-system").Update(ctx, burst, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("update burst event: %v", err)
+		}
+		probetest.FreezeNow(d, base.Add(5*time.Minute))
+		res2 := chk.Run(probetest.SweepCtx(ctx, d))
+		if res2.Pass {
+			t.Fatal("expected FAIL when long-lived event bursts +1100 within 5m")
+		}
+		if !strings.Contains(res2.Why, "FailedNetworkChecks") {
+			t.Fatalf("unexpected burst finding: %q", res2.Why)
+		}
+
+		// Fresh event (<30m old) with Count=1200 MUST still trigger on first sweep.
+		freshBurst := makeCoreEvent("apps", "fresh-burst",
+			corev1.EventTypeWarning, "BackOff", "Pod", "apps", "crasher",
+			base.Add(9*time.Minute), 1200)
+		freshBurst.FirstTimestamp = metav1.NewTime(base.Add(2 * time.Minute))
+		freshBurst.CreationTimestamp = metav1.NewTime(base.Add(2 * time.Minute))
+		cs3 := fake.NewSimpleClientset(freshBurst)
+		d3 := probetest.NewDeps(cs3, probetest.OpDyn())
+		probetest.FreezeNow(d3, base.Add(10*time.Minute))
+		chk3 := NewAPIServerEventChurnGuard(d3).(*apiserverEventChurnGuardCheck)
+		res3 := chk3.Run(probetest.SweepCtx(ctx, d3))
+		if res3.Pass {
+			t.Fatal("expected FAIL on fresh 1200-hit burst within 30m")
+		}
+		if !strings.Contains(res3.Why, "recent=1200") {
+			t.Fatalf("expected full recent=1200 on fresh burst, got %q", res3.Why)
 		}
 	})
 }

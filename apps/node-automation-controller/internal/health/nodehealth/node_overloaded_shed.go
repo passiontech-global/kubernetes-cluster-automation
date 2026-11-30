@@ -97,14 +97,19 @@ func nodeTaintKeys(n *corev1.Node) []string {
 }
 
 // hasHealthyReceiverWorker reports whether at least one worker other than
-// excludeName is Ready, schedulable (uncordoned), and not NodeOverloaded.
+// excludeName is Ready, schedulable (uncordoned), untainted (no remediation,
+// out-of-service, or Cilium-not-ready taints), and not NodeOverloaded.
 func hasHealthyReceiverWorker(nodes []corev1.Node, excludeName string) bool {
 	for i := range nodes {
 		w := &nodes[i]
 		if w.Name == excludeName || kube.IsControlPlane(w) {
 			continue
 		}
-		if nodeIsReady(w) && !w.Spec.Unschedulable && !nodeIsOverloaded(w) {
+		if nodeIsReady(w) &&
+			!w.Spec.Unschedulable &&
+			!nodeIsOverloaded(w) &&
+			!kube.HasRemediationOrOutOfServiceTaint(w) &&
+			!kube.HasTaint(w.Spec.Taints, kube.TaintCiliumAgentNotReady) {
 			return true
 		}
 	}
@@ -497,7 +502,7 @@ func podEligibleForOverloadShed(
 		return false
 	}
 	for _, vol := range pod.Spec.Volumes {
-		if vol.PersistentVolumeClaim != nil {
+		if vol.PersistentVolumeClaim != nil || vol.Ephemeral != nil {
 			return false
 		}
 	}

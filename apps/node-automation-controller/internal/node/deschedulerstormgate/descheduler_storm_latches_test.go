@@ -8,8 +8,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -107,5 +109,47 @@ func TestStormGateZombieHeartbeatDoesNotGate(t *testing.T) {
 	}
 	if got := getDeschedulerReplicas(t, cs); got != 0 {
 		t.Fatalf("fresh-heartbeat storm latch did not gate, replicas=%d", got)
+	}
+}
+
+func TestStormGateMeshWideNebulaIsolatedDoesNotGate(t *testing.T) {
+	// 2/2 workers carrying live NebulaIsolated=True (mesh-wide lighthouse
+	// outage) must NOT hold the descheduler at 0/0.
+	w1 := withStormCond(testutil.Node("w1", corev1.ConditionTrue, nil), corev1.NodeConditionType(nodecond.NebulaIsolated))
+	w2 := withStormCond(testutil.Node("w2", corev1.ConditionTrue, nil), corev1.NodeConditionType(nodecond.NebulaIsolated))
+	cs := fake.NewSimpleClientset(w1, w2, deschedulerDeploy(0, nil))
+	r := &deschedulerStormGate{cs: cs, dyn: stormGateDynFake()}
+	if _, err := r.Reconcile(ctx, reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getDeschedulerReplicas(t, cs); got != 1 {
+		t.Fatalf("mesh-wide 2/2 NebulaIsolated held descheduler at %d, want 1", got)
+	}
+
+	// 1/3 workers carrying live NebulaIsolated=True IS a single-node partition
+	// and MUST still gate the descheduler.
+	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
+	csSingle := fake.NewSimpleClientset(
+		withStormCond(testutil.Node("w1", corev1.ConditionTrue, nil), corev1.NodeConditionType(nodecond.NebulaIsolated)),
+		testutil.Node("w2", corev1.ConditionTrue, nil),
+		w3,
+		deschedulerDeploy(1, nil),
+	)
+	rSingle := &deschedulerStormGate{cs: csSingle, dyn: stormGateDynFake()}
+	if _, err := rSingle.Reconcile(ctx, reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getDeschedulerReplicas(t, csSingle); got != 0 {
+		t.Fatalf("single-worker 1/3 NebulaIsolated did not gate descheduler, replicas=%d", got)
+	}
+}
+
+func TestStormSignalChangesWatchesPreCordonedBy(t *testing.T) {
+	oldN := testutil.Node("w1", corev1.ConditionTrue, nil)
+	oldN.Spec.Unschedulable = true
+	newN := oldN.DeepCopy()
+	newN.Annotations = map[string]string{kube.AnnoPreCordonedBy: "node-hang-precordon"}
+	if !stormSignalChanges.Update(event.UpdateEvent{ObjectOld: oldN, ObjectNew: newN}) {
+		t.Fatal("expected stormSignalChanges to trigger when precordoned-by annotation changes")
 	}
 }
