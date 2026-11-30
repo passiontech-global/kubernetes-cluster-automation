@@ -133,6 +133,10 @@ const (
 
 	// Wave-8 self-healing additions.
 	CondCSIStaleGlobalMount = "CSIStaleGlobalMount" // stale CSI globalmount without live pods/ctr tasks (csi-stale-globalmount latch)
+
+	// Wave-9 self-healing additions.
+	CPUThermalThrottled  = "CPUThermalThrottled"  // sustained CPU thermal throttling or frequency pinning (cpu-thermal-throttled latch)
+	NetstackDropPressure = "NetstackDropPressure" // sustained netstat ListenDrops/ListenOverflows/TCPSynRetrans surge (netstack-drop-pressure latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -188,7 +192,7 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 71
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 73
 // latch-backed conditions plus ReadonlyFilesystem (the NPD mount
 // monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
@@ -248,6 +252,8 @@ var HeartbeatSweptNames = []string{
 	CgroupMemoryHighThrottle,
 	// Wave-8 self-healing additions.
 	CondCSIStaleGlobalMount,
+	// Wave-9 self-healing additions.
+	CPUThermalThrottled, NetstackDropPressure,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -422,6 +428,11 @@ var StormGateNames = []string{
 	// descheduler storms while a stale CSI globalmount / CSI node-plugin
 	// wedge is active on the node.
 	CondCSIStaleGlobalMount,
+	// Wave-9 self-healing additions: CPUThermalThrottled (soft
+	// PreferNoSchedule taint sync) and NetstackDropPressure (sustained
+	// netstat ListenDrops/ListenOverflows/TCPSynRetrans surge) gate
+	// descheduler storms without triggering HangPreCordonNames.
+	CPUThermalThrottled, NetstackDropPressure,
 }
 
 // PartitionNames are the network-partition conditions the
