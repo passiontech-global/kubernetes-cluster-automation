@@ -154,7 +154,7 @@ func run(sigCtx context.Context, args []string) error {
 		return nil
 	}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	ctrl.SetLogger(wrapShutdownLeaderLogger(zap.New(zap.UseFlagOptions(&opts)), sigCtx))
 	log := ctrl.Log.WithName("main")
 
 	if pprofAddr != "" {

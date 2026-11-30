@@ -7,8 +7,10 @@
 //  2. ClusterRoleBindings / RoleBindings granting non-allowlisted roles to
 //     system:anonymous or system:unauthenticated (respecting built-in safe
 //     defaults + NODE_AUTOMATION_ADMISSION_SEC_ALLOW_ANON_ROLES).
-//  3. Non-terminal Pods outside system namespaces (kube-system, kube-public,
-//     kube-node-lease, k0s-system) using system-cluster-critical or
+//  3. Non-terminal Pods outside system namespaces (Kubernetes core
+//     namespaces, flux-system, or namespaces labeled
+//     platform.passiontech.dev/tier=system — matching
+//     vap-priority-class-guard.yaml) using system-cluster-critical or
 //     system-node-critical PriorityClass without opt-out annotation
 //     passiontech.dev/allow-system-priority-class: "true".
 //
@@ -42,12 +44,14 @@ const (
 	// CheckNameAdmissionSecurityGuard is the registry check name for #3/#69.
 	CheckNameAdmissionSecurityGuard = "admission-security-guard"
 
-	admissionSecEventReason      = "AdmissionSecurityExposure"
-	admissionSecEventCooldown    = 6 * time.Hour
-	admissionSecCRDPageSize      = 25
-	admissionSecAnnoAllowSysPrio = "passiontech.dev/allow-system-priority-class"
-	admissionSecSysClusterCrit   = "system-cluster-critical"
-	admissionSecSysNodeCrit      = "system-node-critical"
+	admissionSecEventReason       = "AdmissionSecurityExposure"
+	admissionSecEventCooldown     = 6 * time.Hour
+	admissionSecCRDPageSize       = 25
+	admissionSecAnnoAllowSysPrio  = "passiontech.dev/allow-system-priority-class"
+	admissionSecLabelPlatformTier = "platform.passiontech.dev/tier"
+	admissionSecTierSystem        = "system"
+	admissionSecSysClusterCrit    = "system-cluster-critical"
+	admissionSecSysNodeCrit       = "system-node-critical"
 )
 
 var (
@@ -262,6 +266,7 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 		return
 	}
 
+	var systemTierNS map[string]bool
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil ||
@@ -269,7 +274,7 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 			pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if probefw.IsCoreSystemNamespace(pod.Namespace) {
+		if isSystemPriorityClassExemptNamespace(pod.Namespace) {
 			continue
 		}
 		if pod.Annotations["kubernetes.io/config.mirror"] != "" {
@@ -280,6 +285,27 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(pod.Annotations[admissionSecAnnoAllowSysPrio]), "true") {
+			continue
+		}
+		if systemTierNS == nil {
+			nss, nsErr := c.AllNamespaces(ctx)
+			if nsErr != nil {
+				if apierrors.IsForbidden(nsErr) || kube.IsCRDAbsent(nsErr) {
+					log.V(1).Info("Namespace list skipped for PriorityClass audit", "error", nsErr)
+				} else {
+					summaryRep.InfraErr(fmt.Errorf("list namespaces for priorityclass audit: %w", nsErr))
+				}
+				priorityRep.CarryLedgerTo(&c.priorityEmitted, "namespace list skipped", summaryRep, nil)
+				return
+			}
+			systemTierNS = make(map[string]bool, len(nss))
+			for j := range nss {
+				if nss[j].Labels[admissionSecLabelPlatformTier] == admissionSecTierSystem {
+					systemTierNS[nss[j].Name] = true
+				}
+			}
+		}
+		if systemTierNS[pod.Namespace] {
 			continue
 		}
 
@@ -300,4 +326,8 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 			fmt.Sprintf("non-system Pod %s uses privileged PriorityClass %q without %s=true opt-out",
 				podKey, pc, admissionSecAnnoAllowSysPrio))
 	}
+}
+
+func isSystemPriorityClassExemptNamespace(ns string) bool {
+	return probefw.IsCoreSystemNamespace(ns) || ns == "flux-system"
 }

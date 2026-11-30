@@ -587,6 +587,47 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 		Spec:       corev1.PodSpec{PriorityClassName: "system-node-critical"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	}
+	sysFlux := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "source-controller"},
+		Spec:       corev1.PodSpec{PriorityClassName: "system-cluster-critical"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	// Namespaces carrying platform.passiontech.dev/tier=system (matching
+	// vap-priority-class-guard.yaml) -> allowed.
+	nsNodeOps := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-ops",
+			Labels: map[string]string{admissionSecLabelPlatformTier: admissionSecTierSystem},
+		},
+	}
+	nsOperators := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "operators",
+			Labels: map[string]string{admissionSecLabelPlatformTier: admissionSecTierSystem},
+		},
+	}
+	nsApp := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "app-ns",
+			Labels: map[string]string{admissionSecLabelPlatformTier: "tenant"},
+		},
+	}
+	nsProd := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{admissionSecLabelPlatformTier: "platform"},
+		},
+	}
+	sysNodeOps := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "node-ops", Name: "node-automation-controller"},
+		Spec:       corev1.PodSpec{PriorityClassName: "system-cluster-critical"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	sysOperators := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "operators", Name: "self-node-remediation"},
+		Spec:       corev1.PodSpec{PriorityClassName: "system-node-critical"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
 	// Terminal Pod -> skipped.
 	terminalPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "app-ns", Name: "done-job-pod"},
@@ -610,7 +651,12 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
-	cs := fake.NewSimpleClientset(badClusterCrit, badNodeCrit, optedOut, sysKube, sysK0s, terminalPod, normalPod, mirrorPod)
+	cs := fake.NewSimpleClientset(
+		nsNodeOps, nsOperators, nsApp, nsProd,
+		badClusterCrit, badNodeCrit, optedOut,
+		sysKube, sysK0s, sysFlux, sysNodeOps, sysOperators,
+		terminalPod, normalPod, mirrorPod,
+	)
 	p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
 	chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
 
@@ -637,6 +683,17 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 	}); m != nil {
 		t.Fatalf("system namespace pod should not be flagged: %v", m)
 	}
+	for _, allowed := range [][3]string{
+		{"flux-system", "source-controller", "system-cluster-critical"},
+		{"node-ops", "node-automation-controller", "system-cluster-critical"},
+		{"operators", "self-node-remediation", "system-node-critical"},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_system_priorityclass_abuse", map[string]string{
+			"namespace": allowed[0], "pod": allowed[1], "priority_class": allowed[2],
+		}); m != nil {
+			t.Fatalf("exempt system/tier=system pod %s/%s should not be flagged: %v", allowed[0], allowed[1], m)
+		}
+	}
 	assertValidRFC1123EventNames(t, cs, "app-ns")
 	assertValidRFC1123EventNames(t, cs, "prod")
 
@@ -652,4 +709,50 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 	}); m != nil {
 		t.Fatalf("stale priorityclass gauge not pruned: %v", m)
 	}
+}
+
+func TestAdmissionSecurityGuardPriorityClassNamespaceListErrors(t *testing.T) {
+	sysCandidate := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "node-ops", Name: "node-automation-controller"},
+		Spec:       corev1.PodSpec{PriorityClassName: "system-cluster-critical"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	t.Run("403 forbidden namespace list skips gracefully without false-flagging", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(sysCandidate)
+		cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("forbidden"))
+		})
+		p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
+		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected PASS with no Infra error on 403 namespace list, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_system_priorityclass_abuse", map[string]string{
+			"namespace": "node-ops", "pod": "node-automation-controller", "priority_class": "system-cluster-critical",
+		}); m != nil {
+			t.Fatalf("must not false-flag pod when namespace list is forbidden: %v", m)
+		}
+	})
+
+	t.Run("transient namespace list error returns Infra and does not false-flag", func(t *testing.T) {
+		cs := fake.NewSimpleClientset(sysCandidate)
+		cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
+		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		if res.Infra == nil {
+			t.Fatalf("expected Infra error on transient namespace list failure, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_system_priorityclass_abuse", map[string]string{
+			"namespace": "node-ops", "pod": "node-automation-controller", "priority_class": "system-cluster-critical",
+		}); m != nil {
+			t.Fatalf("must not false-flag pod when namespace list fails: %v", m)
+		}
+	})
 }

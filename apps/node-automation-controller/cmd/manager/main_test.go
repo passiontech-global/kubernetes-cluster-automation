@@ -796,3 +796,54 @@ func TestBuildCacheOptionsPodInformer(t *testing.T) {
 		}
 	})
 }
+
+type recordedLogSink struct {
+	mu    sync.Mutex
+	infos []string
+	errs  []string
+	name  string
+}
+
+func (r *recordedLogSink) Init(logr.RuntimeInfo) {}
+func (r *recordedLogSink) Enabled(int) bool      { return true }
+func (r *recordedLogSink) Info(_ int, msg string, _ ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.infos = append(r.infos, r.name+":"+msg)
+}
+func (r *recordedLogSink) Error(err error, msg string, _ ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs = append(r.errs, fmt.Sprintf("%s:%s:%v", r.name, msg, err))
+}
+func (r *recordedLogSink) WithValues(...any) logr.LogSink { return r }
+func (r *recordedLogSink) WithName(name string) logr.LogSink {
+	return &recordedLogSink{name: name}
+}
+
+func TestShutdownLeaderLogger(t *testing.T) {
+	baseSink := &recordedLogSink{}
+	sigCtx, cancel := context.WithCancel(t.Context())
+	logger := wrapShutdownLeaderLogger(logr.New(baseSink), sigCtx)
+
+	// Before signal cancellation: leader election lost must stay Error.
+	logger.Error(errors.New("leader election lost"), "error received after stop sequence was engaged")
+	if len(baseSink.errs) != 1 || len(baseSink.infos) != 0 {
+		t.Fatalf("pre-cancel: errs=%v infos=%v, want 1 err and 0 infos", baseSink.errs, baseSink.infos)
+	}
+
+	// After signal cancellation: benign post-stop leader election lost downgrades to Info.
+	cancel()
+	logger.Error(errors.New("leader election lost"), "error received after stop sequence was engaged")
+	if len(baseSink.errs) != 1 || len(baseSink.infos) != 1 {
+		t.Fatalf("post-cancel benign: errs=%v infos=%v, want 1 err and 1 info", baseSink.errs, baseSink.infos)
+	}
+
+	// Other errors during shutdown must remain Error, even on child loggers.
+	child := logger.WithName("mgr").WithValues("k", "v")
+	child.Error(errors.New("apiserver down"), "error received after stop sequence was engaged")
+	childSink := child.GetSink().(*shutdownLeaderLogSink).inner.(*recordedLogSink)
+	if len(childSink.errs) != 1 {
+		t.Fatalf("post-cancel other error on child: errs=%v, want 1", childSink.errs)
+	}
+}

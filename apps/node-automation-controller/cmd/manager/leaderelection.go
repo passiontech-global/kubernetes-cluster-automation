@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -262,4 +263,61 @@ func (s leaseEventSink) Patch(oldEvent *corev1.Event, data []byte) (*corev1.Even
 	return s.cs.CoreV1().Events(oldEvent.Namespace).Patch(
 		ctx, oldEvent.Name, types.MergePatchType, data,
 		metav1.PatchOptions{})
+}
+
+// wrapShutdownLeaderLogger downgrades controller-runtime's benign post-SIGTERM
+// "error received after stop sequence was engaged" ("leader election lost")
+// log to Info when sigCtx is already cancelled, so rolling updates do not look
+// like an unexpected leader-loss incident while real mid-run leader losses
+// remain Error logs.
+func wrapShutdownLeaderLogger(base logr.Logger, sigCtx context.Context) logr.Logger {
+	sink := base.GetSink()
+	if sink == nil || sigCtx == nil {
+		return base
+	}
+	return logr.New(&shutdownLeaderLogSink{inner: sink, sigCtx: sigCtx})
+}
+
+type shutdownLeaderLogSink struct {
+	inner  logr.LogSink
+	sigCtx context.Context
+}
+
+func (s *shutdownLeaderLogSink) Init(info logr.RuntimeInfo) {
+	info.CallDepth++
+	s.inner.Init(info)
+}
+
+func (s *shutdownLeaderLogSink) Enabled(level int) bool {
+	return s.inner.Enabled(level)
+}
+
+func (s *shutdownLeaderLogSink) Info(level int, msg string, keysAndValues ...any) {
+	s.inner.Info(level, msg, keysAndValues...)
+}
+
+func (s *shutdownLeaderLogSink) Error(err error, msg string, keysAndValues ...any) {
+	if err != nil &&
+		msg == "error received after stop sequence was engaged" &&
+		err.Error() == "leader election lost" &&
+		s.sigCtx.Err() != nil {
+		s.inner.Info(0, "leader election released during graceful shutdown", keysAndValues...)
+		return
+	}
+	s.inner.Error(err, msg, keysAndValues...)
+}
+
+func (s *shutdownLeaderLogSink) WithValues(keysAndValues ...any) logr.LogSink {
+	return &shutdownLeaderLogSink{inner: s.inner.WithValues(keysAndValues...), sigCtx: s.sigCtx}
+}
+
+func (s *shutdownLeaderLogSink) WithName(name string) logr.LogSink {
+	return &shutdownLeaderLogSink{inner: s.inner.WithName(name), sigCtx: s.sigCtx}
+}
+
+func (s *shutdownLeaderLogSink) WithCallDepth(depth int) logr.LogSink {
+	if cd, ok := s.inner.(logr.CallDepthLogSink); ok {
+		return &shutdownLeaderLogSink{inner: cd.WithCallDepth(depth), sigCtx: s.sigCtx}
+	}
+	return s
 }
