@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -546,4 +547,108 @@ func TestWriteFileDirectReplacesSymlinkWithoutTouchingTarget(t *testing.T) {
 	if err != nil || string(gotDangling) != "exdev-ok\n" {
 		t.Fatalf("dangling content = (%q, %v), want exdev-ok\\n", gotDangling, err)
 	}
+}
+
+func TestOpenDirectWriteSymlinkRemoveErrors(t *testing.T) {
+	t.Run("remove_error_propagates_instead_of_eloop", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := openDirectWriteWithRemove(link, func(string) error {
+			return syscall.EPERM
+		})
+		if !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("openDirectWriteWithRemove err = %v, want EPERM (not ELOOP)", err)
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("openDirectWriteWithRemove masked remove error with ELOOP: %v", err)
+		}
+	})
+
+	t.Run("readonly_dir_remove_returns_eacces", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory mode 0555")
+		}
+		resetBindMountMemoForTest(t)
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+		err := WriteFileDirect(link, "new\n")
+		if !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("WriteFileDirect on symlink in 0555 dir err = %v, want EACCES", err)
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("WriteFileDirect masked EACCES with ELOOP: %v", err)
+		}
+	})
+
+	t.Run("concurrent_unlink_errnotexist_retries_and_succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+
+		calls := 0
+		f, created, err := openDirectWriteWithRemove(link, func(p string) error {
+			calls++
+			// Simulate another actor unlinking the symlink between
+			// O_TRUNC|O_NOFOLLOW (ELOOP) and os.Remove(path).
+			if rerr := os.Remove(p); rerr != nil {
+				return rerr
+			}
+			return fs.ErrNotExist
+		})
+		if err != nil {
+			t.Fatalf("openDirectWriteWithRemove err = %v, want nil after ErrNotExist retry", err)
+		}
+		defer f.Close()
+		if !created || calls != 1 {
+			t.Fatalf("created=%v calls=%d, want created=true calls=1", created, calls)
+		}
+		if _, err := f.WriteString("fresh\n"); err != nil {
+			t.Fatal(err)
+		}
+		gotTarget, err := os.ReadFile(target)
+		if err != nil || string(gotTarget) != "keep" {
+			t.Fatalf("symlink target = (%q, %v), want keep", gotTarget, err)
+		}
+	})
+
+	t.Run("persistent_errnotexist_exhausts_attempts_not_eloop", func(t *testing.T) {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "link.txt")
+		if err := os.Symlink(filepath.Join(dir, "missing"), link); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := openDirectWriteWithRemove(link, func(string) error {
+			return fs.ErrNotExist
+		})
+		if err == nil || errors.Is(err, syscall.ELOOP) || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("openDirectWriteWithRemove err = %v, want churn error (not ELOOP/ErrNotExist)", err)
+		}
+	})
 }

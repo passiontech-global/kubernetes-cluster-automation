@@ -178,7 +178,10 @@ func (n forNode) bind(s *scope, it any) error {
 	if isMappingValue(it) {
 		return fmt.Errorf("for: cannot unpack a mapping into %d names — use .items() or a single loop var", len(n.names))
 	}
-	pair := ToIter(it)
+	pair, err := toIterBounded(it, maxSeqElems)
+	if err != nil {
+		return fmt.Errorf("for: %w", err)
+	}
 	if len(pair) != len(n.names) {
 		return fmt.Errorf("for: cannot unpack item with %d values into %d names", len(pair), len(n.names))
 	}

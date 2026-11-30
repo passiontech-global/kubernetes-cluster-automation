@@ -113,3 +113,47 @@ func TestWaveAJinjaFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestBoundedStringIterationSeqAndUnpack(t *testing.T) {
+	bigMax := strings.Repeat("a", maxSeqElems+1) + "z"
+	bigMin := strings.Repeat("z", maxSeqElems+1) + "a"
+
+	cases := []struct {
+		name string
+		tpl  string
+		ctx  map[string]any
+	}{
+		{"unique", `{{ s | unique | to_json }}`, map[string]any{"s": bigMax}},
+		{"difference_lhs", `{{ s | difference(['a']) | to_json }}`, map[string]any{"s": bigMax}},
+		{"difference_rhs", `{{ ['a'] | difference(s) | to_json }}`, map[string]any{"s": bigMax}},
+		{"union_lhs", `{{ s | union(['z']) | to_json }}`, map[string]any{"s": bigMax}},
+		{"union_rhs", `{{ ['a'] | union(s) | to_json }}`, map[string]any{"s": bigMax}},
+		{"items2dict", `{{ s | items2dict | to_json }}`, map[string]any{"s": bigMax}},
+		{"min", `{{ s | min }}`, map[string]any{"s": bigMin}},
+		{"max", `{{ s | max }}`, map[string]any{"s": bigMax}},
+		{"zip_lhs", `{{ s | zip(['x']) | to_json }}`, map[string]any{"s": bigMax}},
+		{"zip_rhs", `{{ ['x'] | zip(s) | to_json }}`, map[string]any{"s": bigMax}},
+		{"for_bind_unpack", `{% for a, b in xs %}{{ a }}{% endfor %}`, map[string]any{"xs": &List{[]any{bigMax}}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderBounded(t, tc.tpl, tc.ctx)
+			if err == nil || !strings.Contains(err.Error(), "exceeds max") {
+				t.Fatalf("%s = (%q, %v), want error containing \"exceeds max\"", tc.name, out, err)
+			}
+		})
+	}
+
+	t.Run("multibyte_utf8_under_rune_cap_succeeds", func(t *testing.T) {
+		// > maxSeqElems bytes (1,000,003 bytes) but <= maxSeqElems runes (500,002 runes).
+		utf := strings.Repeat("é", 500_001) + "z"
+		if len(utf) <= maxSeqElems {
+			t.Fatalf("test setup expected len(utf) > %d, got %d", maxSeqElems, len(utf))
+		}
+		got, err := renderBounded(t, `{{ s | max }}`, map[string]any{"s": utf})
+		if err != nil || got != "é" {
+			t.Fatalf("multibyte under rune cap | max = (%q, %v), want (\"é\", nil)", got, err)
+		}
+	})
+}

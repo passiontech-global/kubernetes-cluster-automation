@@ -70,6 +70,10 @@ func statFileIdentity(path string) (fileIdentity, bool) {
 // file (matching rename(2) replacement semantics) without touching the
 // symlink target. Returns (file, created, err).
 func openDirectWrite(path string) (*os.File, bool, error) {
+	return openDirectWriteWithRemove(path, os.Remove)
+}
+
+func openDirectWriteWithRemove(path string, remove func(string) error) (*os.File, bool, error) {
 	const attempts = 3
 	for range attempts {
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
@@ -87,8 +91,12 @@ func openDirectWrite(path string) (*os.File, bool, error) {
 			// Symlink at path: rename(2) replaces symlinks rather than
 			// following them. Remove only the symlink entry so the next
 			// iteration creates a regular file without touching its target.
-			if rerr := os.Remove(path); rerr != nil {
-				return nil, false, err
+			if rerr := remove(path); rerr != nil {
+				if errors.Is(rerr, fs.ErrNotExist) {
+					// Symlink vanished between O_NOFOLLOW and Remove; retry create.
+					continue
+				}
+				return nil, false, rerr
 			}
 			continue
 		}

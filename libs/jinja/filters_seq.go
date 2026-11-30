@@ -11,7 +11,10 @@ import "fmt"
 // dedupe through a set is semantics-free — anything else (1 vs 1.0,
 // mixed shapes) stays on the deepEq scan.
 func filterUnique(v any) (any, error) {
-	items := ToIter(v)
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("unique: %w", err)
+	}
 	if allPlainStrings(items) {
 		seen := make(map[string]struct{}, min(len(items), maxSeqElems))
 		var out []any
@@ -54,11 +57,17 @@ func filterUnique(v any) (any, error) {
 // hash-set membership (equality, like deepEq's string arm); the
 // deepEq scan would be O(len(v)×len(excl)).
 func filterDifference(v any, args []any) (any, error) {
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("difference: %w", err)
+	}
 	var excl []any
 	if len(args) > 0 {
-		excl = ToIter(args[0])
+		excl, err = toIterBounded(args[0], maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("difference: %w", err)
+		}
 	}
-	items := ToIter(v)
 	if allPlainStrings(items) && allPlainStrings(excl) {
 		drop := make(map[string]struct{}, len(excl))
 		for _, e := range excl {
@@ -113,12 +122,18 @@ func filterDifference(v any, args []any) (any, error) {
 // keeping the first occurrence of each value. Every operand
 // all-plain-string → one shared hash set across the sweep.
 func filterUnion(v any, args []any) (any, error) {
-	seed := ToIter(v)
+	seed, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("union: %w", err)
+	}
 	rest := make([][]any, len(args))
 	allStrings := allPlainStrings(seed)
 	allInts := allPlainInts(seed)
 	for i, a := range args {
-		rest[i] = ToIter(a)
+		rest[i], err = toIterBounded(a, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("union: %w", err)
+		}
 		if allStrings && !allPlainStrings(rest[i]) {
 			allStrings = false
 		}
@@ -300,7 +315,10 @@ func filterItems2Dict(v any, args []any, kw map[string]any) (any, error) {
 	if vv, ok := kw["value_name"]; ok && !IsNilOrUndef(vv) {
 		valueName = Stringify(vv)
 	}
-	items := ToIter(v)
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("items2dict: %w", err)
+	}
 	m := NewOMapCap(len(items))
 	for _, it := range items {
 		// mapLookup accepts *OMap AND the Go-native maps a vars-file
@@ -382,7 +400,10 @@ func filterFlatten(v any) (any, error) {
 // numbers, lexical on the string form otherwise. Empty input yields
 // the named Undefined like jinja2's undefined-on-empty.
 func filterMinMax(v any, name string, wantMax bool) (any, error) {
-	l := ToIter(v)
+	l, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
 	if len(l) == 0 {
 		return Undefined{name}, nil
 	}
@@ -402,9 +423,18 @@ func filterMinMax(v any, name string, wantMax bool) (any, error) {
 // filterZip pairs the i-th element of every operand into a tuple —
 // length is the SHORTEST input (python zip parity).
 func filterZip(v any, args []any) (any, error) {
-	lists := [][]any{ToIter(v)}
+	first, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("zip: %w", err)
+	}
+	lists := make([][]any, 1, 1+len(args))
+	lists[0] = first
 	for _, a := range args {
-		lists = append(lists, ToIter(a))
+		l, err := toIterBounded(a, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("zip: %w", err)
+		}
+		lists = append(lists, l)
 	}
 	minLen := -1
 	for _, l := range lists {
