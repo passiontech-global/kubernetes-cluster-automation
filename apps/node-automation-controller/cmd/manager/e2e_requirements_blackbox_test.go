@@ -2234,11 +2234,15 @@ func (s *reqE2EAPIServer) handleList(w http.ResponseWriter, r *http.Request, kp 
 		if items == nil {
 			items = []map[string]any{}
 		}
+		listKind := "List"
+		if gvrKey == "autoscaling/v2/horizontalpodautoscalers" {
+			listKind = "HorizontalPodAutoscalerList"
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"apiVersion": gv.String(),
-			"kind":       "List",
+			"kind":       listKind,
 			"metadata":   map[string]any{"resourceVersion": rv},
 			"items":      items,
 		})

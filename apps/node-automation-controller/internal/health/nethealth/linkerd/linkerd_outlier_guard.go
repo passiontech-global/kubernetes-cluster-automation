@@ -50,10 +50,10 @@ package linkerd
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -240,18 +240,6 @@ func siblingErrRatios(group []outlierSample, pod string,
 	return errs, len(errs) > 0
 }
 
-// medianF64 returns the median of vals (average of the two middle
-// elements on even counts) — vals must be non-empty.
-func medianF64(vals []float64) float64 {
-	sorted := append([]float64{}, vals...)
-	slices.Sort(sorted)
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	return (sorted[mid-1] + sorted[mid]) / 2
-}
-
 // Run executes the cohort math then the gated evict pass. A
 // Prometheus outage is inconclusive, not healthy — the check passes
 // with a WARN like every metrics-backed sibling (http-content-check
@@ -296,18 +284,31 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 	// aggregates, so linkerdOutlierSamples never sees the label the
 	// rollout fallback reads — Argo Rollouts cohorts would silently
 	// lose outlier protection.
-	rpsSeries, err := p.PromQuery(ctx,
-		`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound"}[5m]))`)
-	if err != nil {
+	var (
+		rpsSeries, failSeries []promq.Sample
+		rpsErr, failErr       error
+	)
+	eg, qctx := errgroup.WithContext(ctx)
+	eg.SetLimit(2)
+	eg.Go(func() error {
+		rpsSeries, rpsErr = p.PromQuery(qctx,
+			`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound"}[5m]))`)
+		return rpsErr
+	})
+	eg.Go(func() error {
+		failSeries, failErr = p.PromQuery(qctx,
+			`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound",classification="failure"}[5m]))`)
+		return failErr
+	})
+	_ = eg.Wait()
+	if rpsErr != nil {
 		log.Info("WARN: linkerd outlier rps query failed — check inconclusive",
-			"error", err)
+			"error", rpsErr)
 		return doneInconclusive()
 	}
-	failSeries, err := p.PromQuery(ctx,
-		`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound",classification="failure"}[5m]))`)
-	if err != nil {
+	if failErr != nil {
 		log.Info("WARN: linkerd outlier failure-ratio query failed — check inconclusive",
-			"error", err)
+			"error", failErr)
 		return doneInconclusive()
 	}
 	rps := linkerdOutlierSamples(rpsSeries)
@@ -372,7 +373,7 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 		// error rate proves the failure is local to this pod.
 		errs, ok := siblingErrRatios(groups[outlierGroupKey(s.ns, s.deploy)],
 			s.pod, rps, fails)
-		if !ok || medianF64(errs) >= linkerdOutlierSiblingMedian {
+		if !ok || probefw.MedianF64(errs) >= linkerdOutlierSiblingMedian {
 			continue
 		}
 		live[s.ns+"/"+s.pod+"/"+string(pod.UID)] = true

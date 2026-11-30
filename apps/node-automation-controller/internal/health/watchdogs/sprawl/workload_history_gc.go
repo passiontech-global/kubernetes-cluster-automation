@@ -278,9 +278,13 @@ func (p *apiObjectSprawlReportGCCheck) collectZeroReplicaSetTargets(
 		depKey := rs.Namespace + "/" + ref.Name
 		dl, cached := depCache[depKey]
 		if !cached {
-			if dep, serr := p.Deployment(ctx, rs.Namespace, ref.Name); serr == nil && dep != nil {
+			dep, serr := p.Deployment(ctx, rs.Namespace, ref.Name)
+			switch {
+			case serr == nil && dep != nil:
 				dl = depLookup{found: true, dep: dep}
-			} else {
+			case serr == nil:
+				dl = depLookup{}
+			default:
 				dep, gerr := p.CS.AppsV1().Deployments(rs.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 				switch {
 				case apierrors.IsNotFound(gerr):
@@ -367,12 +371,7 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanControllerRevisions(
 	now time.Time,
 	historyRep *probefw.SweepReport,
 ) ([]historyGCTarget, bool, error) {
-	crs, err := kube.ListAll(ctx,
-		metav1.ListOptions{
-			Limit:           probefw.HealthListPageSize,
-			ResourceVersion: "0",
-		},
-		kube.ControllerRevisions(p.CS, metav1.NamespaceAll))
+	crs, err := p.AllControllerRevisions(ctx)
 	switch {
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: controllerrevision sprawl list skipped (403)", "error", err)
@@ -406,19 +405,27 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanControllerRevisions(
 		if !cached {
 			var ownerUID types.UID
 			var snapFound bool
+			var snapErr error
 			switch ref.Kind {
 			case "StatefulSet":
-				if sts, serr := p.StatefulSet(ctx, cr.Namespace, ref.Name); serr == nil && sts != nil {
+				var sts *appsv1.StatefulSet
+				sts, snapErr = p.StatefulSet(ctx, cr.Namespace, ref.Name)
+				if snapErr == nil && sts != nil {
 					ownerUID, snapFound = sts.UID, true
 				}
 			case "DaemonSet":
-				if ds, derr := p.DaemonSet(ctx, cr.Namespace, ref.Name); derr == nil && ds != nil {
+				var ds *appsv1.DaemonSet
+				ds, snapErr = p.DaemonSet(ctx, cr.Namespace, ref.Name)
+				if snapErr == nil && ds != nil {
 					ownerUID, snapFound = ds.UID, true
 				}
 			}
-			if snapFound {
+			switch {
+			case snapFound:
 				ol = ownerUIDLookup{uid: ownerUID}
-			} else {
+			case snapErr == nil:
+				ol = ownerUIDLookup{notFound: true}
+			default:
 				var gerr error
 				switch ref.Kind {
 				case "StatefulSet":
@@ -505,13 +512,16 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanSATokenSecrets(
 				ol, cached := saCache[cacheKey]
 				if !cached {
 					saSnap, lerr := p.ServiceAccount(ctx, s.Namespace, saName)
-					if lerr != nil && !saListWarned {
-						saListWarned = true
-						log.V(1).Info("WARN: serviceaccount snapshot list failed — falling back to live get", "error", lerr)
-					}
-					if lerr == nil && saSnap != nil {
+					switch {
+					case lerr == nil && saSnap != nil:
 						ol = ownerUIDLookup{uid: saSnap.UID}
-					} else {
+					case lerr == nil:
+						ol = ownerUIDLookup{notFound: true}
+					default:
+						if !saListWarned {
+							saListWarned = true
+							log.V(1).Info("WARN: serviceaccount snapshot list failed — falling back to live get", "error", lerr)
+						}
 						sa, gerr := p.CS.CoreV1().ServiceAccounts(s.Namespace).Get(ctx, saName, metav1.GetOptions{})
 						switch {
 						case apierrors.IsNotFound(gerr):

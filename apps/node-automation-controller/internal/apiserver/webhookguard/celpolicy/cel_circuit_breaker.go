@@ -35,7 +35,7 @@ const (
 	celMAPErrorRateQuery = `sum by (policy) (rate(apiserver_mutating_admission_policy_check_total{error_type!~"no_error|invalid_error"}[5m])) > 0`
 )
 
-func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) error {
+func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snapshot, censuses []*kindCensus) (map[string]bool, map[string]error, error) {
 	s.brokenEmitted.Begin()
 	g := snap.G
 	log := logf.FromContext(ctx)
@@ -45,7 +45,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 
 	var errPolicies map[string]bool
 	var promErrs map[string]error
-	if allowTrips || hasAnyBrokenPolicy(censuses) {
+	if allowTrips || hasAnyBrokenPolicy(censuses) || g.PromEndpoint != "" {
 		errPolicies, promErrs = queryCELErrorPolicies(ctx, g)
 		if joined := errors.Join(promErrs[KindValidatingPolicy], promErrs[KindMutatingPolicy]); joined != nil {
 			metrics.IncError(g.Queue)
@@ -200,7 +200,7 @@ func (s *Sweeper) sweepCircuitBreaker(ctx context.Context, snap *guardstate.Snap
 		s.paramMissingStreak.Prune(func(string) bool { return false })
 		s.celErrorSince.Prune(func(string) bool { return false })
 	}
-	return errors.Join(patchErrs...)
+	return errPolicies, promErrs, errors.Join(patchErrs...)
 }
 
 func hasAnyBrokenPolicy(censuses []*kindCensus) bool {

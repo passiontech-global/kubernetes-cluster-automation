@@ -125,6 +125,8 @@ func (h *Hygiene) initChecks() {
 	// Wave-7 self-healing guards — appended at the tail.
 	add(runtime.NewCgroupMemoryHighThrottle(d))  // wdeps.CheckCgroupMemoryHighThrottle
 	add(runtime.NewOrphanContainerdSnapshots(d)) // wdeps.CheckOrphanContainerdSnapshots
+	// Wave-8 self-healing guards — appended at the tail.
+	add(ctr.NewCSIGlobalMount(d)) // wdeps.CheckCSIGlobalMount
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

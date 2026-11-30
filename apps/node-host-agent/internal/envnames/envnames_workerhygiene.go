@@ -128,4 +128,7 @@ const (
 
 	// Wave-7 self-healing guards: orphan containerd snapshot opt-in prune.
 	EnvOrphanSnapshotPruneEnabled = "NODE_HOST_AGENT_ORPHAN_SNAPSHOT_PRUNE_ENABLED"
+
+	// Wave-8 self-healing guards: CSI stale globalmount opt-in unmount.
+	EnvCSIGlobalMountUnmountEnabled = "NODE_HOST_AGENT_CSI_GLOBALMOUNT_UNMOUNT_ENABLED"
 )

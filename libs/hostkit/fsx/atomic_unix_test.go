@@ -3,6 +3,7 @@
 package fsx
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -370,4 +371,117 @@ func TestSetRenameFileConcurrentRaceFree(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestWriteFileAtomicConcurrentFirstEBUSYRaceFree(t *testing.T) {
+	resetBindMountMemoForTest(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(path, []byte("init"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := RenameFile
+	RenameFile = func(string, string) error { return syscall.EBUSY }
+	t.Cleanup(func() { RenameFile = orig })
+
+	const workers = 8
+	const iters = 25
+	var payloads [workers][]byte
+	for i := range workers {
+		payloads[i] = bytes.Repeat([]byte{byte('A' + i)}, 4096)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for range iters {
+				if err := WriteFileAtomicBytes(path, payloads[id]); err != nil {
+					t.Errorf("worker %d: %v", id, err)
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched := false
+	for _, p := range payloads {
+		if bytes.Equal(got, p) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatalf("concurrent EBUSY fallback produced torn content (len=%d)", len(got))
+	}
+
+	curID, ok := statFileIdentity(path)
+	if !ok {
+		t.Fatal("statFileIdentity failed")
+	}
+	bindMountMu.RLock()
+	entry, memoized := bindMountMemo[filepath.Clean(path)]
+	bindMountMu.RUnlock()
+	if !memoized || entry.id != curID {
+		t.Fatalf("memo entry stale after concurrent first EBUSY: memoized=%v entry=%+v cur=%+v", memoized, entry, curID)
+	}
+}
+
+func TestWriteFileAtomicEXDEVCreateModeNotMaskedByUmask(t *testing.T) {
+	resetBindMountMemoForTest(t)
+	dir := t.TempDir()
+
+	oldUmask := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(oldUmask) })
+
+	orig := RenameFile
+	RenameFile = func(string, string) error { return syscall.EXDEV }
+	t.Cleanup(func() { RenameFile = orig })
+
+	for _, tc := range []struct {
+		name string
+		fn   func(string, string) error
+	}{
+		{"durable", WriteFileAtomic},
+		{"nosync", WriteFileAtomicNoSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".txt")
+			if err := tc.fn(p, "ok"); err != nil {
+				t.Fatalf("write failed: %v", err)
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fi.Mode().Perm(); got != 0o644 {
+				t.Fatalf("created file mode = %#o, want 0o644 under umask 0077", got)
+			}
+		})
+	}
+
+	existing := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(existing, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(existing, "new"); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("existing file mode = %#o, want preserved 0o600", got)
+	}
 }

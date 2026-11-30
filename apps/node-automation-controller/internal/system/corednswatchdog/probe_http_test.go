@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -213,14 +214,24 @@ func TestCoreDNSPanics(t *testing.T) {
 func TestCoreDNSLogHit(t *testing.T) {
 	// The informer-death alternation: the matching LINE is returned
 	// verbatim for the operator log.
-	t.Run("signature line returned", func(t *testing.T) {
+	t.Run("signature line returned and pins coredns container", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
-		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
-			"INFO booted\nFailed to watch *v1.Endpoints: failed to list: Unauthorized\n",
-			nil))
+		var seen *corev1.PodLogOptions
+		cs.PrependReactor("get", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() != "log" {
+				return false, nil, nil
+			}
+			if ga, ok := a.(ktesting.GenericAction); ok {
+				seen, _ = ga.GetValue().(*corev1.PodLogOptions)
+			}
+			return true, &runtime.Unknown{Raw: []byte("INFO booted\nFailed to watch *v1.Endpoints: failed to list: Unauthorized\n")}, nil
+		})
 		w := &coreDNSWatchdog{cs: cs}
 		if hit := w.logHit(ctx, "coredns-abc"); hit == "" {
 			t.Fatal("death signature not matched")
+		}
+		if seen == nil || seen.Container != "coredns" || seen.Previous {
+			t.Fatalf("logHit PodLogOptions = %+v, want Container=coredns Previous=false", seen)
 		}
 	})
 

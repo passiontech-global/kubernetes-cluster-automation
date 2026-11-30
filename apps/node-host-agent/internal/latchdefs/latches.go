@@ -218,6 +218,9 @@ const (
 	// Wave-5 self-healing latches.
 	LatchK8s135ReadinessDrift = "k8s135-readiness-drift" // K5 hostmetrics cgroup v2 & kubelet/k0s 1.35+ readiness audit
 	LatchKMSv2Unhealthy       = "kmsv2-unhealthy"        // K10 controllerhygiene KMSv2 encryption socket & healthz guard
+
+	// Wave-8 self-healing latches.
+	LatchCSIStaleGlobalMount = "csi-stale-globalmount" // #2 workerhygiene stale CSI globalmount without live pods/tasks
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -390,6 +393,9 @@ var LatchDefs = []LatchDef{
 
 	// Wave-7 self-healing latches.
 	{Name: LatchCgroupMemoryHighThrottle, Owner: "workerhygiene"},
+
+	// Wave-8 self-healing latches.
+	{Name: LatchCSIStaleGlobalMount, Owner: "workerhygiene"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

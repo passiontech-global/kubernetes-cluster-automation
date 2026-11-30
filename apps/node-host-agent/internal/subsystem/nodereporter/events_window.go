@@ -135,11 +135,19 @@ type logWindow struct {
 // successful read so a failed first pass can't disarm the lookback
 // filter. nil window = the log file is absent (not an error).
 func (r *Reporter) readLogWindow() (*logWindow, error) {
-	fi, err := os.Stat(r.cfg.WatchdogLogFile)
+	// Open first and Stat the open descriptor so log rotation between
+	// Stat and Open cannot pair the old file's FileInfo with the new
+	// file's FD.
+	f, err := os.Open(r.cfg.WatchdogLogFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
+		return nil, fmt.Errorf("open %s: %w", r.cfg.WatchdogLogFile, err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", r.cfg.WatchdogLogFile, err)
 	}
 	var tail []byte // unread bytes of the rotated .1 generation
@@ -185,11 +193,6 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 		r.logPending = nil
 		midSeek = true
 	}
-	f, err := os.Open(r.cfg.WatchdogLogFile)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", r.cfg.WatchdogLogFile, err)
-	}
-	defer func() { _ = f.Close() }()
 	if _, err := f.Seek(r.logOffset, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("seek %s: %w", r.cfg.WatchdogLogFile, err)
 	}

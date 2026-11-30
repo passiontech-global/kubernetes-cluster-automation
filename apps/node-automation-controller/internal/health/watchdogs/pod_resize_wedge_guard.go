@@ -57,19 +57,6 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(podResizeWedgedGauge)
 }
 
-var podResizeSystemNamespaces = map[string]bool{
-	"kube-system":     true,
-	"kube-public":     true,
-	"kube-node-lease": true,
-	"node-ops":        true,
-	"flux-system":     true,
-	"linkerd":         true,
-	"linkerd-cni":     true,
-	"cilium":          true,
-	"cert-manager":    true,
-	"medik8s":         true,
-}
-
 type podResizeWedgeGuardCheck struct {
 	*probefw.Deps
 
@@ -182,7 +169,7 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 
 	eligible := make([]*corev1.Pod, 0, len(candidates))
 	for _, pod := range candidates {
-		if podResizeSystemNamespaces[pod.Namespace] {
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) {
 			continue
 		}
 		if pod.Annotations["kubernetes.io/config.mirror"] != "" {

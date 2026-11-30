@@ -17,7 +17,6 @@ package failedjobsjanitor
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"fmt"
 	"slices"
 	"time"
@@ -203,12 +202,7 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 		return false
 	}
 
-	payload, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"resourceVersion": pv.ResourceVersion,
-			"finalizers":      nil,
-		},
-	})
+	payload, err := kube.MergePatchFinalizers(pv.ResourceVersion, nil)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false
@@ -288,7 +282,7 @@ func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstr
 	}
 
 	remaining := withoutFinalizer(finalizers, vsBoundProtectionFinalizer)
-	payload, err := finalizersPatchPayload(vs.GetResourceVersion(), remaining)
+	payload, err := kube.MergePatchFinalizers(vs.GetResourceVersion(), remaining)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false, finalizers
@@ -348,7 +342,7 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 	}
 
 	remaining := withoutFinalizer(finalizers, vscBoundProtectionFinalizer)
-	payload, err := finalizersPatchPayload(vsc.GetResourceVersion(), remaining)
+	payload, err := kube.MergePatchFinalizers(vsc.GetResourceVersion(), remaining)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false, finalizers
@@ -384,19 +378,4 @@ func withoutFinalizer(in []string, target string) []string {
 		}
 	}
 	return out
-}
-
-func finalizersPatchPayload(rv string, remaining []string) ([]byte, error) {
-	var finVal any
-	if len(remaining) == 0 {
-		finVal = nil
-	} else {
-		finVal = remaining
-	}
-	return json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"resourceVersion": rv,
-			"finalizers":      finVal,
-		},
-	})
 }

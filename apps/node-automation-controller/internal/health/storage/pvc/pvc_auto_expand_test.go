@@ -16,11 +16,13 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -70,9 +72,17 @@ func makeBoundPVC(ns, name, scName, reqSize, capSize string, annos map[string]st
 }
 
 func mockPromLowFreeServer(t *testing.T, samples ...[3]string) *httptest.Server {
+	return mockPromAutoExpandServer(t, samples, nil)
+}
+
+func mockPromAutoExpandServer(t *testing.T, spaceSamples, inodeSamples [][3]string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		samples := spaceSamples
+		if strings.Contains(r.FormValue("query"), "inodes") {
+			samples = inodeSamples
+		}
 		var parts []string
 		for _, s := range samples {
 			parts = append(parts, fmt.Sprintf(
@@ -532,6 +542,187 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		gotGrow, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "grow-cap", metav1.GetOptions{})
 		if req := pvcReqStorage(gotGrow); req.Value() != 19200*pvcAutoExpandOneMiB {
 			t.Fatalf("grow-cap = %s (%d), want 19200Mi", req.String(), req.Value())
+		}
+	})
+}
+
+func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
+	pvcLowFreeSpaceGauge.Reset()
+	t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+
+	pvc := makeBoundPVC("apps", "db-data", "sc", "10Gi", "10Gi", nil)
+	cs := fake.NewSimpleClientset(pvc)
+	srv := mockPromLowFreeServer(t, [3]string{"apps", "db-data", "0.05"})
+	p := pvcAutoExpandProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+	// Empty carry on Prom failure -> Pass=true.
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(p.Deps, base)
+	if res := runAutoExpandSweep(chk, p.Deps); !res.Pass || res.Infra != nil {
+		t.Fatalf("empty carry on Prom failure = %+v, want Pass=true Infra=nil", res)
+	}
+
+	// Seed active failure.
+	p.Cfg.HTTPContent.URL = srv.URL
+	probetest.FreezeNow(p.Deps, base)
+	_ = runAutoExpandSweep(chk, p.Deps)
+	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	if res := runAutoExpandSweep(chk, p.Deps); res.Pass {
+		t.Fatal("expected FAIL once low free space persisted")
+	}
+
+	// Prom unavailable while carrying held tuple -> stays FAIL and preserves gauge.
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	resCarry := runAutoExpandSweep(chk, p.Deps)
+	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
+		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra=nil", resCarry)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_low_free_space",
+		map[string]string{"namespace": "apps", "pvc": "db-data"}); !ok || v != 1 {
+		t.Fatalf("expected carried gauge=1, got v=%v ok=%v", v, ok)
+	}
+}
+
+func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
+	pvcLowFreeSpaceGauge.Reset()
+	pvcLowFreeInodesGauge.Reset()
+	t.Cleanup(func() {
+		pvcLowFreeSpaceGauge.Reset()
+		pvcLowFreeInodesGauge.Reset()
+	})
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("detects <10% free inodes >=10m, emits PVCLowFreeInodes, and expands once when opted in", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+		sc := makeExpandableSC("fast-csi", true)
+		pvc := makeBoundPVC("apps", "inodes-0", "fast-csi", "4Gi", "4Gi", nil)
+		cs := fake.NewSimpleClientset(sc, pvc)
+		// Both space (<15%) and inodes (<10%) breach -> expand must only run ONCE (+1Gi -> 5Gi, not twice).
+		srv := mockPromAutoExpandServer(t,
+			[][3]string{{"apps", "inodes-0", "0.11"}},
+			[][3]string{{"apps", "inodes-0", "0.05"}},
+		)
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		if res := runAutoExpandSweep(chk, p.Deps); !res.Pass {
+			t.Fatalf("first sighting must pass while arming window: %+v", res)
+		}
+
+		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		res := runAutoExpandSweep(chk, p.Deps)
+		if res.Pass {
+			t.Fatalf("expected FAIL for sustained inode exhaustion: %+v", res)
+		}
+		if !strings.Contains(res.Why, "inodes_free=5.0%") {
+			t.Fatalf("Why missing inode detail: %q", res.Why)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_pvc_low_free_inodes",
+			map[string]string{"namespace": "apps", "pvc": "inodes-0"}); !ok || v != 1 {
+			t.Fatalf("expected inode gauge=1, got (%v, %v)", v, ok)
+		}
+		got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "inodes-0", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req := pvcReqStorage(got); req.Value() != 5*pvcAutoExpandOneGiB {
+			t.Fatalf("expanded size = %s (%d), want 5Gi (single shared expansion)", req.String(), req.Value())
+		}
+		evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundInodeEv := false
+		for _, ev := range evs.Items {
+			if ev.Reason == pvcLowInodesEventReason {
+				foundInodeEv = true
+			}
+		}
+		if !foundInodeEv {
+			t.Fatalf("expected %s event, got %+v", pvcLowInodesEventReason, evs.Items)
+		}
+	})
+
+	t.Run("inode-only breach without space breach obeys 2x cap and carry-forward", func(t *testing.T) {
+		pvcLowFreeInodesGauge.Reset()
+		sc := makeExpandableSC("fast-csi", true)
+		pvc := makeBoundPVC("apps", "inodes-cap", "fast-csi", "4Gi", "4Gi", map[string]string{
+			annoPVCAutoExpand:         "true",
+			annoPVCAutoExpandBaseline: "2Gi", // already at 4Gi == 2x cap
+		})
+		cs := fake.NewSimpleClientset(sc, pvc)
+		srv := mockPromAutoExpandServer(t, nil, [][3]string{{"apps", "inodes-cap", "0.02"}})
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		if res := runAutoExpandSweep(chk, p.Deps); res.Pass {
+			t.Fatalf("expected FAIL on inode breach")
+		}
+		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "inodes-cap", metav1.GetOptions{})
+		if req := pvcReqStorage(got); req.Value() != 4*pvcAutoExpandOneGiB {
+			t.Fatalf("2x cap violated: got %s", req.String())
+		}
+
+		// Prom outage carries inode gauge forward as FAIL.
+		p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+		resCarry := runAutoExpandSweep(chk, p.Deps)
+		if resCarry.Pass || resCarry.Why == "" {
+			t.Fatalf("expected FAIL carry for inode ledger, got %+v", resCarry)
+		}
+	})
+
+	t.Run("403 Forbidden on PVC patch exempts IncError and refunds grant", func(t *testing.T) {
+		pvcLowFreeSpaceGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		sc := makeExpandableSC("fast-csi", true)
+		pvcA := makeBoundPVC("apps", "aaa-403", "fast-csi", "10Gi", "10Gi", nil)
+		pvcB := makeBoundPVC("apps", "bbb-ok", "fast-csi", "10Gi", "10Gi", nil)
+		cs := fake.NewSimpleClientset(sc, pvcA, pvcB)
+		cs.PrependReactor("patch", "persistentvolumeclaims", func(a ktesting.Action) (bool, runtime.Object, error) {
+			pa, ok := a.(ktesting.PatchAction)
+			if ok && pa.GetName() == "aaa-403" {
+				return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+					Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
+				}}
+			}
+			return false, nil, nil
+		})
+		srv := mockPromLowFreeServer(t,
+			[3]string{"apps", "aaa-403", "0.05"},
+			[3]string{"apps", "bbb-ok", "0.05"},
+		)
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		beforeErrs := probetest.CounterSnapshot(t, p.Name)
+		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+
+		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "bbb-ok", metav1.GetOptions{})
+		if req := pvcReqStorage(gotB); req.Value() <= 10*pvcAutoExpandOneGiB {
+			t.Fatalf("expected bbb-ok expanded after aaa-403 refunded grant, got %s", req.String())
 		}
 	})
 }

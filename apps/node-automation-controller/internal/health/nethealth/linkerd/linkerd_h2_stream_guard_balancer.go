@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -245,23 +246,35 @@ func (p *linkerdH2StreamGuardCheck) carryBalancerEmitted(
 func (p *linkerdH2StreamGuardCheck) queryBalancerSeries(
 	ctx context.Context, log logr.Logger) (pending, ready, failfast []promq.Sample, ok bool) {
 
-	var err error
-	pending, err = p.PromQuery(ctx, linkerdBalancerPendingQuery)
-	if err != nil {
+	var pendingErr, readyErr, failErr error
+	var eg errgroup.Group
+	eg.SetLimit(3)
+	eg.Go(func() error {
+		pending, pendingErr = p.PromQuery(ctx, linkerdBalancerPendingQuery)
+		return nil
+	})
+	eg.Go(func() error {
+		ready, readyErr = p.PromQuery(ctx, linkerdBalancerReadyQuery)
+		return nil
+	})
+	eg.Go(func() error {
+		failfast, failErr = p.PromQuery(ctx, linkerdBalancerFailfastQ)
+		return nil
+	})
+	_ = eg.Wait()
+	if pendingErr != nil {
 		log.Info("WARN: linkerd balancer pending-endpoints query failed — wedge signal skipped",
-			"error", err)
+			"error", pendingErr)
 		return nil, nil, nil, false
 	}
-	ready, err = p.PromQuery(ctx, linkerdBalancerReadyQuery)
-	if err != nil {
+	if readyErr != nil {
 		log.Info("WARN: linkerd balancer ready-endpoints query failed — wedge signal skipped",
-			"error", err)
+			"error", readyErr)
 		return nil, nil, nil, false
 	}
-	failfast, err = p.PromQuery(ctx, linkerdBalancerFailfastQ)
-	if err != nil {
+	if failErr != nil {
 		log.Info("WARN: linkerd balancer queue-gate-shut query failed — fail-fast fallback skipped",
-			"error", err)
+			"error", failErr)
 		failfast = nil
 	}
 	return pending, ready, failfast, true

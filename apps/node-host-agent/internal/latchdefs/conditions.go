@@ -487,4 +487,11 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "no pod cgroup silently throttling on memory.high without OOMKill",
 		ProblemReason:  "CgroupMemoryHighThrottleDetected",
 	},
+	// --- wave-8 self-healing wave ---
+	LatchCSIStaleGlobalMount: {
+		Type:           "CSIStaleGlobalMount",
+		DefaultReason:  "CSIGlobalMountsHealthy",
+		DefaultMessage: "all mounted CSI globalmounts referenced by active pods or containerd tasks",
+		ProblemReason:  "CSIStaleGlobalMountDetected",
+	},
 }

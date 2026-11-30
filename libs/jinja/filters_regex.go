@@ -128,7 +128,7 @@ func mustStartAtTextBegin(r *syntax.Regexp) bool {
 
 func classifyRegexReplace(pat string, hasExpand bool) (mode int, lit string, isLit, isEmpty, isLinePrefix bool) {
 	if !hasExpand && !strings.ContainsAny(pat, `^$\.*+?()[]{}|`) {
-		if !strings.ContainsRune(pat, utf8.RuneError) && pat != "" {
+		if utf8.ValidString(pat) && pat != "" && !strings.ContainsRune(pat, utf8.RuneError) {
 			return regexLeftFree, pat, true, false, false
 		}
 	}

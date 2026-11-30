@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/kubelet"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -382,5 +384,36 @@ func TestKubeletFeederReactivationResetsFails(t *testing.T) {
 	}
 	if !strings.Contains(e.LogLines(t), "dropping 2 stale fails") {
 		t.Fatalf("missing stale-fails log:\n%s", e.LogLines(t))
+	}
+}
+
+func TestKubeletRemediateMetricAfterGates(t *testing.T) {
+	// G0 re-probe success must NOT increment actions_total{action="remediate"}.
+	e := fixture(t)
+	var probes int
+	e.H.Cfg.Seams.Probe.ProbeBodyOK = func(_ context.Context, _ string, _ time.Duration) bool {
+		probes++
+		return probes > wdeps.DefaultKubeletWdMaxFail
+	}
+	feedTicks(e, wdeps.DefaultKubeletWdMaxFail)
+	if got := promtestutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate")); got != 0 {
+		t.Fatalf("remediate action incremented on G0 skip: got %v, want 0", got)
+	}
+
+	// G1 uptime gate must NOT increment actions_total{action="remediate"}.
+	e2 := fixture(t)
+	wdepstest.WriteFile(t, filepath.Join(e2.ProcDir, "uptime"), "100.0 0\n")
+	feedTicks(e2, wdeps.DefaultKubeletWdMaxFail)
+	if got := promtestutil.ToFloat64(e2.H.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate")); got != 0 {
+		t.Fatalf("remediate action incremented on G1 uptime skip: got %v, want 0", got)
+	}
+
+	// Passing all gates G0-G5 increments both "remediate" and "restart".
+	e3 := fixture(t)
+	e3.SDReply["restart k0sworker.service"] = ""
+	e3.SDReply["reset-failed k0sworker.service"] = ""
+	feedTicks(e3, wdeps.DefaultKubeletWdMaxFail)
+	if got := promtestutil.ToFloat64(e3.H.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate")); got != 1 {
+		t.Fatalf("remediate action = %v, want 1 after passing G0-G5", got)
 	}
 }

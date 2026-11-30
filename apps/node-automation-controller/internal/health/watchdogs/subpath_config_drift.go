@@ -74,47 +74,6 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(subPathConfigDriftGauge)
 }
 
-var subPathSystemNamespaces = map[string]bool{
-	"kube-system":      true,
-	"kube-public":      true,
-	"kube-node-lease":  true,
-	"flux-system":      true,
-	"node-ops":         true,
-	"cert-manager":     true,
-	"linkerd":          true,
-	"linkerd-cni":      true,
-	"external-secrets": true,
-}
-
-var subPathDBQuorumLabels = []string{
-	"cnpg.io/cluster",
-	"postgres-operator.crunchydata.com/cluster",
-	"pgv2.percona.com/cluster",
-	"everest.percona.com/cluster",
-	"pxc.percona.com/cluster",
-	"psmdb.percona.com/cluster",
-	"scylla.scylladb.com/cluster",
-	"apps.rabbitmq.com/cluster",
-	"dragonflydb.io/cluster",
-	"nats_cluster",
-}
-
-func isSubPathDBQuorumWorkload(templateLabels map[string]string) bool {
-	for _, k := range subPathDBQuorumLabels {
-		if templateLabels[k] != "" {
-			return true
-		}
-	}
-	for _, k := range []string{"app.kubernetes.io/name", "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by"} {
-		v := strings.ToLower(templateLabels[k])
-		if strings.Contains(v, "dragonfly") || strings.Contains(v, "percona") ||
-			v == "nats" || strings.HasPrefix(v, "nats-") {
-			return true
-		}
-	}
-	return false
-}
-
 type subPathWorkload struct {
 	kind     string
 	ns, name string
@@ -125,7 +84,7 @@ type subPathWorkload struct {
 }
 
 func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
-	if subPathSystemNamespaces[ns] || isSubPathDBQuorumWorkload(templateLabels) {
+	if probefw.IsProtectedSystemNamespace(ns) || probefw.IsDBQuorumWorkload(templateLabels) {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(annos[kube.AnnoSubPathReloadOptOut])) {
@@ -255,10 +214,18 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 			return nil
 		})
 	}
+	forbiddenSecs := map[string]bool{}
 	for ref := range needSecs {
 		eg.Go(func() error {
 			sec, gerr := p.CS.CoreV1().Secrets(ref.ns).Get(egctx, ref.name, metav1.GetOptions{})
 			if apierrors.IsNotFound(gerr) {
+				return nil
+			}
+			if apierrors.IsForbidden(gerr) {
+				log.V(1).Info("subpath-config-drift skipped secret (403)", "secret", ref.ns+"/"+ref.name, "error", gerr)
+				fetchMu.Lock()
+				forbiddenSecs[ref.ns+"/"+ref.name] = true
+				fetchMu.Unlock()
 				return nil
 			}
 			if gerr != nil {
@@ -280,6 +247,14 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	podsByNS := map[string][]*corev1.Pod{}
 	for _, w := range active {
 		key := w.kind + "/" + w.ns + "/" + w.name
+		if subPathWorkloadUsesForbiddenSecret(w, forbiddenSecs) {
+			seenKeys[key] = true
+			flaggedKeys[key] = true
+			rep.CarryLedgerWhere(&p.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
+				return k == key
+			})
+			continue
+		}
 		sig := p.subPathContentHash(w.podSpec, w.ns, cmData, secretData)
 		if sig == "" {
 			continue
@@ -300,26 +275,33 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 		if now.Sub(p.driftSince[key]) < subPathDriftMinAge {
 			continue
 		}
-		flaggedKeys[key] = true
-		rep.Flag(subPathConfigDriftGauge, key,
-			[]string{w.ns, w.name, w.kind})
-		rep.Find(key)
-		mayPatch := reloads < subPathMaxReloadsPerScan
 		pods, ok := podsByNS[w.ns]
 		if !ok {
 			pods, err = p.PodsIn(ctx, w.ns)
 			if err != nil {
-				for k, lv := range p.emitted.Last() {
-					if !flaggedKeys[k] {
-						rep.Carry(k, lv)
-					}
-				}
+				rep.CarryLedgerWhere(&p.emitted, "pod list error", func(k string, _ []string) bool {
+					return !flaggedKeys[k]
+				})
 				rep.InfraErr(fmt.Errorf("list pods: %w", err))
 				return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
 					"subpath config drift: ", ", ")
 			}
 			podsByNS[w.ns] = pods
 		}
+		// Check self-resolution BEFORE Flag/Find so workloads whose pods
+		// all restarted post-drift do not false-FAIL for one sweep.
+		if fresh, total := subPathFreshPods(w, pods, p.driftSince[key]); fresh {
+			log.Info("subpath drift self-resolved — all pods restarted post-drift",
+				"workload", key, "pods", total)
+			p.hashes[key] = sig
+			delete(p.driftSince, key)
+			continue
+		}
+		flaggedKeys[key] = true
+		rep.Flag(subPathConfigDriftGauge, key,
+			[]string{w.ns, w.name, w.kind})
+		rep.Find(key)
+		mayPatch := reloads < subPathMaxReloadsPerScan
 		resolved, spent := p.reloadWorkload(ctx, log, w, pods,
 			p.driftSince[key], now, mayPatch)
 		if spent {

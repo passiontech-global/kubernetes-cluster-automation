@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -28,6 +29,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 const (
@@ -90,17 +92,33 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 		return c.carryForwardResult()
 	}
 
-	webhookSamples, werr := c.PromQuery(ctx, admissionWebhookP99Query)
+	var (
+		webhookSamples, tokenSamples, apfSamples []promq.Sample
+		werr, terr, aerr                         error
+	)
+	eg, qctx := errgroup.WithContext(ctx)
+	eg.SetLimit(3)
+	eg.Go(func() error {
+		webhookSamples, werr = c.PromQuery(qctx, admissionWebhookP99Query)
+		return werr
+	})
+	eg.Go(func() error {
+		tokenSamples, terr = c.PromQuery(qctx, tokenRequestBurstQuery)
+		return terr
+	})
+	eg.Go(func() error {
+		apfSamples, aerr = c.PromQuery(qctx, apfRejectedQuery)
+		return aerr
+	})
+	_ = eg.Wait()
 	if werr != nil {
 		log.V(1).Info("apiserver-admission-token-guard skipped: webhook latency query unavailable", "error", werr)
 		return c.carryForwardResult()
 	}
-	tokenSamples, terr := c.PromQuery(ctx, tokenRequestBurstQuery)
 	if terr != nil {
 		log.V(1).Info("apiserver-admission-token-guard skipped: token request query unavailable", "error", terr)
 		return c.carryForwardResult()
 	}
-	apfSamples, aerr := c.PromQuery(ctx, apfRejectedQuery)
 	if aerr != nil {
 		log.V(1).Info("apiserver-admission-token-guard skipped: apf rejected query unavailable", "error", aerr)
 		return c.carryForwardResult()
@@ -175,9 +193,7 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 
 func (c *apiserverAdmissionTokenGuardCheck) carryForwardResult() probefw.Result {
 	var rep probefw.SweepReport
-	for k, lv := range c.emitted.Last() {
-		rep.Carry(k, lv)
-	}
+	rep.CarryLedger(&c.emitted, "prometheus unavailable")
 	return rep.Result(&c.emitted, apiserverAdmissionTokenAnomalyGauge.DeleteLabelValues,
 		"apiserver admission/token anomaly: ", ", ")
 }

@@ -305,7 +305,7 @@ func TestGateWarnsOnIntentLikeMisspellings(t *testing.T) {
 
 	runID := gateIntentTestRun.Add(1)
 	keyPrefix := fmt.Sprintf("ENVX_TEST_GATE_INTENT_%d_", runID)
-	intents := []string{"True", "False", "TRUE", "FALSE", "1", "0", "yes", "no", "on", "off", "Yes", "ON"}
+	intents := []string{"True", "False", "TRUE", "FALSE", "1", "0", "yes", "no", "on", "off", "Yes", "ON", " true ", " false ", "\tTRUE\n", " 0 "}
 	for i, v := range intents {
 		key := fmt.Sprintf("%s%d", keyPrefix, i) // fresh key: warn-once is per KEY
 		t.Setenv(key, v)

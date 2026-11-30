@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -329,5 +330,42 @@ func TestWriteStormHealDisabledDoesNotRestore(t *testing.T) {
 	}
 	if gotStamp := kube.EffectiveAnno(ctx, got, kube.AnnoWriteStormSuspendedBy); gotStamp == "" {
 		t.Fatal("heal-disabled check cleared the storm stamp")
+	}
+}
+
+func TestWriteStormRestoreDeferredDuringMaintenance(t *testing.T) {
+	now := time.Now()
+	stamped := fluxKS("apps", "was-stormed", true,
+		map[string]string{kube.AnnoWriteStormSuspendedBy: "2025-01-01T00:00:00Z"}, true)
+	cordoned := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-drain"},
+		Spec: corev1.NodeSpec{
+			Unschedulable: true,
+			Taints: []corev1.Taint{{
+				Key:       corev1.TaintNodeUnschedulable,
+				Effect:    corev1.TaintEffectNoSchedule,
+				TimeAdded: &metav1.Time{Time: now.Add(-5 * time.Minute)},
+			}},
+		},
+	}
+	dyn := probetest.OpDyn(stamped)
+	d, _ := stormDeps(t, 0, 0, nil)
+	d.CS = fake.NewSimpleClientset(cordoned)
+	d.Dyn = dyn
+	probetest.FreezeNow(d, now)
+	ch := stormCheck(d, true)
+	ch.suspended = true
+	ch.reliefDue = true
+
+	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	if !res.Pass {
+		t.Fatalf("clean sweep must pass: %+v", res)
+	}
+	if !ch.suspended || !ch.reliefDue {
+		t.Fatal("deferred restore must keep suspended/reliefDue armed for retry")
+	}
+	got, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
+		t.Fatal("restore mutated Flux object while maintenance mutex was held")
 	}
 }

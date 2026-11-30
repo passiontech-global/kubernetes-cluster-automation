@@ -32,3 +32,34 @@ const (
 	LinkerdDestinationName = "linkerd-destination"
 	LinkerdIdentityName    = "linkerd-identity"
 )
+
+// DBQuorumLabels are the pod/template label keys identifying stateful
+// database or quorum cluster members whose involuntary restart or
+// eviction can breach cluster quorum. Shared across domain trees
+// (certdriftauditor, pdbdeadlockwatchdog) so the operator label set
+// stays identical everywhere.
+var DBQuorumLabels = []string{
+	"cnpg.io/cluster",
+	"postgres-operator.crunchydata.com/cluster",
+	"pgv2.percona.com/cluster",
+	"everest.percona.com/cluster",
+	"scylla.scylladb.com/cluster",
+	"apps.rabbitmq.com/cluster",
+	"postgresql.cnpg.io/cluster",
+	"operator.crunchydata.com/cluster",
+	"pxc.percona.com/cluster",
+	"psmdb.percona.com/cluster",
+	"dragonflydb.io/cluster",
+	"nats_cluster",
+}
+
+// HasDBQuorumLabel reports whether labels carries any non-empty
+// DBQuorumLabels key.
+func HasDBQuorumLabel(labels map[string]string) bool {
+	for _, k := range DBQuorumLabels {
+		if labels[k] != "" {
+			return true
+		}
+	}
+	return false
+}

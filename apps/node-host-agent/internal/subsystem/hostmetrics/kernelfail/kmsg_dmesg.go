@@ -145,12 +145,14 @@ func (r *Runner) drainDmesg(ctx context.Context, st *kernelScanState) {
 				mode: "dmesgRaw", lines: len(lines), hash: tail})
 		}
 	}
+	r.beginKmsgBatch(st)
 	for _, msg := range fresh {
 		if msg == "" {
 			continue
 		}
 		r.classifyKernelLine(msg, st)
 	}
+	r.endKmsgBatch(st)
 }
 
 // dmesgLineHash fingerprints one dmesg output line for the cursor

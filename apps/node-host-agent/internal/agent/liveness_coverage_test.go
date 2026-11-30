@@ -10,33 +10,35 @@ import (
 
 func TestLivenessWedgedScenarios(t *testing.T) {
 	a := &Agent{}
+	var clk time.Duration
+	now := func() time.Duration { return clk }
 
 	// 1. Inactive subBeat with stale fallback -> not wedged.
 	inactive := &subBeat{}
-	liveInactive := cycle.NewLiveness()
-	liveInactive.Fallback().StampAt(time.Now().Add(-time.Hour))
+	liveInactive := cycle.NewLivenessWithClock(now)
+	liveInactive.Fallback().Stamp()
 	inactive.live.Store(liveInactive)
 	a.beats.Store("inactive", inactive)
-	if a.livenessWedged() {
-		t.Fatal("inactive subsystem should not be reported wedged")
-	}
 
 	// 2. Active but exempt subBeat with stale fallback -> not wedged.
 	exempt := &subBeat{}
 	exempt.active.Store(true)
-	liveExempt := cycle.NewLiveness()
+	liveExempt := cycle.NewLivenessWithClock(now)
 	cycle.Exempt(cycle.WithLiveness(context.Background(), liveExempt))
-	liveExempt.Fallback().StampAt(time.Now().Add(-time.Hour))
+	liveExempt.Fallback().Stamp()
 	exempt.live.Store(liveExempt)
 	a.beats.Store("exempt", exempt)
+
+	// Advance clock by 1h so both stamped fallbacks become stale.
+	clk += time.Hour
 	if a.livenessWedged() {
-		t.Fatal("exempt subsystem should not be reported wedged")
+		t.Fatal("inactive and exempt subsystems should not be reported wedged")
 	}
 
 	// 3. Active loop beat within budget -> not wedged.
 	fresh := &subBeat{}
 	fresh.active.Store(true)
-	liveFresh := cycle.NewLiveness()
+	liveFresh := cycle.NewLivenessWithClock(now)
 	lb := liveFresh.RegisterLoop("fast", time.Minute, time.Minute)
 	lb.Stamp()
 	fresh.live.Store(liveFresh)
@@ -45,8 +47,8 @@ func TestLivenessWedgedScenarios(t *testing.T) {
 		t.Fatal("fresh loop beat should not be reported wedged")
 	}
 
-	// 4. Active stale loop beat -> wedged.
-	lb.StampAt(time.Now().Add(-time.Hour))
+	// 4. Advance clock past loop budget -> wedged.
+	clk += time.Hour
 	if !a.livenessWedged() {
 		t.Fatal("stale loop beat should be reported wedged")
 	}
@@ -55,10 +57,11 @@ func TestLivenessWedgedScenarios(t *testing.T) {
 	a.beats.Delete("fresh")
 	fb := &subBeat{}
 	fb.active.Store(true)
-	liveFB := cycle.NewLiveness()
-	liveFB.Fallback().StampAt(time.Now().Add(-time.Hour))
+	liveFB := cycle.NewLivenessWithClock(now)
+	liveFB.Fallback().Stamp()
 	fb.live.Store(liveFB)
 	a.beats.Store("fallback", fb)
+	clk += time.Hour
 	if !a.livenessWedged() {
 		t.Fatal("stale fallback beat should be reported wedged")
 	}

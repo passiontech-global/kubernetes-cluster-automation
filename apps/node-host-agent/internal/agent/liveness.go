@@ -41,7 +41,6 @@ const subsystemLivenessStaleAfter = 15 * time.Minute
 // registries stamp it once at run entry and judging it would
 // false-positive every 15 minutes.
 func (a *Agent) livenessWedged() bool {
-	now := time.Now()
 	wedged := false
 	a.beats.Range(func(_, v any) bool {
 		sb := v.(*subBeat)
@@ -50,7 +49,7 @@ func (a *Agent) livenessWedged() bool {
 			return true
 		}
 		stale := func(b *cycle.Beat) bool {
-			return b.Stale(now, subsystemLivenessStaleAfter)
+			return b.Stale(subsystemLivenessStaleAfter)
 		}
 		for _, b := range live.LoopBeats() {
 			if stale(b) {

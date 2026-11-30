@@ -98,10 +98,15 @@ func (a *Agent) probeSelfURL() string {
 	if err != nil {
 		return ""
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		// Wildcard binds (":8091", "0.0.0.0:8091", "[::]:8091")
-		// can't be self-dialed — probe loopback instead.
+	switch host {
+	case "", "0.0.0.0":
+		// IPv4 wildcard binds (":8091", "0.0.0.0:8091") can't be
+		// self-dialed — probe IPv4 loopback instead.
 		host = "127.0.0.1"
+	case "::":
+		// IPv6 wildcard bind ("[::]:8091") must probe IPv6 loopback —
+		// standalone agents bound solely on IPv6 refuse 127.0.0.1.
+		host = "::1"
 	}
 	return "http://" + net.JoinHostPort(host, port) + "/healthz"
 }

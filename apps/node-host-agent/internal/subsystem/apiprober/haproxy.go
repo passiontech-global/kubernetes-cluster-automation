@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 )
 
 // dial connects to the HAProxy admin socket.
@@ -33,8 +34,25 @@ func (p *Prober) socketCmd(ctx context.Context, cmd string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = conn.Close() }()
-	deadline := p.cfg.Clock.Now().Add(p.cfg.TCPTimeout)
-	_ = conn.SetDeadline(deadline)
+	timeout := p.cfg.TCPTimeout
+	if timeout <= 0 {
+		timeout = defaultTCPTimeout
+	}
+	dl := time.Now().Add(timeout)
+	if cdl, ok := ctx.Deadline(); ok && cdl.Before(dl) {
+		dl = cdl
+	}
+	_ = conn.SetDeadline(dl)
+	cbDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cbDone)
+		_ = conn.Close()
+	})
+	defer func() {
+		if !stopCancel() {
+			<-cbDone
+		}
+	}()
 	if _, err := io.WriteString(conn, cmd+"\n"); err != nil {
 		return "", err
 	}

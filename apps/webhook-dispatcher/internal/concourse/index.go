@@ -33,8 +33,9 @@ import (
 // branch and returns stale+nil, hiding the failure the caller asked
 // a forced refresh to surface.
 type fetchFlight struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	forced bool
 }
 
 // fetchFlightBudget bounds the DETACHED fetch context — deliberately
@@ -64,7 +65,9 @@ func (c *Client) since(t time.Time) time.Duration { return c.clock().Sub(t) }
 // via flight.err. It owns the flight's whole lifecycle — install,
 // clear, done-close — so EVERY caller (starter included) is just a
 // waiter on done; no caller blocks inside fetchIndex itself.
-func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev []Resource) {
+func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
+	prev []Resource, prevUpdated map[pipelineKey]int64,
+	prevFetchedAt time.Time) {
 	// WithoutCancel strips the caller's deadline AND cancellation:
 	// the fetch is shared work — a 7s wait-budget expiring on one
 	// delivery must not abort the fetch other deliveries joined.
@@ -80,6 +83,9 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 			}
 			if !settled {
 				flight.err = fmt.Errorf("concourse index fetch panicked: %v", r)
+				// Negative-cache cold-start panics just like normal
+				// fetch errors so a crashing fetch honors NegCacheTTL.
+				c.lastErr, c.lastErrAt = flight.err, c.clock()
 				close(flight.done)
 				settled = true
 			}
@@ -89,7 +95,9 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 				"concourse_url", c.safeBaseURL(), "team", c.Team, "panic", r)
 		}
 	}()
-	index, err := c.fetchIndex(fetchCtx, prev)
+	fetchStart := c.clock()
+	index, nextUpdated, err := c.fetchIndexWithState(
+		fetchCtx, prev, prevUpdated, prevFetchedAt, flight.forced)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -113,7 +121,12 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight, prev [
 		// mutated after this publish (serving paths clone out for
 		// callers), so the cache can own it directly.
 		c.index = index
+		c.pipelineUpdated = nextUpdated
 		c.fetchedAt = c.clock()
+		c.lastFetchStart = fetchStart
+		if flight.forced {
+			c.lastFullFetchedAt = c.fetchedAt
+		}
 		c.lookup = newLookup(c.index)
 		c.lastErr = nil
 		// Freshness signal: this gauge moves only here and in
@@ -272,14 +285,21 @@ func (c *Client) resources(ctx context.Context, clone bool) ([]Resource, error) 
 		// instead of starting their own) and install the flight.
 		// The fetch itself is detached — see runFetch.
 		c.lastAttemptAt = c.clock()
-		flight := new(fetchFlight{done: make(chan struct{})})
+		fullSweep := c.index == nil || c.lastFullFetchedAt.IsZero() ||
+			c.since(c.lastFullFetchedAt) >= c.maxIncrementalAge()
+		flight := new(fetchFlight{done: make(chan struct{}), forced: fullSweep})
 		c.flight = flight
 		// fetchIndex only reads prev (it builds its own carry-over
 		// map of value copies), so the current index can be handed
 		// over without a defensive clone.
 		prev := c.index
+		prevUpdated := c.pipelineUpdated
+		prevFetchedAt := c.lastFetchStart
+		if prevFetchedAt.IsZero() {
+			prevFetchedAt = c.fetchedAt
+		}
 		c.mu.Unlock()
-		go c.runFetch(ctx, flight, prev)
+		go c.runFetch(ctx, flight, prev, prevUpdated, prevFetchedAt)
 		// The starter waits on ITS OWN flight rather than looping:
 		// joiners with a stale index are answered instantly above,
 		// but this caller asked for the refresh — it gets the
@@ -428,22 +448,23 @@ func (c *Client) refresh(ctx context.Context, clone bool) ([]Resource, error) {
 			c.mu.Unlock()
 			return nil, err
 		}
-		// The throttle watches lastForceRefreshAt AND fetchedAt: a
-		// successful fetch — Resources' opportunistic refresh or a
-		// prior forced Refresh — published moments ago already IS
-		// the fresh index this call exists to produce; rebuilding it
-		// again inside MinRefreshInterval is duplicate ATC load (the
-		// zero-match retry calls Refresh right after Resources just
-		// fetched, and a Refresh that joined an in-flight fetch must
-		// not fire a second rebuild on wake). fetchedAt can't see
-		// failed attempts — lastForceRefreshAt covers those.
+		// The throttle watches lastForceRefreshAt AND lastFullFetchedAt:
+		// a full /config sweep — cold start, periodic full sweep, or a
+		// prior forced Refresh — published moments ago already IS the
+		// fresh index this call exists to produce; rebuilding it again
+		// inside MinRefreshInterval is duplicate ATC load. An
+		// incremental Resources flight (forced=false) that skipped
+		// /config GETs via last_updated does NOT advance
+		// lastFullFetchedAt, so joining one never suppresses a forced
+		// Refresh. lastFullFetchedAt can't see failed attempts —
+		// lastForceRefreshAt covers those.
 		// The throttle only applies when there IS an index to serve:
 		// on a cold start (index == nil) a second Refresh inside the
 		// window would otherwise clone the nil index and return
 		// (nil, nil) — a silent empty success instead of the fetch
 		// error the caller asked a forced refresh to surface.
 		if c.index != nil &&
-			(c.since(c.fetchedAt) < c.minRefreshInterval() ||
+			(c.since(c.lastFullFetchedAt) < c.minRefreshInterval() ||
 				c.since(c.lastForceRefreshAt) < c.minRefreshInterval()) {
 			index := c.index
 			c.mu.Unlock()
@@ -459,13 +480,18 @@ func (c *Client) refresh(ctx context.Context, clone bool) ([]Resource, error) {
 		// "restored" by a caller unwind: a started fetch really did
 		// happen.
 		c.lastForceRefreshAt = c.clock()
-		flight := new(fetchFlight{done: make(chan struct{})})
+		flight := new(fetchFlight{done: make(chan struct{}), forced: true})
 		c.flight = flight
 		// Same as resources: fetchIndex never mutates prev — no
 		// defensive clone needed.
 		prev := c.index
+		prevUpdated := c.pipelineUpdated
+		prevFetchedAt := c.lastFetchStart
+		if prevFetchedAt.IsZero() {
+			prevFetchedAt = c.fetchedAt
+		}
 		c.mu.Unlock()
-		go c.runFetch(ctx, flight, prev)
+		go c.runFetch(ctx, flight, prev, prevUpdated, prevFetchedAt)
 		// Wait on OUR OWN flight directly via the same helper the
 		// join path uses — never loop back to the top: the throttle
 		// was stamped milliseconds ago, so re-deciding could answer

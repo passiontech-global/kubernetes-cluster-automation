@@ -164,8 +164,8 @@ func TestCiliumMissingCEPForbiddenSkipsAndCarries(t *testing.T) {
 				"", errors.New("forbidden"))
 		})
 	chk.Dyn = dynBlocked
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
-		t.Fatalf("403 census must pass with nil Infra, got %+v", res)
+	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass || res.Infra != nil || res.Why == "" {
+		t.Fatalf("403 census with held tuple must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_cilium_missing_cep_pods",
 		map[string]string{"namespace": "apps", "pod": "app-bare", "node": "w1"}); !ok || v != 1 {

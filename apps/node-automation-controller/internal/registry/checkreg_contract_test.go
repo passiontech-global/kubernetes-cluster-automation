@@ -179,6 +179,15 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"apiserver-admission-token-guard",
 		"k8s-upgrade-gang-guard",
 		"cluster-hygiene-guard",
+		// Wave 8 standalone checks — appended at end of healthRows.
+		"csi-stale-volume-inuse-guard",
+		"autoscaler-runaway-breaker",
+		"pod-terminating-sigkill-guard",
+		"service-endpoints-hygiene-guard",
+		"env-secret-config-drift",
+		"cronjob-allow-runaway-guard",
+		"apiserver-event-churn-guard",
+		"kyverno-updaterequest-guard",
 	}
 	var got []string
 	for _, m := range Modules {

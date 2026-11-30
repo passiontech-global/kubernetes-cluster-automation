@@ -15,7 +15,9 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -867,4 +869,61 @@ func TestEndpointGuardPeerHighWaterPrunedOnExpiryAndDeparture(t *testing.T) {
 			t.Fatalf("active IPs unexpectedly pruned from peerHighWater: %v", g.peerHighWater)
 		}
 	})
+}
+
+// A failed SSOT write during quarantine expiry must NOT drop backends[ip]
+// or memQuarantine[ip]: otherwise the next sweep recovers the IP from
+// the still-present annotation with errStreak=0 and re-counts from scratch.
+func TestEndpointGuardExpiryRetainsStateWhenWriteFails(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		kubeEndpointSlice([]string{"10.0.0.1", "10.0.0.2"}))
+	dyn := testutil.NewDynamicClient(
+		kubeEndpoints([]string{"10.0.0.1", "10.0.0.2"}, nil, []string{"10.0.0.9"}))
+	probes := probeTable{
+		"10.0.0.1": apiHealthyProbe(1000),
+		"10.0.0.2": apiHealthyProbe(1000),
+		"10.0.0.9": {err: errors.New("connection refused")},
+	}
+	g := newEndpointGuard(cs, dyn, probes)
+
+	// Accumulate endpointGuardExpireCyc-1 errors first.
+	for range endpointGuardExpireCyc - 1 {
+		if err := g.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Inject an update failure on endpoints on the expiry cycle.
+	failUpdate := true
+	dyn.PrependReactor("update", "endpoints", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failUpdate {
+			return true, nil, errors.New("apiserver write failed")
+		}
+		return false, nil, nil
+	})
+	if err := g.run(ctx); err == nil {
+		t.Fatal("expected run to return endpoints update error")
+	}
+	if st := g.backends["10.0.0.9"]; st == nil || st.errStreak < endpointGuardExpireCyc {
+		t.Fatalf("backends[10.0.0.9] prematurely dropped/reset on failed write: %+v", st)
+	}
+	if !g.memQuarantine["10.0.0.9"] || !g.quarantineActive {
+		t.Fatalf("memQuarantine/quarantineActive prematurely cleared on failed write")
+	}
+
+	// Clear the write error: the very next sweep must immediately expire
+	// 10.0.0.9 without waiting another endpointGuardExpireCyc cycles.
+	failUpdate = false
+	if err := g.run(ctx); err != nil {
+		t.Fatalf("recovery sweep failed: %v", err)
+	}
+	if _, ok := g.backends["10.0.0.9"]; ok {
+		t.Fatal("backends[10.0.0.9] still present after expiry write succeeded")
+	}
+	if g.memQuarantine["10.0.0.9"] || g.quarantineActive {
+		t.Fatal("quarantine state still active after expiry write succeeded")
+	}
+	if ep := getKubeEndpoints(t, dyn); ep.GetAnnotations()[endpointGuardAnno] != "" {
+		t.Fatalf("quarantine annotation still set: %q", ep.GetAnnotations()[endpointGuardAnno])
+	}
 }

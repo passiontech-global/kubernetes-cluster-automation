@@ -25,8 +25,10 @@ func filterSort(v any, args []any, kw map[string]any) (any, error) {
 	caseSensitive := boolArg(args, kw, "case_sensitive", 1, false)
 	attribute := ""
 	if av, ok := kw["attribute"]; ok {
-		attribute = Stringify(av)
-	} else if len(args) > 2 {
+		if !IsNilOrUndef(av) {
+			attribute = Stringify(av)
+		}
+	} else if len(args) > 2 && !IsNilOrUndef(args[2]) {
 		attribute = Stringify(args[2])
 	}
 	elems := append([]any{}, ToIter(v)...)
@@ -222,7 +224,7 @@ func newSortKey(v any) sortKey {
 			// NaN/±Inf have no float order — map them to sentinels
 			// so the (num, str) pair stays a total preorder; the
 			// string half still distinguishes NaN from +Inf.
-			if fv, isF := v.(float64); isF && math.IsInf(fv, -1) {
+			if fv, isF := toArithFloat(v); isF && math.IsInf(fv, -1) {
 				f = math.Inf(-1)
 			} else {
 				f = math.Inf(1)

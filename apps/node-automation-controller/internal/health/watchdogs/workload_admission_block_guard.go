@@ -344,11 +344,9 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 }
 
 func carryAdmissionBlockByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 2 && lv[1] == kind {
-			rep.Carry(k, lv)
-		}
-	}
+	rep.CarryLedgerWhere(ledger, kind+" list skipped", func(_ string, lv []string) bool {
+		return len(lv) >= 2 && lv[1] == kind
+	})
 }
 
 func classifyAdmissionBlockReason(msg string) string {

@@ -514,3 +514,25 @@ func TestNeighborHysteresisTouchesHeldMtime(t *testing.T) {
 		t.Fatalf("neighbor hysteresis mtime = %v, want %v", fi.ModTime(), now)
 	}
 }
+
+func TestNeighborLatchClearsStaleUnreadableFamily(t *testing.T) {
+	f := kfixture(t)
+	f.r.deps.NeighFlushGuard = true
+	stateFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchNeighborPressure)
+
+	// Arm via ipv6 pinned ticks.
+	f.r.neighPinned = map[string]int{"ipv4": 0, "ipv6": 2}
+	f.r.updateNeighborLatch(map[string]float64{"ipv4": 0.10, "ipv6": 0.95})
+	if _, err := os.Stat(stateFile); err != nil {
+		t.Fatalf("latch not armed on ipv6 pin: %v", err)
+	}
+
+	// ipv6 becomes unreadable (absent from fills) while ipv4 is healthy.
+	f.r.updateNeighborLatch(map[string]float64{"ipv4": 0.10})
+	if _, ok := f.r.neighPinned["ipv6"]; ok {
+		t.Fatal("stale neighPinned[ipv6] was not cleared when ipv6 disappeared")
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatal("latch remained stuck after stale ipv6 family became unreadable")
+	}
+}

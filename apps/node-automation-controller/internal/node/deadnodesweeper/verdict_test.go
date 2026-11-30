@@ -434,6 +434,66 @@ func TestHealthyCanaryName(t *testing.T) {
 			t.Fatalf("healthyCanaryName = %q, want empty (nothing certifies the path)", got)
 		}
 	})
+
+	t.Run("Ready control-plane nodes are excluded from canary selection", func(t *testing.T) {
+		cp1 := ready("cp-1")
+		cp1.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
+		cp2 := ready("cp-2")
+		cp2.Labels = map[string]string{"node-role.kubernetes.io/master": ""}
+		nodes := []corev1.Node{cp1, cp2, ready("w1"), ready("w2"), ready("w3")}
+		if got := healthyCanaryName(nodes); got != "w1" {
+			t.Fatalf("healthyCanaryName = %q, want w1 (CP nodes excluded)", got)
+		}
+		cands := healthyCanaryNames(nodes, 2)
+		if len(cands) != 2 || cands[0] != "w1" || cands[1] != "w2" {
+			t.Fatalf("healthyCanaryNames = %v, want [w1 w2]", cands)
+		}
+		if got := healthyCanaryName([]corev1.Node{cp1, cp2}); got != "" {
+			t.Fatalf("CP-only Ready census must yield empty canary, got %q", got)
+		}
+	})
+}
+
+func TestConfirmedDeadFallbackCanary(t *testing.T) {
+	n := unknownNode("w-dead", 45*time.Minute)
+	cs := fake.NewSimpleClientset(n, stuckTerminatingPod("db", "pg-0", "w-dead", 20*time.Minute))
+
+	t.Run("second Ready worker canary certifies when first worker fails", func(t *testing.T) {
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(),
+			func(_ context.Context, node string) (bool, error) {
+				switch node {
+				case "w-flaky":
+					return false, context.DeadlineExceeded
+				case "w-healthy":
+					return true, nil
+				default:
+					return false, context.DeadlineExceeded
+				}
+			})
+		dead, viaSNR, reason, err := s.confirmedDead(ctx, n, &remediationCache{},
+			map[string]bool{"w-dead": true}, "w-flaky", "w-healthy")
+		if err != nil {
+			t.Fatalf("confirmedDead err = %v", err)
+		}
+		if !dead || viaSNR || reason == "" {
+			t.Fatalf("dead=%v viaSNR=%v reason=%q, want dead=true viaSNR=false", dead, viaSNR, reason)
+		}
+	})
+
+	t.Run("all canaries failing withholds verdict", func(t *testing.T) {
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(),
+			func(context.Context, string) (bool, error) {
+				return false, context.DeadlineExceeded
+			})
+		dead, _, _, err := s.confirmedDead(ctx, n, &remediationCache{},
+			map[string]bool{"w-dead": true}, "w-flaky-1", "w-flaky-2")
+		if err != nil {
+			t.Fatalf("confirmedDead err = %v", err)
+		}
+		if dead {
+			t.Fatal("all canaries failing must withhold verdict")
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

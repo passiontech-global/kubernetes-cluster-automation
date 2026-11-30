@@ -177,6 +177,15 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"apiserver-admission-token-guard", "health"},
 	{"k8s-upgrade-gang-guard", "health"},
 	{"cluster-hygiene-guard", "health"},
+	// Wave 8 standalone checks — appended at end.
+	{"csi-stale-volume-inuse-guard", "health"},
+	{"autoscaler-runaway-breaker", "health"},
+	{"pod-terminating-sigkill-guard", "health"},
+	{"service-endpoints-hygiene-guard", "health"},
+	{"env-secret-config-drift", "health"},
+	{"cronjob-allow-runaway-guard", "health"},
+	{"apiserver-event-churn-guard", "health"},
+	{"kyverno-updaterequest-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -421,6 +430,31 @@ var goldenMetricFamilies = []string{
 	"node_automation_gitops_applicationset_unhealthy",
 	"node_automation_hpa_max_replicas_saturated",
 	"node_automation_certmanager_issuer_unhealthy",
+	// Wave 8 metrics (standalone + extension metrics).
+	"node_automation_apiserver_cluster_events_total",
+	"node_automation_apiserver_event_flooder",
+	"node_automation_apiserver_write_churn_rps",
+	"node_automation_autoscaler_runaway",
+	"node_automation_cel_policy_binding_dangling",
+	"node_automation_cel_policy_expression_error",
+	"node_automation_cert_drift_cainjector_bounces_total",
+	"node_automation_certmanager_acme_solvers_collected_total",
+	"node_automation_cronjob_allow_runaway",
+	"node_automation_csi_stale_volume_inuse",
+	"node_automation_deployment_antiaffinity_wedge",
+	"node_automation_env_secret_config_drift",
+	"node_automation_headless_service_missing_publish_not_ready",
+	"node_automation_image_pull_recovery_deletes_total",
+	"node_automation_kyverno_updaterequests_stuck",
+	"node_automation_lb_ippool_exhausted",
+	"node_automation_lb_ippool_warning",
+	"node_automation_pod_non_oom_sigkill",
+	"node_automation_pod_terminating_stuck",
+	"node_automation_pvc_low_free_inodes",
+	"node_automation_pvc_orphan_sts",
+	"node_automation_service_endpoints_over_capacity",
+	"node_automation_service_lb_vip_conflict",
+	"node_automation_succeeded_jobs_collected_total",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

@@ -12,8 +12,12 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/handler"
 )
 
 func TestParseLocalUsers(t *testing.T) {
@@ -401,5 +405,135 @@ func TestRunGracefulShutdown(t *testing.T) {
 		}
 		_ = pw.Close()
 		<-scanDone
+	})
+}
+
+type stubListenerServer struct {
+	errCh         chan error
+	shutdownCalls atomic.Int32
+	closeCalls    atomic.Int32
+	shutdownErr   error
+	shutdownFn    func(context.Context) error
+	lastBudget    atomic.Int64
+}
+
+func (s *stubListenerServer) Serve() <-chan error { return s.errCh }
+
+func (s *stubListenerServer) Shutdown(ctx context.Context) error {
+	s.shutdownCalls.Add(1)
+	if dl, ok := ctx.Deadline(); ok {
+		s.lastBudget.Store(int64(time.Until(dl)))
+	}
+	if s.shutdownFn != nil {
+		return s.shutdownFn(ctx)
+	}
+	return s.shutdownErr
+}
+
+func (s *stubListenerServer) Close() error {
+	s.closeCalls.Add(1)
+	return nil
+}
+
+type noopBackend struct{}
+
+func (noopBackend) EnsureIndex(context.Context) error           { return nil }
+func (noopBackend) RefreshIndex(context.Context) error          { return nil }
+func (noopBackend) Match(string, []string) []concourse.Resource { return nil }
+func (noopBackend) CheckWebhook(context.Context, concourse.Resource) (int, error) {
+	return http.StatusOK, nil
+}
+
+func TestServeAndShutdownListenerErrors(t *testing.T) {
+	saveSlogDefault(t)
+
+	t.Run("internal_err_gracefully_drains_public_listener", func(t *testing.T) {
+		pub := &stubListenerServer{errCh: make(chan error, 1)}
+		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
+		var ready atomic.Bool
+		wh := handler.New("secret", noopBackend{})
+		client := &concourse.Client{HTTP: &http.Client{}}
+
+		boom := errors.New("accept failed")
+		intSrv.errCh <- boom
+
+		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		if !errors.Is(err, boom) {
+			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+		}
+		if ready.Load() {
+			t.Fatal("ready stayed true after internalErr shutdown")
+		}
+		if got := pub.shutdownCalls.Load(); got != 1 {
+			t.Fatalf("publicSrv.Shutdown calls = %d, want 1", got)
+		}
+		if got := pub.closeCalls.Load(); got != 0 {
+			t.Fatalf("publicSrv.Close calls = %d, want 0 when graceful Shutdown succeeds", got)
+		}
+		if budget := time.Duration(pub.lastBudget.Load()); budget < 8*time.Second || budget > 11*time.Second {
+			t.Fatalf("publicSrv.Shutdown budget = %v, want ~10s", budget)
+		}
+		if got := intSrv.closeCalls.Load(); got != 1 {
+			t.Fatalf("internalSrv.Close calls = %d, want 1", got)
+		}
+		if got := intSrv.shutdownCalls.Load(); got != 0 {
+			t.Fatalf("internalSrv.Shutdown calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("public_err_closes_public_and_drains_internal", func(t *testing.T) {
+		pub := &stubListenerServer{errCh: make(chan error, 1)}
+		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
+		var ready atomic.Bool
+		wh := handler.New("secret", noopBackend{})
+		client := &concourse.Client{HTTP: &http.Client{}}
+
+		boom := errors.New("public accept failed")
+		pub.errCh <- boom
+
+		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		if !errors.Is(err, boom) {
+			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+		}
+		if ready.Load() {
+			t.Fatal("ready stayed true after publicErr shutdown")
+		}
+		if got := pub.closeCalls.Load(); got != 1 {
+			t.Fatalf("publicSrv.Close calls = %d, want 1", got)
+		}
+		if got := pub.shutdownCalls.Load(); got != 0 {
+			t.Fatalf("publicSrv.Shutdown calls = %d, want 0", got)
+		}
+		if got := intSrv.shutdownCalls.Load(); got != 1 {
+			t.Fatalf("internalSrv.Shutdown calls = %d, want 1", got)
+		}
+		if budget := time.Duration(intSrv.lastBudget.Load()); budget < 3*time.Second || budget > 6*time.Second {
+			t.Fatalf("internalSrv.Shutdown budget = %v, want ~5s", budget)
+		}
+	})
+
+	t.Run("internal_err_escalates_to_close_when_public_shutdown_fails", func(t *testing.T) {
+		pub := &stubListenerServer{
+			errCh:       make(chan error, 1),
+			shutdownErr: context.DeadlineExceeded,
+		}
+		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
+		var ready atomic.Bool
+		wh := handler.New("secret", noopBackend{})
+		client := &concourse.Client{HTTP: &http.Client{}}
+
+		boom := errors.New("metrics failed")
+		intSrv.errCh <- boom
+
+		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		if !errors.Is(err, boom) {
+			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+		}
+		if got := pub.shutdownCalls.Load(); got != 1 {
+			t.Fatalf("publicSrv.Shutdown calls = %d, want 1", got)
+		}
+		if got := pub.closeCalls.Load(); got != 1 {
+			t.Fatalf("publicSrv.Close calls = %d, want 1 (escalation on Shutdown error)", got)
+		}
 	})
 }

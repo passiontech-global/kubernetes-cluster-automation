@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -303,7 +304,7 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 					t.Fatal("expected initial sweep to detect resources")
 				}
 
-				// Now inject 403/404 on both IngressClass and Ingress lists -> Pass=true, Infra=nil, held gauges carried.
+				// Now inject 403/404 on both IngressClass and Ingress lists -> Pass=false (held gauges carried), Infra=nil.
 				cs.PrependReactor("list", "ingressclasses", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, errCase.err
 				})
@@ -313,8 +314,8 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 				sctx2 := probetest.SweepCtx(ctx, chk.Deps)
 				res2 := chk.Run(sctx2)
 				probetest.VerifySweep(sctx2)
-				if !res2.Pass || res2.Infra != nil {
-					t.Fatalf("skipped 403/404 Run = %+v, want Pass=true Infra=nil", res2)
+				if res2.Pass || res2.Infra != nil || res2.Why == "" {
+					t.Fatalf("skipped 403/404 Run with held gauges = %+v, want Pass=false Why!=empty Infra=nil", res2)
 				}
 				if v := ptestutil.ToFloat64(ingressNginxDetectedGauge.WithLabelValues("IngressClass", "", "nginx")); v != 1 {
 					t.Fatalf("held IngressClass gauge dropped on 403/404: %v", v)
@@ -599,14 +600,14 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 				res2 := chk.Run(sctx2)
 				probetest.VerifySweep(sctx2)
 
-				if res2.Pass != tc.wantPass {
-					t.Fatalf("Sweep 2 Pass = %v, want %v (res=%+v)", res2.Pass, tc.wantPass, res2)
+				if res2.Pass {
+					t.Fatalf("Sweep 2 Pass = true, want false while held gauges carried (res=%+v)", res2)
 				}
 				if (res2.Infra != nil) != tc.wantInfra {
 					t.Fatalf("Sweep 2 Infra = %v, wantInfra=%v", res2.Infra, tc.wantInfra)
 				}
-				if res2.Why != "" {
-					t.Fatalf("Sweep 2 Why = %q, want empty (no false findings)", res2.Why)
+				if res2.Why == "" || strings.Contains(res2.Why, "uses-other-nginx") {
+					t.Fatalf("Sweep 2 Why = %q, want carried findings only (never uses-other-nginx)", res2.Why)
 				}
 				if v := ptestutil.ToFloat64(ingressNginxDetectedGauge.WithLabelValues("IngressClass", "", customIC)); v != 1 {
 					t.Fatalf("Sweep 2 IngressClass custom-nginx gauge = %v, want 1", v)

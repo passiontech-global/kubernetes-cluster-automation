@@ -5,6 +5,7 @@
 package corednswatchdog
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -55,5 +56,42 @@ func TestCoreDNSRecoverWithoutNodeHasNoHold(t *testing.T) {
 	}
 	if testutil.PodExists(t, cs, corednsNS, "cdns-a") {
 		t.Fatal("baseline: a stale pod with no node evidence must be evicted")
+	}
+}
+
+// A pod carrying AnnoLastPodHealedAt inside the 3m L1 local-remediation
+// lease must yield when run() passes the census pods to recoverWithPods.
+func TestCoreDNSRunYieldsToPodLastHealedAtAnnotation(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	podA := cdnsPod("cdns-a", "10.0.0.1")
+	podA.Annotations = map[string]string{
+		nodecond.AnnoLastPodHealedAt: now.Add(-time.Minute).Format(time.RFC3339),
+	}
+	podB := cdnsPod("cdns-b", "10.0.0.2")
+	cs := fake.NewSimpleClientset(podA, podB, cdnsDeployment(2, 2, nil))
+	w := newCDNSWatchdog(cs)
+	w.now = func() time.Time { return now }
+	w.logHitFn = func(_ context.Context, pod string) string {
+		if pod == "cdns-a" {
+			return "Failed to watch"
+		}
+		return ""
+	}
+	w.dnsFn = func(context.Context, string, string) ([]string, error) {
+		return []string{"10.96.0.1"}, nil
+	}
+	w.panicsFn = func(context.Context, string) (float64, bool) { return 0, true }
+	w.cachedFQDN = "svc.ns.svc.cluster.local"
+	w.cachedWant = map[string]bool{"10.96.0.1": true}
+	w.cachedAt = now
+
+	// Two consecutive sweeps reach corednsStreakMax=2 for cdns-a.
+	for i := range 2 {
+		if err := w.run(ctx); err != nil {
+			t.Fatalf("run %d: %v", i+1, err)
+		}
+	}
+	if !testutil.PodExists(t, cs, corednsNS, "cdns-a") {
+		t.Fatal("stale pod carrying recent AnnoLastPodHealedAt must yield to L1 local remediation")
 	}
 }

@@ -414,7 +414,7 @@ func run(sigCtx context.Context, args []string) error {
 	var pprofBind string
 	var pprofErr atomic.Pointer[error]
 	if pprofAddr != "" {
-		pprofSrv, err := httpx.New(pprofAddr, pprofMux(), pprofServerOpts)
+		pprofSrv, err := httpx.New(pprofAddr, pprofx.NewMux(), pprofServerOpts)
 		if err != nil {
 			log.Error(err, "unable to bind pprof loopback listener", "addr", pprofAddr)
 			return err
@@ -462,15 +462,6 @@ var pprofServerOpts = httpx.Opts{
 	ReadTimeout:       15 * time.Second,
 	WriteTimeout:      0,
 	IdleTimeout:       60 * time.Second,
-}
-
-// pprofMux serves /debug/pprof/* via libs/hostkit/httpx/pprofx so this
-// binary never imports net/http/pprof directly (which mutates
-// http.DefaultServeMux via init()).
-func pprofMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	pprofx.Register(mux)
-	return mux
 }
 
 func canWatchCRDs(ctx context.Context, cs kubernetes.Interface, log logr.Logger) bool {

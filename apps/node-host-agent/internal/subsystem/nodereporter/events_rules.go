@@ -224,6 +224,8 @@ var logRules = []logRule{
 	{nodecond.CondKMSv2Unhealthy, latchdefs.StateEnterRe(latchdefs.LatchKMSv2Unhealthy)},
 	// --- wave-7 self-healing latch→event surface ---
 	{nodecond.CgroupMemoryHighThrottle, latchdefs.StateEnterRe(latchdefs.LatchCgroupMemoryHighThrottle)},
+	// --- wave-8 self-healing latch→event surface ---
+	{nodecond.CondCSIStaleGlobalMount, latchdefs.StateEnterRe(latchdefs.LatchCSIStaleGlobalMount)},
 }
 
 // exitLogRules — STATE-EXIT lines that earn an informational (Normal)
@@ -255,4 +257,6 @@ var exitLogRules = []logRule{
 	{"KMSv2Healthy", latchdefs.StateExitRe(latchdefs.LatchKMSv2Unhealthy)},
 	// Wave-7 self-healing recovery events (DefaultReason spellings).
 	{"CgroupMemoryHighNormal", latchdefs.StateExitRe(latchdefs.LatchCgroupMemoryHighThrottle)},
+	// Wave-8 self-healing recovery events (DefaultReason spellings).
+	{"CSIGlobalMountsHealthy", latchdefs.StateExitRe(latchdefs.LatchCSIStaleGlobalMount)},
 }

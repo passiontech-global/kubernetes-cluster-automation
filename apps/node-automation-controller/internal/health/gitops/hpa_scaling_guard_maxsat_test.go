@@ -57,8 +57,14 @@ func TestHPAScalingGuardMaxReplicasSaturated(t *testing.T) {
 	}
 
 	// Drop currentReplicas below maxReplicas -> recovers and prunes series.
-	_ = unstructured.SetNestedField(hpa.Object, int64(6), "status", "currentReplicas")
-	_, _ = chk.Dyn.Resource(hpaGVR).Namespace("prod").Update(ctx, hpa, metav1.UpdateOptions{})
+	typedHPA, err := cs.AutoscalingV2().HorizontalPodAutoscalers("prod").Get(ctx, "api-hpa", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	typedHPA.Status.CurrentReplicas = 6
+	if _, err := cs.AutoscalingV2().HorizontalPodAutoscalers("prod").Update(ctx, typedHPA, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if res3 := chk.Run(probefw.WithSweepSnapshot(ctx, chk.Deps)); !res3.Pass {
 		t.Fatalf("expected recovered HPA to pass, got %+v", res3)
 	}

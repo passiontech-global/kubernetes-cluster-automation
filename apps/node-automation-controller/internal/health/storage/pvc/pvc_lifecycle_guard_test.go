@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -28,7 +31,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func pvcDeadlockSeries(t *testing.T, ns, pvc, reason string) (float64, bool) {
@@ -341,8 +348,8 @@ func TestPVCLifecycleReleasedPVAndVolumeSnapshotAnd403_404(t *testing.T) {
 	})
 	chk.Dyn = dyn404
 	res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if !res403.Pass || res403.Infra != nil {
-		t.Fatalf("403/404 sweep must pass with nil Infra, got %+v", res403)
+	if res403.Pass || res403.Infra != nil || res403.Why == "" {
+		t.Fatalf("403/404 sweep with held pv-stale must FAIL with Why and nil Infra, got %+v", res403)
 	}
 	if _, ok := pvReleasedStaleSeries(t, "pv-stale", "ceph-block"); !ok {
 		t.Fatal("403 on PVs should carry held pv-stale series")
@@ -561,4 +568,233 @@ func TestPVCLifecycleImmediateSCNotMisclassifiedAsWaitForFirstConsumer(t *testin
 	if v, ok := pvcDeadlockSeries(t, "apps", "pvc-imm", pvcDeadlockPendingTimeout); !ok || v != 1 {
 		t.Fatalf("expected provisioning_timeout=1 for Immediate SC, got v=%v ok=%v", v, ok)
 	}
+}
+
+func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+
+	t.Run("maybeTaintCSIPressureNode does not refund on error and honors TargetBreaker", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}}
+		cs := fake.NewSimpleClientset(node)
+		cs.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+
+		// Patch error consumes the 1 budget grant AND the 1 TargetBreaker slot (no refund on err!=nil).
+		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now, "w1")
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); proceed {
+			t.Fatal("API error on TaintNode must NOT refund budget grant")
+		}
+
+		// Re-arm budget and verify TargetBreaker opens for w1 and refunds the unused budget grant.
+		heal.ConfigureBudget(1, time.Hour)
+		chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now.Add(time.Minute), "w1")
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now.Add(time.Minute)); !proceed {
+			t.Fatal("TargetBreaker denial must refund the unused budget grant")
+		}
+	})
+
+	t.Run("maybeDeleteOldRWOPod honors L1 hold and deletes via heal.DeletePod without InvalidatePods", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		heldNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "w-hold",
+				Annotations: map[string]string{
+					nodecond.AnnoLocalRemediationUntil: now.Add(2 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "old-pod", UID: types.UID("uid-old")},
+			Spec:       corev1.PodSpec{NodeName: "w-hold"},
+		}
+		cs := fake.NewSimpleClientset(heldNode, pod)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+
+		// L1 hold active -> heal.DeletePod defers cleanly without deleting and refunds budget grant.
+		chk.maybeDeleteOldRWOPod(sctx, logr.Discard(), now, "web", pod)
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "old-pod", metav1.GetOptions{}); err != nil {
+			t.Fatalf("L1-held pod should not be deleted, err=%v", err)
+		}
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); !proceed {
+			t.Fatal("L1-hold deferral must refund budget grant")
+		}
+
+		// Clear L1 hold -> heal.DeletePod deletes pod and tombstones UID in sweep overlay (no re-LIST).
+		heal.ConfigureBudget(1, time.Hour)
+		heldNode.Annotations = nil
+		_, _ = cs.CoreV1().Nodes().Update(ctx, heldNode, metav1.UpdateOptions{})
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		_, _ = chk.AllPods(sctx2) // warm pod snapshot
+		podLists := 0
+		cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			podLists++
+			return false, nil, nil
+		})
+		chk.maybeDeleteOldRWOPod(sctx2, logr.Discard(), now.Add(time.Minute), "web", pod)
+		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "old-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("unheld pod should be deleted, err=%v", err)
+		}
+		if !kube.IsPodDeleted(sctx2, pod.UID) {
+			t.Fatal("heal.DeletePod must tombstone pod UID in sweep overlay")
+		}
+		if _, err := chk.AllPods(sctx2); err != nil || podLists != 0 {
+			t.Fatalf("AllPods after maybeDeleteOldRWOPod triggered %d re-LISTs, want 0 (err=%v)", podLists, err)
+		}
+		_ = probefw.SelfHealKey
+	})
+}
+
+func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
+	t.Cleanup(orphanSTSPVCGauge.Reset)
+	base := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("detects absent STS and scaled-down STS PVCs after 7d, leaves opt-in GC off by default", func(t *testing.T) {
+		orphanSTSPVCGauge.Reset()
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg"},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas: ptr.To(int32(1)),
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
+					{ObjectMeta: metav1.ObjectMeta{Name: "data"}},
+				},
+			},
+		}
+		pvcLive := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-pg-0", UID: "pvc-live"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pvcScaledDown := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-pg-1", UID: "pvc-scaled",
+				Annotations: map[string]string{annoOrphanSTSPVCGC: "true"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pvcAbsent := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "wal-gone-0", UID: "pvc-absent",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "gone"}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// Standalone hyphenated PVCs without STS provenance must NEVER be flagged as sts_absent.
+		pvcStandalone1 := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "pg-backup-2026", UID: "pvc-standalone-1",
+				Labels: map[string]string{"app": "pg-backup"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pvcStandalone2 := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "my-app-data-1", UID: "pvc-standalone-2"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// STS with empty VolumeClaimTemplates must NOT match foo-mysts-0 via HasSuffix fallback.
+		stsEmptyVCT := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "mysts"},
+			Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(0))},
+		}
+		pvcEmptyVCT := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "foo-mysts-0", UID: "pvc-emptyvct"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// Mounted scaled-down PVC must never be flagged.
+		pvcMounted := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "data-pg-2", UID: "pvc-mounted"},
+			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		podMounted := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg-2"},
+			Spec: corev1.PodSpec{
+				Volumes: []corev1.Volume{{
+					Name:         "v",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-pg-2"}},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		cs := fake.NewSimpleClientset(sts, stsEmptyVCT, pvcLive, pvcScaledDown, pvcAbsent, pvcStandalone1, pvcStandalone2, pvcEmptyVCT, pvcMounted, podMounted)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+		// First sweep arms 7d ledger without failing.
+		probetest.FreezeNow(p.Deps, base)
+		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+			t.Fatalf("first observation must pass while arming 7d window: %+v", res)
+		}
+
+		// Past 7d -> flags data-pg-1 and wal-gone-0, ignores data-pg-0, mounted data-pg-2, and standalone PVCs.
+		probetest.FreezeNow(p.Deps, base.Add(orphanSTSPVCMinAge+time.Minute))
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL for orphaned STS PVCs >=7d: %+v", res)
+		}
+		if !strings.Contains(res.Why, "db/data-pg-1") || !strings.Contains(res.Why, "db/wal-gone-0") {
+			t.Fatalf("Why missing expected orphan PVCs: %q", res.Why)
+		}
+		for _, ignored := range []string{"data-pg-0", "data-pg-2", "pg-backup-2026", "my-app-data-1", "foo-mysts-0"} {
+			if strings.Contains(res.Why, ignored) {
+				t.Fatalf("Why unexpectedly flagged %s: %q", ignored, res.Why)
+			}
+		}
+		// GC disabled by default -> PVC still exists even with annotation.
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, "data-pg-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("orphan PVC deleted despite env gate off: %v", err)
+		}
+	})
+
+	t.Run("opt-in GC deletes only annotated PVC after live confirmation", func(t *testing.T) {
+		orphanSTSPVCGauge.Reset()
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", "true")
+
+		pvcAnnotated := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-gone-0", UID: "pvc-anno",
+				Annotations: map[string]string{annoOrphanSTSPVCGC: "true"},
+				Labels:      map[string]string{"statefulset.kubernetes.io/pod-name": "gone-0"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		pvcUnannotated := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-gone-1", UID: "pvc-noanno",
+				OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "gone"}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		cs := fake.NewSimpleClientset(pvcAnnotated, pvcUnannotated)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p.Deps, base.Add(orphanSTSPVCMinAge+time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, "data-gone-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("annotated orphan PVC should have been deleted, err=%v", err)
+		}
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, "data-gone-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("unannotated orphan PVC must NOT be deleted: %v", err)
+		}
+	})
 }

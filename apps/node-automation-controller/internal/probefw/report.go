@@ -85,6 +85,59 @@ func (r *SweepReport) Carry(key string, lv []string) {
 	r.register(key, lv)
 }
 
+// CarryLedger re-registers every held tuple from ledger (no-op when
+// ledger.Last() is empty, so Verdict stays Pass on clusters without
+// optional RBAC/CRDs). When at least one tuple is carried, it also
+// appends deterministic finding strings (sorted key + reason) so
+// kuberhealthy_check remains FAIL consistent with the held = 1 gauge.
+func (r *SweepReport) CarryLedger(ledger *state.GaugeLedger[string], reason string) {
+	r.CarryLedgerTo(ledger, reason, r, nil)
+}
+
+// CarryLedgerWhere is CarryLedger filtered to tuples matching pred.
+func (r *SweepReport) CarryLedgerWhere(ledger *state.GaugeLedger[string], reason string,
+	pred func(key string, lv []string) bool) {
+	r.CarryLedgerTo(ledger, reason, r, pred)
+}
+
+// CarryLedgerTo carries held tuples from ledger matching pred (nil
+// matches all) into r, and appends the corresponding findings into
+// summary (defaulting to r when nil). Multi-report checks whose gauge
+// sub-reports close separately from a shared summary report use this
+// so carried tuples still keep the check Verdict at FAIL.
+func (r *SweepReport) CarryLedgerTo(ledger *state.GaugeLedger[string], reason string,
+	summary *SweepReport, pred func(key string, lv []string) bool) {
+
+	if ledger == nil {
+		return
+	}
+	if summary == nil {
+		summary = r
+	}
+	last := ledger.Last()
+	if len(last) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(last))
+	for k, lv := range last {
+		if pred == nil || pred(k, lv) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		r.Carry(k, last[k])
+		detail := k
+		if reason != "" {
+			detail = k + " (" + reason + ")"
+		}
+		summary.Find(detail)
+	}
+}
+
 // Find appends one finding string — for findings decoupled from an
 // emit (the entity carries no series, or its detail is computed
 // away from the emit site).

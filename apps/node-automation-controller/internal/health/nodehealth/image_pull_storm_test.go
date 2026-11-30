@@ -4,15 +4,23 @@
 package nodehealth
 
 import (
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 func TestImagePullStormSingleNamespace(t *testing.T) {
@@ -221,4 +229,140 @@ func imagePullWaitingPod(ns, name, reason, message string, age time.Duration) *c
 		}},
 	}}
 	return pod
+}
+
+func TestImagePullStormFastRecovery(t *testing.T) {
+	t.Cleanup(func() {
+		imagePullBackoffPodsGauge.Reset()
+		registryPullOutageGauge.Set(0)
+	})
+	base := time.Now()
+
+	t.Run("recovers auth ImagePullBackOff on rotated secret and skips permanent/recent/unowned errors", func(t *testing.T) {
+		heal.ConfigureBudget(10, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", "true")
+
+		owner := func(name string) []metav1.OwnerReference {
+			return []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name, UID: types.UID("rs-" + name), Controller: ptr.To(true),
+			}}
+		}
+
+		// 1. Auth 401 with rotated Secret -> deleted.
+		podAuth := imagePullWaitingPod("apps", "auth-1", "ImagePullBackOff", "401 Unauthorized", 8*time.Minute)
+		podAuth.UID = "u-auth"
+		podAuth.OwnerReferences = owner("authapp-1111")
+		podAuth.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}}
+		rotTime := metav1.NewTime(base.Add(-2 * time.Minute))
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: "regcred",
+				CreationTimestamp: metav1.NewTime(base.Add(-24 * time.Hour)),
+				ManagedFields:     []metav1.ManagedFieldsEntry{{Time: &rotTime}},
+			},
+		}
+
+		// 2. Permanent "manifest unknown" -> NEVER deleted even with rotated secret.
+		podPerm := imagePullWaitingPod("apps", "perm-1", "ImagePullBackOff", "manifest unknown: 404 Not Found", 8*time.Minute)
+		podPerm.UID = "u-perm"
+		podPerm.OwnerReferences = owner("permapp-1111")
+		podPerm.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "regcred"}}
+
+		// 3. Transient 503 with cleared window (no recent Failed event >= 2m) -> deleted.
+		podTransCleared := imagePullWaitingPod("apps", "trans-ok", "ImagePullBackOff", "503 Service Unavailable", 5*time.Minute)
+		podTransCleared.UID = "u-tok"
+		podTransCleared.OwnerReferences = owner("transapp-1111")
+
+		// 4. Transient 503 still firing <6m ago (e.g. 4m ago, inside backoff) -> deferred.
+		podTransActive := imagePullWaitingPod("apps", "trans-busy", "ImagePullBackOff", "503 Service Unavailable", 8*time.Minute)
+		podTransActive.UID = "u-tbusy"
+		podTransActive.OwnerReferences = owner("transbusy-1111")
+		recentEv := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-busy"},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "trans-busy"},
+			Reason:         "Failed",
+			Message:        "Failed to pull image: 503 Service Unavailable",
+			LastTimestamp:  metav1.NewTime(base.Add(-4 * time.Minute)),
+		}
+
+		// 5. Unowned standalone pod -> skipped.
+		podSolo := imagePullWaitingPod("apps", "solo-1", "ImagePullBackOff", "503 Service Unavailable", 5*time.Minute)
+		podSolo.UID = "u-solo"
+
+		// 6. Registry port :5000 in Back-off pulling image message must NEVER match "500" -> kept.
+		podPort5000 := imagePullWaitingPod("apps", "port5000-1", "ImagePullBackOff",
+			`Back-off pulling image "registry.internal:5000/team/app:v1"`, 8*time.Minute)
+		podPort5000.UID = "u-p5000"
+		podPort5000.OwnerReferences = owner("p5000-1111")
+
+		cs := fake.NewSimpleClientset(podAuth, sec, podPerm, podTransCleared, podTransActive, recentEv, podSolo, podPort5000)
+		p := testProber(cs)
+		p.Now = func() time.Time { return base }
+		chk := NewImagePullStormCheck(p.Deps)
+		_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+
+		for _, gone := range []string{"auth-1", "trans-ok"} {
+			if _, err := cs.CoreV1().Pods("apps").Get(ctx, gone, metav1.GetOptions{}); err == nil {
+				t.Fatalf("expected pod %s to be deleted for fast recovery", gone)
+			}
+		}
+		for _, kept := range []string{"perm-1", "trans-busy", "solo-1", "port5000-1"} {
+			if _, err := cs.CoreV1().Pods("apps").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+				t.Fatalf("pod %s must NOT be deleted: %v", kept, err)
+			}
+		}
+	})
+
+	t.Run("fails closed on AllEvents error and refunds grant without IncError on 403 Delete", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", "true")
+
+		owner := []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs-1111", UID: "rs-1", Controller: ptr.To(true),
+		}}
+		podTrans := imagePullWaitingPod("apps", "trans-ev-err", "ImagePullBackOff", "503 Service Unavailable", 8*time.Minute)
+		podTrans.UID = "u-everr"
+		podTrans.OwnerReferences = owner
+
+		// 1. AllEvents failure -> transient_cleared fails closed (pod kept).
+		csEvErr := fake.NewSimpleClientset(podTrans)
+		csEvErr.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		pEvErr := testProber(csEvErr)
+		pEvErr.Now = func() time.Time { return base }
+		_ = NewImagePullStormCheck(pEvErr.Deps).Run(probetest.SweepCtx(ctx, pEvErr.Deps))
+		if _, err := csEvErr.CoreV1().Pods("apps").Get(ctx, "trans-ev-err", metav1.GetOptions{}); err != nil {
+			t.Fatalf("AllEvents error must fail closed and keep pod: %v", err)
+		}
+
+		// 2. 403 Forbidden on pod Delete -> zero IncError, refunds budget grant, and
+		// releases workload disruption slot so sibling del-ok still succeeds under budget=1.
+		pod403 := imagePullWaitingPod("apps", "del-403", "ImagePullBackOff", "503 Service Unavailable", 8*time.Minute)
+		pod403.UID = "u-403"
+		pod403.OwnerReferences = owner
+		podSiblingOK := imagePullWaitingPod("apps", "del-ok", "ImagePullBackOff", "503 Service Unavailable", 8*time.Minute)
+		podSiblingOK.UID = "u-delok"
+		podSiblingOK.OwnerReferences = owner
+		cs403 := fake.NewSimpleClientset(pod403, podSiblingOK)
+		cs403.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			da, ok := a.(ktesting.DeleteAction)
+			if ok && da.GetName() == "del-403" {
+				return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+					Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
+				}}
+			}
+			return false, nil, nil
+		})
+		p403 := testProber(cs403)
+		p403.Now = func() time.Time { return base }
+		beforeErrs := probetest.CounterSnapshot(t, p403.Name)
+		_ = NewImagePullStormCheck(p403.Deps).Run(probetest.SweepCtx(ctx, p403.Deps))
+		probetest.AssertCounterDelta(t, p403.Name, beforeErrs, 0)
+		if _, err := cs403.CoreV1().Pods("apps").Get(ctx, "del-ok", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected sibling pod del-ok deleted after 403 refund+disruption release, got err=%v", err)
+		}
+	})
 }

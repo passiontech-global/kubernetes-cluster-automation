@@ -126,3 +126,87 @@ func TestForceDeletePod(t *testing.T) {
 		t.Fatalf("missing contract log line:\n%s", log)
 	}
 }
+
+func TestCanEvictPod(t *testing.T) {
+	isController := true
+	plain := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "app",
+				Name:      "worker",
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "ReplicaSet",
+					Name:       "worker-rs",
+					Controller: &isController,
+				}},
+			},
+		}
+	}
+
+	if !wdeps.CanEvictPod(plain(), wdeps.EvictPolicy{RequireController: true, RejectMirror: true, RejectPVC: true}) {
+		t.Fatal("plain controller-owned pod should be evictable")
+	}
+	if wdeps.CanEvictPod(nil, wdeps.EvictPolicy{}) {
+		t.Fatal("nil pod must not be evictable")
+	}
+
+	term := plain()
+	now := metav1.Now()
+	term.DeletionTimestamp = &now
+	if wdeps.CanEvictPod(term, wdeps.EvictPolicy{}) {
+		t.Fatal("terminating pod must not be evictable")
+	}
+
+	protNS := plain()
+	protNS.Namespace = "kube-system"
+	if wdeps.CanEvictPod(protNS, wdeps.EvictPolicy{AllowStatefulOwner: true}) {
+		t.Fatal("protected namespace pod must not be evictable")
+	}
+
+	crit := plain()
+	crit.Spec.PriorityClassName = "system-node-critical"
+	if wdeps.CanEvictPod(crit, wdeps.EvictPolicy{AllowStatefulOwner: true}) {
+		t.Fatal("critical priority pod must not be evictable")
+	}
+
+	db := plain()
+	db.Labels = map[string]string{"cnpg.io/instanceRole": "primary"}
+	if wdeps.CanEvictPod(db, wdeps.EvictPolicy{AllowStatefulOwner: true}) {
+		t.Fatal("DB quorum pod must not be evictable")
+	}
+
+	sts := plain()
+	sts.OwnerReferences[0].Kind = "StatefulSet"
+	if wdeps.CanEvictPod(sts, wdeps.EvictPolicy{}) {
+		t.Fatal("StatefulSet pod must not be evictable when AllowStatefulOwner=false")
+	}
+	if !wdeps.CanEvictPod(sts, wdeps.EvictPolicy{AllowStatefulOwner: true}) {
+		t.Fatal("StatefulSet pod should be evictable when AllowStatefulOwner=true")
+	}
+
+	bare := plain()
+	bare.OwnerReferences = nil
+	if wdeps.CanEvictPod(bare, wdeps.EvictPolicy{RequireController: true}) {
+		t.Fatal("ownerless pod must not be evictable when RequireController=true")
+	}
+	if !wdeps.CanEvictPod(bare, wdeps.EvictPolicy{}) {
+		t.Fatal("ownerless pod should be evictable when RequireController=false")
+	}
+
+	mirror := plain()
+	mirror.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "hash"}
+	if wdeps.CanEvictPod(mirror, wdeps.EvictPolicy{RejectMirror: true}) {
+		t.Fatal("mirror pod must not be evictable when RejectMirror=true")
+	}
+
+	pvc := plain()
+	pvc.Spec.Volumes = []corev1.Volume{{
+		Name: "data",
+		VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc"},
+		},
+	}}
+	if wdeps.CanEvictPod(pvc, wdeps.EvictPolicy{RejectPVC: true}) {
+		t.Fatal("PVC pod must not be evictable when RejectPVC=true")
+	}
+}

@@ -76,8 +76,16 @@ func selectAttrKey(v any, path string) any {
 }
 
 func filterSelectAttr(v any, args []any, keep bool) (any, error) {
+	items := ToIter(v)
+	if len(items) > maxSeqElems {
+		name := "rejectattr"
+		if keep {
+			name = "selectattr"
+		}
+		return nil, fmt.Errorf("%s: input exceeds max %d elements", name, maxSeqElems)
+	}
 	if len(args) == 0 {
-		return &List{slices.Clone(ToIter(v))}, nil
+		return &List{slices.Clone(items)}, nil
 	}
 	path := Stringify(args[0])
 	testName := ""
@@ -87,7 +95,7 @@ func filterSelectAttr(v any, args []any, keep bool) (any, error) {
 		testArgs = args[2:]
 	}
 	var out []any
-	for _, it := range ToIter(v) {
+	for _, it := range items {
 		val := selectAttrKey(it, path)
 		var ok bool
 		if testName == "" {
@@ -107,12 +115,20 @@ func filterSelectAttr(v any, args []any, keep bool) (any, error) {
 }
 
 func filterTest(v any, args []any, keep bool) (any, error) {
+	items := ToIter(v)
+	if len(items) > maxSeqElems {
+		name := "reject"
+		if keep {
+			name = "select"
+		}
+		return nil, fmt.Errorf("%s: input exceeds max %d elements", name, maxSeqElems)
+	}
 	var out []any
 	if len(args) == 0 {
 		// select/reject with no test filters on truthiness —
 		// `x | select` keeps Truthy items, `| reject` drops them
 		// (previously the whole list passed through unchanged).
-		for _, it := range ToIter(v) {
+		for _, it := range items {
 			if Truthy(it) == keep {
 				out = append(out, it)
 			}
@@ -120,7 +136,7 @@ func filterTest(v any, args []any, keep bool) (any, error) {
 		return &List{out}, nil
 	}
 	testName := Stringify(args[0])
-	for _, it := range ToIter(v) {
+	for _, it := range items {
 		ok, err := runTest(testName, it, args[1:])
 		if err != nil {
 			return nil, err

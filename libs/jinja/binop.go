@@ -63,8 +63,8 @@ func binOp(op string, l, r any) (any, error) {
 			}
 			return nil, fmt.Errorf("cannot concatenate string and %T (use ~ for coercion)", bad)
 		}
-		if lf, ok := toFloat(l); ok {
-			if rf, ok := toFloat(r); ok {
+		if lf, ok := toArithFloat(l); ok {
+			if rf, ok := toArithFloat(r); ok {
 				li, lInt := ToInt(l)
 				ri, rInt := ToInt(r)
 				if lInt && rInt && isNum(l) && isNum(r) &&
@@ -93,8 +93,8 @@ func binOp(op string, l, r any) (any, error) {
 		// str+num. Only num+num, str+str and seq+seq are legal.
 		return nil, fmt.Errorf("unsupported operand types for +: %T and %T", l, r)
 	case "-", "*", "/", "//", "%":
-		lf, lok := toFloat(l)
-		rf, rok := toFloat(r)
+		lf, lok := toArithFloat(l)
+		rf, rok := toArithFloat(r)
 		if !lok || !rok {
 			return nil, fmt.Errorf("non-numeric %s operands", op)
 		}
@@ -228,10 +228,10 @@ func binOp(op string, l, r any) (any, error) {
 		if isNum(l) && isNum(r) {
 			c, ok := numCmp(l, r)
 			if !ok {
-				// A NaN/±Inf operand makes EVERY ordering
-				// comparison false (IEEE-754 / python) — falling
-				// through to the string branch would compare
-				// "NaN" < "5" lexically and answer nonsense.
+				// A NaN operand makes EVERY ordering comparison false
+				// (IEEE-754 / python) — falling through to the string
+				// branch would compare "NaN" < "5" lexically and
+				// answer nonsense.
 				return false, nil
 			}
 			switch op {

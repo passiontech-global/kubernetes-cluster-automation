@@ -766,3 +766,40 @@ func TestSweepVerdictDoesNotPoisonGlobalMaintenance(t *testing.T) {
 		t.Fatalf("globalVerdict.Active = (false, %q) — sweep maintSnapshot poisoned global Verdict", why)
 	}
 }
+
+func TestSharedMedianAndClassifiers(t *testing.T) {
+	for _, tc := range []struct {
+		vals []float64
+		want float64
+	}{
+		{nil, 0},
+		{[]float64{0.01}, 0.01},
+		{[]float64{0.01, 0.9, 0.03}, 0.03},
+		{[]float64{0.01, 0.02, 0.03, 0.04}, 0.025},
+		{[]float64{0.5, 0.6, 0.9}, 0.6},
+	} {
+		orig := append([]float64(nil), tc.vals...)
+		if got := MedianF64(tc.vals); got != tc.want {
+			t.Fatalf("MedianF64(%v) = %v, want %v", tc.vals, got, tc.want)
+		}
+		for i := range orig {
+			if tc.vals[i] != orig[i] {
+				t.Fatalf("MedianF64 mutated input slice: got %v, want %v", tc.vals, orig)
+			}
+		}
+	}
+
+	if !IsCoreSystemNamespace("kube-system") || !IsCoreSystemNamespace("k0s-system") || IsCoreSystemNamespace("apps") {
+		t.Fatal("IsCoreSystemNamespace returned unexpected result")
+	}
+	if !IsProtectedSystemNamespace("flux-system") || !IsProtectedSystemNamespace("cilium") || IsProtectedSystemNamespace("apps") {
+		t.Fatal("IsProtectedSystemNamespace returned unexpected result")
+	}
+	if !IsDBQuorumWorkload(map[string]string{"cnpg.io/cluster": "pg"}) ||
+		!IsDBQuorumWorkload(map[string]string{"postgresql.cnpg.io/cluster": "pg"}) ||
+		!IsDBQuorumWorkload(map[string]string{"operator.crunchydata.com/cluster": "pg"}) ||
+		!IsDBQuorumWorkload(map[string]string{"app.kubernetes.io/part-of": "dragonfly"}) ||
+		IsDBQuorumWorkload(map[string]string{"app": "web"}) {
+		t.Fatal("IsDBQuorumWorkload returned unexpected result")
+	}
+}

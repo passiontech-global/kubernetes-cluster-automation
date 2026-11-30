@@ -57,7 +57,7 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 		{clusterIssuerGVR, "ClusterIssuer"},
 	} {
 		items, err := kube.ListAll(ctx,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.DynamicPage(a.dyn.Resource(src.gvr)))
 		switch {
 		case err == nil:

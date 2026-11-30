@@ -137,6 +137,8 @@ func scalarStr(v any) string {
 		return t
 	case int64:
 		return strconv.FormatInt(t, 10)
+	case float32:
+		return strconv.FormatFloat(float64(t), 'f', -1, 32)
 	case float64:
 		return strconv.FormatFloat(t, 'f', -1, 64)
 	case bool:

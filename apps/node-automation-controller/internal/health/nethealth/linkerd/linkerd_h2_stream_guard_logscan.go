@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // linkerdH2StormMarkers are the proxy-log signatures of an HTTP/2
@@ -155,15 +157,26 @@ func (p *linkerdH2StreamGuardCheck) linkerdSuspectPods(
 		// keeps the TCP connection open AND the pod Running).
 		`sum by (namespace, pod) (increase(response_total{classification="failure"}[30m])) > 0`,
 	}
+	results := make([][]promq.Sample, len(queries))
+	errs := make([]error, len(queries))
+	var eg errgroup.Group
+	eg.SetLimit(len(queries))
+	for i, q := range queries {
+		eg.Go(func() error {
+			results[i], errs[i] = p.PromQuery(ctx, q)
+			return nil
+		})
+	}
+	_ = eg.Wait()
+
 	suspect := map[string]bool{}
 	conclusive := true
-	for _, q := range queries {
-		series, err := p.PromQuery(ctx, q)
-		if err != nil {
+	for i := range queries {
+		if errs[i] != nil {
 			conclusive = false
 			continue
 		}
-		for _, s := range series {
+		for _, s := range results[i] {
 			if s.Value <= 0 {
 				continue
 			}

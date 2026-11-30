@@ -10,6 +10,7 @@ package agent
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,7 +102,7 @@ func TestSuperviseRenewsLivenessPerRestart(t *testing.T) {
 		return first != nil
 	})
 	waitFor(t, "first entry stamp", func() bool {
-		return !first.Fallback().LastBeat().IsZero()
+		return first.Fallback().Stamped()
 	})
 
 	// Run returned while ctx is live → restart counted → attempt 2
@@ -123,7 +124,7 @@ func TestSuperviseRenewsLivenessPerRestart(t *testing.T) {
 	// The renewed registry carries no dead beats and gets a fresh
 	// run-entry stamp on the new attempt.
 	waitFor(t, "renewed entry stamp", func() bool {
-		return !second.Fallback().LastBeat().IsZero()
+		return second.Fallback().Stamped()
 	})
 	if got := len(second.LoopBeats()); got != 0 {
 		t.Fatalf("renewed registry carries %d loop beats want 0", got)
@@ -134,7 +135,10 @@ func TestRunnerRunWithHeartbeatKeepsLivenessHealthy(t *testing.T) {
 	a := &Agent{}
 	sb := &subBeat{}
 	sb.active.Store(true)
-	live := cycle.NewLiveness()
+	var clk atomic.Int64
+	live := cycle.NewLivenessWithClock(func() time.Duration {
+		return time.Duration(clk.Load())
+	})
 	sb.live.Store(live)
 	a.beats.Store("kinedb", sb)
 
@@ -160,9 +164,10 @@ func TestRunnerRunWithHeartbeatKeepsLivenessHealthy(t *testing.T) {
 	if len(beats) != 1 {
 		t.Fatalf("LoopBeats() len = %d, want 1", len(beats))
 	}
-	// Backdate the loop beat; RunWithHeartbeat inside Runner.Run must stamp
-	// THIS loop beat (not l.fallback) so livenessWedged recovers to false.
-	beats[0].StampAt(time.Now().Add(-24 * time.Hour))
+	// Advance clock by 24h so the initial entry beat exceeds its staleness budget;
+	// RunWithHeartbeat inside Runner.Run must stamp THIS loop beat (not l.fallback)
+	// so livenessWedged recovers to false.
+	clk.Add(int64(24 * time.Hour))
 	waitFor(t, "RunWithHeartbeat refreshes loop beat", func() bool {
 		return !a.livenessWedged()
 	})

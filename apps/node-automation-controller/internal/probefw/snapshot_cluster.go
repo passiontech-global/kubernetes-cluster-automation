@@ -15,7 +15,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	nodev1 "k8s.io/api/node/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -303,5 +305,53 @@ func (d *Deps) AllResourceQuotas(ctx context.Context) ([]corev1.ResourceQuota, e
 		return kube.ListAll(lctx,
 			snapshotListOpts(),
 			kube.ResourceQuotas(d.CS, metav1.NamespaceAll))
+	})
+}
+
+// AllLimitRanges is the core/v1 LimitRange census across all namespaces. Read-only.
+func (d *Deps) AllLimitRanges(ctx context.Context) ([]corev1.LimitRange, error) {
+	s := sweepSnap(ctx)
+	return s.limitRanges.get(func(bool) ([]corev1.LimitRange, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			kube.LimitRanges(d.CS, metav1.NamespaceAll))
+	})
+}
+
+// AllPriorityClasses is the scheduling.k8s.io/v1 PriorityClass census. Read-only.
+func (d *Deps) AllPriorityClasses(ctx context.Context) ([]schedulingv1.PriorityClass, error) {
+	s := sweepSnap(ctx)
+	return s.priorityClasses.get(func(bool) ([]schedulingv1.PriorityClass, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]schedulingv1.PriorityClass, string, error) {
+				page, err := d.CS.SchedulingV1().PriorityClasses().List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}
+
+// AllRuntimeClasses is the node.k8s.io/v1 RuntimeClass census. Read-only.
+func (d *Deps) AllRuntimeClasses(ctx context.Context) ([]nodev1.RuntimeClass, error) {
+	s := sweepSnap(ctx)
+	return s.runtimeClasses.get(func(bool) ([]nodev1.RuntimeClass, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]nodev1.RuntimeClass, string, error) {
+				page, err := d.CS.NodeV1().RuntimeClasses().List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
 	})
 }

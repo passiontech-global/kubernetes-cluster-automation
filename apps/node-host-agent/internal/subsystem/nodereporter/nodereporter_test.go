@@ -253,6 +253,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.CondKMSv2Unhealthy:       {"KMSv2Healthy", "KMSv2 encryption provider socket and /healthz/kms-provider-* probes healthy"},
 		// wave-7 self-healing latch→condition surface.
 		nodecond.CgroupMemoryHighThrottle: {"CgroupMemoryHighNormal", "no pod cgroup silently throttling on memory.high without OOMKill"},
+		// wave-8 self-healing latch→condition surface.
+		nodecond.CondCSIStaleGlobalMount: {"CSIGlobalMountsHealthy", "all mounted CSI globalmounts referenced by active pods or containerd tasks"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

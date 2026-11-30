@@ -79,29 +79,30 @@ func (n *Deps) stampLocalRemediation(ctx context.Context) {
 }
 
 // NebulaRestart restarts nebula@<net> through the shared
-// last-nebula-restart budget.
-func (n *Deps) NebulaRestart(ctx context.Context) {
+// last-nebula-restart budget, reporting whether the restart succeeded.
+func (n *Deps) NebulaRestart(ctx context.Context) bool {
 	net := n.Watchdog().NebulaNet
 	if n.Systemd() == nil {
 		n.State.SuspectLog("nebula-no-systemd",
 			"nebula restart skipped — no systemd client", suspectLogCadence)
-		return
+		return false
 	}
 	if n.holdEmergencyHeal(ctx) {
 		n.State.SuspectLog(latchdefs.LatchNebulaIsolated,
 			"suspect: nebula unhealthy but cluster maintenance in progress — holding restart",
 			suspectLogCadence)
-		return
+		return false
 	}
 	n.stampLocalRemediation(ctx)
 	if err := n.Systemd().Restart(ctx, "nebula@"+net); err != nil {
 		n.State.AppendLog(fmt.Sprintf("nebula@%s restart failed: %v", net, err))
-		return
+		return false
 	}
 	n.Actions.WithLabelValues(checkNebula, "restart").Inc()
 	// DNS flows pinned to conntrack entries through the dead tunnel
 	// stay blackholed until expiry — flush them now.
 	n.FlushStaleUDPConntrack(ctx, checkNebula)
+	return true
 }
 
 // CheckNebulaHealth — module 13: socket bound, tun addressed, stats
@@ -201,12 +202,11 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 			n.State.SuspectLog(latchdefs.LatchNebulaIsolated,
 				"suspect: nebula unhealthy but cluster maintenance in progress — holding restart",
 				suspectLogCadence)
-		} else {
+		} else if n.NebulaRestart(ctx) {
 			n.State.AppendLog(fmt.Sprintf(latchdefs.ActionNebulaRestart+
 				"%s - %s (persisted %dx)", net, reason, *fails))
 			n.State.RateSpend("last-nebula-restart")
 			n.NebulaFails, n.NebulaDpFail = 0, 0
-			n.NebulaRestart(ctx)
 		}
 	} else {
 		// Confirmed streak but the restart budget is spent — the

@@ -37,6 +37,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -351,6 +352,10 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// needs it for heal.EvictPod's L1↔L3 local-remediation yield,
 	// which would otherwise see an unscheduled synthetic pod.
 	podNode := map[string]string{}
+	// podMap carries a lean copy (UID, Annotations, OwnerReferences,
+	// NodeName) so recoverWithPods preserves AnnoLastPodHealedAt for
+	// L1 local-remediation yield without pinning the full pod list.
+	podMap := map[string]*corev1.Pod{}
 	totalPods := 0
 	var crashLoopPods []*corev1.Pod
 	loopUID := map[string]types.UID{}
@@ -381,6 +386,16 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 		podIP[p.Name] = p.Status.PodIP
 		podUID[p.Name] = p.UID
 		podNode[p.Name] = p.Spec.NodeName
+		podMap[p.Name] = &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            p.Name,
+				Namespace:       p.Namespace,
+				UID:             p.UID,
+				Annotations:     maps.Clone(p.Annotations),
+				OwnerReferences: slices.Clone(p.OwnerReferences),
+			},
+			Spec: corev1.PodSpec{NodeName: p.Spec.NodeName},
+		}
 	}
 	// Release the full slice (non-crashloop pods are dropped).
 	podItems = nil
@@ -561,7 +576,7 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	slices.Sort(suspects)
 	log.Info("STALE coredns replicas — dead watch or panic",
 		"stale", len(suspects), "total", len(podIP), "pods", suspects)
-	staleErr := w.recover(ctx, suspects, podUID, podNode, len(podIP))
+	staleErr := w.recoverWithPods(ctx, suspects, podUID, podNode, podMap, len(podIP))
 	return errors.Join(loopErr, staleErr)
 }
 

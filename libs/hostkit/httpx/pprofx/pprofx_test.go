@@ -21,6 +21,26 @@ func TestRegister(t *testing.T) {
 	}
 }
 
+func TestNewMux(t *testing.T) {
+	mux := NewMux()
+	if mux == nil {
+		t.Fatal("NewMux returned nil")
+	}
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/cmdline", "/debug/pprof/symbol"} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code == http.StatusNotFound {
+			t.Fatalf("%s returned 404 on NewMux", path)
+		}
+	}
+	// Each call returns an independent mux.
+	mux2 := NewMux()
+	if mux == mux2 {
+		t.Fatal("NewMux returned the same mux pointer across calls")
+	}
+}
+
 func TestHandlers(t *testing.T) {
 	const want = "/debug/pprof/"
 	handlers := Handlers()

@@ -142,17 +142,33 @@ func memoizedDirectWrite(cleanPath string, rptr uintptr, rgen uint64, write func
 	return true, nil
 }
 
-func memoizeBindMount(cleanPath string, rptr uintptr, rgen uint64) {
+func memoizeBindMountLocked(cleanPath string, rptr uintptr, rgen uint64) {
 	id, ok := statFileIdentity(cleanPath)
 	if !ok {
 		return
 	}
-	bindMountMu.Lock()
-	defer bindMountMu.Unlock()
 	if _, exists := bindMountMemo[cleanPath]; !exists && len(bindMountMemo) >= bindMountMemoCap {
 		return
 	}
 	bindMountMemo[cleanPath] = bindMountEntry{renamePtr: rptr, renameGen: rgen, id: id}
+}
+
+func fallbackDirectWrite(cleanPath string, rptr uintptr, rgen uint64, ebusy bool, write func() error) error {
+	bindMountMu.Lock()
+	defer bindMountMu.Unlock()
+	if err := write(); err != nil {
+		if ebusy {
+			// If a concurrent writer already memoized cleanPath while
+			// our rename failed, evict the entry on direct-write error
+			// so the next call re-probes rename(2).
+			delete(bindMountMemo, cleanPath)
+		}
+		return err
+	}
+	if ebusy {
+		memoizeBindMountLocked(cleanPath, rptr, rgen)
+	}
+	return nil
 }
 
 // warnRenameFallback emits the once-per-path fallback warning.
@@ -213,7 +229,7 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 		return err
 	}
 	opts := Opts{
-		Stage: StageTempPattern(".tmp-" + filepath.Base(path) + "-*"),
+		Stage: StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
 		Mode:  0o644,
 	}
 	if noSync {
@@ -221,7 +237,7 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 	} else {
 		opts.DirSync = true
 	}
-	err := WriteFile(path, data, opts)
+	err := WriteFile(cleanPath, data, opts)
 	if err == nil {
 		return nil
 	}
@@ -229,46 +245,43 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 		return err
 	}
 	warnRenameFallback(cleanPath, err)
-	if derr := directWrite(); derr != nil {
-		return derr
-	}
-	if isBindMountEBUSYErr(err) {
-		memoizeBindMount(cleanPath, rptr, rgen)
-	}
-	return nil
+	return fallbackDirectWrite(cleanPath, rptr, rgen, isBindMountEBUSYErr(err), directWrite)
 }
 
 // writeFileDirect is the shared direct-write core behind
 // WriteFileDirect, WriteFileDirectNoSync, and WriteFileAtomic*'s
-// EBUSY/EXDEV fallback: open/truncate in place, write data, optionally
-// fsync the file (syncFile), and propagate Close errors only when
-// write+sync succeeded. When dirSyncOnCreate is true and the target
-// did not exist beforehand (EXDEV on an absent target), the parent
-// directory is fsynced too to match WriteFile's DirSync contract.
+// EBUSY/EXDEV fallback: open/truncate in place, chmod 0644 on create
+// (so umask cannot hide newly created EXDEV targets from other readers),
+// write data, optionally fsync the file (syncFile), and propagate Close
+// errors only when write+sync succeeded. When dirSyncOnCreate is true
+// and the target did not exist beforehand (EXDEV on an absent target),
+// the parent directory is fsynced too to match WriteFile's DirSync contract.
 func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) error {
-	created := false
-	if dirSyncOnCreate {
-		_, statErr := os.Lstat(path)
-		created = os.IsNotExist(statErr)
-	}
+	_, statErr := os.Lstat(path)
+	created := os.IsNotExist(statErr)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
 	var werr error
-	if n, err := f.Write(data); err != nil {
-		werr = err
-	} else if n < len(data) {
-		werr = io.ErrShortWrite
-	} else if syncFile {
-		if err := f.Sync(); err != nil {
+	if created {
+		werr = f.Chmod(0o644)
+	}
+	if werr == nil {
+		if n, err := f.Write(data); err != nil {
 			werr = err
+		} else if n < len(data) {
+			werr = io.ErrShortWrite
+		} else if syncFile {
+			if err := f.Sync(); err != nil {
+				werr = err
+			}
 		}
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
-	if werr == nil && created {
+	if werr == nil && dirSyncOnCreate && created {
 		werr = syncDir(filepath.Dir(path))
 	}
 	return werr

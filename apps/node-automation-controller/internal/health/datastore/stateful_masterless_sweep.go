@@ -197,29 +197,17 @@ func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
 
 	if c.sts != nil {
 		return c.sts, func(ctx context.Context, data []byte) error {
-			if _, err := p.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(ctx,
+			_, err := p.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(ctx,
 				c.sts.Name, types.MergePatchType, data,
-				metav1.PatchOptions{}); err != nil {
-				return err
-			}
-			// Mirror the landed annotation patch onto the LISTED
-			// object — one StatefulSet can back several master-role
-			// Services, and each candidate's stamp reads the shared
-			// copy: without the mirror a second stamp computes its
-			// first-seen map from pre-patch state and drops the
-			// sibling's just-written key.
-			probefw.MergeAnnoPatchLocally(ctx, c.sts, data)
-			return nil
+				metav1.PatchOptions{})
+			return err
 		}
 	}
 	return c.svcObj, func(ctx context.Context, data []byte) error {
-		if _, err := p.CS.CoreV1().Services(c.ns).Patch(ctx,
+		_, err := p.CS.CoreV1().Services(c.ns).Patch(ctx,
 			c.svc, types.MergePatchType, data,
-			metav1.PatchOptions{}); err != nil {
-			return err
-		}
-		probefw.MergeAnnoPatchLocally(ctx, c.svcObj, data)
-		return nil
+			metav1.PatchOptions{})
+		return err
 	}
 }
 

@@ -33,6 +33,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 // stuckTerminatingKey identifies one emitted
@@ -69,22 +70,26 @@ type failedJobsJanitor struct {
 	// vanished) gets its series deleted so /metrics never leaks a
 	// stale "stuck" series.
 	stuckEmitted state.GaugeLedger[stuckTerminatingKey]
+	// succeededJobGCDisabled opts out of the default-ON Wave 8 #6b
+	// Complete-Job >7d TTL GC (NODE_AUTOMATION_SUCCEEDED_JOB_GC_ENABLED=false).
+	succeededJobGCDisabled bool
 }
 
 // Setup registers the hourly sweep (was crontab 17 * * * *). d.Dyn
 // carries the dynamic client the buildrun-ttl-sweep/run-workspace-reaper completed-run TTL
 // sweep and the CRD half of the workspace-PVC reaper need — pass nil
-// only in tests that never exercise them. The gate rides
-// shared.SetupNoConfig like every module: Deps.Disabled registers
-// nothing (no knobs to parse — SetupNoConfig is the module's shape).
+// only in tests that never exercise them.
 func Setup(d shared.Deps) error {
-	return shared.SetupNoConfig(d, func() error {
+	return shared.SetupWithConfig(d, func() bool {
+		return envx.Gate("NODE_AUTOMATION_SUCCEEDED_JOB_GC_ENABLED", true)
+	}, func(succeededGC bool) error {
 		j := &failedJobsJanitor{
-			cs:    d.CS,
-			dyn:   d.Dyn,
-			meta:  d.Meta,
-			queue: d.Name,
-			now:   shared.SystemClock,
+			cs:                     d.CS,
+			dyn:                    d.Dyn,
+			meta:                   d.Meta,
+			queue:                  d.Name,
+			now:                    shared.SystemClock,
+			succeededJobGCDisabled: !succeededGC,
 		}
 		return shared.AddPeriodic(d.Mgr, j.queue, 60*time.Minute, j.run)
 	})

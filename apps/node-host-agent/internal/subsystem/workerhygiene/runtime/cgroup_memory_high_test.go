@@ -124,3 +124,31 @@ func TestCgroupMemoryHighThrottleSkipsOOMKillAndNodeThrash(t *testing.T) {
 		}
 	})
 }
+
+func TestCgroupChecksSharePodSliceMemo(t *testing.T) {
+	e := fixture(t)
+	cgRoot := filepath.Join(t.TempDir(), "cgroup")
+	e.H.Cfg.Runtime.CgroupRoot = cgRoot
+	podSlice := "kubepods-burstable.slice/kubepods-burstable-pod7777_8888.slice"
+	sliceDir := filepath.Join(cgRoot, "kubepods.slice", podSlice)
+
+	cgThrottle := e.H.Check(wdeps.CheckCgroupThrottle)
+	memHigh := e.H.Check(wdeps.CheckCgroupMemoryHighThrottle)
+
+	for i, high := range []int64{10, 20, 30} {
+		writePodMemHighFixture(t, cgRoot, podSlice, high, 0, 25.0)
+		ce := &wdeps.CycleEnv{WorkerActive: true, MemoPodCgroup: true}
+		cgThrottle.Run(context.Background(), ce)
+		// Remove cgroup stat files before the second check in the same cycle:
+		// CgroupMemoryHighThrottleCheck must reuse CycleEnv's memoized scan.
+		_ = os.Remove(filepath.Join(sliceDir, "memory.events"))
+		_ = os.Remove(filepath.Join(sliceDir, "memory.pressure"))
+		memHigh.Run(context.Background(), ce)
+		if i < 2 && e.H.State.Exists(latchdefs.LatchCgroupMemoryHighThrottle) {
+			t.Fatalf("cycle %d latched early", i+1)
+		}
+	}
+	if !e.H.State.Exists(latchdefs.LatchCgroupMemoryHighThrottle) {
+		t.Fatal("expected LatchCgroupMemoryHighThrottle via shared CycleEnv cgroup sample")
+	}
+}

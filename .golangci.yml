@@ -161,19 +161,6 @@ linters:
             - "**/internal/subsystem/**"
           deny:
             - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/ops", desc: "subsystem must not import ops cmd wrappers; shared domain logic lives in internal/domain or the owning subsystem"}
-        # internal/testutil is test scaffolding: production code must
-        # not import it. The three depstest fixture packages are the
-        # sanctioned exception — they ARE the exported test harness
-        # domain subpackages' external test files drive.
-        nha-no-testutil:
-          files:
-            - "**/internal/**"
-            - "!**/internal/**/*_test.go"
-            - "!**/wdepstest/**"
-            - "!**/cdepstest/**"
-            - "!**/kdepstest/**"
-          deny:
-            - {pkg: "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil", desc: "internal/testutil is test scaffolding; production code must not import it"}
         # These helpers are ordinary (non-_test.go) packages so sibling
         # EXTERNAL test packages can import them — which also makes
         # them importable by production code. Deny that: a shipped

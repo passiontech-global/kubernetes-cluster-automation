@@ -212,7 +212,6 @@ func (f *Feeder) Tick(ctx context.Context) {
 // is a chance to stop before the shared last-restart budget is spent.
 func (f *Feeder) remediate(ctx context.Context) {
 	d := f.d
-	d.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate").Inc()
 	d.State.AppendLog("kubelet-remediate: healthz :10248 down ~60s — running ordered gates before k0sworker restart")
 
 	// G0 re-probe — the shell's Gate 1: probe :10248 twice ~3s apart
@@ -306,6 +305,7 @@ func (f *Feeder) remediate(ctx context.Context) {
 	// G6 act — the budget was already spent atomically above (shell
 	// parity: a hung/failed restart still consumed it). reset-failed
 	// first so a stale failed state can't wedge the unit's next start.
+	d.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate").Inc()
 	d.State.AppendLog(fmt.Sprintf(latchdefs.ActionK0sworkerRestart+
 		" (reason=systemd-watchdog-kubelet-healthz-60s fails=%d)",
 		d.Cfg.Kubelet.WdMaxFail))

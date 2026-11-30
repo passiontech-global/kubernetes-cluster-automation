@@ -47,7 +47,7 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// ADDITION to the stale-ingest sweep below. Below the
 	// watermark (periodic rescan only) it never fires.
 	if diskHigh {
-		maybePruneContentStore(c.d, ctx)
+		maybePruneContentStore(c.d, ctx, e)
 	}
 	entries, err := os.ReadDir(c.d.Cfg.Ctr.IngestDir)
 	if err != nil {
@@ -127,8 +127,8 @@ func (c *IngestGCCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // Only leases past Cfg.Ctr.IngestStaleAge (2h) are touched — a
 // fresh label-less lease may belong to a pull still in flight —
 // and the pass is bounded by MaxTaskClean per cycle.
-func maybeReapOrphanLeases(d *wdeps.Deps, ctx context.Context) {
-	leases, err := d.Cfg.Seams.Ctr.Leases(ctx)
+func maybeReapOrphanLeases(d *wdeps.Deps, ctx context.Context, e *wdeps.CycleEnv) {
+	leases, err := d.CycleLeases(ctx, e)
 	if err != nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: ctr-ingest-gc lease list failed: %v", err))
@@ -160,10 +160,10 @@ func maybeReapOrphanLeases(d *wdeps.Deps, ctx context.Context) {
 	}
 }
 
-func maybePruneContentStore(d *wdeps.Deps, ctx context.Context) {
+func maybePruneContentStore(d *wdeps.Deps, ctx context.Context, e *wdeps.CycleEnv) {
 	// Lease reaper FIRST: an orphan lease pins the blobs the prune
 	// would drop — reaping it lets this GC pass actually reclaim.
-	maybeReapOrphanLeases(d, ctx)
+	maybeReapOrphanLeases(d, ctx, e)
 	if !d.State.RateTrySpend("last-content-gc", contentPruneInterval) {
 		return
 	}

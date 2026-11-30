@@ -347,12 +347,27 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 		log.Info("WARN: relist storm cronjob restore list failed", "error", err)
 		return false
 	}
-	ok := true
+	var targets []*batchv1.CronJob
 	for i := range cjs {
 		cj := &cjs[i]
-		if kube.EffectiveAnno(ctx, cj, kube.AnnoRelistStormSuspendedBy) == "" {
-			continue
+		if kube.EffectiveAnno(ctx, cj, kube.AnnoRelistStormSuspendedBy) != "" {
+			targets = append(targets, cj)
 		}
+	}
+	if len(targets) == 0 {
+		return true
+	}
+	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
+		probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), 0, now)
+	switch {
+	case unverifiable:
+		metrics.IncError(p.Name)
+		return false
+	case !proceed:
+		return false
+	}
+	ok := true
+	for _, cj := range targets {
 		patch := []byte(fmt.Sprintf(
 			`{"spec":{"suspend":false},"metadata":{"annotations":{%q:null}}}`,
 			kube.AnnoRelistStormSuspendedBy))

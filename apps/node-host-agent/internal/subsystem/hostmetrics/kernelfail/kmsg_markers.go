@@ -59,16 +59,25 @@ func (r *Runner) noteHostOOMKill(msg string, st *kernelScanState) {
 	if !host {
 		return
 	}
-	r.deps.Store.Incr(kmsgOOMCountFile)
 	now := r.deps.Clock.Now()
-	p := r.statePath(kmsgOOMVictimFile)
 	content := strconv.FormatInt(now.Unix(), 10) + " " + comm + "\n"
+	if st != nil && st.batch != nil {
+		st.batch.oomCount++
+		st.batch.oomVictim = content
+	} else {
+		r.deps.Store.Incr(kmsgOOMCountFile)
+		r.writeKmsgVictimMarker(content)
+	}
+	logger().Warn("hostmetrics: host-level OOM kill observed",
+		"comm", comm, "memcg", ctxMemcg(ctx))
+}
+
+func (r *Runner) writeKmsgVictimMarker(content string) {
+	p := r.statePath(kmsgOOMVictimFile)
 	if err := fsx.WriteFileAtomicBytes(p, []byte(content)); err != nil {
 		logger().Warn("hostmetrics: host-oom victim marker write failed",
 			"path", p, "error", err)
 	}
-	logger().Warn("hostmetrics: host-level OOM kill observed",
-		"comm", comm, "memcg", ctxMemcg(ctx))
 }
 
 // noteKernelFsError records the latest kernel filesystem/block error —
@@ -78,9 +87,17 @@ func (r *Runner) noteKernelFsError(msg string) {
 	if len(detail) > 200 {
 		detail = detail[:200]
 	}
-	p := r.statePath(kmsgFsErrorFile)
 	content := strconv.FormatInt(r.deps.Clock.Now().Unix(), 10) + " " +
 		detail + "\n"
+	if r.kscan.batch != nil {
+		r.kscan.batch.fsError = content
+		return
+	}
+	r.writeKmsgFsErrorMarker(content)
+}
+
+func (r *Runner) writeKmsgFsErrorMarker(content string) {
+	p := r.statePath(kmsgFsErrorFile)
 	if err := fsx.WriteFileAtomicBytes(p, []byte(content)); err != nil {
 		logger().Warn("hostmetrics: kmsg fs-error marker write failed",
 			"path", p, "error", err)

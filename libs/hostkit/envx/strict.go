@@ -166,7 +166,7 @@ func gateIntentWarnOnce(key string) bool {
 // never land here; anything else in the vocabulary is a mis-cased or
 // synonym spelling that quietly fell back to the default.
 func looksLikeGateIntent(v string) bool {
-	switch strings.ToLower(v) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "0", "true", "false", "yes", "no", "on", "off":
 		return true
 	}

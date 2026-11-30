@@ -503,6 +503,18 @@ func NewKube(nodeName string, cs kubernetes.Interface) *Coord {
 		},
 		PatchNodeStatus: func(ctx context.Context, cond StatusCondition) error {
 			now := metav1.Now()
+			transitionTime := now
+			if existing, gerr := cs.CoreV1().Nodes().Get(ctx, nodeName,
+				metav1.GetOptions{ResourceVersion: "0"}); gerr == nil {
+				for _, c := range existing.Status.Conditions {
+					if string(c.Type) == cond.Type &&
+						string(c.Status) == cond.Status &&
+						!c.LastTransitionTime.IsZero() {
+						transitionTime = c.LastTransitionTime
+						break
+					}
+				}
+			}
 			payload, err := json.Marshal(map[string]any{
 				"status": map[string]any{
 					"conditions": []map[string]any{{
@@ -511,7 +523,7 @@ func NewKube(nodeName string, cs kubernetes.Interface) *Coord {
 						"reason":             cond.Reason,
 						"message":            cond.Message,
 						"lastHeartbeatTime":  now.UTC().Format(time.RFC3339),
-						"lastTransitionTime": now.UTC().Format(time.RFC3339),
+						"lastTransitionTime": transitionTime.UTC().Format(time.RFC3339),
 					}},
 				},
 			})

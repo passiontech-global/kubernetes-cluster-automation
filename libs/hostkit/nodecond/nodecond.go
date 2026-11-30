@@ -130,6 +130,9 @@ const (
 
 	// Wave-7 self-healing additions.
 	CgroupMemoryHighThrottle = "CgroupMemoryHighThrottle" // cgroup v2 memory.high silent throttling + memory PSI pressure (cgroup-memory-high-throttle latch)
+
+	// Wave-8 self-healing additions.
+	CondCSIStaleGlobalMount = "CSIStaleGlobalMount" // stale CSI globalmount without live pods/ctr tasks (csi-stale-globalmount latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -185,7 +188,7 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 70
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 71
 // latch-backed conditions plus ReadonlyFilesystem (the NPD mount
 // monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
@@ -243,6 +246,8 @@ var HeartbeatSweptNames = []string{
 	CondK8s135ReadinessDrift, CondKMSv2Unhealthy,
 	// Wave-7 self-healing additions.
 	CgroupMemoryHighThrottle,
+	// Wave-8 self-healing additions.
+	CondCSIStaleGlobalMount,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -413,6 +418,10 @@ var StormGateNames = []string{
 	// descheduler storms (pod-level cgroup memory.high throttling +
 	// PSI pressure) without triggering HangPreCordonNames.
 	CgroupMemoryHighThrottle,
+	// Wave-8 self-healing additions: CondCSIStaleGlobalMount gates
+	// descheduler storms while a stale CSI globalmount / CSI node-plugin
+	// wedge is active on the node.
+	CondCSIStaleGlobalMount,
 }
 
 // PartitionNames are the network-partition conditions the

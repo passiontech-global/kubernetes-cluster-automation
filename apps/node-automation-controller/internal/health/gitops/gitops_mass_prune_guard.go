@@ -173,10 +173,10 @@ func (c *gitopsMassPruneGuardCheck) scanSource(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: gitops mass-prune list skipped (403)", "kind", src.kind, "error", err)
-		c.carryKindHeld(src.kind, rep)
+		rep.CarryLedgerWhere(&c.emitted, src.kind+" list forbidden (403)", massPruneKindPred(src.kind))
 		return
 	case err != nil:
-		c.carryKindHeld(src.kind, rep)
+		rep.CarryLedgerWhere(&c.emitted, src.kind+" list error", massPruneKindPred(src.kind))
 		rep.InfraErr(fmt.Errorf("list %s: %w", src.gvr.Resource, err))
 		return
 	}
@@ -252,12 +252,10 @@ func (c *gitopsMassPruneGuardCheck) resetKindBaseline(kind string) {
 	}
 }
 
-func (c *gitopsMassPruneGuardCheck) carryKindHeld(kind string, rep *probefw.SweepReport) {
+func massPruneKindPred(kind string) func(string, []string) bool {
 	prefix := kind + "/"
-	for k, lv := range c.emitted.Last() {
-		if strings.HasPrefix(k, prefix) {
-			rep.Carry(k, lv)
-		}
+	return func(k string, _ []string) bool {
+		return strings.HasPrefix(k, prefix)
 	}
 }
 
@@ -393,16 +391,12 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		return
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: applicationset list skipped (403)", "error", err)
-		c.carryKindHeld("ApplicationSet", rep)
-		for k, lv := range c.appSetEmitted.Last() {
-			appSetRep.Carry(k, lv)
-		}
+		rep.CarryLedgerWhere(&c.emitted, "ApplicationSet list forbidden (403)", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list forbidden (403)", rep, nil)
 		return
 	case err != nil:
-		c.carryKindHeld("ApplicationSet", rep)
-		for k, lv := range c.appSetEmitted.Last() {
-			appSetRep.Carry(k, lv)
-		}
+		rep.CarryLedgerWhere(&c.emitted, "ApplicationSet list error", massPruneKindPred("ApplicationSet"))
+		appSetRep.CarryLedgerTo(&c.appSetEmitted, "applicationset list error", rep, nil)
 		rep.InfraErr(fmt.Errorf("list applicationsets: %w", err))
 		return
 	}
@@ -432,8 +426,13 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 		}
 	case kube.IsCRDAbsent(appsErr):
 		appsKnown = true
+	case apierrors.IsForbidden(appsErr):
+		log.V(1).Info("WARN: applicationset child application count skipped (403)", "error", appsErr)
+		rep.CarryLedgerWhere(&c.emitted, "Application list forbidden (403)", massPruneKindPred("ApplicationSet"))
 	default:
 		log.V(1).Info("WARN: applicationset child application count skipped", "error", appsErr)
+		rep.InfraErr(fmt.Errorf("list applications for applicationsets: %w", appsErr))
+		rep.CarryLedgerWhere(&c.emitted, "Application list error", massPruneKindPred("ApplicationSet"))
 	}
 
 	seenKeys := make(map[string]bool, len(appSets))
@@ -468,7 +467,6 @@ func (c *gitopsMassPruneGuardCheck) scanApplicationSets(
 
 		key := "ApplicationSet/" + nsName
 		if !appsKnown {
-			c.carryKindHeld("ApplicationSet", rep)
 			continue
 		}
 		seenKeys[key] = true

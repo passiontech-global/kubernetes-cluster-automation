@@ -25,10 +25,8 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -66,13 +64,6 @@ func init() {
 		autoscalerPostureConflictGauge,
 		autoscalerPostureQuotaNoLimitRangeGauge,
 	)
-}
-
-var autoscalerPostureSystemNamespaces = map[string]bool{
-	"kube-system":     true,
-	"kube-public":     true,
-	"kube-node-lease": true,
-	"k0s-system":      true,
 }
 
 type autoscalerPostureCheck struct {
@@ -143,15 +134,11 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		}
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("VerticalPodAutoscaler list skipped (403)", "error", err)
-			for k, lv := range c.conflictEmitted.Last() {
-				conflictRep.Carry(k, lv)
-			}
+			conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list forbidden (403)", summaryRep, nil)
 			return
 		}
 		summaryRep.InfraErr(fmt.Errorf("list vpas: %w", err))
-		for k, lv := range c.conflictEmitted.Last() {
-			conflictRep.Carry(k, lv)
-		}
+		conflictRep.CarryLedgerTo(&c.conflictEmitted, "vpa list error", summaryRep, nil)
 		return
 	}
 
@@ -200,12 +187,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		resources autoscalerPostureResourceMask
 	}{}
 	hpaBlocked := false
-	hpas, err := kube.ListAll(ctx,
-		metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		},
-		autoscalerPostureHPAPage(c.CS))
+	hpas, err := c.AllHPAs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("HorizontalPodAutoscaler list skipped", "error", err)
@@ -213,7 +195,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 			summaryRep.InfraErr(fmt.Errorf("list hpas: %w", err))
 		}
 		hpaBlocked = true
-		autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "HorizontalPodAutoscaler")
+		autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "HorizontalPodAutoscaler")
 	} else {
 		for i := range hpas {
 			hpa := &hpas[i]
@@ -248,11 +230,11 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 		} else if apierrors.IsForbidden(err) {
 			log.V(1).Info("ScaledObject list skipped (403)", "error", err)
 			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "ScaledObject")
+			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list scaledobjects: %w", err))
 			kedaBlocked = true
-			autoscalerPostureCarryByKind(conflictRep, &c.conflictEmitted, "ScaledObject")
+			autoscalerPostureCarryByKind(conflictRep, summaryRep, &c.conflictEmitted, "ScaledObject")
 		}
 	} else {
 		for i := range sos {
@@ -339,22 +321,10 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditConflicts(
 	}
 }
 
-func autoscalerPostureCarryByKind(rep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
-	for k, lv := range ledger.Last() {
-		if len(lv) >= 3 && lv[2] == kind {
-			rep.Carry(k, lv)
-		}
-	}
-}
-
-func autoscalerPostureHPAPage(cs kubernetes.Interface) kube.PageFunc[autoscalingv2.HorizontalPodAutoscaler] {
-	return func(ctx context.Context, opts metav1.ListOptions) ([]autoscalingv2.HorizontalPodAutoscaler, string, error) {
-		list, err := cs.AutoscalingV2().HorizontalPodAutoscalers(metav1.NamespaceAll).List(ctx, opts)
-		if err != nil {
-			return nil, "", err
-		}
-		return list.Items, list.Continue, nil
-	}
+func autoscalerPostureCarryByKind(rep, summaryRep *probefw.SweepReport, ledger *state.GaugeLedger[string], kind string) {
+	rep.CarryLedgerTo(ledger, kind+" list skipped", summaryRep, func(_ string, lv []string) bool {
+		return len(lv) >= 3 && lv[2] == kind
+	})
 }
 
 func autoscalerPostureVPAControlledResources(vpa *unstructured.Unstructured) autoscalerPostureResourceMask {
@@ -449,30 +419,21 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list resourcequotas: %w", err))
 		}
-		for k, lv := range c.quotaEmitted.Last() {
-			quotaRep.Carry(k, lv)
-		}
+		quotaRep.CarryLedgerTo(&c.quotaEmitted, "resourcequota list skipped", summaryRep, nil)
 		return
 	}
 	if len(rqs) == 0 {
 		return
 	}
 
-	lrs, err := kube.ListAll(ctx,
-		metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		},
-		kube.LimitRanges(c.CS, metav1.NamespaceAll))
+	lrs, err := c.AllLimitRanges(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("LimitRange list skipped", "error", err)
 		} else {
 			summaryRep.InfraErr(fmt.Errorf("list limitranges: %w", err))
 		}
-		for k, lv := range c.quotaEmitted.Last() {
-			quotaRep.Carry(k, lv)
-		}
+		quotaRep.CarryLedgerTo(&c.quotaEmitted, "limitrange list skipped", summaryRep, nil)
 		return
 	}
 
@@ -502,7 +463,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditQuotas(
 
 	for i := range rqs {
 		rq := &rqs[i]
-		if rq.DeletionTimestamp != nil || autoscalerPostureSystemNamespaces[rq.Namespace] {
+		if rq.DeletionTimestamp != nil || probefw.IsCoreSystemNamespace(rq.Namespace) {
 			continue
 		}
 		if len(nsActive) > 0 {

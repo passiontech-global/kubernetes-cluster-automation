@@ -309,16 +309,6 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("binding metrics listener %q: %w", metricsAddr, err)
 	}
 
-	// Serve both. A serve-loop failure (accept error) is fatal — same
-	// as the old single ListenAndServe: log and exit non-zero. The
-	// httpx channels fold ErrServerClosed away (nil result, channel
-	// then closed); a result can only arrive here on a REAL failure —
-	// Shutdown has not run yet, and a nil would mean the listener died
-	// cleanly on its own, which the accept loop never does.
-	publicErr := publicSrv.Serve()
-	internalErr := internalSrv.Serve() // <-chan error; ErrServerClosed folded
-	ready.Store(true)
-
 	logger().Info("starting webhook-dispatcher",
 		"version", version, "addr", publicSrv.Addr(),
 		"routes", "POST /webhook, GET /healthz, GET /readyz",
@@ -326,59 +316,62 @@ func run(ctx context.Context, args []string) error {
 		"internal_routes", "GET /metrics, /debug/pprof/*",
 		"concourse_url", client.SafeBaseURL(), "concourse_team", client.Team)
 
+	return serveAndShutdown(ctx, publicSrv, internalSrv, wh, &ready, client)
+}
+
+type listenerServer interface {
+	Serve() <-chan error
+	Shutdown(context.Context) error
+	Close() error
+}
+
+// serveAndShutdown starts both listeners and blocks until either a
+// serve loop fails or ctx is cancelled, then flips readiness off,
+// drains surviving listeners gracefully, waits for in-flight fan-outs,
+// and closes idle client connections.
+func serveAndShutdown(ctx context.Context, publicSrv, internalSrv listenerServer,
+	wh *handler.Handler, ready *atomic.Bool, client *concourse.Client) error {
+	// A serve-loop failure (accept error) is fatal: log and exit
+	// non-zero. The httpx channels fold ErrServerClosed away (nil
+	// result, channel then closed); a result can only arrive here on a
+	// REAL failure — Shutdown has not run yet.
+	publicErr := publicSrv.Serve()
+	internalErr := internalSrv.Serve() // <-chan error; ErrServerClosed folded
+	ready.Store(true)
+
+	var exitErr error
+	drainPublic := true
+	drainInternal := true
 	select {
 	case err := <-publicErr:
 		logger().Error("public server exited", "error", err)
-		ready.Store(false)
-		wh.StartDrain()
-		_ = publicSrv.Close()
-		_ = internalSrv.Close()
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), handler.WaitBudget)
-		wh.Wait(waitCtx)
-		waitCancel()
-		client.HTTP.CloseIdleConnections()
-		return fmt.Errorf("public server exited: %w", err)
+		drainPublic = false
+		exitErr = fmt.Errorf("public server exited: %w", err)
 	case err := <-internalErr:
 		logger().Error("metrics server exited", "error", err)
-		ready.Store(false)
-		wh.StartDrain()
-		_ = publicSrv.Close()
-		_ = internalSrv.Close()
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), handler.WaitBudget)
-		wh.Wait(waitCtx)
-		waitCancel()
-		client.HTTP.CloseIdleConnections()
-		return fmt.Errorf("metrics server exited: %w", err)
+		drainInternal = false
+		exitErr = fmt.Errorf("metrics server exited: %w", err)
 	case <-ctx.Done():
+		logger().Info("shutdown signal received — draining connections")
 	}
 
 	// Shutdown: flip readiness OFF and start admission drain FIRST —
 	// the pod leaves the load-balancer's targets and any keep-alive
 	// request arriving during listener shutdown gets 503 instead of
-	// spawning a fresh 7s index wait / 30s fan-out. Then drain both
+	// spawning a fresh 7s index wait / 30s fan-out. Then drain surviving
 	// listeners in PARALLEL (10s public, 5s internal), then wait for
 	// in-flight fan-outs (Handler.WaitBudget, 15s). Total ~25s worst
 	// case — under the pod's 30s SIGKILL grace period.
-	logger().Info("shutdown signal received — draining connections")
 	ready.Store(false)
 	wh.StartDrain()
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := publicSrv.Shutdown(shutdownCtx); err != nil {
-			logger().Warn("graceful shutdown failed — closing public listener",
-				"error", err)
-			_ = publicSrv.Close()
-		}
+		shutdownListener(publicSrv, 10*time.Second, drainPublic,
+			"graceful shutdown failed — closing public listener")
 	})
 	wg.Go(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := internalSrv.Shutdown(shutdownCtx); err != nil {
-			logger().Warn("metrics server shutdown failed", "error", err)
-			_ = internalSrv.Close()
-		}
+		shutdownListener(internalSrv, 5*time.Second, drainInternal,
+			"metrics server shutdown failed")
 	})
 	wg.Wait()
 	// srv.Shutdown only drains listeners and request handlers — the
@@ -392,8 +385,23 @@ func run(ctx context.Context, args []string) error {
 	// Fan-outs are done (or abandoned) — drop the keep-alive
 	// connections the ATC client pooled during dispatch so the process
 	// exits without lingering sockets.
-	client.HTTP.CloseIdleConnections()
-	return nil
+	if client != nil && client.HTTP != nil {
+		client.HTTP.CloseIdleConnections()
+	}
+	return exitErr
+}
+
+func shutdownListener(srv listenerServer, budget time.Duration, drain bool, warnMsg string) {
+	if !drain {
+		_ = srv.Close()
+		return
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger().Warn(warnMsg, "error", err)
+		_ = srv.Close()
+	}
 }
 
 // validateConcourseURL verifies CONCOURSE_URL at boot: must be an

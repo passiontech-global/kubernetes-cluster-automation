@@ -249,11 +249,15 @@ func TestEqualityCoercion(t *testing.T) {
 		got  bool
 		want bool
 	}{
-		// non-finite floats: IEEE — unequal to everything.
+		// NaN equals nothing (IEEE-754); ±Inf equals same-sign ±Inf.
 		{"nan==nan false", deepEq(nan, nan), false},
 		{"numEq nan 1", numEq(nan, int64(1)), false},
 		{"numEq nan string", numEq(nan, "nan"), false},
-		{"numEq inf inf", numEq(math.Inf(1), math.Inf(1)), false},
+		{"numEq inf inf", numEq(math.Inf(1), math.Inf(1)), true},
+		{"numEq -inf -inf", numEq(math.Inf(-1), math.Inf(-1)), true},
+		{"numEq inf -inf", numEq(math.Inf(1), math.Inf(-1)), false},
+		{"numEq inf 1", numEq(math.Inf(1), int64(1)), false},
+		{"numEq inf string", numEq(math.Inf(1), "inf"), false},
 		// strings never coerce numerically against strings.
 		{"'0'=='00'", deepEq("0", "00"), false},
 		{"'1e2'=='100'", deepEq("1e2", "100"), false},

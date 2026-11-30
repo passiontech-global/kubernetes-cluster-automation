@@ -339,11 +339,9 @@ func (p *liqoTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 	// Tuples emitted by families this sweep could not list carry
 	// forward — "can't tell" must not read as resolved and flap
 	// the peer alert off.
-	for k, lv := range p.emitted.Last() {
-		if len(lv) == 2 && liqoReasonForbidden(lv[1], forbidden) {
-			rep.Carry(k, lv)
-		}
-	}
+	rep.CarryLedgerWhere(&p.emitted, "liqo resource list forbidden (403)", func(_ string, lv []string) bool {
+		return len(lv) == 2 && liqoReasonForbidden(lv[1], forbidden)
+	})
 	rep.Close(&p.emitted, liqoPeerUnhealthyGauge.DeleteLabelValues)
 
 	if len(found) > 0 {

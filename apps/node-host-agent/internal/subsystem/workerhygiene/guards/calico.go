@@ -219,6 +219,7 @@ func (c *CalicoCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 						"suspect: calico-hygiene delete %s/%s failed: %v",
 						felix.Namespace, felix.Name, derr))
 				} else {
+					c.felixFails = 0
 					c.d.Actions.WithLabelValues(wdeps.CheckCalico, "pod_delete").Inc()
 				}
 			}
@@ -247,7 +248,7 @@ func (c *CalicoCheck) checkCalicoNodeIPDrift(ctx context.Context, felix *corev1.
 		c.ipDriftFails = 0
 		return
 	}
-	node, err := c.d.Cfg.Client.CoreV1().Nodes().Get(ctx, c.d.Cfg.NodeName, metav1.GetOptions{})
+	node, err := c.d.Cfg.Client.CoreV1().Nodes().Get(ctx, c.d.Cfg.NodeName, metav1.GetOptions{ResourceVersion: "0"})
 	if err != nil {
 		// Transient API failure — inconclusive, keep streak.
 		return
@@ -361,6 +362,7 @@ func (c *CalicoCheck) checkWireguardCali(ctx context.Context, felix *corev1.Pod)
 				"suspect: calico-hygiene delete %s/%s failed: %v",
 				felix.Namespace, felix.Name, derr))
 		} else {
+			c.wgFails = 0
 			c.d.Actions.WithLabelValues(wdeps.CheckCalico, "pod_delete").Inc()
 		}
 	}

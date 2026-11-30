@@ -32,6 +32,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -625,4 +626,71 @@ func WhyFold(sections ...string) Result {
 		return Result{Pass: true}
 	}
 	return Result{Why: strings.Join(parts, " | ")}
+}
+
+// MedianF64 returns the median of vals (average of the two middle elements
+// on even counts). Returns 0 when vals is empty. Does not mutate vals.
+func MedianF64(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(vals)
+	slices.Sort(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
+}
+
+var coreSystemNamespaces = map[string]bool{
+	"kube-system":     true,
+	"kube-public":     true,
+	"kube-node-lease": true,
+	"k0s-system":      true,
+}
+
+var protectedSystemNamespaces = map[string]bool{
+	"kube-system":      true,
+	"kube-public":      true,
+	"kube-node-lease":  true,
+	"k0s-system":       true,
+	"flux-system":      true,
+	"node-ops":         true,
+	"cert-manager":     true,
+	"linkerd":          true,
+	"linkerd-cni":      true,
+	"cilium":           true,
+	"medik8s":          true,
+	"external-secrets": true,
+}
+
+// IsCoreSystemNamespace reports whether ns is one of the Kubernetes core
+// namespaces excluded from cluster policy / quota posture alerts.
+func IsCoreSystemNamespace(ns string) bool {
+	return coreSystemNamespaces[ns]
+}
+
+// IsProtectedSystemNamespace reports whether ns is a core or platform
+// infrastructure namespace whose pods/workloads must be excluded from
+// automated restart, eviction, or topology relaxation heals.
+func IsProtectedSystemNamespace(ns string) bool {
+	return protectedSystemNamespaces[ns]
+}
+
+// IsDBQuorumWorkload reports whether a PodTemplate / Deployment label set
+// identifies a stateful quorum database or broker operator workload that
+// guards against blind automated restarts or topology relaxations.
+func IsDBQuorumWorkload(templateLabels map[string]string) bool {
+	if kube.HasDBQuorumLabel(templateLabels) {
+		return true
+	}
+	for _, k := range []string{"app.kubernetes.io/name", "app.kubernetes.io/part-of", "app.kubernetes.io/managed-by"} {
+		v := strings.ToLower(templateLabels[k])
+		if strings.Contains(v, "dragonfly") || strings.Contains(v, "percona") ||
+			v == "nats" || strings.HasPrefix(v, "nats-") {
+			return true
+		}
+	}
+	return false
 }

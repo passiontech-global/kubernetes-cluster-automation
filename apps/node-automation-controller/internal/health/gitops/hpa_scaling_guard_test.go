@@ -6,10 +6,12 @@
 package gitops
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -51,21 +53,27 @@ func hpaObj(ns, name, targetKind, targetName string,
 	}}
 }
 
-// hpaDeps splits fixtures across the two fakes: unstructured HPAs
-// ride the dynamic client (the check's GVR path), typed workloads
-// ride the clientset.
+// hpaDeps seeds typed HPAs and workloads onto the clientset so
+// tests ride the typed AllHPAs snapshot path.
 func hpaDeps(objs ...runtime.Object) (*fake.Clientset, *hpaScalingGuardCheck) {
 	var typed []runtime.Object
-	var unstr []runtime.Object
 	for _, o := range objs {
-		if _, ok := o.(*unstructured.Unstructured); ok {
-			unstr = append(unstr, o)
+		if u, ok := o.(*unstructured.Unstructured); ok {
+			raw, err := json.Marshal(u.Object)
+			if err != nil {
+				panic(err)
+			}
+			var hpa autoscalingv2.HorizontalPodAutoscaler
+			if err := json.Unmarshal(raw, &hpa); err != nil {
+				panic(err)
+			}
+			typed = append(typed, &hpa)
 		} else {
 			typed = append(typed, o)
 		}
 	}
 	cs := fake.NewSimpleClientset(typed...)
-	d := probetest.NewDeps(cs, probetest.OpDyn(unstr...))
+	d := probetest.NewDeps(cs, probetest.OpDyn())
 	return cs, &hpaScalingGuardCheck{Deps: d}
 }
 

@@ -51,14 +51,15 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// sweep must be re-read, not served from the previous pass.
 	a.certMemo = map[string]certSecretMemo{}
 	a.secretMemo = map[string]secretCAMemo{}
+	a.liveRunInjectDrifted = map[string]bool{}
 	mutating, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.MutatingWebhookConfigurations(a.cs))
 	if err != nil {
 		return fmt.Errorf("list mutatingwebhookconfigurations: %w", err)
 	}
 	validating, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.ValidatingWebhookConfigurations(a.cs))
 	if err != nil {
 		return fmt.Errorf("list validatingwebhookconfigurations: %w", err)
@@ -138,7 +139,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// and empty service-backed caBundles (same expiry/fail-closed posture).
 	if a.dyn != nil {
 		if err := kube.ListEach(ctx,
-			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 			kube.DynamicPage(a.dyn.Resource(kube.GVRAPIService)),
 			func(page []unstructured.Unstructured) error {
 				for i := range page {
@@ -160,6 +161,7 @@ func (a *certDriftAuditor) auditWebhookCABundles(ctx context.Context) error {
 	// dead expiry figure) forever.
 	a.seenWebhooks.Prune(metrics.WebhookCABundleMismatch.DeleteLabelValues)
 	a.seenWebhookExpiry.Prune(metrics.WebhookCABundleDaysToExpiry.DeleteLabelValues)
+	a.maybeBounceCAInjector(ctx, a.liveRunInjectDrifted)
 	return nil
 }
 
@@ -227,11 +229,15 @@ func (a *certDriftAuditor) auditOneWebhookConfig(ctx context.Context,
 		}
 		return
 	}
+	hasInjectCAFrom := strings.TrimSpace(annos[injectCAFromAnno]) != ""
 	for _, e := range entries {
 		k := webhookMetricKey{kind, cfgName, e.name}
 		v := 0.0
 		if !bytes.Equal(e.caBundle, ca) {
 			v = 1
+			if hasInjectCAFrom && a.liveRunInjectDrifted != nil {
+				a.liveRunInjectDrifted[kind+"/"+cfgName] = true
+			}
 			log.Info("webhook caBundle drifted from cainjector source",
 				"kind", kind, "config", cfgName, "webhook", e.name)
 		}

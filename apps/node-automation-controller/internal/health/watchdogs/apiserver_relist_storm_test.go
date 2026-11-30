@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -469,5 +470,40 @@ func TestRelistStormNoOptedInCronJobsSpendsNoBudget(t *testing.T) {
 	if !proceed || unverifiable {
 		t.Fatalf("relist storm with 0 opted-in CronJobs spent a budget token: Gate = (%v,%v)",
 			proceed, unverifiable)
+	}
+}
+
+func TestRelistStormRestoreDeferredDuringMaintenance(t *testing.T) {
+	now := time.Now()
+	cordoned := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-drain"},
+		Spec: corev1.NodeSpec{
+			Unschedulable: true,
+			Taints: []corev1.Taint{{
+				Key:       corev1.TaintNodeUnschedulable,
+				Effect:    corev1.TaintEffectNoSchedule,
+				TimeAdded: &metav1.Time{Time: now.Add(-5 * time.Minute)},
+			}},
+		},
+	}
+	cs := fake.NewSimpleClientset(
+		cordoned,
+		stormCronJob("tools", "ours", false, ptr.To(true), "2026-11-09T00:00:00Z"),
+	)
+	p := relistStormProber(t, cs, 0.1, 0.2, nil)
+	ch := relistStormCheck(t, p)
+	probetest.FreezeNow(p.Deps, now)
+	ch.suspended = true
+	ch.restoreDue = true
+
+	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+		t.Fatalf("clean sweep must pass: %+v", res)
+	}
+	if !ch.suspended || !ch.restoreDue {
+		t.Fatal("deferred restore must keep suspended/restoreDue armed for retry")
+	}
+	ours, _ := cs.BatchV1().CronJobs("tools").Get(ctx, "ours", metav1.GetOptions{})
+	if ours.Spec.Suspend == nil || !*ours.Spec.Suspend {
+		t.Fatal("restore mutated CronJob while maintenance mutex was held")
 	}
 }

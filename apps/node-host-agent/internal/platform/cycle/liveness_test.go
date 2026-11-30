@@ -4,7 +4,7 @@ package cycle
 
 import (
 	"context"
-	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,9 +18,11 @@ func TestBeatStaleAfter(t *testing.T) {
 	if got := b.StaleAfter(); got != 0 {
 		t.Fatalf("unset StaleAfter() = %v, want 0", got)
 	}
-	b.MaxStaleNanos.Store(int64(25 * time.Minute))
-	if got := b.StaleAfter(); got != 25*time.Minute {
-		t.Fatalf("StaleAfter() = %v, want 25m", got)
+	l := NewLiveness()
+	reg := l.RegisterLoop("slow", time.Hour, time.Minute)
+	want := 3*time.Hour + time.Minute
+	if got := reg.StaleAfter(); got != want {
+		t.Fatalf("StaleAfter() = %v, want %v", got, want)
 	}
 }
 
@@ -171,74 +173,86 @@ func TestEveryExemptAndRunWithHeartbeat(t *testing.T) {
 	}
 }
 
-func TestBeatStampRetainsMonotonicClock(t *testing.T) {
-	var b Beat
-	if !b.LastBeat().IsZero() {
-		t.Fatalf("zero Beat.LastBeat() = %v, want zero", b.LastBeat())
+func TestBeatTimexDelegationAndStale(t *testing.T) {
+	var clk atomic.Int64
+	l := NewLivenessWithClock(func() time.Duration {
+		return time.Duration(clk.Load())
+	})
+	b := l.RegisterLoop("unit", time.Minute, time.Minute)
+	if b.Stamped() {
+		t.Fatal("new Beat must report Stamped()=false")
+	}
+	if b.Stale(time.Minute) {
+		t.Fatal("never-stamped Beat must not report Stale")
 	}
 	b.Stamp()
-	got := b.LastBeat()
-	if got.IsZero() {
-		t.Fatal("Beat.LastBeat() after Stamp() is zero")
+	if !b.Stamped() || b.Age() != 0 {
+		t.Fatalf("fresh Beat Stamped=%v Age=%v, want true, 0", b.Stamped(), b.Age())
 	}
-	if !strings.Contains(got.String(), " m=") {
-		t.Fatalf("Beat.LastBeat() = %q lost monotonic clock reading", got.String())
+	clk.Add(int64(LivenessFloor + time.Second))
+	if b.Age() != LivenessFloor+time.Second {
+		t.Fatalf("Beat.Age() = %v, want %v", b.Age(), LivenessFloor+time.Second)
 	}
-	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	b.StampAt(fixed)
-	if !b.LastBeat().Equal(fixed) {
-		t.Fatalf("Beat.LastBeat() = %v, want %v", b.LastBeat(), fixed)
+	if !b.Stale(time.Minute) {
+		t.Fatal("expired Beat must report Stale()=true")
 	}
+	b.Stamp()
+	if b.Stale(time.Minute) || b.Age() != 0 {
+		t.Fatalf("re-stamped Beat Stale=%v Age=%v", b.Stale(time.Minute), b.Age())
+	}
+
 	// Nil safety.
 	var nilBeat *Beat
 	nilBeat.Stamp()
-	if !nilBeat.LastBeat().IsZero() {
-		t.Fatal("nil Beat.LastBeat() must be zero")
+	if nilBeat.Stamped() || nilBeat.Age() != 0 || nilBeat.Stale(time.Minute) {
+		t.Fatal("nil Beat methods must stay false/zero")
 	}
 }
 
 func TestRunnerAttachesBeatForHeartbeatAndRunWithHeartbeat(t *testing.T) {
-	l := NewLiveness()
+	var clk atomic.Int64
+	l := NewLivenessWithClock(func() time.Duration {
+		return time.Duration(clk.Load())
+	})
 	ctx, cancel := context.WithCancel(WithLiveness(context.Background(), l))
 	defer cancel()
 
-	var initialBeat, afterHeartbeat, afterRunWithHB time.Time
+	var initialAge, afterHeartbeat, afterRunWithHB time.Duration
 	r := Every("long-op", time.Hour, func(c context.Context) {
 		beats := l.LoopBeats()
 		if len(beats) != 1 {
 			t.Fatalf("LoopBeats() len = %d, want 1", len(beats))
 		}
-		// Force beat to an old time to observe Heartbeat and RunWithHeartbeat advancing it.
-		old := time.Now().Add(-time.Hour)
-		beats[0].StampAt(old)
-		initialBeat = beats[0].LastBeat()
+		// Advance clock by 1h to observe Heartbeat and RunWithHeartbeat resetting Age to 0.
+		clk.Add(int64(time.Hour))
+		initialAge = beats[0].Age()
 
 		Heartbeat(c)
-		afterHeartbeat = beats[0].LastBeat()
+		afterHeartbeat = beats[0].Age()
 
-		beats[0].StampAt(old)
+		clk.Add(int64(time.Hour))
 		RunWithHeartbeat(c, 5*time.Millisecond, func(context.Context) {
 			deadline := time.Now().Add(time.Second)
-			for !beats[0].LastBeat().After(old) {
+			for beats[0].Age() > 0 {
 				if time.Now().After(deadline) {
-					t.Fatal("RunWithHeartbeat did not advance Runner loop beat")
+					t.Fatal("RunWithHeartbeat did not reset Runner loop beat Age")
 				}
 				time.Sleep(2 * time.Millisecond)
 			}
-			afterRunWithHB = beats[0].LastBeat()
+			afterRunWithHB = beats[0].Age()
 		})
 		cancel()
 	})
 	r.Run(ctx)
 
-	if !afterHeartbeat.After(initialBeat) {
-		t.Fatalf("Heartbeat(ctx) inside Runner.Run did not update loop beat: initial=%v after=%v", initialBeat, afterHeartbeat)
+	if initialAge != time.Hour || afterHeartbeat != 0 {
+		t.Fatalf("Heartbeat(ctx) inside Runner.Run did not refresh loop beat: initialAge=%v after=%v", initialAge, afterHeartbeat)
 	}
-	if afterRunWithHB.IsZero() {
-		t.Fatal("RunWithHeartbeat did not stamp loop beat")
+	if afterRunWithHB != 0 {
+		t.Fatalf("RunWithHeartbeat did not refresh loop beat: age=%v", afterRunWithHB)
 	}
-	if !l.Fallback().LastBeat().IsZero() {
-		t.Fatalf("l.Fallback().LastBeat() = %v, want zero (Runner must stamp loop beat, not fallback)", l.Fallback().LastBeat())
+	if l.Fallback().Stamped() {
+		t.Fatal("l.Fallback().Stamped() = true, want false (Runner must stamp loop beat, not fallback)")
 	}
 }
 
@@ -251,11 +265,11 @@ func (f funcLooper) Name() string            { return f.name }
 func (f funcLooper) Run(ctx context.Context) { f.fn(ctx) }
 
 func TestWithLivenessClearsOuterRunnerBeat(t *testing.T) {
-	parent := NewLiveness()
+	var clk atomic.Int64
+	now := func() time.Duration { return time.Duration(clk.Load()) }
+	parent := NewLivenessWithClock(now)
 	ctx, cancel := context.WithCancel(WithLiveness(context.Background(), parent))
 	defer cancel()
-
-	old := time.Now().Add(-time.Hour)
 
 	r := Every("outer", time.Hour, func(outerCtx context.Context) {
 		beats := parent.LoopBeats()
@@ -265,36 +279,33 @@ func TestWithLivenessClearsOuterRunnerBeat(t *testing.T) {
 		outerBeat := beats[0]
 
 		// Direct WithLiveness inside Runner must stamp child fallback, not outerBeat.
-		child := NewLiveness()
-		child.Fallback().StampAt(old)
-		outerBeat.StampAt(old)
+		clk.Add(int64(time.Hour))
+		child := NewLivenessWithClock(now)
 		Heartbeat(WithLiveness(outerCtx, child))
-		if !child.Fallback().LastBeat().After(old) {
+		if !child.Fallback().Stamped() || child.Fallback().Age() != 0 {
 			t.Fatal("WithLiveness child fallback was not stamped by Heartbeat")
 		}
-		if !outerBeat.LastBeat().Equal(old) {
-			t.Fatal("Heartbeat on WithLiveness child misrouted to outer Runner Beat")
+		if outerBeat.Age() != time.Hour {
+			t.Fatalf("Heartbeat on WithLiveness child misrouted to outer Runner Beat (age=%v)", outerBeat.Age())
 		}
 
 		// Nested RunAll custom Looper inside Runner must stamp its own child Liveness, not outerBeat.
-		outerBeat.StampAt(old)
 		RunAll(outerCtx, funcLooper{
 			name: "nested-custom",
 			fn: func(cctx context.Context) {
+				defer cancel()
 				cl := LivenessFrom(cctx)
 				if cl == nil {
 					t.Fatal("RunAll child missing LivenessFrom(ctx)")
 				}
-				cl.Fallback().StampAt(old)
 				Heartbeat(cctx)
-				if !cl.Fallback().LastBeat().After(old) {
+				if !cl.Fallback().Stamped() {
 					t.Fatal("nested RunAll custom looper Heartbeat did not stamp its own child fallback")
 				}
-				cancel()
 			},
 		})
-		if !outerBeat.LastBeat().Equal(old) {
-			t.Fatal("nested RunAll custom looper Heartbeat misrouted to outer Runner Beat")
+		if outerBeat.Age() != time.Hour {
+			t.Fatalf("nested RunAll custom looper Heartbeat misrouted to outer Runner Beat (age=%v)", outerBeat.Age())
 		}
 	})
 	r.Run(ctx)

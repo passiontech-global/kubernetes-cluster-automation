@@ -152,7 +152,7 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	// needs.
 	podsByNSName := map[string]*corev1.Pod{}
 	podsByNS := map[string][]*corev1.Pod{}
-	err = kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+	err = kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Pods(a.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
 			for i := range page {
 				// &page[i] would pin the whole ~500-Pod page (with every
@@ -176,14 +176,14 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 		return fmt.Errorf("live socket audit pods: %w", err)
 	}
 
-	slices, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+	slices, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.EndpointSlices(a.cs, metav1.NamespaceAll))
 	if err != nil {
 		return fmt.Errorf("live socket audit endpointslices: %w", err)
 	}
 	epBySvc := buildReadyEndpointsMap(slices)
 
-	svcs, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+	svcs, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Services(a.cs, metav1.NamespaceAll))
 	if err != nil {
 		return fmt.Errorf("live socket audit services: %w", err)
@@ -192,9 +192,7 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	var targets []liveProbeTarget
 	for i := range svcs {
 		svc := &svcs[i]
-		if target, ok := buildProbeTarget(svc, knownTLSSvcs, secrets, podsByNSName, podsByNS, epBySvc); ok {
-			targets = append(targets, target)
-		}
+		targets = append(targets, buildProbeTargets(svc, knownTLSSvcs, secrets, podsByNSName, podsByNS, epBySvc)...)
 	}
 	if len(targets) == 0 {
 		prune()
@@ -242,8 +240,17 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 			continue
 		}
 		streakKey := t.svc.Namespace + "/" + t.svc.Name + "/" + t.secret.name
-		seenStreaks[streakKey] = true
-		if a.liveDriftStreak.Hit(streakKey) < liveDriftConfirmScans {
+		// Hit the streak at most once per sweep even when multiple pods of
+		// the same Service serve stale certs, so liveDriftConfirmScans
+		// still spans distinct consecutive sweeps.
+		var streak int
+		if !seenStreaks[streakKey] {
+			seenStreaks[streakKey] = true
+			streak = a.liveDriftStreak.Hit(streakKey)
+		} else {
+			streak = a.liveDriftStreak.Count(streakKey)
+		}
+		if streak < liveDriftConfirmScans {
 			continue
 		}
 		mk := liveDriftMetricKey{namespace: t.svc.Namespace, service: t.svc.Name, secret: t.secret.name}
@@ -266,8 +273,9 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secretMetricKey]tlsSecretMeta, error) {
 	out := map[secretMetricKey]tlsSecretMeta{}
 	err := kube.ListEach(ctx, metav1.ListOptions{
-		FieldSelector: "type=kubernetes.io/tls",
-		Limit:         kube.DefaultListPageSize,
+		FieldSelector:   "type=kubernetes.io/tls",
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
 	}, kube.Secrets(a.cs, metav1.NamespaceAll), func(items []corev1.Secret) error {
 		for i := range items {
 			s := &items[i]

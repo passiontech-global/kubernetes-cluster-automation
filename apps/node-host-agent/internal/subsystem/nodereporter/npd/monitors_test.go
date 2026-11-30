@@ -908,3 +908,23 @@ func TestReadonlyMountsEmitErrorKeepsCondition(t *testing.T) {
 		t.Fatalf("ReadonlyFilesystem = %s, want True", c.Status)
 	}
 }
+
+func TestSeedConditionsSetsReadonlyEventSent(t *testing.T) {
+	e := fixture(t)
+	e.m.SeedConditions([]corev1.NodeCondition{
+		{Type: "ReadonlyFilesystem", Status: corev1.ConditionTrue, Message: "ro mount /"},
+	})
+	if !e.m.readonlyFS || !e.m.readonlyEventSent {
+		t.Fatalf("expected readonlyFS and readonlyEventSent true, got readonlyFS=%v sent=%v",
+			e.m.readonlyFS, e.m.readonlyEventSent)
+	}
+	if err := os.WriteFile(e.mounts, []byte("/dev/vda1 / ext4 ro,relatime 0 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.SyncReadonlyMounts(context.Background(), e.sink); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(e.sink.eventsByReason("ReadonlyFilesystemDetected")); got != 0 {
+		t.Fatalf("seeded ReadonlyFilesystem re-emitted %d ReadonlyFilesystemDetected events", got)
+	}
+}

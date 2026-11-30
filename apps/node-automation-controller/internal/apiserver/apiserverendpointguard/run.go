@@ -132,7 +132,9 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	g.commitExpiredQuarantine(log, toExpire)
 	g.memQuarantine = maps.Clone(quarantinedIPs)
+	g.quarantineActive = len(quarantinedIPs) > 0
 
 	log.Info("sweep done", "removed", toRemove, "readded", toAdd,
 		"quarantined", slices.Sorted(maps.Keys(quarantinedIPs)))

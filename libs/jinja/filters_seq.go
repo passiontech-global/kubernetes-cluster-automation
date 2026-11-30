@@ -288,16 +288,16 @@ func filterDict2Items(v any) (any, error) {
 // Non-mapping items are skipped (asMapping below).
 func filterItems2Dict(v any, args []any, kw map[string]any) (any, error) {
 	keyName, valueName := "key", "value"
-	if len(args) > 0 {
+	if len(args) > 0 && !IsNilOrUndef(args[0]) {
 		keyName = Stringify(args[0])
 	}
-	if len(args) > 1 {
+	if len(args) > 1 && !IsNilOrUndef(args[1]) {
 		valueName = Stringify(args[1])
 	}
-	if kv, ok := kw["key_name"]; ok {
+	if kv, ok := kw["key_name"]; ok && !IsNilOrUndef(kv) {
 		keyName = Stringify(kv)
 	}
-	if vv, ok := kw["value_name"]; ok {
+	if vv, ok := kw["value_name"]; ok && !IsNilOrUndef(vv) {
 		valueName = Stringify(vv)
 	}
 	items := ToIter(v)

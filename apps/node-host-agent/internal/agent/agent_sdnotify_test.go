@@ -147,6 +147,10 @@ func TestProbeSelfURL(t *testing.T) {
 	if got := a.probeSelfURL(); got != "http://127.0.0.1:8091/healthz" {
 		t.Fatalf("wildcard probeSelfURL=%q", got)
 	}
+	a.cfg.ProbeAddr = "[::]:8091" // IPv6 wildcard bind → IPv6 loopback self-dial
+	if got := a.probeSelfURL(); got != "http://[::1]:8091/healthz" {
+		t.Fatalf("ipv6 wildcard probeSelfURL=%q", got)
+	}
 	a.cfg.ProbeAddr = "not-an-addr"
 	if got := a.probeSelfURL(); got != "" {
 		t.Fatalf("unparseable probeSelfURL=%q want \"\"", got)

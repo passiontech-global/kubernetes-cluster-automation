@@ -32,6 +32,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx/pprofx"
 )
 
 // ---- subprocess tests for main() -------------------------------------
@@ -577,7 +578,7 @@ func TestMakeCRDCacheTransform(t *testing.T) {
 // /metrics, while buildMgrOptions leaves Metrics.ExtraHandlers nil so
 // :9115/debug/pprof/ returns 404.
 func TestPprofMuxAndMetricsServerSeparation(t *testing.T) {
-	mux := pprofMux()
+	mux := pprofx.NewMux()
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/heap?debug=1", nil))
 	if rec.Code != http.StatusOK {

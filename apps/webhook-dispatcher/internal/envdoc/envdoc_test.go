@@ -16,10 +16,7 @@
 package envdoc
 
 import (
-	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envdoc"
@@ -68,48 +65,13 @@ func TestEnvDocCoversSource(t *testing.T) {
 		t.Fatalf("envdoc scan: %v — refusing to run with silently "+
 			"reduced coverage", err)
 	}
-	where := res.Referenced
 
-	// Self-checks before the doc comparison: a coverage test that
-	// finds nothing passes vacuously, which is worse than no test.
-	// The seven cataloged vars are the anchors — if the scan misses
-	// any of them the walker or the helper set regressed.
-	for _, want := range []string{
-		"GITHUB_WEBHOOK_SECRET", "CI_WEBHOOK_TOKEN", "LOCAL_USERS",
-		"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
-	} {
-		if _, ok := where[want]; !ok {
-			t.Fatalf("%s missing from scan results — the env scanner "+
-				"regressed (checked cmd/dispatcher + internal)", want)
-		}
-	}
-
-	docPath := filepath.Join(moduleRoot, "docs", "env.md")
-	doc, err := os.ReadFile(docPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", docPath, err)
-	}
-
-	names := make([]string, 0, len(where))
-	for name := range where {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	t.Logf("scanned source: %d distinct env vars", len(names))
-
-	for _, name := range names {
-		// Whole-token match: a bare strings.Contains would let FOO
-		// pass on the strength of FOO_BAR's row — the doc must name
-		// the var itself.
-		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).Match(doc) {
-			t.Errorf("env var %s (read at %s) is not documented in docs/env.md", name, where[name])
-		}
-	}
-
-	// An env key the scanner cannot name is an env key docs/env.md
-	// cannot be checked against — fail rather than skip it silently.
-	for _, u := range res.Unresolved {
-		t.Errorf("unresolvable env key at %s — pass a string literal or a "+
-			"package-level string const so the coverage test can see it", u)
-	}
+	envdoc.AssertDocCoverage(t, res, filepath.Join(moduleRoot, "docs", "env.md"), envdoc.DocCheckOptions{
+		DocLabel: "docs/env.md",
+		Required: []string{
+			"GITHUB_WEBHOOK_SECRET", "CI_WEBHOOK_TOKEN", "LOCAL_USERS",
+			"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
+		},
+		RequireNonEmpty: true,
+	})
 }

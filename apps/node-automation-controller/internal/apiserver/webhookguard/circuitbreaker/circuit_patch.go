@@ -10,7 +10,6 @@
 package circuitbreaker
 
 import (
-	json "encoding/json/v2"
 	"maps"
 	"slices"
 	"strings"
@@ -348,20 +347,16 @@ func (e *circuitEval) marshalPayload() ([]byte, error) {
 	if len(e.broken) > 0 {
 		anno[guardstate.CircuitBrokenAnno] = strings.Join(slices.Sorted(maps.Keys(e.broken)), ",")
 	}
-	// MergePatchAnnos builds the annotations half; the webhooks
-	// merge entries are grafted onto the same doc so the policy
-	// flips and the trip record land in ONE strategic-merge patch
+	// MergePatchAnnosWithFields builds the annotations half and grafts
+	// the webhooks merge entries onto the same doc in one marshal so the
+	// policy flips and the trip record land in ONE strategic-merge patch
 	// (the webhooks list is patchMergeKey=name — a concurrent
 	// writer's sibling entries survive).
-	payload, err := kube.MergePatchAnnos(anno)
-	if err == nil && len(e.hookMerges) > 0 {
-		var doc map[string]any
-		if err = json.Unmarshal(payload, &doc); err == nil {
-			doc["webhooks"] = e.hookMerges
-			payload, err = json.Marshal(doc)
-		}
+	var fields map[string]any
+	if len(e.hookMerges) > 0 {
+		fields = map[string]any{"webhooks": e.hookMerges}
 	}
-	return payload, err
+	return kube.MergePatchAnnosWithFields(anno, fields)
 }
 
 // svcRefString renders a webhook's Service reference for log lines.

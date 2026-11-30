@@ -77,7 +77,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 97-check roster in sweep order, which is what
+// the full 105-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -190,6 +190,15 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: watchdogs.CheckNameAPIServerAdmissionTokenGuard, New: watchdogs.NewAPIServerAdmissionTokenGuardCheck},
 		{Name: watchdogs.CheckNameK8sUpgradeGangGuard, New: watchdogs.NewK8sUpgradeGangGuardCheck},
 		{Name: nodehealth.CheckNameClusterHygieneGuard, New: nodehealth.NewClusterHygieneGuardCheck},
+		// Wave 8 standalone checks — appended at end of healthRows.
+		{Name: pvc.CheckNameCSIStaleVolumeInUseGuard, New: pvc.NewCSIStaleVolumeInUseGuard},
+		{Name: gitops.CheckNameAutoscalerRunawayBreaker, New: gitops.NewAutoscalerRunawayBreaker},
+		{Name: nodehealth.CheckNamePodTerminatingSigkillGuard, New: nodehealth.NewPodTerminatingSigkillGuard},
+		{Name: nethealth.CheckNameServiceEndpointsHygieneGuard, New: nethealth.NewServiceEndpointsHygieneGuard},
+		{Name: watchdogs.CheckNameEnvSecretConfigDrift, New: watchdogs.NewEnvSecretConfigDrift},
+		{Name: watchdogs.CheckNameCronJobAllowRunawayGuard, New: watchdogs.NewCronJobAllowRunawayGuard},
+		{Name: watchdogs.CheckNameAPIServerEventChurnGuard, New: watchdogs.NewAPIServerEventChurnGuard},
+		{Name: watchdogs.CheckNameKyvernoUpdateRequestGuard, New: watchdogs.NewKyvernoUpdateRequestGuard},
 	}
 }
 
@@ -352,8 +361,13 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// while workload-dangling-refs-guard, service-lb-lifecycle-guard, and
 	// apiserver-admission-token-guard return/skip cleanly on empty/Prom-error
 	// fakes (+0) -> forty-eight total.
-	if got := errCount() - before; got != 48 {
-		t.Fatalf("run errors delta = %v, want 48", got)
+	// Wave 8: csi-stale-volume-inuse-guard, autoscaler-runaway-breaker,
+	// pod-terminating-sigkill-guard, service-endpoints-hygiene-guard, and
+	// kyverno-updaterequest-guard reach AllPods on empty fakes (+1 each), while
+	// env-secret-config-drift, cronjob-allow-runaway-guard, and
+	// apiserver-event-churn-guard skip/return cleanly (+0) -> fifty-three total.
+	if got := errCount() - before; got != 53 {
+		t.Fatalf("run errors delta = %v, want 53", got)
 	}
 }
 

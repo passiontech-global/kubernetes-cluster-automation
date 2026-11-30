@@ -31,10 +31,10 @@ var corednsLoopRE = regexp.MustCompile(`plugin/loop:\s*Loop\b`)
 // death signature ("" = clean/unreadable). Bounded to 8s / 256KiB.
 // A stream/read failure is inconclusive, not clean — logged so a
 // broken pod-log path (RBAC, API flap) cannot silently disable
-// layer 1 while layers 2/3 keep reporting "fresh". The read rides
-// the shared kube.ReadPodLogTail fetch: the caller carries only the
-// pod name, so the stub pod's empty spec resolves the container to
-// "" — the same apiserver-default request the raw GetLogs made.
+// layer 1 while layers 2/3 keep reporting "fresh". Pins
+// Container: "coredns" (matching previousLogLoopHit) so pods with an
+// injected sidecar (exporter, mesh proxy) do not fail with HTTP 400
+// when the apiserver rejects an unspecified container.
 func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 	log := logf.FromContext(ctx)
 	var hit string
@@ -42,6 +42,7 @@ func (w *coreDNSWatchdog) logHit(ctx context.Context, pod string) string {
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Namespace: corednsNS, Name: pod}},
 		kube.PodLogOpts{
+			Container:    "coredns",
 			SinceSeconds: corednsLogSinceS,
 			MaxBytes:     corednsMaxLogBytes,
 			Timeout:      8 * time.Second,

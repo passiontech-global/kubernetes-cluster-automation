@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 70 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
+// 71 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
 // ReadonlyFilesystem + the LocalRemediationInProgress coordination
-// condition) = 76. The constant must be enumerated here or it silently
+// condition) = 77. The constant must be enumerated here or it silently
 // escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (70).
+	// Latch-backed (71).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -44,6 +44,7 @@ var allConditionNames = []string{
 	CondNodeLocalDNSNoTrackDrift,
 	CondK8s135ReadinessDrift, CondKMSv2Unhealthy,
 	CgroupMemoryHighThrottle,
+	CondCSIStaleGlobalMount,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
@@ -83,8 +84,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 76 {
-		t.Fatalf("allConditionNames = %d entries, want 76 (70 latch-backed + 6 non-heartbeat-owned)",
+	if len(allConditionNames) != 77 {
+		t.Fatalf("allConditionNames = %d entries, want 77 (71 latch-backed + 6 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -216,6 +217,9 @@ var conditionClasses = map[string]conditionClass{
 	// Wave-7 self-healing classification: CgroupMemoryHighThrottle gates
 	// descheduler storms without triggering pre-cordon.
 	CgroupMemoryHighThrottle: {stormGate: true},
+	// Wave-8 self-healing classification: CondCSIStaleGlobalMount gates
+	// descheduler storms without triggering pre-cordon.
+	CondCSIStaleGlobalMount: {stormGate: true},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -338,7 +342,7 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 	if !swept[InodePressure] {
 		t.Error("HeartbeatSweptNames must contain InodePressure (agent inode latch, inode-pressure)")
 	}
-	// Every remaining constant — exactly the 70 latch-backed — in.
+	// Every remaining constant — exactly the 71 latch-backed — in.
 	latchBacked := 0
 	for _, name := range allConditionNames {
 		if name == ReadonlyFilesystem {
@@ -359,8 +363,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 70 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 70", latchBacked)
+	if latchBacked != 71 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 71", latchBacked)
 	}
 }
 

@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -398,5 +401,52 @@ func TestMaintenanceSingleflightCaller1CancelDoesNotPoisonWaiter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("caller 2 timed out")
+	}
+}
+
+func TestNewKubeStampLocalRemediationPreservesLastTransitionTime(t *testing.T) {
+	origTransition := metav1.NewTime(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC))
+	origHeartbeat := metav1.NewTime(time.Date(2026, 1, 1, 10, 1, 0, 0, time.UTC))
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{
+					Type:               corev1.NodeConditionType(nodecond.CondLocalRemediation),
+					Status:             corev1.ConditionTrue,
+					Reason:             "LocalSelfHeal",
+					Message:            "old",
+					LastHeartbeatTime:  origHeartbeat,
+					LastTransitionTime: origTransition,
+				},
+			},
+		},
+	}
+	cs := fake.NewClientset(node)
+	c := NewKube("w1", cs)
+	if err := c.StampLocalRemediation(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := cs.CoreV1().Nodes().Get(context.Background(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *corev1.NodeCondition
+	for i := range updated.Status.Conditions {
+		if string(updated.Status.Conditions[i].Type) == nodecond.CondLocalRemediation {
+			found = &updated.Status.Conditions[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("LocalRemediationInProgress condition missing after StampLocalRemediation")
+	}
+	if !found.LastTransitionTime.Time.Equal(origTransition.Time) {
+		t.Fatalf("LastTransitionTime changed from %v to %v while Status remained True",
+			origTransition.Time, found.LastTransitionTime.Time)
+	}
+	if !found.LastHeartbeatTime.Time.After(origHeartbeat.Time) {
+		t.Fatalf("LastHeartbeatTime did not advance: got %v, orig %v",
+			found.LastHeartbeatTime.Time, origHeartbeat.Time)
 	}
 }

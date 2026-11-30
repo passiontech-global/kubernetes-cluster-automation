@@ -181,6 +181,17 @@ func TestBoundOpCtxUnsupportedIsLoud(t *testing.T) {
 	}
 }
 
+func TestBoundOpCtxNonPositiveTimeoutFallback(t *testing.T) {
+	nc := &dlConn{}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	before := time.Now()
+	clear := BoundOpCtx(context.Background(), log, nc, 0)
+	clear()
+	if len(nc.dls) != 2 || !nc.dls[0].After(before.Add(5*time.Second)) {
+		t.Fatalf("non-positive timeout produced immediate/short deadline: %v (before=%v)", nc.dls, before)
+	}
+}
+
 // TestLinkDeadlineConn: behind a bastion Net is the chanConn
 // (SetDeadline always errors) while every muxed channel rides the
 // jump's real TCP conn — the per-op bound must land on JumpNet.

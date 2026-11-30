@@ -249,6 +249,13 @@ type certDriftAuditor struct {
 	liveDriftEventSent    state.CooldownSet
 	liveDriftRolloutHeals state.CooldownSet
 
+	// Wave 8 #13a: cert-manager-cainjector auto-bounce on sustained
+	// inject-ca-from drift across >= 2 targets for >= 2 sweeps.
+	disableCAInjectorBounce bool
+	caInjectDriftStreak     state.StreakLedger
+	caInjectorHeals         state.CooldownSet
+	liveRunInjectDrifted    map[string]bool
+
 	// Per-run read sharing: run() orders the webhook/TLS audits before
 	// auditLiveSockets, which lets the latter reuse the already-read
 	// TLS Secret meta, webhook configs and CRD conversion refs instead
@@ -304,6 +311,7 @@ type secretCAMemo struct {
 type certDriftConfig struct {
 	liveRolloutEnabled          bool
 	replicatedDirectSyncEnabled bool
+	caInjectorBounceEnabled     bool
 }
 
 // Setup registers the 15m sweep — or nothing when the
@@ -316,6 +324,7 @@ func Setup(d shared.Deps) error {
 		return certDriftConfig{
 			liveRolloutEnabled:          envx.Gate("CERT_LIVE_DRIFT_ROLLOUT_ENABLED", true),
 			replicatedDirectSyncEnabled: envx.Gate("CERT_REPLICATED_DIRECT_SYNC_ENABLED", true),
+			caInjectorBounceEnabled:     envx.Gate("CERT_DRIFT_CAINJECTOR_BOUNCE_ENABLED", true),
 		}
 	}, func(cfg certDriftConfig) error {
 		a := &certDriftAuditor{
@@ -327,6 +336,7 @@ func Setup(d shared.Deps) error {
 			now:                         shared.SystemClock,
 			disableLiveRollout:          !cfg.liveRolloutEnabled,
 			disableReplicatedDirectSync: !cfg.replicatedDirectSyncEnabled,
+			disableCAInjectorBounce:     !cfg.caInjectorBounceEnabled,
 		}
 		return shared.AddPeriodic(mgr, a.queue, 15*time.Minute, a.run)
 	})
@@ -346,6 +356,7 @@ func (a *certDriftAuditor) run(ctx context.Context) error {
 	a.linkerdIssuerHeals.PruneExpired(now, linkerdIssuerCooldown)
 	a.liveDriftEventSent.PruneExpired(now, liveDriftEventCooldown)
 	a.liveDriftRolloutHeals.PruneExpired(now, liveDriftRolloutCooldown)
+	a.caInjectorHeals.PruneExpired(now, caInjectorBounceCooldown)
 	webhookErr := a.auditWebhookCABundles(ctx)
 	tlsErr := a.auditTLSSecrets(ctx)
 	trustErr := a.auditTrustBundles(ctx)

@@ -1,6 +1,7 @@
 package pvc
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -9,10 +10,13 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -226,5 +230,128 @@ func TestPVCLifecycleCSINodeVolumePressureAndOptInTaint(t *testing.T) {
 	gotNode, _ = cs.CoreV1().Nodes().Get(ctx, "worker-csi", metav1.GetOptions{})
 	if !kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
 		t.Fatalf("expected PreferNoSchedule taint %s when opt-in enabled, got %v", csiVolumePressureTaint, gotNode.Spec.Taints)
+	}
+}
+
+func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
+	now := time.Now()
+	t.Cleanup(func() {
+		rwoRollingUpdateDeadlockGauge.Reset()
+		heal.ConfigureBudget(0, 0)
+	})
+	heal.ConfigureBudget(1, time.Hour)
+	t.Setenv("NODE_AUTOMATION_RWO_DEADLOCK_HEAL_ENABLED", "true")
+
+	sc := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "default-sc", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}},
+		Provisioner: "ebs.csi",
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api"}}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-rs",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "api"}},
+		},
+	}
+	pvc1 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "data-1"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pvc2 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "data-2"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	old1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-old-1", UID: "u-old-1",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-1"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	new1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-new-1", UID: "u-new-1",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-1"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	ev1 := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-1"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "api-new-1"},
+		Reason:         "FailedAttachVolume",
+		Message:        "Multi-Attach error for volume",
+		FirstTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
+	}
+	old2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-old-2", UID: "u-old-2",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes: []corev1.Volume{{
+				Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-2"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	new2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-new-2", UID: "u-new-2",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-2"}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	ev2 := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-2"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "api-new-2"},
+		Reason:         "FailedAttachVolume",
+		Message:        "Multi-Attach error for volume",
+		FirstTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(sc, node, dep, rs, pvc1, pvc2, old1, new1, ev1, old2, new2, ev2)
+	cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		da, ok := a.(ktesting.DeleteAction)
+		if ok && da.GetName() == "api-old-1" {
+			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
+			}}
+		}
+		return false, nil, nil
+	})
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	beforeErrs := probetest.CounterSnapshot(t, p.Name)
+
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "api-old-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected api-old-2 deleted after api-old-1 403 refunded grant and disruption slot, got err=%v", err)
 	}
 }

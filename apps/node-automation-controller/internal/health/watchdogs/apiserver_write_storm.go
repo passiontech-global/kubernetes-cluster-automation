@@ -372,6 +372,18 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	if targets == nil {
 		return false // census failed — inconclusive, keep armed
 	}
+	if len(targets) == 0 {
+		return true
+	}
+	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
+		probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), 0, now)
+	switch {
+	case unverifiable:
+		metrics.IncError(p.Name)
+		return false
+	case !proceed:
+		return false
+	}
 	ok := true
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}
 	for _, t := range targets {

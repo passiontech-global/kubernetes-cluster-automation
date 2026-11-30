@@ -267,45 +267,55 @@ func TestWedgedSynSentFilterAndCap(t *testing.T) {
 }
 
 func TestParseDiagAck(t *testing.T) {
-	// Empty / trailing short bytes return nil.
-	if err := parseDiagAck(nil); err != nil {
-		t.Fatalf("parseDiagAck(nil) = %v, want nil", err)
+	// Empty / trailing short bytes return (false, nil).
+	if destroyed, err := parseDiagAck(nil); err != nil || destroyed {
+		t.Fatalf("parseDiagAck(nil) = (%v, %v), want (false, nil)", destroyed, err)
 	}
 
-	// ACK (NLMSG_ERROR with errno=0) succeeds.
+	// ACK (NLMSG_ERROR with errno=0) succeeds with destroyed=true.
 	ack := make([]byte, 20)
 	binary.LittleEndian.PutUint32(ack[0:], 20)
 	binary.LittleEndian.PutUint16(ack[4:], nlmsgError)
-	if err := parseDiagAck(ack); err != nil {
-		t.Fatalf("parseDiagAck(ACK) = %v, want nil", err)
+	if destroyed, err := parseDiagAck(ack); err != nil || !destroyed {
+		t.Fatalf("parseDiagAck(ACK) = (%v, %v), want (true, nil)", destroyed, err)
 	}
 
-	// NLMSG_DONE followed by ACK succeeds.
+	// NLMSG_DONE followed by ACK succeeds with destroyed=true.
 	done := make([]byte, 16)
 	binary.LittleEndian.PutUint32(done[0:], 16)
 	binary.LittleEndian.PutUint16(done[4:], unix.NLMSG_DONE)
-	if err := parseDiagAck(slices.Concat(done, ack)); err != nil {
-		t.Fatalf("parseDiagAck(DONE+ACK) = %v, want nil", err)
+	if destroyed, err := parseDiagAck(slices.Concat(done, ack)); err != nil || !destroyed {
+		t.Fatalf("parseDiagAck(DONE+ACK) = (%v, %v), want (true, nil)", destroyed, err)
 	}
 
-	// Negative errno surfaces as an error.
+	// ENOENT means the socket already vanished -> idempotent (false, nil).
+	enoent := make([]byte, 20)
+	binary.LittleEndian.PutUint32(enoent[0:], 20)
+	binary.LittleEndian.PutUint16(enoent[4:], nlmsgError)
+	enoentErrno := -int32(unix.ENOENT)
+	binary.LittleEndian.PutUint32(enoent[16:], uint32(enoentErrno))
+	if destroyed, err := parseDiagAck(enoent); err != nil || destroyed {
+		t.Fatalf("parseDiagAck(ENOENT) = (%v, %v), want (false, nil)", destroyed, err)
+	}
+
+	// Negative errno other than ENOENT surfaces as an error.
 	nack := make([]byte, 20)
 	binary.LittleEndian.PutUint32(nack[0:], 20)
 	binary.LittleEndian.PutUint16(nack[4:], nlmsgError)
 	errno := -int32(unix.EPERM)
 	binary.LittleEndian.PutUint32(nack[16:], uint32(errno))
-	if err := parseDiagAck(nack); err == nil {
-		t.Fatal("parseDiagAck(negative errno) = nil, want error")
+	if destroyed, err := parseDiagAck(nack); err == nil || destroyed {
+		t.Fatalf("parseDiagAck(negative errno) = (%v, %v), want (false, error)", destroyed, err)
 	}
 
 	// Bad nlmsg length (<16 or >len(buf)) returns error.
 	bad := make([]byte, 16)
 	binary.LittleEndian.PutUint32(bad[0:], 8)
-	if err := parseDiagAck(bad); err == nil {
+	if _, err := parseDiagAck(bad); err == nil {
 		t.Fatal("parseDiagAck(len=8) = nil, want error")
 	}
 	binary.LittleEndian.PutUint32(bad[0:], 32)
-	if err := parseDiagAck(bad); err == nil {
+	if _, err := parseDiagAck(bad); err == nil {
 		t.Fatal("parseDiagAck(len>buf) = nil, want error")
 	}
 }

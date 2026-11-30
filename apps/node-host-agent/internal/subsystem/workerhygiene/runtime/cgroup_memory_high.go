@@ -13,12 +13,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
@@ -48,42 +46,6 @@ func (c *CgroupMemoryHighThrottleCheck) Name() string {
 	return wdeps.CheckCgroupMemoryHighThrottle
 }
 
-type memHighEvents struct {
-	high       int64
-	oomKill    int64
-	hasHigh    bool
-	hasOOMKill bool
-}
-
-func readMemHighEvents(path string) (memHighEvents, bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return memHighEvents{}, false, err
-	}
-	var ev memHighEvents
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 2 {
-			continue
-		}
-		v, perr := strconv.ParseInt(f[1], 10, 64)
-		if perr != nil {
-			continue
-		}
-		switch f[0] {
-		case "high":
-			if !ev.hasHigh {
-				ev.high, ev.hasHigh = v, true
-			}
-		case "oom_kill":
-			if !ev.hasOOMKill {
-				ev.oomKill, ev.hasOOMKill = v, true
-			}
-		}
-	}
-	return ev, ev.hasHigh, nil
-}
-
 // Run evaluates one cgroup-memory-high-throttle cycle across pod slices.
 func (c *CgroupMemoryHighThrottleCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCgroupMemoryHighThrottle) {
@@ -94,7 +56,7 @@ func (c *CgroupMemoryHighThrottleCheck) Run(_ context.Context, e *wdeps.CycleEnv
 		c.d.CycleResult(wdeps.CheckCgroupMemoryHighThrottle, "abort")
 		return
 	}
-	dirs, err := podSliceDirsChecked(kubepods)
+	dirs, err := e.MemoPodSliceDirs(kubepods, podSliceDirsChecked)
 	if err != nil {
 		c.d.State.SuspectLog(wdeps.CheckCgroupMemoryHighThrottle+"-read",
 			fmt.Sprintf("suspect: %s read %s failed: %v — preserving state",
@@ -118,17 +80,16 @@ func (c *CgroupMemoryHighThrottleCheck) Run(_ context.Context, e *wdeps.CycleEnv
 	anyInconclusive := false
 
 	for _, dir := range dirs {
-		ev, evOK, evErr := readMemHighEvents(filepath.Join(dir, "memory.events"))
-		if evErr != nil {
-			if os.IsNotExist(evErr) {
+		samp := e.MemoPodCgroupMem(dir, scanPodCgroupMem)
+		if samp.EventsErr != nil {
+			if os.IsNotExist(samp.EventsErr) {
 				continue
 			}
 			seen[dir] = true
 			anyInconclusive = true
 			continue
 		}
-		psi, psiOK := procfs.ParsePSIMemory(filepath.Join(dir, "memory.pressure"))
-		if !evOK || !psiOK {
+		if !samp.HasHigh || !samp.PSIOK {
 			seen[dir] = true
 			anyInconclusive = true
 			continue
@@ -136,23 +97,23 @@ func (c *CgroupMemoryHighThrottleCheck) Run(_ context.Context, e *wdeps.CycleEnv
 		seen[dir] = true
 
 		var highDelta, oomDelta int64
-		if prev, ok := c.prevHigh[dir]; ok && ev.high >= prev {
-			highDelta = ev.high - prev
+		if prev, ok := c.prevHigh[dir]; ok && samp.High >= prev {
+			highDelta = samp.High - prev
 		}
-		c.prevHigh[dir] = ev.high
+		c.prevHigh[dir] = samp.High
 
-		if ev.hasOOMKill {
-			if prev, ok := c.prevOOMKill[dir]; ok && ev.oomKill >= prev {
-				oomDelta = ev.oomKill - prev
+		if samp.HasOOMKill {
+			if prev, ok := c.prevOOMKill[dir]; ok && samp.OOMKill >= prev {
+				oomDelta = samp.OOMKill - prev
 			}
-			c.prevOOMKill[dir] = ev.oomKill
+			c.prevOOMKill[dir] = samp.OOMKill
 		}
 
 		silentThrottle := !nodeThrashing &&
 			highDelta > 0 &&
 			oomDelta == 0 &&
-			psi.HasSome &&
-			psi.SomeAvg60 >= memHighSilentPSISomeAvg60
+			samp.PSI.HasSome &&
+			samp.PSI.SomeAvg60 >= memHighSilentPSISomeAvg60
 
 		if silentThrottle {
 			if c.streaks.Hit(dir) >= consecNeeded {

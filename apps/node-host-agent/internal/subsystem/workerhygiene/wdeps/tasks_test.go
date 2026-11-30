@@ -366,3 +366,33 @@ func TestMountinfoEntriesCaching(t *testing.T) {
 		t.Fatalf("MountinfoOnce called %d times, want 1", reads)
 	}
 }
+
+func TestCycleLeasesMemoization(t *testing.T) {
+	e := fixture(t)
+	e.D.Cfg.Seams.Ctr.ExecOut = func(_ context.Context, argv ...string) (string, error) {
+		return "ID CREATED\nk8s.io-lease-1 2026-01-02 15:04:05 +0000 UTC\n", nil
+	}
+
+	// Without LeasesOnce, falls back to Ctr.Leases directly.
+	got, err := e.D.CycleLeases(context.Background(), &wdeps.CycleEnv{})
+	if err != nil || len(got) != 1 || got[0].ID != "k8s.io-lease-1" {
+		t.Fatalf("uncached CycleLeases=%+v err=%v", got, err)
+	}
+
+	calls := 0
+	env := &wdeps.CycleEnv{
+		LeasesOnce: func(context.Context) ([]wdeps.CtrLease, error) {
+			calls++
+			return []wdeps.CtrLease{{ID: "memo-lease"}}, nil
+		},
+	}
+	if l1, err := e.D.CycleLeases(context.Background(), env); err != nil || len(l1) != 1 || l1[0].ID != "memo-lease" {
+		t.Fatalf("first memo CycleLeases=%+v err=%v", l1, err)
+	}
+	if l2, err := e.D.CycleLeases(context.Background(), env); err != nil || len(l2) != 1 || l2[0].ID != "memo-lease" {
+		t.Fatalf("second memo CycleLeases=%+v err=%v", l2, err)
+	}
+	if calls != 1 {
+		t.Fatalf("LeasesOnce called %d times, want 1", calls)
+	}
+}
