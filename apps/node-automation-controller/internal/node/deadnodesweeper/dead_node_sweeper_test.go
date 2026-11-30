@@ -1558,3 +1558,54 @@ func TestNodeHasStatefulHoldersEarlyPaginationStop(t *testing.T) {
 		t.Fatalf("pod list calls = %d, want 1 (early pagination stop)", podListCalls)
 	}
 }
+
+func TestRemediationCRSucceededPrecedenceAndTimedOut(t *testing.T) {
+	// FenceAgentActionSucceeded=True before Succeeded=False must NOT report succeeded.
+	partialFAR := testutil.Unstructured(fenceAgentsRemediationGVR.GroupVersion().WithKind("FenceAgentsRemediation"),
+		"operators", "w1-far", map[string]any{
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "Processing", "status": "True"},
+					map[string]any{"type": "FenceAgentActionSucceeded", "status": "True"},
+					map[string]any{"type": "Succeeded", "status": "False"},
+				},
+			},
+		})
+	if remediationCRSucceeded(partialFAR) {
+		t.Fatal("FenceAgentActionSucceeded=True before Succeeded=False must not read succeeded")
+	}
+
+	// FenceAgentActionSucceeded=True before Succeeded=True reads succeeded.
+	doneFAR := testutil.Unstructured(fenceAgentsRemediationGVR.GroupVersion().WithKind("FenceAgentsRemediation"),
+		"operators", "w1-far", map[string]any{
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "Processing", "status": "False"},
+					map[string]any{"type": "FenceAgentActionSucceeded", "status": "True"},
+					map[string]any{"type": "Succeeded", "status": "True"},
+				},
+			},
+		})
+	if !remediationCRSucceeded(doneFAR) {
+		t.Fatal("FenceAgentActionSucceeded=True with Succeeded=True must read succeeded")
+	}
+
+	// nhc-timed-out with only FenceAgentActionSucceeded=True and no Succeeded condition
+	// must not certify completion.
+	timedOutFAR := testutil.Unstructured(fenceAgentsRemediationGVR.GroupVersion().WithKind("FenceAgentsRemediation"),
+		"operators", "w1-far", map[string]any{
+			"metadata": map[string]any{
+				"annotations": map[string]any{
+					"remediation.medik8s.io/nhc-timed-out": "2026-11-30T00:00:00Z",
+				},
+			},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "FenceAgentActionSucceeded", "status": "True"},
+				},
+			},
+		})
+	if remediationCRSucceeded(timedOutFAR) {
+		t.Fatal("nhc-timed-out FAR CR without Succeeded=True must not read succeeded")
+	}
+}

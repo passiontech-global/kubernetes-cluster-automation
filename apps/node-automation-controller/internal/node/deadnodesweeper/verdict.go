@@ -345,19 +345,21 @@ func (s *deadNodeSweeper) hasRemediationCR(ctx context.Context, nodeName string,
 }
 
 // remediationCRSucceeded reports whether the remediation CR's status
-// conditions certify the fence/drain COMPLETED: a condition whose
-// type ends in "Succeeded" (medik8s SNR reports "Succeeded";
-// FenceAgentsRemediation reports "FenceAgentSucceeded") reading
-// True. A "Failed"=True condition is an explicit non-success — the
-// remediation gave up, which is the opposite of fencing evidence.
-// CRs with no conditions yet (just created, status unreconciled)
-// read as not-fenced.
+// conditions certify the fence/drain COMPLETED: an explicit "Succeeded"
+// condition (medik8s SNR and FAR both emit "Succeeded") reading True,
+// falling back to another "*Succeeded" condition only when "Succeeded"
+// is absent and the CR was not marked nhc-timed-out. Checking exact
+// "Succeeded" first prevents FAR's FenceAgentActionSucceeded=True from
+// masking Succeeded=False/Unknown when pod/node cleanup has not finished.
+// CRs with no conditions yet (just created, status unreconciled) read
+// as not-fenced.
 func remediationCRSucceeded(cr *unstructured.Unstructured) bool {
 	conds, found, err := unstructured.NestedSlice(cr.Object,
 		"status", "conditions")
 	if err != nil || !found {
 		return false
 	}
+	suffixTrue := false
 	for _, c := range conds {
 		m, ok := c.(map[string]interface{})
 		if !ok {
@@ -365,11 +367,17 @@ func remediationCRSucceeded(cr *unstructured.Unstructured) bool {
 		}
 		typ, _ := m["type"].(string)
 		status, _ := m["status"].(string)
-		if strings.HasSuffix(typ, "Succeeded") {
+		if typ == "Succeeded" {
 			return status == "True"
 		}
+		if strings.HasSuffix(typ, "Succeeded") && status == "True" {
+			suffixTrue = true
+		}
 	}
-	return false
+	if cr.GetAnnotations()["remediation.medik8s.io/nhc-timed-out"] != "" {
+		return false
+	}
+	return suffixTrue
 }
 
 // ownedByLongerNode reports whether crName is actually named after a

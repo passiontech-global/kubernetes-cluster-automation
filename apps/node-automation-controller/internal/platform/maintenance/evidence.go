@@ -244,7 +244,7 @@ func medik8sRemediationEvidence(ctx context.Context, dyn dynamic.Interface,
 	for _, gvr := range kube.Medik8sRemediationGVRs {
 		items, err := listLiveMedik8s(ctx, dyn, gvr, now)
 		if err != nil {
-			return nil, fmt.Errorf("list %s (maintenance mutex): %w", gvr.Resource, err)
+			return nil, fmt.Errorf("list %s.%s (maintenance mutex): %w", gvr.Resource, gvr.Group, err)
 		}
 		for i := range items {
 			obj := &items[i]

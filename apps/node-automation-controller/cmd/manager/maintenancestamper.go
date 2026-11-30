@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -82,5 +83,8 @@ func (r *maintenanceStamperRunnable) Start(ctx context.Context) error {
 // sweep census: this runnable is the freshness backstop for exactly
 // the mid-sweep changes a memoized census cannot see.
 func (r *maintenanceStamperRunnable) stamp(ctx context.Context) {
+	if r.log.GetSink() != nil {
+		ctx = logf.IntoContext(ctx, r.log)
+	}
 	r.tracker.StampMaintenanceTargets(ctx, r.cs, r.dyn, r.nodeReader, r.now.Now())
 }

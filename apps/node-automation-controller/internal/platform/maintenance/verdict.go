@@ -209,7 +209,7 @@ func maintenanceScope(ctx context.Context, cs kubernetes.Interface,
 	if err != nil {
 		return Scope{}, fmt.Errorf("list nodes (maintenance mutex): %w", err)
 	}
-	all, names, complete, why := maintenanceTargets(ctx, cs, dyn,
+	all, names, why, readErr := maintenanceTargets(ctx, cs, dyn,
 		nodes, now, kube.NodeCordonActiveMaxAge)
 	sc := Scope{
 		ClusterWide: all,
@@ -217,7 +217,7 @@ func maintenanceScope(ctx context.Context, cs kubernetes.Interface,
 		Why:         why,
 	}
 	sc.Held = all || len(names) > 0
-	if !complete && !all {
+	if readErr != nil && !all {
 		// A degraded signal read fails the evaluation ONLY when no
 		// cluster-wide hold is already proven — "cannot verify"
 		// must never read as "clear". Once all==true (autopilot
@@ -225,7 +225,7 @@ func maintenanceScope(ctx context.Context, cs kubernetes.Interface,
 		// gate denies on ClusterWide alone, so a second signal's
 		// read failure cannot change the verdict — failing here
 		// would just churn the error TTL and IncError noise.
-		return Scope{}, errors.New("maintenance signal read failed — scope unverifiable (maintenance mutex)")
+		return Scope{}, fmt.Errorf("maintenance signal read failed — scope unverifiable (maintenance mutex): %w", readErr)
 	}
 	return sc, nil
 }

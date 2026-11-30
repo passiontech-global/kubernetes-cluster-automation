@@ -8,6 +8,7 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -142,12 +144,14 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 	defer cancel()
 	nodes, err := kube.ListNodesCached(ctx, nodeReader, cs)
 	if err != nil {
+		logf.FromContext(ctx).Error(err, "list nodes failed — skipping maintenance stamp pass")
 		return
 	}
 	t.pruneMissing(nodes)
-	all, names, complete := maintenanceStampTargets(ctx, cs, dyn, nodes, now)
-	if !all && len(names) == 0 && !complete {
-		return // degraded read, nothing to stamp, unstamp unsafe
+	all, names, readErr := maintenanceStampTargets(ctx, cs, dyn, nodes, now)
+	if readErr != nil {
+		logf.FromContext(ctx).Info("WARN: maintenance signal read failed — skipping unstamp of active holds (fail closed)",
+			"error", readErr)
 	}
 	stamp := now.Add(maintenanceStampTTL).UTC().Format(time.RFC3339)
 	floor := now.Add(maintenanceStampRefreshFloor)
@@ -174,9 +178,6 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 			}
 			continue
 		}
-		if !complete {
-			continue // a signal read failed — never drop a hold blind
-		}
 		v, ok := n.Annotations[nodecond.AnnoClusterMaintenanceUntil]
 		if !ok {
 			t.forget(n.Name)
@@ -185,6 +186,15 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 		if !t.owns(n.Name, v) {
 			t.forget(n.Name) // drop stale ownership if an operator overwrote the stamp
 			continue
+		}
+		if readErr != nil {
+			// A degraded read never drops an active/unexpired hold,
+			// but an already-expired controller-owned stamp no longer
+			// holds node-host-agents (EvaluateCoordAnnos checks > now),
+			// so reaping it avoids leaving expired stamps stranded.
+			if parsed, parsedOK := kube.ParseAnnoTime(v); !parsedOK || parsed.After(now) {
+				continue
+			}
 		}
 		if unstampPatch == nil {
 			var perr error
@@ -208,10 +218,10 @@ func (t *StampTracker) StampMaintenanceTargets(ctx context.Context, cs kubernete
 // Verdict.Scope also uses (at the narrower 45m verdict window).
 func maintenanceStampTargets(ctx context.Context, cs kubernetes.Interface,
 	dyn dynamic.Interface, nodes []corev1.Node, now time.Time) (all bool,
-	names map[string]bool, complete bool) {
-	all, names, complete, _ = maintenanceTargets(ctx, cs, dyn, nodes,
+	names map[string]bool, readErr error) {
+	all, names, _, readErr = maintenanceTargets(ctx, cs, dyn, nodes,
 		now, maintenanceStampCordonMaxAge)
-	return all, names, complete
+	return all, names, readErr
 }
 
 // maintenanceTargets is the shared target resolver behind both the
@@ -220,17 +230,18 @@ func maintenanceStampTargets(ctx context.Context, cs kubernetes.Interface,
 // medik8s remediation targets land in `names`, cluster-wide signals
 // (autopilot Plan, unscoped kured lock, an unresolvable medik8s CR)
 // land in `all`. Read failures degrade to "no targets" per source —
-// stamping is a hint — but they also clear `complete` so callers
-// that unstamp or fail closed can tell a degraded read apart;
-// Scope maps !complete to its unverifiable error. The fourth return
-// is the first held signal's evidence string in the canonical
-// a→b→c→d order — the stamp path ignores it.
+// stamping is a hint — and return joined signal/GVR errors in
+// `readErr` so callers that unstamp or fail closed know both that a
+// read failed and exactly which signal/GVR errored; Scope wraps
+// readErr into its unverifiable error. The third return is the first
+// held signal's evidence string in the canonical a→b→c→d order — the
+// stamp path ignores it.
 func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 	dyn dynamic.Interface, nodes []corev1.Node, now time.Time,
 	cordonMaxAge time.Duration) (all bool,
-	names map[string]bool, complete bool, why string) {
+	names map[string]bool, why string, readErr error) {
 	names = map[string]bool{}
-	complete = true
+	var errs []error
 	var whyCordon, whyKured, whyAutopilot, whyMedik8s string
 	nodeNames := map[string]bool{}
 	for i := range nodes {
@@ -250,12 +261,12 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 	if dyn == nil {
 		// The Plan and medik8s signals are unverifiable without a
 		// dynamic client — same fail-closed rule as the verdict.
-		complete = false
+		errs = append(errs, errors.New("no dynamic client — autopilot/medik8s checks unverifiable"))
 	} else {
 		for _, gvr := range kube.Medik8sRemediationGVRs {
 			items, err := listLiveMedik8s(ctx, dyn, gvr, now)
 			if err != nil {
-				complete = false
+				errs = append(errs, fmt.Errorf("list %s.%s: %w", gvr.Resource, gvr.Group, err))
 				continue // list failure — no targets from it
 			}
 			for i := range items {
@@ -286,7 +297,7 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 			}
 		}
 		if plans, err := activeAutopilotPlans(ctx, dyn); err != nil {
-			complete = false
+			errs = append(errs, fmt.Errorf("list autopilot plans: %w", err))
 		} else {
 			for i := range plans {
 				all = true // cluster upgrade — every node holds
@@ -315,7 +326,7 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 			whyKured = "kured lock held by " + holder
 		}
 	} else {
-		complete = false
+		errs = append(errs, err)
 	}
 	// Canonical a→b→c→d evidence order — the same "first held
 	// signal answers" contract the short-circuit verdict kept.
@@ -325,7 +336,7 @@ func maintenanceTargets(ctx context.Context, cs kubernetes.Interface,
 			break
 		}
 	}
-	return all, names, complete, why
+	return all, names, why, errors.Join(errs...)
 }
 
 // medik8sTargetNode extracts the node a remediation CR works on:

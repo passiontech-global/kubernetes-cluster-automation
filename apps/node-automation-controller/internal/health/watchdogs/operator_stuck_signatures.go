@@ -149,8 +149,10 @@ func fluxOperatorStaleGen(o *unstructured.Unstructured) bool {
 // received an initial status (so noStatusAtAll stays false) yet wedged
 // mid-remediation or mid-deletion: either DeletionTimestamp is set (stuck
 // on fence-agents-remediation.medik8s.io/far-finalizer, e.g. RBAC/watch
-// wedge), or NHC stamped remediation.medik8s.io/nhc-timed-out without
-// Succeeded=True.
+// wedge), or NHC stamped remediation.medik8s.io/nhc-timed-out while the
+// remediation is still unfinished (Succeeded!=True and NOT an explicit
+// terminal failure Processing=False + Succeeded=False — bouncing the FAR
+// leader pod cannot fix a completed failed fence command).
 func farRemediationStuck(o *unstructured.Unstructured) bool {
 	if o.GetDeletionTimestamp() != nil {
 		return true
@@ -159,7 +161,15 @@ func farRemediationStuck(o *unstructured.Unstructured) bool {
 		return false
 	}
 	cond, ok := kube.ConditionOf(o.Object, "Succeeded")
-	return !ok || cond.Status != "True"
+	if ok && cond.Status == "True" {
+		return false
+	}
+	if ok && cond.Status == "False" {
+		if proc, procOK := kube.ConditionOf(o.Object, "Processing"); procOK && proc.Status == "False" {
+			return false
+		}
+	}
+	return true
 }
 
 // perconaUnpausedStaleGen is staleObservedGeneration with the Percona

@@ -74,6 +74,46 @@ func TestFARWatchdogLeaseAndStuckRemediation(t *testing.T) {
 		t.Fatal("Succeeded=True FAR CR must not read stuck")
 	}
 
+	// NHC timed-out FAR CR that finished reconciling with an explicit terminal
+	// failure (Processing=False + Succeeded=False) and is not terminating
+	// does not have a stuck operator workqueue.
+	failedDone := &unstructured.Unstructured{Object: map[string]any{
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Processing", "status": "False"},
+				map[string]any{"type": "Succeeded", "status": "False"},
+			},
+		},
+	}}
+	failedDone.SetAnnotations(map[string]string{
+		"remediation.medik8s.io/nhc-timed-out": "2026-11-27T12:14:55Z",
+	})
+	if farRemediationStuck(failedDone) {
+		t.Fatal("completed terminal failure (Processing=False, Succeeded=False) FAR CR must not read stuck")
+	}
+
+	// Still-processing timed-out FAR CR (Processing=True, Succeeded=False) or
+	// terminating failed FAR CR still reads stuck.
+	stillProcessing := &unstructured.Unstructured{Object: map[string]any{
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{"type": "Processing", "status": "True"},
+				map[string]any{"type": "Succeeded", "status": "False"},
+			},
+		},
+	}}
+	stillProcessing.SetAnnotations(map[string]string{
+		"remediation.medik8s.io/nhc-timed-out": "2026-11-27T12:14:55Z",
+	})
+	if !farRemediationStuck(stillProcessing) {
+		t.Fatal("Processing=True timed-out FAR CR must read stuck")
+	}
+	failedTerm := failedDone.DeepCopy()
+	failedTerm.SetDeletionTimestamp(&now)
+	if !farRemediationStuck(failedTerm) {
+		t.Fatal("terminating FAR CR must read stuck regardless of Processing/Succeeded")
+	}
+
 	// End-to-end: FAR renewing v0.8.0 lease cb305759.medik8s.io + terminating CR
 	// past stuckMinAge (and past maintenance mutex 90m horizon) flags
 	// stuck_remediation and bounces the leader pod.

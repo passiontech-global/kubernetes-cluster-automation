@@ -21,6 +21,7 @@ import (
 	json "encoding/json/v2"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -37,9 +38,19 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
-// nodeCondSweepCheck is the zombie-condition sweeper — stateless,
-// reads only Deps.
-type nodeCondSweepCheck struct{ *probefw.Deps }
+type bootSnapshot struct {
+	bootID string
+	seenAt time.Time
+}
+
+// nodeCondSweepCheck is the zombie-condition sweeper — tracks each
+// node's last observed BootID in RAM so OS reboots can clear
+// pre-reboot KernelDeadlock / stale hang latches on Ready nodes.
+type nodeCondSweepCheck struct {
+	*probefw.Deps
+	mu         sync.Mutex
+	lastBootID map[string]bootSnapshot
+}
 
 // NewNodeConditionSweeperCheck builds the check.
 func NewNodeConditionSweeperCheck(d *probefw.Deps) probefw.Check {
@@ -128,11 +139,46 @@ func condZombie(c *corev1.NodeCondition, now time.Time, maxAge time.Duration) bo
 		now.Sub(c.LastTransitionTime.Time) >= maxAge
 }
 
+func (p *nodeCondSweepCheck) bootSnapshot(node string) (bootSnapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.lastBootID[node]
+	return s, ok
+}
+
+func (p *nodeCondSweepCheck) recordBootID(node, bootID string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastBootID == nil {
+		p.lastBootID = map[string]bootSnapshot{}
+	}
+	p.lastBootID[node] = bootSnapshot{bootID: bootID, seenAt: now}
+}
+
+func (p *nodeCondSweepCheck) pruneBootIDs(present map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for node := range p.lastBootID {
+		if !present[node] {
+			delete(p.lastBootID, node)
+		}
+	}
+}
+
 // Run patches every zombie managed condition back to False —
 // nodereporter's strategic-merge shape on the status subresource,
 // so a revived reporter's next cycle simply re-evaluates (its latch
 // truth reconciles the condition either way; a real hang re-latches
 // on the next heartbeat-refresh cycle and precordon re-arms).
+//
+// When a Ready node's Status.NodeInfo.BootID changes from a previously
+// observed BootID, stale pre-reboot KernelDeadlock and pre-reboot
+// HeartbeatSweptNames conditions are also cleared immediately. Note on
+// node-host-agent interaction: if an unpatched agent already booted and
+// ran SeedConditions before this sweep, the agent's in-memory latch
+// re-asserts KernelDeadlock until the agent itself is boot-ID aware;
+// if the controller sweeps first or the agent is down/slow after
+// reboot, clearing here unblocks node-hang-precordon auto-uncordon.
 func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
@@ -142,20 +188,26 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 	}
 	var rep probefw.SweepReport
 	nodesDirty := false
+	present := make(map[string]bool, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
+		present[n.Name] = true
 		// A NotReady node is mid-rescue — NHC/SNR/FAR own its
 		// conditions now; sweeping them would erase the evidence
-		// the remediation path reads.
-		if c := kube.NodeCondition(n, corev1.NodeReady); c != nil &&
-			c.Status != corev1.ConditionTrue {
+		// the remediation path reads (and we preserve lastBootID
+		// from before the reboot so the post-reboot Ready transition
+		// still observes the BootID change).
+		readyCond := kube.NodeCondition(n, corev1.NodeReady)
+		if readyCond != nil && readyCond.Status != corev1.ConditionTrue {
 			continue
 		}
 		type staleCond struct {
-			cond corev1.NodeCondition
-			fail bool
+			cond   corev1.NodeCondition
+			fail   bool
+			reboot bool
 		}
 		var stale []staleCond
+		seenTypes := map[corev1.NodeConditionType]bool{}
 		collect := func(conds []corev1.NodeConditionType, maxAge time.Duration, why string, fail bool) {
 			for _, t := range conds {
 				c := kube.NodeCondition(n, t)
@@ -167,6 +219,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 					hbAge = fmt.Sprintf("frozen %s",
 						now.Sub(c.LastHeartbeatTime.Time).Round(time.Second))
 				}
+				seenTypes[c.Type] = true
 				stale = append(stale, staleCond{
 					cond: corev1.NodeCondition{
 						Type:   c.Type,
@@ -185,7 +238,71 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			"owning reporter presumed dead", true)
 		collect(nodeCondRemediationConds, nodeCondRemediationSweepMaxAge,
 			"remediation episode expired", false)
+
+		curBootID := n.Status.NodeInfo.BootID
+		prevBoot, hasPrevBoot := p.bootSnapshot(n.Name)
+		if curBootID != "" && hasPrevBoot && prevBoot.bootID != "" && prevBoot.bootID != curBootID {
+			readyTransitionedPostBoot := readyCond != nil &&
+				readyCond.Status == corev1.ConditionTrue &&
+				!readyCond.LastTransitionTime.IsZero() &&
+				readyCond.LastTransitionTime.After(prevBoot.seenAt)
+			rebootCond := func(typ corev1.NodeConditionType) corev1.NodeCondition {
+				return corev1.NodeCondition{
+					Type:   typ,
+					Status: corev1.ConditionFalse,
+					Reason: "NodeRebooted",
+					Message: "node rebooted (bootID changed) — stale pre-reboot condition cleared by " +
+						CheckNameNodeCondSweeper,
+					LastHeartbeatTime:  metav1.NewTime(now),
+					LastTransitionTime: metav1.NewTime(now),
+				}
+			}
+			if kd := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.KernelDeadlock)); kd != nil &&
+				kd.Status == corev1.ConditionTrue {
+				postBoot := readyTransitionedPostBoot &&
+					!kd.LastTransitionTime.IsZero() &&
+					kd.LastTransitionTime.After(readyCond.LastTransitionTime.Time)
+				if !postBoot {
+					seenTypes[kd.Type] = true
+					stale = append(stale, staleCond{
+						cond:   rebootCond(kd.Type),
+						reboot: true,
+					})
+				}
+			}
+			for _, t := range nodeCondSweptConds {
+				if seenTypes[t] {
+					continue
+				}
+				c := kube.NodeCondition(n, t)
+				if c == nil || c.Status != corev1.ConditionTrue {
+					continue
+				}
+				condTime := c.LastHeartbeatTime.Time
+				if condTime.IsZero() {
+					condTime = c.LastTransitionTime.Time
+				}
+				if condTime.IsZero() {
+					continue
+				}
+				isPreReboot := !condTime.After(prevBoot.seenAt)
+				if readyTransitionedPostBoot {
+					isPreReboot = !condTime.After(readyCond.LastTransitionTime.Time)
+				}
+				if isPreReboot {
+					seenTypes[c.Type] = true
+					stale = append(stale, staleCond{
+						cond:   rebootCond(c.Type),
+						reboot: true,
+					})
+				}
+			}
+		}
+
 		if len(stale) == 0 {
+			if curBootID != "" {
+				p.recordBootID(n.Name, curBootID, now)
+			}
 			continue
 		}
 		conds := make([]corev1.NodeCondition, len(stale))
@@ -206,19 +323,27 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			log.Error(err, "condition sweeper patch failed", "node", n.Name)
 			continue
 		}
+		if curBootID != "" {
+			p.recordBootID(n.Name, curBootID, now)
+		}
 		nodesDirty = true
 		for _, s := range stale {
 			nodeCondSweepsTotal.WithLabelValues(n.Name, string(s.cond.Type)).Inc()
-			if s.fail {
+			switch {
+			case s.fail:
 				rep.Find(n.Name + ":" + string(s.cond.Type))
 				log.Info("CONDITION CLEARED: zombie True with frozen heartbeat",
 					"node", n.Name, "condition", s.cond.Type)
-			} else {
+			case s.reboot:
+				log.Info("ACTION: cleared stale pre-reboot condition after bootID change",
+					"node", n.Name, "condition", s.cond.Type, "bootID", curBootID)
+			default:
 				log.Info("REMEDIATION CONDITION CLEARED: expired remediation episode",
 					"node", n.Name, "condition", s.cond.Type)
 			}
 		}
 	}
+	p.pruneBootIDs(present)
 	if p.sweepStaleKuredAnnotations(ctx, log, nodes, now) {
 		nodesDirty = true
 	}

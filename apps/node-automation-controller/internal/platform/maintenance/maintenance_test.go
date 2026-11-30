@@ -11,6 +11,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -857,5 +858,91 @@ func TestVerdictScopeTiered(t *testing.T) {
 	}
 	if sc3.Held || sc3.ClusterWide || len(sc3.Nodes) != 0 {
 		t.Fatalf("clear scope = %+v, want empty", sc3)
+	}
+}
+
+func TestVerdictScopeSurfacesFailingGVRAndError(t *testing.T) {
+	ctx := t.Context()
+	cs := fake.NewSimpleClientset()
+	dyn := maintenanceDynFake()
+	dyn.PrependReactor("list", "nodemaintenances",
+		func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{
+					Group:    kube.GVRNodeMaintenance.Group,
+					Resource: kube.GVRNodeMaintenance.Resource,
+				}, "", errors.New("cannot list resource"))
+		})
+
+	var v Verdict
+	_, err := v.Scope(ctx, cs, dyn, time.Now())
+	if err == nil {
+		t.Fatal("expected error on forbidden nodemaintenances list")
+	}
+	for _, want := range []string{
+		"maintenance signal read failed — scope unverifiable (maintenance mutex)",
+		"nodemaintenances.nodemaintenance.medik8s.io",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Scope err = %q, want substring %q", err.Error(), want)
+		}
+	}
+	if !apierrors.IsForbidden(err) {
+		t.Fatalf("Scope err must wrap Forbidden StatusError, got %v", err)
+	}
+
+	_, evErr := Medik8sRemediationEvidence(ctx, dyn)
+	if evErr == nil || !strings.Contains(evErr.Error(), "nodemaintenances.nodemaintenance.medik8s.io") || !apierrors.IsForbidden(evErr) {
+		t.Fatalf("Medik8sRemediationEvidence err = %v, want wrapped nodemaintenances.nodemaintenance.medik8s.io Forbidden", evErr)
+	}
+}
+
+func TestStampMaintenanceTargetsDegradedCleansExpiredOwnedStampButKeepsActive(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	expiredManual := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	w1 := stampTestNode("w1", time.Minute, "")  // active hold -> stamped
+	w2 := stampTestNode("w2", 0, expiredManual) // manual expired -> preserved
+	cs := fake.NewSimpleClientset(w1, w2)
+	dyn := maintenanceDynFake()
+	tracker := &StampTracker{}
+
+	// Pass 1: healthy read stamps w1 and records ownership.
+	tracker.StampMaintenanceTargets(ctx, cs, dyn, nil, now)
+
+	// Uncordon w1 and break nodemaintenances with 403 Forbidden.
+	w1Cur, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1Cur.Spec.Unschedulable = false
+	w1Cur.Spec.Taints = nil
+	if _, err := cs.CoreV1().Nodes().Update(ctx, w1Cur, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	dyn.PrependReactor("list", "nodemaintenances",
+		func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{
+					Group:    kube.GVRNodeMaintenance.Group,
+					Resource: kube.GVRNodeMaintenance.Resource,
+				}, "", errors.New("forbidden"))
+		})
+
+	// Pass 2 (within TTL): stamp is still active/unexpired -> must survive degraded read.
+	tracker.StampMaintenanceTargets(ctx, cs, dyn, nil, now.Add(time.Minute))
+	got, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	if got.Annotations["passiontech.dev/cluster-maintenance-until"] == "" {
+		t.Fatal("degraded read dropped an unexpired controller-owned stamp")
+	}
+
+	// Pass 3 (past TTL): controller-owned stamp is already expired -> safe to clean up.
+	tracker.StampMaintenanceTargets(ctx, cs, dyn, nil, now.Add(maintenanceStampTTL+time.Minute))
+	got, _ = cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	if v, ok := got.Annotations["passiontech.dev/cluster-maintenance-until"]; ok {
+		t.Fatalf("expired controller-owned stamp remained stuck under degraded optional signal: %q", v)
+	}
+	gotManual, _ := cs.CoreV1().Nodes().Get(ctx, "w2", metav1.GetOptions{})
+	if gotManual.Annotations["passiontech.dev/cluster-maintenance-until"] != expiredManual {
+		t.Fatalf("manual stamp touched: %q", gotManual.Annotations["passiontech.dev/cluster-maintenance-until"])
 	}
 }
