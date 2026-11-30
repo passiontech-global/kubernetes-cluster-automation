@@ -1148,6 +1148,19 @@ func (f *fakeE2EAPIServer) countRequests(method, pathPrefix string) int {
 	return n
 }
 
+func lockedMapCopy[T any, PT interface {
+	*T
+	DeepCopy() PT
+}](mu *sync.Mutex, m map[string]PT, key string) (PT, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	v, ok := m[key]
+	if !ok {
+		return nil, false
+	}
+	return v.DeepCopy(), true
+}
+
 func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, recordedK8sReq{
@@ -1190,14 +1203,12 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 			f.writeStatus(w, r, nodesCode, metav1.StatusReasonInternalError, "injected node get error")
 			return
 		}
-		f.mu.Lock()
-		n, ok := f.nodes[name]
-		f.mu.Unlock()
+		n, ok := lockedMapCopy(&f.mu, f.nodes, name)
 		if !ok {
 			f.writeStatus(w, r, http.StatusNotFound, metav1.StatusReasonNotFound, "node not found")
 			return
 		}
-		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, n.DeepCopy())
+		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, n)
 
 	case p == "/api/v1/pods" && r.Method == http.MethodGet:
 		if podsCode != 0 {
@@ -1228,7 +1239,10 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 
 	case p == "/apis/discovery.k8s.io/v1/endpointslices" && r.Method == http.MethodGet:
 		f.mu.Lock()
-		items := slices.Clone(f.endpointSlices)
+		items := make([]discoveryv1.EndpointSlice, 0, len(f.endpointSlices))
+		for i := range f.endpointSlices {
+			items = append(items, *f.endpointSlices[i].DeepCopy())
+		}
 		f.mu.Unlock()
 		list := &discoveryv1.EndpointSliceList{
 			ListMeta: metav1.ListMeta{ResourceVersion: fmt.Sprintf("%d", f.nextRV.Load())},
@@ -1241,9 +1255,9 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 		ns := strings.TrimSuffix(rest, "/endpointslices")
 		f.mu.Lock()
 		var items []discoveryv1.EndpointSlice
-		for _, es := range f.endpointSlices {
-			if es.Namespace == ns {
-				items = append(items, es)
+		for i := range f.endpointSlices {
+			if f.endpointSlices[i].Namespace == ns {
+				items = append(items, *f.endpointSlices[i].DeepCopy())
 			}
 		}
 		f.mu.Unlock()
@@ -1256,14 +1270,12 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/api/v1/namespaces/") && strings.Contains(p, "/endpoints/") && r.Method == http.MethodGet:
 		rest := strings.TrimPrefix(p, "/api/v1/namespaces/")
 		ns, name, _ := strings.Cut(rest, "/endpoints/")
-		f.mu.Lock()
-		ep, ok := f.endpoints[ns+"/"+name]
-		f.mu.Unlock()
+		ep, ok := lockedMapCopy(&f.mu, f.endpoints, ns+"/"+name)
 		if !ok {
 			f.writeStatus(w, r, http.StatusNotFound, metav1.StatusReasonNotFound, "endpoints not found")
 			return
 		}
-		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, ep.DeepCopy())
+		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, ep)
 
 	case p == "/api/v1/persistentvolumes" && r.Method == http.MethodGet:
 		f.mu.Lock()
@@ -1311,14 +1323,12 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/api/v1/namespaces/") && strings.Contains(p, "/persistentvolumeclaims/") && r.Method == http.MethodGet:
 		rest := strings.TrimPrefix(p, "/api/v1/namespaces/")
 		ns, name, _ := strings.Cut(rest, "/persistentvolumeclaims/")
-		f.mu.Lock()
-		pvc, ok := f.pvcs[ns+"/"+name]
-		f.mu.Unlock()
+		pvc, ok := lockedMapCopy(&f.mu, f.pvcs, ns+"/"+name)
 		if !ok {
 			f.writeStatus(w, r, http.StatusNotFound, metav1.StatusReasonNotFound, "pvc not found")
 			return
 		}
-		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, pvc.DeepCopy())
+		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, pvc)
 
 	case strings.HasPrefix(p, "/apis/storage.k8s.io/v1/csinodes/") && r.Method == http.MethodGet:
 		name := strings.TrimPrefix(p, "/apis/storage.k8s.io/v1/csinodes/")
@@ -1330,26 +1340,22 @@ func (f *fakeE2EAPIServer) serve(w http.ResponseWriter, r *http.Request) {
 			f.writeStatus(w, r, csiCode, metav1.StatusReasonInternalError, "csinodes err")
 			return
 		}
-		f.mu.Lock()
-		cn, ok := f.csiNodes[name]
-		f.mu.Unlock()
+		cn, ok := lockedMapCopy(&f.mu, f.csiNodes, name)
 		if !ok {
 			f.writeStatus(w, r, http.StatusNotFound, metav1.StatusReasonNotFound, "csinode not found")
 			return
 		}
-		f.writeObject(w, r, http.StatusOK, storagev1.SchemeGroupVersion, cn.DeepCopy())
+		f.writeObject(w, r, http.StatusOK, storagev1.SchemeGroupVersion, cn)
 
 	case strings.HasPrefix(p, "/api/v1/namespaces/") && strings.Contains(p, "/secrets/") && r.Method == http.MethodGet:
 		rest := strings.TrimPrefix(p, "/api/v1/namespaces/")
 		ns, name, _ := strings.Cut(rest, "/secrets/")
-		f.mu.Lock()
-		sec, ok := f.secrets[ns+"/"+name]
-		f.mu.Unlock()
+		sec, ok := lockedMapCopy(&f.mu, f.secrets, ns+"/"+name)
 		if !ok {
 			f.writeStatus(w, r, http.StatusNotFound, metav1.StatusReasonNotFound, "secret not found")
 			return
 		}
-		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, sec.DeepCopy())
+		f.writeObject(w, r, http.StatusOK, corev1.SchemeGroupVersion, sec)
 
 	case strings.HasPrefix(p, "/apis/coordination.k8s.io/v1/namespaces/") && strings.Contains(p, "/leases"):
 		f.handleLease(w, r, p)

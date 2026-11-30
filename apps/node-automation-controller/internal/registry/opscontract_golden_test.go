@@ -484,6 +484,14 @@ var goldenMetricFamilies = []string{
 	"node_automation_flux_image_automation_unhealthy",
 	"node_automation_distributed_csi_lock_wedged",
 	"node_automation_datastore_wedge",
+	// Wave 9 extension + thermal metrics.
+	"node_automation_webhook_posture_risk",
+	"node_automation_psa_drift_violations",
+	"node_automation_unbounded_emptydir",
+	"node_automation_image_pull_ratelimit",
+	"node_automation_eso_store_ratelimited",
+	"node_automation_externalsecret_short_refresh_interval",
+	"node_automation_cpu_thermal_tainted",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key
