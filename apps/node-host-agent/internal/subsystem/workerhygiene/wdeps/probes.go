@@ -97,6 +97,16 @@ func scanKubeletMetrics(r io.Reader) (string, error) {
 	return promfile.ScanLinesWithPrefixes(r, kubeletMetricPrefixes, 4<<20)
 }
 
+var ciliumMetricPrefixes = [][]byte{
+	[]byte("cilium_endpoint_state"),
+	[]byte("cilium_fqdn_"),
+	[]byte("cilium_proxy_datapath_update_timeout_total"),
+}
+
+func ciliumMetricsGet(ctx context.Context, url string, timeout time.Duration) (string, error) {
+	return probee.HTTPBodyStreamPrefixes(ctx, url, timeout, ciliumMetricPrefixes, 4<<20)
+}
+
 const tlsPeerCertTimeout = 3 * time.Second
 
 // tlsDialPeerCert is the TLSPeerCertFn default — delegates to

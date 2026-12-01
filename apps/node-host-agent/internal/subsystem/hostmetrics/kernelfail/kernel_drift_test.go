@@ -450,3 +450,44 @@ func TestKernelDriftHealCooldownThrottlesPersistentDrift(t *testing.T) {
 		t.Fatalf("tick 3 after cooldown healCalls=%d, want 2", healCalls)
 	}
 }
+
+func TestKernelDriftHealDirectProc1RootSkipsNsenterFallback(t *testing.T) {
+	f := kfixture(t)
+	f.r.deps.KernelDriftHeal = true
+	seedTHP(t, f.deps.HostRoot, "[always] madvise never\n", "always defer [defer+madvise] madvise never\n")
+	rpDir := filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "conf", "all")
+	if err := os.MkdirAll(rpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rpDir, "rp_filter"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	directTHP := filepath.Join(f.deps.ProcRoot, "1", "root", "sys", "kernel", "mm", "transparent_hugepage", "enabled")
+	directRP := filepath.Join(f.deps.ProcRoot, "1", "root", "proc", "sys", "net", "ipv4", "conf", "all", "rp_filter")
+	for _, p := range []string{directTHP, directRP} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("initial\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var hostCmdCalls int
+	f.r.deps.RunHostCmd = func(_ context.Context, _ ...string) (string, error) {
+		hostCmdCalls++
+		return "", nil
+	}
+
+	f.r.updateKernelDrift(context.Background())
+	if hostCmdCalls != 0 {
+		t.Fatalf("RunHostCmd called %d times when /proc/1/root paths are writable, want 0", hostCmdCalls)
+	}
+	if got, err := os.ReadFile(directTHP); err != nil || string(got) != DefaultTHPEnabled {
+		t.Fatalf("directTHP = %q (err=%v), want %q", got, err, DefaultTHPEnabled)
+	}
+	if got, err := os.ReadFile(directRP); err != nil || string(got) != "0" {
+		t.Fatalf("directRP = %q (err=%v), want \"0\"", got, err)
+	}
+}

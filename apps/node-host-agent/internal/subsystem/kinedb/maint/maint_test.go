@@ -929,3 +929,122 @@ func TestMaintDropRepackLeftoversOrderAndGuard(t *testing.T) {
 		t.Fatalf("order=%s, want %v", got, want)
 	}
 }
+
+func TestMaintTimeoutCleanupSurvivesExpiredParentCtx(t *testing.T) {
+	t.Run("heavy-reindex", func(t *testing.T) {
+		now := time.Unix(kdepstest.TestNow, 0)
+		k, _, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "pg_terminate_backend", Out: "t\n"},
+			{Substr: "DROP EXTENSION IF EXISTS pg_repack CASCADE", Out: ""},
+		})
+		k.d.Cfg.LongCmdTimeout = 10 * time.Second
+		k.d.Cfg.CmdTimeout = 5 * time.Second
+		k.d.Cfg.Clock.Set(func() time.Time { return now })
+
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		var reapErr, dropErr error
+		reaped, dropped := false, false
+		next := k.d.Cfg.Run
+		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			joined := strings.Join(argv, " ")
+			switch {
+			case strings.Contains(stdin, "REINDEX TABLE CONCURRENTLY"):
+				now = now.Add(11 * time.Second)
+				parentCancel()
+				return "", context.DeadlineExceeded
+			case strings.Contains(joined, "pg_terminate_backend"):
+				reaped = true
+				reapErr = ctx.Err()
+			case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
+				dropped = true
+				dropErr = ctx.Err()
+			}
+			return next(ctx, env, argv, stdin)
+		}
+
+		var notes []string
+		res := &Result{okRepack: true, okFreeze: true, okUrgent: true}
+		k.runHeavyReindexAndFreeze(parentCtx, "pg", "postgres", "secret", false, res, func(s string) { notes = append(notes, s) })
+		if !reaped || reapErr != nil {
+			t.Fatalf("heavy reap: reaped=%v ctx.Err=%v", reaped, reapErr)
+		}
+		if !dropped || dropErr != nil {
+			t.Fatalf("heavy drop: dropped=%v ctx.Err=%v", dropped, dropErr)
+		}
+	})
+
+	t.Run("pg-repack", func(t *testing.T) {
+		now := time.Unix(kdepstest.TestNow, 0)
+		k, _, _ := fixture(t, append([]testutil.ExecRule{
+			{Substr: "pg_terminate_backend", Out: "t\n"},
+			{Substr: "DROP EXTENSION IF EXISTS pg_repack CASCADE", Out: ""},
+		}, maintBloatRules...))
+		k.d.Cfg.LongCmdTimeout = 10 * time.Second
+		k.d.Cfg.CmdTimeout = 5 * time.Second
+		k.d.Cfg.Clock.Set(func() time.Time { return now })
+
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		var reapErr, dropErr error
+		reaped, dropped := false, false
+		next := k.d.Cfg.Run
+		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			joined := strings.Join(argv, " ")
+			switch {
+			case strings.Contains(joined, "--no-superuser-check"):
+				now = now.Add(11 * time.Second)
+				parentCancel()
+				return "", context.DeadlineExceeded
+			case strings.Contains(joined, "pg_terminate_backend"):
+				reaped = true
+				reapErr = ctx.Err()
+			case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
+				dropped = true
+				dropErr = ctx.Err()
+			}
+			return next(ctx, env, argv, stdin)
+		}
+
+		res := &Result{heapBytes: 300000000, deadPct: 50, statsOK: true, okRepack: true}
+		k.runRepackIfBloated(parentCtx, "pg", "postgres", "secret", res, func(string) {})
+		if !reaped || reapErr != nil {
+			t.Fatalf("repack reap: reaped=%v ctx.Err=%v", reaped, reapErr)
+		}
+		if !dropped || dropErr != nil {
+			t.Fatalf("repack drop: dropped=%v ctx.Err=%v", dropped, dropErr)
+		}
+	})
+
+	t.Run("urgent-reindex", func(t *testing.T) {
+		now := time.Unix(kdepstest.TestNow, 0)
+		k, _, _ := fixture(t, []testutil.ExecRule{
+			{Substr: "pg_terminate_backend", Out: "t\n"},
+		})
+		k.d.Cfg.LongCmdTimeout = 10 * time.Second
+		k.d.Cfg.CmdTimeout = 5 * time.Second
+		k.d.Cfg.Clock.Set(func() time.Time { return now })
+
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		var reapErr error
+		reaped := false
+		next := k.d.Cfg.Run
+		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			joined := strings.Join(argv, " ")
+			switch {
+			case strings.Contains(stdin, "REINDEX TABLE CONCURRENTLY"):
+				now = now.Add(11 * time.Second)
+				parentCancel()
+				return "", context.DeadlineExceeded
+			case strings.Contains(joined, "pg_terminate_backend"):
+				reaped = true
+				reapErr = ctx.Err()
+			}
+			return next(ctx, env, argv, stdin)
+		}
+
+		res := &Result{heapBytes: 100000000, indexBytes: 2 << 30, okUrgent: true}
+		k.urgentReindex(parentCtx, "pg", "postgres", "secret", res, func(string) {})
+		if !reaped || reapErr != nil {
+			t.Fatalf("urgent-reindex reap: reaped=%v ctx.Err=%v", reaped, reapErr)
+		}
+	})
+}

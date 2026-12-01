@@ -138,14 +138,15 @@ func TestCtrTasksLiveAndSandboxSkipped(t *testing.T) {
 
 func TestCtrTasksMissingLogJSONKillsInit(t *testing.T) {
 	e := fixture(t)
-	dir := filepath.Join(e.CtrDir, "0fa11ce"+strings.Repeat("d", 57))
+	id := "0fa11ce" + strings.Repeat("d", 57)
+	dir := filepath.Join(e.CtrDir, id)
 	wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "9102")
 	wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
 	// No log.json + LIVE init on a container task → dead wedge.
 	e.MkProc(t, 9102, "S", "", "")
-	// The init-kill identity check requires a pod cgroup.
+	// The init-kill identity check requires a pod cgroup matching the container ID.
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9102", "cgroup"),
-		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-9102.scope\n")
+		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-"+id+".scope\n")
 	e.H.Cycle(context.Background()) // marker
 	e.Now = e.Now.Add(6 * time.Minute)
 	e.H.Cycle(context.Background()) // confirm + clean
@@ -154,6 +155,63 @@ func TestCtrTasksMissingLogJSONKillsInit(t *testing.T) {
 	}
 	if len(e.Kills) == 0 || e.Kills[0].PID != 9102 {
 		t.Fatalf("init not SIGKILLed, kills=%v", e.Kills)
+	}
+}
+
+func TestCtrTasksInitKillRefusesRecycledPIDInAnotherPod(t *testing.T) {
+	e := fixture(t)
+	id := "0fa11ce" + strings.Repeat("e", 57)
+	otherID := "deadbeef" + strings.Repeat("f", 56)
+	dir := filepath.Join(e.CtrDir, id)
+	wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "9104")
+	wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
+	// PID 9104 is live under kubepods, but belongs to ANOTHER pod/container!
+	e.MkProc(t, 9104, "S", "", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9104", "stat"),
+		"9104 (pause) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9104", "cgroup"),
+		"0::/kubepods.slice/kubepods-burstable.slice/pod-other.slice/cri-containerd-"+otherID+".scope\n")
+
+	e.H.Cycle(context.Background()) // marker
+	e.Now = e.Now.Add(6 * time.Minute)
+	e.H.Cycle(context.Background()) // confirm + clean
+
+	for _, k := range e.Kills {
+		if k.PID == 9104 {
+			t.Fatalf("recycled PID belonging to another pod under kubepods was killed: %v", e.Kills)
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("wedged dir kept after recycled-pid kill refusal")
+	}
+}
+
+func TestCtrTasksInitKillRefusesStarttimeMismatch(t *testing.T) {
+	e := fixture(t)
+	id := "0fa11ce" + strings.Repeat("a", 57)
+	dir := filepath.Join(e.CtrDir, id)
+	wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "9105")
+	wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
+	e.MkProc(t, 9105, "S", "", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9105", "stat"),
+		"9105 (app) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 11111 0 0\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9105", "cgroup"),
+		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-"+id+".scope\n")
+
+	e.H.Cycle(context.Background()) // marker records pid=9105 starttime=11111
+	e.Now = e.Now.Add(6 * time.Minute)
+	// Simulate PID reuse across the 5m confirm window with a new starttime.
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9105", "stat"),
+		"9105 (app) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 99999 0 0\n")
+	e.H.Cycle(context.Background())
+
+	for _, k := range e.Kills {
+		if k.PID == 9105 {
+			t.Fatalf("PID with mismatched starttime across 5m window was killed: %v", e.Kills)
+		}
+	}
+	if !strings.Contains(e.LogLines(t), "kill refused (recycled pid?)") {
+		t.Fatalf("expected kill refused log:\n%s", e.LogLines(t))
 	}
 }
 

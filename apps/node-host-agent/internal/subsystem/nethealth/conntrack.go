@@ -1,6 +1,7 @@
 package nethealth
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net/netip"
@@ -210,6 +211,7 @@ func sanitizeConntrackPeerKey(peer string) string {
 }
 
 func (n *NetHealth) flushPeerNebulaConntrack(ctx context.Context, check string, peers ...string) {
+	n.state.PruneExpiredBudgets("last-conntrack-nebula-peer-", 2*conntrackFlushCooldown)
 	if n.holdEmergencyHeal(ctx) {
 		n.state.SuspectLog(check,
 			"suspect: conntrack nebula-peer flush held during cluster maintenance", suspectLogCadence)
@@ -337,6 +339,7 @@ const (
 // with per-cycle cap, per-IP cooldown, and holdEmergencyHeal(ctx); never
 // flushes the whole table.
 func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
+	n.state.PruneExpiredBudgets("last-conntrack-dead-pod-", 2*conntrackFlushCooldown)
 	if !n.cfg.ConntrackDeadPodUDPFlush || n.cfg.Client == nil {
 		return
 	}
@@ -406,24 +409,35 @@ func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 }
 
 func (n *NetHealth) readUDPConntrackDNATTargets(ctx context.Context) (map[string]bool, bool) {
-	var raw string
+	targets := make(map[string]bool)
 	if n.cfg.ConntrackTableFile != "" {
-		data, err := os.ReadFile(n.cfg.ConntrackTableFile)
+		f, err := os.Open(n.cfg.ConntrackTableFile)
 		if err == nil {
-			raw = string(data)
+			defer func() { _ = f.Close() }()
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 8*1024), 64*1024)
+			hasAny := false
+			for sc.Scan() {
+				hasAny = true
+				if replySrc, ok := parseUDPConntrackDNATLine(sc.Text()); ok {
+					targets[replySrc] = true
+				}
+			}
+			if sc.Err() != nil {
+				return nil, false
+			}
+			if hasAny {
+				return targets, true
+			}
 		} else if !os.IsNotExist(err) {
 			return nil, false
 		}
 	}
-	if raw == "" {
-		out, err := n.cfg.runHostCmd(ctx, []string{"conntrack", "-L", "-p", "udp"})
-		if err != nil {
-			return nil, false
-		}
-		raw = out
+	out, err := n.cfg.runHostCmd(ctx, []string{"conntrack", "-L", "-p", "udp"})
+	if err != nil {
+		return nil, false
 	}
-	targets := make(map[string]bool)
-	for line := range strings.SplitSeq(raw, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if replySrc, ok := parseUDPConntrackDNATLine(line); ok {
 			targets[replySrc] = true
 		}

@@ -868,3 +868,62 @@ func TestParseKonnectivityGoroutines(t *testing.T) {
 		t.Fatal("absent go_goroutines parsed")
 	}
 }
+
+type rv0CheckingTransport struct {
+	inner     http.RoundTripper
+	sawRVZero bool
+}
+
+func (rt *rv0CheckingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/api/v1/nodes") {
+		if req.URL.Query().Get("resourceVersion") == "0" {
+			rt.sawRVZero = true
+		}
+	}
+	return rt.inner.RoundTrip(req)
+}
+
+func TestKonnectivityNodesListUsesRV0AndTransientKillFailureDoesNotBurnBudget(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.K0sRunDir = t.TempDir() // missing UDS
+	e.H.Cfg.KCMMetricsFn = func(_ context.Context, url string) (string, error) {
+		if url == "http://127.0.0.1:8091/metrics" {
+			return "konnectivity_network_proxy_server_ready_backend_connections 0\n", nil
+		}
+		return "", errors.New("unexpected scrape " + url)
+	}
+	rt := &rv0CheckingTransport{inner: nodesTransport{readyWorkers: 1}}
+	e.H.Client = &http.Client{Transport: rt}
+	e.MkProc(t, 4242, "konnectivity-se",
+		[]string{"/var/lib/k0s/bin/konnectivity-server", "--uds-name=x"}, 600)
+
+	failKill := true
+	origKill := e.H.Cfg.KillFn
+	e.H.Cfg.KillFn = func(pid int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL && failKill {
+			return errors.New("transient kill error")
+		}
+		return origKill(pid, sig)
+	}
+
+	// 3 bad cycles -> KillFn fails transiently on cycle 3.
+	for range 3 {
+		e.H.Cycle(context.Background())
+	}
+	if !rt.sawRVZero {
+		t.Fatal("/api/v1/nodes request missing resourceVersion=0")
+	}
+	if len(e.Kills) != 0 {
+		t.Fatalf("unexpected kills on transient failure: %v", e.Kills)
+	}
+	if !e.H.State.RateOK(cdeps.FileRateKonnRestart, 30*time.Minute) {
+		t.Fatal("FileRateKonnRestart budget burned despite failed KillFn")
+	}
+
+	// Next cycle with KillFn succeeding must still be allowed to kill!
+	failKill = false
+	e.H.Cycle(context.Background())
+	if len(e.Kills) != 1 || e.Kills[0].PID != 4242 {
+		t.Fatalf("expected kill after transient failure without waiting 30m, got kills=%v", e.Kills)
+	}
+}

@@ -445,7 +445,7 @@ func resolvePendingPVCHandle(
 	pvcKey := namespace + "/" + claimName
 	pvcEnt, cached := pvcCache[pvcKey]
 	if !cached {
-		pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{})
+		pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, claimName, metav1.GetOptions{ResourceVersion: "0"})
 		pvcEnt = pvcLookupEntry{pvc: pvc, err: err}
 		pvcCache[pvcKey] = pvcEnt
 	}
@@ -456,7 +456,7 @@ func resolvePendingPVCHandle(
 	handles[pvName] = true
 	pvEnt, pvCached := pvCache[pvName]
 	if !pvCached {
-		pv, pvErr := client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+		pv, pvErr := client.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{ResourceVersion: "0"})
 		pvEnt = pvLookupEntry{pv: pv, err: pvErr}
 		pvCache[pvName] = pvEnt
 	}
@@ -518,6 +518,9 @@ func csiMountReferenced(gm csiGlobalMount, containerCSIRoot string, subs []podSu
 }
 
 func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []csiGlobalMount) (map[string]int, bool) {
+	if len(targets) == 0 {
+		return nil, false
+	}
 	pids, pidsOK := c.d.CyclePIDs(e)
 	if !pidsOK {
 		return nil, true
@@ -526,9 +529,13 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 	if e != nil && e.StatsOnce != nil {
 		stats = e.StatsOnce()
 	}
-	pinned := map[string]int{}
+	pinned := make(map[string]int, len(targets))
 	inconclusive := false
+	scanBuf := make([]byte, 0, 64*1024)
 	for _, pid := range pids {
+		if len(pinned) == len(targets) {
+			return pinned, false
+		}
 		if pid <= 1 {
 			continue
 		}
@@ -558,6 +565,9 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 					continue
 				}
 				matchGlobalMountPath(link, targets, pid, pinned)
+				if len(pinned) == len(targets) {
+					return pinned, false
+				}
 			}
 		}
 		for _, linkName := range []string{"cwd", "root"} {
@@ -569,6 +579,9 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 				continue
 			}
 			matchGlobalMountPath(link, targets, pid, pinned)
+			if len(pinned) == len(targets) {
+				return pinned, false
+			}
 		}
 		mapsFile, merr := os.Open(c.d.Proc.File(pid, "maps"))
 		if merr != nil {
@@ -578,10 +591,14 @@ func (c *CSIGlobalMountCheck) openFDGlobalMountSet(e *wdeps.CycleEnv, targets []
 			continue
 		}
 		sc := bufio.NewScanner(mapsFile)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		sc.Buffer(scanBuf, 1024*1024)
 		for sc.Scan() {
 			if path := parseProcMapsPath(sc.Text()); path != "" {
 				matchGlobalMountPath(path, targets, pid, pinned)
+				if len(pinned) == len(targets) {
+					_ = mapsFile.Close()
+					return pinned, false
+				}
 			}
 		}
 		if serr := sc.Err(); serr != nil && !isProcGoneErr(serr) {

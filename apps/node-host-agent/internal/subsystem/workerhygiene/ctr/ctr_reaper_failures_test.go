@@ -141,10 +141,11 @@ func TestCtrTasksOrphanShimDStateEscalates(t *testing.T) {
 func TestCtrTasksInitKillFailureLogged(t *testing.T) {
 	e := fixture(t)
 	e.MkProc(t, 77777, "S", "", "")
-	// The init-kill identity check requires a pod cgroup.
+	id := strings.Repeat("7", 64)
+	// The init-kill identity check requires a pod cgroup matching the container ID.
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "77777", "cgroup"),
-		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-77777.scope\n")
-	dir := filepath.Join(e.CtrDir, strings.Repeat("7", 64))
+		"0::/kubepods.slice/kubepods-burstable.slice/pod.slice/cri-containerd-"+id+".scope\n")
+	dir := filepath.Join(e.CtrDir, id)
 	wdepstest.WriteFile(t, filepath.Join(dir, "init.pid"), "77777")
 	wdepstest.WriteFile(t, filepath.Join(dir, "config.json"), `{"annotations":{}}`)
 	e.H.Cycle(context.Background()) // marker

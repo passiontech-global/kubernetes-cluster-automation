@@ -100,7 +100,9 @@ func (m *Maint) urgentReindex(ctx context.Context, pg, user, pass string,
 		m.buildHeavyScript(false))
 	if serr != nil {
 		if m.d.LongBudgetExceeded(t0, serr) {
-			m.reapOrphanedMaint(ctx, pg, user, pass, note)
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), m.d.Cfg.CmdTimeout)
+			m.reapOrphanedMaint(rctx, pg, user, pass, note)
+			rcancel()
 		}
 		res.urgentState = "fail"
 		res.okUrgent = false

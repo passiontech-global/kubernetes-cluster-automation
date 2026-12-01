@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 )
 
@@ -191,6 +192,19 @@ type CycleEnv struct {
 	MemoPodCgroup bool
 	podSliceDirs  map[string]podSliceDirResult
 	podCgroupMem  map[string]PodCgroupMemSample
+
+	// NetnsDiagCache memoizes UDP sock_diag dumps captured during
+	// EphemeralPortsCheck's combined TCP+UDP InNetNS pass so UDPStaleCheck
+	// avoids a second InNetNS per pod netns in the same 60s cycle.
+	NetnsDiagCache map[string]NetnsUDPDiag
+}
+
+// NetnsUDPDiag holds one pod netns's UDP sock_diag result from a shared
+// DumpTCPAndUDP pass.
+type NetnsUDPDiag struct {
+	Socks []netlinkx.ConnectedUDPSocket
+	Bound map[uint16]bool
+	Err   error
 }
 
 type podSliceDirResult struct {

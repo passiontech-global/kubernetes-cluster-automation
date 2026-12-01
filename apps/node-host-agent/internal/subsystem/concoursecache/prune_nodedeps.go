@@ -1,0 +1,246 @@
+// prune_nodedeps.go — node-deps (<cksum> node_modules cache, lock/staging cleanup,
+// size cap) and mise installs bounded GC. Split out of prune.go.
+package concoursecache
+
+import (
+	"cmp"
+	"context"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// isNodeDepsStagingDir reports whether a depth-1 directory under
+// node-deps is a crashed ci-tool staging/lock dir rather than a live
+// <cksum> snapshot.
+func isNodeDepsStagingDir(name string) bool {
+	return strings.Contains(name, ".tmp-") ||
+		strings.Contains(name, ".oci-") ||
+		strings.Contains(name, ".old.") ||
+		strings.HasPrefix(name, ".oci-work-")
+}
+
+// isNodeDepsLockFile reports whether a depth-1 regular file under
+// node-deps is a ci-tool lock or staging temp file.
+func isNodeDepsLockFile(name string) bool {
+	return strings.HasSuffix(name, ".lock") || strings.Contains(name, ".tmp-")
+}
+
+// pruneNodeDeps is the node-deps bucket (<cksum> node_modules cache):
+// <cksum> dirs untouched for 7d, stale depth-1 *.lock/*.tmp-* files
+// older than 60m, crashed depth-1 staging dirs (*.tmp-*/.oci-*/.old.*/
+// .oci-work-*) older than 60m, then the 6→4GiB cap (skipped when fewer
+// than 2 snapshot dirs exist). Every rm -rf is preceded by chmod -R u+w
+// (bun install makes trees read-only).
+func (p *Pruner) pruneNodeDeps(ctx context.Context, sc string, cfg Config, log *slog.Logger) {
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		return
+	}
+	defer func() { _ = scRoot.Close() }()
+	p.pruneNodeDepsRoot(ctx, scRoot, cfg, log)
+}
+
+func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+	dirRoot, err := openSubRootNoSymlink(scRoot, "node-deps")
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Warn("node-deps: cannot list dir — skipped",
+				"bucket", filepath.Join(scRoot.Name(), "node-deps"), "error", err)
+		}
+		return
+	}
+	defer func() { _ = dirRoot.Close() }()
+	now := p.cfg.Clock.Now()
+
+	entries, err := fs.ReadDir(dirRoot.FS(), ".")
+	if err != nil {
+		log.Warn("node-deps: cannot list dir — skipped",
+			"bucket", "node-deps", "error", err)
+		return
+	}
+
+	var nlocks, lockFailed, snapshotDirs int
+	var lockErr error
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		name := e.Name()
+		info, err := e.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() || !isNodeDepsLockFile(name) {
+				continue
+			}
+			if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
+				continue
+			}
+			if err := unlinkRootNoFollow(dirRoot, name, 0); err == nil {
+				nlocks++
+				p.filesDeleted.WithLabelValues("node-deps").Inc()
+				p.bytesFreed.Add(float64(entryBlocks(info)))
+			} else {
+				lockFailed++
+				lockErr = err
+			}
+			continue
+		}
+
+		if isNodeDepsStagingDir(name) {
+			if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
+				continue
+			}
+			if err := removeTreeRoot(dirRoot, name); err == nil {
+				log.Info("node-deps: stale staging dir removed", "entry", name)
+			} else {
+				log.Warn("node-deps: staging dir removal failed",
+					"entry", name, "error", err)
+			}
+			continue
+		}
+
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if now.Sub(info.ModTime()) > cfg.NodeDepsDirMaxAge {
+			if err := removeTreeRoot(dirRoot, name); err == nil {
+				log.Info("node-deps: aged cksum dir removed", "entry", name)
+			} else {
+				log.Warn("node-deps: cksum dir removal failed",
+					"entry", name, "error", err)
+			}
+			continue
+		}
+		snapshotDirs++
+	}
+
+	if nlocks > 0 {
+		log.Info("node-deps: stale lock/tmp files removed", "files", nlocks)
+	}
+	if lockFailed > 0 {
+		log.Warn("node-deps: lock/tmp removals failed",
+			"files", lockFailed, "error", lockErr)
+	}
+
+	if snapshotDirs >= 2 {
+		p.capOpenTopLevelDirsRoot(ctx, dirRoot, "node-deps",
+			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
+	}
+}
+
+// pruneMiseRoot runs bounded GC on mise when its total size exceeds
+// MiseHighMark (default 10 GiB), removing oldest unused
+// installs/<tool>/<ver> dirs older than MiseMaxAge (default 30d)
+// until freed >= sz - MiseLowMark.
+func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+	miseRoot, err := openSubRootNoSymlink(scRoot, "mise")
+	if err != nil {
+		return
+	}
+	defer func() { _ = miseRoot.Close() }()
+	sz := diskUsageRoot(ctx, miseRoot)
+	if ctx.Err() != nil || int64(sz) <= cfg.MiseHighMark {
+		return
+	}
+	installsRoot, err := openSubRootNoSymlink(miseRoot, "installs")
+	if err != nil {
+		return
+	}
+	defer func() { _ = installsRoot.Close() }()
+
+	now := p.cfg.Clock.Now()
+	type miseCandidate struct {
+		tool    string
+		ver     string
+		size    int64
+		modTime time.Time
+	}
+	var candidates []miseCandidate
+	tools, err := fs.ReadDir(installsRoot.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, te := range tools {
+		if ctx.Err() != nil {
+			return
+		}
+		if !te.IsDir() || te.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		toolRoot, err := openSubRootNoSymlink(installsRoot, te.Name())
+		if err != nil {
+			continue
+		}
+		vers, verr := fs.ReadDir(toolRoot.FS(), ".")
+		if verr == nil {
+			for _, ve := range vers {
+				if ctx.Err() != nil {
+					_ = toolRoot.Close()
+					return
+				}
+				if !ve.IsDir() || ve.Type()&fs.ModeSymlink != 0 {
+					continue
+				}
+				info, ierr := ve.Info()
+				if ierr != nil || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) <= cfg.MiseMaxAge {
+					continue
+				}
+				verRoot, oerr := openSubRootNoSymlink(toolRoot, ve.Name())
+				if oerr != nil {
+					continue
+				}
+				vsz := diskUsageRoot(ctx, verRoot)
+				_ = verRoot.Close()
+				candidates = append(candidates, miseCandidate{
+					tool:    te.Name(),
+					ver:     ve.Name(),
+					size:    int64(vsz),
+					modTime: info.ModTime(),
+				})
+			}
+		}
+		_ = toolRoot.Close()
+	}
+
+	slices.SortFunc(candidates, func(a, b miseCandidate) int {
+		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
+	})
+	need := int64(sz) - cfg.MiseLowMark
+	var freed int64
+	var removed int
+	for _, c := range candidates {
+		if ctx.Err() != nil || freed >= need {
+			break
+		}
+		toolRoot, err := openSubRootNoSymlink(installsRoot, c.tool)
+		if err != nil {
+			continue
+		}
+		rerr := removeTreeRoot(toolRoot, c.ver)
+		_ = toolRoot.Close()
+		if rerr == nil {
+			freed += c.size
+			removed++
+			p.bytesFreed.Add(float64(c.size))
+		} else {
+			log.Warn("mise: version dir removal failed",
+				"tool", c.tool, "version", c.ver, "error", rerr)
+		}
+	}
+	if removed > 0 {
+		log.Info("mise trimmed",
+			"dirs", removed,
+			"beforeGiB", float64(sz)/(1<<30),
+			"freedGiB", float64(freed)/(1<<30))
+	}
+}

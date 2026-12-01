@@ -17,8 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
@@ -77,7 +75,7 @@ type Deps struct {
 	nameCache map[string]nameMemo
 
 	pgMu         sync.Mutex
-	pgPools      map[pgPoolKey]*pgxpool.Pool
+	pgPools      map[pgPoolKey]pgPoolEntry
 	wireWarnOnce *sync.Once
 }
 

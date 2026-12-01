@@ -549,3 +549,23 @@ func TestOrphanContainerdSnapshotsMaxMetaDBSizeAndTrailingUvarint(t *testing.T) 
 		}
 	})
 }
+
+func TestOrphanContainerdSnapshotsSkipsMetaDBCopyWhenNoAgedUnmounted(t *testing.T) {
+	e := fixture(t)
+	snapRoot := filepath.Join(t.TempDir(), "snapshots")
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapRoot
+	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+
+	// Mounted aged dir + fresh unmounted dir -> zero aged unmounted candidates.
+	seedSnapshotDir(t, snapRoot, "10", strings.Repeat("a", 100), e.Now.Add(-2*time.Hour))
+	seedSnapshotDir(t, snapRoot, "11", strings.Repeat("b", 100), e.Now.Add(-5*time.Minute))
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"100 1 0:50 / /var/lib/k0s/containerd/io.containerd.runtime.v2.task/k8s.io/t1/rootfs rw - overlay overlay rw,upperdir="+snapRoot+"/10/fs\n")
+
+	// Intentionally omit metadata.db: if the check tried to copy/read it, it would abort!
+	chk := e.H.Check(wdeps.CheckOrphanContainerdSnapshots)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckOrphanContainerdSnapshots, "ok")); got != 1 {
+		t.Fatalf("expected ok cycle without reading metadata.db, got ok=%v logs:\n%s", got, e.LogLines(t))
+	}
+}

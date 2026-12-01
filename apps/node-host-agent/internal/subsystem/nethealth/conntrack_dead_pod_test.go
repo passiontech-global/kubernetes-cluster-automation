@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -394,4 +395,36 @@ func (p *podListOptsPods) List(ctx context.Context, opts metav1.ListOptions) (*c
 		p.onListPods(opts)
 	}
 	return p.PodInterface.List(ctx, opts)
+}
+
+func TestConntrackDeadPodPrunesExpiredPerIPBudgets(t *testing.T) {
+	e := fixture(t, nil)
+	e.n.cfg.ConntrackDeadPodUDPFlush = true
+	e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
+	testutil.WriteFile(t, e.n.cfg.ConntrackTableFile,
+		"ipv4 2 udp 17 115 src=10.244.1.5 dst=10.96.0.10 sport=45678 dport=53 src=10.244.99.99 dst=10.244.1.5 sport=53 dport=45678\n")
+	e.n.cfg.Client = testutil.FakeKube(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "default"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.99.99"},
+	})
+
+	// Seed an aged dead-pod budget (> 2*conntrackFlushCooldown) and a fresh one.
+	stale := "last-conntrack-dead-pod-10.244.1.1"
+	fresh := "last-conntrack-dead-pod-10.244.1.2"
+	e.n.state.RateSpend(stale)
+	e.now = e.now.Add(2*conntrackFlushCooldown + time.Minute)
+	e.n.state.RateSpend(fresh)
+
+	// Force disk mtime/epoch of stale to the earlier time too.
+	testutil.WriteFile(t, filepath.Join(e.n.state.Dir, stale),
+		fmt.Sprintf("%d\n", e.now.Add(-(2*conntrackFlushCooldown+time.Minute)).Unix()))
+
+	e.n.Cycle(context.Background())
+
+	if _, err := os.Stat(filepath.Join(e.n.state.Dir, stale)); !os.IsNotExist(err) {
+		t.Fatalf("stale dead-pod budget file %s was not pruned: err=%v", stale, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.n.state.Dir, fresh)); err != nil {
+		t.Fatalf("fresh dead-pod budget file %s was unexpectedly pruned: err=%v", fresh, err)
+	}
 }

@@ -40,6 +40,27 @@ var (
 	podCgroupSubstr = "kubepods"
 )
 
+const wedgedInitPrefix = "wedged-init-"
+
+func readWedgedInitIdentity(stateDir, id string) (int, string) {
+	if stateDir == "" {
+		return 0, ""
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, wedgedInitPrefix+id))
+	if err != nil {
+		return 0, ""
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return 0, ""
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		return 0, ""
+	}
+	return pid, fields[1]
+}
+
 // runtimeKillComm reports whether comm names a containerd runtime
 // process the wedged-task sweeps may SIGKILL — shim or runc only.
 // /proc stat comm truncates at TASK_COMM_LEN-1 (15 chars), so
@@ -335,6 +356,9 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	c.d.State.PruneMarkers("wedged-seen-", func(id string) bool {
 		return liveDirs[id]
 	})
+	c.d.State.PruneMarkers(wedgedInitPrefix, func(id string) bool {
+		return liveDirs[id]
+	})
 	// Scan task dirs → wedge candidates confirmed by a >=5m marker.
 	var wedged []string
 	for _, e := range entries {
@@ -351,6 +375,7 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		d := filepath.Join(c.d.Cfg.CtrTaskRoot, id)
 		marker := "wedged-seen-" + id
 		dead := false
+		liveInitPID := 0
 		pidData, err := os.ReadFile(filepath.Join(d, "init.pid"))
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -391,16 +416,28 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 					dead = true
 				} else if !sandboxTypeRe.Match(cfg) {
 					dead = true
+					liveInitPID = ipid
 				}
 			}
 		}
 		if !dead {
 			// Recovered between runs → cancel the pending confirm.
 			c.d.State.ClearBudget(marker)
+			c.d.State.ClearBudget(wedgedInitPrefix + id)
 			continue
 		}
 		firstSeen, confirmed := c.d.State.ConfirmMarker(marker, 5*time.Minute)
 		if firstSeen {
+			if liveInitPID > 0 && c.d.State.Dir != "" &&
+				c.d.Proc.CgroupContains(liveInitPID, podCgroupSubstr) &&
+				c.d.Proc.CgroupContains(liveInitPID, id) {
+				if _, st, ok := c.d.Proc.Identity(liveInitPID); ok && st != "" {
+					_ = fsx.WriteFileAtomic(
+						filepath.Join(c.d.State.Dir, wedgedInitPrefix+id),
+						fmt.Sprintf("%d %s\n", liveInitPID, st),
+					)
+				}
+			}
 			c.d.State.AppendLog(fmt.Sprintf("ctr-task-dead candidate %.12s - confirm next run", id))
 			continue
 		}
@@ -437,20 +474,35 @@ func (c *CtrTasksCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			// cleaned: a dir dropped by the cap must KEEP its
 			// confirmed marker — removing it first made over-cap
 			// dirs re-confirm for another 5m forever.
+			wantPID, wantStart := readWedgedInitIdentity(c.d.State.Dir, id)
 			c.d.State.ClearBudget("wedged-seen-" + id)
+			c.d.State.ClearBudget(wedgedInitPrefix + id)
 			if err == nil {
 				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidData))); err == nil &&
 					pid > 0 && c.d.PidLive(pid) {
-					if !c.d.Proc.CgroupContains(pid, podCgroupSubstr) {
+					switch {
+					case !c.d.Proc.CgroupContains(pid, podCgroupSubstr) || !c.d.Proc.CgroupContains(pid, id):
 						c.d.State.AppendLog(fmt.Sprintf(
-							"suspect: init pid=%d of %.12s not in a pod cgroup — kill refused (recycled pid?)",
+							"suspect: init pid=%d of %.12s not in a pod cgroup for container — kill refused (recycled pid?)",
 							pid, id))
-					} else {
-						c.d.State.AppendLog(fmt.Sprintf(
-							"ACTION: kill -9 init %d of %.12s - log.json missing", pid, id))
-						if err := c.d.Cfg.Seams.Host.KillFn(pid, syscall.SIGKILL); err != nil {
+					default:
+						comm, startTime, ok := c.d.Proc.Identity(pid)
+						switch {
+						case !ok:
 							c.d.State.AppendLog(fmt.Sprintf(
-								"suspect: kill init %d of %.12s failed: %v", pid, id, err))
+								"suspect: init pid=%d of %.12s stat unreadable — kill refused",
+								pid, id))
+						case wantPID > 0 && wantStart != "" && (pid != wantPID || startTime != wantStart):
+							c.d.State.AppendLog(fmt.Sprintf(
+								"suspect: init pid=%d starttime=%s of %.12s changed from pid=%d starttime=%s — kill refused (recycled pid?)",
+								pid, startTime, id, wantPID, wantStart))
+						default:
+							c.d.State.AppendLog(fmt.Sprintf(
+								"ACTION: kill -9 init %d of %.12s - log.json missing", pid, id))
+							if err := c.d.KillPIDVerified(pid, syscall.SIGKILL, comm, startTime); err != nil {
+								c.d.State.AppendLog(fmt.Sprintf(
+									"suspect: kill init %d of %.12s failed: %v", pid, id, err))
+							}
 						}
 					}
 				}

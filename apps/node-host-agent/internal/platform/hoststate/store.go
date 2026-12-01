@@ -256,6 +256,9 @@ func (s *Store) Enter(name, extra string) {
 // file was newly created this call (so callers can emit a one-shot
 // per-episode ACTION entry without a separate Exists race).
 func (s *Store) EnterFresh(name, extra string) bool {
+	if s == nil || s.shared == nil {
+		return false
+	}
 	s.shared.mu.Lock()
 	written := s.enterLocked(name)
 	s.shared.mu.Unlock()

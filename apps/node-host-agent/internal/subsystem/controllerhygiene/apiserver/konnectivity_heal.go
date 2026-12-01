@@ -125,9 +125,9 @@ func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends floa
 				"suspect: konnectivity-server pid=%d identity changed before kill — skipped", pid))
 			return
 		}
-		// Check+spend atomically right before the action — off and
-		// dry-run modes must not burn the 30-minute restart budget.
-		if !d.State.RateTrySpend(cdeps.FileRateKonnRestart, konnRestartBudget) {
+		// Check budget before the action, and spend only once KillFn
+		// succeeds so a transient kill failure does not burn 30m.
+		if !d.State.RateOK(cdeps.FileRateKonnRestart, konnRestartBudget) {
 			return
 		}
 		if err := d.Cfg.KillFn(pid, syscall.SIGKILL); err != nil {
@@ -135,6 +135,7 @@ func (c *FreezeCheck) probeKonnectivityTunnel(ctx context.Context, backends floa
 				"suspect: konnectivity-server kill pid=%d failed: %v", pid, err))
 			return
 		}
+		d.State.RateSpend(cdeps.FileRateKonnRestart)
 		d.State.AppendLog(fmt.Sprintf(
 			"ACTION: killed konnectivity-server pid=%d — uds_ok=%v "+
 				"ready_backends=%v bad_cycles=%d (k0s supervisor restarts it)",
@@ -219,7 +220,7 @@ func (c *FreezeCheck) probeKonnectivityLeak(ctx context.Context, goroutines floa
 				"suspect: konnectivity-server pid=%d identity changed before SIGTERM — skipped", pid))
 			return
 		}
-		if !d.State.RateTrySpend(cdeps.FileRateKonnRestart, konnRestartBudget) {
+		if !d.State.RateOK(cdeps.FileRateKonnRestart, konnRestartBudget) {
 			return
 		}
 		if err := d.Cfg.KillFn(pid, syscall.SIGTERM); err != nil {
@@ -227,6 +228,7 @@ func (c *FreezeCheck) probeKonnectivityLeak(ctx context.Context, goroutines floa
 				"suspect: konnectivity-server SIGTERM pid=%d failed: %v", pid, err))
 			return
 		}
+		d.State.RateSpend(cdeps.FileRateKonnRestart)
 		d.State.AppendLog(fmt.Sprintf(
 			"ACTION: terminated konnectivity-server pid=%d (SIGTERM) — %s leak_cycles=%d (k0s supervisor respawns it)",
 			pid, reason, c.konnLeakCycles))
@@ -378,7 +380,7 @@ func (c *FreezeCheck) readyWorkers(ctx context.Context) int {
 	n := 0
 	cont := ""
 	for {
-		u := "https://" + endpoint + "/api/v1/nodes?limit=500"
+		u := "https://" + endpoint + "/api/v1/nodes?limit=500&resourceVersion=0"
 		if cont != "" {
 			u += "&continue=" + url.QueryEscape(cont)
 		}

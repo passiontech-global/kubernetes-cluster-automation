@@ -253,10 +253,24 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 			safe = append(safe, d)
 		}
 		if len(safe) > 0 && (r.deps.Store == nil || r.deps.Store.RateTrySpend(kernelDriftHealBudgetFile, kernelDriftHealInterval)) {
+			procRoot := r.deps.ProcRoot
+			if procRoot == "" {
+				procRoot = "/proc"
+			}
 			for _, d := range safe {
 				switch d.kind {
 				case driftKindTHP:
-					// RunHostCmd executes in PID-1 mount ns (NSAll); never os.WriteFile /host/sys.
+					directPath := filepath.Join(procRoot, "1", "root", "sys", "kernel", "mm", "transparent_hugepage", d.key)
+					if err := writeSysctlDirect(directPath, d.want); err == nil {
+						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
+						continue
+					}
+					if r.deps.HostRoot == "/" {
+						if err := writeSysctlDirect(d.sysfsPath, d.want); err == nil {
+							r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
+							continue
+						}
+					}
 					if out, err := r.deps.RunHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", d.want, d.sysfsPath); err != nil {
 						logger().Warn("hostmetrics: THP drift heal failed",
 							"key", d.key, "want", d.want, "out", out, "error", err)
@@ -264,7 +278,12 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
 					}
 				case driftKindRPFilter:
+					directPath := filepath.Join(procRoot, "1", "root", "proc", "sys", "net", "ipv4", "conf", d.key, "rp_filter")
 					kv := fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", d.key, d.want)
+					if err := writeSysctlDirect(directPath, d.want); err == nil {
+						r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
+						continue
+					}
 					if out, err := r.deps.RunHostCmd(ctx, "sysctl", "-w", kv); err != nil {
 						logger().Warn("hostmetrics: rp_filter drift heal failed",
 							"key", d.key, "want", d.want, "out", out, "error", err)
@@ -281,4 +300,16 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 		latchName := latchdefs.LatchFilePrefix + latchdefs.LatchHostKernelDrift
 		r.ensureStateLatch(r.statePath(latchName), latchName, formatKernelDriftEvidence(drifts))
 	}
+}
+
+func writeSysctlDirect(path, val string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(val)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
 }

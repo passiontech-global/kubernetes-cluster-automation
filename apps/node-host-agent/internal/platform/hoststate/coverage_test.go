@@ -233,3 +233,32 @@ func TestPruneMarkersGlobMetacharacters(t *testing.T) {
 		}
 	})
 }
+
+func TestPruneExpiredBudgets(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1760000000, 0)
+	s := New(dir, filepath.Join(dir, "watchdog.log"), func() time.Time { return now }, nil)
+
+	s.RateSpend("last-conntrack-dead-pod-10.0.0.1")
+	now = now.Add(2 * time.Hour)
+	s.RateSpend("last-conntrack-dead-pod-10.0.0.2")
+
+	s.PruneExpiredBudgets("last-conntrack-dead-pod-", time.Hour)
+
+	if _, err := os.Stat(filepath.Join(dir, "last-conntrack-dead-pod-10.0.0.1")); !os.IsNotExist(err) {
+		t.Fatalf("expired budget file still exists: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "last-conntrack-dead-pod-10.0.0.2")); err != nil {
+		t.Fatalf("fresh budget file removed: err=%v", err)
+	}
+	s.shared.mu.Lock()
+	_, hasExpiredRAM := s.shared.lastSpent[rateSpendKey(dir, "last-conntrack-dead-pod-10.0.0.1")]
+	_, hasFreshRAM := s.shared.lastSpent[rateSpendKey(dir, "last-conntrack-dead-pod-10.0.0.2")]
+	s.shared.mu.Unlock()
+	if hasExpiredRAM {
+		t.Fatal("expired budget remained in lastSpent")
+	}
+	if !hasFreshRAM {
+		t.Fatal("fresh budget removed from lastSpent")
+	}
+}

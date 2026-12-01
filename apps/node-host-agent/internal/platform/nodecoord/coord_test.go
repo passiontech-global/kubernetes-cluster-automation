@@ -450,3 +450,25 @@ func TestNewKubeStampLocalRemediationPreservesLastTransitionTime(t *testing.T) {
 			found.LastHeartbeatTime.Time, origHeartbeat.Time)
 	}
 }
+
+func TestNewKubePatchNodeStatusUsesCoordNow(t *testing.T) {
+	fixed := time.Date(2030, 5, 6, 7, 8, 9, 0, time.UTC)
+	cs := fake.NewClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}})
+	c := NewKube("w1", cs)
+	c.Now = func() time.Time { return fixed }
+
+	if err := c.StampLocalRemediation(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := cs.CoreV1().Nodes().Get(context.Background(), "w1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Status.Conditions) != 1 {
+		t.Fatalf("conditions=%v want 1", updated.Status.Conditions)
+	}
+	cond := updated.Status.Conditions[0]
+	if !cond.LastHeartbeatTime.Time.Equal(fixed) || !cond.LastTransitionTime.Time.Equal(fixed) {
+		t.Fatalf("got hb=%v tr=%v, want %v", cond.LastHeartbeatTime.Time, cond.LastTransitionTime.Time, fixed)
+	}
+}

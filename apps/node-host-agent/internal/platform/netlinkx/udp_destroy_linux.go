@@ -92,6 +92,35 @@ func DumpConnectedAndBoundUDP(pid int) ([]ConnectedUDPSocket, map[uint16]bool, e
 	return socks, bound, err
 }
 
+// DumpTCPAndUDP enters pid's network namespace ONCE, opens one
+// NETLINK_SOCK_DIAG socket, and runs both the TCP census and the
+// connected+bound UDP dump in that shared pass.
+func DumpTCPAndUDP(pid int) (tcp TCPCensus, tcpErr error, socks []ConnectedUDPSocket, bound map[uint16]bool, udpErr error) {
+	err := InNetNS(pid, func() error {
+		fd, err := diagSock()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = unix.Close(fd) }()
+
+		bufp := diagBufPool.Get().(*[]byte)
+		defer diagBufPool.Put(bufp)
+		buf := *bufp
+
+		tcpErr = tcpCensusDumpWithFD(fd, buf, &tcp)
+		socks, udpErr = dumpConnectedUDPWithFD(fd, buf)
+		if udpErr == nil && len(socks) > 0 {
+			bound = map[uint16]bool{}
+			udpErr = udpBoundPortsWithFD(fd, buf, bound)
+		}
+		return nil
+	})
+	if err != nil {
+		return TCPCensus{}, err, nil, nil, err
+	}
+	return tcp, tcpErr, socks, bound, udpErr
+}
+
 // UDPBoundPorts returns the UDP ports with a socket bound in pid's
 // netns — the `ss -lun` UNCONN rows (UDP has no LISTEN state, so every
 // UDP socket with sport != 0 counts). This is the "is this port a

@@ -77,16 +77,11 @@ func UnixGet(ctx context.Context, socket, path string) ([]byte, error) {
 		httpx.DrainAndClose(resp.Body, 64<<10)
 		return nil, fmt.Errorf("GET %s: status %d", path, resp.StatusCode)
 	}
-	// 4 MiB hard cap: ReadBounded reads one byte past the cap to distinguish
-	// an exact-cap body from overflow (a half-parsed service map reads as
-	// "zero backends").
-	body, truncated, err := httpx.ReadBounded(resp.Body, 4<<20)
+	// 4 MiB hard cap via httpx.ReadAllBounded.
+	body, err := httpx.ReadAllBounded(resp.Body, 4<<20)
 	httpx.DrainAndClose(resp.Body, 64<<10)
 	if err != nil {
-		return nil, err
-	}
-	if truncated {
-		return nil, fmt.Errorf("GET %s: body exceeds 4MiB cap", path)
+		return nil, fmt.Errorf("GET %s: %w", path, err)
 	}
 	return body, nil
 }

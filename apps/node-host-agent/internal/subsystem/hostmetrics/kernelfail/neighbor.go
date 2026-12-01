@@ -120,6 +120,7 @@ type neighTableView struct {
 // ip(8) flag and gc_thresh ceilings for the bump.
 type neighFamily struct {
 	name   string // "ipv4"/"ipv6" — the last-neigh-bump-<name> budget key
+	ipv6   bool   // true for IPv6 NDISC, false for IPv4 ARP
 	ipFlag string // "-4"/"-6" for `ip neigh flush`
 	sysDir string // gc_thresh{1,2,3} files (Deps.NeighIPv*Dir)
 	table  string // proc table view (Deps.NeighIPv*Table/Stats)
@@ -151,13 +152,13 @@ func (r *Runner) neighFamilies() []neighFamily {
 		v6ceil3 = r.deps.NeighFlushNdiscCeiling
 	}
 	return []neighFamily{
-		{name: "ipv4", ipFlag: "-4",
+		{name: "ipv4", ipv6: false, ipFlag: "-4",
 			sysDir: r.deps.NeighIPv4Dir, table: r.deps.NeighIPv4Table,
 			fullsPath: r.deps.NeighIPv4Stats,
 			ceil: [3]int{r.deps.NeighGCThresh1Ceiling,
 				r.deps.NeighGCThresh2Ceiling, v4ceil3},
 			entries: arpTableView},
-		{name: "ipv6", ipFlag: "-6",
+		{name: "ipv6", ipv6: true, ipFlag: "-6",
 			sysDir: r.deps.NeighIPv6Dir, table: r.deps.NeighIPv6Stats,
 			ceil: [3]int{r.deps.NeighGCThresh1Ceiling,
 				r.deps.NeighGCThresh2Ceiling, v6ceil3},
@@ -544,7 +545,7 @@ func (r *Runner) bumpNeighborGC(ctx context.Context, fam neighFamily,
 
 func (r *Runner) flushNeighborNUD(ctx context.Context, fam neighFamily, nud string) (string, error) {
 	if r.deps.NeighFlushFn != nil {
-		return "", r.deps.NeighFlushFn(ctx, fam.name == "ndisc", nud)
+		return "", r.deps.NeighFlushFn(ctx, fam.ipv6, nud)
 	}
 	return r.deps.RunHostCmd(ctx, "ip", fam.ipFlag, "neigh", "flush", "nud", nud)
 }

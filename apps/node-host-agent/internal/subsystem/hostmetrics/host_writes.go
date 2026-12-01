@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -120,13 +121,29 @@ func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
 		return
 	}
 	writeFn := func() error {
-		if c.cfg.HostRoot != "/" && c.cfg.runHostCmd != nil {
-			out, err := c.cfg.runHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"",
-				"sh", "1", "/proc/sys/vm/compact_memory")
-			if err != nil && strings.TrimSpace(out) != "" {
-				return fmt.Errorf("%w (%s)", err, strings.TrimSpace(out))
+		if c.cfg.HostRoot != "/" {
+			procRoot := c.cfg.ProcRoot
+			if procRoot == "" {
+				procRoot = "/proc"
 			}
-			return err
+			directPath := filepath.Join(procRoot, "1", "root", "proc", "sys", "vm", "compact_memory")
+			if f, err := os.OpenFile(directPath, os.O_WRONLY|os.O_TRUNC, 0); err == nil {
+				_, werr := f.WriteString("1")
+				if cerr := f.Close(); werr == nil {
+					werr = cerr
+				}
+				if werr == nil {
+					return nil
+				}
+			}
+			if c.cfg.runHostCmd != nil {
+				out, err := c.cfg.runHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"",
+					"sh", "1", "/proc/sys/vm/compact_memory")
+				if err != nil && strings.TrimSpace(out) != "" {
+					return fmt.Errorf("%w (%s)", err, strings.TrimSpace(out))
+				}
+				return err
+			}
 		}
 		return os.WriteFile(c.cfg.CompactMemoryFile, []byte("1"), 0o644)
 	}

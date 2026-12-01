@@ -51,6 +51,9 @@ const (
 	// the hostconfig-watch loop cadence below.
 	defaultWatchPoll  = 15 * time.Second
 	defaultCmdTimeout = 120 * time.Second
+	// defaultCycleTimeout bounds one full hostconfig converge pass
+	// (matching workerhygiene/controllerhygiene/nethealth 15m).
+	defaultCycleTimeout = 15 * time.Minute
 	// CmdTimeoutLong budgets the slow-egress ops (apt-get
 	// install/purge, docker image pulls/compose up, journalctl
 	// --vacuum) routed through runLong — they legitimately run for
@@ -109,9 +112,12 @@ type Config struct {
 	// (image pulls), journalctl --vacuum. Plain systemctl/queries
 	// stay on CmdTimeout.
 	CmdTimeoutLong time.Duration
-	Runner         Runner
-	Watcher        Watcher
-	HTTPTimeout    time.Duration
+	// CycleTimeout bounds one full CycleWithErrors pass so a stalled
+	// group cannot wedge hostconfig past liveness. <=0 -> 15m.
+	CycleTimeout time.Duration
+	Runner       Runner
+	Watcher      Watcher
+	HTTPTimeout  time.Duration
 	// TCPProbe reports whether addr accepts a TCP connection within
 	// timeout — the in-process replacement for the bash /dev/tcp
 	// reachability probe (no fork per backend per render). addr is
@@ -228,6 +234,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.CmdTimeoutLong <= 0 {
 		c.CmdTimeoutLong = defaultCmdTimeoutLong
+	}
+	if c.CycleTimeout <= 0 {
+		c.CycleTimeout = defaultCycleTimeout
 	}
 	if c.DownloadDir == "" {
 		c.DownloadDir = defaultDownloadDir

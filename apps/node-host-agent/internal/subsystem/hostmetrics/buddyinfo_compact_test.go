@@ -170,6 +170,38 @@ func TestProactiveMemoryCompactionGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("pod mode direct proc 1 root write skips runHostCmd fork", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		now := time.Unix(1760005000, 0)
+		cfg.Clock = timex.NewCell(func() time.Time { return now })
+		cfg.ProactiveMemoryCompact = true
+		cfg.BuddyinfoFile = filepath.Join(cfg.ProcRoot, "buddyinfo")
+		cfg.MeminfoFile = filepath.Join(cfg.ProcRoot, "meminfo")
+		cfg.CompactMemoryFile = filepath.Join(cfg.ProcRoot, "sys", "vm", "compact_memory")
+		cfg.WatchdogLogFile = filepath.Join(t.TempDir(), "watchdog.log")
+		cfg.applyDefaults()
+		testutil.WriteFile(t, cfg.MeminfoFile, "MemTotal:       1000000 kB\nMemAvailable:   300000 kB\n")
+		testutil.WriteFile(t, cfg.BuddyinfoFile, "Node 0, zone   Normal  100 50 10 5 0 0 0 0 0 0 0\n")
+		testutil.WriteFile(t, cfg.CompactMemoryFile, "0\n")
+		directCompact := filepath.Join(cfg.ProcRoot, "1", "root", "proc", "sys", "vm", "compact_memory")
+		testutil.WriteFile(t, directCompact, "0\n")
+
+		var hostCmds [][]string
+		cfg.runHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			if len(argv) > 0 && argv[0] == "sh" {
+				hostCmds = append(hostCmds, append([]string(nil), argv...))
+			}
+			return "", nil
+		}
+		New(cfg).Latches().refreshLatches(context.Background())
+		if len(hostCmds) != 0 {
+			t.Fatalf("runHostCmd sh calls = %d (%v), want 0 when /proc/1/root target is writable", len(hostCmds), hostCmds)
+		}
+		if got := testutil.ReadFile(t, directCompact); got != "1" {
+			t.Fatalf("directCompact = %q, want \"1\"", got)
+		}
+	})
+
 	t.Run("ConfigFromEnv knobs for proactive compaction and netstack surge", func(t *testing.T) {
 		cfgDef := ConfigFromEnv(EnvDeps{})
 		if !cfgDef.ProactiveMemoryCompact {

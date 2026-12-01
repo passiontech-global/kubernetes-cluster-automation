@@ -116,7 +116,10 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 	if err != nil && g.d.LongBudgetExceeded(t0, err) {
 		// The client kill can orphan the server-side session —
 		// still holding the advisory lock. Reap it now.
-		if n, rerr := g.d.ReapOrphanedMaintSessions(ctx, pg, user, pass, kdeps.AppNameCompact, "pg_dump"); rerr != nil {
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), g.d.Cfg.CmdTimeout)
+		n, rerr := g.d.ReapOrphanedMaintSessions(rctx, pg, user, pass, kdeps.AppNameCompact)
+		rcancel()
+		if rerr != nil {
 			note(fmt.Sprintf("orphan-reap-fail: %v", rerr))
 		} else if n > 0 {
 			note(fmt.Sprintf("terminated %d orphaned maintenance backend(s) after exec timeout", n))

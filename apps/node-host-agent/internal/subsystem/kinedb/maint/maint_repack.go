@@ -85,8 +85,10 @@ func (m *Maint) runHeavyReindexAndFreeze(
 	sout, serr := m.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameMaint,
 		m.buildHeavyScript(freeze))
 	if serr != nil && m.d.LongBudgetExceeded(t0, serr) {
-		m.reapOrphanedMaint(ctx, pg, user, pass, note)
-		m.dropRepackLeftovers(ctx, pg, user, pass, note)
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), m.d.Cfg.CmdTimeout)
+		m.reapOrphanedMaint(rctx, pg, user, pass, note)
+		m.dropRepackLeftovers(rctx, pg, user, pass, note)
+		rcancel()
 	}
 	switch {
 	case serr != nil:
@@ -200,8 +202,10 @@ func (m *Maint) runRepackIfBloated(
 		return
 	} else {
 		if m.d.LongBudgetExceeded(rt0, err) {
-			m.reapOrphanedMaint(ctx, pg, user, pass, note)
-			m.dropRepackLeftovers(ctx, pg, user, pass, note)
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), m.d.Cfg.CmdTimeout)
+			m.reapOrphanedMaint(rctx, pg, user, pass, note)
+			m.dropRepackLeftovers(rctx, pg, user, pass, note)
+			rcancel()
 		}
 		res.okRepack = false
 		res.repackState = "fail"

@@ -140,18 +140,27 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 	}
 	mounted := referencedSnapshotIDs(snapRoot, mountEntries)
 
-	metaPath := c.MetaDBPath
-	if metaPath == "" {
-		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
+	// Filter mountinfo + directory age BEFORE copying metadata.db (up to
+	// 256 MiB) or querying containerd tasks/leases: on healthy nodes all
+	// snapshots are mounted or fresh, so zero copy occurs.
+	var agedUnmounted []string
+	for _, de := range numericDirs {
+		id := de.Name()
+		if mounted[id] {
+			continue
+		}
+		snapDir := filepath.Join(snapRoot, id)
+		fi, ferr := os.Stat(snapDir)
+		if ferr != nil || now.Sub(fi.ModTime()) < OrphanSnapshotMinAge {
+			continue
+		}
+		agedUnmounted = append(agedUnmounted, id)
 	}
-	bboltIDs, berr := readMetaDBSnapshotIDs(metaPath)
-	if berr != nil {
+	if len(agedUnmounted) == 0 {
+		c.lastScan = now
 		c.prevOrphans = nil
-		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-metadb",
-			fmt.Sprintf("suspect: %s read metadata.db %s failed: %v — fail closed",
-				wdeps.CheckOrphanContainerdSnapshots, metaPath, berr),
-			orphanSnapshotSuspectGap)
-		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
+		c.setGauges(0, 0)
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
 		return
 	}
 
@@ -191,21 +200,42 @@ func (c *OrphanContainerdSnapshotsCheck) Run(ctx context.Context, e *wdeps.Cycle
 		}
 	}
 
+	var preCandidates []string
+	for _, id := range agedUnmounted {
+		if !ctrKnown[id] {
+			preCandidates = append(preCandidates, id)
+		}
+	}
+	if len(preCandidates) == 0 {
+		c.lastScan = now
+		c.prevOrphans = nil
+		c.setGauges(0, 0)
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "ok")
+		return
+	}
+
+	metaPath := c.MetaDBPath
+	if metaPath == "" {
+		metaPath = filepath.Join(filepath.Dir(filepath.Clean(snapRoot)), "metadata.db")
+	}
+	bboltIDs, berr := readMetaDBSnapshotIDs(metaPath, c.d.Cfg.WatchdogStateDir, filepath.Dir(metaPath))
+	if berr != nil {
+		c.prevOrphans = nil
+		c.d.State.SuspectLog(wdeps.CheckOrphanContainerdSnapshots+"-metadb",
+			fmt.Sprintf("suspect: %s read metadata.db %s failed: %v — fail closed",
+				wdeps.CheckOrphanContainerdSnapshots, metaPath, berr),
+			orphanSnapshotSuspectGap)
+		c.d.CycleResult(wdeps.CheckOrphanContainerdSnapshots, "abort")
+		return
+	}
+
 	var orphans []orphanSnapCandidate
 	var totalBytes int64
-	for _, de := range numericDirs {
-		id := de.Name()
-		if mounted[id] || bboltIDs[id] || ctrKnown[id] {
+	for _, id := range preCandidates {
+		if bboltIDs[id] {
 			continue
 		}
 		snapDir := filepath.Join(snapRoot, id)
-		fi, ferr := os.Stat(snapDir)
-		if ferr != nil {
-			continue
-		}
-		if now.Sub(fi.ModTime()) < OrphanSnapshotMinAge {
-			continue
-		}
 		size, _ := c.d.WalkBudgeted(e, snapDir)
 		if size <= 0 {
 			continue
@@ -330,7 +360,19 @@ func isNumericID(name string) bool {
 // opens the copy read-only via bbolt, and collects every live numeric
 // snapshot ID across all containerd namespaces (`v1` -> `snapshots` ->
 // `<key>` -> `id` uvarint). Fail-closed on any error or corruption.
-func readMetaDBSnapshotIDs(metaPath string) (ids map[string]bool, err error) {
+func createMetaDBScratchFile(scratchDirs ...string) (*os.File, error) {
+	for _, dir := range scratchDirs {
+		if dir == "" {
+			continue
+		}
+		if f, err := os.CreateTemp(dir, ".nha-snap-meta-*.db"); err == nil {
+			return f, nil
+		}
+	}
+	return os.CreateTemp("", "nha-snap-meta-*.db")
+}
+
+func readMetaDBSnapshotIDs(metaPath string, scratchDirs ...string) (ids map[string]bool, err error) {
 	pre, err := os.Stat(metaPath)
 	if err != nil {
 		return nil, err
@@ -342,7 +384,7 @@ func readMetaDBSnapshotIDs(metaPath string) (ids map[string]bool, err error) {
 		return nil, fmt.Errorf("%s size %d exceeds max %d bytes", metaPath, pre.Size(), OrphanSnapshotMaxMetaDBBytes)
 	}
 
-	tmpFile, err := os.CreateTemp("", "nha-snap-meta-*.db")
+	tmpFile, err := createMetaDBScratchFile(scratchDirs...)
 	if err != nil {
 		return nil, fmt.Errorf("create temp metadata copy: %w", err)
 	}

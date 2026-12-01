@@ -64,7 +64,7 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.LatchInterval != 30*time.Second {
 		t.Fatalf("LatchInterval = %v", cfg.LatchInterval)
 	}
-	if cfg.CPUDeliveredInterval != 2*time.Minute {
+	if cfg.CPUDeliveredInterval != 5*time.Minute {
 		t.Fatalf("CPUDeliveredInterval = %v", cfg.CPUDeliveredInterval)
 	}
 	// envList unset → nil → applyDefaults supplies the package set.
@@ -102,7 +102,7 @@ func TestConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv(envnames.EnvNebulaCert, "/cert.crt")
 	t.Setenv(envnames.EnvK0sExpectedKcmArgs, "a, b ,,c")
 	t.Setenv(envnames.EnvPsiFile, "/psi")
-	t.Setenv(envnames.EnvCPUDeliveredInterval, "5m")
+	t.Setenv(envnames.EnvCPUDeliveredInterval, "10m")
 	t.Setenv(envnames.EnvConntrackStatFile, "/ctstat")
 	t.Setenv(envnames.EnvArpTableFile, "/arp")
 	t.Setenv(envnames.EnvMountinfoFile, "/mi")
@@ -132,7 +132,7 @@ func TestConfigFromEnvOverrides(t *testing.T) {
 	if cfg.LatchInterval != 45*time.Second {
 		t.Fatalf("LatchInterval = %v", cfg.LatchInterval)
 	}
-	if cfg.CPUDeliveredInterval != 5*time.Minute {
+	if cfg.CPUDeliveredInterval != 10*time.Minute {
 		t.Fatalf("CPUDeliveredInterval = %v", cfg.CPUDeliveredInterval)
 	}
 	if want := []string{"a", "b", "c"}; !slices.Equal(cfg.ExpectedKCMArgs, want) {

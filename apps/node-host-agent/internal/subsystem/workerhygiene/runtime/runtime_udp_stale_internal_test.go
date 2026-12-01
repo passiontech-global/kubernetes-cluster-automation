@@ -296,3 +296,64 @@ func TestUDPStaleEndpointSliceListTTLCache(t *testing.T) {
 		t.Fatalf("past TTL listCalls=%d, want 2", listCalls)
 	}
 }
+
+func TestEphemeralPortsAndUDPStaleShareSingleNetnsEntry(t *testing.T) {
+	d, f := rtDeps(t)
+	ctx := context.Background()
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
+	}
+	if _, err := f.CS.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for pid, ino := range map[int]string{1: "40001", 200: "40002"} {
+		nsDir := filepath.Join(f.ProcDir, strconv.Itoa(pid), "ns")
+		if err := os.MkdirAll(nsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("net:["+ino+"]", filepath.Join(nsDir, "net")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d.Cfg.Seams.Host.TCPTablesFn = netlinkx.TCPTables
+	d.Cfg.Seams.Host.DumpConnectedUDPFn = netlinkx.DumpConnectedUDP
+	d.Cfg.Seams.Host.UDPBoundPortsFn = netlinkx.UDPBoundPorts
+
+	combinedCalls := map[int]int{}
+	udpFallbackCalls := 0
+
+	eph := NewEphemeralPorts(d)
+	eph.dumpTCPUDPFn = func(pid int) (netlinkx.TCPCensus, error, []netlinkx.ConnectedUDPSocket, map[uint16]bool, error) {
+		combinedCalls[pid]++
+		return netlinkx.TCPCensus{}, nil, nil, map[uint16]bool{53: true}, nil
+	}
+
+	udp := NewUDPStale(d)
+	udp.dumpCombinedFn = func(int) ([]netlinkx.ConnectedUDPSocket, map[uint16]bool, error) {
+		udpFallbackCalls++
+		return nil, nil, nil
+	}
+
+	ce := &wdeps.CycleEnv{
+		WorkerActive:  true,
+		APIOK:         true,
+		MemoPodCgroup: true,
+		TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+			return map[string][]wdeps.CtrTask{
+				"uid-a": {{Name: "pause", PID: 200, Live: true}},
+			}, true
+		},
+	}
+
+	eph.Run(ctx, ce)
+	udp.Run(ctx, ce)
+
+	if combinedCalls[200] != 1 {
+		t.Fatalf("combinedCalls[200] = %d, want 1 across EphemeralPorts + UDPStale", combinedCalls[200])
+	}
+	if udpFallbackCalls != 0 {
+		t.Fatalf("unexpected UDPStale fallback dump calls udp=%d, want 0", udpFallbackCalls)
+	}
+}

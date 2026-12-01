@@ -61,6 +61,10 @@ type Probe struct {
 	// cert SANs never cover the loopback and anonymous /metrics is
 	// denied. Seam.
 	KubeletMetricsFn func(ctx context.Context, url, bearer string, timeout time.Duration) (string, error)
+	// CiliumMetricsFn streams the cilium-agent /metrics exposition
+	// via promfile.ScanLinesWithPrefixes, returning only FQDN/endpoint
+	// lines so multi-MiB /metrics scrapes are never buffered in full.
+	CiliumMetricsFn func(ctx context.Context, url string, timeout time.Duration) (string, error)
 	// TLSPeerCertFn dials addr over TLS and returns the leaf peer
 	// certificate — used by kubelet-cert to detect reload drift against
 	// the on-disk kubelet-server-current.pem. Seam.
@@ -119,6 +123,9 @@ func (s *Probe) applyDefaults(c *Config) {
 	}
 	if s.KubeletMetricsFn == nil {
 		s.KubeletMetricsFn = kubeletMetricsGet
+	}
+	if s.CiliumMetricsFn == nil && s.HTTPGetBody == nil {
+		s.CiliumMetricsFn = ciliumMetricsGet
 	}
 	if s.TLSPeerCertFn == nil {
 		s.TLSPeerCertFn = tlsDialPeerCert

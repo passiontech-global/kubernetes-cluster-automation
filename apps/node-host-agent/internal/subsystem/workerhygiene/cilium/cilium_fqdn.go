@@ -95,10 +95,18 @@ func (c *CiliumFQDNCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		metricsOK bool
 		mSample   ciliumFQDNMetrics
 	)
-	if c.d.Cfg.Cilium.MetricsURL != "" && c.d.Cfg.Seams.Probe.HTTPGetBody != nil {
-		if body, err := c.d.Cfg.Seams.Probe.HTTPGetBody(ctx, c.d.Cfg.Cilium.MetricsURL, ciliumProbeTime); err == nil {
-			metricsOK = true
-			mSample = parseCiliumFQDNMetrics(string(body))
+	if c.d.Cfg.Cilium.MetricsURL != "" {
+		switch {
+		case c.d.Cfg.Seams.Probe.CiliumMetricsFn != nil:
+			if body, err := c.d.Cfg.Seams.Probe.CiliumMetricsFn(ctx, c.d.Cfg.Cilium.MetricsURL, ciliumProbeTime); err == nil {
+				metricsOK = true
+				mSample = parseCiliumFQDNMetrics(body)
+			}
+		case c.d.Cfg.Seams.Probe.HTTPGetBody != nil:
+			if body, err := c.d.Cfg.Seams.Probe.HTTPGetBody(ctx, c.d.Cfg.Cilium.MetricsURL, ciliumProbeTime); err == nil {
+				metricsOK = true
+				mSample = parseCiliumFQDNMetrics(string(body))
+			}
 		}
 	}
 

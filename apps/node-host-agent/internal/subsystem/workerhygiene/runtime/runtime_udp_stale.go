@@ -202,8 +202,16 @@ func (c *UDPStaleCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		var err error
 		if combinedDump {
 			var bound map[uint16]bool
-			socks, bound, err = dumpCombined(rep.pid)
-			if err == nil && len(socks) > 0 {
+			if e != nil && e.MemoPodCgroup && e.NetnsDiagCache != nil {
+				if cached, ok := e.NetnsDiagCache[rep.link]; ok {
+					socks, bound, err = cached.Socks, cached.Bound, cached.Err
+				} else {
+					socks, bound, err = dumpCombined(rep.pid)
+				}
+			} else {
+				socks, bound, err = dumpCombined(rep.pid)
+			}
+			if err == nil && len(socks) > 0 && bound != nil {
 				boundByPID[rep.pid] = bound
 				boundOK[rep.pid] = true
 			}

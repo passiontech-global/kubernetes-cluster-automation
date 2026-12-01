@@ -142,7 +142,7 @@ func (c *cyc) groupWatchdog() {
 	// converged: nethealth latches state-*/egress-state-* files in the
 	// state dir and hostmetrics/node-exporter read them (the conf +
 	// routes/state files stay; only the shell stack dies).
-	if f, err := os.OpenFile(r.hp("/var/log/node-watchdog.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	if f, err := openWatchdogLog(r.hp("/var/log/node-watchdog.log")); err == nil {
 		_ = f.Close()
 	} else {
 		// Best-effort compat file — the Go subsystems write state

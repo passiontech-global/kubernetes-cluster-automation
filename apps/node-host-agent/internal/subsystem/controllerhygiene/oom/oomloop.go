@@ -246,6 +246,9 @@ func (c *LoopCheck) pruneKills(killsPath string, now int64) int {
 	if len(kept) > 0 {
 		content = strings.Join(kept, "\n") + "\n"
 	}
+	if content == string(data) {
+		return len(kept)
+	}
 	if err := fsx.WriteFileAtomic(killsPath, content); err != nil {
 		c.d.State.AppendLogWarn(fmt.Sprintf(
 			"oomloop: kills file %s rewrite failed: %v — stale entries persist",

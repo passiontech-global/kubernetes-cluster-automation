@@ -13,6 +13,7 @@ import (
 	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -332,5 +333,53 @@ func TestOOMFutureSkewKillsClamped(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if e.HasState(cdeps.StateControllerOOMLop) {
 		t.Fatal("future-skewed kills outlived Window instead of pruning after clamp")
+	}
+}
+
+func TestOOMKillsFileNotRewrittenWhenUnchanged(t *testing.T) {
+	e := fixture(t)
+	killsPath := filepath.Join(e.State, cdeps.FileOOMKills)
+	writeEvents(t, e, 1)
+	e.H.Cycle(context.Background()) // seeds baseline
+
+	// Trigger 1 kill -> writes oomloop-kills.
+	writeEvents(t, e, 2)
+	e.H.Cycle(context.Background())
+
+	var st1 unix.Stat_t
+	if err := unix.Stat(killsPath, &st1); err != nil {
+		t.Fatalf("stat killsPath: %v", err)
+	}
+
+	// Next cycle with no new kills and entry still in window: inode must not change.
+	e.Now = e.Now.Add(time.Minute)
+	e.H.Cycle(context.Background())
+
+	var st2 unix.Stat_t
+	if err := unix.Stat(killsPath, &st2); err != nil {
+		t.Fatalf("stat killsPath after unchanged cycle: %v", err)
+	}
+	if st2.Ino != st1.Ino {
+		t.Fatalf("oomloop-kills rewritten on unchanged content: ino %d -> %d", st1.Ino, st2.Ino)
+	}
+
+	// Advance past window so entry prunes -> rewrites once to empty, then stays untouched.
+	e.Now = e.Now.Add(e.H.Cfg.OOMLoop.Window + time.Second)
+	e.H.Cycle(context.Background())
+	var st3 unix.Stat_t
+	if err := unix.Stat(killsPath, &st3); err != nil {
+		t.Fatalf("stat killsPath after prune: %v", err)
+	}
+	if st3.Ino == st2.Ino {
+		t.Fatalf("expected prune rewrite when stale entry dropped, ino stayed %d", st3.Ino)
+	}
+	e.Now = e.Now.Add(time.Minute)
+	e.H.Cycle(context.Background())
+	var st4 unix.Stat_t
+	if err := unix.Stat(killsPath, &st4); err != nil {
+		t.Fatalf("stat killsPath after empty cycle: %v", err)
+	}
+	if st4.Ino != st3.Ino {
+		t.Fatalf("empty oomloop-kills rewritten unnecessarily: ino %d -> %d", st3.Ino, st4.Ino)
 	}
 }

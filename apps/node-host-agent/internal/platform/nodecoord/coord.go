@@ -495,14 +495,15 @@ func NewKube(nodeName string, cs kubernetes.Interface) *Coord {
 		}
 		return out, taintKeys, nil
 	}
-	return &Coord{
+	var c *Coord
+	c = &Coord{
 		GetNode: getNode,
 		GetAnnos: func(ctx context.Context) (map[string]string, error) {
 			annos, _, err := getNode(ctx)
 			return annos, err
 		},
 		PatchNodeStatus: func(ctx context.Context, cond StatusCondition) error {
-			now := metav1.Now()
+			now := metav1.NewTime(c.now())
 			transitionTime := now
 			if existing, gerr := cs.CoreV1().Nodes().Get(ctx, nodeName,
 				metav1.GetOptions{ResourceVersion: "0"}); gerr == nil {
@@ -547,4 +548,5 @@ func NewKube(nodeName string, cs kubernetes.Interface) *Coord {
 			return err
 		},
 	}
+	return c
 }

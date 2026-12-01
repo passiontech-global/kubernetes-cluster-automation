@@ -56,21 +56,6 @@ func drainBody(resp *http.Response, limit int64) {
 // and admin endpoints never legitimately exceed it.
 const probeBodyCap = 4 << 20
 
-// readCapped reads the body up to maxBytes and reports a truncated
-// capture as an error: LimitReader alone cannot tell "exactly
-// maxBytes" from "cut off at maxBytes", and a partial metrics body
-// or healthz payload must not parse as complete evidence.
-func readCapped(r io.Reader, maxBytes int64) ([]byte, error) {
-	b, truncated, err := httpx.ReadBounded(r, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if truncated {
-		return nil, fmt.Errorf("response body exceeds %d byte cap", maxBytes)
-	}
-	return b, nil
-}
-
 // clientOrDefault resolves a probe's optional injected client: the
 // variadic trailing *http.Client every HTTP probe accepts, nil (or
 // absent) meaning the probe's package default (insecureClient or
@@ -165,7 +150,27 @@ func HTTPBody(ctx context.Context, url string, timeout time.Duration,
 				drainBody(resp, 64<<10)
 				return nil, fmt.Errorf("GET %s: status %d", url, resp.StatusCode)
 			}
-			return readCapped(resp.Body, probeBodyCap)
+			return httpx.ReadAllBounded(resp.Body, probeBodyCap)
+		})
+}
+
+// HTTPBodyStreamPrefixes GETs a plain-HTTP endpoint (requiring 200 OK)
+// and streams its body line-by-line via promfile.ScanLinesWithPrefixes,
+// keeping only lines matching prefixes up to budget bytes.
+func HTTPBodyStreamPrefixes(ctx context.Context, url string, timeout time.Duration,
+	prefixes [][]byte, budget int, client ...*http.Client) (string, error) {
+	return httpGet(ctx, clientOrDefault(client, plainClient), url, "", timeout,
+		func(resp *http.Response) (string, error) {
+			if resp.StatusCode != http.StatusOK {
+				drainBody(resp, 64<<10)
+				return "", fmt.Errorf("GET %s: status %d", url, resp.StatusCode)
+			}
+			kept, err := promfile.ScanLinesWithPrefixes(resp.Body, prefixes, budget)
+			drainBody(resp, 1<<20)
+			if err != nil {
+				return "", err
+			}
+			return kept, nil
 		})
 }
 
@@ -182,7 +187,7 @@ func HTTPBodyInsecure(ctx context.Context, url string, timeout time.Duration,
 	client ...*http.Client) (string, error) {
 	return httpGet(ctx, clientOrDefault(client, insecureClient), url, "", timeout,
 		func(resp *http.Response) (string, error) {
-			b, err := readCapped(resp.Body, probeBodyCap)
+			b, err := httpx.ReadAllBounded(resp.Body, probeBodyCap)
 			if err != nil {
 				return "", err
 			}
@@ -237,7 +242,7 @@ func BodyOK(ctx context.Context, url string, timeout time.Duration,
 	client ...*http.Client) bool {
 	ok, _ := httpGet(ctx, clientOrDefault(client, plainClient), url, "", timeout,
 		func(resp *http.Response) (bool, error) {
-			body, err := readCapped(resp.Body, 1<<20)
+			body, err := httpx.ReadAllBounded(resp.Body, 1<<20)
 			if err != nil {
 				return false, err
 			}

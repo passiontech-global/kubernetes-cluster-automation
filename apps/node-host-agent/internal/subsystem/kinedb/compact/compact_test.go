@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/kinedb/kdepstest"
@@ -507,4 +508,48 @@ func containsGuardNote(notes []string, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestCompactReapOrphanedSessionsSurvivesExpiredParentCtx(t *testing.T) {
+	now := time.Unix(kdepstest.TestNow, 0)
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "MAX(id)", Out: "200000|10000|5000|1\n"},
+		{Substr: "pg_terminate_backend", Out: "t\n"},
+	})
+	k.d.Cfg.LongCmdTimeout = 10 * time.Second
+	k.d.Cfg.CmdTimeout = 5 * time.Second
+	k.d.Cfg.Clock.Set(func() time.Time { return now })
+
+	parentCtx, parentCancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+	defer parentCancel()
+
+	var reapCtxErr error
+	next := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		joined := strings.Join(argv, " ")
+		if strings.Contains(stdin, "pg_advisory_try_lock") || strings.Contains(joined, "ON_ERROR_STOP") && stdin != "" && strings.Contains(stdin, "DELETE") {
+			// Advance simulated clock past LongCmdTimeout and expire parentCtx.
+			now = now.Add(11 * time.Second)
+			parentCancel()
+			return "", context.DeadlineExceeded
+		}
+		if strings.Contains(joined, "pg_terminate_backend") {
+			reapCtxErr = ctx.Err()
+		}
+		return next(ctx, env, argv, stdin)
+	}
+
+	res := k.Cycle(parentCtx)
+	if reapCtxErr != nil {
+		t.Fatalf("ReapOrphanedMaintSessions saw expired ctx err=%v, want nil", reapCtxErr)
+	}
+	if !containsGuardNote(res.notes, "terminated 1 orphaned maintenance backend(s)") {
+		t.Fatalf("notes=%v want terminated count", res.notes)
+	}
+	for _, line := range strings.Split(fr.Joined(), "\n") {
+		if strings.Contains(line, "pg_terminate_backend") && strings.Contains(line, "pg_dump") {
+			t.Fatalf("compact reap must not target pg_dump:\n%s", line)
+		}
+	}
 }

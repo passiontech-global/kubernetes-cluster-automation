@@ -1,0 +1,279 @@
+// pgwire_pool.go — pgxpool lifecycle, connection configuration, timeout
+// calculation, and password-rotation pool eviction for kinedb's pure-Go
+// PostgreSQL wire client. Split out of pgwire.go.
+package kdeps
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	pgWireMaxConns    int32 = 4
+	pgWireDialTimeout       = 5 * time.Second
+	pgWireDatabase          = "postgres"
+)
+
+type pgPoolKey struct {
+	addr     string
+	user     string
+	db       string
+	appName  string
+	isMaint  bool
+	isDirect bool
+}
+
+type pgPoolEntry struct {
+	pass string
+	pool *pgxpool.Pool
+}
+
+func (d *Deps) wireEnabled() bool {
+	return d != nil && !d.Cfg.useCLIOnly && d.Cfg.WireAddr != ""
+}
+
+func (d *Deps) directWireEnabled() bool {
+	return d != nil && !d.Cfg.useCLIOnly && d.Cfg.DirectWireAddr != ""
+}
+
+// wireAttemptTimeout caps the pgwire attempt below budget when CLI fallback
+// (d.Cfg.Run) is available, so a stalled/saturated PgBouncer leaves remaining
+// budget for the `exec psql` fallback.
+func (d *Deps) wireAttemptTimeout(budget time.Duration) time.Duration {
+	if budget <= 0 || d.Cfg.Run == nil {
+		return budget
+	}
+	if half := budget / 2; half > 0 {
+		return half
+	}
+	return budget
+}
+
+// wireShouldFallback reports whether err should trigger `exec psql` fallback.
+// Only server SQL errors (PgError) and parent ctx cancellation/expiration
+// suppress fallback; local attempt timeouts (cctx) and transport errors fall back.
+func wireShouldFallback(ctx context.Context, err error) bool {
+	if isWireQueryServerErr(err) || ctx.Err() != nil {
+		return false
+	}
+	return true
+}
+
+func (d *Deps) closePGPools() {
+	if d == nil {
+		return
+	}
+	d.pgMu.Lock()
+	pools := d.pgPools
+	d.pgPools = nil
+	d.pgMu.Unlock()
+	for _, entry := range pools {
+		if entry.pool != nil {
+			entry.pool.Close()
+		}
+	}
+}
+
+func (d *Deps) queryTimeoutMS() int64 {
+	stmt := d.Cfg.CmdTimeout
+	if stmt > queryMinStmtTimeout {
+		stmt -= queryStmtTimeoutMargin
+		if stmt < queryMinStmtTimeout {
+			stmt = queryMinStmtTimeout
+		}
+	}
+	if stmt <= 0 {
+		stmt = queryMinStmtTimeout
+	}
+	return stmt.Milliseconds()
+}
+
+func (d *Deps) maintTimeoutsMS() (stmtMS, lockMS int64) {
+	stmt := d.Cfg.LongCmdTimeout - maintStmtTimeoutMargin
+	if stmt < maintMinStatementTimeout {
+		stmt = maintMinStatementTimeout
+	}
+	lock := maintLockTimeout
+	if lock > stmt {
+		lock = stmt
+	}
+	return stmt.Milliseconds(), lock.Milliseconds()
+}
+
+func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfig, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Host = host
+	cfg.Port = uint16(port)
+	cfg.User = user
+	cfg.Password = pass
+	cfg.Database = pgWireDatabase
+	cfg.ConnectTimeout = pgWireDialTimeout
+	// Simple protocol matches `psql -tAc`: no server prepared statement
+	// state (PgBouncer transaction-pool safe) and raw PostgreSQL wire
+	// text column values.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	cfg.RuntimeParams = map[string]string{
+		"application_name": appName,
+	}
+	return cfg, nil
+}
+
+func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Pool, error) {
+	key := pgPoolKey{
+		addr:     addr,
+		user:     user,
+		db:       pgWireDatabase,
+		appName:  appName,
+		isMaint:  isMaint,
+		isDirect: isDirect,
+	}
+	var superseded *pgxpool.Pool
+	d.pgMu.Lock()
+	if entry, ok := d.pgPools[key]; ok {
+		if entry.pass == pass {
+			d.pgMu.Unlock()
+			return entry.pool, nil
+		}
+		superseded = entry.pool
+		delete(d.pgPools, key)
+	}
+	d.pgMu.Unlock()
+	if superseded != nil {
+		superseded.Close()
+		superseded = nil
+	}
+
+	connCfg, err := d.buildConnConfig(addr, user, pass, appName)
+	if err != nil {
+		return nil, err
+	}
+	poolCfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		return nil, err
+	}
+	poolCfg.ConnConfig = connCfg
+	poolCfg.MaxConns = pgWireMaxConns
+	poolCfg.MinConns = 0
+	// Never run session-level SET in AfterConnect on PgBouncer transaction-mode
+	// pools (isDirect=false): it poisons pooled backends for other clients.
+	if isDirect {
+		poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			var sql string
+			if isMaint {
+				stmtMS, lockMS := d.maintTimeoutsMS()
+				sql = fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
+			} else {
+				sql = fmt.Sprintf("SET statement_timeout = '%d';", d.queryTimeoutMS())
+			}
+			_, aerr := conn.PgConn().Exec(ctx, sql).ReadAll()
+			return aerr
+		}
+	}
+
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	d.pgMu.Lock()
+	if d.pgPools == nil {
+		d.pgPools = make(map[pgPoolKey]pgPoolEntry)
+	}
+	if existing, ok := d.pgPools[key]; ok {
+		if existing.pass == pass {
+			d.pgMu.Unlock()
+			pool.Close()
+			return existing.pool, nil
+		}
+		superseded = existing.pool
+	}
+	d.pgPools[key] = pgPoolEntry{pass: pass, pool: pool}
+	d.pgMu.Unlock()
+	if superseded != nil {
+		superseded.Close()
+	}
+	return pool, nil
+}
+
+func (d *Deps) warnWireFallback(err error) {
+	if d.wireWarnOnce != nil {
+		d.wireWarnOnce.Do(func() {
+			logger().Warn("kinedb: pgwire unavailable — falling back to runtime exec psql",
+				"addr", d.Cfg.WireAddr, "error", err)
+		})
+	}
+}
+
+func isWireQueryServerErr(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr)
+}
+
+func formatPGResults(results []*pgconn.Result) string {
+	var sb strings.Builder
+	for _, res := range results {
+		for _, row := range res.Rows {
+			for i, col := range row {
+				if i > 0 {
+					sb.WriteByte('|')
+				}
+				sb.Write(col)
+			}
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String()
+}
+
+func cancelAndCloseTimedOutConn(cctx context.Context, conn *pgxpool.Conn) {
+	if cctx.Err() == nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), pgWireDialTimeout)
+	defer cancel()
+	_ = conn.Conn().PgConn().CancelRequest(cancelCtx)
+	_ = conn.Conn().Close(context.Background())
+}
+
+func rollbackOrCloseTx(ctx, cctx context.Context, conn *pgxpool.Conn, tx pgx.Tx) {
+	if cctx.Err() != nil {
+		// Connection may have an in-flight/stalled query on the wire; cancel &
+		// close immediately instead of blocking on ROLLBACK so fallback runs.
+		cancelAndCloseTimedOutConn(cctx, conn)
+		return
+	}
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), pgWireDialTimeout)
+	defer rcancel()
+	_ = tx.Rollback(rctx)
+}
+
+func (d *Deps) wireHandleErr(ctx context.Context, err error) (string, bool, error) {
+	if wireShouldFallback(ctx, err) {
+		d.warnWireFallback(err)
+		return "", false, nil
+	}
+	if ctx.Err() != nil && !isWireQueryServerErr(err) {
+		return "", true, ctx.Err()
+	}
+	return "", true, err
+}

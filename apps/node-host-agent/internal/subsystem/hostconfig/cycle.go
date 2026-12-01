@@ -37,6 +37,11 @@ func (r *Reconciler) Cycle(ctx context.Context) {
 // maps a non-zero count onto exit 1 while the daemon path keeps the
 // old fire-and-forget Cycle behaviour.
 func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
+	if r.cfg.CycleTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.cfg.CycleTimeout)
+		defer cancel()
+	}
 	start := time.Now()
 	t, err := topology.Load(topology.Config{VarsDir: r.cfg.VarsDir, NodeName: r.cfg.NodeName, Clock: r.cfg.Clock})
 	if err != nil {
@@ -61,6 +66,10 @@ func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
 	}
 	// Order mirrors node_tuning.yaml + hub_converge.yaml.
 	for _, g := range c.groups() {
+		if ctx.Err() != nil {
+			c.err("hostconfig: cycle deadline exceeded", "group", g.name, "error", ctx.Err())
+			break
+		}
 		c.group(g.name, g.run)
 		// Step boundary: a converge runs 17 groups of exec/file
 		// work — stamp the loop's liveness beat between them so a

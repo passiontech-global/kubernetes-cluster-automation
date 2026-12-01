@@ -4,11 +4,13 @@
 package hostconfig
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
@@ -606,5 +608,60 @@ func TestWatchdogCCMLeaseLossKnobs(t *testing.T) {
 	cW.groupWatchdog()
 	if wconf := hostRead(t, rW, "/etc/node-watchdog.conf"); strings.Contains(wconf, "CCM_LEASE_LOSS_") {
 		t.Fatalf("worker rendered controller-only CCM_LEASE_LOSS_*:\n%s", wconf)
+	}
+}
+
+func TestWatchdogLogOpenNoFollowSymlink(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	hostRoot := t.TempDir()
+	r, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logDir := filepath.Join(hostRoot, "var", "log")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(hostRoot, "etc", "shadow-target")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("untouched\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(logDir, "node-watchdog.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupWatchdog()
+
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "untouched\n" {
+		t.Fatalf("symlink target modified or unreadable: got=%q err=%v", got, err)
+	}
+}
+
+func TestHostconfigCycleTimeoutBoundsCycleWithErrors(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{
+		NodeName:           "node-b",
+		HostRoot:           t.TempDir(),
+		VarsDir:            vars,
+		NebulaCertsDir:     t.TempDir(),
+		WatchdogScriptsDir: t.TempDir(),
+		Runner:             sr,
+		CycleTimeout:       time.Nanosecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if errs := r.CycleWithErrors(context.Background()); errs == 0 {
+		t.Fatal("expected CycleWithErrors > 0 when CycleTimeout already expired")
 	}
 }

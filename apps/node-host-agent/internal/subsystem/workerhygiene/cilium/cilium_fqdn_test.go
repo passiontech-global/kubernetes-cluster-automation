@@ -5,6 +5,8 @@ package cilium_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,5 +256,30 @@ func TestCiliumFQDNUnreachableAbortsPreservingState(t *testing.T) {
 	}
 	if e.H.Series.CiliumFQDNPressure != 1 {
 		t.Fatalf("abort cleared CiliumFQDNPressure=%d want 1 preserved", e.H.Series.CiliumFQDNPressure)
+	}
+}
+
+func TestCiliumFQDNDefaultStreamingProbeFiltersMetrics(t *testing.T) {
+	e := fixture(t)
+	e.MkCiliumTask(t, 4006)
+	e.EndpointsBody = []byte(`[{"id":1,"status":{"state":"waiting-to-regenerate"}}]`)
+	e.FQDNCacheBody = []byte(`[{"fqdn":"api.github.com."}]`)
+	e.H.Cfg.Seams.Probe.HTTPGetBody = nil
+	e.H.Cfg.Seams.Probe.CiliumMetricsFn = nil
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for range 100 {
+			_, _ = w.Write([]byte("cilium_unrelated_counter{foo=\"bar\"} 42\n"))
+		}
+		_, _ = w.Write([]byte("cilium_endpoint_state{endpoint_state=\"waiting-to-regenerate\"} 2\n"))
+		_, _ = w.Write([]byte("cilium_fqdn_gc_deletions_total 10\n"))
+	}))
+	defer srv.Close()
+	e.H.Cfg.Cilium.MetricsURL = srv.URL
+
+	for range 3 {
+		e.H.Cycle(context.Background())
+	}
+	if e.H.Series.CiliumFQDNPressure != 1 {
+		t.Fatalf("CiliumFQDNPressure=%d want 1 via streaming /metrics probe", e.H.Series.CiliumFQDNPressure)
 	}
 }

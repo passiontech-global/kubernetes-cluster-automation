@@ -35,7 +35,7 @@ const (
 	// ~0.1% of a 5m cycle on a healthy node, ~6s wall at 95% steal).
 	cpuDeliveredTarget    = 0.3
 	cpuDeliveredMaxWall   = 60 * time.Second
-	defaultCPUDeliveredIn = 2 * time.Minute
+	defaultCPUDeliveredIn = 5 * time.Minute
 )
 
 // --- PSI overload (runner's node-overloaded) ---

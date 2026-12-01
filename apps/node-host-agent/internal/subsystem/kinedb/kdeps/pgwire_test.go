@@ -576,3 +576,68 @@ VACUUM (ANALYZE) kine;
 		t.Fatalf("stmt[3] = %q", got[3])
 	}
 }
+
+func TestPGPoolEvictsAndClosesOnPasswordRotationAndDirectNonTxTimeout(t *testing.T) {
+	ctx := context.Background()
+	srv := startFakePG(t, func(_, sql string) fakePGReply {
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"1"}}}
+	})
+
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		WireAddr:       srv.lis.Addr().String(),
+		DirectWireAddr: srv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     2 * time.Second,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	p1, err := d.pgPool(cfg.WireAddr, "postgres", "pass-1", AppNameProbe, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotating password for same (addr, user, db, appName) must evict and close p1.
+	p2, err := d.pgPool(cfg.WireAddr, "postgres", "pass-2", AppNameProbe, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1 == p2 {
+		t.Fatal("expected new pool after password rotation")
+	}
+	d.pgMu.Lock()
+	poolCount := len(d.pgPools)
+	d.pgMu.Unlock()
+	if poolCount != 1 {
+		t.Fatalf("pgPools len = %d, want 1 after superseded pool eviction", poolCount)
+	}
+	if _, err := p1.Acquire(ctx); err == nil {
+		t.Fatal("superseded pool p1 was not closed")
+	}
+
+	// Non-tx query over DirectWireAddr routes to direct pool with AfterConnect statement_timeout.
+	if _, err := d.PsqlQuery(ctx, "pg", "postgres", "pass-2", AppNameProbe, "VACUUM kine"); err != nil {
+		t.Fatalf("PsqlQuery(VACUUM direct) = %v", err)
+	}
+	srv.mu.Lock()
+	sawStmtTimeout := false
+	for _, q := range srv.queries {
+		if strings.Contains(q, "SET statement_timeout") {
+			sawStmtTimeout = true
+			break
+		}
+	}
+	srv.mu.Unlock()
+	if !sawStmtTimeout {
+		t.Fatalf("expected AfterConnect SET statement_timeout for direct non-tx query, got queries=%v", srv.queries)
+	}
+}

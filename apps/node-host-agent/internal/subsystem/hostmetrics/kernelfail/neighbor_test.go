@@ -594,3 +594,30 @@ func TestNeighborFlushNetlinkSeam(t *testing.T) {
 		t.Fatalf("RunHostCmd unexpectedly called when NeighFlushFn succeeded: %v", hostCmds)
 	}
 }
+
+func TestNeighborFlushIPv6PassesTrueViaNeighFamilies(t *testing.T) {
+	f := kfixture(t)
+	nf := seedNeighborFixture(t, f)
+	var seen []bool
+	f.r.deps.NeighFlushFn = func(_ context.Context, ipv6 bool, nud string) error {
+		seen = append(seen, ipv6)
+		return nil
+	}
+	f.r.deps.NeighFlushGuard = true
+	f.r.deps.NeighFlushEvictNudFailed = true
+
+	// Seed high IPv6 ndisc_cache fill (950 = 0x3b6 out of 1024).
+	writePrefailFile(t, nf.ndisc,
+		"entries  allocs   destroys hash_grows lookups  hits     res_failed rcv_probes_mcast rcv_probes_ucast periodic_gc_runs forced_gc_runs unresolved_discards table_fulls\n"+
+			"000003b6 00000020 00000001 00000000   00000000 00000000 00000000   00000000         00000000         00000010         00000000       00000000            00000000\n")
+
+	f.r.updateNeighborTable(context.Background())
+	if len(seen) == 0 {
+		t.Fatal("NeighFlushFn was not called for IPv6 fill")
+	}
+	for _, v := range seen {
+		if !v {
+			t.Fatalf("NeighFlushFn received ipv6=%v for IPv6 family (all calls=%v)", v, seen)
+		}
+	}
+}

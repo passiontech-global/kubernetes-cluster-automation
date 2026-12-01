@@ -88,18 +88,21 @@ func diagRecvLoop(fd int, buf []byte, op string, onBatch func([]byte) (bool, err
 // + AF_INET6 TCP tables into out. Pre-sized out + pooled 64 KiB recv
 // buffer keep per-cycle allocations to the map growth alone.
 func tcpCensusDump(out *TCPCensus) error {
-	out.States = map[uint8]int{}
-	out.PerTuple = map[string]int{}
 	fd, err := diagSock()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = unix.Close(fd) }()
-	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 
 	bufp := diagBufPool.Get().(*[]byte)
 	defer diagBufPool.Put(bufp)
-	buf := *bufp
+	return tcpCensusDumpWithFD(fd, *bufp, out)
+}
+
+func tcpCensusDumpWithFD(fd int, buf []byte, out *TCPCensus) error {
+	out.States = map[uint8]int{}
+	out.PerTuple = map[string]int{}
+	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 
 	// idiag_states=0xFFF dumps every state; no extensions requested,
 	// so the reply payload is the fixed 72-byte inet_diag_msg.

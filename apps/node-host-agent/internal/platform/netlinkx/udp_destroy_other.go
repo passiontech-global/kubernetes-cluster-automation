@@ -13,6 +13,11 @@ func DumpConnectedAndBoundUDP(int) ([]ConnectedUDPSocket, map[uint16]bool, error
 	return nil, nil, errNotLinux
 }
 
+// DumpTCPAndUDP refuses off Linux.
+func DumpTCPAndUDP(int) (TCPCensus, error, []ConnectedUDPSocket, map[uint16]bool, error) {
+	return TCPCensus{}, errNotLinux, nil, nil, errNotLinux
+}
+
 // DestroyUDPSocket refuses off Linux. destroyed is always false.
 func DestroyUDPSocket(int, uint8, [48]byte) (bool, error) {
 	return false, errNotLinux

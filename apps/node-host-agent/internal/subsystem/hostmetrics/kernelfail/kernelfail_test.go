@@ -11,14 +11,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // --- kernel-dmesg: kmsg classification ---
@@ -725,6 +728,7 @@ func TestEnsureStateLatchWriteFailure(t *testing.T) {
 	f := kfixture(t)
 	blocker := filepath.Join(t.TempDir(), "file")
 	testutil.WriteFile(t, blocker, "x\n")
+	f.r.deps.Store = hoststate.New(blocker, f.log, f.deps.Clock.Now, logger)
 	f.r.ensureStateLatch(filepath.Join(blocker, "state-x"),
 		latchdefs.LatchFilePrefix+"x", "evidence")
 	if _, err := os.Stat(filepath.Join(blocker, "state-x")); err == nil {
@@ -733,6 +737,42 @@ func TestEnsureStateLatchWriteFailure(t *testing.T) {
 	if logData, err := os.ReadFile(f.log); err == nil &&
 		strings.Contains(string(logData), "STATE-ENTER") {
 		t.Fatalf("STATE-ENTER logged for a latch that was never written:\n%s", logData)
+	}
+}
+
+func TestEnsureStateLatchNilStoreNoPanic(t *testing.T) {
+	f := kfixture(t)
+	f.r.deps.Store = nil
+	f.r.ensureStateLatch(filepath.Join(f.deps.StateDir, "state-x"),
+		latchdefs.LatchFilePrefix+"x", "evidence")
+}
+
+func TestEnsureStateLatchENOSPCRamEpochsDedup(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+
+	t.Cleanup(fsx.SetRenameFile(func(_, _ string) error {
+		return syscall.ENOSPC
+	}))
+
+	name := latchdefs.LatchFilePrefix + latchdefs.LatchFSReadonly
+	p := f.deps.Store.Path(latchdefs.LatchFSReadonly)
+	f.r.ensureStateLatch(p, name, "ro-mount: /var/lib/x")
+	now = now.Add(30 * time.Second)
+	f.r.ensureStateLatch(p, name, "ro-mount: /var/lib/x")
+	now = now.Add(30 * time.Second)
+	f.r.ensureStateLatch(p, name, "ro-mount: /var/lib/x")
+
+	if !f.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+		t.Fatal("expected RAM fallback latch to exist on ENOSPC")
+	}
+	logData, err := os.ReadFile(f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(logData), "STATE-ENTER: "+latchdefs.LatchFSReadonly); got != 1 {
+		t.Fatalf("STATE-ENTER count = %d, want 1 across ENOSPC ticks:\n%s", got, logData)
 	}
 }
 

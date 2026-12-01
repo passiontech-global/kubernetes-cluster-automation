@@ -72,8 +72,9 @@ const (
 // EphemeralPortsCheck is the P0.3 guard as a Check; it owns the
 // pressure pending streak and the per-pod leak-window markers.
 type EphemeralPortsCheck struct {
-	d     *wdeps.Deps
-	fails int
+	d            *wdeps.Deps
+	fails        int
+	dumpTCPUDPFn func(pid int) (netlinkx.TCPCensus, error, []netlinkx.ConnectedUDPSocket, map[uint16]bool, error)
 }
 
 // NewEphemeralPorts builds the check.
@@ -119,8 +120,22 @@ func (c *EphemeralPortsCheck) netnsReps(pids []int) []int {
 }
 
 func (c *EphemeralPortsCheck) netnsRepsChecked(pids []int) ([]int, bool) {
+	entries, nonENOENT := c.netnsRepEntriesChecked(pids)
+	reps := make([]int, len(entries))
+	for i, ent := range entries {
+		reps[i] = ent.pid
+	}
+	return reps, nonENOENT
+}
+
+type netnsRepEntry struct {
+	pid  int
+	link string
+}
+
+func (c *EphemeralPortsCheck) netnsRepEntriesChecked(pids []int) ([]netnsRepEntry, bool) {
 	seen := map[string]bool{}
-	reps := []int{}
+	var reps []netnsRepEntry
 	nonENOENT := false
 	add := func(pid int) {
 		link, err := os.Readlink(c.d.Proc.File(pid, "ns", "net"))
@@ -134,16 +149,17 @@ func (c *EphemeralPortsCheck) netnsRepsChecked(pids []int) ([]int, bool) {
 			return
 		}
 		seen[link] = true
-		reps = append(reps, pid)
+		reps = append(reps, netnsRepEntry{pid: pid, link: link})
 	}
 	// pid 1 anchors the host netns even when its ns link is
 	// unreadable — TCPTables(1) was the original census target.
-	reps = append(reps, 1)
-	if link, err := os.Readlink(c.d.Proc.File(1, "ns", "net")); err == nil {
-		seen[link] = true
+	hostLink, err := os.Readlink(c.d.Proc.File(1, "ns", "net"))
+	if err == nil {
+		seen[hostLink] = true
 	} else if !os.IsNotExist(err) {
 		nonENOENT = true
 	}
+	reps = append(reps, netnsRepEntry{pid: 1, link: hostLink})
 	for _, pid := range pids {
 		if pid == 1 {
 			continue
@@ -163,10 +179,14 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckEphemeralPorts, "inconclusive")
 		return
 	}
-	reps, netnsErr := c.netnsRepsChecked(pids)
+	repEntries, netnsErr := c.netnsRepEntriesChecked(pids)
 	if netnsErr {
 		c.d.CycleResult(wdeps.CheckEphemeralPorts, "abort")
 		return
+	}
+	reps := make([]int, len(repEntries))
+	for i, ent := range repEntries {
+		reps[i] = ent.pid
 	}
 
 	ceiling, ceilingOK := c.portRangeCeiling()
@@ -180,14 +200,41 @@ func (c *EphemeralPortsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if tcpTables == nil {
 		tcpTables = netlinkx.TCPTables
 	}
+	canShareNetns := e != nil && e.MemoPodCgroup &&
+		sameFuncPtr(tcpTables, netlinkx.TCPTables) &&
+		(c.d.Cfg.Seams.Host.DumpConnectedUDPFn == nil || sameFuncPtr(c.d.Cfg.Seams.Host.DumpConnectedUDPFn, netlinkx.DumpConnectedUDP)) &&
+		(c.d.Cfg.Seams.Host.UDPBoundPortsFn == nil || sameFuncPtr(c.d.Cfg.Seams.Host.UDPBoundPortsFn, netlinkx.UDPBoundPorts))
+	dumpTCPUDP := c.dumpTCPUDPFn
+	if dumpTCPUDP == nil {
+		dumpTCPUDP = netlinkx.DumpTCPAndUDP
+	}
+
 	synSentByRep := map[int]int{}
 	ok := 0
 	maxUsed := 0
 	maxCloseWait := 0
 	totalSynSent := 0
 	maxRatio := 0.0
-	for _, rep := range reps {
-		cen, err := tcpTables(rep)
+	for _, ent := range repEntries {
+		rep := ent.pid
+		var cen netlinkx.TCPCensus
+		var err error
+		if canShareNetns && rep != 1 && ent.link != "" {
+			var socks []netlinkx.ConnectedUDPSocket
+			var bound map[uint16]bool
+			var udpErr error
+			cen, err, socks, bound, udpErr = dumpTCPUDP(rep)
+			if e.NetnsDiagCache == nil {
+				e.NetnsDiagCache = make(map[string]wdeps.NetnsUDPDiag, len(repEntries))
+			}
+			e.NetnsDiagCache[ent.link] = wdeps.NetnsUDPDiag{
+				Socks: socks,
+				Bound: bound,
+				Err:   udpErr,
+			}
+		} else {
+			cen, err = tcpTables(rep)
+		}
 		if err != nil {
 			continue // per-netns inconclusive — the rest still count
 		}

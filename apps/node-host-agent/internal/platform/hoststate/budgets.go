@@ -330,3 +330,24 @@ func (s *Store) PruneMarkers(prefix string, keep func(id string) bool) {
 		s.ClearBudget(base)
 	}
 }
+
+// PruneExpiredBudgets removes `<prefix>*` budget files (and RAM
+// lastSpent / ramEpochs entries) whose recorded spend timestamp is
+// older than maxAge, bounding dynamic per-IP/per-target budgets.
+func (s *Store) PruneExpiredBudgets(prefix string, maxAge time.Duration) {
+	if s == nil || s.shared == nil || maxAge <= 0 {
+		return
+	}
+	cutoff := s.Now().Unix() - int64(maxAge.Seconds())
+	cleanDir := filepath.Clean(s.Dir)
+	s.PruneMarkers(prefix, func(id string) bool {
+		name := prefix + id
+		epoch := s.Epoch(filepath.Join(s.Dir, name))
+		s.shared.mu.Lock()
+		if ram := s.shared.lastSpent[rateSpendKey(cleanDir, name)]; ram > epoch {
+			epoch = ram
+		}
+		s.shared.mu.Unlock()
+		return epoch > cutoff
+	})
+}
