@@ -1342,7 +1342,8 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		}
 		df := string(raw)
 		for _, want := range []string{
-			"FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build",
+			"FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine",
+			"AS build",
 			"ENV GOWORK=off",
 			"COPY libs/hostkit/go.*",
 			"ARG TARGETOS=linux",

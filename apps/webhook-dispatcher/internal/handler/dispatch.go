@@ -122,12 +122,17 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 	// unlanded. Every exit below either spawns the goroutine (which
 	// Dones) or Dones explicitly.
 	h.fanoutReserve()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			h.fanoutCancel()
+		}
+	}()
 	// The index slice itself is not needed — Match consults the
 	// backend's published (type, repo) lookup — but the fetch must
 	// run: it owns the TTL/singleflight decision that populates the
 	// lookup this match reads.
 	if err := h.backend.EnsureIndex(ctx); err != nil {
-		h.fanoutCancel() // fetch failed — no fan-out will start
 		// With no index (and no stale copy) nothing can be checked —
 		// a 502 lets GitHub redeliver once the ATC is back instead of
 		// silently dropping the delivery.
@@ -165,12 +170,11 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 	deliveriesTotal.WithLabelValues(eventMetric, "dispatched").Inc()
 	if len(matched) > 0 {
 		h.fanoutStart()
+		handedOff = true
 		go func() {
 			defer h.fanoutDone()
 			h.dispatch(matched, delivery, event, p.Repository.FullName)
 		}()
-	} else {
-		h.fanoutCancel() // nothing matched — no fan-out to wait for
 	}
 
 	logger().Info("webhook delivery accepted",

@@ -278,6 +278,9 @@ func (a *atcAuth) authorize(ctx context.Context, req *http.Request) (string, err
 					// be stale before it was ever used.
 					margin := tokenRefreshMargin
 					if half := expires.Sub(a.clock()) / 2; half < margin {
+						if half < 0 {
+							half = 0
+						}
 						margin = half
 					}
 					a.refreshAt = expires.Add(-margin)

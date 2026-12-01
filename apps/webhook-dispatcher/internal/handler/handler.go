@@ -352,7 +352,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// proved it holds the secret) keep the raw event for diagnostics.
 	eventMetric := metricEventLabel(event)
 
-	logger().Info("webhook delivery received",
+	logger().Debug("webhook delivery received",
 		"remote_addr", r.RemoteAddr, "path", r.URL.Path,
 		"delivery", delivery, "event", eventMetric)
 

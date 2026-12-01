@@ -304,6 +304,7 @@ func run(ctx context.Context, args []string) error {
 	// must not park a goroutine forever).
 	internalSrv, err := httpx.New(metricsAddr, internalMux, httpx.Opts{
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
 		MaxHeaderBytes:    8 << 10,
 	})
 	if err != nil {
