@@ -42,9 +42,7 @@ var scanRoots = []string{
 // explicitAllowlist lists relative paths (slash-separated, relative to
 // apps/node-automation-controller) that are intentionally exempt from
 // dry-run wrapping.
-var explicitAllowlist = map[string]string{
-	"internal/health/watchdogs/security/kms_secret_canary_guard.go": "active KMS encryption canary probe",
-}
+var explicitAllowlist = map[string]string{}
 
 var mutatingMethods = map[string]bool{
 	"Create":           true,
