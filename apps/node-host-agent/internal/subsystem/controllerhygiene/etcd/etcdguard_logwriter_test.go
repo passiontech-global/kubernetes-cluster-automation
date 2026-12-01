@@ -96,3 +96,31 @@ func TestGuardLogWriterBuffersPartialUntilFlush(t *testing.T) {
 		t.Fatalf("double flush logged again: %q", got)
 	}
 }
+
+func TestGuardLogWriterPartialCarryoverAcrossWrites(t *testing.T) {
+	w, logFile := newLogWriter(t)
+
+	if _, err := w.Write([]byte("one\ntwo\nthr")); err != nil {
+		t.Fatalf("Write 1: %v", err)
+	}
+	if _, err := w.Write([]byte("ee\n   \nfour")); err != nil {
+		t.Fatalf("Write 2: %v", err)
+	}
+	w.flush()
+
+	got := logFileLines(t, logFile)
+	want := []string{
+		"etcdguard: one",
+		"etcdguard: two",
+		"etcdguard: three",
+		"etcdguard: four",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("lines = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("lines[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

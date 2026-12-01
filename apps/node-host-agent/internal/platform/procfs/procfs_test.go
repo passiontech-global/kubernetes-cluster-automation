@@ -580,3 +580,32 @@ func TestKillPIDVerifiedAndReadARPTableEmpty(t *testing.T) {
 		t.Fatalf("ReadARPTable(0-byte) = (%v, %v), want (nil, false)", entries, ok)
 	}
 }
+
+func TestCmdlineIfUnblocked(t *testing.T) {
+	fs := New(t.TempDir())
+	testutil.WriteFile(t, fs.File(10, "stat"), "10 (ip) S 1 1 1 0 -1")
+	testutil.WriteFile(t, fs.File(10, "cmdline"), "ip\x00monitor\x00")
+	st, ok := fs.Stat(10)
+	if !ok {
+		t.Fatal("Stat(10) failed")
+	}
+	if argv := fs.CmdlineIfUnblocked(10, st, true); len(argv) != 2 || argv[0] != "ip" || argv[1] != "monitor" {
+		t.Fatalf("CmdlineIfUnblocked(running) = %q, want [ip monitor]", argv)
+	}
+
+	testutil.WriteFile(t, fs.File(11, "stat"), "11 (ip) D 1 1 1 0 -1")
+	testutil.WriteFile(t, fs.File(11, "cmdline"), "ip\x00monitor\x00")
+	stD, ok := fs.Stat(11)
+	if !ok {
+		t.Fatal("Stat(11) failed")
+	}
+	if argv := fs.CmdlineIfUnblocked(11, stD, true); argv != nil {
+		t.Fatalf("CmdlineIfUnblocked(D-state) = %q, want nil", argv)
+	}
+
+	// Missing stat fails open like Cmdline.
+	testutil.WriteFile(t, fs.File(12, "cmdline"), "ip\x00monitor\x00")
+	if argv := fs.CmdlineIfUnblocked(12, Stat{}, false); len(argv) != 2 {
+		t.Fatalf("CmdlineIfUnblocked(no stat) = %q, want [ip monitor]", argv)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
 
@@ -225,7 +226,7 @@ func (j *Janitor) sweepIPMonitors() {
 			st.Comm != "ip" && st.Comm != "busybox" {
 			continue
 		}
-		argv := j.proc.Cmdline(pid)
+		argv := j.proc.CmdlineIfUnblocked(pid, st, hasStat)
 		if !isIPMonitorArgv(argv) {
 			continue
 		}
@@ -243,19 +244,14 @@ func (j *Janitor) sweepIPMonitors() {
 				pid, cmdline))
 			continue
 		}
-		var comm, startTime string
-		if st.HasComm {
-			comm = st.Comm
-		}
-		if len(st.Fields) > 19 {
-			startTime = st.Fields[19]
-		}
+		comm, startTime := statIdentity(st, hasStat)
 		if ppid == 1 {
 			j.killIPMonitor(pid, cmdline, "reparented to init", comm, startTime)
 			continue
 		}
-		pcomm, pstart, _ := j.proc.Identity(ppid)
-		parent := strings.Join(j.proc.Cmdline(ppid), " ")
+		pst, hasPStat := j.proc.Stat(ppid)
+		pcomm, pstart := statIdentity(pst, hasPStat)
+		parent := strings.Join(j.proc.CmdlineIfUnblocked(ppid, pst, hasPStat), " ")
 		switch {
 		case parent == "":
 			// Parent exited mid-scan — the kernel reparents the
@@ -344,4 +340,17 @@ func isLegacyProcCmdline(cmdline string) bool {
 		}
 	}
 	return false
+}
+
+func statIdentity(st procfs.Stat, ok bool) (comm, startTime string) {
+	if !ok {
+		return "", ""
+	}
+	if st.HasComm {
+		comm = st.Comm
+	}
+	if len(st.Fields) > 19 {
+		startTime = st.Fields[19]
+	}
+	return comm, startTime
 }

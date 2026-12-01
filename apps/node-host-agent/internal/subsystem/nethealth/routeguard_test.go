@@ -327,16 +327,13 @@ func TestRouteGuardDebounceLoopDoneAborts(t *testing.T) {
 	}
 }
 
-// TestRouteGuardRearmDrainsStaleTick: a bare timer.Reset on a timer
-// whose tick is still queued in timer.C (an event won the select
-// against an already fired timer) hands the STALE tick to the next
-// receive — the trailing-edge debounce collapses to zero. rearmTimer
-// must stop+drain first, so the re-armed fire lands no earlier than
-// the new delay.
+// TestRouteGuardRearmDrainsStaleTick: Go 1.23+ timer.Reset discards any
+// queued stale tick in timer.C (an event won the select against an already
+// fired timer), so the re-armed fire lands no earlier than the new delay.
 func TestRouteGuardRearmDrainsStaleTick(t *testing.T) {
 	timer := time.NewTimer(5 * time.Millisecond)
 	time.Sleep(15 * time.Millisecond) // tick fired, NOT consumed
-	rearmTimer(timer, 200*time.Millisecond)
+	timer.Reset(200 * time.Millisecond)
 	select {
 	case <-timer.C:
 		t.Fatal("stale tick consumed — debounce collapsed to zero")

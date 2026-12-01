@@ -76,16 +76,28 @@ func (f FS) PIDs() ([]int, error) {
 // An unreadable/missing stat fails OPEN to the file read:
 // test fixtures that plant cmdline without stat keep working, and
 // a hidepid race degrades to the pre-guard behavior.
+func statBlocked(st Stat) bool {
+	return len(st.Fields) > 0 && (st.Fields[0] == "D" || st.Fields[0] == "Z" ||
+		st.Fields[0] == "X" || st.Fields[0] == "x")
+}
+
 func (f FS) mmBlocked(pid int) bool {
 	st, ok := f.Stat(pid)
-	return ok && (st.Fields[0] == "D" || st.Fields[0] == "Z" ||
-		st.Fields[0] == "X" || st.Fields[0] == "x")
+	return ok && statBlocked(st)
 }
 
 // Cmdline returns the argv of pid (NUL-separated in /proc) — nil
 // for a D/Z/X/x-state pid without ever touching the mm-backed file.
 func (f FS) Cmdline(pid int) []string {
-	if f.mmBlocked(pid) {
+	st, ok := f.Stat(pid)
+	return f.CmdlineIfUnblocked(pid, st, ok)
+}
+
+// CmdlineIfUnblocked returns the argv of pid using a pre-fetched Stat
+// so callers that already inspected /proc/<pid>/stat do not read it a
+// second time. When hasStat is false, it fails open like Cmdline.
+func (f FS) CmdlineIfUnblocked(pid int, st Stat, hasStat bool) []string {
+	if hasStat && statBlocked(st) {
 		return nil
 	}
 	data, err := os.ReadFile(f.File(pid, "cmdline"))

@@ -333,9 +333,9 @@ func (p *Pruner) pruneAgeBucketRoot(ctx context.Context, scRoot *os.Root, bucket
 		return
 	}
 	defer func() { _ = dirRoot.Close() }()
-	deleted := p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, log)
+	deleted, dirs := p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, emptyDirs, log)
 	if emptyDirs && deleted > 0 {
-		p.deleteEmptyDirsRoot(ctx, dirRoot, bucket, log)
+		p.unlinkEmptyDirsRoot(ctx, dirRoot, bucket, dirs, log)
 	}
 }
 
@@ -348,14 +348,15 @@ func (p *Pruner) deleteOldFiles(ctx context.Context, dir, bucket string, maxAge 
 		return
 	}
 	defer func() { _ = dirRoot.Close() }()
-	p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, log)
+	p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, false, log)
 }
 
-func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucket string, maxAge time.Duration, log *slog.Logger) int {
+func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucket string, maxAge time.Duration, collectDirs bool, log *slog.Logger) (int, []string) {
 	now := p.cfg.Clock.Now()
 	var n, failed int
 	var bytes int64
 	var lastErr error
+	var dirs []string
 	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -365,7 +366,13 @@ func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucke
 				"bucket", bucket, "path", rel, "error", err)
 			return nil // unreadable entries are skipped, never fatal
 		}
-		if d.IsDir() || !d.Type().IsRegular() {
+		if d.IsDir() {
+			if collectDirs && d.Type()&fs.ModeSymlink == 0 && rel != "." {
+				dirs = append(dirs, rel)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		info, err := d.Info()
@@ -396,7 +403,7 @@ func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucke
 		log.Warn("age prune removals failed",
 			"bucket", bucket, "files", failed, "error", lastErr)
 	}
-	return n
+	return n, dirs
 }
 
 // deleteEmptyDirs is `find dir -mindepth 1 -type d -empty -delete`:
@@ -423,6 +430,10 @@ func (p *Pruner) deleteEmptyDirsRoot(ctx context.Context, dirRoot *os.Root, dirL
 		}
 		return nil
 	})
+	p.unlinkEmptyDirsRoot(ctx, dirRoot, dirLabel, dirs, log)
+}
+
+func (p *Pruner) unlinkEmptyDirsRoot(ctx context.Context, dirRoot *os.Root, dirLabel string, dirs []string, log *slog.Logger) {
 	// WalkDir visits parents before children (pre-order), so reversed
 	// collection order puts every dir after ALL its descendants —
 	// the same deepest-first collapse the separator-count sort gave,
@@ -461,16 +472,19 @@ func (p *Pruner) capTopLevelDirsRoot(ctx context.Context, scRoot *os.Root, bucke
 		return
 	}
 	defer func() { _ = dirRoot.Close() }()
-	// ONE walk gives the bucket du AND every first-level dir's share
-	// — the per-candidate diskUsage calls below used to re-walk each
-	// <key>/<cksum> subtree on top of the bucket walk.
-	sz, perDir := diskUsageByTopDirRoot(ctx, dirRoot)
+	p.capOpenTopLevelDirsRoot(ctx, dirRoot, bucket, high, low, writable, log)
+}
+
+func (p *Pruner) capOpenTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, bucket string, high, low int64, writable bool, log *slog.Logger) {
+	// ONE walk gives the bucket du, every first-level dir's share, and
+	// the oldest-first dir list — avoiding a second ReadDir+Stat pass.
+	sz, perDir, topDirs := diskUsageAndTopDirsRoot(ctx, dirRoot)
 	if ctx.Err() != nil || int64(sz) <= high {
 		return
 	}
 	need := int64(sz) - low
 	var freed int64
-	for _, d := range topLevelDirsByAgeRoot(dirRoot) {
+	for _, d := range topDirs {
 		if ctx.Err() != nil || freed >= need {
 			break
 		}
@@ -615,7 +629,7 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	}
 
 	if snapshotDirs >= 2 {
-		p.capTopLevelDirsRoot(ctx, scRoot, "node-deps",
+		p.capOpenTopLevelDirsRoot(ctx, dirRoot, "node-deps",
 			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
 	}
 }
@@ -629,15 +643,16 @@ func (p *Pruner) capBucketFilesRoot(ctx context.Context, scRoot *os.Root, bucket
 		return
 	}
 	defer func() { _ = dirRoot.Close() }()
-	sz := diskUsageRoot(ctx, dirRoot)
+	sz, files, dirs := diskUsageAndFilesRoot(ctx, dirRoot)
 	if ctx.Err() != nil || int64(sz) <= high {
 		return
 	}
+	sortCacheFilesByAge(files)
 	need := int64(sz) - low
 	var acc, freed int64
 	var deleted, failed int
 	var lastErr error
-	for _, f := range filesByAgeRoot(ctx, dirRoot) {
+	for _, f := range files {
 		if ctx.Err() != nil || acc >= need {
 			break
 		}
@@ -653,7 +668,7 @@ func (p *Pruner) capBucketFilesRoot(ctx context.Context, scRoot *os.Root, bucket
 		}
 	}
 	if deleted > 0 {
-		p.deleteEmptyDirsRoot(ctx, dirRoot, bucket, log)
+		p.unlinkEmptyDirsRoot(ctx, dirRoot, bucket, dirs, log)
 	}
 	if failed > 0 {
 		log.Warn(bucket+": trim removals failed", "files", failed, "error", lastErr)
@@ -780,16 +795,17 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 		return
 	}
 	defer func() { _ = goModRoot.Close() }()
-	sz := diskUsageRoot(ctx, goModRoot)
+	sz, files, dirs := diskUsageAndFilesRoot(ctx, goModRoot)
 	if ctx.Err() != nil || int64(sz) <= cfg.GoModHighMark {
 		return
 	}
+	sortCacheFilesByAge(files)
 	now := p.cfg.Clock.Now()
 	need := int64(sz) - cfg.GoModLowMark
 	var acc, freed int64
 	var deleted, failed int
 	var lastErr error
-	for _, f := range filesByAgeRoot(ctx, goModRoot) {
+	for _, f := range files {
 		if ctx.Err() != nil || acc >= need {
 			break
 		}
@@ -813,7 +829,7 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 		}
 	}
 	if deleted > 0 {
-		p.deleteEmptyDirsRoot(ctx, goModRoot, "go-mod", log)
+		p.unlinkEmptyDirsRoot(ctx, goModRoot, "go-mod", dirs, log)
 		log.Info("go-mod trimmed",
 			"files", deleted,
 			"beforeGiB", float64(sz)/(1<<30),

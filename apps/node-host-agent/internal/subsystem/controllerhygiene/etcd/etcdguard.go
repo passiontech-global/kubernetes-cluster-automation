@@ -18,6 +18,7 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	json "encoding/json/v2"
 	"errors"
@@ -403,30 +404,34 @@ func (c *GuardCheck) etcdAlarms(ctx context.Context) (nospace, corrupt bool, err
 // so the sub-command output is attributable in the NPD tail.
 type guardLogWriter struct {
 	d   *cdeps.Deps
-	buf strings.Builder
+	buf []byte
 }
 
 func (w *guardLogWriter) Write(p []byte) (int, error) {
-	w.buf.Write(p)
+	w.buf = append(w.buf, p...)
+	off := 0
 	for {
-		s := w.buf.String()
-		i := strings.IndexByte(s, '\n')
+		i := bytes.IndexByte(w.buf[off:], '\n')
 		if i < 0 {
-			return len(p), nil
+			break
 		}
-		if line := strings.TrimSpace(s[:i]); line != "" {
-			w.d.State.AppendLog("etcdguard: " + line)
+		if line := bytes.TrimSpace(w.buf[off : off+i]); len(line) > 0 {
+			w.d.State.AppendLog("etcdguard: " + string(line))
 		}
-		w.buf.Reset()
-		w.buf.WriteString(s[i+1:])
+		off += i + 1
 	}
+	if off > 0 {
+		rem := copy(w.buf, w.buf[off:])
+		w.buf = w.buf[:rem]
+	}
+	return len(p), nil
 }
 
 // flush emits any trailing partial line — called after each sub-run
 // so a stream ending without '\n' still reaches the log.
 func (w *guardLogWriter) flush() {
-	if line := strings.TrimSpace(w.buf.String()); line != "" {
-		w.d.State.AppendLog("etcdguard: " + line)
+	if line := bytes.TrimSpace(w.buf); len(line) > 0 {
+		w.d.State.AppendLog("etcdguard: " + string(line))
 	}
-	w.buf.Reset()
+	w.buf = w.buf[:0]
 }

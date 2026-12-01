@@ -11,11 +11,17 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const hostsBlockBegin = "# BEGIN node-watchdog-dns"
 const hostsBlockEnd = "# END node-watchdog-dns"
+
+var dnsHostsBlockSpec = fileconf.BlockSpec{
+	Begin: hostsBlockBegin,
+	End:   hostsBlockEnd,
+}
 
 // --- Check: dns-fallback (20-dns-fallback.sh) ---
 
@@ -66,46 +72,17 @@ func (n *NetHealth) renderHostsBlock(block string) (changed bool, err error) {
 			"error", rerr)
 		return false, rerr
 	}
-	cur := string(data)
-	var kept []string
-	var tail []string // lines inside an unterminated managed block
-	inBlock := false
-	hadBlock := false
-	for line := range strings.SplitSeq(cur, "\n") {
-		switch strings.TrimSpace(line) {
-		case hostsBlockBegin:
-			inBlock, hadBlock = true, true
-			continue
-		case hostsBlockEnd:
-			inBlock = false
-			continue
-		}
-		if inBlock {
-			tail = append(tail, line)
-			continue
-		}
-		kept = append(kept, line)
-	}
-	if inBlock {
-		// BEGIN without END (truncated/corrupted file): the block
-		// ran to EOF. Don't silently eat its lines — they may be
-		// real host entries stranded inside a stray marker — keep
-		// them as ordinary content before the (re-)written block
-		// and warn so the corruption is visible.
-		//
-		// The exception: lines pinning a MANAGED DNSFallback name.
-		// Those are stale output of an earlier managed block, not
-		// foreign entries, and re-emitting them ABOVE the new block
-		// would let a dead pin shadow the fresh one (first match
-		// wins in /etc/hosts). They are regenerable — the block
-		// carries the live pins — so they drop; genuinely foreign
-		// entries still keep their rescue.
+	next, changed := fileconf.RenderTailHostsBlock(string(data), dnsHostsBlockSpec, block, func(tail []string) []string {
+		// BEGIN without END (truncated/corrupted file): rescue foreign
+		// entries before the (re-)written block, dropping stale pins for
+		// managed DNSFallback names so they cannot shadow fresh pins.
 		managed := map[string]bool{}
 		if n.cfg.Watchdog != nil {
 			for _, e := range n.cfg.Watchdog.DNSFallback {
 				managed[e.Name] = true
 			}
 		}
+		var kept []string
 		dropped := 0
 		for _, line := range tail {
 			if managedPinLine(line, managed) {
@@ -119,16 +96,9 @@ func (n *NetHealth) renderHostsBlock(block string) (changed bool, err error) {
 			"tail outside the managed block",
 			"path", n.cfg.HostsFile,
 			"stalePinsDropped", dropped)
-	}
-	body := strings.TrimRight(strings.Join(kept, "\n"), "\n")
-	next := body + "\n"
-	if block != "" {
-		next = body + "\n" + hostsBlockBegin + "\n" + block + hostsBlockEnd + "\n"
-	}
-	if !hadBlock && block == "" {
-		return false, nil
-	}
-	if next == cur {
+		return kept
+	})
+	if !changed {
 		return false, nil
 	}
 	if werr := fsx.WriteFileAtomic(n.cfg.HostsFile, next); werr != nil {

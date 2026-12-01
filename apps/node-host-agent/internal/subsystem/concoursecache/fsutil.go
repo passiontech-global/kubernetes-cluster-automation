@@ -200,6 +200,14 @@ func diskUsageByTopDir(ctx context.Context, rootPath string) (total uint64, perD
 }
 
 func diskUsageByTopDirRoot(ctx context.Context, root *os.Root) (total uint64, perDir map[string]uint64) {
+	total, perDir, _ = diskUsageAndTopDirsRoot(ctx, root)
+	return total, perDir
+}
+
+// diskUsageAndTopDirsRoot computes total + per-top-dir allocated bytes
+// and collects non-symlink depth-1 directories sorted oldest-first in a
+// single tree walk.
+func diskUsageAndTopDirsRoot(ctx context.Context, root *os.Root) (total uint64, perDir map[string]uint64, topDirs []cacheFile) {
 	perDir = map[string]uint64{}
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -222,12 +230,63 @@ func diskUsageByTopDirRoot(ctx context.Context, root *os.Root) (total uint64, pe
 			top := rel
 			if i := strings.IndexByte(top, '/'); i >= 0 {
 				top = top[:i]
+			} else if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+				topDirs = append(topDirs, cacheFile{
+					path:    rel,
+					modTime: info.ModTime(),
+				})
 			}
 			perDir[top] += sz
 		}
 		return nil
 	})
-	return total, perDir
+	sortCacheFilesByAge(topDirs)
+	return total, perDir, topDirs
+}
+
+// diskUsageAndFilesRoot walks root once to return total allocated
+// blocks (same semantics as diskUsageRoot), all regular files (unsorted
+// — callers sort via sortCacheFilesByAge only when trimming), and all
+// non-symlink subdirectory paths in pre-order (for deepest-first empty
+// directory collapse).
+func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, files []cacheFile, dirs []string) {
+	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			logger().Debug("du: unreadable entry skipped",
+				"path", rel, "error", err)
+			return nil // unreadable entries are skipped, never fatal
+		}
+		info, err := d.Info()
+		if err != nil {
+			logger().Debug("du: unreadable entry skipped",
+				"path", rel, "error", err)
+			return nil // unreadable entries are skipped, never fatal
+		}
+		sz := entryBlocks(info)
+		total += sz
+		if rel != "." && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			dirs = append(dirs, rel)
+			return nil
+		}
+		if !d.IsDir() && d.Type().IsRegular() {
+			files = append(files, cacheFile{
+				path:    rel,
+				size:    int64(sz),
+				modTime: info.ModTime(),
+			})
+		}
+		return nil
+	})
+	return total, files, dirs
+}
+
+func sortCacheFilesByAge(items []cacheFile) {
+	slices.SortFunc(items, func(a, b cacheFile) int {
+		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
+	})
 }
 
 // filesByAge lists every regular file under root sorted oldest-first —
@@ -268,9 +327,7 @@ func filesByAgeRoot(ctx context.Context, root *os.Root) []cacheFile {
 		}
 		return nil
 	})
-	slices.SortFunc(out, func(a, b cacheFile) int {
-		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
-	})
+	sortCacheFilesByAge(out)
 	return out
 }
 
@@ -300,9 +357,7 @@ func topLevelDirsByAgeRoot(root *os.Root) []cacheFile {
 			}
 		}
 	}
-	slices.SortFunc(out, func(a, b cacheFile) int {
-		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
-	})
+	sortCacheFilesByAge(out)
 	return out
 }
 

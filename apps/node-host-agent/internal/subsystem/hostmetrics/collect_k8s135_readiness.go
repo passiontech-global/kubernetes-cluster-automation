@@ -142,31 +142,17 @@ func (c *Collector) checkCgroupV2Readiness() bool {
 	if statfsOK && st.Type == unix.CGROUP_SUPER_MAGIC {
 		return true
 	}
-	var sawV1, sawV2 bool
 	if c.cfg.MountinfoFile != "" {
 		if data, err := os.ReadFile(c.cfg.MountinfoFile); err == nil {
-			sawV1, sawV2 = parseMountinfoCgroupState(data, c.cfg.CgroupRoot)
+			return parseMountinfoHasCgroupV1(data, c.cfg.CgroupRoot)
 		}
-	}
-	if sawV1 {
-		return true
-	}
-	if statfsOK && st.Type == unix.CGROUP2_SUPER_MAGIC {
-		return false
-	}
-	if sawV2 {
-		return false
-	}
-	if _, err := os.Stat(filepath.Join(c.cfg.CgroupRoot, "cgroup.controllers")); err == nil {
-		return false
 	}
 	return false
 }
 
-// parseMountinfoCgroupState scans /proc/1/mountinfo rows for cgroup v1
-// ("cgroup") and cgroup v2 ("cgroup2") mounts at or beneath
-// /sys/fs/cgroup or cgroupRoot.
-func parseMountinfoCgroupState(data []byte, cgroupRoot string) (sawV1, sawV2 bool) {
+// parseMountinfoHasCgroupV1 scans /proc/1/mountinfo rows for any
+// cgroup v1 ("cgroup") mount at or beneath /sys/fs/cgroup or cgroupRoot.
+func parseMountinfoHasCgroupV1(data []byte, cgroupRoot string) bool {
 	cgRoot := ""
 	if cgroupRoot != "" {
 		cleaned := filepath.Clean(cgroupRoot)
@@ -190,21 +176,14 @@ func parseMountinfoCgroupState(data []byte, cgroupRoot string) (sawV1, sawV2 boo
 			continue
 		}
 		mp := filepath.Clean(procfs.UnescapeMountPath(f[4]))
-		fstype := f[sep+1]
 		isCgroupMount := mp == "/sys/fs/cgroup" ||
 			strings.HasPrefix(mp, "/sys/fs/cgroup/") ||
 			(cgRoot != "" && (mp == cgRoot || strings.HasPrefix(mp, cgRoot+"/")))
-		if !isCgroupMount {
-			continue
-		}
-		switch fstype {
-		case "cgroup":
-			sawV1 = true
-		case "cgroup2":
-			sawV2 = true
+		if isCgroupMount && f[sep+1] == "cgroup" {
+			return true
 		}
 	}
-	return sawV1, sawV2
+	return false
 }
 
 func (c *Collector) auditKubeletConfig(add func(reason, key string)) {
