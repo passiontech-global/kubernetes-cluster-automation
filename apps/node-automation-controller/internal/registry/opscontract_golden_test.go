@@ -196,6 +196,14 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"flux-image-automation-guard", "health"},
 	{"distributed-csi-lock-guard", "health"},
 	{"datastore-wedge-guard", "health"},
+	// Wave 10 standalone checks — appended at end.
+	{"apf-quarantine-breaker", "health"},
+	{"k8s-version-skew-api-guard", "health"},
+	{"native-sidecar-health-guard", "health"},
+	{"workload-graceful-shutdown-auditor", "health"},
+	{"kube-proxy-sync-guard", "health"},
+	{"etcd-cluster-health-guard", "health"},
+	{"mounted-secret-reload-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -492,6 +500,23 @@ var goldenMetricFamilies = []string{
 	"node_automation_eso_store_ratelimited",
 	"node_automation_externalsecret_short_refresh_interval",
 	"node_automation_cpu_thermal_tainted",
+	// Wave 10 standalone + extension check metrics.
+	"node_automation_apf_quarantine_storm",
+	"node_automation_apf_quarantine_active",
+	"node_automation_etcd_cluster_issue",
+	"node_automation_k8s_version_skew",
+	"node_automation_helm_removed_api",
+	"node_automation_mounted_secret_drift",
+	"node_automation_native_sidecar_unhealthy",
+	"node_automation_workload_graceful_shutdown_hazard",
+	"node_automation_kube_proxy_sync_degraded",
+	"node_automation_kube_proxy_nft_comment_risk",
+	"node_automation_preemption_loop_active",
+	"node_automation_postgres_xid_pressure",
+	"node_automation_postgres_idle_in_tx_long",
+	"node_automation_karpenter_nodepool_limit_saturated",
+	"node_automation_karpenter_consolidation_thrash",
+	"node_automation_ceph_cluster_degraded",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

@@ -57,9 +57,10 @@ func TestSetupFeatureFlagVariants(t *testing.T) {
 	}
 }
 
-func TestSetupRunTimeoutCovers114CheckWorstCase(t *testing.T) {
+func TestSetupRunTimeoutCovers121CheckWorstCase(t *testing.T) {
 	t.Setenv("CLUSTER_HEALTH_PROBES_INTERVAL", "")
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
+	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
 	m := testutil.NewStubManager()
 	if err := Setup(shared.Deps{
 		Name:      "cluster-health-probes",
@@ -72,8 +73,8 @@ func TestSetupRunTimeoutCovers114CheckWorstCase(t *testing.T) {
 	}
 	testutil.ExpectPeriodic(t, m, "cluster-health-probes", 5*time.Minute)
 	p := m.Added[0].(*shared.Periodic)
-	if p.RunTimeout != 39*time.Minute {
-		t.Fatalf("114-check RunTimeout = %v, want 39m (19 waves * 2m + 1m)", p.RunTimeout)
+	if p.RunTimeout != 33*time.Minute {
+		t.Fatalf("121-check RunTimeout = %v, want 33m (16 waves * 2m + 1m)", p.RunTimeout)
 	}
 
 	mEmpty := testutil.NewStubManager()
@@ -88,5 +89,30 @@ func TestSetupRunTimeoutCovers114CheckWorstCase(t *testing.T) {
 	pEmpty := mEmpty.Added[0].(*shared.Periodic)
 	if pEmpty.RunTimeout < 2*5*time.Minute {
 		t.Fatalf("empty-roster RunTimeout = %v, want >= 10m (2*interval)", pEmpty.RunTimeout)
+	}
+}
+
+func TestHealthCheckParallelismFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  string
+		want int
+	}{
+		{"unset defaults to 8", "", 8},
+		{"negative clamps to 1", "-5", 1},
+		{"zero clamps to 1", "0", 1},
+		{"min 1", "1", 1},
+		{"mid 12", "12", 12},
+		{"max 16", "16", 16},
+		{"above max clamps to 16", "32", 16},
+		{"invalid falls back to 8", "not-an-int", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HEALTH_CHECK_PARALLELISM", tc.val)
+			cfg := setupConfigFromEnv()
+			if cfg.parallelism != tc.want {
+				t.Fatalf("parallelism = %d, want %d", cfg.parallelism, tc.want)
+			}
+		})
 	}
 }

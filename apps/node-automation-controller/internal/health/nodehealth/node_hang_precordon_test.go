@@ -1292,3 +1292,103 @@ func TestCheckNodeHangNetworkMountHungRatioCapAndL1Yield(t *testing.T) {
 		t.Fatal("w-nfs-c must be held back by 35% max cordoned ratio cap")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// thin-pool-precordon — StorageThinPoolPressure rides a 5m fuse
+// ---------------------------------------------------------------------------
+
+func TestNodeHangThinPoolNotInHangSet(t *testing.T) {
+	condThinPool := corev1.NodeConditionType(nodecond.StorageThinPoolPressure)
+	for _, c := range nodeHangConds {
+		if c == condThinPool {
+			t.Fatal("StorageThinPoolPressure leaked into the 2m hang fuse set")
+		}
+	}
+	found := false
+	for _, c := range nodeThinPoolConds {
+		if c == condThinPool {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("StorageThinPoolPressure missing from nodeThinPoolConds")
+	}
+}
+
+func TestCheckNodeHangThinPoolCordonAndAutoUncordon(t *testing.T) {
+	testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-tp")
+	testutil.CleanupMetric(t, nodeHangUncordonsTotal, "w-tp")
+
+	condThinPool := corev1.NodeConditionType(nodecond.StorageThinPoolPressure)
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w-tp", condThinPool, 6*time.Minute, false),
+		probetest.ReadyWorkerNode("w-tp-fresh", condThinPool, 3*time.Minute, false),
+		probetest.ReadyWorkerNode("w-ok", "", 0, false),
+	)
+	p := testProberDyn(cs, probetest.OpDyn())
+
+	// >=5m cordons + stamps; <5m does not cordon.
+	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		t.Fatal("sustained StorageThinPoolPressure did not fail the check")
+	}
+	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp", metav1.GetOptions{})
+	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
+		t.Fatalf("sustained StorageThinPoolPressure not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
+	}
+	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-fresh", metav1.GetOptions{})
+	if fresh.Spec.Unschedulable {
+		t.Fatal("StorageThinPoolPressure cordoned inside the 5m fuse window")
+	}
+
+	// Clearing StorageThinPoolPressure to False auto-uncordons w-tp and removes the stamp.
+	for i := range old.Status.Conditions {
+		if old.Status.Conditions[i].Type == condThinPool {
+			old.Status.Conditions[i].Status = corev1.ConditionFalse
+			old.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now())
+			old.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
+		}
+	}
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, old, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		t.Fatalf("cleared StorageThinPoolPressure must pass: %+v", res)
+	}
+	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp", metav1.GetOptions{})
+	if got.Spec.Unschedulable {
+		t.Fatal("node stayed cordoned after StorageThinPoolPressure cleared")
+	}
+	if _, ok := got.Annotations[nodeHangPreCordonAnno]; ok {
+		t.Fatal("pre-cordon stamp not removed on auto-uncordon")
+	}
+}
+
+func TestCheckNodeHangThinPoolStaleHeartbeatAndHolds(t *testing.T) {
+	condThinPool := corev1.NodeConditionType(nodecond.StorageThinPoolPressure)
+	zombie := probetest.ReadyWorkerNode("w-tp-zombie", condThinPool, 20*time.Minute, false)
+	zombie.Status.Conditions[1].LastHeartbeatTime =
+		metav1.NewTime(time.Now().Add(-nodeHangCondHeartbeatMaxAge - time.Minute))
+
+	held := precordonedWorkerNode("w-tp-held", true)
+	held.Status.Conditions = append(held.Status.Conditions, corev1.NodeCondition{
+		Type:               condThinPool,
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-30 * time.Second)),
+		LastHeartbeatTime:  metav1.NewTime(time.Now()),
+	})
+
+	cs := fake.NewSimpleClientset(zombie, held, probetest.ReadyWorkerNode("w-ok", "", 0, false))
+	p := testProberDyn(cs, probetest.OpDyn())
+	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		t.Fatalf("stale-heartbeat + fresh held StorageThinPoolPressure must pass: %+v", res)
+	}
+	gotZ, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-zombie", metav1.GetOptions{})
+	if gotZ.Spec.Unschedulable {
+		t.Fatal("zombie StorageThinPoolPressure cordoned the node")
+	}
+	gotH, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-held", metav1.GetOptions{})
+	if !gotH.Spec.Unschedulable {
+		t.Fatal("uncordoned while StorageThinPoolPressure is still True")
+	}
+}

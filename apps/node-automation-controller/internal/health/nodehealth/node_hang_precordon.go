@@ -136,6 +136,12 @@ const (
 	// D-state ContainerCreating and needs pre-cordon + auto-uncordon.
 	nodeNetworkMountHungCordonAge = 5 * time.Minute
 
+	// thin-pool-precordon — StorageThinPoolPressure gets a 5-minute
+	// fuse: LVM thin-pool or ZFS capacity exhaustion stalls all
+	// container/LocalPV I/O, so the node is pre-cordoned after 5m of
+	// sustained pressure before workloads wedge on ENOSPC.
+	nodeThinPoolCordonAge = 5 * time.Minute
+
 	// node-overloaded-precordon — sustained NodeOverloaded gets a 15-minute
 	// fuse: transient CPU/IO/memory spikes clear on their own, whereas a
 	// worker overloaded for >=15m needs pre-cordon (and guarded stateless
@@ -198,6 +204,10 @@ var nodeDiskPreFailConds = kube.CondTypes(nodecond.DiskPreFailPreCordonNames)
 // nodeNetworkMountHungConds is the hung network filesystem latch on
 // its own 5-minute fuse (nodecond.NetworkMountHungPreCordonNames).
 var nodeNetworkMountHungConds = kube.CondTypes(nodecond.NetworkMountHungPreCordonNames)
+
+// nodeThinPoolConds is the storage thin-pool / ZFS pool exhaustion
+// latch on its own 5-minute fuse (nodecond.ThinPoolPreCordonNames).
+var nodeThinPoolConds = kube.CondTypes(nodecond.ThinPoolPreCordonNames)
 
 // nodeOverloadedConds is the sustained PSI load latch on its own
 // 15-minute fuse (nodecond.NodeOverloadedPreCordonNames).
@@ -305,6 +315,16 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 			}
 		}
 	}
+	for _, t := range nodeThinPoolConds {
+		if c := fused(t, nodeThinPoolCordonAge); c != nil {
+			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
+				return string(t), stale
+			}
+			if stale == "" {
+				stale = string(t)
+			}
+		}
+	}
 	if !ignoreNodeOverloaded {
 		for _, t := range nodeOverloadedConds {
 			if c := fused(t, nodeOverloadedCordonAge); c != nil {
@@ -351,6 +371,12 @@ func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloa
 		}
 	}
 	for _, t := range nodeNetworkMountHungConds {
+		if c := kube.NodeCondition(n, t); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	for _, t := range nodeThinPoolConds {
 		if c := kube.NodeCondition(n, t); c != nil &&
 			c.Status == corev1.ConditionTrue {
 			return true

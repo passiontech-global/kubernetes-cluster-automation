@@ -142,6 +142,10 @@ type clusterHealthProber struct {
 	// the collected CheckRegs in the order SetupModules collected
 	// them (registry order — the historical sweep order).
 	checks []checkEntry
+
+	// parallelism bounds the sweep's worker pool (resolved from
+	// HEALTH_CHECK_PARALLELISM, clamped to [1, 16], default 8).
+	parallelism int
 }
 
 // newClusterHealthProber wires the sweep runner from the module's
@@ -165,9 +169,10 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 	// keeps the CS/Dyn fallback the test Deps shape relies on.
 	deps.Meta = d.Meta
 	p := &clusterHealthProber{
-		Deps:     deps,
-		boot:     deps.Now(),
-		lastPass: map[string]time.Time{},
+		Deps:        deps,
+		boot:        deps.Now(),
+		lastPass:    map[string]time.Time{},
+		parallelism: defaultCheckParallelism,
 	}
 	p.appendCheckRegs(d.CheckRegs)
 	return p, nil
@@ -190,10 +195,12 @@ func Setup(d shared.Deps) error {
 		if err != nil {
 			return err
 		}
-		waves := max(1, (len(p.checks)+checkParallelism-1)/checkParallelism)
+		p.parallelism = cfg.parallelism
+		waves := max(1, (len(p.checks)+p.parallelism-1)/p.parallelism)
 		runTimeout := max(2*cfg.interval, time.Duration(waves)*p.Cfg.Timeouts.PerCheck+time.Minute)
 		logf.Log.WithName(d.Name).Info("registered",
 			"checks", len(p.checks),
+			"parallelism", p.parallelism,
 			"interval", cfg.interval, "runTimeout", runTimeout,
 			"perCheckTimeout", p.Cfg.Timeouts.PerCheck,
 			"checkTimeout", p.Cfg.Timeouts.Check, "httpURL", p.Cfg.HTTPContent.URL,
@@ -205,10 +212,12 @@ func Setup(d shared.Deps) error {
 }
 
 // setupConfig couples the resolved per-check knobs with the sweep
-// interval so SetupWithConfig can hand both to register as one value.
+// interval and worker-pool parallelism so SetupWithConfig can hand them
+// to register as one value.
 type setupConfig struct {
-	probes   probefw.Config
-	interval time.Duration
+	probes      probefw.Config
+	interval    time.Duration
+	parallelism int
 }
 
 // setupConfigFromEnv resolves every module knob. SetupWithConfig runs
@@ -220,21 +229,30 @@ func setupConfigFromEnv() setupConfig {
 		// envx.GetenvDuration rejects <1s (the retired helper accepted
 		// any d > 0) — a sub-second sweep interval was already a
 		// hot-loop bug, never a sane setting.
-		interval: envx.GetenvDuration("CLUSTER_HEALTH_PROBES_INTERVAL", 5*time.Minute),
+		interval:    envx.GetenvDuration("CLUSTER_HEALTH_PROBES_INTERVAL", 5*time.Minute),
+		parallelism: clampCheckParallelism(envx.GetenvInt("HEALTH_CHECK_PARALLELISM", defaultCheckParallelism)),
 	}
 }
 
-// checkParallelism bounds the sweep's worker pool — the B9
-// head-of-line fix: 53 serial checks meant 3-4 slow Prometheus or
+// defaultCheckParallelism bounds the sweep's worker pool — the B9
+// head-of-line fix: serial checks meant 3-4 slow Prometheus or
 // cross-DC checks at the head of the roster delayed every
-// fast-breaker check behind them by 6-10 minutes. Six concurrent
+// fast-breaker check behind them by 6-10 minutes. Concurrent
 // checks keep one hung census from stretching the cycle while the
 // per-check PerCheck deadline still bounds each member's share.
 // Every shared mutable the pool touches is guarded: Deps.Heals is a
 // locked CooldownSet, the maintenance verdict memoizes under its own
 // mutex, and the sweep snapshot's memos lock per kind — the pool only
 // removes the roster's serialization.
-const checkParallelism = 6
+const (
+	defaultCheckParallelism = 8
+	minCheckParallelism     = 1
+	maxCheckParallelism     = 16
+)
+
+func clampCheckParallelism(v int) int {
+	return min(max(v, minCheckParallelism), maxCheckParallelism)
+}
 
 // checkOutcome is one finished check's result, slotted by roster
 // index. Workers write only their own slot; the report loop replays
@@ -287,7 +305,11 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	}
 	close(jobs)
 	var wg sync.WaitGroup
-	workers := min(checkParallelism, len(p.checks))
+	parallelism := p.parallelism
+	if parallelism <= 0 {
+		parallelism = defaultCheckParallelism
+	}
+	workers := min(parallelism, len(p.checks))
 	wg.Add(workers)
 	for range workers {
 		go func() {

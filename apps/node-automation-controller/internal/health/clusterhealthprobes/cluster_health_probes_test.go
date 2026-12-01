@@ -82,7 +82,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 114-check roster in sweep order, which is what
+// the full 121-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -214,6 +214,14 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: gitops.CheckNameFluxImageAutomationGuard, New: gitops.NewFluxImageAutomationGuard},
 		{Name: pvc.CheckNameDistributedCSILockGuard, New: pvc.NewDistributedCSILockGuard},
 		{Name: datastore.CheckNameDatastoreWedgeGuard, New: datastore.NewDatastoreWedgeGuard},
+		// Wave 10 standalone checks — appended at end of healthRows.
+		{Name: apiserver.CheckNameAPFQuarantineBreaker, New: apiserver.NewAPFQuarantineBreakerCheck},
+		{Name: resources.CheckNameK8sVersionSkewAPIGuard, New: resources.NewK8sVersionSkewAPIGuardCheck},
+		{Name: rollout.CheckNameNativeSidecarHealthGuard, New: rollout.NewNativeSidecarHealthGuardCheck},
+		{Name: rollout.CheckNameWorkloadGracefulShutdownAuditor, New: rollout.NewWorkloadGracefulShutdownAuditorCheck},
+		{Name: nethealth.CheckNameKubeProxySyncGuard, New: nethealth.NewKubeProxySyncGuardCheck},
+		{Name: apiserver.CheckNameEtcdClusterHealthGuard, New: apiserver.NewEtcdClusterHealthGuardCheck},
+		{Name: resources.CheckNameMountedSecretReloadGuard, New: resources.NewMountedSecretReloadGuardCheck},
 	}
 }
 
@@ -384,8 +392,11 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// Wave 9: liveness-probe-cascade-guard, externaldns-health-guard, and
 	// distributed-csi-lock-guard reach AllPods on empty fakes (+1 each), while
 	// the other 6 Wave 9 checks skip/return cleanly (+0) -> fifty-six total.
-	if got := errCount() - before; got != 56 {
-		t.Fatalf("run errors delta = %v, want 56", got)
+	// Wave 10: native-sidecar-health-guard and mounted-secret-reload-guard
+	// reach AllPods on empty fakes (+1 each), while the other 5 Wave 10
+	// checks skip/return cleanly (+0) -> fifty-eight total.
+	if got := errCount() - before; got != 58 {
+		t.Fatalf("run errors delta = %v, want 58", got)
 	}
 }
 
@@ -559,18 +570,18 @@ func (c *parallelProbeCheck) Run(ctx context.Context) probefw.Result {
 	}
 	now := c.started.Add(1)
 	deadline := time.Now().Add(3 * time.Second)
-	for now < checkParallelism && time.Now().Before(deadline) {
+	for now < defaultCheckParallelism && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 		now = c.started.Load()
 	}
-	if now < checkParallelism {
+	if now < defaultCheckParallelism {
 		c.serial = true // sweep is not running the pool concurrently
 	}
 	return c.verdict()
 }
 
 // TestRunBoundedParallelism pins the B9 worker-pool contract: a full
-// wave of checkParallelism checks runs CONCURRENTLY (each observes
+// wave of defaultCheckParallelism checks runs CONCURRENTLY (each observes
 // every sibling mid-Run — the serial loop could never do that), every
 // verdict is reported exactly once under its own series, a FAIL
 // without Infra stays metric-only (no run error), and lastPass
@@ -578,9 +589,9 @@ func (c *parallelProbeCheck) Run(ctx context.Context) probefw.Result {
 func TestRunBoundedParallelism(t *testing.T) {
 	p := testProber(fake.NewSimpleClientset())
 	started := &atomic.Int32{}
-	failing := checkParallelism - 1
-	checks := make([]checkEntry, checkParallelism)
-	names := make([]string, checkParallelism)
+	failing := defaultCheckParallelism - 1
+	checks := make([]checkEntry, defaultCheckParallelism)
+	names := make([]string, defaultCheckParallelism)
 	for i := range checks {
 		name := fmt.Sprintf("parallel-probe-%d", i)
 		names[i] = name
@@ -654,14 +665,14 @@ func TestRunStreamingCommitBeforePoolDrains(t *testing.T) {
 		}
 	}()
 
-	checks := make([]checkEntry, checkParallelism+2)
+	checks := make([]checkEntry, defaultCheckParallelism+2)
 	checks[0] = checkEntry{
 		name: "stream-prefix-0",
 		check: funcCheck{fn: func(context.Context) probefw.Result {
 			return probefw.Result{Pass: true}
 		}},
 	}
-	for i := 1; i <= checkParallelism; i++ {
+	for i := 1; i <= defaultCheckParallelism; i++ {
 		checks[i] = checkEntry{
 			name: fmt.Sprintf("stream-blocker-%d", i),
 			check: funcCheck{fn: func(ctx context.Context) probefw.Result {

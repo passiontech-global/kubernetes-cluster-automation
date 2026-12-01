@@ -198,6 +198,14 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"flux-image-automation-guard",
 		"distributed-csi-lock-guard",
 		"datastore-wedge-guard",
+		// Wave 10 standalone checks — appended at end of healthRows.
+		"apf-quarantine-breaker",
+		"k8s-version-skew-api-guard",
+		"native-sidecar-health-guard",
+		"workload-graceful-shutdown-auditor",
+		"kube-proxy-sync-guard",
+		"etcd-cluster-health-guard",
+		"mounted-secret-reload-guard",
 	}
 	var got []string
 	for _, m := range Modules {
