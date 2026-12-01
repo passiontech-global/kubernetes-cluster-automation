@@ -7,7 +7,7 @@
 # the go.mod `replace ../../libs/hostkit` target resolves inside the
 # context at /src/libs/hostkit. No go.work is copied, so the build
 # runs in plain module mode (the release path).
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 ENV GOWORK=off
 WORKDIR /src
 # Dep manifests first so `go mod download` is a cacheable layer that only
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -ldflags="-s -w -X main.version=${VERSION}" \
       -o /out/node-automation-controller ./cmd/manager
 
-FROM gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/node-automation-controller /node-automation-controller
 USER 65532:65532
 ENTRYPOINT ["/node-automation-controller"]

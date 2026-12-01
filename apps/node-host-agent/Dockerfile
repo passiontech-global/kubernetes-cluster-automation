@@ -10,7 +10,7 @@
 # go.mod `replace ../../libs/hostkit` target resolves inside the
 # context at /src/libs/hostkit. No go.work is copied, so the build
 # runs in plain module mode (the release path).
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 ENV GOWORK=off
 WORKDIR /src
 # Dep manifests first so `go mod download` is a cacheable layer that only
@@ -59,7 +59,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Host tools (systemctl, journalctl, nft, sshd, apt-get, haproxy, chronyc, ...)
 # are exec'd via `nsenter -m` → they resolve in the HOST mount ns and
 # intentionally do NOT ship here.
-FROM alpine:3.24
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 # apk repos prune old package builds, so pinning exact versions against
 # the floating alpine:3.24 tag would break the build whenever upstream
 # bumps a package.

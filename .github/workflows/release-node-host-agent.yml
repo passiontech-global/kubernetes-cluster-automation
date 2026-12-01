@@ -35,6 +35,7 @@ on:
       - ".github/workflows/release-app.yml"
       - ".github/workflows/release-node-host-agent.yml"
       - '!**/*.md'
+      - '!**/*_test.go'
   workflow_dispatch:
     inputs:
       version:

@@ -52,8 +52,10 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}-
+            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       # .moon/cache holds moon's task cache + the per-project
       # golangci-lint caches (content-addressed, safe to share across
@@ -63,7 +65,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
           restore-keys: moon-${{ runner.os }}-
 
       - name: Check go.work is in sync
@@ -128,8 +130,16 @@ jobs:
         run: ko build --bare --sbom=none --push=false ./cmd/...
 
       - name: Run govulncheck
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          changed=$(git diff --name-only FETCH_HEAD...HEAD)
+          if ! grep -Eq '(^|/)(go\.(mod|sum)|.*\.go)$|^mise\.toml$' <<< "$changed"; then
+            echo "No Go or dependency files changed; skipping govulncheck."
+            exit 0
+          fi
           for m in libs/hostkit libs/jinja apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
             echo "::group::govulncheck $m"
             (cd "$m" && govulncheck ./...)
@@ -172,15 +182,17 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
-          restore-keys: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}-
+            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       # Same cache scheme as the PR job above.
       - name: Cache moon workspace cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          key: moon-${{ runner.os }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/Dockerfile', '.dockerignore', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
           restore-keys: moon-${{ runner.os }}-
 
       - name: Check go.work is in sync

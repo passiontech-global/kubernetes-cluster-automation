@@ -29,6 +29,7 @@ on:
       - ".github/workflows/release-app.yml"
       - ".github/workflows/release-webhook-dispatcher.yml"
       - '!**/*.md'
+      - '!**/*_test.go'
   workflow_dispatch:
     inputs:
       version:
