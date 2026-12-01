@@ -635,7 +635,7 @@ func TestPyFormatStrict(t *testing.T) {
 		`{{ '%F' | format(3.5) }}`:       "3.500000",
 		`{{ '%.2s' | format('abcd') }}`:  "ab",
 		`{{ '%5.1s' | format('abcd') }}`: "    a",
-		`{{ '%c' | format('éx') }}`:      "é",
+		`{{ '%c' | format('é') }}`:       "é",
 		`{{ '%%' | format }}`:            "%",
 	}
 	for tpl, want := range cases {
@@ -654,6 +654,8 @@ func TestPyFormatStrict(t *testing.T) {
 		`{{ '%d %d' | format(1) }}`,   // too few args
 		`{{ '%d' | format(1, 2) }}`,   // too many args
 		`{{ '%5-2f' | format(1.5) }}`, // '-' mid-spec
+		`{{ '%c' | format('éx') }}`,   // >1 rune
+		`{{ '%c' | format('') }}`,     // 0 runes
 	} {
 		if out, err := Render(tpl, nil, nil); err == nil {
 			t.Fatalf("render %q = %q — want format error", tpl, out)

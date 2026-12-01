@@ -1,0 +1,212 @@
+// filters_codec.go — JSON/YAML/base64/hash/indent filters and
+// shared input/output size caps.
+package jinja
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strings"
+
+	yaml3 "go.yaml.in/yaml/v3"
+)
+
+// maxIndentWidth caps the |indent width — strings.Repeat with a
+// huge count allocates without bound (OOM). 10k spaces per line is
+// already far past any sane template.
+const maxIndentWidth = 10_000
+
+// parseMaxBytes caps |from_json AND |from_yaml input — decoding a
+// hostile multi-MB string through json.Unmarshal/yaml is an
+// unbounded CPU/memory sink.
+const parseMaxBytes = 4 << 20 // 4 MiB
+
+// outputSizeCap is the post-serialization byte ceiling shared by
+// the codec/format filters: a value that walked inside its step
+// budget can still marshal to an unbounded document (YAML quotes,
+// indentation and line breaks amplify every node). Kept as a tiny
+// helper so the cap branch is testable without building a 16 MiB
+// document under -race.
+func outputSizeCap(n int, filter string) error {
+	if n > maxStringBytes {
+		return fmt.Errorf("%s: output exceeds %d bytes", filter, maxStringBytes)
+	}
+	return nil
+}
+
+func filterToJSON(v any) (string, error) {
+	b, err := toJSON(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func filterFromJSON(v any) (any, error) {
+	raw := Stringify(v)
+	if len(raw) > parseMaxBytes {
+		return nil, fmt.Errorf("from_json: input exceeds %d bytes", parseMaxBytes)
+	}
+	return decodeJSON(raw)
+}
+
+func filterFromYAML(v any) (any, error) {
+	// Same input cap as |from_json — a hostile multi-MB YAML
+	// string is the same unbounded decode sink.
+	raw := Stringify(v)
+	if len(raw) > parseMaxBytes {
+		return nil, fmt.Errorf("from_yaml: input exceeds %d bytes", parseMaxBytes)
+	}
+	return DecodeYAML([]byte(raw))
+}
+
+func filterToYAML(v any) (string, error) {
+	node, err := toYAMLNode(v)
+	if err != nil {
+		return "", err
+	}
+	lw := yamlLimitWriter{max: maxStringBytes}
+	enc := yaml3.NewEncoder(&lw)
+	err = enc.Encode(node)
+	if err == nil {
+		err = enc.Close()
+	}
+	if lw.overflow {
+		return "", fmt.Errorf("to_yaml: output exceeds %d bytes", maxStringBytes)
+	}
+	if err != nil {
+		return "", err
+	}
+	// Marshal can amplify a wide-but-in-budget value well past
+	// the string cap (quotes, indentation, line breaks). Fail
+	// instead of returning an unbounded document — the same
+	// contract |join / |regex_replace / ~ already honor.
+	if err := outputSizeCap(lw.b.Len(), "to_yaml"); err != nil {
+		return "", err
+	}
+	return lw.b.String(), nil
+}
+
+func filterB64Decode(v any) (string, error) {
+	raw := strings.TrimSpace(Stringify(v))
+	maxEnc := base64.StdEncoding.EncodedLen(maxStringBytes)
+	if len(raw) > maxEnc*2 || (len(raw) > maxEnc && !strings.ContainsAny(raw, "\r\n")) {
+		return "", fmt.Errorf("b64decode: output exceeds %d bytes", maxStringBytes)
+	}
+	b, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	if err := outputSizeCap(len(b), "b64decode"); err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func filterB64Encode(v any) (string, error) {
+	s := Stringify(v)
+	if len(s) > maxStringBytes {
+		return "", fmt.Errorf("b64encode: output exceeds %d bytes", maxStringBytes)
+	}
+	encLen := base64.StdEncoding.EncodedLen(len(s))
+	if err := outputSizeCap(encLen, "b64encode"); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	sb.Grow(encLen)
+	var inBuf [49152]byte // multiple of 3 -> no mid-stream padding
+	var outBuf [65536]byte
+	for off := 0; off < len(s); {
+		n := copy(inBuf[:], s[off:])
+		m := base64.StdEncoding.EncodedLen(n)
+		base64.StdEncoding.Encode(outBuf[:m], inBuf[:n])
+		sb.Write(outBuf[:m])
+		off += n
+	}
+	return sb.String(), nil
+}
+
+func filterHash(v any) string {
+	h := sha256.Sum256([]byte(Stringify(v)))
+	return hex.EncodeToString(h[:])
+}
+
+func filterIndent(v any, args []any, kw map[string]any) (string, error) {
+	n := int64(4)
+	if len(args) > 0 {
+		n, _ = ToInt(args[0])
+	}
+	// A negative width is no indentation at all (python's
+	// ' ' * -n is '') — and strings.Repeat PANICS on a negative
+	// count, so clamp instead of passing it through.
+	if n < 0 {
+		n = 0
+	}
+	// Same for a huge width: strings.Repeat would allocate
+	// width×lines bytes without bound (OOM) — cap it.
+	if n > maxIndentWidth {
+		n = maxIndentWidth
+	}
+	pad := strings.Repeat(" ", int(n))
+	// jinja2 (2.10+) leaves EMPTY lines unindented unless
+	// blank=true opts in; whitespace-only lines still count as
+	// content (python `line` truthiness). This port keeps the
+	// historical first-line indent the vendored templates are
+	// rendered with — jinja2's own default is first=False.
+	blank := Truthy(kw["blank"])
+	s := Stringify(v)
+	if len(s) > maxStringBytes {
+		return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+	}
+	// Output ≈ input + pad per indented line — a 16MiB input of
+	// short lines (or newlines) under a 10KB indent is GiB-scale.
+	// Count padded lines via strings.Count/scan BEFORE any split
+	// or builder allocation so a 16 MiB string of '\n' cannot
+	// allocate ~268 MiB before failing maxStringBytes.
+	padded := 1 // first line is always indented
+	if len(pad) > 0 {
+		if blank {
+			padded += strings.Count(s, "\n")
+		} else {
+			for i := 0; i < len(s); {
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					break
+				}
+				idx := i + nl
+				if idx+1 < len(s) && s[idx+1] != '\n' {
+					padded++
+				}
+				i = idx + 1
+			}
+		}
+		if padded > (maxStringBytes-len(s))/len(pad) {
+			return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
+		}
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + padded*len(pad))
+	sb.WriteString(pad)
+	first := true
+	for i := 0; ; {
+		nl := strings.IndexByte(s[i:], '\n')
+		if nl < 0 {
+			ln := s[i:]
+			if !first && (ln != "" || blank) {
+				sb.WriteString(pad)
+			}
+			sb.WriteString(ln)
+			break
+		}
+		ln := s[i : i+nl]
+		if !first && (ln != "" || blank) {
+			sb.WriteString(pad)
+		}
+		sb.WriteString(ln)
+		sb.WriteByte('\n')
+		first = false
+		i += nl + 1
+	}
+	return sb.String(), nil
+}

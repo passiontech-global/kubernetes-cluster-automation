@@ -10,9 +10,14 @@ import (
 // ---------------- tests ----------------
 
 func runTest(name string, v any, args []any) (bool, error) {
+	return runTestInScope(name, v, args, nil)
+}
+
+func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 	switch name {
 	case "defined":
-		return !IsNilOrUndef(v), nil
+		_, u := v.(Undefined)
+		return !u, nil
 	case "undefined":
 		_, u := v.(Undefined)
 		return u, nil
@@ -50,16 +55,15 @@ func runTest(name string, v any, args []any) (bool, error) {
 			return false, fmt.Errorf("search: input exceeds %d bytes", maxStringBytes)
 		}
 		return re.MatchString(s), nil
-	case "equalto", "eq":
+	case "equalto", "eq", "sameas":
 		if len(args) == 0 {
 			return false, nil
 		}
-		return deepEq(v, args[0]), nil
-	case "sameas":
-		if len(args) == 0 {
-			return false, nil
+		var ops *int
+		if s != nil {
+			ops = s.seqOps
 		}
-		return deepEq(v, args[0]), nil
+		return deepEqBudget(v, args[0], ops, name)
 	case "changed", "failed", "succeeded", "skipped":
 		return false, nil
 	case "in":

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -24,18 +25,24 @@ func binOp(op string, l, r any) (any, error) {
 		}
 		return ls + rs, nil
 	case "+":
-		// seq+seq concatenates across BOTH list representations:
-		// DecodeYAML yields []any while list literals and filters
-		// yield *List — `yaml_list + ['a']` used to fall through to
-		// the unsupported-operands error.
-		if ls, ok := seqElems(l); ok {
-			if rs, ok := seqElems(r); ok {
+		// seq+seq concatenates across *List, []any, and []string
+		// without boxing []string into an intermediate []any.
+		if ls, ok := l.([]string); ok {
+			if rs, ok := r.([]string); ok {
 				if len(ls)+len(rs) > maxSeqElems {
 					return nil, fmt.Errorf("+: concatenated sequence exceeds %d elements", maxSeqElems)
 				}
-				out := make([]any, 0, len(ls)+len(rs))
-				out = append(out, ls...)
-				out = append(out, rs...)
+				return slices.Concat(ls, rs), nil
+			}
+		}
+		if ln, ok := seqLen(l); ok {
+			if rn, ok := seqLen(r); ok {
+				if ln+rn > maxSeqElems {
+					return nil, fmt.Errorf("+: concatenated sequence exceeds %d elements", maxSeqElems)
+				}
+				out := make([]any, 0, ln+rn)
+				out = appendSeq(out, l)
+				out = appendSeq(out, r)
 				if _, isList := l.(*List); isList {
 					return &List{out}, nil
 				}

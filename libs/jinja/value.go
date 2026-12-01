@@ -289,24 +289,37 @@ func IsNilOrUndef(v any) bool {
 	return u
 }
 
-// seqElems unwraps either list representation the engine carries —
-// *List (literals, filters) and []any (DecodeYAML, Go callers) —
-// for the seq+seq concat in binOp.
-func seqElems(v any) ([]any, bool) {
+// seqLen reports whether v is a list-like sequence (*List, []any,
+// []string) and its length, without boxing []string to []any.
+func seqLen(v any) (int, bool) {
 	switch t := v.(type) {
 	case *List:
 		if t == nil {
-			return nil, true
+			return 0, true
 		}
-		return t.V, true
+		return len(t.V), true
 	case []any:
-		return t, true
+		return len(t), true
 	case []string:
-		out := make([]any, len(t))
-		for i, x := range t {
-			out[i] = x
-		}
-		return out, true
+		return len(t), true
 	}
-	return nil, false
+	return 0, false
+}
+
+// appendSeq appends every element of a sequence (*List, []any, []string)
+// onto dst without allocating an intermediate []any for []string.
+func appendSeq(dst []any, v any) []any {
+	switch t := v.(type) {
+	case *List:
+		if t != nil {
+			return append(dst, t.V...)
+		}
+	case []any:
+		return append(dst, t...)
+	case []string:
+		for _, x := range t {
+			dst = append(dst, x)
+		}
+	}
+	return dst
 }

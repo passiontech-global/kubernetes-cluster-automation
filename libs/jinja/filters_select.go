@@ -95,7 +95,7 @@ func selectAttrKey(v any, path string) any {
 	return cur
 }
 
-func filterSelectAttr(v any, args []any, keep bool) (any, error) {
+func filterSelectAttr(v any, args []any, keep bool, s *scope) (any, error) {
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		name := "rejectattr"
@@ -122,7 +122,7 @@ func filterSelectAttr(v any, args []any, keep bool) (any, error) {
 			ok = Truthy(val)
 		} else {
 			var err error
-			ok, err = runTest(testName, val, testArgs)
+			ok, err = runTestInScope(testName, val, testArgs, s)
 			if err != nil {
 				return nil, err
 			}
@@ -134,7 +134,7 @@ func filterSelectAttr(v any, args []any, keep bool) (any, error) {
 	return &List{out}, nil
 }
 
-func filterTest(v any, args []any, keep bool) (any, error) {
+func filterTest(v any, args []any, keep bool, s *scope) (any, error) {
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		name := "reject"
@@ -157,7 +157,7 @@ func filterTest(v any, args []any, keep bool) (any, error) {
 	}
 	testName := Stringify(args[0])
 	for _, it := range items {
-		ok, err := runTest(testName, it, args[1:])
+		ok, err := runTestInScope(testName, it, args[1:], s)
 		if err != nil {
 			return nil, err
 		}

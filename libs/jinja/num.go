@@ -82,6 +82,12 @@ func numMag(v any) (neg bool, mag uint64, ok bool) {
 	if u, isUint := asUint64(v); isUint {
 		return false, u, true
 	}
+	if b, isBool := v.(bool); isBool {
+		if b {
+			return false, 1, true
+		}
+		return false, 0, true
+	}
 	return false, 0, false
 }
 

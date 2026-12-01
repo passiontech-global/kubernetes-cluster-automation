@@ -67,6 +67,7 @@ func TestRunTestPredicates(t *testing.T) {
 		wantErr bool
 	}{
 		{"defined_val", "defined", "x", nil, true, false},
+		{"defined_none", "defined", nil, nil, true, false},
 		{"defined_undef", "defined", Undefined{}, nil, false, false},
 		{"undefined_true", "undefined", Undefined{}, nil, true, false},
 		{"undefined_false", "undefined", 1, nil, false, false},

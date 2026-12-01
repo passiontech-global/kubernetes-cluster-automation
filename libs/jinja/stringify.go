@@ -271,17 +271,13 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 		return writeJSONMap(t.Keys(), vals, b, depth, steps)
 	case *List:
 		if t == nil {
-			return writeJSONList(nil, b, depth, steps)
+			return writeJSONList([]any(nil), b, depth, steps)
 		}
 		return writeJSONList(t.V, b, depth, steps)
 	case []any:
 		return writeJSONList(t, b, depth, steps)
 	case []string:
-		items := make([]any, len(t))
-		for i, x := range t {
-			items[i] = x
-		}
-		return writeJSONList(items, b, depth, steps)
+		return writeJSONList(t, b, depth, steps)
 	case map[string]any:
 		// Plain Go maps carry no order — sort keys for deterministic
 		// output, same as encoding/json did.
@@ -383,7 +379,7 @@ func writeJSONMap[V any](keys []string, vals map[string]V, b *strings.Builder, d
 	return nil
 }
 
-func writeJSONList(items []any, b *strings.Builder, depth int, steps *int) error {
+func writeJSONList[T any](items []T, b *strings.Builder, depth int, steps *int) error {
 	b.WriteByte('[')
 	for i, x := range items {
 		if b.Len() > maxStringBytes {

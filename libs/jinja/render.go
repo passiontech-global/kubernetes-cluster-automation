@@ -249,7 +249,15 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// than the per-item bind+cond pass it replaces.
 	var kept []any
 	if len(n.conds) == 0 && len(n.names) == 1 {
-		kept = slices.Clone(items)
+		// Only clone *List/[]any whose backing slice is returned live
+		// by toIterBounded; *OMap/map/[]string/string already allocate
+		// a fresh slice.
+		switch v.(type) {
+		case *List, []any:
+			kept = slices.Clone(items)
+		default:
+			kept = items
+		}
 	} else {
 		for _, it := range items {
 			if err := burnLoopStep(steps); err != nil {

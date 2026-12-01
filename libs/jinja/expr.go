@@ -307,7 +307,7 @@ func (e testExpr) eval(s *scope) (any, error) {
 			}
 			args = append(args, x)
 		}
-		r, err := runTest(te.name, v, args)
+		r, err := runTestInScope(te.name, v, args, s)
 		if err != nil {
 			return nil, err
 		}

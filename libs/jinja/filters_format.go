@@ -56,18 +56,25 @@ func pyFormat(format string, args []any) (string, error) {
 		argi++
 		switch conv {
 		case 'd':
-			iv, ok := ToInt(a)
-			if !ok {
-				return "", fmt.Errorf("format: %%%sd arg %v is not a number", spec, a)
-			}
 			if !validFmtSpec(spec, false) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			if spec == "" {
-				var buf [24]byte
-				b.Write(strconv.AppendInt(buf[:0], iv, 10))
+			if u, ok := asUint64(a); ok {
+				if spec == "" {
+					var buf [24]byte
+					b.Write(strconv.AppendUint(buf[:0], u, 10))
+				} else {
+					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", u)
+				}
+			} else if iv, ok := ToInt(a); ok {
+				if spec == "" {
+					var buf [24]byte
+					b.Write(strconv.AppendInt(buf[:0], iv, 10))
+				} else {
+					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", iv)
+				}
 			} else {
-				fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", iv)
+				return "", fmt.Errorf("format: %%%sd arg %v is not a number", spec, a)
 			}
 		case 'x', 'X':
 			if !validFmtSpec(spec, true) {
@@ -125,13 +132,13 @@ func pyFormat(format string, args []any) (string, error) {
 					return "", fmt.Errorf("format: %%c arg %d out of Unicode range", iv)
 				}
 				b.WriteString(string(rune(iv)))
-			} else if sv := Stringify(a); sv != "" {
-				// First RUNE, not first byte — sv[:1] split a
-				// multi-byte UTF-8 character.
-				for _, r := range sv {
-					b.WriteRune(r)
-					break
+			} else {
+				sv := Stringify(a)
+				r, size := utf8.DecodeRuneInString(sv)
+				if sv == "" || size != len(sv) {
+					return "", fmt.Errorf("format: %%c arg %q must be an int or single-character string", sv)
 				}
+				b.WriteRune(r)
 			}
 		case 's', 'v', 'r':
 			// Same flags→width→.precision order as the numeric

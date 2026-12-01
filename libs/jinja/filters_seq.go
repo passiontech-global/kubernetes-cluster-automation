@@ -330,16 +330,9 @@ func chargeSeqElems(elems *int, n int, filter string) error {
 // failing cleanly once maxSeqCompareOps is exceeded.
 func containsDeepEqBudget(list []any, v any, ops *int, filter string) (bool, error) {
 	for _, e := range list {
-		if ops != nil && *ops >= maxSeqCompareOps {
-			return false, fmt.Errorf("%s: comparison budget exceeded (%d ops)", filter, maxSeqCompareOps)
-		}
-		callSteps := 0
-		eq := deepEqAt(v, e, 0, &callSteps)
-		if ops != nil {
-			*ops += 1 + callSteps
-			if *ops > maxSeqCompareOps {
-				return false, fmt.Errorf("%s: comparison budget exceeded (%d ops)", filter, maxSeqCompareOps)
-			}
+		eq, err := deepEqBudget(v, e, ops, filter)
+		if err != nil {
+			return false, err
 		}
 		if eq {
 			return true, nil

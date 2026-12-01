@@ -1,14 +1,12 @@
-// filters.go — applyFilter dispatch plus the scalar/string/codec
-// filter cases. Regex filters live in filters_regex.go, the
-// sequence/set family in filters_seq.go, |sort and its key machinery
-// in filters_sort.go, printf-style format in filters_format.go, and
-// the map/select/reject family in filters_select.go.
+// filters.go — applyFilter dispatch plus the scalar/string filter
+// cases. Codec/indent filters live in filters_codec.go, regex filters
+// in filters_regex.go / filters_regex_replace.go, the sequence/set
+// family in filters_seq.go, |sort and its key machinery in
+// filters_sort.go, printf-style format in filters_format.go, and the
+// map/select/reject family in filters_select.go.
 package jinja
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -16,8 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	yaml3 "go.yaml.in/yaml/v3"
 )
 
 // ---------------- filters ----------------
@@ -27,29 +23,6 @@ import (
 // runtime error (bad regex, bad JSON, divide by zero) surfaces
 // instead of being swallowed into an Undefined attribute read.
 var errUnknownFilter = errors.New("unsupported filter")
-
-// maxIndentWidth caps the |indent width — strings.Repeat with a
-// huge count allocates without bound (OOM). 10k spaces per line is
-// already far past any sane template.
-const maxIndentWidth = 10_000
-
-// parseMaxBytes caps |from_json AND |from_yaml input — decoding a
-// hostile multi-MB string through json.Unmarshal/yaml is an
-// unbounded CPU/memory sink.
-const parseMaxBytes = 4 << 20 // 4 MiB
-
-// outputSizeCap is the post-serialization byte ceiling shared by
-// the codec/format filters: a value that walked inside its step
-// budget can still marshal to an unbounded document (YAML quotes,
-// indentation and line breaks amplify every node). Kept as a tiny
-// helper so the cap branch is testable without building a 16 MiB
-// document under -race.
-func outputSizeCap(n int, filter string) error {
-	if n > maxStringBytes {
-		return fmt.Errorf("%s: output exceeds %d bytes", filter, maxStringBytes)
-	}
-	return nil
-}
 
 // hexish reports whether s looks like a hex number (0x/0X prefix,
 // after python's sign/whitespace conventions): strconv.ParseFloat
@@ -304,13 +277,13 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 	case "map":
 		return filterMap(v, args, kw, s)
 	case "selectattr":
-		return filterSelectAttr(v, args, true)
+		return filterSelectAttr(v, args, true, s)
 	case "rejectattr":
-		return filterSelectAttr(v, args, false)
+		return filterSelectAttr(v, args, false, s)
 	case "reject":
-		return filterTest(v, args, false)
+		return filterTest(v, args, false, s)
 	case "select":
-		return filterTest(v, args, true)
+		return filterTest(v, args, true, s)
 	case "bool":
 		return Truthy(v), nil
 	case "int":
@@ -445,88 +418,19 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		}
 		return nil, nil
 	case "to_json":
-		b, err := toJSON(v)
-		if err != nil {
-			return nil, err
-		}
-		return string(b), nil
+		return filterToJSON(v)
 	case "from_json":
-		raw := Stringify(v)
-		if len(raw) > parseMaxBytes {
-			return nil, fmt.Errorf("from_json: input exceeds %d bytes", parseMaxBytes)
-		}
-		return decodeJSON(raw)
+		return filterFromJSON(v)
 	case "from_yaml":
-		// Same input cap as |from_json — a hostile multi-MB YAML
-		// string is the same unbounded decode sink.
-		raw := Stringify(v)
-		if len(raw) > parseMaxBytes {
-			return nil, fmt.Errorf("from_yaml: input exceeds %d bytes", parseMaxBytes)
-		}
-		return DecodeYAML([]byte(raw))
+		return filterFromYAML(v)
 	case "to_yaml", "to_nice_yaml":
-		node, err := toYAMLNode(v)
-		if err != nil {
-			return nil, err
-		}
-		lw := yamlLimitWriter{max: maxStringBytes}
-		enc := yaml3.NewEncoder(&lw)
-		err = enc.Encode(node)
-		if err == nil {
-			err = enc.Close()
-		}
-		if lw.overflow {
-			return nil, fmt.Errorf("to_yaml: output exceeds %d bytes", maxStringBytes)
-		}
-		if err != nil {
-			return nil, err
-		}
-		// Marshal can amplify a wide-but-in-budget value well past
-		// the string cap (quotes, indentation, line breaks). Fail
-		// instead of returning an unbounded document — the same
-		// contract |join / |regex_replace / ~ already honor.
-		if err := outputSizeCap(lw.b.Len(), "to_yaml"); err != nil {
-			return nil, err
-		}
-		return lw.b.String(), nil
+		return filterToYAML(v)
 	case "b64decode":
-		raw := strings.TrimSpace(Stringify(v))
-		maxEnc := base64.StdEncoding.EncodedLen(maxStringBytes)
-		if len(raw) > maxEnc*2 || (len(raw) > maxEnc && !strings.ContainsAny(raw, "\r\n")) {
-			return nil, fmt.Errorf("b64decode: output exceeds %d bytes", maxStringBytes)
-		}
-		b, err := base64.StdEncoding.DecodeString(raw)
-		if err != nil {
-			return nil, err
-		}
-		if err := outputSizeCap(len(b), "b64decode"); err != nil {
-			return nil, err
-		}
-		return string(b), nil
+		return filterB64Decode(v)
 	case "b64encode":
-		s := Stringify(v)
-		if len(s) > maxStringBytes {
-			return nil, fmt.Errorf("b64encode: output exceeds %d bytes", maxStringBytes)
-		}
-		encLen := base64.StdEncoding.EncodedLen(len(s))
-		if err := outputSizeCap(encLen, "b64encode"); err != nil {
-			return nil, err
-		}
-		var sb strings.Builder
-		sb.Grow(encLen)
-		var inBuf [49152]byte // multiple of 3 -> no mid-stream padding
-		var outBuf [65536]byte
-		for off := 0; off < len(s); {
-			n := copy(inBuf[:], s[off:])
-			m := base64.StdEncoding.EncodedLen(n)
-			base64.StdEncoding.Encode(outBuf[:m], inBuf[:n])
-			sb.Write(outBuf[:m])
-			off += n
-		}
-		return sb.String(), nil
+		return filterB64Encode(v)
 	case "hash":
-		h := sha256.Sum256([]byte(Stringify(v)))
-		return hex.EncodeToString(h[:]), nil
+		return filterHash(v), nil
 	case "min":
 		return filterMinMax(v, "min", false)
 	case "max":
@@ -534,82 +438,7 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 	case "format":
 		return pyFormat(Stringify(v), args)
 	case "indent":
-		n := int64(4)
-		if len(args) > 0 {
-			n, _ = ToInt(args[0])
-		}
-		// A negative width is no indentation at all (python's
-		// ' ' * -n is '') — and strings.Repeat PANICS on a negative
-		// count, so clamp instead of passing it through.
-		if n < 0 {
-			n = 0
-		}
-		// Same for a huge width: strings.Repeat would allocate
-		// width×lines bytes without bound (OOM) — cap it.
-		if n > maxIndentWidth {
-			n = maxIndentWidth
-		}
-		pad := strings.Repeat(" ", int(n))
-		// jinja2 (2.10+) leaves EMPTY lines unindented unless
-		// blank=true opts in; whitespace-only lines still count as
-		// content (python `line` truthiness). This port keeps the
-		// historical first-line indent the vendored templates are
-		// rendered with — jinja2's own default is first=False.
-		blank := Truthy(kw["blank"])
-		s := Stringify(v)
-		if len(s) > maxStringBytes {
-			return nil, fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
-		}
-		// Output ≈ input + pad per indented line — a 16MiB input of
-		// short lines (or newlines) under a 10KB indent is GiB-scale.
-		// Count padded lines via strings.Count/scan BEFORE any split
-		// or builder allocation so a 16 MiB string of '\n' cannot
-		// allocate ~268 MiB before failing maxStringBytes.
-		padded := 1 // first line is always indented
-		if len(pad) > 0 {
-			if blank {
-				padded += strings.Count(s, "\n")
-			} else {
-				for i := 0; i < len(s); {
-					nl := strings.IndexByte(s[i:], '\n')
-					if nl < 0 {
-						break
-					}
-					idx := i + nl
-					if idx+1 < len(s) && s[idx+1] != '\n' {
-						padded++
-					}
-					i = idx + 1
-				}
-			}
-			if padded > (maxStringBytes-len(s))/len(pad) {
-				return nil, fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)
-			}
-		}
-		var sb strings.Builder
-		sb.Grow(len(s) + padded*len(pad))
-		sb.WriteString(pad)
-		first := true
-		for i := 0; ; {
-			nl := strings.IndexByte(s[i:], '\n')
-			if nl < 0 {
-				ln := s[i:]
-				if !first && (ln != "" || blank) {
-					sb.WriteString(pad)
-				}
-				sb.WriteString(ln)
-				break
-			}
-			ln := s[i : i+nl]
-			if !first && (ln != "" || blank) {
-				sb.WriteString(pad)
-			}
-			sb.WriteString(ln)
-			sb.WriteByte('\n')
-			first = false
-			i += nl + 1
-		}
-		return sb.String(), nil
+		return filterIndent(v, args, kw)
 	case "flatten":
 		var steps *int
 		if s != nil {
@@ -619,12 +448,9 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 	case "zip":
 		return filterZip(v, args)
 	case "equalto", "eq":
-		if len(args) == 0 {
-			return false, nil
-		}
-		return deepEq(v, args[0]), nil
+		return runTestInScope(name, v, args, s)
 	case "search":
-		return runTest("search", v, args)
+		return runTestInScope("search", v, args, s)
 	case "mandatory":
 		if IsNilOrUndef(v) {
 			return nil, errors.New("mandatory: value undefined")
