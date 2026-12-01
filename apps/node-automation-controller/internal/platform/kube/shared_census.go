@@ -206,6 +206,26 @@ func (c *SharedCensus) Pods(ctx context.Context, cs kubernetes.Interface) ([]cor
 	return c.pods.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
 }
 
+// ListPodsOrCensus visits cluster-wide Pods from census when non-nil,
+// or streams pages via ListEach(ctx, opts, Pods(cs, metav1.NamespaceAll),
+// visit) when census is nil. Callers passing FieldSelector/LabelSelector
+// in opts must still apply equivalent filtering inside visit because
+// SharedCensus caches unfiltered Pods.
+func ListPodsOrCensus(ctx context.Context, census *SharedCensus, cs kubernetes.Interface,
+	opts metav1.ListOptions, visit func([]corev1.Pod) error) error {
+	if census != nil {
+		items, err := census.Pods(ctx, cs)
+		if err != nil {
+			return err
+		}
+		return visit(items)
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = DefaultListPageSize
+	}
+	return ListEach(ctx, opts, Pods(cs, metav1.NamespaceAll), visit)
+}
+
 // Services returns a cached read-only cluster-wide Service slice (ResourceVersion="0").
 // Callers must NOT mutate the returned slice or its Service elements in place.
 func (c *SharedCensus) Services(ctx context.Context, cs kubernetes.Interface) ([]corev1.Service, error) {

@@ -556,3 +556,117 @@ func TestEndpointGuardDryRunDoesNotCorruptInMemoryState(t *testing.T) {
 		}
 	})
 }
+
+func TestEndpointGuardDualStackSingleControllerAndMultiSliceQuarantine(t *testing.T) {
+	t.Run("B10: dual-stack single-controller (1 IPv4 + 1 IPv6) stays probe-only and never quarantines", func(t *testing.T) {
+		v4Slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v4",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}},
+		}
+		v6Slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v6",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv6,
+			Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"fd00::1"}}},
+		}
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		var updates atomic.Int32
+		cs.PrependReactor("update", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			updates.Add(1)
+			return false, nil, nil
+		})
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("v4 wedged")},
+			"fd00::1":  apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if updates.Load() != 0 {
+			t.Fatalf("dual-stack single-controller triggered %d EndpointSlice updates, want 0", updates.Load())
+		}
+	})
+
+	t.Run("B10: aggregates quarantine annotations across all EndpointSlices", func(t *testing.T) {
+		v4Slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v4",
+				Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+			},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints: []discoveryv1.Endpoint{
+				{Addresses: []string{"10.0.0.1"}},
+				{Addresses: []string{"10.0.0.2"}},
+			},
+		}
+		v6Slice := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: endpointGuardNS, Name: "kubernetes-v6",
+				Labels:      map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+				Annotations: map[string]string{endpointGuardAnno: "fd00::1"},
+			},
+			AddressType: discoveryv1.AddressTypeIPv6,
+			Endpoints: []discoveryv1.Endpoint{
+				{Addresses: []string{"fd00::1"}},
+				{Addresses: []string{"fd00::2"}},
+			},
+		}
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": apiHealthyProbe(500),
+			"10.0.0.2": apiHealthyProbe(500),
+			"fd00::1":  apiHealthyProbe(500),
+			"fd00::2":  apiHealthyProbe(500),
+		})
+		// Cycle 1: fd00::1 (aggregated from epsList[1]) has okStreak=1 < 2, so it is pulled from kubernetes-v6.
+		if err := g.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotV6, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("fd00::1 quarantined on epsList[1] was not pulled on cycle 1: %v", sliceAddrSet(gotV6))
+		}
+
+		// Simulate reconciler re-listing fd00::1 before cycle 2 reaches recover threshold.
+		gotV6 = gotV6.DeepCopy()
+		ready := true
+		gotV6.Endpoints = append(gotV6.Endpoints, discoveryv1.Endpoint{
+			Addresses:  []string{"fd00::1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+		})
+		if _, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Update(ctx, gotV6, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		gotV6, err = cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("fd00::1 quarantined on epsList[1] was not recovered: %v", sliceAddrSet(gotV6))
+		}
+		if _, left := gotV6.Annotations[endpointGuardAnno]; left {
+			t.Fatalf("stale quarantine annotation left on kubernetes-v6: %v", gotV6.Annotations)
+		}
+	})
+}

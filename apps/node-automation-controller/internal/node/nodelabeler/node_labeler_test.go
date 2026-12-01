@@ -1,6 +1,7 @@
 package nodelabeler
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -443,4 +445,44 @@ func TestNodeLabelerCompatHeal(t *testing.T) {
 			t.Fatalf("second sweep issued %d extra patches", n-first)
 		}
 	})
+}
+
+type fakeCachedNodeReader struct {
+	nodes []corev1.Node
+}
+
+func (f *fakeCachedNodeReader) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	nl := list.(*corev1.NodeList)
+	nl.Items = append([]corev1.Node(nil), f.nodes...)
+	return nil
+}
+
+func TestNodeLabelerDeepCopiesCachedNodesBeforeMutatingLabels(t *testing.T) {
+	cachedNode := testutil.Node("w1", corev1.ConditionTrue, map[string]string{
+		"kubernetes.io/os": "linux",
+	})
+	// Keep a direct reference to the backing map returned by the cached reader.
+	origLabels := cachedNode.Labels
+	reader := &fakeCachedNodeReader{nodes: []corev1.Node{*cachedNode}}
+	cs := fake.NewSimpleClientset(cachedNode)
+	cfg := writeLabelsFile(t, "passiontech.dev/workload=app w1\n")
+	r := &nodeLabeler{
+		cs:         cs,
+		nodeReader: reader,
+		queue:      "node-labeler",
+		configPath: cfg,
+		compatHeal: true,
+	}
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, mutated := origLabels[workerRoleLabel]; mutated {
+		t.Fatalf("cached node Labels mutated in place with worker role: %v", origLabels)
+	}
+	if _, mutated := origLabels["passiontech.dev/workload"]; mutated {
+		t.Fatalf("cached node Labels mutated in place with file label: %v", origLabels)
+	}
+	if _, mutated := origLabels["beta.kubernetes.io/os"]; mutated {
+		t.Fatalf("cached node Labels mutated in place with compat label: %v", origLabels)
+	}
 }

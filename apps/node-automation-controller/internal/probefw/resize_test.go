@@ -94,3 +94,56 @@ func TestResizeContainerInPlaceCPUAndDryRun(t *testing.T) {
 		t.Fatalf("nodeUsed[w1] = %d, want 250", nodeUsed["w1"])
 	}
 }
+
+func TestCanResizeContainerInPlaceAndNodeResizeContext(t *testing.T) {
+	node := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+		},
+	}
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0", UID: "pod-1"},
+		Spec: corev1.PodSpec{
+			NodeName: "w1",
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
+					Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")},
+				},
+			}},
+		},
+	}
+
+	nodeByName, nodeUsed := NewNodeResizeContext([]corev1.Node{node}, []corev1.Pod{pod}, corev1.ResourceMemory)
+	opts := ResizeContainerOpts{
+		Pod:           &pod,
+		Container:     "app",
+		Resource:      corev1.ResourceMemory,
+		MinBump:       64 * 1024 * 1024,
+		RoundStep:     1024 * 1024,
+		MaxMultiplier: 2,
+		NodeByName:    nodeByName,
+		NodeUsed:      nodeUsed,
+	}
+	plan := CanResizeContainerInPlace(t.Context(), opts)
+	if !plan.Eligible || plan.To.Cmp(resource.MustParse("320Mi")) != 0 {
+		t.Fatalf("plan = %+v, want Eligible=true To=320Mi", plan)
+	}
+
+	// Mirror pod is ineligible.
+	mirror := pod
+	mirror.Annotations = map[string]string{"kubernetes.io/config.mirror": "node"}
+	opts.Pod = &mirror
+	if got := CanResizeContainerInPlace(t.Context(), opts); got.Eligible || got.Outcome != ResizeSkipped {
+		t.Fatalf("mirror plan = %+v, want Eligible=false ResizeSkipped", got)
+	}
+
+	// Tight node headroom reports ResizeNoHeadroom.
+	opts.Pod = &pod
+	nodeUsed["w1"] = 500 * 1024 * 1024
+	if got := CanResizeContainerInPlace(t.Context(), opts); got.Eligible || got.Outcome != ResizeNoHeadroom {
+		t.Fatalf("no-headroom plan = %+v, want ResizeNoHeadroom", got)
+	}
+}

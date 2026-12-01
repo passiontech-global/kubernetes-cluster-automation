@@ -13,6 +13,7 @@ package apiserverendpointguard
 
 import (
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -114,6 +115,38 @@ func routableEndpointIPs(ep *unstructured.Unstructured) map[string]bool {
 // EndpointSlice >=1.33).
 func parseQuarantineAnnotation(obj metav1.Object) map[string]bool {
 	return kube.ParseCommaSet(obj.GetAnnotations()[endpointGuardAnno])
+}
+
+// parseSliceQuarantineAnnotations aggregates quarantine annotations across all
+// resolved EndpointSlices so dual-stack or multi-slice annotations are never
+// missed when epsList[0] is not the sole carrier.
+func parseSliceQuarantineAnnotations(list []*discoveryv1.EndpointSlice) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range list {
+		maps.Copy(out, parseQuarantineAnnotation(s))
+	}
+	return out
+}
+
+// maxBackendsPerFamily counts distinct backend IPs per address family (IPv4 vs
+// IPv6) and returns the largest family count. On a dual-stack single-controller
+// cluster (1 IPv4 + 1 IPv6 = 2 IPs total), each family has only 1 backend so
+// the min-backends guard does not falsely treat it as a 2-controller HA cluster.
+func maxBackendsPerFamily(ips []string) int {
+	var v4, v6, other int
+	for _, raw := range ips {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			other++
+			continue
+		}
+		if addr.Is4() {
+			v4++
+		} else {
+			v6++
+		}
+	}
+	return max(v4, max(v6, other))
 }
 
 func writeQuarantineAnnotation(obj metav1.Object, set map[string]bool) {

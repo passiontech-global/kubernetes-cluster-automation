@@ -6,9 +6,11 @@
 package certdriftauditor
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -215,10 +217,37 @@ type endpointAddr struct {
 	podName string
 }
 
-func buildReadyEndpointsMap(slices []discoveryv1.EndpointSlice) map[string][]endpointAddr {
+func ipFamilyRank(raw string) int {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return 2
+	}
+	if addr.Is4() {
+		return 0
+	}
+	return 1
+}
+
+func pickPreferredEndpointIP(addrs []string) string {
+	best := ""
+	bestRank := 3
+	for _, a := range addrs {
+		if a == "" {
+			continue
+		}
+		r := ipFamilyRank(a)
+		if r < bestRank || (r == bestRank && a < best) {
+			best = a
+			bestRank = r
+		}
+	}
+	return best
+}
+
+func buildReadyEndpointsMap(slicesList []discoveryv1.EndpointSlice) map[string][]endpointAddr {
 	out := map[string][]endpointAddr{}
-	for i := range slices {
-		es := &slices[i]
+	for i := range slicesList {
+		es := &slicesList[i]
 		svcName := es.Labels[discoveryv1.LabelServiceName]
 		if svcName == "" {
 			continue
@@ -229,15 +258,30 @@ func buildReadyEndpointsMap(slices []discoveryv1.EndpointSlice) map[string][]end
 			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
 				continue
 			}
-			if len(ep.Addresses) == 0 {
+			ip := pickPreferredEndpointIP(ep.Addresses)
+			if ip == "" {
 				continue
 			}
 			podName := ""
 			if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
 				podName = ep.TargetRef.Name
 			}
-			out[key] = append(out[key], endpointAddr{ip: ep.Addresses[0], podName: podName})
+			out[key] = append(out[key], endpointAddr{ip: ip, podName: podName})
 		}
+	}
+	// Deterministic order per Service (podName, IPv4 before IPv6, IP tie-breaker)
+	// so dual-stack EndpointSlice ordering never biases which IP seenPod keeps.
+	for k, addrs := range out {
+		slices.SortFunc(addrs, func(a, b endpointAddr) int {
+			if c := cmp.Compare(a.podName, b.podName); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(ipFamilyRank(a.ip), ipFamilyRank(b.ip)); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ip, b.ip)
+		})
+		out[k] = addrs
 	}
 	return out
 }

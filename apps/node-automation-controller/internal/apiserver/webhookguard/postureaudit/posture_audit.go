@@ -100,8 +100,9 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	var hooks []failClosedHook
 	snap.ForEachWebhookConfig(func(cfg guardstate.WebhookConfigView) {
 		for _, h := range cfg.Hooks {
-			s.webhookKinds[h.Name] = cfg.Kind
-			seenHooks[h.Name] = true
+			wk := webhookKindKey(cfg.Kind, cfg.Name, h.Name)
+			s.webhookKinds[wk] = cfg.Kind
+			seenHooks[wk] = true
 			if !guardstate.FailClosed(h.FailurePolicy) || h.Service == nil ||
 				h.Service.Namespace == "" || h.Service.Name == "" {
 				continue
@@ -248,17 +249,38 @@ func handleListErr(ns, resource string, err error) nsWorkloads {
 	return nsWorkloads{skip: true, err: fmt.Errorf("list %s in %s: %w", resource, ns, err)}
 }
 
+func webhookKindKey(kind, cfgName, hookName string) string {
+	return kind + "/" + cfgName + "/" + hookName
+}
+
+func (s *Sweeper) hasWebhookOfKind(hookName, wantKind string) bool {
+	for wk, kind := range s.webhookKinds {
+		if kind != wantKind {
+			continue
+		}
+		_, rest, ok := strings.Cut(wk, "/")
+		if !ok {
+			continue
+		}
+		_, name, ok := strings.Cut(rest, "/")
+		if ok && name == hookName {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Sweeper) carryKind(kind string) {
 	for k, lv := range s.emitted.Last() {
-		if s.webhookKinds[k.webhook] == kind {
+		if s.hasWebhookOfKind(k.webhook, kind) {
 			s.emitted.Emit(k, lv...)
 		}
 	}
 }
 
 func (s *Sweeper) pruneWebhookKinds(snap *guardstate.Snapshot, seen map[string]bool) {
-	for name, kind := range s.webhookKinds {
-		if seen[name] {
+	for wk, kind := range s.webhookKinds {
+		if seen[wk] {
 			continue
 		}
 		if kind == guardstate.KindMutating && snap.MWCErr != nil {
@@ -267,7 +289,7 @@ func (s *Sweeper) pruneWebhookKinds(snap *guardstate.Snapshot, seen map[string]b
 		if kind == guardstate.KindValidating && snap.VWCErr != nil {
 			continue
 		}
-		delete(s.webhookKinds, name)
+		delete(s.webhookKinds, wk)
 	}
 }
 

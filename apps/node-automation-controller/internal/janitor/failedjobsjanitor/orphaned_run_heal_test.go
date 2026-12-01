@@ -361,7 +361,9 @@ func TestHealOrphanedRuns(t *testing.T) {
 			liveNode, oosNode,
 		)
 		failPVCs := true
-		cs.PrependReactor("list", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		var pvcListNS []string
+		cs.PrependReactor("list", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			pvcListNS = append(pvcListNS, a.GetNamespace())
 			if failPVCs {
 				return true, nil, errors.New("injected pvc list failure")
 			}
@@ -377,8 +379,12 @@ func TestHealOrphanedRuns(t *testing.T) {
 
 		// Once PVC list recovers, first sweep observes tr-all-dead only (tr-one-dead still has live-node).
 		failPVCs = false
+		pvcListNS = nil
 		if err := j.healOrphanedRuns(ctx); err != nil {
 			t.Fatalf("recovery sweep 1: %v", err)
+		}
+		if len(pvcListNS) != 1 || pvcListNS[0] != "ci" {
+			t.Fatalf("PVC list namespaces = %v, want [ci] (never NamespaceAll)", pvcListNS)
 		}
 		cur = now.Add(20 * time.Minute)
 		if err := j.healOrphanedRuns(ctx); err != nil {

@@ -302,13 +302,100 @@ func TestPostureAuditPrunesStaleWebhookKinds(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
 		t.Fatalf("Sweep 2: %v", err)
 	}
-	if _, ok := s.webhookKinds["stale.example.com"]; ok {
+	if _, ok := s.webhookKinds[webhookKindKey(guardstate.KindValidating, "v1", "stale.example.com")]; ok {
 		t.Fatal("stale.example.com was not pruned from webhookKinds")
 	}
-	if _, ok := s.webhookKinds["keep.example.com"]; !ok {
+	if _, ok := s.webhookKinds[webhookKindKey(guardstate.KindValidating, "v1", "keep.example.com")]; !ok {
 		t.Fatal("keep.example.com missing from webhookKinds")
 	}
-	if _, ok := s.webhookKinds["mhook.example.com"]; !ok {
+	if _, ok := s.webhookKinds[webhookKindKey(guardstate.KindMutating, "m1", "mhook.example.com")]; !ok {
 		t.Fatal("mhook.example.com should be retained while MWCErr != nil")
+	}
+}
+
+func TestPostureAuditMWCVWCSameWebhookNameNoCollision(t *testing.T) {
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	const sharedHookName = "shared.example.com"
+
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-mwc"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:          sharedHookName,
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "hooks", Name: "m-svc"},
+			},
+		}},
+	}
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-vwc"},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name:          sharedHookName,
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			ClientConfig: admissionv1.WebhookClientConfig{
+				Service: &admissionv1.ServiceReference{Namespace: "hooks", Name: "v-svc"},
+			},
+		}},
+	}
+	svcM := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "m-svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "m-hook"}},
+	}
+	svcV := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "v-svc"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "v-hook"}},
+	}
+	depM := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "m-hook"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "m-hook"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hook", Image: "h:v1"}}},
+			},
+		},
+	}
+	depV := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hooks", Name: "v-hook"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "v-hook"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hook", Image: "h:v1"}}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(mwc, vwc, svcM, svcV, depM, depV)
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if len(s.webhookKinds) != 2 {
+		t.Fatalf("expected 2 distinct webhookKinds entries for MWC+VWC, got %v", s.webhookKinds)
+	}
+
+	// Simulate MWC list failure on sweep 2 while VWC stays healthy.
+	// Before B24, VWC overwrote s.webhookKinds[sharedHookName], so carryKind(KindMutating)
+	// dropped m-hook's posture risk series.
+	cs.PrependReactor("list", "mutatingwebhookconfigurations", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("mwc list error")
+	})
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		sharedHookName, "hooks", "Deployment/m-hook", reasonReplicasLT2)); v != 1 {
+		t.Fatalf("expected MWC m-hook series carried on MWCErr despite VWC sharing hook name, got %v", v)
+	}
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
+		sharedHookName, "hooks", "Deployment/v-hook", reasonReplicasLT2)); v != 1 {
+		t.Fatalf("expected VWC v-hook series intact, got %v", v)
 	}
 }

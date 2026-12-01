@@ -285,3 +285,46 @@ func TestSharedCensusCloseAndBaseCtxCancelInFlightFetch(t *testing.T) {
 		}
 	})
 }
+
+func TestListPodsOrCensus(t *testing.T) {
+	p1 := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "p1"}}
+	p2 := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "p2"}}
+	var listCalls atomic.Int32
+	cs := fake.NewSimpleClientset(p1, p2)
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return false, nil, nil
+	})
+
+	// nil census falls back to ListEach.
+	var names []string
+	if err := ListPodsOrCensus(t.Context(), nil, cs, metav1.ListOptions{ResourceVersion: "0"}, func(page []corev1.Pod) error {
+		for i := range page {
+			names = append(names, page[i].Name)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 || listCalls.Load() != 1 {
+		t.Fatalf("nil census names=%v calls=%d, want 2 pods and 1 call", names, listCalls.Load())
+	}
+
+	// Non-nil census reuses cached Pods across repeated calls.
+	census := NewSharedCensus(20 * time.Second)
+	for range 2 {
+		var count int
+		if err := ListPodsOrCensus(t.Context(), census, cs, metav1.ListOptions{}, func(page []corev1.Pod) error {
+			count += len(page)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if count != 2 {
+			t.Fatalf("census count = %d, want 2", count)
+		}
+	}
+	if listCalls.Load() != 2 {
+		t.Fatalf("expected 1 additional list call via SharedCensus, total=%d", listCalls.Load())
+	}
+}

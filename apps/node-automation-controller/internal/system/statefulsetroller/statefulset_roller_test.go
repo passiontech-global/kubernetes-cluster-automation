@@ -1202,7 +1202,7 @@ func TestDragonflyPromSeamConfigAndAutoDetectFailover(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_OBS_BACKEND", "victoriametrics")
 		seam := newDragonflyPromSeam()
 		if !seam.ok || !seam.autoDetect || seam.obsBackendMode != promq.ObsBackendVictoriaMetrics ||
-			seam.endpoint != promq.DefaultVMAuthTarget().QueryURL {
+			seam.endpoint != "" {
 			t.Fatalf("unset env seam = %+v", seam)
 		}
 
@@ -1269,6 +1269,46 @@ func TestDragonflyPromSeamConfigAndAutoDetectFailover(t *testing.T) {
 		}
 		if !natestutil.PodExists(t, cs, "apps", "cache-1") {
 			t.Fatal("dragonfly pod rolled while VMAuth reported master link down")
+		}
+	})
+
+	t.Run("B6: absent Prometheus/VM skips master-link query instead of querying unreachable default", func(t *testing.T) {
+		promq.InvalidateAutoDetectCache()
+		t.Cleanup(promq.InvalidateAutoDetectCache)
+
+		var queryCalls atomic.Int32
+		client := &http.Client{Transport: srRTFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/v1/query" {
+				queryCalls.Add(1)
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("down")), Header: make(http.Header)}, nil
+		})}
+
+		t0 := time.Now()
+		sts := srDragonflySTS(t)
+		objs := srNodes(1)
+		objs = append(objs, sts,
+			srPod("cache", 0, "rev-old", 30*time.Minute),
+			srPod("cache", 1, "rev-old", 30*time.Minute))
+		cs := fake.NewSimpleClientset(objs...)
+		natestutil.EmulateEviction(cs)
+		r := srRoller(cs, t0)
+		r.driftSince.Observe("apps/cache@rev-new", t0.Add(-time.Hour))
+		r.prom = dragonflyPromSeam{
+			client:         promq.Client{HTTP: client, Timeout: 2 * time.Second},
+			ok:             true,
+			autoDetect:     true,
+			obsBackendMode: promq.ObsBackendAuto,
+		}
+
+		if err := r.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if queryCalls.Load() != 0 {
+			t.Fatalf("expected 0 /api/v1/query calls when Prometheus/VM absent, got %d", queryCalls.Load())
+		}
+		if natestutil.PodExists(t, cs, "apps", "cache-1") {
+			t.Fatal("expected roll to proceed when Prometheus/VM is absent")
 		}
 	})
 }

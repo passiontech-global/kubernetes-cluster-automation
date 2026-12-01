@@ -1605,3 +1605,47 @@ func TestLiveSocketAuditProbesMultipleReadyPodsDeterministically(t *testing.T) {
 		t.Fatalf("drift metric after scan 2 = %v, want 1", v)
 	}
 }
+
+func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
+	ready := true
+	v4Slice := discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v4", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "pod-a"},
+		}},
+	}
+	v6Slice := discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-v6", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}},
+		AddressType: discoveryv1.AddressTypeIPv6,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"fd00::1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "pod-a"},
+		}},
+	}
+	multiAddrSlice := discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Namespace: "apps", Name: "svc-multi", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-multi"}},
+		AddressType: discoveryv1.AddressTypeIPv6,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"fd00::2", "10.0.0.2"},
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Name: "pod-b"},
+		}},
+	}
+
+	m1 := buildReadyEndpointsMap([]discoveryv1.EndpointSlice{v6Slice, v4Slice, multiAddrSlice})
+	m2 := buildReadyEndpointsMap([]discoveryv1.EndpointSlice{v4Slice, v6Slice, multiAddrSlice})
+
+	if len(m1["apps/svc"]) != 2 || m1["apps/svc"][0].ip != "10.0.0.1" {
+		t.Fatalf("v6-first order did not prefer IPv4: %+v", m1["apps/svc"])
+	}
+	if len(m2["apps/svc"]) != 2 || m2["apps/svc"][0].ip != "10.0.0.1" {
+		t.Fatalf("v4-first order did not prefer IPv4: %+v", m2["apps/svc"])
+	}
+	if m1["apps/svc-multi"][0].ip != "10.0.0.2" {
+		t.Fatalf("multi-address endpoint did not prefer IPv4: %+v", m1["apps/svc-multi"])
+	}
+}

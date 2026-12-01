@@ -168,21 +168,12 @@ func (a *Auditor) censusUnmeshed(ctx context.Context, snap *guardstate.Snapshot,
 		}
 		return nil
 	}
-	if g.Census != nil {
-		var items []corev1.Pod
-		items, err = g.Census.Pods(ctx, g.CS)
-		if err == nil {
-			_ = visitPods(items)
-		}
-	} else {
-		listOpts := metav1.ListOptions{
+	err = kube.ListPodsOrCensus(ctx, g.Census, g.CS,
+		metav1.ListOptions{
 			FieldSelector: "status.phase=Running",
 			Limit:         guardstate.ListPageSize,
-		}
-		err = kube.ListEach(ctx, listOpts,
-			kube.Pods(g.CS, metav1.NamespaceAll),
-			visitPods)
-	}
+		},
+		visitPods)
 	if err != nil {
 		return 0, nil, fmt.Errorf("list pods — unmeshed audit skipped: %w", err)
 	}

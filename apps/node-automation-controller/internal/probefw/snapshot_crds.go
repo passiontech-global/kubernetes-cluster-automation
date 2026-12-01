@@ -6,7 +6,9 @@ package probefw
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -95,4 +97,27 @@ func (d *Deps) Unstructured(ctx context.Context,
 		}
 	}
 	return nil, nil
+}
+
+// SafeAllUnstructured wraps d.AllUnstructured so fake dynamic clients
+// that panic on unregistered GVRs map cleanly to NotFound
+// (kube.IsCRDAbsent) instead of crashing the check. Non-GVR panics
+// are re-panicked unchanged.
+func (d *Deps) SafeAllUnstructured(ctx context.Context,
+	gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprint(r)
+			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
+				items = nil
+				err = apierrors.NewNotFound(schema.GroupResource{
+					Group:    gvr.Group,
+					Resource: gvr.Resource,
+				}, "")
+				return
+			}
+			panic(r)
+		}
+	}()
+	return d.AllUnstructured(ctx, gvr)
 }

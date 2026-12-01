@@ -71,6 +71,90 @@ type ResizeContainerOpts struct {
 	ResizeAct   string // dry-run action label for /resize patch
 }
 
+// ResizePlan describes the pre-mutation eligibility and target quantities
+// computed by CanResizeContainerInPlace.
+type ResizePlan struct {
+	Eligible   bool
+	Outcome    ResizeOutcome
+	From       resource.Quantity
+	To         resource.Quantity
+	Orig       resource.Quantity
+	HasOrig    bool
+	CurRequest resource.Quantity
+}
+
+// NewNodeResizeContext indexes nodes by name and computes per-node allocated
+// resource usage across all scheduled pods for res.
+func NewNodeResizeContext(nodes []corev1.Node, pods []corev1.Pod,
+	res corev1.ResourceName) (nodeByName map[string]*corev1.Node, nodeUsed map[string]int64) {
+	nodeByName = make(map[string]*corev1.Node, len(nodes))
+	for i := range nodes {
+		nodeByName[nodes[i].Name] = &nodes[i]
+	}
+	nodeUsed = NodeAllocatedResource(pods, res)
+	return nodeByName, nodeUsed
+}
+
+// CanResizeContainerInPlace evaluates whether opts.Pod's container is
+// eligible for an in-place /resize bump (not mirror/terminating, no active
+// resize, container + limit present, below MaxMultiplier*orig cap, and node
+// Allocatable headroom available).
+func CanResizeContainerInPlace(ctx context.Context, opts ResizeContainerOpts) ResizePlan {
+	pod := opts.Pod
+	if pod == nil || pod.DeletionTimestamp != nil || pod.Annotations["kubernetes.io/config.mirror"] != "" {
+		return ResizePlan{Outcome: ResizeSkipped}
+	}
+	if PodHasActiveResize(pod) {
+		return ResizePlan{Outcome: ResizeActivePending}
+	}
+	sc := findSpecContainer(pod, opts.Container, opts.InitContainer)
+	if sc == nil {
+		return ResizePlan{Outcome: ResizeContainerMissing}
+	}
+	curLimit := sc.Resources.Limits[opts.Resource]
+	curAmount := quantityAmount(curLimit, opts.Resource)
+	if curAmount <= 0 {
+		return ResizePlan{Outcome: ResizeContainerMissing}
+	}
+	curReq := sc.Resources.Requests[opts.Resource]
+
+	origLimit, hasOrigAnno := resolveOrigLimit(ctx, pod, opts.Container, opts.Resource,
+		curLimit, opts.OrigAnno, opts.OrigLimits, opts.BaselineKey)
+	newLimit := ComputeResizedLimit(opts.Resource, curLimit, origLimit,
+		opts.MinBump, opts.RoundStep, opts.MaxMultiplier)
+	if newLimit.Cmp(curLimit) <= 0 {
+		return ResizePlan{
+			Outcome:    ResizeCapReached,
+			From:       curLimit,
+			To:         newLimit,
+			Orig:       origLimit,
+			HasOrig:    hasOrigAnno,
+			CurRequest: curReq,
+		}
+	}
+
+	neededDelta := quantityAmount(newLimit, opts.Resource) - curAmount
+	if opts.NodeByName == nil || !HasNodeHeadroom(opts.NodeByName[pod.Spec.NodeName], opts.Resource, opts.NodeUsed[pod.Spec.NodeName], neededDelta) {
+		return ResizePlan{
+			Outcome:    ResizeNoHeadroom,
+			From:       curLimit,
+			To:         newLimit,
+			Orig:       origLimit,
+			HasOrig:    hasOrigAnno,
+			CurRequest: curReq,
+		}
+	}
+
+	return ResizePlan{
+		Eligible:   true,
+		From:       curLimit,
+		To:         newLimit,
+		Orig:       origLimit,
+		HasOrig:    hasOrigAnno,
+		CurRequest: curReq,
+	}
+}
+
 // PodHasActiveResize reports whether pod already has a pending or in-progress
 // in-place vertical scaling operation.
 func PodHasActiveResize(pod *corev1.Pod) bool {
@@ -345,40 +429,21 @@ func (d *Deps) recordOrigLimit(ctx context.Context, pod *corev1.Pod, container s
 }
 
 // ResizeContainerInPlace performs the shared in-place Pod /resize sequence:
-// active-resize check, baseline cap calculation, node headroom check,
+// eligibility + node headroom check (CanResizeContainerInPlace),
 // HealAllowed + target breaker gating, dry-run-safe /resize patch, and
 // baseline annotation recording.
 func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	opts ResizeContainerOpts) (outcome ResizeOutcome, fromQty, toQty, origQty resource.Quantity, err error) {
 
+	plan := CanResizeContainerInPlace(ctx, opts)
+	if !plan.Eligible {
+		return plan.Outcome, plan.From, plan.To, plan.Orig, nil
+	}
 	pod := opts.Pod
 	podKey := pod.Namespace + "/" + pod.Name
-	if PodHasActiveResize(pod) {
-		return ResizeActivePending, fromQty, toQty, origQty, nil
-	}
-	sc := findSpecContainer(pod, opts.Container, opts.InitContainer)
-	if sc == nil {
-		return ResizeContainerMissing, fromQty, toQty, origQty, nil
-	}
-	curLimit := sc.Resources.Limits[opts.Resource]
-	curAmount := quantityAmount(curLimit, opts.Resource)
-	if curAmount <= 0 {
-		return ResizeContainerMissing, fromQty, toQty, origQty, nil
-	}
-	curReq := sc.Resources.Requests[opts.Resource]
-
-	origLimit, hasOrigAnno := resolveOrigLimit(ctx, pod, opts.Container, opts.Resource,
-		curLimit, opts.OrigAnno, opts.OrigLimits, opts.BaselineKey)
-	newLimit := ComputeResizedLimit(opts.Resource, curLimit, origLimit,
-		opts.MinBump, opts.RoundStep, opts.MaxMultiplier)
-	if newLimit.Cmp(curLimit) <= 0 {
-		return ResizeCapReached, curLimit, newLimit, origLimit, nil
-	}
-
-	neededDelta := quantityAmount(newLimit, opts.Resource) - curAmount
-	if opts.NodeByName == nil || !HasNodeHeadroom(opts.NodeByName[pod.Spec.NodeName], opts.Resource, opts.NodeUsed[pod.Spec.NodeName], neededDelta) {
-		return ResizeNoHeadroom, curLimit, newLimit, origLimit, nil
-	}
+	curLimit, newLimit, origLimit := plan.From, plan.To, plan.Orig
+	hasOrigAnno, curReq := plan.HasOrig, plan.CurRequest
+	neededDelta := quantityAmount(newLimit, opts.Resource) - quantityAmount(curLimit, opts.Resource)
 
 	ctx = heal.WithModuleIfUnset(ctx, opts.CheckName)
 	proceed, unverifiable := d.HealAllowed(ctx, log, opts.Heals, opts.HealKey, opts.Cooldown, opts.Now)

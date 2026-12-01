@@ -156,13 +156,10 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		if !executed {
 			continue
 		}
-		// Mirror the patch into the in-memory snapshot: the labels.txt
-		// sweep below consults byName for its already-applied check,
-		// and a stale map would re-patch what this patch just fixed.
-		if n.Labels == nil {
-			n.Labels = map[string]string{}
-		}
-		n.Labels[workerRoleLabel] = ""
+		// Mirror the patch into a DeepCopy'd node in byName so we never
+		// mutate shared objects returned by ListNodesCached while still
+		// letting the labels.txt and compat passes below see the update.
+		mirrorNodeLabels(byName, n, map[string]string{workerRoleLabel: ""})
 		labeled++
 		log.Info("labeled worker role", "node", n.Name, "label", workerRoleLabel+"=")
 	}
@@ -243,13 +240,10 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 			if !executed {
 				continue
 			}
-			// Same in-memory mirror as the worker-role patch: a
-			// duplicate row naming this node must read as already
-			// applied, not re-patch.
-			if node.Labels == nil {
-				node.Labels = map[string]string{}
-			}
-			node.Labels[key] = val
+			// Same DeepCopy mirror as the worker-role patch: a duplicate row
+			// naming this node must read as already applied without mutating
+			// the informer-cached Node object.
+			mirrorNodeLabels(byName, node, map[string]string{key: val})
 			labeled++
 			log.Info("labeled", "node", name, "label", label)
 		}
@@ -295,12 +289,20 @@ func (r *nodeLabeler) syncCompatLabels(ctx context.Context,
 		if !executed {
 			continue
 		}
-		if n.Labels == nil {
-			n.Labels = map[string]string{}
-		}
-		maps.Copy(n.Labels, compat)
+		mirrorNodeLabels(byName, n, compat)
 		patched++
 		log.Info("synced compat labels", "node", n.Name, "labels", compat)
 	}
 	return patched
+}
+
+// mirrorNodeLabels DeepCopys n before applying kv to Labels and updates
+// byName so shared cached nodes from ListNodesCached are never mutated.
+func mirrorNodeLabels(byName map[string]*corev1.Node, n *corev1.Node, kv map[string]string) {
+	cp := n.DeepCopy()
+	if cp.Labels == nil {
+		cp.Labels = map[string]string{}
+	}
+	maps.Copy(cp.Labels, kv)
+	byName[cp.Name] = cp
 }

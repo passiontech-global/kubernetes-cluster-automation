@@ -331,13 +331,17 @@ func run(sigCtx context.Context, args []string) error {
 	// census (active-cordon signal) rides the manager's informer
 	// cache — the same CachedNodeReader posture clusterhealthprobes
 	// wires — instead of a direct apiserver LIST per TTL evaluation.
+	census := kube.NewSharedCensus(kube.DefaultSharedCensusTTL)
+	census.BaseCtx = workCtx
+	defer census.Close()
+
 	deps := shared.Deps{Mgr: mgr, CS: cs, Dyn: dyn, Meta: meta,
 		ProbeCS: probeCS, ProbeDyn: probeDyn, ProbeMeta: probeMeta,
 		Maintenance: &maintenance.Verdict{
 			NodeReader: kube.CachedNodeReader(mgr.GetClient()),
 		},
 		CRDSize: crdSize,
-		Census:  kube.NewSharedCensus(kube.DefaultSharedCensusTTL),
+		Census:  census,
 		Log:     ctrl.Log}
 	if err := registry.SetupModules(deps, mods); err != nil {
 		return err

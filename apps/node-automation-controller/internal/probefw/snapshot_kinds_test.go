@@ -378,6 +378,19 @@ func TestSnapshotNilDynErrors(t *testing.T) {
 	}
 }
 
+func TestSafeAllUnstructuredRecoversUnregisteredGVRPanic(t *testing.T) {
+	// Bare dynamic fake without the GVR registered panics on list;
+	// SafeAllUnstructured must map it cleanly to NotFound (IsCRDAbsent).
+	dyn := testhelp.NewDynamicClient()
+	d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+	ctx := WithSweepSnapshot(t.Context())
+	missingGVR := schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "widgets"}
+	items, err := d.SafeAllUnstructured(ctx, missingGVR)
+	if !apierrors.IsNotFound(err) || items != nil {
+		t.Fatalf("SafeAllUnstructured(unregistered) = (%v, %v), want (nil, NotFound)", items, err)
+	}
+}
+
 // Parallel same-kind readers must serialize on ONE LIST under the
 // per-kind mutex — the memoize-once contract the worker pools depend
 // on (run with -race).

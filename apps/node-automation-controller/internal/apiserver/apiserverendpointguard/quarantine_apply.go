@@ -63,8 +63,16 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 		log.Info("RE-ADD: recovered apiserver back in kubernetes EndpointSlice", "ip", ip)
 	}
 	// The primary always carries the annotation — persist it even
-	// when its endpoint set itself was unchanged this cycle.
+	// when its endpoint set itself was unchanged this cycle. Clear any
+	// stale quarantine annotation on secondary slices so recovered IPs
+	// cannot be resurrected by multi-slice annotation aggregation.
 	writeQuarantineAnnotation(copies[0], nextQuarantined)
+	for i := 1; i < len(copies); i++ {
+		if _, has := copies[i].Annotations[endpointGuardAnno]; has {
+			delete(copies[i].Annotations, endpointGuardAnno)
+			dirty[i] = true
+		}
+	}
 	mutate := func(target *discoveryv1.EndpointSlice, idx int) {
 		for _, ip := range toRemove {
 			removeSliceIP(target, ip)
@@ -76,6 +84,8 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 		}
 		if idx == 0 {
 			writeQuarantineAnnotation(target, nextQuarantined)
+		} else {
+			delete(target.Annotations, endpointGuardAnno)
 		}
 	}
 	errs, executed := g.updateDirtySlices(ctx, copies, dirty, true, mutate)

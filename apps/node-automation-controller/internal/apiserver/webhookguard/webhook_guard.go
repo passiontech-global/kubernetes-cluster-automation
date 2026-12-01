@@ -115,6 +115,7 @@ const (
 
 type guardConfig struct {
 	promEndpoint       string
+	promResolver       *promq.EndpointResolver
 	autoDetectProm     bool
 	obsBackendMode     promq.ObsBackendMode
 	errRateThreshold   float64
@@ -125,27 +126,12 @@ type guardConfig struct {
 }
 
 func configFromEnv() guardConfig {
-	mode := promq.EnvObsBackendMode()
-	promExplicit := envx.IsSet("HEALTH_PROMETHEUS_QUERY_URL")
-	httpExplicit := envx.IsSet("HEALTH_HTTP_CONTENT_URL")
-	autoDetect := !promExplicit && !httpExplicit
-	var endpoint string
-	if autoDetect {
-		endpoint = promq.DefaultTargetForMode(mode).QueryURL
-	} else {
-		var err error
-		endpoint, err = promq.ResolveEndpoint(
-			envx.Getenv("HEALTH_PROMETHEUS_QUERY_URL", ""),
-			envx.Getenv("HEALTH_HTTP_CONTENT_URL", defaultPromFallbackURL),
-		)
-		if err != nil {
-			endpoint = ""
-		}
-	}
+	resolver := promq.NewEndpointResolverFromEnv(defaultPromFallbackURL)
 	return guardConfig{
-		promEndpoint:       endpoint,
-		autoDetectProm:     autoDetect,
-		obsBackendMode:     mode,
+		promEndpoint:       resolver.ExplicitEndpoint,
+		promResolver:       resolver,
+		autoDetectProm:     resolver.AutoDetect,
+		obsBackendMode:     resolver.Mode,
 		errRateThreshold:   envx.GetenvFloatPositive("WEBHOOK_ERROR_RATE_THRESHOLD", defaultErrorRateThreshold),
 		latP99Threshold:    envx.GetenvFloatPositive("WEBHOOK_LATENCY_P99_SECONDS", defaultLatencyP99Seconds),
 		latencyTripEnabled: envx.Gate("WEBHOOK_LATENCY_BREAKER_TRIP_ENABLED", true),
@@ -198,6 +184,7 @@ func Setup(d shared.Deps) error {
 			NodeReader: d.CachedClient(), Verdict: d.Maintenance, Census: d.Census,
 			PromEndpoint:              cfg.promEndpoint,
 			PromClient:                promq.Client{Timeout: defaultPromQueryTimeout},
+			PromResolver:              cfg.promResolver,
 			AutoDetectProm:            cfg.autoDetectProm,
 			ObsBackendMode:            cfg.obsBackendMode,
 			WebhookErrorRateThreshold: cfg.errRateThreshold,
@@ -211,9 +198,21 @@ func Setup(d shared.Deps) error {
 }
 
 func (g *webhookGuard) run(ctx context.Context) error {
-	if g.AutoDetectProm {
-		if target, detected := promq.AutoDetectTarget(ctx, g.PromClient.HTTP, g.ObsBackendMode); detected || target.QueryURL != "" {
-			g.PromEndpoint = target.QueryURL
+	if g.PromResolver == nil && g.AutoDetectProm {
+		g.PromResolver = &promq.EndpointResolver{
+			AutoDetect: true,
+			Mode:       g.ObsBackendMode,
+		}
+	}
+	if g.PromResolver != nil {
+		if endpoint, detected := g.PromResolver.Resolve(ctx, g.PromClient.HTTP); g.PromResolver.AutoDetect {
+			if detected {
+				g.PromEndpoint = endpoint
+			} else {
+				g.PromEndpoint = ""
+			}
+		} else if g.PromEndpoint == "" && detected {
+			g.PromEndpoint = endpoint
 		}
 	}
 	// The orphan sweep, the circuit breaker, the CRD conversion-

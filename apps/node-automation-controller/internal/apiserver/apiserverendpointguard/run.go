@@ -62,7 +62,7 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	if useSlice {
 		activeIPs = slicesIPs(epsList)
 		routableIPs = routableSliceIPs(epsList)
-		quarantinedIPs = parseQuarantineAnnotation(primary)
+		quarantinedIPs = parseSliceQuarantineAnnotations(epsList)
 	} else {
 		activeIPs = endpointIPs(ep)
 		routableIPs = routableEndpointIPs(ep)
@@ -87,7 +87,7 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 
 	results, toExpire := g.evaluateBackends(ctx, allIPs, activeIPs, quarantinedIPs)
 
-	if len(allIPs) < endpointGuardMinBackends && len(toExpire) == 0 {
+	if maxBackendsPerFamily(allIPs) < endpointGuardMinBackends && len(toExpire) == 0 {
 		log.Info("sweep done: single-controller cluster — probe only, no edits",
 			"backends", allIPs)
 		return nil

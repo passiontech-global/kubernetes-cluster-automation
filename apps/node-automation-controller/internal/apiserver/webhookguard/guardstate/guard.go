@@ -66,11 +66,12 @@ type Guard struct {
 	Census *kube.SharedCensus
 	// PromEndpoint and PromClient feed Prometheus-backed admission
 	// latency/5xx queries; empty PromEndpoint disables the queries.
-	// AutoDetectProm enables live per-sweep promq.AutoDetectTarget
-	// resolution under ObsBackendMode when no explicit URL override
-	// was configured at Setup.
+	// PromResolver (or AutoDetectProm + ObsBackendMode) resolves
+	// PromEndpoint per sweep when no explicit URL override was
+	// configured at Setup.
 	PromEndpoint   string
 	PromClient     promq.Client
+	PromResolver   *promq.EndpointResolver
 	AutoDetectProm bool
 	ObsBackendMode promq.ObsBackendMode
 	// WebhookErrorRateThreshold, WebhookLatencyP99Seconds, and

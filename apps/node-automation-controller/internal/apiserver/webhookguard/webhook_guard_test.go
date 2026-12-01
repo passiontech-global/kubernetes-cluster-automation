@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -630,7 +631,7 @@ func TestWebhookGuardConfigAndAutoDetectFailover(t *testing.T) {
 		t.Setenv("NODE_AUTOMATION_OBS_BACKEND", "victoriametrics")
 		cfg := configFromEnv()
 		if !cfg.autoDetectProm || cfg.obsBackendMode != promq.ObsBackendVictoriaMetrics ||
-			cfg.promEndpoint != promq.DefaultVMAuthTarget().QueryURL {
+			cfg.promEndpoint != "" {
 			t.Fatalf("configFromEnv unset = %+v", cfg)
 		}
 
@@ -701,6 +702,67 @@ func TestWebhookGuardConfigAndAutoDetectFailover(t *testing.T) {
 		if g.PromEndpoint != promq.DefaultVMAuthTarget().QueryURL ||
 			lastQueryHost != "vmauth-victoria-metrics-k8s-stack.victoria-metrics.svc:8427" {
 			t.Fatalf("sweep 2 failover endpoint = %q (host %q)", g.PromEndpoint, lastQueryHost)
+		}
+	})
+
+	t.Run("B6: absent Prometheus/VM leaves PromEndpoint empty and skips queries without IncError", func(t *testing.T) {
+		promq.InvalidateAutoDetectCache()
+		t.Cleanup(promq.InvalidateAutoDetectCache)
+
+		var queryCalls atomic.Int32
+		client := &http.Client{Transport: wgRTFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/v1/query" {
+				queryCalls.Add(1)
+			}
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(strings.NewReader("down")),
+				Header:     make(http.Header),
+			}, nil
+		})}
+
+		const qName = "admission-webhook-guard-b6-test"
+		errCount := func() float64 {
+			fams, err := ctrlmetrics.Registry.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range fams {
+				if f.GetName() != "shell_operator_hook_run_errors_total" {
+					continue
+				}
+				for _, m := range f.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "queue" && lp.GetValue() == qName {
+							return m.GetCounter().GetValue()
+						}
+					}
+				}
+			}
+			return 0
+		}
+		beforeErr := errCount()
+		cs := fake.NewSimpleClientset(wgNamespace("kube-system"))
+		g := &webhookGuard{Guard: guardstate.Guard{
+			CS:             cs,
+			Dyn:            wgDyn(),
+			Queue:          qName,
+			AutoDetectProm: true,
+			ObsBackendMode: promq.ObsBackendAuto,
+			PromClient:     promq.Client{HTTP: client, Timeout: 2 * time.Second},
+		}}
+
+		if err := g.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if g.PromEndpoint != "" {
+			t.Fatalf("PromEndpoint = %q, want empty when Prometheus/VM absent", g.PromEndpoint)
+		}
+		if queryCalls.Load() != 0 {
+			t.Fatalf("expected 0 /api/v1/query calls when Prometheus/VM absent, got %d", queryCalls.Load())
+		}
+		if gotErr := errCount(); gotErr != beforeErr {
+			t.Fatalf("RunErrors incremented (%v -> %v) when Prometheus/VM absent", beforeErr, gotErr)
 		}
 	})
 }

@@ -30,7 +30,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -61,37 +60,24 @@ type dragonflyPromSeam struct {
 	ok             bool
 	autoDetect     bool
 	obsBackendMode promq.ObsBackendMode
+	resolver       *promq.EndpointResolver
 }
 
 // newDragonflyPromSeam resolves the endpoint from HEALTH_PROMETHEUS_QUERY_URL
 // or HEALTH_HTTP_CONTENT_URL when explicitly set, else arms live
-// promq.AutoDetectTarget resolution honoring NODE_AUTOMATION_OBS_BACKEND.
+// promq.EndpointResolver resolution honoring NODE_AUTOMATION_OBS_BACKEND.
 func newDragonflyPromSeam() dragonflyPromSeam {
-	mode := promq.EnvObsBackendMode()
-	promExplicit := envx.IsSet("HEALTH_PROMETHEUS_QUERY_URL")
-	httpExplicit := envx.IsSet("HEALTH_HTTP_CONTENT_URL")
-	if !promExplicit && !httpExplicit {
-		return dragonflyPromSeam{
-			endpoint:       promq.DefaultTargetForMode(mode).QueryURL,
-			client:         promq.Client{Timeout: dragonflySyncQueryTimeout},
-			ok:             true,
-			autoDetect:     true,
-			obsBackendMode: mode,
-		}
-	}
-	endpoint, err := promq.ResolveEndpoint(
-		envx.Getenv("HEALTH_PROMETHEUS_QUERY_URL", ""),
-		envx.Getenv("HEALTH_HTTP_CONTENT_URL", dragonflyPromFallbackURL))
-	if err != nil {
+	resolver := promq.NewEndpointResolverFromEnv(dragonflyPromFallbackURL)
+	if !resolver.AutoDetect && resolver.ExplicitEndpoint == "" {
 		return dragonflyPromSeam{}
 	}
 	return dragonflyPromSeam{
-		endpoint: endpoint,
-		client: promq.Client{
-			Timeout: dragonflySyncQueryTimeout,
-		},
+		endpoint:       resolver.ExplicitEndpoint,
+		client:         promq.Client{Timeout: dragonflySyncQueryTimeout},
 		ok:             true,
-		obsBackendMode: mode,
+		autoDetect:     resolver.AutoDetect,
+		obsBackendMode: resolver.Mode,
+		resolver:       resolver,
 	}
 }
 
@@ -134,10 +120,20 @@ func (r *statefulSetOnDeleteRoller) dragonflyReplicasSynced(ctx context.Context,
 	ns := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(sts.Namespace)
 	query := fmt.Sprintf(dragonflyLinkDownQuery, ns, ns)
 	endpoint := r.prom.endpoint
-	if r.prom.autoDetect {
-		if target, detected := promq.AutoDetectTarget(ctx, r.prom.client.HTTP, r.prom.obsBackendMode); detected || target.QueryURL != "" {
-			endpoint = target.QueryURL
+	if r.prom.resolver == nil && r.prom.autoDetect {
+		r.prom.resolver = &promq.EndpointResolver{
+			AutoDetect: true,
+			Mode:       r.prom.obsBackendMode,
 		}
+	}
+	if r.prom.resolver != nil {
+		ep, detected := r.prom.resolver.Resolve(ctx, r.prom.client.HTTP)
+		if !detected || ep == "" {
+			return true
+		}
+		endpoint = ep
+	} else if endpoint == "" {
+		return true
 	}
 	series, err := r.prom.client.InstantQuery(ctx, endpoint, query)
 	if err != nil {
