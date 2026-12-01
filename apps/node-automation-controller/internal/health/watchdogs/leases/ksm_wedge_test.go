@@ -10,6 +10,8 @@ package leases
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -492,5 +496,64 @@ func TestKSMWedgeCooldownFollowsController(t *testing.T) {
 	}
 	if _, err := cs.CoreV1().Pods("monitoring").Get(ctx, podB.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("cooldown keyed on the pod name re-bounced the replacement: %v", err)
+	}
+}
+
+type ksmRTFunc func(*http.Request) (*http.Response, error)
+
+func (f ksmRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// B17: unconfigured Prometheus skips ksmReflectorErrorIncrease cleanly without
+// pinning wedgeSeen forever, while an open Prometheus circuit remains inconclusive.
+func TestKSMWedgePromUnconfiguredVsCircuitOpen(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pod := ksmPod("monitoring", "kube-state-metrics-b17")
+	cs := fake.NewSimpleClientset(pod)
+	p, ch := leaseGuardProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+
+	// Unconfigured Prometheus + clean log tail -> resolves cleanly and clears wedgeSeen.
+	p.Cfg.HTTPContent.URL = ""
+	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
+		return "", time.Time{}, time.Time{}, nil
+	}
+	ch.wedgeSeen.Observe("monitoring/kube-state-metrics-b17", base.Add(-5*time.Minute))
+
+	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected Pass when Prom unconfigured and log tail clean, got %+v", res)
+	}
+	if _, ok := ch.wedgeSeen.Seen("monitoring/kube-state-metrics-b17", base); ok {
+		t.Fatal("unconfigured Prom must not pin wedgeSeen forever (B17)")
+	}
+
+	// Open Prometheus circuit -> ksmWedgeReason returns inconclusive error and keeps tracking.
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	client := &http.Client{Transport: ksmRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = client
+
+	sctx := probetest.SweepCtx(ctx, ch.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctx, "up{ksm=\""+string(rune('a'+i))+"\"}")
+	}
+	ch.wedgeSeen.Observe("monitoring/kube-state-metrics-b17", base)
+	if _, err := ch.ksmWedgeReason(sctx, pod); err == nil {
+		t.Fatal("open Prometheus circuit must return inconclusive error")
+	}
+	_ = ch.Run(sctx)
+	if _, ok := ch.wedgeSeen.Seen("monitoring/kube-state-metrics-b17", base); !ok {
+		t.Fatal("open Prometheus circuit must keep wedgeSeen tracking")
 	}
 }

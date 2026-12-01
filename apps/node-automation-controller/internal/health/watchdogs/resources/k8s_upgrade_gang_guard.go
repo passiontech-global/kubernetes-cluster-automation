@@ -48,10 +48,12 @@ const (
 )
 
 var (
-	gvrPodGroupV1Alpha2 = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1alpha2", Resource: "podgroups"}
-	gvrPodGroupV1Alpha1 = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1alpha1", Resource: "podgroups"}
-	podGroupGVRs        = []schema.GroupVersionResource{gvrPodGroupV1Alpha2, gvrPodGroupV1Alpha1}
-	gvrKueueWorkload    = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"}
+	gvrPodGroupV1Alpha2     = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1alpha2", Resource: "podgroups"}
+	gvrPodGroupV1Alpha1     = schema.GroupVersionResource{Group: "scheduling.k8s.io", Version: "v1alpha1", Resource: "podgroups"}
+	podGroupGVRs            = []schema.GroupVersionResource{gvrPodGroupV1Alpha2, gvrPodGroupV1Alpha1}
+	gvrKueueWorkloadV1Beta2 = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
+	gvrKueueWorkload        = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"}
+	kueueWorkloadGVRs       = []schema.GroupVersionResource{gvrKueueWorkloadV1Beta2, gvrKueueWorkload}
 )
 
 var k8sUpgradeGangIssueGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -321,7 +323,9 @@ func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.L
 }
 
 func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, error) {
-	items, err := c.safeAllUnstructured(ctx, gvrKueueWorkload)
+	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, func(lctx context.Context, g schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
+		return c.safeAllUnstructured(lctx, g)
+	})
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			log.V(1).Info("Kueue Workload list skipped", "error", err)
@@ -330,6 +334,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 		return nil, fmt.Errorf("list kueue workloads: %w", err)
 	}
 
+	apiVersion := gvr.Group + "/" + gvr.Version
 	var out []upgradeGangFinding
 	for i := range items {
 		u := &items[i]
@@ -344,7 +349,7 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 			continue
 		}
 		out = append(out, upgradeGangFinding{
-			apiVersion: gvrKueueWorkload.Group + "/" + gvrKueueWorkload.Version,
+			apiVersion: apiVersion,
 			kind:       "Workload",
 			ns:         u.GetNamespace(),
 			name:       u.GetName(),

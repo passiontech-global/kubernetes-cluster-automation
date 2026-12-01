@@ -15,8 +15,10 @@ import (
 	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
@@ -1426,6 +1428,53 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			}
 			if tc.verify != nil {
 				tc.verify(t, cs, sctx, chk)
+			}
+		})
+	}
+}
+
+func TestTopologyPatchAbsorbs403And404And409WithoutInfraErr(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"403 Forbidden", apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "api", errors.New("forbidden"))},
+		{"404 NotFound", apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, "api")},
+		{"409 Conflict", apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "deployments"}, "api", errors.New("conflict"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dep := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", UID: "dep-1"},
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+								TopologyKey:       corev1.LabelTopologyZone,
+								WhenUnsatisfiable: corev1.DoNotSchedule,
+								MaxSkew:           1,
+							}},
+						},
+					},
+				},
+			}
+			cs := fake.NewSimpleClientset(
+				zoneWorkerNode("worker-a", "az-a", true, false),
+				dep,
+			)
+			cs.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			p := testProberDyn(cs, probetest.OpDyn())
+			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			defer probetest.VerifySweep(sctx)
+
+			var rep probefw.SweepReport
+			chk.relaxDeployment(sctx, logr.Discard(), &rep, dep, []string{"az-b"}, base)
+			res := rep.Verdict("topology: ", ", ")
+			if res.Infra != nil {
+				t.Fatalf("%s must not set InfraErr, got %v", tc.name, res.Infra)
 			}
 		})
 	}

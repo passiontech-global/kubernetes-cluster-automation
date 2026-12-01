@@ -196,6 +196,15 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	hasGPUFleet := hasGPUNodes || len(gpuPods) > 0
+	if !hasGPUFleet {
+		// Clean no-op on clusters without GPU nodes or GPU pods (0 PromQL queries).
+		c.throttleFirstSeen.Prune(func(string) bool { return false })
+		c.zombieFirstSeen.Prune(func(string) bool { return false })
+		c.prevFBUsed = nil
+		stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
+		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
+		return probefw.Result{Pass: true}
+	}
 
 	// Query DCGM PromQL signals concurrently when Prometheus is configured.
 	var (
@@ -204,7 +213,9 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	)
 	promConfigured := true
 	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
-		promConfigured = false
+		if !strings.Contains(epErr.Error(), "prometheus circuit open") {
+			promConfigured = false
+		}
 		throttleErr, remapErr, utilErr, fbErr = epErr, epErr, epErr, epErr
 	} else {
 		var eg errgroup.Group
@@ -226,17 +237,6 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 			return nil
 		})
 		_ = eg.Wait()
-	}
-
-	hasDCGMData := len(throttleSamples) > 0 || len(remapSamples) > 0 || len(utilSamples) > 0 || len(fbSamples) > 0
-	if !hasGPUFleet && !hasDCGMData {
-		// Clean no-op on clusters without GPU nodes or DCGM metrics.
-		c.throttleFirstSeen.Prune(func(string) bool { return false })
-		c.zombieFirstSeen.Prune(func(string) bool { return false })
-		c.prevFBUsed = nil
-		stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)
-		zombieRep.Close(&c.zombieEmitted, gpuZombieWorkloadGauge.DeleteLabelValues)
-		return probefw.Result{Pass: true}
 	}
 
 	eventsEmitted := 0

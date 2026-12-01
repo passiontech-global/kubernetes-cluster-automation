@@ -316,6 +316,12 @@ func ksmLogTailWedge(ctx context.Context, cs kubernetes.Interface,
 func (p *controllerLeaseGuardCheck) ksmReflectorErrorIncrease(
 	ctx context.Context, pod *corev1.Pod) (float64, error) {
 
+	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
+		if strings.Contains(epErr.Error(), "prometheus circuit open") {
+			return 0, epErr
+		}
+		return 0, nil
+	}
 	// Each side defaults to vector(0): bare `sum + sum` yields an
 	// EMPTY vector when only one of the two error counters exists
 	// (PromQL arithmetic drops absent operands) — e.g. a wedge that

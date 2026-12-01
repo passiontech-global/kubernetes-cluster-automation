@@ -2,6 +2,8 @@ package apiserver
 
 import (
 	"context"
+	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
@@ -230,5 +234,64 @@ func TestEtcdClusterHealthGuardPromQueryErrorReportsInfraWithoutPriorAlert(t *te
 	}
 	if queries.Load() != 6 {
 		t.Fatalf("expected all 6 independent PromQL queries to finish without cross-cancel, got %d", queries.Load())
+	}
+}
+
+type etcdRTFunc func(*http.Request) (*http.Response, error)
+
+func (f etcdRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestEtcdClusterHealthGuardB7LabelPrecedenceAndCircuitOpenInfra(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	// 1) B7: etcd_cluster takes precedence over external VMAgent cluster label.
+	s := promq.Sample{
+		Metric: map[string]string{
+			"cluster":      "external-vmagent-cluster",
+			"etcd_cluster": "prod-etcd",
+			"member":       "etcd-0",
+		},
+	}
+	cluster, member := extractEtcdIdentity(s)
+	if cluster != "prod-etcd" || member != "etcd-0" {
+		t.Fatalf("extractEtcdIdentity = (%q, %q), want (prod-etcd, etcd-0)", cluster, member)
+	}
+
+	// 2) Circuit open from PromEndpointCtx preserves InfraErr (B20), while unconfigured Prom skips cleanly.
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+
+	var apiQueries atomic.Int32
+	client := &http.Client{Transport: etcdRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			apiQueries.Add(1)
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+
+	d := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	d.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	d.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	d.HTTPClient = client
+
+	sctx := probetest.SweepCtx(context.Background(), d)
+	for i := range 3 {
+		_, _ = d.PromQuery(sctx, "up{"+string(rune('a'+i))+"=\"1\"}")
+	}
+	beforeQueries := apiQueries.Load()
+
+	chk := NewEtcdClusterHealthGuardCheck(d)
+	res := chk.Run(sctx)
+	if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected Pass=false with circuit-open Infra error, got %+v", res)
+	}
+	if apiQueries.Load() != beforeQueries {
+		t.Fatalf("expected 0 extra PromQL queries when circuit is open, got %d", apiQueries.Load()-beforeQueries)
 	}
 }

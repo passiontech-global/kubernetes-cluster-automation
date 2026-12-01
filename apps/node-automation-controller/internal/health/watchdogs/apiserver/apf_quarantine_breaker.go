@@ -161,6 +161,9 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 
 	if _, err := c.PromEndpointCtx(ctx); err != nil {
 		log.V(1).Info("apf-quarantine-breaker skipped: prometheus endpoint unavailable", "error", err)
+		if isPromCircuitOpen(err) {
+			return c.carryForwardResult(err)
+		}
 		return c.carryForwardResult(nil)
 	}
 

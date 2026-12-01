@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,12 +61,27 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(workloadImageResilienceRiskGauge, unboundedEmptyDirGauge, ghostEphemeralStorageGauge)
 }
 
+type imageAuditRisk struct {
+	ns       string
+	workload string
+	reason   string
+}
+
+type emptyDirAuditRisk struct {
+	ns       string
+	workload string
+	medium   string
+}
+
 type imageResilienceAuditorCheck struct {
 	*probefw.Deps
 
 	auditNamespaces            map[string]bool
 	failOnRisk                 bool
 	ephemeralBloatEvictEnabled bool
+	cadence                    probefw.HeavyCadence
+	lastWorkloadRisks          []imageAuditRisk
+	lastEmptyDirRisks          []emptyDirAuditRisk
 	emitted                    state.GaugeLedger[string]
 	emptyDirEmitted            state.GaugeLedger[string]
 	ghostEphemeralEmitted      state.GaugeLedger[string]
@@ -82,30 +98,43 @@ func NewImageResilienceAuditorCheck(d *probefw.Deps) probefw.Check {
 		auditNamespaces:            kube.ParseCommaSet(nsRaw),
 		failOnRisk:                 envx.Gate("NODE_AUTOMATION_IMAGE_RESILIENCE_FAIL_ON_RISK", false),
 		ephemeralBloatEvictEnabled: envx.Gate("NODE_AUTOMATION_EPHEMERAL_BLOAT_EVICT_ENABLED", false),
+		cadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameImageResilienceAuditor,
+		},
 	}
 }
 
 func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
-	deps, err := c.AllDeployments(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list deployments: %w", err)}
-	}
-	stss, err := c.AllStatefulSets(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list statefulsets: %w", err)}
-	}
-	dss, err := c.AllDaemonSets(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list daemonsets: %w", err)}
-	}
-	pods, err := c.AllPods(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
-	}
-
 	now := c.Now()
 	log := logf.FromContext(ctx)
 	c.emptyDirEvents.PruneExpired(now, 2*emptyDirEventCooldown)
+	if c.cadence.Interval == 0 && c.cadence.Cycles == 0 {
+		c.cadence.Interval = probefw.HeavyScanInterval
+	}
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameImageResilienceAuditor
+	}
+
+	var pods []corev1.Pod
+	if due, _ := c.cadence.DueIn(ctx, now); due {
+		var err error
+		var workloadRisks []imageAuditRisk
+		var emptyDirRisks []emptyDirAuditRisk
+		pods, workloadRisks, emptyDirRisks, err = c.scanWorkloadsAndEmptyDirs(ctx, log, now)
+		if err != nil {
+			return probefw.Result{Infra: err}
+		}
+		c.lastWorkloadRisks = workloadRisks
+		c.lastEmptyDirRisks = emptyDirRisks
+		c.cadence.Record(now, probefw.Result{Pass: true})
+	} else {
+		var err error
+		pods, err = c.AllPods(ctx)
+		if err != nil {
+			return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+		}
+	}
 
 	var rep probefw.SweepReport
 	var emptyDirRep probefw.SweepReport
@@ -113,14 +142,72 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 	flagged := map[string]bool{}
 	emptyDirFlagged := map[string]bool{}
 
+	for _, r := range c.lastWorkloadRisks {
+		c.recordRisk(&rep, flagged, r.ns, r.workload, r.reason)
+	}
+	for _, r := range c.lastEmptyDirRisks {
+		key := r.ns + "/" + r.workload + "/" + r.medium
+		if emptyDirFlagged[key] {
+			continue
+		}
+		emptyDirFlagged[key] = true
+		emptyDirRep.Flag(unboundedEmptyDirGauge, key, []string{r.ns, r.workload, r.medium})
+		if c.failOnRisk {
+			rep.Find(fmt.Sprintf("%s/%s (unbounded_emptydir_%s)", r.ns, r.workload, r.medium))
+		}
+	}
+
+	c.auditGhostEphemeralStorage(ctx, log, now, pods, &rep, &ghostEphemeralRep)
+
+	ghostEphemeralRep.Close(&c.ghostEphemeralEmitted, ghostEphemeralStorageGauge.DeleteLabelValues)
+	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
+	return rep.Result(&c.emitted, workloadImageResilienceRiskGauge.DeleteLabelValues,
+		"workload image resilience risk: ", ", ")
+}
+
+func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+) ([]corev1.Pod, []imageAuditRisk, []emptyDirAuditRisk, error) {
+	deps, err := c.AllDeployments(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("list deployments: %w", err)
+	}
+	stss, err := c.AllStatefulSets(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("list statefulsets: %w", err)
+	}
+	dss, err := c.AllDaemonSets(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("list daemonsets: %w", err)
+	}
+	pods, err := c.AllPods(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("list pods: %w", err)
+	}
+
+	var workloadRisks []imageAuditRisk
+	var emptyDirRisks []emptyDirAuditRisk
+	seenRisk := map[string]bool{}
+	seenEmptyDir := map[string]bool{}
+
 	auditImages := func(ns, kind, name string, spec corev1.PodSpec) {
 		workload := kind + "/" + name
 		checkContainer := func(ctr corev1.Container) {
 			if ctr.ImagePullPolicy == corev1.PullAlways {
-				c.recordRisk(&rep, flagged, ns, workload, imageRiskPullPolicyAlways)
+				k := ns + "/" + workload + "/" + imageRiskPullPolicyAlways
+				if !seenRisk[k] {
+					seenRisk[k] = true
+					workloadRisks = append(workloadRisks, imageAuditRisk{ns: ns, workload: workload, reason: imageRiskPullPolicyAlways})
+				}
 			}
 			if hasMutableImageTag(ctr.Image) {
-				c.recordRisk(&rep, flagged, ns, workload, imageRiskMutableTag)
+				k := ns + "/" + workload + "/" + imageRiskMutableTag
+				if !seenRisk[k] {
+					seenRisk[k] = true
+					workloadRisks = append(workloadRisks, imageAuditRisk{ns: ns, workload: workload, reason: imageRiskMutableTag})
+				}
 			}
 		}
 		for i := range spec.InitContainers {
@@ -132,6 +219,9 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	auditEmptyDirs := func(ns, kind, name string, uid types.UID, spec corev1.PodSpec) {
+		if probefw.IsProtectedSystemNamespace(ns) {
+			return
+		}
 		var memVols, diskVols []string
 		for i := range spec.Volumes {
 			v := &spec.Volumes[i]
@@ -157,14 +247,11 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 			}
 			slices.Sort(vols)
 			key := ns + "/" + workload + "/" + medium
-			if emptyDirFlagged[key] {
+			if seenEmptyDir[key] {
 				return
 			}
-			emptyDirFlagged[key] = true
-			emptyDirRep.Flag(unboundedEmptyDirGauge, key, []string{ns, workload, medium})
-			if c.failOnRisk {
-				rep.Find(fmt.Sprintf("%s/%s (unbounded_emptydir_%s)", ns, workload, medium))
-			}
+			seenEmptyDir[key] = true
+			emptyDirRisks = append(emptyDirRisks, emptyDirAuditRisk{ns: ns, workload: workload, medium: medium})
 			var riskDesc string
 			if medium == emptyDirMediumMemory {
 				riskDesc = "with medium=Memory and no sizeLimit (host OOM vector)"
@@ -251,12 +338,7 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		auditEmptyDirs(pod.Namespace, "Pod", pod.Name, pod.UID, pod.Spec)
 	}
 
-	c.auditGhostEphemeralStorage(ctx, log, now, pods, &rep, &ghostEphemeralRep)
-
-	ghostEphemeralRep.Close(&c.ghostEphemeralEmitted, ghostEphemeralStorageGauge.DeleteLabelValues)
-	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
-	return rep.Result(&c.emitted, workloadImageResilienceRiskGauge.DeleteLabelValues,
-		"workload image resilience risk: ", ", ")
+	return pods, workloadRisks, emptyDirRisks, nil
 }
 
 func (c *imageResilienceAuditorCheck) recordRisk(

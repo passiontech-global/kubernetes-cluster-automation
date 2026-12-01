@@ -419,3 +419,37 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 		t.Fatal("partial GVR restore failure must keep reliefDue armed for retry")
 	}
 }
+
+func TestWriteStormReliefScanHeavyCadenceStartupStagger(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ks := fluxKS("apps", "was-stormed", true,
+		map[string]string{kube.AnnoWriteStormSuspendedBy: "2025-01-01T00:00:00Z"}, true)
+	dyn := probetest.OpDyn(ks)
+	var listCalls int
+	dyn.PrependReactor("list", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		return false, nil, nil
+	})
+	d, _ := stormDeps(t, 0, 0, nil)
+	d.Dyn = dyn
+	probetest.FreezeNow(d, base)
+
+	ch := NewAPIServerWriteStormCheck(d).(*apiserverWriteStormCheck)
+	// WithSweepStagger (production intervals >=5m): skips startup AllUnstructured relief scan until cadence is due.
+	sctxStagger := probefw.WithSweepStagger(probetest.SweepCtx(ctx, ch.Deps))
+	if res := ch.Run(sctxStagger); !res.Pass {
+		t.Fatalf("staggered startup sweep must pass: %+v", res)
+	}
+	if listCalls != 0 || !ch.reliefDue {
+		t.Fatalf("expected startup relief scan deferred under WithSweepStagger, listCalls=%d reliefDue=%v", listCalls, ch.reliefDue)
+	}
+
+	// Advancing past HeavyScanInterval runs the deferred restore scan cleanly.
+	probetest.FreezeNow(d, base.Add(probefw.HeavyScanInterval+time.Minute))
+	if res := ch.Run(probefw.WithSweepStagger(probetest.SweepCtx(ctx, ch.Deps))); !res.Pass {
+		t.Fatalf("due relief sweep must pass: %+v", res)
+	}
+	if listCalls == 0 || ch.reliefDue {
+		t.Fatalf("expected relief scan executed after HeavyScanInterval, listCalls=%d reliefDue=%v", listCalls, ch.reliefDue)
+	}
+}

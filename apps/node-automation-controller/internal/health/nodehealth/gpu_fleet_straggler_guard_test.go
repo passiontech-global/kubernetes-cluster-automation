@@ -8,7 +8,10 @@
 package nodehealth
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,13 +95,25 @@ func gpuTestPod(ns, name, node string, ownerKind, ownerName string) *corev1.Pod 
 
 func TestGPUFleetStragglerGuardNonGPUNoOp(t *testing.T) {
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var promHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		promHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
 	cs := fake.NewSimpleClientset(gpuTestNode("cpu-worker-1", 0, false, now))
 	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p.Deps, now)
 
 	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op Pass on non-GPU cluster, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 DCGM PromQL queries on non-GPU cluster, got %d", promHits.Load())
 	}
 }
 

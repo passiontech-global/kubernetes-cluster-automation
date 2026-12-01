@@ -467,4 +467,50 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 		map[string]string{"namespace": "apps", "workload": "Deployment/api"}); ok {
 		t.Fatal("expected ratelimit gauge pruned for Deployment/api after recovery")
 	}
+
+	// B28: FluxKind passed to PatchObject/FluxPatchGate must be lowercase "deployment".
+	var gotFluxKind string
+	heal.SetFluxConflictHook(func(sig heal.FluxConflictSignal) {
+		gotFluxKind = sig.Kind
+	})
+	t.Cleanup(func() { heal.SetFluxConflictHook(nil) })
+
+	heal.ConfigureFluxConflictLoop(1, 30*time.Minute)
+	depFlux := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "flux-api",
+			UID:       "uid-dep-flux",
+			Annotations: map[string]string{
+				annoImagePull429Pause: "true",
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kustomize-controller"}},
+		},
+	}
+	rsFlux := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "flux-api-rs",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "flux-api", Controller: ptr.To(true)}},
+		},
+	}
+	podFlux := imagePullWaitingPod("apps", "flux-api-pod", "ImagePullBackOff",
+		"toomanyrequests: You have reached your pull rate limit", 2*time.Minute)
+	podFlux.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "flux-api-rs", Controller: ptr.To(true)}}
+	csFlux := fake.NewSimpleClientset(depFlux, rsFlux, podFlux)
+	pFlux := testProber(csFlux)
+	pFlux.Now = func() time.Time { return base }
+	chkFlux := probetest.MustCheck[*imagePullStormCheck](t, pFlux)
+	// Sweep 1 pauses depFlux (records FluxPatchGate sighting #1).
+	_ = chkFlux.Run(probetest.SweepCtx(ctx, pFlux.Deps))
+	// Simulate Flux reverting spec.paused=false -> Sweep 2 hits FluxPatchGate with FluxKind="deployment".
+	reverted, _ := csFlux.AppsV1().Deployments("apps").Get(ctx, "flux-api", metav1.GetOptions{})
+	reverted.Spec.Paused = false
+	_, _ = csFlux.AppsV1().Deployments("apps").Update(ctx, reverted, metav1.UpdateOptions{})
+	pFlux.InvalidateDeployments(ctx)
+	base = base.Add(time.Minute)
+	_ = chkFlux.Run(probetest.SweepCtx(ctx, pFlux.Deps))
+	if gotFluxKind != "deployment" {
+		t.Fatalf("FluxKind = %q, want lowercase \"deployment\"", gotFluxKind)
+	}
 }

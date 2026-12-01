@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -56,6 +57,10 @@ func aiGangMakeCR(apiVersion, kind, ns, name string, conds ...map[string]any) *u
 }
 
 func aiGangMakePod(ns, name string, labels map[string]string, phase corev1.PodPhase, ready corev1.ConditionStatus, condSince time.Time) *corev1.Pod {
+	var nodeName string
+	if phase == corev1.PodRunning {
+		nodeName = "gpu-node-1"
+	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:         ns,
@@ -63,6 +68,9 @@ func aiGangMakePod(ns, name string, labels map[string]string, phase corev1.PodPh
 			UID:               types.UID("pod-" + ns + "-" + name),
 			CreationTimestamp: metav1.NewTime(condSince),
 			Labels:            labels,
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeName,
 		},
 		Status: corev1.PodStatus{
 			Phase: phase,
@@ -325,4 +333,101 @@ func TestAITrainingGangGuardOptInEvictionAndDryRunGuardrails(t *testing.T) {
 			t.Fatalf("maintenance hold must suppress eviction, got %d", holdEvicts.Load())
 		}
 	})
+}
+
+func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
+	aiGangStallGauge.Reset()
+	t.Cleanup(aiGangStallGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	old := base.Add(-25 * time.Minute)
+	t.Setenv(aiGangEvictEnv, "true")
+
+	// 1) B8: Pending pod with PodScheduled=False (Unschedulable) must NOT be treated as wedged or evicted.
+	ptUnsched := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "scale-pt")
+	podRun := aiGangMakePod("ml", "scale-pt-master-0", map[string]string{aiGangLabelPyTorch: "scale-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	podUnsched := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ml", Name: "scale-pt-worker-0", UID: "pod-unsched",
+			CreationTimestamp: metav1.NewTime(old),
+			Labels:            map[string]string{aiGangLabelPyTorch: "scale-pt"},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", LastTransitionTime: metav1.NewTime(old)},
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(old)},
+			},
+		},
+	}
+	cs1 := fake.NewSimpleClientset(podRun.DeepCopy(), podUnsched)
+	var evict1 atomic.Int32
+	cs1.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			evict1.Add(1)
+		}
+		return false, nil, nil
+	})
+	d1 := probetest.NewDeps(cs1, testutil.NewFakeDyn(aiGangListKinds(), ptUnsched))
+	probetest.FreezeNow(d1, base)
+	res1 := probetest.RunCheck(ctx, d1, NewAITrainingGangGuardCheck(d1))
+	if !res1.Pass || evict1.Load() != 0 {
+		t.Fatalf("Unschedulable Pending pod must be excluded from wedgedPods/eviction, got res=%+v evicts=%d", res1, evict1.Load())
+	}
+
+	// 2) B8: evictOneWedgedRank must NOT evict an unscheduled (NodeName == "") pod.
+	ptNoNode := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "nonode-pt")
+	podRun2 := aiGangMakePod("ml", "nonode-pt-master-0", map[string]string{aiGangLabelPyTorch: "nonode-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	podPendingNoNode := aiGangMakePod("ml", "nonode-pt-worker-0", map[string]string{aiGangLabelPyTorch: "nonode-pt"}, corev1.PodPending, corev1.ConditionFalse, old)
+	podPendingNoNode.Spec.NodeName = ""
+	cs2 := fake.NewSimpleClientset(podRun2, podPendingNoNode)
+	var evict2 atomic.Int32
+	cs2.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			evict2.Add(1)
+		}
+		return false, nil, nil
+	})
+	d2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(aiGangListKinds(), ptNoNode))
+	probetest.FreezeNow(d2, base)
+	res2 := probetest.RunCheck(ctx, d2, NewAITrainingGangGuardCheck(d2))
+	if res2.Pass {
+		t.Fatal("expected gang deadlock detected on scheduled-less non-Unschedulable Pending pod")
+	}
+	if evict2.Load() != 0 {
+		t.Fatalf("unscheduled pod (NodeName==\"\") must NOT be evicted, got %d evictions", evict2.Load())
+	}
+
+	// 3) B28: 403 Forbidden from EvictPodNotFound refunds fleet budget + TargetBreaker and skips metrics.IncError.
+	heal.ConfigureBudget(1, time.Hour)
+	heal.ConfigureTargetBreaker(1, time.Hour)
+	t.Cleanup(func() {
+		heal.ConfigureBudget(0, 0)
+		heal.ConfigureTargetBreaker(0, 0)
+	})
+	pt403 := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "forbidden-pt")
+	podRun3 := aiGangMakePod("ml", "forbidden-pt-master-0", map[string]string{aiGangLabelPyTorch: "forbidden-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	podWedged := aiGangMakePod("ml", "forbidden-pt-worker-0", map[string]string{aiGangLabelPyTorch: "forbidden-pt"}, corev1.PodRunning, corev1.ConditionFalse, old)
+	cs3 := fake.NewSimpleClientset(podRun3, podWedged)
+	cs3.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, podWedged.Name, errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	d3 := probetest.NewDeps(cs3, testutil.NewFakeDyn(aiGangListKinds(), pt403))
+	d3.Name = "test-ai-gang-403"
+	probetest.FreezeNow(d3, base)
+	chk3 := NewAITrainingGangGuardCheck(d3)
+	_ = probetest.RunCheck(ctx, d3, chk3)
+
+	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-ai-gang-403"}); m != nil && m.GetCounter().GetValue() != 0 {
+		t.Fatalf("403 Forbidden eviction must not call metrics.IncError, got %v", m.GetCounter().GetValue())
+	}
+	if proceed, unverifiable := d3.HealAllowed(ctx, logr.Discard(), nil, "probe-budget", time.Minute, base); !proceed || unverifiable {
+		t.Fatalf("403 Forbidden eviction must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
+	}
+	if allowed, reason := heal.TryAcquireTarget(CheckNameAITrainingGangGuard, "ml/PyTorchJob/forbidden-pt", base); !allowed {
+		t.Fatalf("403 Forbidden eviction must refund TargetBreaker (reason=%q)", reason)
+	}
 }

@@ -274,3 +274,56 @@ func TestK8sVersionSkewAPIGuardCachesServerVersionPerCadence(t *testing.T) {
 		t.Fatalf("ServerVersion calls after 30m cadence = %d, want 2", calls)
 	}
 }
+
+func TestMajorityValueNoFalsePositiveOnTiesAndSmallClusters(t *testing.T) {
+	cases := []struct {
+		name   string
+		counts map[string]int
+		want   string
+	}{
+		{"single value", map[string]int{"6.8.0": 3}, ""},
+		{"2-node 1v1 split", map[string]int{"6.8.0": 1, "6.6.0": 1}, ""},
+		{"4-node 50/50 rolling upgrade", map[string]int{"6.8.0": 2, "6.6.0": 2}, ""},
+		{"3-node 1/1/1 split", map[string]int{"a": 1, "b": 1, "c": 1}, ""},
+		{"4-node 2/1/1 plurality without strict majority", map[string]int{"a": 2, "b": 1, "c": 1}, ""},
+		{"3-node 2/1 strict majority", map[string]int{"6.8.0": 2, "6.6.0": 1}, "6.8.0"},
+		{"4-node 3/1 strict majority", map[string]int{"containerd://1.7": 3, "containerd://1.6": 1}, "containerd://1.7"},
+	}
+	for _, tc := range cases {
+		if got := majorityValue(tc.counts); got != tc.want {
+			t.Errorf("%s: majorityValue(%v) = %q, want %q", tc.name, tc.counts, got, tc.want)
+		}
+	}
+
+	// End-to-end 2-node split and 4-node 50/50 upgrade must Pass with 0 skew findings.
+	k8sVersionSkewGauge.Reset()
+	t.Cleanup(k8sVersionSkewGauge.Reset)
+	for _, nodes := range [][]*corev1.Node{
+		{
+			makeSkewNode("n1", "v1.33.1", "containerd://1.7.20", "6.8.0"),
+			makeSkewNode("n2", "v1.33.1", "containerd://1.7.21", "6.9.0"),
+		},
+		{
+			makeSkewNode("n1", "v1.33.1", "containerd://1.7.20", "6.8.0"),
+			makeSkewNode("n2", "v1.33.1", "containerd://1.7.20", "6.8.0"),
+			makeSkewNode("n3", "v1.33.1", "containerd://1.7.21", "6.9.0"),
+			makeSkewNode("n4", "v1.33.1", "containerd://1.7.21", "6.9.0"),
+		},
+	} {
+		objs := make([]any, 0, len(nodes))
+		_ = objs
+		cs := fake.NewSimpleClientset(nodes[0], nodes[1])
+		if len(nodes) == 4 {
+			cs = fake.NewSimpleClientset(nodes[0], nodes[1], nodes[2], nodes[3])
+		}
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
+		chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+			return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.1"}, nil
+		}
+		res := probetest.RunCheck(context.Background(), d, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected Pass on %d-node tie/50-50 cluster, got %+v", len(nodes), res)
+		}
+	}
+}

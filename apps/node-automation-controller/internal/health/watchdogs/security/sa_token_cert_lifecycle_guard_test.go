@@ -435,3 +435,47 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 		t.Fatalf("env bounce=true should evict plain-pod after PDB clears, got %v", evOn)
 	}
 }
+
+func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testing.T) {
+	saTokenCertIssueGauge.Reset()
+	t.Cleanup(saTokenCertIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	srv := saTokenCertPromServer(t, func(string) []map[string]any {
+		return []map[string]any{{
+			"metric": map[string]string{"user": "system:serviceaccount:apps:sticky-sa"},
+			"value":  []any{float64(base.Unix()), "2.0"},
+		}}
+	})
+
+	cs := fake.NewSimpleClientset()
+	dyn := testutil.NewFakeDyn(saTokenCertListKinds())
+	d := probetest.NewDeps(cs, dyn)
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+
+	// Sweep 1: observe SA 401 -> seeds "sa401/apps/sticky-sa" in firstSeen.
+	probetest.FreezeNow(d, base)
+	_ = probetest.RunCheck(ctx, d, chk)
+	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base); !ok {
+		t.Fatal("expected sa401/apps/sticky-sa seeded in firstSeen after sweep 1")
+	}
+
+	// Sweep 2: PromEndpointCtx fails (e.g., circuit open / temporarily unavailable) -> must NOT wipe sa401/ keys.
+	d.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	_ = probetest.RunCheck(ctx, d, chk)
+	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base.Add(5*time.Minute)); !ok {
+		t.Fatal("PromEndpointCtx failure wiped sa401/ key from firstSeen (B15)")
+	}
+
+	// Sweep 3 at T+16m: Prom recovers -> immediately triggers 401 trap using preserved firstSeen!
+	d.Cfg.HTTPContent.URL = srv.URL
+	probetest.FreezeNow(d, base.Add(16*time.Minute))
+	res := probetest.RunCheck(ctx, d, chk)
+	if res.Pass {
+		t.Fatal("expected immediate 401 failure after Prom recovery with preserved firstSeen")
+	}
+}

@@ -69,8 +69,9 @@ type apiserverWriteStormCheck struct {
 	// non-storm sweep would census every Flux object cluster-wide
 	// just to discover nothing is stamped. Starts true so a
 	// controller restart still finds objects a previous process
-	// suspended.
-	reliefDue bool
+	// suspended, staggered across HeavyCadence on production sweeps.
+	reliefDue     bool
+	reliefCadence probefw.HeavyCadence
 	// suspended flips on the first delivered suspend patch and
 	// re-arms the restore pass on recovery.
 	suspended bool
@@ -82,8 +83,15 @@ type apiserverWriteStormCheck struct {
 
 // NewAPIServerWriteStormCheck builds the apiserver-write-storm-breaker check.
 func NewAPIServerWriteStormCheck(d *probefw.Deps) probefw.Check {
-	return &apiserverWriteStormCheck{Deps: d, reliefDue: true,
-		healEnabled: envx.Gate("NODE_AUTOMATION_WRITE_STORM_HEAL_ENABLED", true)}
+	return &apiserverWriteStormCheck{
+		Deps:      d,
+		reliefDue: true,
+		reliefCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameAPIServerWriteStorm,
+		},
+		healEnabled: envx.Gate("NODE_AUTOMATION_WRITE_STORM_HEAL_ENABLED", true),
+	}
 }
 
 const (
@@ -174,10 +182,12 @@ func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
 		sumSamples(p99) > writeStormP99Seconds
 	if !storm {
 		p.seen.Forget("storm")
-		if (p.reliefDue || p.suspended) &&
-			p.restoreSuspendedFlux(ctx, log, now) {
-			p.reliefDue = false
-			p.suspended = false
+		if p.suspended || (p.reliefDue && p.reliefScanDue(ctx, now)) {
+			if p.restoreSuspendedFlux(ctx, log, now) {
+				p.reliefDue = false
+				p.suspended = false
+				p.reliefCadence.Record(now, probefw.Result{Pass: true})
+			}
 		}
 		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
 			"apiserver write storm: ", ", ")
@@ -219,6 +229,17 @@ func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
 	p.suspendStormFlux(ctx, log, now)
 	return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
 		"apiserver write storm: ", ", ")
+}
+
+func (p *apiserverWriteStormCheck) reliefScanDue(ctx context.Context, now time.Time) bool {
+	if p.reliefCadence.Interval == 0 && p.reliefCadence.Cycles == 0 {
+		p.reliefCadence.Interval = probefw.HeavyScanInterval
+	}
+	if p.reliefCadence.StaggerKey == "" {
+		p.reliefCadence.StaggerKey = CheckNameAPIServerWriteStorm
+	}
+	due, _ := p.reliefCadence.DueIn(ctx, now)
+	return due
 }
 
 // emitWriteStormEvent fires ONE deduped Warning event per cooldown

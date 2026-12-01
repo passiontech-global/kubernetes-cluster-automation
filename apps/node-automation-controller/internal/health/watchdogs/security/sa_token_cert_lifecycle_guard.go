@@ -133,6 +133,7 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 	promOK := true
 	var affectedSAs []types.NamespacedName
 	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
+		promOK = false
 		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query", "error", epErr)
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unconfigured", func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap

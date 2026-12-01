@@ -422,7 +422,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		Action:        action,
 		Now:           now,
 		BudgetGranted: true,
-		FluxKind:      "Deployment",
+		FluxKind:      "deployment",
 		FluxKey:       fluxKey,
 	}, func(ctx context.Context) error {
 		_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(

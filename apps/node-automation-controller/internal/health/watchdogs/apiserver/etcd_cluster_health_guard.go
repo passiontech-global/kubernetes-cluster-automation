@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -111,6 +112,9 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	if _, err := c.PromEndpointCtx(ctx); err != nil {
 		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus endpoint unavailable", "error", err)
+		if isPromCircuitOpen(err) {
+			return c.carryForwardResult(err)
+		}
 		return c.carryForwardResult(nil)
 	}
 
@@ -280,8 +284,12 @@ func (c *etcdClusterHealthGuardCheck) carryForwardResult(err error) probefw.Resu
 		"etcd cluster issue: ", ", ")
 }
 
+func isPromCircuitOpen(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "prometheus circuit open")
+}
+
 func extractEtcdIdentity(s promq.Sample) (cluster, member string) {
-	cluster = cmp.Or(s.Label("cluster", "etcd_cluster", "namespace", "job"), "default")
+	cluster = cmp.Or(s.Label("etcd_cluster", "cluster", "namespace", "job"), "default")
 	member = cmp.Or(s.Label("member", "etcd_member", "instance", "node", "endpoint"), "unknown")
 	return cluster, member
 }

@@ -58,7 +58,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 		}
 		gangKey := f.cr.ns + "/" + f.cr.kind + "/" + f.cr.name
 		for _, p := range f.wedgedPods {
-			if p.DeletionTimestamp != nil || kube.PodReadyCond(p) {
+			if p.DeletionTimestamp != nil || kube.PodReadyCond(p) || p.Spec.NodeName == "" {
 				continue
 			}
 			candidates = append(candidates, evictCandidate{gangKey: gangKey, pod: p})
@@ -106,6 +106,9 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 			if apierrors.IsForbidden(err) {
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameAITrainingGangGuard, cand.gangKey, now)
+				log.Info("SKIP: ai training gang rank pod evict forbidden (403)",
+					"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+				continue
 			}
 			metrics.IncError(c.Name)
 			log.Error(err, "ai training gang rank pod evict failed",

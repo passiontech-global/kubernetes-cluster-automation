@@ -363,6 +363,9 @@ func (c *aiGangGuardCheck) evaluateGang(
 			healthySiblings++
 			continue
 		}
+		if aiGangIsUnschedulablePending(pod) {
+			continue
+		}
 
 		var reason string
 		var since time.Time
@@ -414,6 +417,18 @@ func (c *aiGangGuardCheck) evaluateGang(
 			cr.kind, cr.ns, cr.name, domReason, len(wedged), healthySiblings, aiGangStuckMinAge),
 		wedgedPods: wedged,
 	}, true
+}
+
+func aiGangIsUnschedulablePending(pod *corev1.Pod) bool {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse {
+			return true
+		}
+	}
+	return false
 }
 
 func aiGangHasUnreadySignal(pod *corev1.Pod) bool {

@@ -15,11 +15,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -173,12 +176,14 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 	}
 
 	t.Run("default pass emits gauge and prunes on recovery", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		cs := fake.NewSimpleClientset(
 			depRisk.DeepCopy(), stsExempt.DeepCopy(), dsTerminating.DeepCopy(),
 			nonCriticalDep.DeepCopy(), standalonePod.DeepCopy(), ownedPod.DeepCopy(),
 			mirrorPod.DeepCopy(), terminalPod.DeepCopy(),
 		)
 		p := testProber(cs)
+		probetest.FreezeNow(p.Deps, base)
 		ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
 		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
 		if !res.Pass {
@@ -206,13 +211,14 @@ func TestImageResilienceAuditor_PassiveDefaultAndFailOnRisk(t *testing.T) {
 			}
 		}
 
-		// Fix Deployment coredns and verify GaugeLedger deletes stale series.
+		// Fix Deployment coredns and advance past HeavyScanInterval so GaugeLedger deletes stale series.
 		fixed := depRisk.DeepCopy()
 		fixed.Spec.Template.Spec.InitContainers[0].Image = "ghcr.io/org/init:v1.0.0"
 		fixed.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
 		if _, err := cs.AppsV1().Deployments("kube-system").Update(ctx, fixed, metav1.UpdateOptions{}); err != nil {
 			t.Fatalf("update coredns: %v", err)
 		}
+		probetest.FreezeNow(p.Deps, base.Add(probefw.HeavyScanInterval+time.Minute))
 		ch.Run(probetest.SweepCtx(ctx, p.Deps))
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_workload_image_resilience_risk",
 			map[string]string{"namespace": "kube-system", "workload": "Deployment/coredns", "reason": imageRiskMutableTag}); ok {
@@ -465,8 +471,8 @@ func TestImageResilienceAuditor_UnboundedEmptyDir(t *testing.T) {
 		}
 	}
 
-	// Second sweep within 1h rate-limits events; fixing sizeLimit prunes gauge.
-	now = now.Add(10 * time.Minute)
+	// Second sweep within 1h rate-limits events; fixing sizeLimit and advancing past HeavyScanInterval prunes gauge.
+	now = now.Add(probefw.HeavyScanInterval + time.Minute)
 	memDep.Spec.Template.Spec.Volumes[0].EmptyDir.SizeLimit = ptr.To(resource.MustParse("128Mi"))
 	if _, err := cs.AppsV1().Deployments("user-app").Update(ctx, memDep, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -479,6 +485,91 @@ func TestImageResilienceAuditor_UnboundedEmptyDir(t *testing.T) {
 	evsAfter, _ := cs.EventsV1().Events("user-app").List(ctx, metav1.ListOptions{})
 	if len(evsAfter.Items) != 2 {
 		t.Fatalf("expected UnboundedEmptyDirRisk rate-limited at 2 events, got %d", len(evsAfter.Items))
+	}
+}
+
+func TestImageResilienceAuditor_SkipsProtectedNSEmptyDirAndHeavyCadence(t *testing.T) {
+	t.Cleanup(func() {
+		unboundedEmptyDirGauge.Reset()
+		workloadImageResilienceRiskGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	sysDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "coredns", UID: "uid-sys"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "coredns", Image: "registry.k8s.io/coredns:v1.11.1"}},
+					Volumes: []corev1.Volume{{
+						Name:         "config-tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					}},
+				},
+			},
+		},
+	}
+	userDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "user-app", Name: "scratch", UID: "uid-user"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "nginx:1.25.4"}},
+					Volumes: []corev1.Volume{{
+						Name:         "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					}},
+				},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(sysDep, userDep)
+	var depListCalls int
+	cs.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		depListCalls++
+		return false, nil, nil
+	})
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+	ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
+
+	// Sweep 1 (no WithSweepStagger): executes immediately on sweep #1, skips kube-system emptyDir.
+	res1 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res1.Pass || depListCalls != 1 {
+		t.Fatalf("sweep 1: pass=%v depListCalls=%d, want pass=true depListCalls=1", res1.Pass, depListCalls)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "kube-system", "workload": "Deployment/coredns", "medium": "disk"}); ok {
+		t.Fatal("auditEmptyDirs must skip protected system namespace kube-system")
+	}
+	sysEvs, _ := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	if len(sysEvs.Items) != 0 {
+		t.Fatalf("expected 0 UnboundedEmptyDirRisk events in kube-system, got %d", len(sysEvs.Items))
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "user-app", "workload": "Deployment/scratch", "medium": "disk"}); !ok || v != 1 {
+		t.Fatalf("expected user-app unbounded_emptydir=1, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 2 at +10m (within HeavyScanInterval): 0 deployment list calls, carries gauge forward.
+	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+	_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if depListCalls != 1 {
+		t.Fatalf("within HeavyScanInterval expected 0 extra deployment list calls, got %d", depListCalls)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_unbounded_emptydir",
+		map[string]string{"namespace": "user-app", "workload": "Deployment/scratch", "medium": "disk"}); !ok || v != 1 {
+		t.Fatalf("expected carried user-app unbounded_emptydir=1 within HeavyScanInterval, got (%v, %v)", v, ok)
+	}
+
+	// Sweep 3 past HeavyScanInterval: re-scans.
+	probetest.FreezeNow(p.Deps, base.Add(probefw.HeavyScanInterval+time.Minute))
+	_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	if depListCalls != 2 {
+		t.Fatalf("past HeavyScanInterval expected re-scan (depListCalls=2), got %d", depListCalls)
 	}
 }
 

@@ -210,3 +210,76 @@ func TestK8sUpgradeGangGuardPartialScanErrorCarriesActiveGauges(t *testing.T) {
 		t.Fatalf("expected PodGroup gauge carried across partial scan error, got %v", m)
 	}
 }
+
+func TestK8sUpgradeGangGuardKueueV1Beta2PreferredAndV1Beta1Fallback(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	k8sUpgradeGangIssueGauge.Reset()
+	t.Cleanup(k8sUpgradeGangIssueGauge.Reset)
+
+	// 1) v1beta2 served -> detects stuck Workload under kueue.x-k8s.io/v1beta2 without touching v1beta1.
+	kwV1Beta2 := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "Workload",
+		"metadata":   map[string]any{"namespace": "ml", "name": "wl-v1beta2", "uid": "kw-v1b2"},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":               "QuotaReserved",
+				"status":             "False",
+				"reason":             "Inadmissible",
+				"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+			}},
+		},
+	}}
+	kinds := gangListKinds()
+	kinds[gvrKueueWorkloadV1Beta2] = "WorkloadList"
+	dyn := testutil.NewFakeDyn(kinds, kwV1Beta2)
+	var v1beta1Listed bool
+	dyn.PrependReactor("list", "workloads", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetResource().Version == "v1beta1" {
+			v1beta1Listed = true
+		}
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected failure for stuck v1beta2 Kueue Workload, got %+v", res)
+	}
+	if v1beta1Listed {
+		t.Fatal("expected v1beta2 served to skip v1beta1 fallback list")
+	}
+	if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+		"namespace": "ml", "kind": "Workload", "name": "wl-v1beta2", "reason": reasonKueueWorkloadStuck,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected gauge=1 for v1beta2 Workload, got %v", m)
+	}
+
+	// 2) v1beta2 returns 404 NotFound -> falls back cleanly to v1beta1.
+	kwV1Beta1 := kwV1Beta2.DeepCopy()
+	kwV1Beta1.SetAPIVersion("kueue.x-k8s.io/v1beta1")
+	kwV1Beta1.SetName("wl-v1beta1")
+	dyn2 := testutil.NewFakeDyn(kinds, kwV1Beta1)
+	dyn2.PrependReactor("list", "workloads", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetResource().Version == "v1beta2" {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "workloads"}, "")
+		}
+		return false, nil, nil
+	})
+	p2 := testProberDyn(fake.NewSimpleClientset(), dyn2)
+	probetest.FreezeNow(p2.Deps, base)
+	chk2 := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p2)
+	res2 := probetest.RunCheck(ctx, p2.Deps, chk2)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected failure for stuck v1beta1 fallback Workload, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+		"namespace": "ml", "kind": "Workload", "name": "wl-v1beta1", "reason": reasonKueueWorkloadStuck,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected gauge=1 for v1beta1 fallback Workload, got %v", m)
+	}
+}

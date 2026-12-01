@@ -13,8 +13,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -701,5 +704,47 @@ func TestCheckOperatorWorkqueuesUnownedPodSpendsNoBudget(t *testing.T) {
 	if !proceed || unverifiable {
 		t.Fatalf("unowned leader pod spent a budget token: Gate = (%v,%v)",
 			proceed, unverifiable)
+	}
+}
+
+func TestCheckOperatorWorkqueues403ForbiddenRefundsBudgetAndSkipsIncError(t *testing.T) {
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "scylla-operator", kcmReasonStaleGen)
+
+	base := time.Now()
+	leader := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "scylla-operator", Name: "scylla-operator-403",
+			UID:             types.UID("leader-uid-403"),
+			Labels:          map[string]string{"app.kubernetes.io/name": "scylla-operator"},
+			OwnerReferences: shCtlrOwned("scylla-operator-rs"),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(
+		shLease("scylla-operator", "scylla-operator-lock",
+			"scylla-operator-403_uid", 2*time.Second, base),
+		leader)
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "scylla-operator-403", nil)
+	})
+	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
+		"scylla", "db", 5, 3)
+	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p.Now = func() time.Time { return base }
+	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	chk.Deps.Name = "test-op-wq-403-refund"
+	chk.opFirstSeen.Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
+
+	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		t.Fatal("stuck signature must FAIL")
+	}
+	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-op-wq-403-refund"}); m != nil && m.GetCounter().GetValue() != 0 {
+		t.Fatalf("403 Pod Delete must not call metrics.IncError, got %v", m.GetCounter().GetValue())
+	}
+	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
+	if !proceed || unverifiable {
+		t.Fatalf("403 Pod Delete leaked fleet budget grant: Gate = (%v,%v)", proceed, unverifiable)
 	}
 }

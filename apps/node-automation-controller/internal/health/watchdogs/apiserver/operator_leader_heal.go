@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -145,6 +146,11 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 		// ours to reap.
 		didDelete, err := heal.DeletePod(ctx, p.CS, nil, "", pod, now)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				log.Info("SKIP: stuck operator leader delete forbidden (403)",
+					"pod", pod.Namespace+"/"+pod.Name, "operator", op.name, "error", err)
+				continue
+			}
 			apiErr = true
 			metrics.IncError(p.Name)
 			log.Error(err, "stuck operator leader delete failed",
