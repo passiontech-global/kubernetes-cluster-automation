@@ -121,6 +121,9 @@ func (c *CooldownSet) Forget(key string) {
 // partial keep set would wipe live cooldowns). keep receives the
 // key AND its last-action stamp so age-based retention ("drop
 // stamps older than the longest cooldown") needs no second lookup.
+//
+// Lock-safety: Prune holds c.mu.Lock() across calls to keep, so
+// keep must not call any method on c (doing so will deadlock).
 func (c *CooldownSet) Prune(keep func(key string, last time.Time) bool) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -257,6 +260,32 @@ func (l *FirstSeenLedger) Forget(key string) {
 	}
 }
 
+// Len reports how many keys are currently tracked.
+func (l *FirstSeenLedger) Len() int {
+	return len(l.seen)
+}
+
+// Clear drops every tracked first-seen entry.
+func (l *FirstSeenLedger) Clear() {
+	l.seen = nil
+}
+
+// PruneExpired evicts every entry older than maxAge (or further in the
+// future than cooldownFutureSkew) and returns the evicted count.
+func (l *FirstSeenLedger) PruneExpired(now time.Time, maxAge time.Duration) int {
+	pruned := 0
+	for k, first := range l.seen {
+		if delta := now.Sub(first); delta > maxAge || delta < -cooldownFutureSkew {
+			delete(l.seen, k)
+			pruned++
+		}
+	}
+	if len(l.seen) == 0 {
+		l.seen = nil
+	}
+	return pruned
+}
+
 // Prune deletes every tracked key for which keep returns false and
 // returns how many were dropped. Call once per sweep with the set of
 // still-live signatures so resolved conditions re-arm; an empty keep
@@ -301,6 +330,16 @@ func (s *SeenSet) Add(key string) bool {
 func (s *SeenSet) Has(key string) bool {
 	_, ok := s.set[key]
 	return ok
+}
+
+// Len reports how many keys are currently tracked.
+func (s *SeenSet) Len() int {
+	return len(s.set)
+}
+
+// Clear drops every tracked key.
+func (s *SeenSet) Clear() {
+	s.set = nil
 }
 
 // Forget drops key — a re-added key reads as new again.

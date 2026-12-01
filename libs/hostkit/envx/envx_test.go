@@ -261,7 +261,7 @@ func TestDuration(t *testing.T) {
 		{"zero duration", true, "0s", def},
 		{"unparseable", true, "abc", def},
 		{"bad unit", true, "5x", def},
-		{"leading space", true, " 5s", def},
+		{"leading space", true, " 5s", 5 * time.Second},
 		{"fractional", true, "1.5h", 90 * time.Minute},
 		// Bare-integer seconds past the int64-ns ceiling must not
 		// wrap — 18446744074s overflows into a POSITIVE ~0.29s that

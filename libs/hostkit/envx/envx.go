@@ -208,6 +208,7 @@ func DurOr(key string, confSeconds int, def time.Duration) time.Duration {
 // durationValue parses an already-read env value v as a duration —
 // the shared tail of Duration and DurOr so neither re-reads the env.
 func durationValue(key, v string, def time.Duration) time.Duration {
+	v = strings.TrimSpace(v)
 	if v == "" {
 		return def
 	}

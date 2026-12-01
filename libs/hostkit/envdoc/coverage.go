@@ -4,9 +4,9 @@
 package envdoc
 
 import (
+	"bytes"
 	"fmt"
 	"os"
-	"regexp"
 	"slices"
 	"testing"
 )
@@ -160,9 +160,31 @@ func docWordTokens(doc []byte) map[string]struct{} {
 }
 
 func docContainsWholeToken(tokens map[string]struct{}, doc []byte, name string) bool {
+	if name == "" {
+		return false
+	}
 	if isAllWordBytes(name) {
 		_, ok := tokens[name]
 		return ok
 	}
-	return regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`).Match(doc)
+	needle := []byte(name)
+	firstWord := isWordByte(needle[0])
+	lastWord := isWordByte(needle[len(needle)-1])
+	off := 0
+	for {
+		idx := bytes.Index(doc[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(needle)
+		leftOK := (firstWord && (start == 0 || !isWordByte(doc[start-1]))) ||
+			(!firstWord && start > 0 && isWordByte(doc[start-1]))
+		rightOK := (lastWord && (end == len(doc) || !isWordByte(doc[end]))) ||
+			(!lastWord && end < len(doc) && isWordByte(doc[end]))
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
 }

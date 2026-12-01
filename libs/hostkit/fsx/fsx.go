@@ -137,7 +137,7 @@ func Promote(f *os.File, path string, opts Opts) error {
 	// file to 0000.
 	mode := opts.Mode
 	if mode == 0 {
-		if st, err := os.Stat(path); err == nil {
+		if st, err := os.Lstat(path); err == nil {
 			mode = st.Mode().Perm()
 			if mode == 0 {
 				// A target with NO permission bits (corrupt or

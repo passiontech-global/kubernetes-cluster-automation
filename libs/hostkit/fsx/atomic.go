@@ -225,7 +225,7 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 	}
 	opts := Opts{
 		Stage:  StageTempPattern(".tmp-" + filepath.Base(cleanPath) + "-*"),
-		Mode:   0o644,
+		Mode:   0, // preserve existing target mode; new files default to 0644 (matches writeFileDirect)
 		Rename: renameFn,
 	}
 	if noSync {
