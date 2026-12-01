@@ -58,6 +58,13 @@ type operatorWorkqueueCheck struct {
 	// class set once per stuck object (serial sweep — unguarded).
 	gwClassCtlr map[string]string
 	gwClassAt   time.Time
+
+	// gwSweepByKey indexes the sweep's memoized Gateway census slice
+	// (keyed by slice backing pointer + len) so route parentRef lookups
+	// stay O(1) within a sweep and never serve stale data across sweeps.
+	gwSweepPtr   *unstructured.Unstructured
+	gwSweepLen   int
+	gwSweepByKey map[string]*unstructured.Unstructured
 }
 
 // newOperatorWorkqueueCheck builds the operator-workqueue-watchdog watchdog — the ledgers

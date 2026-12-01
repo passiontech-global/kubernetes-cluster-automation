@@ -194,21 +194,29 @@ func ciliumOwnsGatewayClass(_ context.Context, _ *operatorWorkqueueCheck,
 }
 
 // lookupGateway resolves one Gateway by namespace/name through the
-// sweep-wide snapshot (Deps.AllUnstructured) — client-side pick from
-// the memoized cluster-wide LIST instead of a per-parent GET. ok=false
-// when the Gateway doesn't resolve (absent or a memoized read error).
+// sweep-wide snapshot (Deps.AllUnstructured) indexed into a per-sweep
+// ns/name map instead of scanning the slice linearly per parentRef.
+// ok=false when the Gateway doesn't resolve (absent or read error).
 func lookupGateway(ctx context.Context, p *operatorWorkqueueCheck,
 	ns, name string) (*unstructured.Unstructured, bool) {
-	gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
-	if err != nil {
+	if p == nil {
 		return nil, false
 	}
-	for i := range gws {
-		if gws[i].GetNamespace() == ns && gws[i].GetName() == name {
-			return &gws[i], true
-		}
+	gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
+	if err != nil || len(gws) == 0 {
+		return nil, false
 	}
-	return nil, false
+	if p.gwSweepByKey == nil || p.gwSweepLen != len(gws) || p.gwSweepPtr != &gws[0] {
+		idx := make(map[string]*unstructured.Unstructured, len(gws))
+		for i := range gws {
+			idx[gws[i].GetNamespace()+"/"+gws[i].GetName()] = &gws[i]
+		}
+		p.gwSweepPtr = &gws[0]
+		p.gwSweepLen = len(gws)
+		p.gwSweepByKey = idx
+	}
+	gw, ok := p.gwSweepByKey[ns+"/"+name]
+	return gw, ok
 }
 
 // ciliumOwnsRouteParent is the same filter for the route kinds: it

@@ -117,8 +117,8 @@ func TestControllerRunningPodsAttribution(t *testing.T) {
 	unrelatedFallback := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kube-controller-manager-orphan"}}
 	unrelatedFallback.Status.Phase = corev1.PodRunning
 
-	pods := []corev1.Pod{holder, sibling, otherController, mirror,
-		pending, terminating, unrelatedFallback}
+	pods := []*corev1.Pod{&holder, &sibling, &otherController, &mirror,
+		&pending, &terminating, &unrelatedFallback}
 
 	got, ambiguous := controllerRunningPods(lease, pods)
 	if ambiguous {
@@ -148,7 +148,7 @@ func TestControllerRunningPodsAttribution(t *testing.T) {
 	// wedged controller's targets — a single-owner fallback set is
 	// not ambiguous even though the only member has no owner ref.
 	gone, fallbackAmbiguous := controllerRunningPods(lease,
-		[]corev1.Pod{unrelatedFallback, mirror})
+		[]*corev1.Pod{&unrelatedFallback, &mirror})
 	if len(gone) != 1 || gone[0].Name != "kube-controller-manager-orphan" {
 		t.Fatalf("holder-gone fallback = %v, want only the <lease>-* pod", gone)
 	}
@@ -160,7 +160,7 @@ func TestControllerRunningPodsAttribution(t *testing.T) {
 	verbatimLease := cpLease("kube-system", "l", "pod_abc-123", 0, 0, time.Now())
 	plainPod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod_abc-123", UID: "u"}}
 	plainPod.Status.Phase = corev1.PodRunning
-	if got, amb := controllerRunningPods(verbatimLease, []corev1.Pod{plainPod}); amb || len(got) != 1 {
+	if got, amb := controllerRunningPods(verbatimLease, []*corev1.Pod{&plainPod}); amb || len(got) != 1 {
 		t.Fatalf("verbatim holder identity not matched: %v", got)
 	}
 
@@ -202,7 +202,7 @@ func TestControllerRunningPodsAmbiguousFallback(t *testing.T) {
 		p.Status.Phase = corev1.PodRunning
 	}
 	got, ambiguous := controllerRunningPods(lease,
-		[]corev1.Pod{controller, cainjector, webhook})
+		[]*corev1.Pod{&controller, &cainjector, &webhook})
 	if !ambiguous {
 		t.Fatalf("multi-controller fallback set not flagged ambiguous: %v", got)
 	}
@@ -225,7 +225,7 @@ func TestControllerRunningPodsAmbiguousFallback(t *testing.T) {
 	replica2.Status.Phase = corev1.PodRunning
 	replica1.Status.Phase = corev1.PodRunning
 	got, ambiguous = controllerRunningPods(lease,
-		[]corev1.Pod{replica1, replica2})
+		[]*corev1.Pod{&replica1, &replica2})
 	if ambiguous || len(got) != 2 {
 		t.Fatalf("single-owner fallback = %v ambiguous=%v, want both pods, not ambiguous", got, ambiguous)
 	}

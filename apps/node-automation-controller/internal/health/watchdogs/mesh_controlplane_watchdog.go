@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -116,7 +117,7 @@ func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
 	// the linkerd.io/control-plane-component label); exact-name match is
 	// kept alongside prefix/label match for unit-test fixtures.
 	if pods, err := p.PodsIn(ctx, kube.LinkerdNS); err == nil {
-		readyByOwner := probefw.ReadyByOwner(derefPods(pods))
+		readyByOwner := readyByOwnerPtrs(pods)
 		for _, component := range []string{kube.LinkerdDestinationName, kube.LinkerdIdentityName} {
 			for i := range pods {
 				pod := pods[i]
@@ -154,12 +155,18 @@ func (p *meshControlPlaneCheck) Run(ctx context.Context) probefw.Result {
 	return rep.Verdict("mesh control-plane wedge: ", ", ")
 }
 
-// derefPods copies a []*corev1.Pod census into []corev1.Pod for
-// probefw.ReadyByOwner (the sibling census takes values).
-func derefPods(pods []*corev1.Pod) []corev1.Pod {
-	out := make([]corev1.Pod, len(pods))
-	for i := range pods {
-		out[i] = *pods[i]
+// readyByOwnerPtrs counts Running+Ready non-terminating pods per
+// controller owner UID directly over []*corev1.Pod without copying
+// corev1.Pod structs.
+func readyByOwnerPtrs(pods []*corev1.Pod) map[types.UID]int {
+	out := map[types.UID]int{}
+	for _, pod := range pods {
+		if !probefw.PodRunningReady(pod) {
+			continue
+		}
+		if owner := metav1.GetControllerOf(pod); owner != nil {
+			out[owner.UID]++
+		}
 	}
 	return out
 }

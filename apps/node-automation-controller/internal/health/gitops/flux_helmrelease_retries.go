@@ -116,6 +116,7 @@ func (p *fluxHRRetriesCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var stuck []string
+	var hrByKey map[string]*unstructured.Unstructured
 	for i := range hrs {
 		hr := &hrs[i]
 		if suspended, _ := kube.NestedBool(
@@ -143,7 +144,13 @@ func (p *fluxHRRetriesCheck) Run(ctx context.Context) probefw.Result {
 		// Only remediate once every upstream dependsOn
 		// HelmRelease is Ready — patching a HR whose dependency is
 		// itself broken just re-fails on the same wall.
-		if !p.fluxHRDepsReady(ctx, gvr, hr) {
+		if hrByKey == nil {
+			hrByKey = make(map[string]*unstructured.Unstructured, len(hrs))
+			for j := range hrs {
+				hrByKey[hrs[j].GetNamespace()+"/"+hrs[j].GetName()] = &hrs[j]
+			}
+		}
+		if !p.fluxHRDepsReady(hr, hrByKey) {
 			continue
 		}
 		p.maybePatchHRRetry(ctx, log, gvr, hr, key, now)
@@ -165,10 +172,11 @@ func fluxHRReadyCondition(hr *unstructured.Unstructured) (status, reason, messag
 }
 
 // fluxHRDepsReady reports whether every spec.dependsOn HelmRelease
-// reference resolves to a Ready=True object. A missing or unreadable
-// dependency fails closed — never remediate on an unverifiable chain.
-func (p *fluxHRRetriesCheck) fluxHRDepsReady(ctx context.Context,
-	gvr schema.GroupVersionResource, hr *unstructured.Unstructured) bool {
+// reference resolves to a Ready=True object in hrByKey. A missing or
+// unreadable dependency fails closed — never remediate on an
+// unverifiable chain.
+func (p *fluxHRRetriesCheck) fluxHRDepsReady(hr *unstructured.Unstructured,
+	hrByKey map[string]*unstructured.Unstructured) bool {
 	deps, found := kube.NestedSlice(hr.Object, "spec", "dependsOn")
 	if !found {
 		return true // no dependsOn — vacuously ready
@@ -186,20 +194,7 @@ func (p *fluxHRRetriesCheck) fluxHRDepsReady(ctx context.Context,
 		if ns == "" {
 			ns = hr.GetNamespace()
 		}
-		// The sweep-memoized unstructured census for this GVR
-		// replaces the per-dependency GET — dependsOn chains resolve
-		// against the same paged LIST the check already paid for.
-		items, err := p.AllUnstructured(ctx, gvr)
-		if err != nil {
-			return false
-		}
-		var dep *unstructured.Unstructured
-		for i := range items {
-			if items[i].GetNamespace() == ns && items[i].GetName() == name {
-				dep = &items[i]
-				break
-			}
-		}
+		dep := hrByKey[ns+"/"+name]
 		if dep == nil {
 			return false
 		}

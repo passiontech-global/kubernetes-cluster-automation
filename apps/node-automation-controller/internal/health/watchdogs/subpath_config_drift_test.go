@@ -274,19 +274,6 @@ func TestSubPathDriftedExclusions(t *testing.T) {
 	}
 }
 
-func TestSubPathGateKindMapping(t *testing.T) {
-	cases := map[string]string{
-		"Deployment":  "deployment",
-		"StatefulSet": "statefulset",
-		"DaemonSet":   "daemonset",
-	}
-	for in, want := range cases {
-		if got := subPathGateKind(in); got != want {
-			t.Fatalf("subPathGateKind(%q)=%q want %q", in, got, want)
-		}
-	}
-}
-
 func makeSubPathDep(ns, name, cmName, secName string, mf []metav1.ManagedFieldsEntry) *appsv1.Deployment {
 	var vols []corev1.Volume
 	var mounts []corev1.VolumeMount

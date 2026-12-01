@@ -346,15 +346,9 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		return
 	}
 
-	var kyvernoPods []corev1.Pod
-	for i := range pods {
-		if pods[i].Namespace == kyvernoDefaultNamespace {
-			kyvernoPods = append(kyvernoPods, pods[i])
-		}
-	}
-	target := heal.OldestRunningPod(kyvernoPods, kyvernoBGPodPrefix)
+	target := oldestRunningPodMatching(pods, kyvernoDefaultNamespace, kyvernoBGPodPrefix)
 	if target == nil {
-		target = heal.OldestRunningPod(pods, kyvernoBGPodPrefix)
+		target = oldestRunningPodMatching(pods, "", kyvernoBGPodPrefix)
 	}
 	if target == nil {
 		log.Info("kyverno-updaterequest-guard: no Running kyverno-background-controller pod found")
@@ -431,4 +425,25 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 	}
 	p.eventCooldown.Stamp(ck, now)
 	log.Info("EVENT: KyvernoUpdateRequestStuck", "namespace", ns, "detail", msg)
+}
+
+func oldestRunningPodMatching(pods []corev1.Pod, ns, prefix string) *corev1.Pod {
+	var oldest *corev1.Pod
+	wantPrefix := prefix + "-"
+	for i := range pods {
+		pod := &pods[i]
+		if ns != "" && pod.Namespace != ns {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if !strings.HasPrefix(pod.Name, wantPrefix) {
+			continue
+		}
+		if oldest == nil || pod.CreationTimestamp.Before(&oldest.CreationTimestamp) {
+			oldest = pod
+		}
+	}
+	return oldest
 }

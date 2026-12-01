@@ -70,7 +70,15 @@ func newRabbitHealPass(p *rabbitMQQuorumHealthCheck, log logr.Logger,
 			h.readyByCluster[key]++
 		}
 	}
-	h.readyByOwner = probefw.ReadyByOwner(c.unlabeled)
+	h.readyByOwner = map[types.UID]int{}
+	for _, pod := range c.unlabeled {
+		if !probefw.PodRunningReady(pod) {
+			continue
+		}
+		if owner := metav1.GetControllerOf(pod); owner != nil {
+			h.readyByOwner[owner.UID]++
+		}
+	}
 	return h
 }
 

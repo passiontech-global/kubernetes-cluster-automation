@@ -46,18 +46,18 @@ func leaseStaleWindow(lease *coordinationv1.Lease, now time.Time) bool {
 // the fallback set spanning more than one distinct controller owner
 // (ownerReferences kind/name groups) and the caller must skip the
 // heal this cycle.
-func controllerRunningPods(lease *coordinationv1.Lease, pods []corev1.Pod) (
-	targets []corev1.Pod, fallbackAmbiguous bool) {
+func controllerRunningPods(lease *coordinationv1.Lease, pods []*corev1.Pod) (
+	targets []*corev1.Pod, fallbackAmbiguous bool) {
 	holderNames := map[string]bool{}
 	for _, name := range kube.LeaseHolderPodCandidates(lease) {
 		holderNames[name] = true
 	}
 	ownerUIDs := map[types.UID]bool{}
-	for i := range pods {
-		if !holderNames[pods[i].Name] {
+	for _, pod := range pods {
+		if !holderNames[pod.Name] {
 			continue
 		}
-		if ref := metav1.GetControllerOf(&pods[i]); ref != nil {
+		if ref := metav1.GetControllerOf(pod); ref != nil {
 			ownerUIDs[ref.UID] = true
 		}
 	}
@@ -85,16 +85,15 @@ func controllerRunningPods(lease *coordinationv1.Lease, pods []corev1.Pod) (
 	// suppresses the heal as "ambiguous" or, worse, lets an older
 	// sibling win the oldest-pod pick and get deleted instead of
 	// the wedged elector.
-	var out []corev1.Pod
-	for i := range pods {
-		pod := &pods[i]
+	var out []*corev1.Pod
+	for _, pod := range pods {
 		if !eligible(pod) {
 			continue
 		}
 		ref := metav1.GetControllerOf(pod)
 		if holderNames[pod.Name] ||
 			(ref != nil && ownerUIDs[ref.UID]) {
-			out = append(out, *pod)
+			out = append(out, pod)
 		}
 	}
 	if len(out) > 0 {
@@ -104,13 +103,12 @@ func controllerRunningPods(lease *coordinationv1.Lease, pods []corev1.Pod) (
 	// name shape, grouped by controller owner so a set spanning
 	// several controllers reads as ambiguous.
 	fallbackOwners := map[string]bool{}
-	for i := range pods {
-		pod := &pods[i]
+	for _, pod := range pods {
 		if !eligible(pod) ||
 			!strings.HasPrefix(pod.Name, lease.Name+"-") {
 			continue
 		}
-		out = append(out, *pod)
+		out = append(out, pod)
 		if ref := metav1.GetControllerOf(pod); ref != nil {
 			fallbackOwners[ref.Kind+"/"+ref.Name] = true
 		} else {
@@ -128,12 +126,12 @@ func controllerRunningPods(lease *coordinationv1.Lease, pods []corev1.Pod) (
 // gate and the UID precondition.
 func (p *controllerLeaseGuardCheck) healStaleLeaseController(
 	ctx context.Context, log logr.Logger, lease *coordinationv1.Lease,
-	targets []corev1.Pod, now time.Time) {
+	targets []*corev1.Pod, now time.Time) {
 
-	oldest := &targets[0]
-	for i := range targets {
-		if targets[i].CreationTimestamp.Before(&oldest.CreationTimestamp) {
-			oldest = &targets[i]
+	oldest := targets[0]
+	for _, target := range targets[1:] {
+		if target.CreationTimestamp.Before(&oldest.CreationTimestamp) {
+			oldest = target
 		}
 	}
 	if metav1.GetControllerOf(oldest) == nil {

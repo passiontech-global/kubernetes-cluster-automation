@@ -7,7 +7,6 @@ package watchdogs
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -84,18 +83,6 @@ func subPathFreshPods(w subPathWorkload, pods []*corev1.Pod,
 		}
 	}
 	return total > 0 && fresh == total, total
-}
-
-func subPathGateKind(kind string) string {
-	switch kind {
-	case "Deployment":
-		return "deployment"
-	case "StatefulSet":
-		return "statefulset"
-	case "DaemonSet":
-		return "daemonset"
-	}
-	return strings.ToLower(kind)
 }
 
 func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,

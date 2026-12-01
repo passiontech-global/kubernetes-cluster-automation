@@ -361,9 +361,12 @@ func (p *linkerdH2StreamGuardCheck) scanOutboundBalancers(
 	readyByTarget := buildReadyByTarget(readySeries)
 	candidates := collectBalancerCandidates(pendingSeries, failfastSeries)
 
-	podByKey := map[string]*corev1.Pod{}
-	for i := range pods {
-		podByKey[pods[i].Namespace+"/"+pods[i].Name] = &pods[i]
+	var podByKey map[string]*corev1.Pod
+	if len(candidates) > 0 {
+		podByKey = make(map[string]*corev1.Pod, len(pods))
+		for i := range pods {
+			podByKey[pods[i].Namespace+"/"+pods[i].Name] = &pods[i]
+		}
 	}
 
 	// The EndpointSlice cross-check census is lazy — one

@@ -145,9 +145,7 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	var flooderRep probefw.SweepReport
 	var writeRep probefw.SweepReport
 
-	events, eventsErr := kube.ListAll(ctx,
-		eventChurnListOpts(),
-		kube.Events(p.CS, metav1.NamespaceAll))
+	events, eventsErr := p.AllEvents(ctx)
 	if eventsErr != nil {
 		flooderRep.CarryLedgerTo(&p.flooderEmitted, "event list error", &rep, nil)
 		rep.InfraErr(fmt.Errorf("list cluster events: %w", eventsErr))

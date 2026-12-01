@@ -191,9 +191,9 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	// stale-aged lease; the census error is memoized with the
 	// snapshot, so a failing apiserver is not re-listed once per
 	// stale lease in the namespace.
-	podsCache := map[string][]corev1.Pod{}
+	podsCache := map[string][]*corev1.Pod{}
 	podErrs := map[string]error{}
-	podsInNS := func(ns string) ([]corev1.Pod, error) {
+	podsInNS := func(ns string) ([]*corev1.Pod, error) {
 		if l, ok := podsCache[ns]; ok {
 			return l, nil
 		}
@@ -205,10 +205,10 @@ func (p *controllerLeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 			podErrs[ns] = err
 			return nil, err
 		}
-		var l []corev1.Pod
+		var l []*corev1.Pod
 		for i := range all {
 			if all[i].Namespace == ns {
-				l = append(l, all[i])
+				l = append(l, &all[i])
 			}
 		}
 		podsCache[ns] = l

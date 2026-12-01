@@ -29,7 +29,7 @@ type rabbitCensus struct {
 	byPodName  map[string]*corev1.Pod // bare name — raft-term series fallback
 	ambiguous  map[string]bool        // bare names colliding across namespaces
 	members    []*corev1.Pod
-	unlabeled  []corev1.Pod
+	unlabeled  []*corev1.Pod
 	downscaled map[string]bool
 }
 
@@ -78,7 +78,7 @@ func collectRabbitCensus(ctx context.Context, d *probefw.Deps,
 		c.byPodName[pod.Name] = pod
 		c.members = append(c.members, pod)
 		if rabbitClusterKey(pod) == "" {
-			c.unlabeled = append(c.unlabeled, *pod)
+			c.unlabeled = append(c.unlabeled, pod)
 		}
 	}
 	return c, nil
