@@ -33,6 +33,7 @@ import (
 // list→delete TOCTOU on both.
 func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 	log logr.Logger, heals []strandedHeal, now time.Time) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameLocalPVStranded)
 	for i := range heals {
 		h := &heals[i]
 		pvcKey := h.pvc.Namespace + "/" + h.pvc.Name
@@ -56,12 +57,21 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		// mutation hands the grant back (heal.DeletePod is a leaf and
 		// cannot refund for its caller).
 		mutated := false
-		pvcErr := p.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
-			Delete(ctx, h.pvc.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{UID: &pvcUID},
-			})
+		var pvcErr error
+		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    h.pvc,
+			Action: "delete-stranded-localpv-pvc",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			pvcErr = p.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
+				Delete(dctx, h.pvc.Name, metav1.DeleteOptions{
+					Preconditions: &metav1.Preconditions{UID: &pvcUID},
+				})
+			return pvcErr
+		})
 		switch {
-		case pvcErr == nil:
+		case executed:
 			mutated = true
 			kube.MarkPVCDeleted(ctx, pvcUID)
 		case apierrors.IsNotFound(pvcErr):
@@ -89,10 +99,14 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 				"pvc", pvcKey)
 			p.localPVHealed.Stamp(pvcKey, now)
 			continue
-		default:
+		case derr != nil:
 			heal.RefundGrant(now)
 			metrics.IncError(p.Name)
-			log.Error(pvcErr, "ephemeral localpv pvc delete failed", "pvc", pvcKey)
+			log.Error(derr, "ephemeral localpv pvc delete failed", "pvc", pvcKey)
+			continue
+		default:
+			// Dry-run suppressed the PVC delete — refund grant and skip pod delete.
+			heal.RefundGrant(now)
 			continue
 		}
 		// Re-confirm the POD itself on the live apiserver before the

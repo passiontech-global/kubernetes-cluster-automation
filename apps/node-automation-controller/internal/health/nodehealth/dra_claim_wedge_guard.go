@@ -448,17 +448,30 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 		return false
 	}
 
-	if _, err := c.Dyn.Resource(kube.GVRResourceClaim).Namespace(claim.Namespace).
-		Patch(ctx, claim.Name, types.MergePatchType, payload, metav1.PatchOptions{}, "status"); err != nil {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameDRAClaimWedgeGuard)
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           claim,
+		Action:        "clear-resourceclaim-reserved-for",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		_, perr := c.Dyn.Resource(kube.GVRResourceClaim).Namespace(claim.Namespace).
+			Patch(pctx, claim.Name, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+		return perr
+	})
+	if err != nil {
 		switch {
 		case apierrors.IsNotFound(err), apierrors.IsConflict(err), apierrors.IsForbidden(err):
-			heal.RefundGrant(now)
 			log.V(1).Info("DEFER: ResourceClaim /status patch skipped",
 				"claim", claimKey, "error", err)
 		default:
 			metrics.IncError(c.Name)
 			log.Error(err, "ResourceClaim /status patch failed", "claim", claimKey)
 		}
+		return false
+	}
+	if !executed {
 		return false
 	}
 
