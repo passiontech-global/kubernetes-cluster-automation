@@ -58,31 +58,51 @@ const (
 	nodeClaimReasonScaleDownFail = "failed_to_scale_down"
 )
 
-var nodeClaimStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_autoscaler_nodeclaim_stuck",
-	Help: "1 while a Karpenter NodeClaim, CAPI Machine, or ClusterAutoscaler scale-down is stuck.",
-}, []string{"kind", "namespace", "name", "reason"})
+var (
+	nodeClaimStuckGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_autoscaler_nodeclaim_stuck",
+		Help: "1 while a Karpenter NodeClaim, CAPI Machine, or ClusterAutoscaler scale-down is stuck.",
+	}, []string{"kind", "namespace", "name", "reason"})
+
+	nodeClaimPoolSaturatedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_karpenter_nodepool_limit_saturated",
+		Help: "1 while a Karpenter NodePool reaches >=95% of spec.limits (cpu or memory) with Unschedulable Pending pods.",
+	}, []string{"nodepool", "resource"})
+
+	nodeClaimConsolidationThrashGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_karpenter_consolidation_thrash",
+		Help: "1 while a Karpenter NodePool or workload suffers >=5 Disrupted/Consolidated events within 30m.",
+	}, []string{"namespace", "workload"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(nodeClaimStuckGauge)
+	ctrlmetrics.Registry.MustRegister(
+		nodeClaimStuckGauge,
+		nodeClaimPoolSaturatedGauge,
+		nodeClaimConsolidationThrashGauge)
 }
 
 type nodeClaimGuardCheck struct {
 	*probefw.Deps
 
-	gcEnabled bool
+	gcEnabled         bool
+	antiThrashEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen      state.FirstSeenLedger
+	emitted        state.GaugeLedger[string]
+	emittedPoolSat state.GaugeLedger[string]
+	emittedThrash  state.GaugeLedger[string]
+	eventCooldown  state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
-// resolving NODE_AUTOMATION_NODECLAIM_GC_ENABLED once at construction.
+// resolving NODE_AUTOMATION_NODECLAIM_GC_ENABLED and
+// NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED once at construction.
 func NewAutoscalerNodeClaimGuard(d *probefw.Deps) probefw.Check {
 	return &nodeClaimGuardCheck{
-		Deps:      d,
-		gcEnabled: envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
+		Deps:              d,
+		gcEnabled:         envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
+		antiThrashEnabled: envx.Gate("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", false),
 	}
 }
 
@@ -101,8 +121,10 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	var gcCandidates []nodeClaimGCCandidate
 
 	if c.Dyn != nil {
-		gcCandidates = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
+		var claims []unstructured.Unstructured
+		gcCandidates, claims = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
 		c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
+		c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
 	}
 	c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
 
@@ -137,17 +159,17 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) []nodeClaimGCCandidate {
+) ([]nodeClaimGCCandidate, []unstructured.Unstructured) {
 	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.safeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return nil
+			return nil, nil
 		}
 		rep.CarryLedgerWhere(&c.emitted, "nodeclaim list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "NodeClaim"
 		})
 		rep.InfraErr(fmt.Errorf("list nodeclaims: %w", err))
-		return nil
+		return nil, nil
 	}
 
 	var gcCandidates []nodeClaimGCCandidate
@@ -186,7 +208,7 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 			fmt.Sprintf("Karpenter NodeClaim %s non-Ready >=%s", name, nodeClaimNotReadyMinAge))
 		gcCandidates = append(gcCandidates, nodeClaimGCCandidate{obj: nc, gvr: gvr})
 	}
-	return gcCandidates
+	return gcCandidates, claims
 }
 
 func (c *nodeClaimGuardCheck) scanCAPIMachines(

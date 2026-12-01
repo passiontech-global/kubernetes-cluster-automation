@@ -2,6 +2,7 @@ package pvc
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,5 +269,112 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 		map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-0", "reason": distCSIReasonCephRBDLocked})
 	if g4 == nil || g4.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected carried ceph_rbd_locked gauge=1 during transient events error, got %v", g4)
+	}
+}
+
+func TestDistributedCSILockGuardCephClusterHealthCleanNoOpWhenAbsent(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*distCSILockGuardCheck](t, p))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when CephCluster CRD and Prom metrics absent, got %+v", res)
+	}
+}
+
+func TestDistributedCSILockGuardCephClusterHealthAndPromQL(t *testing.T) {
+	testutil.CleanupMetric(t, distCSICephClusterDegradedGauge, "rook-ceph", "ceph-err", distCSICephReasonHealthErr)
+	testutil.CleanupMetric(t, distCSICephClusterDegradedGauge, "rook-ceph", "ceph-warn", distCSICephReasonHealthWarn)
+	testutil.CleanupMetric(t, distCSICephClusterDegradedGauge, "rook-ceph", "ceph-err", distCSICephReasonPGInactive)
+	testutil.CleanupMetric(t, distCSICephClusterDegradedGauge, "rook-ceph", "ceph-err", distCSICephReasonOSDNearfull)
+	testutil.CleanupMetric(t, distCSICephClusterDegradedGauge, "rook-ceph", "ceph-err", distCSICephReasonMDSHungClients)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cephErr := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "ceph.rook.io/v1",
+		"kind":       "CephCluster",
+		"metadata":   map[string]any{"namespace": "rook-ceph", "name": "ceph-err", "uid": "ceph-err-uid"},
+		"status": map[string]any{
+			"ceph": map[string]any{
+				"health": "HEALTH_ERR",
+			},
+		},
+	}}
+	cephWarn := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "ceph.rook.io/v1",
+		"kind":       "CephCluster",
+		"metadata":   map[string]any{"namespace": "rook-ceph", "name": "ceph-warn", "uid": "ceph-warn-uid"},
+		"status": map[string]any{
+			"ceph": map[string]any{
+				"health": "HEALTH_WARN",
+			},
+		},
+	}}
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "ceph_pg_inactive"):
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "rook-ceph", "cluster": "ceph-err"},
+				Value:  4,
+			}}
+		case strings.Contains(query, "ceph_osd_utilization"):
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "rook-ceph", "cluster": "ceph-err"},
+				Value:  0.91,
+			}}
+		case strings.Contains(query, "ceph_mds_slow_requests"):
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "rook-ceph", "cluster": "ceph-err"},
+				Value:  2,
+			}}
+		}
+		return nil
+	})
+
+	kinds := testutil.DynListKinds()
+	kinds[distCSIGVRCephCluster] = "CephClusterList"
+	dyn := testutil.NewFakeDyn(kinds, cephErr, cephWarn)
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, dyn)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	// Sweep 1 at base: HEALTH_ERR + PromQL signals fire immediately; HEALTH_WARN only seeds 15m timer.
+	probetest.FreezeNow(p.Deps, base)
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected FAIL on HEALTH_ERR + Ceph PromQL signals, got %+v", res1)
+	}
+	for _, reason := range []string{
+		distCSICephReasonHealthErr,
+		distCSICephReasonPGInactive,
+		distCSICephReasonOSDNearfull,
+		distCSICephReasonMDSHungClients,
+	} {
+		if g := probetest.FindMetric(t, "node_automation_ceph_cluster_degraded",
+			map[string]string{"namespace": "rook-ceph", "cluster": "ceph-err", "reason": reason}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected ceph degraded gauge=1 for reason=%s, got %v", reason, g)
+		}
+	}
+	if g := probetest.FindMetric(t, "node_automation_ceph_cluster_degraded",
+		map[string]string{"namespace": "rook-ceph", "cluster": "ceph-warn", "reason": distCSICephReasonHealthWarn}); g != nil {
+		t.Fatalf("HEALTH_WARN <15m must not emit yet, got %v", g)
+	}
+
+	evs, err := cs.EventsV1().Events("rook-ceph").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != distCSICephEventReason {
+		t.Fatalf("expected CephClusterDegraded Warning Event, got %+v (err=%v)", evs, err)
+	}
+
+	// Sweep 2 at +16m: HEALTH_WARN now sustained >=15m -> emits health_warn.
+	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass {
+		t.Fatalf("expected FAIL with sustained HEALTH_WARN >=15m")
+	}
+	if g := probetest.FindMetric(t, "node_automation_ceph_cluster_degraded",
+		map[string]string{"namespace": "rook-ceph", "cluster": "ceph-warn", "reason": distCSICephReasonHealthWarn}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected sustained HEALTH_WARN gauge=1 at +16m, got %v", g)
 	}
 }

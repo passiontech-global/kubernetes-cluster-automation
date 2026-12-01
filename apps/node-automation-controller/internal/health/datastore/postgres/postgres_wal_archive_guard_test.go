@@ -580,8 +580,8 @@ func TestPostgresWALPromQueryStrings(t *testing.T) {
 		`(cnpg_pg_replication_slots_active == 0 and on(namespace, pod, slot_name) ` +
 		`(cnpg_pg_replication_slots_retained_bytes > 5368709120 or ` +
 		`cnpg_pg_replication_slots_pg_wal_lsn_diff > 5368709120)))`
-	if len(queries) != 3 {
-		t.Fatalf("prom queries = %d (%v), want 3 (pg family, cnpg family, volume)",
+	if len(queries) != 5 {
+		t.Fatalf("prom queries = %d (%v), want 5 (pg family, cnpg family, volume, xid, idle-in-tx)",
 			len(queries), queries)
 	}
 	if queries[0] != wantPG {
@@ -594,6 +594,12 @@ func TestPostgresWALPromQueryStrings(t *testing.T) {
 	}
 	if !strings.Contains(queries[2], "kubelet_volume_stats") {
 		t.Fatalf("third query is not the volume query: %s", queries[2])
+	}
+	if !strings.Contains(queries[3], "cnpg_pg_database_xid_age") || !strings.Contains(queries[3], "pg_database_age") {
+		t.Fatalf("fourth query is not the XID age query: %s", queries[3])
+	}
+	if !strings.Contains(queries[4], "pg_stat_activity_max_tx_duration") {
+		t.Fatalf("fifth query is not the idle-in-transaction query: %s", queries[4])
 	}
 }
 
@@ -639,5 +645,135 @@ func TestPostgresWALPromArchiverClassified(t *testing.T) {
 	if m := probetest.FindMetric(t, "node_automation_postgres_inactive_slot_wal_bloat",
 		map[string]string{"namespace": "db", "cluster": "pg-main", "slot": "-"}); m != nil {
 		t.Fatal("archiver sample leaked into the slot-bloat gauge")
+	}
+}
+
+func TestPostgresXIDWraparoundRiskWarningCriticalAndRecovery(t *testing.T) {
+	testutil.CleanupMetric(t, postgresXIDPressureGauge, "db", "pg-main", "app", "warning")
+	testutil.CleanupMetric(t, postgresXIDPressureGauge, "db", "pg-main", "app", "critical")
+
+	xidAge := 1.3e9
+	failProm := false
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if failProm {
+			return nil
+		}
+		if strings.Contains(query, "cnpg_pg_database_xid_age") && xidAge > 1.2e9 {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "db", "cluster": "pg-main", "datname": "app"},
+				Value:  xidAge,
+			}}
+		}
+		return nil
+	})
+
+	cr := cnpgCluster("db", "pg-main", time.Hour)
+	// Keep ContinuousArchiving=True so only XID pressure triggers failure.
+	cr.Object["status"] = map[string]any{
+		"conditions": []any{map[string]any{
+			"type":   "ContinuousArchiving",
+			"status": "True",
+		}},
+	}
+	pod := pgPod("db", "pg-main-1", "pg-main")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO ok\n", nil))
+	p := testProberDyn(cs, probetest.OpDyn(cr))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p)
+
+	// Sweep 1: 1.3e9 -> warning.
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || !strings.Contains(res.Why, "xid_age=1300000000 (warning)") {
+		t.Fatalf("expected XID warning failure, got %+v", res)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_xid_pressure",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "app", "severity": "warning"}); !ok || v != 1 {
+		t.Fatalf("expected warning gauge=1, got %v,%v", v, ok)
+	}
+	evs, err := cs.EventsV1().Events("db").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != pgXIDEventReason {
+		t.Fatalf("expected PostgresXIDWraparoundRisk event, got %+v (err=%v)", evs, err)
+	}
+
+	// Sweep 2: escalate to 1.6e9 -> critical (warning series must be deleted).
+	xidAge = 1.6e9
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "xid_age=1600000000 (critical)") {
+		t.Fatalf("expected XID critical failure, got %+v", res2)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_xid_pressure",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "app", "severity": "critical"}); !ok || v != 1 {
+		t.Fatalf("expected critical gauge=1, got %v,%v", v, ok)
+	}
+	if m := probetest.FindMetric(t, "node_automation_postgres_xid_pressure",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "app", "severity": "warning"}); m != nil {
+		t.Fatalf("expected old warning series deleted on critical escalation, got %v", m)
+	}
+
+	// Sweep 3: Prometheus unreachable -> carried critical series stays alive.
+	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1"
+	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res3.Pass {
+		t.Fatalf("expected carried XID critical series on transient Prometheus outage")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_xid_pressure",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "app", "severity": "critical"}); !ok || v != 1 {
+		t.Fatalf("expected carried critical gauge=1, got %v,%v", v, ok)
+	}
+
+	// Sweep 4: Prometheus recovers and XID age < 1.2e9 -> Pass + deleted series.
+	p.Cfg.HTTPContent.URL = srv.URL
+	xidAge = 5e8
+	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
+	res4 := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res4.Pass {
+		t.Fatalf("expected Pass after vacuum reduced XID age, got %+v", res4)
+	}
+	if m := probetest.FindMetric(t, "node_automation_postgres_xid_pressure",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "app", "severity": "critical"}); m != nil {
+		t.Fatalf("expected XID gauge deleted after recovery, got %v", m)
+	}
+}
+
+func TestPostgresIdleInTransactionLong(t *testing.T) {
+	testutil.CleanupMetric(t, postgresIdleInTxLongGauge, "db", "pg-main", "analytics")
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "pg_stat_activity_max_tx_duration") {
+			return []probetest.PromTestSample{{
+				// Exporter reports pod label; check must resolve pod -> bounded cluster "pg-main".
+				Labels: map[string]string{"namespace": "db", "pod": "pg-main-1", "datname": "analytics"},
+				Value:  4200,
+			}}
+		}
+		return nil
+	})
+
+	pod := pgPod("db", "pg-main-1", "pg-main")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO ok\n", nil))
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p.Deps, base)
+
+	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p))
+	if res.Pass || !strings.Contains(res.Why, "idle_in_tx=4200s") {
+		t.Fatalf("expected idle-in-transaction failure, got %+v", res)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_idle_in_tx_long",
+		map[string]string{"namespace": "db", "cluster": "pg-main", "database": "analytics"}); !ok || v != 1 {
+		t.Fatalf("expected idle_in_tx_long gauge=1 with bounded cluster label, got %v,%v", v, ok)
+	}
+	evs, err := cs.EventsV1().Events("db").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != pgIdleInTxEventReason {
+		t.Fatalf("expected PostgresIdleInTransactionLong event, got %+v (err=%v)", evs, err)
 	}
 }

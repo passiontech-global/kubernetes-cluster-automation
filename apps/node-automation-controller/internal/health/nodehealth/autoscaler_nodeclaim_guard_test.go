@@ -1,14 +1,19 @@
 package nodehealth
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -164,5 +169,202 @@ func TestAutoscalerNodeClaimGuardDryRunSuppressesGC(t *testing.T) {
 	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(ctx, metav1.ListOptions{})
 	if err != nil || len(remaining.Items) != 1 {
 		t.Fatalf("dry-run must suppress NodeClaim GC, got %d (err=%v)", len(remaining.Items), err)
+	}
+}
+
+func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
+	testutil.CleanupMetric(t, nodeClaimPoolSaturatedGauge, "general", "cpu")
+	testutil.CleanupMetric(t, nodeClaimPoolSaturatedGauge, "general", "memory")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	np := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "karpenter.sh/v1",
+		"kind":       "NodePool",
+		"metadata":   map[string]any{"name": "general", "uid": "np-uid-1"},
+		"spec": map[string]any{
+			"limits": map[string]any{"cpu": "100", "memory": "256Gi"},
+		},
+		"status": map[string]any{
+			"resources": map[string]any{"cpu": "96", "memory": "100Gi"},
+		},
+	}}
+	unschedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pending-1"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
+			}},
+		},
+	}
+
+	kinds := testutil.DynListKinds()
+	kinds[nodeClaimGVRNodePool] = "NodePoolList"
+	dyn := testutil.NewFakeDyn(kinds, np)
+
+	// Without an Unschedulable Pending pod, 96% utilization does not alert.
+	csQuiet := fake.NewSimpleClientset()
+	pQuiet := testProberDyn(csQuiet, dyn)
+	probetest.FreezeNow(pQuiet.Deps, base)
+	if res := probetest.RunCheck(ctx, pQuiet.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, pQuiet)); !res.Pass {
+		t.Fatalf("expected Pass without Unschedulable Pending pods, got %+v", res)
+	}
+
+	// With Unschedulable Pending pod -> CPU saturation flagged (memory <95% stays quiet).
+	cs := fake.NewSimpleClientset(unschedPod)
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, p))
+	if res.Pass || !strings.Contains(res.Why, "NodePool/general cpu limit") {
+		t.Fatalf("expected NodePool CPU saturation failure, got %+v", res)
+	}
+	if g := probetest.FindMetric(t, "node_automation_karpenter_nodepool_limit_saturated",
+		map[string]string{"nodepool": "general", "resource": "cpu"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected nodepool cpu saturation gauge=1, got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_karpenter_nodepool_limit_saturated",
+		map[string]string{"nodepool": "general", "resource": "memory"}); g != nil {
+		t.Fatalf("expected memory gauge absent (<95%%), got %v", g)
+	}
+	evs, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != nodeClaimPoolSaturatedEventReason {
+		t.Fatalf("expected KarpenterNodePoolLimitSaturated event, got %+v (err=%v)", evs, err)
+	}
+}
+
+func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) {
+	testutil.CleanupMetric(t, nodeClaimConsolidationThrashGauge, "apps", "web")
+	testutil.CleanupMetric(t, nodeClaimConsolidationThrashGauge, "", "spot-pool")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	np := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "karpenter.sh/v1",
+		"kind":       "NodePool",
+		"metadata":   map[string]any{"name": "spot-pool", "uid": "np-spot-uid"},
+	}}
+	// Manual do-not-disrupt NodePool must never be cleared by anti-thrash removal.
+	manualNP := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "karpenter.sh/v1",
+		"kind":       "NodePool",
+		"metadata": map[string]any{
+			"name":        "manual-pool",
+			"uid":         "np-manual-uid",
+			"annotations": map[string]any{nodeClaimAnnoDoNotDisrupt: "true"},
+		},
+	}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "dep-web-uid"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(3))},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-abc123", UID: "rs-web-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "dep-web-uid", Controller: ptr.To(true),
+			}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-abc123-xyz", UID: "pod-web-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-abc123", UID: "rs-web-uid", Controller: ptr.To(true),
+			}},
+		},
+	}
+
+	objs := []runtime.Object{dep, rs, pod}
+	for i := range 5 {
+		objs = append(objs,
+			&corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: fmt.Sprintf("pod-cons-%d", i), CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Minute))},
+				InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: pod.Name},
+				Reason:         "Consolidated",
+				LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+			},
+			&corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "kube-system", Name: fmt.Sprintf("np-dis-%d", i), CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Minute))},
+				InvolvedObject: corev1.ObjectReference{Kind: "NodePool", Name: "spot-pool"},
+				Reason:         "Disrupted",
+				LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+			},
+		)
+	}
+
+	kinds := testutil.DynListKinds()
+	kinds[nodeClaimGVRNodePool] = "NodePoolList"
+
+	// 1. Default (ANTITHRASH=false): detects thrash + emits gauges/events without patching.
+	dynOff := testutil.NewFakeDyn(kinds, np.DeepCopy(), manualNP.DeepCopy())
+	csOff := fake.NewSimpleClientset(objs...)
+	pOff := testProberDyn(csOff, dynOff)
+	probetest.FreezeNow(pOff.Deps, base)
+	resOff := probetest.RunCheck(ctx, pOff.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, pOff))
+	if resOff.Pass {
+		t.Fatalf("expected FAIL on consolidation thrash")
+	}
+	if g := probetest.FindMetric(t, "node_automation_karpenter_consolidation_thrash",
+		map[string]string{"namespace": "apps", "workload": "web"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected Deployment thrash gauge=1, got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_karpenter_consolidation_thrash",
+		map[string]string{"namespace": "", "workload": "spot-pool"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected NodePool thrash gauge=1, got %v", g)
+	}
+	if gotDep, _ := csOff.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{}); gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
+		t.Fatalf("expected no anti-thrash patch when env gate disabled")
+	}
+
+	// 2. Enabled (ANTITHRASH=true): stamps karpenter.sh/do-not-disrupt + 30m TTL, then auto-removes after 30m calm.
+	t.Setenv("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", "true")
+	dynOn := testutil.NewFakeDyn(kinds, np.DeepCopy(), manualNP.DeepCopy())
+	csOn := fake.NewSimpleClientset(objs...)
+	pOn := testProberDyn(csOn, dynOn)
+	probetest.FreezeNow(pOn.Deps, base)
+	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, pOn)
+
+	resOn := probetest.RunCheck(ctx, pOn.Deps, chk)
+	if resOn.Pass {
+		t.Fatalf("expected FAIL on consolidation thrash")
+	}
+	gotDep, err := csOn.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get dep: %v", err)
+	}
+	if gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "true" {
+		t.Fatalf("expected %s=true on Deployment pod template, got %+v", nodeClaimAnnoDoNotDisrupt, gotDep.Spec.Template.Annotations)
+	}
+	if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] == "" {
+		t.Fatalf("expected %s on Deployment metadata", nodeClaimAnnoAntiThrashUntil)
+	}
+
+	gotNP, err := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get spot-pool: %v", err)
+	}
+	if gotNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" || gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] == "" {
+		t.Fatalf("expected do-not-disrupt + TTL on NodePool, got %+v", gotNP.GetAnnotations())
+	}
+
+	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove.
+	probetest.FreezeNow(pOn.Deps, base.Add(35*time.Minute))
+	resCalm := probetest.RunCheck(ctx, pOn.Deps, chk)
+	if !resCalm.Pass {
+		t.Fatalf("expected Pass after 30m calm, got %+v", resCalm)
+	}
+	clearedDep, _ := csOn.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	if clearedDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || clearedDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
+		t.Fatalf("expected anti-thrash annotations removed after 30m calm, got tmpl=%+v meta=%+v",
+			clearedDep.Spec.Template.Annotations, clearedDep.Annotations)
+	}
+	clearedNP, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
+	if clearedNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" || clearedNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" {
+		t.Fatalf("expected NodePool anti-thrash annotations removed after 30m calm, got %+v", clearedNP.GetAnnotations())
+	}
+	keptManual, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "manual-pool", metav1.GetOptions{})
+	if keptManual.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" {
+		t.Fatalf("manual do-not-disrupt annotation must NEVER be auto-removed, got %+v", keptManual.GetAnnotations())
 	}
 }

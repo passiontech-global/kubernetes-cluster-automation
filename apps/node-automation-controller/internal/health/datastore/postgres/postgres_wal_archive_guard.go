@@ -48,9 +48,13 @@ type postgresWALArchiveGuardCheck struct {
 	// emittedCNPG is the cnpg-health cnpg_cluster_unhealthy ledger —
 	// a cluster that recovers its phase/quorum/archiving loses the
 	// series via DeleteLabelValues.
-	emitted     state.GaugeLedger[string]
-	emittedSlot state.GaugeLedger[string]
-	emittedCNPG state.GaugeLedger[string]
+	emitted       state.GaugeLedger[string]
+	emittedSlot   state.GaugeLedger[string]
+	emittedCNPG   state.GaugeLedger[string]
+	emittedXID    state.GaugeLedger[string]
+	emittedIdleTx state.GaugeLedger[string]
+
+	eventCooldown state.CooldownSet
 
 	// cnpgSeen: "phase/ns/name" | "replicas/ns/name" | "primary/ns/name"
 	// → first sweep the cnpg-health stuck-phase, under-replicated or
@@ -86,6 +90,14 @@ const (
 
 	// The per-pod log-fetch fan-out cap (Component 3 worker pool).
 	postgresWALLogWorkers = 4
+
+	// W10-10 — Postgres XID wraparound & idle-in-transaction thresholds.
+	pgXIDWarningAge       = 1.2e9
+	pgXIDCriticalAge      = 1.5e9
+	pgIdleInTxMaxSec      = 3600.0
+	pgEventCooldown       = 30 * time.Minute
+	pgXIDEventReason      = "PostgresXIDWraparoundRisk"
+	pgIdleInTxEventReason = "PostgresIdleInTransactionLong"
 )
 
 // postgresClusterLabels are the pod labels that bind a pod to its
@@ -177,13 +189,27 @@ var (
 		Name: "node_automation_cnpg_cluster_unhealthy",
 		Help: "1 while a CloudNativePG cluster is stuck mid-failover, under-replicated, or has continuous archiving disabled.",
 	}, []string{"namespace", "name", "reason"})
+
+	// W10-10 — Postgres XID wraparound pressure (warning >1.2e9, critical >1.5e9).
+	postgresXIDPressureGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_postgres_xid_pressure",
+		Help: "1 while a Postgres database XID age exceeds 1.2e9 (warning) or 1.5e9 (critical).",
+	}, []string{"namespace", "cluster", "database", "severity"})
+
+	// W10-10 — Postgres long idle-in-transaction session (>3600s).
+	postgresIdleInTxLongGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_postgres_idle_in_tx_long",
+		Help: "1 while a Postgres database has an idle-in-transaction session exceeding 3600s.",
+	}, []string{"namespace", "cluster", "database"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		postgresWALUnhealthyGauge,
 		postgresInactiveSlotWALGauge,
-		cnpgClusterUnhealthyGauge)
+		cnpgClusterUnhealthyGauge,
+		postgresXIDPressureGauge,
+		postgresIdleInTxLongGauge)
 }
 
 // pgWALConditionUnhealthy reports whether a cluster CR condition is
@@ -328,6 +354,7 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	log := logf.FromContext(ctx)
 	now := p.Now()
+	p.eventCooldown.PruneExpired(now, pgEventCooldown)
 
 	var rep probefw.SweepReport
 	s := newWALGuardSweep(p, log, now, &rep)
@@ -395,6 +422,14 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 			}
 		}
 	}
+	if s.promXIDDegraded {
+		s.xidRep.CarryLedgerTo(&p.emittedXID, "carried — prometheus unavailable", &rep, nil)
+	}
+	if s.promIdleTxDegraded {
+		s.idleTxRep.CarryLedgerTo(&p.emittedIdleTx, "carried — prometheus unavailable", &rep, nil)
+	}
+	s.xidRep.Close(&p.emittedXID, postgresXIDPressureGauge.DeleteLabelValues)
+	s.idleTxRep.Close(&p.emittedIdleTx, postgresIdleInTxLongGauge.DeleteLabelValues)
 	s.slotRep.Close(&p.emittedSlot, postgresInactiveSlotWALGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted, postgresWALUnhealthyGauge.DeleteLabelValues,
 		"postgres wal/archive unhealthy: ", ", ")

@@ -8,8 +8,10 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // walFinding is one (ns, cluster, reason) unhealthy tuple.
@@ -31,15 +34,19 @@ type walFinding struct {
 // map, and the PVC→cluster map the volume-pressure signal resolves
 // through.
 type walGuardSweep struct {
-	p        *postgresWALArchiveGuardCheck
-	log      logr.Logger
-	now      time.Time
-	rep      *probefw.SweepReport
-	slotRep  probefw.SweepReport
-	findings map[string]walFinding
-	pgPVCs   map[string]string // "ns/pvc" -> owning operator cluster
-	// promSlotDegraded/promVolumeDegraded mark a failed Prometheus
-	// signal FAMILY — the findings that family alone can produce
+	p           *postgresWALArchiveGuardCheck
+	log         logr.Logger
+	now         time.Time
+	rep         *probefw.SweepReport
+	slotRep     probefw.SweepReport
+	xidRep      probefw.SweepReport
+	idleTxRep   probefw.SweepReport
+	findings    map[string]walFinding
+	pgPVCs      map[string]string // "ns/pvc" -> owning operator cluster
+	podCluster  map[string]string // "ns/pod" -> owning operator cluster
+	clusterRefs map[string]corev1.ObjectReference
+	// promSlotDegraded/promVolumeDegraded/promXIDDegraded/promIdleTxDegraded mark
+	// a failed Prometheus signal FAMILY — the findings that family alone can produce
 	// are then unverifiable, so Run carries last sweep's emitted
 	// series for THAT family instead of letting Close read the gap
 	// as recovery. Split per family: a volume-query flap must not
@@ -47,17 +54,21 @@ type walGuardSweep struct {
 	// fresh, and vice versa.
 	promSlotDegraded   bool
 	promVolumeDegraded bool
+	promXIDDegraded    bool
+	promIdleTxDegraded bool
 }
 
 func newWALGuardSweep(p *postgresWALArchiveGuardCheck, log logr.Logger,
 	now time.Time, rep *probefw.SweepReport) *walGuardSweep {
 	return &walGuardSweep{
-		p:        p,
-		log:      log,
-		now:      now,
-		rep:      rep,
-		findings: map[string]walFinding{},
-		pgPVCs:   map[string]string{},
+		p:           p,
+		log:         log,
+		now:         now,
+		rep:         rep,
+		findings:    map[string]walFinding{},
+		pgPVCs:      map[string]string{},
+		podCluster:  map[string]string{},
+		clusterRefs: map[string]corev1.ObjectReference{},
 	}
 }
 
@@ -87,6 +98,13 @@ func (s *walGuardSweep) scanCRConditions(ctx context.Context) (
 		}
 		for i := range items {
 			cr := &items[i]
+			s.clusterRefs[cr.GetNamespace()+"/"+cr.GetName()] = corev1.ObjectReference{
+				APIVersion: rk.gvr.GroupVersion().String(),
+				Kind:       cr.GetKind(),
+				Namespace:  cr.GetNamespace(),
+				Name:       cr.GetName(),
+				UID:        cr.GetUID(),
+			}
 			// cnpg-health — CNPG clusters get the dedicated cluster-health
 			// pass on top of the archive-condition scan.
 			if rk.gvr == kube.GVRCNPGCluster {
@@ -121,6 +139,7 @@ func (s *walGuardSweep) scanPodLogs(ctx context.Context) error {
 		if cluster == "" {
 			continue
 		}
+		s.podCluster[pod.Namespace+"/"+pod.Name] = cluster
 		for _, v := range pod.Spec.Volumes {
 			if v.PersistentVolumeClaim != nil &&
 				s.pgPVCs[pod.Namespace+"/"+v.PersistentVolumeClaim.ClaimName] == "" {
@@ -271,5 +290,143 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				s.emit(ns, cluster, "wal_volume_pressure")
 			}
 		}
+	}
+
+	s.scanPromXIDWraparound(ctx)
+	s.scanPromIdleInTransaction(ctx)
+}
+
+func resolvePromPostgresCluster(ns string, sample promq.Sample, podCluster map[string]string) string {
+	if c := sample.Label("cluster", "postgres_cluster", "cnpg_cluster"); c != "" {
+		return c
+	}
+	if pod := sample.Label("pod"); pod != "" {
+		if c := podCluster[ns+"/"+pod]; c != "" {
+			return c
+		}
+	}
+	return "-"
+}
+
+func (s *walGuardSweep) regardingForPostgres(ns, cluster string) corev1.ObjectReference {
+	if ref, ok := s.clusterRefs[ns+"/"+cluster]; ok {
+		return ref
+	}
+	eventNS := ns
+	if eventNS == "" || eventNS == "-" {
+		eventNS = "kube-system"
+	}
+	name := cluster
+	if name == "" || name == "-" {
+		name = eventNS
+	}
+	return corev1.ObjectReference{
+		Kind:      "Cluster",
+		Namespace: eventNS,
+		Name:      name,
+	}
+}
+
+type pgPromTuple struct {
+	ns      string
+	cluster string
+	db      string
+	val     float64
+}
+
+func (s *walGuardSweep) scanPromXIDWraparound(ctx context.Context) {
+	const xidQuery = `(cnpg_pg_database_xid_age > 1.2e9) or (pg_database_age > 1.2e9)`
+	series, qerr := s.p.PromQuery(ctx, xidQuery)
+	if qerr != nil {
+		s.log.Info("WARN: postgres XID age query failed — evidence incomplete", "error", qerr)
+		s.promXIDDegraded = true
+		return
+	}
+	byTuple := make(map[string]pgPromTuple)
+	for _, sample := range series {
+		if sample.Value <= pgXIDWarningAge {
+			continue
+		}
+		ns := cmp.Or(sample.Label("namespace"), "-")
+		cluster := resolvePromPostgresCluster(ns, sample, s.podCluster)
+		db := cmp.Or(sample.Label("datname", "database", "db"), "-")
+		k := ns + "/" + cluster + "/" + db
+		if prev, ok := byTuple[k]; !ok || sample.Value > prev.val {
+			byTuple[k] = pgPromTuple{ns: ns, cluster: cluster, db: db, val: sample.Value}
+		}
+	}
+	keys := make([]string, 0, len(byTuple))
+	for k := range byTuple {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		t := byTuple[k]
+		severity := "warning"
+		if t.val > pgXIDCriticalAge {
+			severity = "critical"
+		}
+		seriesKey := k + "/" + severity
+		s.xidRep.Flag(postgresXIDPressureGauge, seriesKey, []string{t.ns, t.cluster, t.db, severity})
+		s.rep.Find(fmt.Sprintf("%s/%s db %s xid_age=%.0f (%s)", t.ns, t.cluster, t.db, t.val, severity))
+
+		eventNS := t.ns
+		if eventNS == "-" {
+			eventNS = "kube-system"
+		}
+		cdKey := "pgxid." + t.ns + "." + t.cluster + "." + t.db + "." + severity
+		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, kube.WarningEvent{
+			Namespace:         eventNS,
+			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
+			Reason:            pgXIDEventReason,
+			Note:              fmt.Sprintf("Postgres XID wraparound risk (%s): %s/%s database %s xid_age=%.0f", severity, t.ns, t.cluster, t.db, t.val),
+			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
+		})
+	}
+}
+
+func (s *walGuardSweep) scanPromIdleInTransaction(ctx context.Context) {
+	const idleTxQuery = `pg_stat_activity_max_tx_duration{state="idle in transaction"} > 3600`
+	series, qerr := s.p.PromQuery(ctx, idleTxQuery)
+	if qerr != nil {
+		s.log.Info("WARN: postgres idle-in-transaction query failed — evidence incomplete", "error", qerr)
+		s.promIdleTxDegraded = true
+		return
+	}
+	byTuple := make(map[string]pgPromTuple)
+	for _, sample := range series {
+		if sample.Value <= pgIdleInTxMaxSec {
+			continue
+		}
+		ns := cmp.Or(sample.Label("namespace"), "-")
+		cluster := resolvePromPostgresCluster(ns, sample, s.podCluster)
+		db := cmp.Or(sample.Label("datname", "database", "db"), "-")
+		k := ns + "/" + cluster + "/" + db
+		if prev, ok := byTuple[k]; !ok || sample.Value > prev.val {
+			byTuple[k] = pgPromTuple{ns: ns, cluster: cluster, db: db, val: sample.Value}
+		}
+	}
+	keys := make([]string, 0, len(byTuple))
+	for k := range byTuple {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		t := byTuple[k]
+		s.idleTxRep.Flag(postgresIdleInTxLongGauge, k, []string{t.ns, t.cluster, t.db})
+		s.rep.Find(fmt.Sprintf("%s/%s db %s idle_in_tx=%.0fs (>%.0fs)", t.ns, t.cluster, t.db, t.val, pgIdleInTxMaxSec))
+
+		eventNS := t.ns
+		if eventNS == "-" {
+			eventNS = "kube-system"
+		}
+		cdKey := "pgidletx." + t.ns + "." + t.cluster + "." + t.db
+		probefw.EmitWarningDeduped(ctx, s.p.CS, s.log, &s.p.eventCooldown, cdKey, pgEventCooldown, s.now, kube.WarningEvent{
+			Namespace:         eventNS,
+			Regarding:         s.regardingForPostgres(t.ns, t.cluster),
+			Reason:            pgIdleInTxEventReason,
+			Note:              fmt.Sprintf("Postgres idle-in-transaction >3600s: %s/%s database %s duration=%.0fs", t.ns, t.cluster, t.db, t.val),
+			ReportingInstance: cmp.Or(s.p.Name, CheckNamePostgresWALArchiveGuard),
+		})
 	}
 }

@@ -71,13 +71,22 @@ const (
 
 var distCSIRBDLockRe = regexp.MustCompile(`(?i)(rbd:\s*image\s+.*is\s+locked|watcher|exclusive\s+lock)`)
 
-var distCSILockWedgedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_distributed_csi_lock_wedged",
-	Help: "1 while a Pod hits a Ceph RBD exclusive lock or a Longhorn Volume is faulted or stuck attaching.",
-}, []string{"namespace", "kind", "name", "reason"})
+var (
+	distCSILockWedgedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_distributed_csi_lock_wedged",
+		Help: "1 while a Pod hits a Ceph RBD exclusive lock or a Longhorn Volume is faulted or stuck attaching.",
+	}, []string{"namespace", "kind", "name", "reason"})
+
+	distCSICephClusterDegradedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_ceph_cluster_degraded",
+		Help: "1 while a Rook-Ceph CephCluster reports HEALTH_ERR, sustained HEALTH_WARN >=15m, inactive PGs, OSD utilization >85%, or hung CephFS MDS clients.",
+	}, []string{"namespace", "cluster", "reason"})
+)
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(distCSILockWedgedGauge)
+	ctrlmetrics.Registry.MustRegister(
+		distCSILockWedgedGauge,
+		distCSICephClusterDegradedGauge)
 }
 
 type distCSILockGuardCheck struct {
@@ -87,6 +96,7 @@ type distCSILockGuardCheck struct {
 
 	firstSeen     state.FirstSeenLedger
 	emitted       state.GaugeLedger[string]
+	emittedCeph   state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
 }
 
@@ -157,6 +167,7 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 		bounceCandidates = c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
 	}
 	c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
+	c.scanCephClusterHealth(ctx, log, now, &rep, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if evErr != nil && !apierrors.IsForbidden(evErr) && strings.HasPrefix(k, "rbd/") {
