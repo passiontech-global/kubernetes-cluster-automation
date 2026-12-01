@@ -65,7 +65,7 @@ func (c *EphemeralBloatCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	if !scanLogs && !scanSnaps {
 		c.resetGauges()
-		if logsStatOK || snapsStatOK {
+		if logsStatOK && snapsStatOK {
 			c.d.State.Exit(latchdefs.LatchContainerEphemeralBloat, nil)
 		}
 		c.d.CycleResult(wdeps.CheckEphemeralBloat, "ok")
@@ -161,26 +161,16 @@ func (c *EphemeralBloatCheck) scanPodLogContainers(e *wdeps.CycleEnv, podByUID m
 	podDirs, readErr := readDirNamesChecked(c.d.Cfg.Disk.PodLogsDir)
 	for _, podDir := range podDirs {
 		ns, podName, _ := resolveLogDirIdentity(filepath.Base(podDir), podByUID)
-		containerDirs, cErr := readDirNamesChecked(podDir)
-		if cErr {
+		_, containers, walkErr := walkPodLogDir(c.d, e, podDir)
+		if walkErr {
 			readErr = true
 		}
-		if len(containerDirs) == 0 {
-			size, _ := c.d.WalkBudgeted(e, podDir)
-			if size > 0 {
-				totals[ephemeralKey{namespace: ns, pod: podName, container: "pod"}] += size
-			}
-			continue
-		}
-		for _, cdir := range containerDirs {
-			size, _ := c.d.WalkBudgeted(e, cdir)
-			if size > 0 {
-				totals[ephemeralKey{
-					namespace: ns,
-					pod:       podName,
-					container: filepath.Base(cdir),
-				}] += size
-			}
+		for _, cs := range containers {
+			totals[ephemeralKey{
+				namespace: ns,
+				pod:       podName,
+				container: cs.name,
+			}] += cs.bytes
 		}
 	}
 	return readErr
@@ -210,7 +200,10 @@ func (c *EphemeralBloatCheck) scanUpperdirContainers(e *wdeps.CycleEnv, podByUID
 			// writes; unmounted entries are immutable committed image layers.
 			continue
 		}
-		size, _ := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+		size, truncated := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+		if truncated {
+			readErr = true
+		}
 		if size <= 0 {
 			continue
 		}

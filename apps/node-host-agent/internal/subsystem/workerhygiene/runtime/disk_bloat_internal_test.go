@@ -67,6 +67,7 @@ func TestScanBloatAndWLayerShareWalkCache(t *testing.T) {
 	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
 	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
 		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	d.Cycles, d.Actions = subframe.Counters("workerhygiene", "c", "a")
 	f.Bind(d)
 	c := &DiskBloatCheck{d: d}
 	w := &WritableLayerCheck{d: d}
@@ -715,5 +716,62 @@ func TestSnapshotPodUIDConsultsTasksOnceBeforeDisk(t *testing.T) {
 	taskUIDs := cycleTaskUIDs(ce)
 	if got := snapshotPodUID(d, "42", mountIDs, taskUIDs); got != wdepstest.UIDA {
 		t.Fatalf("snapshotPodUID = %q, want %q via TasksOnce", got, wdepstest.UIDA)
+	}
+}
+
+// TestDiskBloatAndEphemeralBloatDedupPodLogWalks pins B13 perf: both checks
+// walk /var/log/pods container subdirs via the shared CycleEnv WalkBudgeted
+// cache so a pressurized disk never walks pod log directories twice in one cycle.
+func TestDiskBloatAndEphemeralBloatDedupPodLogWalks(t *testing.T) {
+	f := wdepstest.New(t)
+	cfg := f.Cfg
+	cfg.ApplyDefaults()
+	f.DiskUsed = 0.9
+	logsDir := filepath.Join(t.TempDir(), "podlogs")
+	cfg.Disk.PodLogsDir = logsDir
+	cfg.Disk.BloatWatermark = 0.80
+	cfg.Disk.EphemeralBloatWatermark = 0.80
+	cfg.Disk.BloatPodThresholdBytes = 100
+	cfg.Disk.EphemeralBloatThresholdBytes = 100
+
+	cdirA := filepath.Join(logsDir, "app_web_"+wdepstest.UIDA, "app")
+	cdirB := filepath.Join(logsDir, "app_web_"+wdepstest.UIDA, "sidecar")
+	wdepstest.WriteFile(t, filepath.Join(cdirA, "0.log"), strings.Repeat("a", 80))
+	wdepstest.WriteFile(t, filepath.Join(cdirB, "0.log"), strings.Repeat("b", 80))
+
+	d := &wdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	d.State = subframe.StoreAt(cfg.WatchdogStateDir, cfg.WatchdogLogFile,
+		cfg.Seams.Host.Clock, func() *slog.Logger { return slog.Default() })
+	d.Cycles, d.Actions = subframe.Counters("workerhygiene", "c", "a")
+	f.Bind(d)
+	db := NewDiskBloat(d)
+	eb := NewEphemeralBloat(d)
+
+	walkCounts := map[string]int{}
+	cache := map[string]int64{}
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		WalkOnce: func(root string) (int64, bool) {
+			if sz, ok := cache[root]; ok {
+				return sz, false
+			}
+			walkCounts[root]++
+			cache[root] = 80
+			return 80, false
+		},
+	}
+
+	db.Run(context.Background(), ce)
+	eb.Run(context.Background(), ce)
+
+	if walkCounts[cdirA] != 1 || walkCounts[cdirB] != 1 {
+		t.Fatalf("expected 1 walk per container log dir across both checks, got %v", walkCounts)
+	}
+	if len(walkCounts) != 2 {
+		t.Fatalf("expected only container subdirs walked (no duplicate pod-level walk), got %v", walkCounts)
+	}
+	if !d.State.Exists(latchdefs.LatchDiskBloat) {
+		t.Fatal("expected aggregated container logs (160 > 100) to enter LatchDiskBloat")
 	}
 }

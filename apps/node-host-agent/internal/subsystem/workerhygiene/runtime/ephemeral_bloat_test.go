@@ -2,6 +2,7 @@ package runtime_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -187,5 +188,73 @@ func TestEphemeralBloatSkipsImmutableCommittedImageLayers(t *testing.T) {
 	}
 	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
 		t.Fatal("unreadable mountinfo falsely latched ContainerEphemeralBloat")
+	}
+}
+
+func TestEphemeralBloatPartialStatfsAndTruncatedWalkKeepLatch(t *testing.T) {
+	e := fixture(t)
+	logsDir := filepath.Join(t.TempDir(), "pods-logs")
+	snapsDir := filepath.Join(t.TempDir(), "snapshots")
+	e.H.Cfg.Disk.PodLogsDir = logsDir
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapsDir
+	e.H.Cfg.Disk.EphemeralBloatWatermark = 0.80
+	e.H.Cfg.Disk.EphemeralBloatThresholdBytes = 1024
+
+	podUID := types.UID("22222222-3333-4444-5555-666666666666")
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "api", UID: podUID},
+	}
+	wdepstest.WriteFile(t,
+		filepath.Join(logsDir, "prod_api_"+string(podUID), "app", "0.log"), "x")
+	wdepstest.WriteFile(t,
+		filepath.Join(snapsDir, "42", "fs", "tmp", "dump.bin"), "y")
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"100 1 259:1 / "+filepath.Join(e.H.Cfg.CtrTaskRoot, "cid-42", "rootfs")+" rw - overlay overlay rw,upperdir="+filepath.Join(snapsDir, "42", "fs")+"\n")
+
+	// Pre-enter latch.
+	e.H.State.Enter(latchdefs.LatchContainerEphemeralBloat, "prior")
+
+	// Partial statfs failure (logs OK below watermark, snaps statfs errors) must NOT exit latch.
+	e.H.Cfg.Seams.Host.StatfsFn = func(dir string, st *unix.Statfs_t) error {
+		if dir == snapsDir {
+			return errors.New("statfs failed")
+		}
+		st.Blocks = 100
+		st.Bavail = 80 // 20% used < 80% watermark
+		return nil
+	}
+	chk := e.H.Check(wdeps.CheckEphemeralBloat)
+	chk.Run(context.Background(), &wdeps.CycleEnv{Pods: []corev1.Pod{pod}, APIOK: true, WorkerActive: true})
+	if !e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("partial statfs failure prematurely cleared LatchContainerEphemeralBloat")
+	}
+
+	// Truncated WalkBudgeted in pod logs / snapshot upperdir must NOT exit latch.
+	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 100
+		st.Bavail = 10 // 90% used > 80% watermark
+		return nil
+	}
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		Pods:         []corev1.Pod{pod},
+		APIOK:        true,
+		WorkerActive: true,
+		WalkOnce: func(string) (int64, bool) {
+			return 0, true
+		},
+	})
+	if !e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("truncated WalkBudgeted prematurely cleared LatchContainerEphemeralBloat")
+	}
+
+	// Both statfs OK and below watermark -> latch clears cleanly.
+	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 100
+		st.Bavail = 80
+		return nil
+	}
+	chk.Run(context.Background(), &wdeps.CycleEnv{Pods: []corev1.Pod{pod}, APIOK: true, WorkerActive: true})
+	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("expected latch to clear when both filesystems statfs OK below watermark")
 	}
 }

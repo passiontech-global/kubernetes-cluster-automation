@@ -12,8 +12,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
@@ -426,5 +428,53 @@ func TestConntrackDeadPodPrunesExpiredPerIPBudgets(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(e.n.state.Dir, fresh)); err != nil {
 		t.Fatalf("fresh dead-pod budget file %s was unexpectedly pruned: err=%v", fresh, err)
+	}
+}
+
+func TestConntrackDeadPod403ForbiddenBackoffAndPagination(t *testing.T) {
+	e := fixture(t, nil)
+	e.n.cfg.ConntrackDeadPodUDPFlush = true
+	e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
+	testutil.WriteFile(t, e.n.cfg.ConntrackTableFile,
+		conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.99", "10.244.1.5"))
+
+	cs := testutil.FakeKube(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.10"},
+	})
+	listCalls := 0
+	forbidSlices := true
+	cs.PrependReactor("list", "endpointslices", func(k8stesting.Action) (bool, runtime.Object, error) {
+		listCalls++
+		if forbidSlices {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"},
+				"", errors.New("rbac denied"))
+		}
+		return false, nil, nil
+	})
+	e.n.cfg.Client = cs
+
+	// Cycle 1 hits 403 on EndpointSlices -> fails closed and arms 15m backoff.
+	e.n.Cycle(context.Background())
+	if listCalls != 1 {
+		t.Fatalf("listCalls=%d want 1", listCalls)
+	}
+	// Cycles within 15m backoff must NOT re-query EndpointSlices.
+	e.now = e.now.Add(5 * time.Minute)
+	e.n.Cycle(context.Background())
+	if listCalls != 1 {
+		t.Fatalf("listCalls=%d want 1 during 403 backoff", listCalls)
+	}
+	if e.host.Ran("--reply-src") {
+		t.Fatalf("flushed despite 403 backoff: %v", e.host.Cmds())
+	}
+
+	// Past 15m backoff: retries and sees Limit=deadPodListPageLimit on Nodes & EndpointSlices.
+	forbidSlices = false
+	e.now = e.now.Add(11 * time.Minute)
+	e.n.Cycle(context.Background())
+	if listCalls != 2 {
+		t.Fatalf("listCalls=%d want 2 after 15m backoff", listCalls)
 	}
 }

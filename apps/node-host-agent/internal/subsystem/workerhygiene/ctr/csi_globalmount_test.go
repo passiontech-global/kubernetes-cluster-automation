@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 )
@@ -456,4 +457,26 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 			t.Fatalf("stale count = %v, want 1 (gmNone protected, gmOtherNone stale)", got)
 		}
 	})
+}
+
+func TestCSIGlobalMountPrunesExpiredBudgetsAndStalePinnedSuspects(t *testing.T) {
+	e := fixture(t)
+	staleCooldown := "last-csi-gm-umount-deadbeef"
+	stalePinned := hoststate.SuspectBudgetPrefix + wdeps.CheckCSIGlobalMount + "-pinned-deadbeef"
+	e.H.State.RateSpend(staleCooldown)
+	e.H.State.RateSpend(stalePinned)
+
+	e.Now = e.Now.Add(35 * time.Minute)
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+	e.H.Check(wdeps.CheckCSIGlobalMount).Run(context.Background(), &wdeps.CycleEnv{
+		APIOK:        true,
+		WorkerActive: true,
+	})
+
+	if _, err := os.Stat(filepath.Join(e.StateDir, staleCooldown)); !os.IsNotExist(err) {
+		t.Fatalf("expired dynamic cooldown %s survived prune: err=%v", staleCooldown, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, stalePinned)); !os.IsNotExist(err) {
+		t.Fatalf("stale dynamic suspect key %s survived prune: err=%v", stalePinned, err)
+	}
 }

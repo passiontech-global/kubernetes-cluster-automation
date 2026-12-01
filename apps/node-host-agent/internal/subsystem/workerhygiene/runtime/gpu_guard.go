@@ -6,7 +6,6 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,11 +13,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
-
-const gpuPCIZeroRescanTTL = 10 * time.Minute
 
 // GPUGuardCheck is the P2.12 plugin half: it compares the node's
 // nvidia.com/gpu allocatable against the device-plugin pod's
@@ -26,16 +24,21 @@ const gpuPCIZeroRescanTTL = 10 * time.Minute
 // is kernelfail's job (gpu_pcie.go → GPUHardwareError); this
 // check owns only the Kubernetes registration surface.
 type GPUGuardCheck struct {
-	d              *wdeps.Deps
-	desyncSince    time.Time
-	zeroPCIDir     string
-	zeroPCIModTime time.Time
-	zeroPCIAt      time.Time
+	d           *wdeps.Deps
+	desyncSince time.Time
+	pciCache    procfs.PCICache
 }
 
 // NewGPUGuard builds the check.
 func NewGPUGuard(d *wdeps.Deps) *GPUGuardCheck {
-	return &GPUGuardCheck{d: d}
+	return &GPUGuardCheck{
+		d: d,
+		pciCache: procfs.PCICache{
+			StrictReads:              true,
+			InvalidateZeroOnDirMtime: true,
+			ZeroOnly:                 true,
+		},
+	}
 }
 
 // Name returns the check label / WD_SIG key.
@@ -123,66 +126,15 @@ func (c *GPUGuardCheck) nodeGPUCapacity(ctx context.Context) (gpuNodeCapacity, b
 func (c *GPUGuardCheck) liveGPUs(allowZeroCache bool) (int, bool) {
 	pciDir := filepath.Join(c.d.Cfg.SysClassNet,
 		"..", "..", "bus", "pci", "devices")
-	now := c.d.Cfg.Seams.Host.Clock.Now()
-	if allowZeroCache && c.zeroPCIDir == pciDir && !c.zeroPCIAt.IsZero() {
-		if age := now.Sub(c.zeroPCIAt); age >= 0 && age < gpuPCIZeroRescanTTL {
-			if st, err := os.Stat(pciDir); err == nil && st.ModTime().Equal(c.zeroPCIModTime) {
-				return 0, true
-			}
-		}
-	}
-	ents, err := os.ReadDir(pciDir)
-	if err != nil {
-		c.zeroPCIAt = time.Time{}
+	res, ok := c.pciCache.Scan(pciDir, c.d.Cfg.Seams.Host.Clock.Now(), allowZeroCache)
+	if !ok {
 		return 0, false
 	}
 	live := 0
-	for _, e := range ents {
-		// /sys/bus/pci/devices/* entries are SYMLINKS into
-		// /sys/devices — DirEntry.IsDir() lstats and reports
-		// false for them, which would count zero GPUs on every
-		// real host. Accept symlinks; the vendor/class reads
-		// below follow them.
-		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		dir := filepath.Join(pciDir, e.Name())
-		vendor, err := os.ReadFile(filepath.Join(dir, "vendor"))
-		if err != nil {
-			if !os.IsNotExist(err) {
-				c.zeroPCIAt = time.Time{}
-				return 0, false
-			}
-			continue
-		}
-		if strings.TrimSpace(string(vendor)) != "0x10de" {
-			continue
-		}
-		class, err := os.ReadFile(filepath.Join(dir, "class"))
-		if err != nil {
-			if !os.IsNotExist(err) {
-				c.zeroPCIAt = time.Time{}
-				return 0, false
-			}
-			continue
-		}
-		cls := strings.TrimSpace(string(class))
-		// Plan's display-class filter: 0x0300xx VGA / 0x0302xx 3D —
-		// audio and USB-C functions share the vendor ID but are
-		// not GPU evidence.
-		if strings.HasPrefix(cls, "0x0300") ||
-			strings.HasPrefix(cls, "0x0302") {
+	for _, dev := range res.Devices {
+		if dev.IsNVDisplay {
 			live++
 		}
-	}
-	if live == 0 {
-		if st, serr := os.Stat(pciDir); serr == nil {
-			c.zeroPCIDir = pciDir
-			c.zeroPCIModTime = st.ModTime()
-			c.zeroPCIAt = now
-		}
-	} else {
-		c.zeroPCIAt = time.Time{}
 	}
 	return live, true
 }

@@ -198,3 +198,38 @@ func TestProbeSnapshotterGRPCDeadline(t *testing.T) {
 	_ = os.Remove(liveSock)
 	_ = os.Remove(hungSock)
 }
+
+func TestSnapshotterWedgeNilSystemdDoesNotBurnCooldown(t *testing.T) {
+	e := fixture(t)
+	sockDir := t.TempDir()
+	e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
+	sockPath := filepath.Join(sockDir, "soci-snapshotter.sock")
+	wdepstest.WriteFile(t, sockPath, "")
+	e.H.Cfg.Seams.Probe.SnapshotterProbeFn = func(context.Context, string, string, time.Duration) error {
+		return context.DeadlineExceeded
+	}
+	savedSD := e.H.Cfg.Systemd
+	e.H.Cfg.Systemd = nil
+
+	chk := e.H.Check(wdeps.CheckCtrSnapshotter)
+	ce := &wdeps.CycleEnv{WorkerActive: true}
+	for range 3 {
+		chk.Run(context.Background(), ce)
+	}
+	if !e.H.State.Exists(latchdefs.LatchContainerdSnapshotterWedged) {
+		t.Fatal("expected latch even when systemd client is nil")
+	}
+	budgetPath := filepath.Join(e.StateDir, "last-snapshotter-restart-soci-snapshotter.service")
+	if _, err := os.Stat(budgetPath); !os.IsNotExist(err) {
+		t.Fatalf("nil systemd burned cooldown budget file: err=%v", err)
+	}
+
+	// Wiring Systemd afterward must restart immediately without cooldown wait.
+	e.H.Cfg.Systemd = savedSD
+	e.SDReply["systemctl show --property=LoadState --value soci-snapshotter.service"] = "loaded\n"
+	e.SDReply["systemctl restart soci-snapshotter.service"] = ""
+	chk.Run(context.Background(), ce)
+	if !e.SDRan("systemctl restart soci-snapshotter.service") {
+		t.Fatalf("expected immediate restart once Systemd is wired; sdcmds=%v", e.SDCmds)
+	}
+}

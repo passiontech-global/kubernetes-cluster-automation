@@ -18,7 +18,6 @@
 package kernelfail
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,22 +26,13 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
-	// GPU PCI vendor IDs monitored under <HostRoot>/sys/bus/pci/devices.
-	gpuPCIVendorNVIDIA = "0x10de"
-	gpuPCIVendorAMD    = "0x1002"
-	// gpuPCIClass prefixes the PCI class codes of real GPU functions:
-	// 0x0300xx VGA, 0x0302xx 3D controller, 0x0380xx display controller.
-	// Audio (0x0403) and USB-C (0x0c03/0x0c80) sibling functions share
-	// the GPU vendor ID but are not GPU compute/display functions.
-	gpuPCIClassPrefix = "0x03"
-	gpuPCIClassVGA    = "0x0300"
-	gpuPCIClass3D     = "0x0302"
 	// gpuPCIBaselineName is the watchdog-state file holding the
 	// max-seen display-class NVIDIA device count.
 	gpuPCIBaselineName = "gpu-pcie-baseline"
@@ -52,7 +42,7 @@ const (
 	// gpuPCIScanTTL throttles full /sys/bus/pci/devices walks on
 	// steady-state nodes (0-GPU CPU-only nodes or GPU nodes whose
 	// cached GPU device paths all still stat cleanly).
-	gpuPCIScanTTL = 10 * time.Minute
+	gpuPCIScanTTL = procfs.DefaultPCIScanTTL
 	// gpuPCIDowngradeWindow is the sustained downgrade duration before
 	// arming state-gpu-pcie-degraded (W10-15a).
 	gpuPCIDowngradeWindow = 5 * time.Minute
@@ -62,89 +52,18 @@ const (
 )
 
 // gpuPCIDevice is one GPU PCI function (NVIDIA or AMD).
-type gpuPCIDevice struct {
-	name        string // PCI slot name (0000:01:00.0)
-	devPath     string // <sys>/bus/pci/devices/<name>
-	vendor      string // normalized lowercase vendor ID ("0x10de" / "0x1002")
-	isNVDisplay bool   // true for 0x10de display-class (0x0300/0x0302) P2.12 census
-}
+type gpuPCIDevice = procfs.PCIDevice
 
 type gpuPCICache struct {
-	scannedAt     time.Time
-	hostRoot      string
-	devs          []gpuPCIDevice
-	ok            bool
+	cache         procfs.PCICache
 	degradedSince time.Time
-}
-
-// scanGPUPCIDevices lists display-class NVIDIA PCI functions under
-// <HostRoot>/sys/bus/pci/devices — HostRoot-joined like the EDAC
-// and sys/class/net globs (pod mode reads /host/sys/..., standalone
-// "/" reads /sys/...). /proc/sys is the sysctl tree, NOT sysfs —
-// joining under ProcRoot would look for a path that never exists.
-// ok=false when the sysfs tree is unreadable — inconclusive,
-// never evidence (a missing /sys in a container without host
-// sysfs must not fabricate GPU loss).
-func (r *Runner) scanGPUPCIDevices() ([]gpuPCIDevice, bool) {
-	hostRoot := r.deps.HostRoot
-	if hostRoot == "" {
-		hostRoot = "/"
-	}
-	devDir := filepath.Join(hostRoot, "sys", "bus", "pci", "devices")
-	ents, err := os.ReadDir(devDir)
-	if err != nil {
-		return nil, false
-	}
-	var out []gpuPCIDevice
-	for _, e := range ents {
-		// /sys/bus/pci/devices/* entries are SYMLINKS into
-		// /sys/devices — DirEntry.IsDir() lstats and reports
-		// false for them, which would count zero GPUs on every
-		// real host. Accept symlinks; the vendor/class reads
-		// below follow them.
-		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		dir := filepath.Join(devDir, e.Name())
-		vendorRaw, err := os.ReadFile(filepath.Join(dir, "vendor"))
-		if err != nil {
-			continue
-		}
-		vendor := strings.ToLower(strings.TrimSpace(string(vendorRaw)))
-		if vendor != gpuPCIVendorNVIDIA && vendor != gpuPCIVendorAMD {
-			continue
-		}
-		var isNVDisplay bool
-		classRaw, err := os.ReadFile(filepath.Join(dir, "class"))
-		switch {
-		case err == nil:
-			cls := strings.ToLower(strings.TrimSpace(string(classRaw)))
-			if !strings.HasPrefix(cls, gpuPCIClassPrefix) {
-				continue
-			}
-			isNVDisplay = vendor == gpuPCIVendorNVIDIA &&
-				(strings.HasPrefix(cls, gpuPCIClassVGA) || strings.HasPrefix(cls, gpuPCIClass3D))
-		case errors.Is(err, os.ErrNotExist):
-			// Minimal synthetic fixtures may omit class while providing
-			// link files; exclude from P2.12 NVIDIA display count.
-		default:
-			continue
-		}
-		out = append(out, gpuPCIDevice{
-			name:        e.Name(),
-			devPath:     dir,
-			vendor:      vendor,
-			isNVDisplay: isNVDisplay,
-		})
-	}
-	return out, true
 }
 
 // gpuPCIDriverBound reports whether the device has a driver bound —
 // the kernel exposes it as the "driver" symlink inside the device
 // dir. A dangling/missing symlink means unbound.
 func gpuPCIDriverBound(dev gpuPCIDevice) bool {
-	_, err := os.Readlink(filepath.Join(dev.devPath, "driver"))
+	_, err := os.Readlink(filepath.Join(dev.DevPath, "driver"))
 	return err == nil
 }
 
@@ -188,7 +107,7 @@ func (r *Runner) writeGPUPCIbaseline(n int) {
 	_ = fsx.WriteFileAtomicNoSync(p, strconv.Itoa(n)+"\n")
 }
 
-func (r *Runner) scanGPUPCIDevicesCached(allowZeroCache bool) ([]gpuPCIDevice, bool) {
+func (r *Runner) scanGPUPCICached(allowZeroCache bool) (procfs.PCIScanResult, bool) {
 	now := time.Now()
 	if r.deps.Clock != nil {
 		now = r.deps.Clock.Now()
@@ -197,39 +116,8 @@ func (r *Runner) scanGPUPCIDevicesCached(allowZeroCache bool) ([]gpuPCIDevice, b
 	if hostRoot == "" {
 		hostRoot = "/"
 	}
-	if r.gpuPCI.ok && r.gpuPCI.hostRoot == hostRoot {
-		if age := now.Sub(r.gpuPCI.scannedAt); age >= 0 && age < gpuPCIScanTTL {
-			if len(r.gpuPCI.devs) == 0 {
-				if allowZeroCache {
-					return nil, true
-				}
-			} else {
-				allLive := true
-				for _, d := range r.gpuPCI.devs {
-					if _, err := os.Stat(d.devPath); err != nil {
-						allLive = false
-						break
-					}
-				}
-				if allLive {
-					return r.gpuPCI.devs, true
-				}
-			}
-		}
-	}
-	devs, ok := r.scanGPUPCIDevices()
-	if ok {
-		r.gpuPCI.scannedAt = now
-		r.gpuPCI.hostRoot = hostRoot
-		r.gpuPCI.devs = devs
-		r.gpuPCI.ok = true
-	} else {
-		r.gpuPCI.scannedAt = time.Time{}
-		r.gpuPCI.hostRoot = ""
-		r.gpuPCI.devs = nil
-		r.gpuPCI.ok = false
-	}
-	return devs, ok
+	pciDir := filepath.Join(hostRoot, "sys", "bus", "pci", "devices")
+	return r.gpuPCI.cache.Scan(pciDir, now, allowZeroCache)
 }
 
 // updateGPUPCIe runs the sysfs census once per latch tick, feeds
@@ -242,21 +130,22 @@ func (r *Runner) updateGPUPCIe() {
 	}
 	baseline, hasBaseline := r.gpuPCIBaseline()
 	allowZeroCache := r.deps.GPUExpectedCount == 0 && (!hasBaseline || baseline == 0)
-	devs, ok := r.scanGPUPCIDevicesCached(allowZeroCache)
+	res, ok := r.scanGPUPCICached(allowZeroCache)
 	if !ok {
 		r.touchHeldLatch(latchdefs.LatchGPUPCIeDegraded)
 		return // inconclusive — contribute nothing
 	}
+	devs := res.Devices
 
 	var nvDevs []gpuPCIDevice
 	var unbound []string
 	for _, d := range devs {
-		if !d.isNVDisplay {
+		if !d.IsNVDisplay {
 			continue
 		}
 		nvDevs = append(nvDevs, d)
 		if !gpuPCIDriverBound(d) {
-			unbound = append(unbound, d.name)
+			unbound = append(unbound, d.Name)
 		}
 	}
 	live := len(nvDevs)
@@ -355,10 +244,10 @@ func (r *Runner) updateGPUPCIeLinkHealth(devs []gpuPCIDevice) {
 }
 
 func inspectGPUPCIeLink(d gpuPCIDevice) (evidence string, degraded, readable bool) {
-	curGen, curSpeed, curGenOK := readPCIeLinkSpeedGen(filepath.Join(d.devPath, "current_link_speed"))
-	maxGen, maxSpeed, maxGenOK := readPCIeLinkSpeedGen(filepath.Join(d.devPath, "max_link_speed"))
-	curWidth, curWidthOK := readPCIeLinkWidth(filepath.Join(d.devPath, "current_link_width"))
-	maxWidth, maxWidthOK := readPCIeLinkWidth(filepath.Join(d.devPath, "max_link_width"))
+	curGen, curSpeed, curGenOK := readPCIeLinkSpeedGen(filepath.Join(d.DevPath, "current_link_speed"))
+	maxGen, maxSpeed, maxGenOK := readPCIeLinkSpeedGen(filepath.Join(d.DevPath, "max_link_speed"))
+	curWidth, curWidthOK := readPCIeLinkWidth(filepath.Join(d.DevPath, "current_link_width"))
+	maxWidth, maxWidthOK := readPCIeLinkWidth(filepath.Join(d.DevPath, "max_link_width"))
 
 	widthReadable := curWidthOK && maxWidthOK
 	speedReadable := curGenOK && maxGenOK
@@ -375,7 +264,7 @@ func inspectGPUPCIeLink(d gpuPCIDevice) (evidence string, degraded, readable boo
 
 	curStr := formatPCIeLinkSide(curGen, curSpeed, curGenOK, curWidth, curWidthOK)
 	maxStr := formatPCIeLinkSide(maxGen, maxSpeed, maxGenOK, maxWidth, maxWidthOK)
-	return fmt.Sprintf("%s(vendor=%s,cur=%s,max=%s)", d.name, d.vendor, curStr, maxStr), true, true
+	return fmt.Sprintf("%s(vendor=%s,cur=%s,max=%s)", d.Name, d.Vendor, curStr, maxStr), true, true
 }
 
 func formatPCIeLinkSide(gen int, rate string, genOK bool, width int, widthOK bool) string {

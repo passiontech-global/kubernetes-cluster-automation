@@ -2,7 +2,6 @@ package apiprober
 
 import (
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -138,15 +138,8 @@ func (p *Prober) watchdogDir() string {
 	return d
 }
 
-// dashedIP maps a backend addr to the watchdog file suffix:
-// "10.0.0.1:6443" → "10-0-0-1".
-func dashedIP(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr // Addr without a port — use it raw
-	}
-	return strings.ReplaceAll(host, ".", "-")
-}
+// dashedIP delegates to kubeutil.DashedHost ("10.0.0.1:6443" → "10-0-0-1").
+func dashedIP(addr string) string { return kubeutil.DashedHost(addr) }
 
 // writeGapFile records the last measured rv gap for prom_emit.
 // Best-effort: a write failure is logged, never fatal. The

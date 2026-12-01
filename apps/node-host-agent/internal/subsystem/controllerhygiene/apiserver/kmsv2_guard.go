@@ -14,17 +14,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
@@ -123,108 +122,11 @@ func (c *KMSv2Check) Run(ctx context.Context) {
 }
 
 func (c *KMSv2Check) hostPath(p string) (string, error) {
-	if p == "" || strings.ContainsRune(p, 0) {
-		return "", errors.New("empty or NUL path")
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("path %q contains traversal segment", p)
-		}
-	}
-	cleaned := filepath.Clean(p)
-	if cleaned == "." || cleaned == ".." {
-		return "", fmt.Errorf("invalid path %q", p)
-	}
-	hr := c.d.Cfg.HostRoot
-	if hr == "" || filepath.Clean(hr) == "/" {
-		return cleaned, nil
-	}
-	hr = filepath.Clean(hr)
-
-	var joined string
-	if cleaned == hr || strings.HasPrefix(cleaned, hr+string(filepath.Separator)) {
-		joined = cleaned
-	} else {
-		joined = filepath.Join(hr, cleaned)
-	}
-	if !withinDir(hr, joined) {
-		return "", fmt.Errorf("path %q escapes HostRoot %q", p, hr)
-	}
-
-	hrReal, err := filepath.EvalSymlinks(hr)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return joined, nil
-		}
-		return "", fmt.Errorf("resolve HostRoot %q: %w", hr, err)
-	}
-	if err := checkSymlinkConfinement(hrReal, joined, p); err != nil {
-		return "", err
-	}
-	return joined, nil
-}
-
-func withinDir(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func checkSymlinkConfinement(hrReal, joined, orig string) error {
-	cur := joined
-	for {
-		fi, err := os.Lstat(cur)
-		if err == nil {
-			realCur, rerr := filepath.EvalSymlinks(cur)
-			if rerr != nil {
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf("path %q has unresolvable symlink %q: %w", orig, cur, rerr)
-				}
-				return fmt.Errorf("resolve path %q: %w", orig, rerr)
-			}
-			if !withinDir(hrReal, realCur) {
-				return fmt.Errorf("path %q escapes HostRoot via symlink", orig)
-			}
-			return nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat path %q: %w", orig, err)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return nil
-		}
-		cur = parent
-	}
+	return procfs.JoinConfinedHostPath(c.d.Cfg.HostRoot, p)
 }
 
 func readHostConfigBounded(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("non-regular file %s (mode %s)", path, fi.Mode())
-	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("file %s exceeds %d bytes (%d bytes)", path, maxBytes, fi.Size())
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
-	}
-	return data, nil
+	return procfs.ReadRegularBounded(path, maxBytes)
 }
 
 func (c *KMSv2Check) discoverKMSv2() (sockets []string, providerCount int, configured bool, cfgErr string) {
@@ -308,17 +210,8 @@ func (c *KMSv2Check) discoverKMSv2() (sockets []string, providerCount int, confi
 }
 
 func procHasRootUID(statusPath string) bool {
-	data, err := os.ReadFile(statusPath)
-	if err != nil {
-		return false
-	}
-	for ln := range strings.SplitSeq(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(ln, "Uid:"); ok {
-			fields := strings.Fields(rest)
-			return len(fields) >= 2 && fields[0] == "0" && fields[1] == "0"
-		}
-	}
-	return false
+	ruid, euid, err := procfs.ReadStatusUIDs(statusPath)
+	return err == nil && ruid == 0 && euid == 0
 }
 
 func (c *KMSv2Check) findEncryptionConfigFromProc() string {

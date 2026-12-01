@@ -112,8 +112,9 @@ type NetHealth struct {
 
 	// Wave-9 #1B: dead-pod UDP conntrack DNAT consecutive-cycle streaks
 	// and remembered pod IPs (for pods already deleted from apiserver).
-	deadPodDNATStreak map[string]int
-	knownPodIPs       map[string]time.Time
+	deadPodDNATStreak     map[string]int
+	knownPodIPs           map[string]time.Time
+	deadPodForbiddenUntil time.Time
 
 	// W10-6: systemd-networkd MainPID + cilium_net IP presence tracking.
 	networkdPrevPID        uint32

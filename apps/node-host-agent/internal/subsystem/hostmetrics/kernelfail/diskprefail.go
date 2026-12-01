@@ -72,12 +72,14 @@ const (
 	// endu_grp_crit_warn_sumry@6, rsvd7[25]@7, 6×16-byte counters
 	// @32.., unsafe_shutdowns@144, media_errors@160).
 	nvmeMediaErrorsOffset = 160
-	// nvmeCLITTL bounds how long the `nvme smart-log` fallback
+	// nvmeCLITTL bounds how long a healthy `nvme smart-log` fallback
 	// result stands before the next probe — SMART wear counters
 	// move on a timescale of days, so 10 minutes of staleness is
 	// invisible next to the detection latency the latch already
-	// carries.
-	nvmeCLITTL = 10 * time.Minute
+	// carries. Failed/partial probes use nvmeCLIErrTTL (1m) so
+	// transient nvme-cli errors recover promptly without a 10m blind spot.
+	nvmeCLITTL    = 10 * time.Minute
+	nvmeCLIErrTTL = 1 * time.Minute
 )
 
 // nvmeCliRe parses the `nvme smart-log` text the fallback gets from
@@ -214,26 +216,34 @@ func (r *Runner) nvmeSmartPages(ctx context.Context) []nvmeSmart {
 	// for nvmeCLITTL — the 30s latch tick must not pay a fork storm
 	// for a signal that cannot have changed. An empty (but probed)
 	// result caches too: "no nvme-cli installed" is just as stable.
+	ttl := nvmeCLITTL
+	if r.nvmeCLIFailed {
+		ttl = nvmeCLIErrTTL
+	}
 	now := r.deps.Clock.Now()
-	if age := now.Sub(r.nvmeCLIAt); !r.nvmeCLIAt.IsZero() && age >= 0 && age < nvmeCLITTL {
+	if age := now.Sub(r.nvmeCLIAt); !r.nvmeCLIAt.IsZero() && age >= 0 && age < ttl {
 		return r.nvmeCLI
 	}
 	ctrlDirs, _ := filepath.Glob(filepath.Dir(r.deps.NVMeSmartGlob))
 	out = out[:0]
+	failed := false
 	for _, dir := range ctrlDirs {
 		ctrl := filepath.Base(dir)
 		outBytes, err := r.deps.RunHostCmd(ctx,
 			"nvme", "smart-log", "/dev/"+ctrl)
 		if err != nil {
+			failed = true
 			logger().Debug("disk-pre-fail: nvme smart-log probe unavailable",
 				"ctrl", ctrl, "error", err)
 			continue
 		}
 		if s, ok := parseSmartLogCLI(ctrl, outBytes); ok {
 			out = append(out, s)
+		} else {
+			failed = true
 		}
 	}
-	r.nvmeCLI, r.nvmeCLIAt = out, r.deps.Clock.Now()
+	r.nvmeCLI, r.nvmeCLIAt, r.nvmeCLIFailed = out, r.deps.Clock.Now(), failed
 	return out
 }
 

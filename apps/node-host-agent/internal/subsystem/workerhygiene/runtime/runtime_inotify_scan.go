@@ -6,10 +6,8 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -235,25 +233,11 @@ func dedupRUIDEntriesKCMP(entries []inotifyRUIDEntry, sameOFD func(int, int, int
 // ok=false on unreadable/malformed status; callers bucket those
 // pids under -1 rather than dropping their usage.
 func procRealUID(d *wdeps.Deps, pid int) (int64, bool) {
-	data, err := os.ReadFile(d.Proc.File(pid, "status"))
+	ruid, _, err := d.Proc.StatusUIDs(pid)
 	if err != nil {
 		return -1, false
 	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if !strings.HasPrefix(line, "Uid:") {
-			continue
-		}
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			return -1, false
-		}
-		uid, err := strconv.ParseInt(f[1], 10, 64)
-		if err != nil {
-			return -1, false
-		}
-		return uid, true
-	}
-	return -1, false
+	return ruid, true
 }
 
 // instCeilAxis/watchAxis pick the pressured field out of one

@@ -73,6 +73,47 @@ func readDirNamesChecked(dir string) ([]string, bool) {
 	return out, false
 }
 
+type containerLogSize struct {
+	name  string
+	bytes int64
+}
+
+// walkPodLogDir sizes a pod's /var/log/pods/<ns>_<pod>_<uid> directory by
+// walking each container subdirectory individually via WalkBudgeted (falling
+// back to podDir itself when it has no subdirectories). Sharing the container
+// dir keys ensures disk-bloat and ephemeral-bloat reuse the same CycleEnv
+// walkCache instead of walking /var/log/pods twice under disk pressure.
+func walkPodLogDir(d *wdeps.Deps, e *wdeps.CycleEnv, podDir string) (total int64, containers []containerLogSize, errOrTrunc bool) {
+	containerDirs, cErr := readDirNamesChecked(podDir)
+	if cErr {
+		errOrTrunc = true
+	}
+	if len(containerDirs) == 0 {
+		size, trunc := d.WalkBudgeted(e, podDir)
+		if trunc {
+			errOrTrunc = true
+		}
+		if size > 0 {
+			containers = append(containers, containerLogSize{name: "pod", bytes: size})
+		}
+		return size, containers, errOrTrunc
+	}
+	for _, cdir := range containerDirs {
+		size, trunc := d.WalkBudgeted(e, cdir)
+		if trunc {
+			errOrTrunc = true
+		}
+		total += size
+		if size > 0 {
+			containers = append(containers, containerLogSize{
+				name:  filepath.Base(cdir),
+				bytes: size,
+			})
+		}
+	}
+	return total, containers, errOrTrunc
+}
+
 // podLogDirUID extracts the pod uid from a /var/log/pods dir name
 // (<ns>_<pod>_<uid>): neither namespaces nor pod names can contain
 // '_', so the LAST '_' delimits the uid. "" when there is no
@@ -187,7 +228,10 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 	for _, logDir := range logDirs {
 		base := filepath.Base(logDir)
 		uid := podLogDirUID(base)
-		size, _ := c.d.WalkBudgeted(e, logDir)
+		size, _, walkErr := walkPodLogDir(c.d, e, logDir)
+		if walkErr {
+			scanErr = true
+		}
 		if uid != "" {
 			podTotals[uid] += size
 		}

@@ -266,6 +266,10 @@ func TestCiliumFQDNDefaultStreamingProbeFiltersMetrics(t *testing.T) {
 	e.FQDNCacheBody = []byte(`[{"fqdn":"api.github.com."}]`)
 	e.H.Cfg.Seams.Probe.HTTPGetBody = nil
 	e.H.Cfg.Seams.Probe.CiliumMetricsFn = nil
+	e.H.Cfg.ApplyDefaults()
+	if e.H.Cfg.Seams.Probe.CiliumMetricsFn == nil {
+		t.Fatal("expected ApplyDefaults to wire CiliumMetricsFn when HTTPGetBody is nil")
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for range 100 {
 			_, _ = w.Write([]byte("cilium_unrelated_counter{foo=\"bar\"} 42\n"))

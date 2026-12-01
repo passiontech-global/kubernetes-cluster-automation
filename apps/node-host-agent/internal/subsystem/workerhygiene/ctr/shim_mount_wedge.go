@@ -112,6 +112,7 @@ func (c *MountinfoCheck) reconcileShimMountWedges(
 		// streak, or release any held pod-teardown-wedged latch.
 		return true
 	}
+	c.d.State.PruneExpiredBudgets(shimWedgeCooldownPrefix, shimWedgeCooldown)
 
 	deadMounts := extractDeadPodMountsEntries(entries, hostPodsDir, podLive)
 	if len(deadMounts) == 0 {

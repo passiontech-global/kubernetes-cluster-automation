@@ -436,6 +436,9 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 	d.Cfg.Seams.Probe.KubeletMetricsFn = func(_ context.Context, _, _ string, _ time.Duration) (string, error) {
 		return f.MetricsBody, f.MetricsErr
 	}
+	// Clear the default streaming CiliumMetricsFn so tests stubbing
+	// HTTPBodies/HTTPErrs route through HTTPGetBody unless they opt in.
+	d.Cfg.Seams.Probe.CiliumMetricsFn = nil
 	d.Cfg.Seams.Probe.HTTPGetBody = func(_ context.Context, url string, _ time.Duration) ([]byte, error) {
 		if err := f.HTTPErrs[url]; err != nil {
 			return nil, err

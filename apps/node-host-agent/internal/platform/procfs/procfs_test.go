@@ -609,3 +609,23 @@ func TestCmdlineIfUnblocked(t *testing.T) {
 		t.Fatalf("CmdlineIfUnblocked(no stat) = %q, want [ip monitor]", argv)
 	}
 }
+
+func TestReadStatusUIDs(t *testing.T) {
+	fs := New(t.TempDir())
+	testutil.WriteFile(t, fs.File(10, "status"), "Name:\tfoo\nUid:\t1000\t2000\t1000\t1000\n")
+	ruid, euid, err := fs.StatusUIDs(10)
+	if err != nil || ruid != 1000 || euid != 2000 {
+		t.Fatalf("StatusUIDs(10) = (%d, %d, %v)", ruid, euid, err)
+	}
+
+	testutil.WriteFile(t, fs.File(11, "status"), "Name:\troot\nUid:\t0\n")
+	ruid, euid, err = fs.StatusUIDs(11)
+	if err != nil || ruid != 0 || euid != -1 {
+		t.Fatalf("StatusUIDs(11) = (%d, %d, %v)", ruid, euid, err)
+	}
+
+	testutil.WriteFile(t, fs.File(12, "status"), "Name:\tbad\n")
+	if _, _, err := fs.StatusUIDs(12); err == nil {
+		t.Fatal("expected error when Uid line missing")
+	}
+}

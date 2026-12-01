@@ -327,7 +327,7 @@ func (c *NetfilterGuardCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	var scanNow time.Time
 	if interval > 0 {
 		scanNow = c.d.Cfg.Seams.Host.Clock.Now()
-		if !c.lastScan.IsZero() && scanNow.Sub(c.lastScan) < interval {
+		if age := scanNow.Sub(c.lastScan); !c.lastScan.IsZero() && age >= 0 && age < interval {
 			return
 		}
 	}

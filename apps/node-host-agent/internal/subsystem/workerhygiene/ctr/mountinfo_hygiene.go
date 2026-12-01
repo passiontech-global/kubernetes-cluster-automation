@@ -503,15 +503,10 @@ func (c *MountinfoCheck) emitBloatEvent(ctx context.Context, lines int) {
 
 // pruneMountinfoMarkers drops mi-task-seen-* markers whose id is no
 // longer an orphan candidate (the task reappeared or the leak
-// resolved) — stale-marker hygiene, cni-netns-gc parity.
+// resolved) — via hoststate.Store.PruneMarkers so RAM-fallback markers
+// under ENOSPC/EROFS are pruned alongside on-disk marker files.
 func pruneMountinfoMarkers(d *wdeps.Deps, seen map[string]bool) {
-	ms, err := filepath.Glob(filepath.Join(d.Cfg.WatchdogStateDir, "mi-task-seen-*"))
-	if err != nil {
-		return
-	}
-	for _, m := range ms {
-		if base := filepath.Base(m); !seen[base] {
-			d.State.ClearBudget(base)
-		}
-	}
+	d.State.PruneMarkers("mi-task-seen-", func(id string) bool {
+		return seen["mi-task-seen-"+id]
+	})
 }

@@ -425,4 +425,22 @@ func TestShimMountWedgeMultiHolderFailedUmountAndPIDReuse(t *testing.T) {
 			t.Fatalf("expected identity-changed refusal log:\n%s", e.LogLines(t))
 		}
 	})
+
+	t.Run("prunes_expired_shim_wedge_cooldowns", func(t *testing.T) {
+		e := fixture(t)
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "10 1 0:1 / / rw - ext4 /dev/sda1 rw\n")
+		staleKey := "last-shim-wedge-deadbeef01234567"
+		freshKey := "last-shim-wedge-cafe0123456789ab"
+		e.H.State.RateSpend(staleKey)
+		e.Now = e.Now.Add(15 * time.Minute)
+		e.H.State.RateSpend(freshKey)
+
+		runMountinfoCycle(e, true)
+		if _, err := os.Stat(filepath.Join(e.StateDir, staleKey)); !os.IsNotExist(err) {
+			t.Fatalf("expired %s survived prune: err=%v", staleKey, err)
+		}
+		if _, err := os.Stat(filepath.Join(e.StateDir, freshKey)); err != nil {
+			t.Fatalf("fresh %s prematurely pruned: err=%v", freshKey, err)
+		}
+	})
 }

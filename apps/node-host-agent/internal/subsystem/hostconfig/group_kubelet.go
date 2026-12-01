@@ -203,17 +203,8 @@ func kubeletCfgPathFromProc(procRoot string) string {
 }
 
 func procRealUIDZero(statusPath string) bool {
-	data, err := os.ReadFile(statusPath)
-	if err != nil {
-		return false
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
-			fields := strings.Fields(rest)
-			return len(fields) > 0 && fields[0] == "0"
-		}
-	}
-	return false
+	ruid, _, err := procfs.ReadStatusUIDs(statusPath)
+	return err == nil && ruid == 0
 }
 
 // evictionMinReclaimMap returns the expected evictionMinimumReclaim

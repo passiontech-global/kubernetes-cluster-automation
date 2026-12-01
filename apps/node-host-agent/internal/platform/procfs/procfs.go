@@ -359,3 +359,41 @@ func (f FS) FindByCommInCgroup(name, cgroupSubstr string) int {
 	}
 	return 0
 }
+
+// ReadStatusUIDs parses the real and effective UIDs from a /proc/<pid>/status
+// file's "Uid:" line. If only one UID field is present, euid is -1.
+func ReadStatusUIDs(statusPath string) (ruid, euid int64, err error) {
+	data, err := os.ReadFile(statusPath)
+	if err != nil {
+		return -1, -1, err
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		rest, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return -1, -1, errors.New("malformed Uid line in proc status")
+		}
+		ruid, rerr := strconv.ParseInt(fields[0], 10, 64)
+		if rerr != nil {
+			return -1, -1, rerr
+		}
+		euid = -1
+		if len(fields) >= 2 {
+			parsed, eerr := strconv.ParseInt(fields[1], 10, 64)
+			if eerr != nil {
+				return -1, -1, eerr
+			}
+			euid = parsed
+		}
+		return ruid, euid, nil
+	}
+	return -1, -1, errors.New("missing Uid line in proc status")
+}
+
+// StatusUIDs reads /proc/<pid>/status and returns (ruid, euid, err).
+func (f FS) StatusUIDs(pid int) (ruid, euid int64, err error) {
+	return ReadStatusUIDs(f.File(pid, "status"))
+}

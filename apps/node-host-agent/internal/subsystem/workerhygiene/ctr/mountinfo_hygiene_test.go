@@ -358,16 +358,29 @@ func TestMountinfoUmountFailureKeepsOrphan(t *testing.T) {
 }
 
 // TestMountinfoStaleMarkersPruned: mi-task-seen-* markers whose id is
-// no longer an orphan candidate are swept (marker hygiene).
+// no longer an orphan candidate are swept (marker hygiene), including
+// RAM-fallback markers that never hit disk.
 func TestMountinfoStaleMarkersPruned(t *testing.T) {
 	e := fixture(t)
 	gone := "mi-task-seen-" + strings.Repeat("9", 64)
 	wdepstest.WriteFile(t, filepath.Join(e.StateDir, gone), "stale")
+	// Simulate a RAM-fallback marker (RateSpend then remove file while
+	// leaving lastSpent mirror intact, matching ENOSPC/EROFS fallback).
+	ramGone := "mi-task-seen-" + strings.Repeat("8", 64)
+	e.H.State.RateSpend(ramGone)
+	_ = os.Remove(filepath.Join(e.StateDir, ramGone))
+	if e.H.State.RateOK(ramGone, time.Hour) {
+		t.Fatal("precondition failed: RAM-fallback mirror did not hold budget")
+	}
+
 	writeMountinfo(t, e, []string{miLine("/mnt/ordinary")})
 	e.SDReply["umount"] = ""
 	miCycle(e)
 	if _, err := os.Stat(filepath.Join(e.StateDir, gone)); !os.IsNotExist(err) {
 		t.Fatal("stale marker survived the sweep")
+	}
+	if !e.H.State.RateOK(ramGone, time.Hour) {
+		t.Fatal("stale RAM-fallback marker survived the sweep")
 	}
 }
 

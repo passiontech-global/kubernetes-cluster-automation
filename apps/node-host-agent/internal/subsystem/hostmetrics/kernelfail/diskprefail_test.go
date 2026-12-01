@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 )
@@ -229,5 +230,56 @@ func TestParseSmartLogCLIHexCriticalWarning(t *testing.T) {
 				t.Fatalf("s.ok()=%v want %v", s.ok(), tc.wantTrip)
 			}
 		})
+	}
+}
+
+func TestDiskPreFailNVMeCLIFailureCachesShortTTL(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1700000000, 0)
+	f.r.deps.Clock.Set(func() time.Time { return now })
+	root := seedPrefailFixture(t, f.r)
+	if err := os.MkdirAll(filepath.Join(root, "sys", "class", "nvme", "nvme0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	failProbe := true
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) >= 2 && argv[0] == "nvme" && argv[1] == "smart-log" {
+			calls++
+			if failProbe {
+				return "", os.ErrPermission
+			}
+			return "critical_warning : 0\npercentage_used : 95%\nmedia_errors : 0\n", nil
+		}
+		return "", os.ErrNotExist
+	}
+
+	// First failure caches for 1m (nvmeCLIErrTTL), not 10m.
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if calls != 1 {
+		t.Fatalf("calls=%d want 1", calls)
+	}
+	now = now.Add(30 * time.Second)
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if calls != 1 {
+		t.Fatalf("calls=%d want 1 within 1m error TTL", calls)
+	}
+
+	// Past 1m: retries and picks up recovery (10m healthy TTL).
+	failProbe = false
+	now = now.Add(35 * time.Second)
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if calls != 2 {
+		t.Fatalf("calls=%d want 2 after 1m error TTL", calls)
+	}
+	if !prefailLatchSet(f.r) {
+		t.Fatal("expected latch after nvme-cli recovery")
+	}
+
+	// Healthy result stays cached across 5m.
+	now = now.Add(5 * time.Minute)
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if calls != 2 {
+		t.Fatalf("calls=%d want 2 within 10m healthy TTL", calls)
 	}
 }

@@ -192,3 +192,32 @@ func TestTeardownApplyDefaults(t *testing.T) {
 			explicit.Teardown)
 	}
 }
+
+// TestApplyDefaultsCiliumMetricsWiring verifies B4: default ApplyDefaults
+// wires CiliumMetricsFn != nil for streaming prefix filtering, while a
+// caller-supplied HTTPGetBody override leaves CiliumMetricsFn nil so the
+// custom HTTPGetBody seam stays active.
+func TestApplyDefaultsCiliumMetricsWiring(t *testing.T) {
+	var def wdeps.Config
+	def.ApplyDefaults()
+	if def.Seams.Probe.CiliumMetricsFn == nil {
+		t.Fatal("expected default ApplyDefaults to wire CiliumMetricsFn")
+	}
+	if def.Seams.Probe.HTTPGetBody == nil {
+		t.Fatal("expected default ApplyDefaults to wire HTTPGetBody")
+	}
+
+	called := false
+	var custom wdeps.Config
+	custom.Seams.Probe.HTTPGetBody = func(context.Context, string, time.Duration) ([]byte, error) {
+		called = true
+		return []byte("ok"), nil
+	}
+	custom.ApplyDefaults()
+	if custom.Seams.Probe.CiliumMetricsFn != nil {
+		t.Fatal("expected custom HTTPGetBody override to leave CiliumMetricsFn nil")
+	}
+	if _, err := custom.Seams.Probe.HTTPGetBody(context.Background(), "http://example", time.Second); err != nil || !called {
+		t.Fatalf("custom HTTPGetBody override not preserved: called=%v err=%v", called, err)
+	}
+}

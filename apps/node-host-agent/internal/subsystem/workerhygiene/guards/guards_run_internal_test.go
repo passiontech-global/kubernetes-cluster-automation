@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1076,5 +1077,33 @@ func TestScopesFailedCapAndCtxCancel(t *testing.T) {
 		if strings.Contains(strings.Join(argv, " "), "reset-failed") {
 			t.Fatalf("reset-failed ran on cancelled ctx: %v", argv)
 		}
+	}
+}
+
+func TestNetfilterGuardBackwardClockJumpRescans(t *testing.T) {
+	d, f := gDeps(t)
+	d.Cfg.Wave2.NetfilterGuardIntervalSec = 15
+	d.Cfg.Wave2.NetfilterGuardLegacyProbe = false
+	d.Cfg.Wave2.NetfilterGuardHungCmdSec = 1
+	d.Cfg.Wave2.NetfilterGuardStuckCycles = 1
+
+	c := NewNetfilterGuard(d)
+	c.Run(context.Background(), runEnv())
+	if got := testutil.ToFloat64(d.Cycles.WithLabelValues(wdeps.CheckNetfilterGuard, "ok")); got != 1 {
+		t.Fatalf("first scan ok=%v want 1", got)
+	}
+
+	// Within interval: skipped (no cycle bump).
+	f.Now = f.Now.Add(5 * time.Second)
+	c.Run(context.Background(), runEnv())
+	if got := testutil.ToFloat64(d.Cycles.WithLabelValues(wdeps.CheckNetfilterGuard, "ok")); got != 1 {
+		t.Fatalf("throttled cycle ok=%v want 1", got)
+	}
+
+	// Backward clock jump (age < 0): must NOT stay throttled.
+	f.Now = f.Now.Add(-10 * time.Minute)
+	c.Run(context.Background(), runEnv())
+	if got := testutil.ToFloat64(d.Cycles.WithLabelValues(wdeps.CheckNetfilterGuard, "ok")); got != 2 {
+		t.Fatalf("post-backward-jump scan ok=%v want 2", got)
 	}
 }

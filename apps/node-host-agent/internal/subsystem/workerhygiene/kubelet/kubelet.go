@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -55,18 +55,8 @@ func countMatchingLines(re *regexp.Regexp, s string) int {
 	return n
 }
 
-// dashedHost maps "ip[:port]" to the watchdog file suffix ip-dashed —
-// same transform as apiprober's dashedIP (state-apiserver-backend-
-// stale-<dashed> keying).
-func dashedHost(addr string) string {
-	host := addr
-	if h, _, err := net.SplitHostPort(addr); err == nil {
-		host = h
-	} else if i := strings.LastIndexByte(addr, ':'); i >= 0 {
-		host = addr[:i]
-	}
-	return strings.ReplaceAll(host, ".", "-")
-}
+// dashedHost delegates to kubeutil.DashedHost (state-apiserver-backend-stale-<dashed> keying).
+func dashedHost(addr string) string { return kubeutil.DashedHost(addr) }
 
 // kubelet10250Alive runs the kubelet :10250 /healthz liveness series
 // — the shell's `curl -ks` retry loop. ANY HTTP response proves the

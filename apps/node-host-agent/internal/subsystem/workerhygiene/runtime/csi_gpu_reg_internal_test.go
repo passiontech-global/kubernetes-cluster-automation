@@ -18,6 +18,7 @@ import (
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -149,7 +150,7 @@ func TestGPUGuardZeroGPUCacheAndInvalidation(t *testing.T) {
 
 	// Cycle 1: full scan discovers 0 GPUs and caches result.
 	chk.Run(ctx, ce)
-	if chk.zeroPCIAt.IsZero() {
+	if chk.pciCache.ZeroCachedAt().IsZero() {
 		t.Fatal("expected 0-GPU cache populated after first scan")
 	}
 
@@ -163,14 +164,14 @@ func TestGPUGuardZeroGPUCacheAndInvalidation(t *testing.T) {
 
 	f.Now = f.Now.Add(5 * time.Minute)
 	chk.Run(ctx, ce)
-	if chk.zeroPCIAt.IsZero() {
+	if chk.pciCache.ZeroCachedAt().IsZero() {
 		t.Fatal("expected cache hit within TTL without re-reading vendor")
 	}
 
 	// Advance past TTL -> rescans and hits EACCES on vendorFile -> inconclusive.
-	f.Now = f.Now.Add(gpuPCIZeroRescanTTL)
+	f.Now = f.Now.Add(procfs.DefaultPCIScanTTL)
 	chk.Run(ctx, ce)
-	if !chk.zeroPCIAt.IsZero() {
+	if !chk.pciCache.ZeroCachedAt().IsZero() {
 		t.Fatal("expected cache cleared after rescan error on TTL expiry")
 	}
 
@@ -179,7 +180,7 @@ func TestGPUGuardZeroGPUCacheAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	chk.Run(ctx, ce)
-	if chk.zeroPCIAt.IsZero() {
+	if chk.pciCache.ZeroCachedAt().IsZero() {
 		t.Fatal("expected cache re-populated")
 	}
 	gpuDev := filepath.Join(sysRoot, "devices", "pci0000:00", "0000:01:00.0")
@@ -196,7 +197,7 @@ func TestGPUGuardZeroGPUCacheAndInvalidation(t *testing.T) {
 	if !ok || live != 1 {
 		t.Fatalf("liveGPUs=(%d,%v) want (1,true) after pciDir mtime change", live, ok)
 	}
-	if !chk.zeroPCIAt.IsZero() {
+	if !chk.pciCache.ZeroCachedAt().IsZero() {
 		t.Fatal("expected zeroPCIAt cleared when live GPUs > 0")
 	}
 }

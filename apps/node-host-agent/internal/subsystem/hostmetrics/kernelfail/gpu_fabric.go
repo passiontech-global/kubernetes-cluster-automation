@@ -40,9 +40,10 @@ type gpuFabricState struct {
 }
 
 func (r *Runner) updateGPUFabric(ctx context.Context) {
-	devs, ok := r.scanGPUPCIDevicesCached(true)
-	if !ok {
-		devs = nil
+	res, ok := r.scanGPUPCICached(true)
+	var devs []gpuPCIDevice
+	if ok {
+		devs = res.Devices
 	}
 	// Presence gate: no GPU PCI devices -> immediate no-op (even if
 	// nvidia-fabricmanager.service is pre-baked in a golden image).
@@ -62,7 +63,7 @@ func (r *Runner) updateGPUFabric(ctx context.Context) {
 
 	// Fabricmanager is only required on GPU nodes with NVSwitch (0x0680),
 	// and an intentionally disabled+inactive unit must never latch/restart.
-	if hasNVSwitchDevice(hostRoot) && r.fabricManagerUnitExists(ctx, hostRoot, true) && r.deps.Systemd != nil {
+	if res.HasNVSwitch && r.fabricManagerUnitExists(ctx, hostRoot, true) && r.deps.Systemd != nil {
 		active, err := r.deps.Systemd.Active(ctx, gpuFabricManagerUnit)
 		if err == nil && !active {
 			enabled, eerr := r.deps.Systemd.Enabled(ctx, gpuFabricManagerUnit)
@@ -150,37 +151,13 @@ func (r *Runner) maybeRestartFabricManager(ctx context.Context) {
 	r.deps.Store.AppendLog("ACTION: gpu-fabric restarted " + gpuFabricManagerUnit + " (inactive/failed)")
 }
 
-func hasNVSwitchDevice(hostRoot string) bool {
-	devDir := filepath.Join(hostRoot, "sys", "bus", "pci", "devices")
-	ents, err := os.ReadDir(devDir)
-	if err != nil {
-		return false
-	}
-	for _, e := range ents {
-		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		dir := filepath.Join(devDir, e.Name())
-		v := strings.ToLower(readTrimmedSysfs(filepath.Join(dir, "vendor")))
-		if v != gpuPCIVendorNVIDIA {
-			continue
-		}
-		cls := strings.ToLower(readTrimmedSysfs(filepath.Join(dir, "class")))
-		// NVSwitch exposes PCI bridge class 0x0680xx.
-		if strings.HasPrefix(cls, "0x0680") {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *Runner) readGPUFabricThermal(ctx context.Context, devs []gpuPCIDevice) (throttled bool, detail string, ok bool) {
 	if r.deps.GPUFabricThermalFn != nil {
 		return r.deps.GPUFabricThermalFn(ctx, devs)
 	}
 	readable := false
 	for _, dev := range devs {
-		hwmonDir := filepath.Join(dev.devPath, "hwmon")
+		hwmonDir := filepath.Join(dev.DevPath, "hwmon")
 		ents, err := os.ReadDir(hwmonDir)
 		if err != nil {
 			continue
@@ -193,16 +170,16 @@ func (r *Runner) readGPUFabricThermal(ctx context.Context, devs []gpuPCIDevice) 
 			if cur, cok := readUintSysfsFile(filepath.Join(mon, "temp1_input")); cok {
 				readable = true
 				if crit, crok := readUintSysfsFile(filepath.Join(mon, "temp1_crit")); crok && crit > 0 && cur >= crit {
-					return true, fmt.Sprintf("%s hwmon temp=%dmC >= crit=%dmC", dev.name, cur, crit), true
+					return true, fmt.Sprintf("%s hwmon temp=%dmC >= crit=%dmC", dev.Name, cur, crit), true
 				}
 				if tmax, mok := readUintSysfsFile(filepath.Join(mon, "temp1_max")); mok && tmax > 0 && cur >= tmax {
-					return true, fmt.Sprintf("%s hwmon temp=%dmC >= max=%dmC", dev.name, cur, tmax), true
+					return true, fmt.Sprintf("%s hwmon temp=%dmC >= max=%dmC", dev.Name, cur, tmax), true
 				}
 			}
 			if th, tok := readUintSysfsFile(filepath.Join(mon, "thermal_throttle")); tok {
 				readable = true
 				if th > 0 {
-					return true, fmt.Sprintf("%s hwmon thermal_throttle=%d", dev.name, th), true
+					return true, fmt.Sprintf("%s hwmon thermal_throttle=%d", dev.Name, th), true
 				}
 			}
 		}

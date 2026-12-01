@@ -70,7 +70,8 @@ func TestGPUPCIeScanHostRootNotProcRoot(t *testing.T) {
 	seedGPUPCI(t, f.deps.HostRoot, "0000:04:00.0", "0x10de", "0x040300", true)
 	seedGPUPCI(t, f.deps.HostRoot, "0000:05:00.0", "0x10de", "0x030000", false)
 
-	devs, ok := f.r.scanGPUPCIDevices()
+	res, ok := f.r.scanGPUPCICached(false)
+	devs := res.Devices
 	if !ok {
 		t.Fatal("scan inconclusive with seeded sysfs")
 	}
@@ -177,8 +178,8 @@ func TestGPUPCIeZeroGPUCacheThrottleAndTTL(t *testing.T) {
 
 	// Tick 1: scans sysfs, finds 0 GPUs, caches result.
 	f.r.updateGPUPCIe()
-	if !f.r.gpuPCI.ok || len(f.r.gpuPCI.devs) != 0 {
-		t.Fatalf("expected cached 0 GPUs, got %+v", f.r.gpuPCI)
+	if !f.r.gpuPCI.cache.OK() || len(f.r.gpuPCI.cache.CachedDevices()) != 0 {
+		t.Fatalf("expected cached 0 GPUs, got ok=%v devs=%d", f.r.gpuPCI.cache.OK(), len(f.r.gpuPCI.cache.CachedDevices()))
 	}
 
 	// Add a GPU to sysfs while inside gpuPCIScanTTL: 2nd tick uses 0-GPU cache.
@@ -195,8 +196,8 @@ func TestGPUPCIeZeroGPUCacheThrottleAndTTL(t *testing.T) {
 	if _, ok := gpuAcute(f, "gpu:pcie-unbound"); !ok {
 		t.Fatal("expected sysfs rescan after TTL expiry to discover unbound GPU")
 	}
-	if len(f.r.gpuPCI.devs) != 1 {
-		t.Fatalf("expected cached devs len=1 after rescan, got %d", len(f.r.gpuPCI.devs))
+	if len(f.r.gpuPCI.cache.CachedDevices()) != 1 {
+		t.Fatalf("expected cached devs len=1 after rescan, got %d", len(f.r.gpuPCI.cache.CachedDevices()))
 	}
 }
 
@@ -222,8 +223,8 @@ func TestGPUPCIeExpectedNonZeroBypassesZeroCache(t *testing.T) {
 	if _, ok := gpuAcute(f, "gpu:pcie-loss"); ok {
 		t.Fatal("expected 0-cache bypassed when GPUExpectedCount > 0")
 	}
-	if len(f.r.gpuPCI.devs) != 1 {
-		t.Fatalf("expected devs len=1, got %d", len(f.r.gpuPCI.devs))
+	if len(f.r.gpuPCI.cache.CachedDevices()) != 1 {
+		t.Fatalf("expected devs len=1, got %d", len(f.r.gpuPCI.cache.CachedDevices()))
 	}
 }
 

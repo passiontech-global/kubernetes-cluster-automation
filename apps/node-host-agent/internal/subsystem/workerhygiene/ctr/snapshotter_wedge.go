@@ -146,16 +146,16 @@ func (c *SnapshotterWedgeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 				u))
 			break
 		}
+		if c.d.Cfg.Systemd == nil {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"suspect: containerd-snapshotter-wedged %s confirmed but systemd client nil",
+				u))
+			continue
+		}
 		budgetKey := "last-snapshotter-restart-" + u
 		if !c.d.State.RateTrySpend(budgetKey, snapshotterRestartCooldown) {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: containerd-snapshotter-wedged %s in restart cooldown (<30m), skip",
-				u))
-			continue
-		}
-		if c.d.Cfg.Systemd == nil {
-			c.d.State.AppendLog(fmt.Sprintf(
-				"suspect: containerd-snapshotter-wedged %s confirmed but systemd client nil",
 				u))
 			continue
 		}

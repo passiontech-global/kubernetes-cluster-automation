@@ -76,6 +76,7 @@ type Probe struct {
 }
 
 func (s *Probe) applyDefaults(c *Config) {
+	userSetHTTPGetBody := s.HTTPGetBody != nil
 	if s.HTTPGetBody == nil {
 		// Plain HTTP (no TLS) — the envoy admin stats page lives on
 		// loopback :9901. A non-200 is an error: the reject-delta
@@ -128,7 +129,7 @@ func (s *Probe) applyDefaults(c *Config) {
 	if s.KubeletMetricsFn == nil {
 		s.KubeletMetricsFn = kubeletMetricsGet
 	}
-	if s.CiliumMetricsFn == nil && s.HTTPGetBody == nil {
+	if s.CiliumMetricsFn == nil && !userSetHTTPGetBody {
 		s.CiliumMetricsFn = ciliumMetricsGet
 	}
 	if s.TLSPeerCertFn == nil {
