@@ -158,9 +158,17 @@ func (r *deschedulerStormGate) applyVerdict(ctx context.Context,
 			if err != nil {
 				return fmt.Errorf("marshal replicas patch: %w", err)
 			}
-			_, err = r.cs.AppsV1().Deployments("kube-system").
-				Patch(ctx, "descheduler", types.MergePatchType, patch,
-					metav1.PatchOptions{})
+			_, err = heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    fresh,
+				Action: "scale-descheduler",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				_, perr := r.cs.AppsV1().Deployments("kube-system").
+					Patch(ctx, "descheduler", types.MergePatchType, patch,
+						metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		})
 		switch {
@@ -182,7 +190,7 @@ func (r *deschedulerStormGate) applyVerdict(ctx context.Context,
 	case deploy.Annotations[stormGateDecisionAnno] == "":
 		// Replicas already right but no decision recorded yet —
 		// annotate anyway so the verdict is auditable (bash elif).
-		if err := annotateStormDecision(ctx, r.cs, decision); err != nil {
+		if err := annotateStormDecision(ctx, r.cs, deploy, decision, now); err != nil {
 			return err
 		}
 	default:

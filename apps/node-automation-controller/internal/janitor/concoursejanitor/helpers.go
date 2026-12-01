@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -52,8 +54,15 @@ func (j *concourseWorkdirJanitor) annotateBaseline(ctx context.Context, pod stri
 	if err != nil {
 		return err
 	}
-	_, err = j.cs.CoreV1().Pods(cjNamespace).Patch(cctx, pod,
-		types.MergePatchType, patch, metav1.PatchOptions{})
+	_, err = heal.PatchObject(cctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cjNamespace, Name: pod}},
+		Action: "annotate-concourse-baseline",
+	}, func(c context.Context) error {
+		_, perr := j.cs.CoreV1().Pods(cjNamespace).Patch(c, pod,
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
 	return err
 }
 

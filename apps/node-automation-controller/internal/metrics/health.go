@@ -112,6 +112,15 @@ func init() {
 // alert — the caller tracks lastSuccess and passes now-lastSuccess
 // (0 on a pass, growing while the check keeps failing).
 func ObserveHealthCheck(check string, ok bool, secondsSinceSuccess float64) {
+	ObserveHealthCheckAt(check, ok, secondsSinceSuccess, time.Now())
+}
+
+// ObserveHealthCheckAt is ObserveHealthCheck with an explicit clock instant.
+// A zero now falls back to time.Now().
+func ObserveHealthCheckAt(check string, ok bool, secondsSinceSuccess float64, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	okV, failV := 0.0, 1.0
 	if ok {
 		okV, failV = 1.0, 0.0
@@ -120,7 +129,7 @@ func ObserveHealthCheck(check string, ok bool, secondsSinceSuccess float64) {
 	healthCheckStatus.WithLabelValues(check, healthCheckMetricNamespace, "FAIL").Set(failV)
 	staleMu.Lock()
 	lastSuccessAt[check+"\x00"+healthCheckMetricNamespace] =
-		time.Now().Add(-time.Duration(secondsSinceSuccess *
+		now.Add(-time.Duration(secondsSinceSuccess *
 			float64(time.Second)))
 	staleMu.Unlock()
 }

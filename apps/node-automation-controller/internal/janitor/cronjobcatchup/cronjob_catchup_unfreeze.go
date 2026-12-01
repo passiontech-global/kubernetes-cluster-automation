@@ -72,16 +72,25 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 	// reconcile — stamping startingDeadlineSeconds on one is the
 	// patch half of a Heal-Revert Loop, so the shared conflict gate
 	// decides (report, never fight).
-	if !heal.FluxPatchGate("cronjob", liveCJ, liveCJ.Namespace+"/"+liveCJ.Name, now) {
-		log.Info("skip: startingDeadlineSeconds patch gated — Flux owns this CronJob",
-			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
-		return false
-	}
-	if _, err := c.cs.BatchV1().CronJobs(liveCJ.Namespace).Patch(ctx, liveCJ.Name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:       c.cs,
+		Obj:      liveCJ,
+		Action:   "unfreeze-cronjob-deadline",
+		Now:      now,
+		FluxKind: "cronjob",
+		FluxKey:  liveCJ.Namespace + "/" + liveCJ.Name,
+	}, func(ctx context.Context) error {
+		_, perr := c.cs.BatchV1().CronJobs(liveCJ.Namespace).Patch(ctx, liveCJ.Name,
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		metrics.IncError(c.queue)
 		log.Error(err, "startingDeadlineSeconds patch failed",
 			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	log.Info("PATCH: startingDeadlineSeconds=3600 — CronJob crossed the >100 missed-start cap",

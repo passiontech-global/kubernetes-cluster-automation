@@ -71,6 +71,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/system/pinnedworkload"
@@ -106,6 +107,7 @@ type corednsPatcher struct {
 	// coredns-forward-saturation check's AnnoCoreDNSBoostUntil stamp
 	// is fresh (P1.7b).
 	boostReplicas int
+	now           shared.Clock
 }
 
 // The watch wiring below installs this package-level predicate
@@ -162,7 +164,7 @@ func Setup(d shared.Deps) error {
 		r := &corednsPatcher{cs: d.CS, nodeReader: d.CachedClient(), zoneWhen: cfg.zoneWhen,
 			minDomains: cfg.zoneMinDomains, minReplicas: cfg.minReplicas, nodesPerReplica: cfg.nodesPerReplica,
 			serveStale: cfg.serveStale, forwardMaxConcurrent: cfg.forwardMaxConcurrent,
-			boostReplicas: cfg.boostReplicas, reader: d.CachedClient()}
+			boostReplicas: cfg.boostReplicas, reader: d.CachedClient(), now: shared.SystemClock}
 		// CountReconcile owns the returned-error accounting — one
 		// IncError per non-nil Reconcile return; the reconcile body
 		// never IncErrors an error it returns.
@@ -285,7 +287,7 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 	// captured so the final result can requeue exactly at expiry
 	// instead of waiting for the fixed 15m safety net.
 	var boostUntil time.Time
-	now := time.Now()
+	now := r.now.Now()
 	res, err := pinnedworkload.DeploymentSpec{
 		CS:         r.cs,
 		Reader:     r.reader,
@@ -336,7 +338,7 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 			res.RequeueAfter = until
 		}
 	}
-	if err := r.reconcileCorefile(ctx); err != nil {
+	if err := r.reconcileCorefile(ctx, now); err != nil {
 		return ctrl.Result{}, err
 	}
 	return res, nil
@@ -391,9 +393,21 @@ func (r *corednsPatcher) clearExpiredBoost(ctx context.Context, now time.Time) e
 	if err != nil {
 		return fmt.Errorf("render boost stamp cleanup patch: %w", err)
 	}
-	if _, err := r.cs.AppsV1().Deployments("kube-system").Patch(ctx,
-		"coredns", types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     r.cs,
+		Obj:    dep,
+		Action: "clear-expired-coredns-boost",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := r.cs.AppsV1().Deployments("kube-system").Patch(ctx,
+			"coredns", types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		return fmt.Errorf("clear expired coredns boost stamps: %w", err)
+	}
+	if !executed {
+		return nil
 	}
 	// Mirror the landed deletions without mutating a shared snapshot.
 	kube.RecordAnnoPatch(ctx, dep, payload)

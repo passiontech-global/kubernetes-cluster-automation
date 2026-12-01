@@ -51,7 +51,7 @@ const (
 // otherwise ping-pong this reconcile every requeue forever — the
 // gate skips the write once the same object has been re-patched
 // inside the conflict window and reports the loop instead.
-func (r *corednsPatcher) reconcileCorefile(ctx context.Context) error {
+func (r *corednsPatcher) reconcileCorefile(ctx context.Context, now time.Time) error {
 	cm, err := r.cs.CoreV1().ConfigMaps(corednsConfigNS).
 		Get(ctx, corednsConfigName, metav1.GetOptions{})
 	switch {
@@ -79,23 +79,31 @@ func (r *corednsPatcher) reconcileCorefile(ctx context.Context) error {
 	if !changed {
 		return nil
 	}
-	if !heal.FluxPatchGate("configmap", cm,
-		corednsConfigNS+"/"+corednsConfigName, time.Now()) {
-		logf.FromContext(ctx).Info("SKIP: Corefile cache heal patch — " +
-			"Flux Heal-Revert Loop (Git owns this ConfigMap; fix the source)")
-		return nil
-	}
 	payload, err := json.Marshal(map[string]any{
 		"data": map[string]any{corednsCorefile: rewritten},
 	})
 	if err != nil {
 		return fmt.Errorf("marshal coredns corefile patch: %w", err)
 	}
-	if _, err := r.cs.CoreV1().ConfigMaps(corednsConfigNS).Patch(ctx,
-		corednsConfigName, types.MergePatchType, payload,
-		metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:       r.cs,
+		Obj:      cm,
+		Action:   "patch-coredns-corefile",
+		Now:      now,
+		FluxKind: "configmap",
+		FluxKey:  corednsConfigNS + "/" + corednsConfigName,
+	}, func(ctx context.Context) error {
+		_, perr := r.cs.CoreV1().ConfigMaps(corednsConfigNS).Patch(ctx,
+			corednsConfigName, types.MergePatchType, payload,
+			metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		return fmt.Errorf("patch configmap %s/%s: %w",
 			corednsConfigNS, corednsConfigName, err)
+	}
+	if !executed {
+		return nil
 	}
 	logf.FromContext(ctx).Info("PATCH: Corefile cache directive gains a 5s denial cap" +
 		" and serve_stale window " +

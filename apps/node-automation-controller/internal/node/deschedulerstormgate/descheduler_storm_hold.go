@@ -82,8 +82,18 @@ func (r *deschedulerStormGate) checkHoldStale(ctx context.Context,
 // post-patch RV instead of self-conflicting with 409.
 func (r *deschedulerStormGate) deployAnnoPatch(deploy *appsv1.Deployment) func(context.Context, []byte) error {
 	return func(ctx context.Context, data []byte) error {
-		updated, err := r.cs.AppsV1().Deployments("kube-system").Patch(ctx,
-			"descheduler", types.MergePatchType, data, metav1.PatchOptions{})
+		var updated *appsv1.Deployment
+		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    deploy,
+			Action: "stamp-descheduler-hold-first-seen",
+			Now:    r.now.Now(),
+		}, func(ctx context.Context) error {
+			var perr error
+			updated, perr = r.cs.AppsV1().Deployments("kube-system").Patch(ctx,
+				"descheduler", types.MergePatchType, data, metav1.PatchOptions{})
+			return perr
+		})
 		if err != nil {
 			return fmt.Errorf(
 				"patch first-seen annotation on deployment kube-system/descheduler: %w", err)
@@ -171,8 +181,16 @@ func (r *deschedulerStormGate) checkNHCPauseStale(ctx context.Context,
 func (r *deschedulerStormGate) nhcAnnoPatch(
 	obj *unstructured.Unstructured) func(context.Context, []byte) error {
 	return func(ctx context.Context, data []byte) error {
-		_, err := r.dyn.Resource(kube.GVRNodeHealthCheck).Patch(ctx,
-			obj.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    obj,
+			Action: "stamp-nhc-pause-first-seen",
+			Now:    r.now.Now(),
+		}, func(ctx context.Context) error {
+			_, perr := r.dyn.Resource(kube.GVRNodeHealthCheck).Patch(ctx,
+				obj.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+			return perr
+		})
 		if err != nil {
 			return fmt.Errorf("patch %s on nodehealthcheck %s: %w",
 				kube.AnnoFirstSeenNHCPause, obj.GetName(), err)

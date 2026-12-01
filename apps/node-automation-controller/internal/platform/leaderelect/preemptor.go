@@ -103,6 +103,11 @@ type Preemptor struct {
 	Now       timex.Clock
 	Namespace string // zero → DefaultNamespace
 	LeaseName string // zero → DefaultLeaseName
+	// ContainerName selects the leader-electing controller container in
+	// pod.Status.ContainerStatuses. When empty, defaults to "manager"
+	// if present, else excludes known sidecar containers when multiple
+	// containers exist.
+	ContainerName string
 
 	mu           sync.Mutex
 	primed       bool
@@ -240,7 +245,7 @@ func (p *Preemptor) holderDead(ctx context.Context,
 	if pod.Spec.NodeName == "" {
 		return "", false // unscheduled — the pod object is alive, election will sort it
 	}
-	if reason, dead := podContainerDead(pod, lease); dead {
+	if reason, dead := podContainerDead(pod, lease, p.ContainerName); dead {
 		return reason, true
 	}
 	node, err := p.CS.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName,
@@ -283,7 +288,29 @@ func ptr[T any](v T) *T { return &v }
 // whose normal steady state is State.Terminated{Reason:"Completed"}).
 // Container Ready is deliberately ignored so a transient readiness failure
 // during a Nebula dataplane blip keeps the 180s tolerance.
-func podContainerDead(pod *corev1.Pod, lease *coordinationv1.Lease) (string, bool) {
+var knownSidecarContainers = map[string]bool{
+	"linkerd-proxy": true,
+	"istio-proxy":   true,
+	"vault-agent":   true,
+	"envoy":         true,
+}
+
+func isControllerContainer(statuses []corev1.ContainerStatus, target, name string) bool {
+	if target != "" {
+		return name == target
+	}
+	for i := range statuses {
+		if statuses[i].Name == "manager" {
+			return name == "manager"
+		}
+	}
+	if len(statuses) > 1 && knownSidecarContainers[name] {
+		return false
+	}
+	return true
+}
+
+func podContainerDead(pod *corev1.Pod, lease *coordinationv1.Lease, containerName string) (string, bool) {
 	if pod.Status.Phase != "" && pod.Status.Phase != corev1.PodRunning {
 		return ReasonPodNotRunning, true
 	}
@@ -293,6 +320,9 @@ func podContainerDead(pod *corev1.Pod, lease *coordinationv1.Lease) (string, boo
 	}
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
+		if !isControllerContainer(pod.Status.ContainerStatuses, containerName, cs.Name) {
+			continue
+		}
 		if cs.State.Waiting != nil || cs.State.Terminated != nil {
 			return ReasonContainerRestarted, true
 		}

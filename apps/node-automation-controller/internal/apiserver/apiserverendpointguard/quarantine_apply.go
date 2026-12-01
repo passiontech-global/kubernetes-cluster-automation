@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // applySliceQuarantine is the EndpointSlice-SSOT mutation path (>=1.33
@@ -135,8 +136,15 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 				addEndpointIP(m, ip)
 			}
 			writeQuarantineAnnotation(m, quarantinedIPs)
-			_, err = g.dyn.Resource(endpointsGVR).Namespace(endpointGuardNS).
-				Update(ctx, m, metav1.UpdateOptions{})
+			_, err = heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     g.cs,
+				Obj:    m,
+				Action: "update-apiserver-endpoints",
+			}, func(ctx context.Context) error {
+				_, uerr := g.dyn.Resource(endpointsGVR).Namespace(endpointGuardNS).
+					Update(ctx, m, metav1.UpdateOptions{})
+				return uerr
+			})
 			return err
 		})
 		if err != nil {
@@ -214,7 +222,14 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 				}
 			}
 			first = false
-			_, err := slicesClient.Update(ctx, target, metav1.UpdateOptions{})
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     g.cs,
+				Obj:    target,
+				Action: "update-apiserver-endpointslice",
+			}, func(ctx context.Context) error {
+				_, uerr := slicesClient.Update(ctx, target, metav1.UpdateOptions{})
+				return uerr
+			})
 			return err
 		})
 		if err != nil {

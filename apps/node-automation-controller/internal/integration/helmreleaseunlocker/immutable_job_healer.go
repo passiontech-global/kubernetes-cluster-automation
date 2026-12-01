@@ -135,13 +135,16 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 		if heal.ObjectSelfHealMode(ctx, k) != "" {
 			targetObj = k
 		}
-		if heal.CheckDryRunAt(ctx, u.cs, targetObj, "delete-immutable-job", now) {
-			continue
-		}
-		log.Info("ACTION: delete completed/failed immutable Job — apply can recreate it",
-			"kustomization", key, "job", jobNS+"/"+job.Name)
-		if err := u.cs.BatchV1().Jobs(jobNS).Delete(ctx, job.Name,
-			kube.UIDDeleteOptions(job.UID, metav1.DeletePropagationBackground)); err != nil {
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     u.cs,
+			Obj:    targetObj,
+			Action: "delete-immutable-job",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			return u.cs.BatchV1().Jobs(jobNS).Delete(ctx, job.Name,
+				kube.UIDDeleteOptions(job.UID, metav1.DeletePropagationBackground))
+		})
+		if err != nil {
 			if apierrors.IsNotFound(err) {
 				// Raced with kustomize-controller's own recreate or a
 				// prior heal — the apply is already unblocked. Benign:
@@ -154,6 +157,11 @@ func (u *helmReleaseUnlocker) healImmutableJobs(ctx context.Context,
 			log.Error(err, "immutable job delete failed", "job", jobNS+"/"+job.Name)
 			continue
 		}
+		if !executed {
+			continue
+		}
+		log.Info("ACTION: delete completed/failed immutable Job — apply can recreate it",
+			"kustomization", key, "job", jobNS+"/"+job.Name)
 		// The in-RAM stamp lands WITH the heal — the Job is already
 		// deleted, so a failed annotation write below must not refund
 		// the cooldown (the annotation is only the restart-proof half).

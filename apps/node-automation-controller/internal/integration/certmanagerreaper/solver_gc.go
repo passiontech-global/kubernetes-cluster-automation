@@ -25,6 +25,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -54,6 +55,7 @@ type solverCandidate struct {
 	owners []metav1.OwnerReference
 	labels map[string]string
 	annos  map[string]string
+	obj    metav1.Object
 }
 
 type nsChallengeState struct {
@@ -82,7 +84,7 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Pod", ns: p.Namespace, name: p.Name, uid: p.UID,
-				owners: p.OwnerReferences, labels: p.Labels, annos: p.Annotations,
+				owners: p.OwnerReferences, labels: p.Labels, annos: p.Annotations, obj: p,
 			})
 		}
 		return nil
@@ -98,7 +100,7 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Service", ns: s.Namespace, name: s.Name, uid: s.UID,
-				owners: s.OwnerReferences, labels: s.Labels, annos: s.Annotations,
+				owners: s.OwnerReferences, labels: s.Labels, annos: s.Annotations, obj: s,
 			})
 		}
 		return nil
@@ -114,7 +116,7 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 			}
 			raw = append(raw, solverCandidate{
 				kind: "Ingress", ns: ing.Namespace, name: ing.Name, uid: ing.UID,
-				owners: ing.OwnerReferences, labels: ing.Labels, annos: ing.Annotations,
+				owners: ing.OwnerReferences, labels: ing.Labels, annos: ing.Annotations, obj: ing,
 			})
 		}
 		return nil
@@ -163,8 +165,8 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 				"kind", t.kind, "target", t.ns+"/"+t.name, "reason", t.reason)
 		},
 		Delete: func(ctx context.Context, t solverCandidate) error {
-			err := r.deleteSolverResource(ctx, t)
-			if err == nil {
+			executed, err := r.deleteSolverResource(ctx, t, now)
+			if err == nil && executed {
 				acmeSolversCollectedTotal.WithLabelValues(t.kind).Inc()
 			}
 			return err
@@ -263,16 +265,23 @@ func challengeFinishedPast(ch *unstructured.Unstructured, now time.Time, minAge 
 	return now.Sub(since) > minAge
 }
 
-func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCandidate) error {
+func (r *certManagerReaper) deleteSolverResource(ctx context.Context, t solverCandidate, now time.Time) (bool, error) {
 	opts := kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground)
-	switch t.kind {
-	case "Pod":
-		return r.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name, opts)
-	case "Service":
-		return r.cs.CoreV1().Services(t.ns).Delete(ctx, t.name, opts)
-	case "Ingress":
-		return r.cs.NetworkingV1().Ingresses(t.ns).Delete(ctx, t.name, opts)
-	default:
-		return nil
-	}
+	return heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:     r.cs,
+		Obj:    t.obj,
+		Action: "delete-orphan-acme-solver",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		switch t.kind {
+		case "Pod":
+			return r.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name, opts)
+		case "Service":
+			return r.cs.CoreV1().Services(t.ns).Delete(ctx, t.name, opts)
+		case "Ingress":
+			return r.cs.NetworkingV1().Ingresses(t.ns).Delete(ctx, t.name, opts)
+		default:
+			return nil
+		}
+	})
 }

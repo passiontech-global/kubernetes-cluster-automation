@@ -21,7 +21,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 // ---------------------------------------------------------------------------
@@ -270,16 +272,10 @@ func (a *certDriftAuditor) directSyncReplicatedSecret(ctx context.Context,
 	if err != nil {
 		return
 	}
-	if _, err := a.cs.CoreV1().Secrets(d.namespace).Patch(ctx, d.name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		metrics.IncError(a.queue)
-		log.Error(err, "direct sync patch failed",
+	if a.patchReplicatedSecret(ctx, d, &a.directSyncHeals, k, "direct-sync-replicated-secret", payload, now) {
+		log.Info("ACTION: direct-synced drifted replicated TLS secret from source (kubernetes-replicator did not converge)",
 			"secret", d.namespace+"/"+d.name, "source", d.source)
-		return
 	}
-	a.directSyncHeals.Stamp(replStreakKey(k), now)
-	log.Info("ACTION: direct-synced drifted replicated TLS secret from source (kubernetes-replicator did not converge)",
-		"secret", d.namespace+"/"+d.name, "source", d.source)
 }
 
 // forceReplicationResync strips the replicated-from-version
@@ -306,14 +302,53 @@ func (a *certDriftAuditor) forceReplicationResync(ctx context.Context,
 	if err != nil {
 		return
 	}
-	if _, err := a.cs.CoreV1().Secrets(d.namespace).Patch(ctx, d.name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		metrics.IncError(a.queue)
-		log.Error(err, "replicated-from-version strip failed",
-			"secret", d.namespace+"/"+d.name)
-		return
+	if a.patchReplicatedSecret(ctx, d, &a.resyncHeals, k, "force-replication-resync", payload, now) {
+		log.Info("ACTION: stripped replicated-from-version — forcing kubernetes-replicator resync",
+			"secret", d.namespace+"/"+d.name, "source", d.source)
 	}
-	a.resyncHeals.Stamp(replStreakKey(k), now)
-	log.Info("ACTION: stripped replicated-from-version — forcing kubernetes-replicator resync",
-		"secret", d.namespace+"/"+d.name, "source", d.source)
+}
+
+func (a *certDriftAuditor) patchReplicatedSecret(ctx context.Context,
+	d replicatedSecretRef, ledger *state.CooldownSet, k replicationMetricKey,
+	action string, payload []byte, now time.Time) bool {
+	log := logf.FromContext(ctx)
+	targetKey := d.namespace + "/" + d.name
+	proceed, unverifiable := heal.Gate(ctx, log, a.verdict, a.cs, a.dyn, targetKey, now)
+	if unverifiable {
+		metrics.IncError(a.queue)
+		return false
+	}
+	if !proceed {
+		return false
+	}
+	var targetObj metav1.Object
+	if d.obj != nil {
+		targetObj = d.obj
+	} else {
+		targetObj = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: d.namespace, Name: d.name}}
+	}
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            a.cs,
+		Obj:           targetObj,
+		Action:        action,
+		Now:           now,
+		BudgetGranted: true,
+		FluxKind:      "secret",
+		FluxKey:       "replicated-secret-audit:" + targetKey,
+	}, func(ctx context.Context) error {
+		_, perr := a.cs.CoreV1().Secrets(d.namespace).Patch(ctx, d.name,
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
+		metrics.IncError(a.queue)
+		log.Error(err, action+" failed",
+			"secret", targetKey, "source", d.source)
+		return false
+	}
+	if !executed {
+		return false
+	}
+	ledger.Stamp(replStreakKey(k), now)
+	return true
 }

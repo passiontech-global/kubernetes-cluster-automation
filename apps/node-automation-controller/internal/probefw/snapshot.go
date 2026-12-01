@@ -680,18 +680,34 @@ func (s *sweepSnapshot) secretMemo(key types.NamespacedName) *memo[*corev1.Secre
 
 func (s *sweepSnapshot) resetConfigMaps() {
 	s.muConfigMaps.Lock()
+	if len(s.configMaps) == 0 {
+		s.muConfigMaps.Unlock()
+		return
+	}
+	memos := make([]*memo[*corev1.ConfigMap], 0, len(s.configMaps))
 	for _, m := range s.configMaps {
-		m.reset()
+		memos = append(memos, m)
 	}
 	s.muConfigMaps.Unlock()
+	for _, m := range memos {
+		m.reset()
+	}
 }
 
 func (s *sweepSnapshot) resetSecrets() {
 	s.muSecrets.Lock()
+	if len(s.secrets) == 0 {
+		s.muSecrets.Unlock()
+		return
+	}
+	memos := make([]*memo[*corev1.Secret], 0, len(s.secrets))
 	for _, m := range s.secrets {
-		m.reset()
+		memos = append(memos, m)
 	}
 	s.muSecrets.Unlock()
+	for _, m := range memos {
+		m.reset()
+	}
 }
 
 // WithSweepSnapshot installs a fresh, empty snapshot on ctx — the

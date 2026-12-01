@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -793,6 +794,28 @@ func TestBuildCacheOptionsPodInformer(t *testing.T) {
 		opts := buildCacheOptions(nil, false, false)
 		if _, ok := findPodCfg(opts.ByObject); ok {
 			t.Fatal("ByObject unexpectedly includes *corev1.Pod when watchPods=false")
+		}
+	})
+
+	t.Run("DaemonSet informer scopes kube-system without single-name field selector", func(t *testing.T) {
+		opts := buildCacheOptions(nil, false, false)
+		var dsCfg cache.ByObject
+		var found bool
+		for obj, cfg := range opts.ByObject {
+			if _, ok := obj.(*appsv1.DaemonSet); ok {
+				dsCfg = cfg
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatal("ByObject missing *appsv1.DaemonSet")
+		}
+		if _, hasNS := dsCfg.Namespaces["kube-system"]; !hasNS || len(dsCfg.Namespaces) != 1 {
+			t.Fatalf("DaemonSet Namespaces = %+v, want only kube-system", dsCfg.Namespaces)
+		}
+		if dsCfg.Field != nil {
+			t.Fatalf("DaemonSet Field selector = %v, want nil so both konnectivity-agent and calico-node are watched", dsCfg.Field)
 		}
 	})
 }

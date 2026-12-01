@@ -255,25 +255,32 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 			continue
 		}
 
-		if heal.CheckDryRun(ctx, j.cs, liveRun, "cancel-orphaned-run") {
-			heal.RefundGrant(now)
-			continue
-		}
-
 		patchBytes, err := buildCancelRunPatch(c.kind, liveRun.GetResourceVersion())
 		if err != nil {
 			heal.RefundGrant(now)
 			listErrs = append(listErrs, err)
 			continue
 		}
-		if _, err := j.dyn.Resource(c.gvr).Namespace(c.ns).Patch(
-			ctx, c.name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            j.cs,
+			Obj:           liveRun,
+			Action:        "cancel-orphaned-run",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(ctx context.Context) error {
+			_, perr := j.dyn.Resource(c.gvr).Namespace(c.ns).Patch(
+				ctx, c.name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-				heal.RefundGrant(now)
 				continue
 			}
 			metrics.IncError(j.queue)
 			log.Error(err, "cancel orphaned run patch failed", "kind", c.kind, "run", c.ns+"/"+c.name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 

@@ -186,12 +186,23 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("render rolled-config-hash patch: %w", err)
 		}
-		if _, err := r.cs.CoreV1().Secrets("fluent-system").Patch(ctx, "passiontech-pipeline",
-			types.MergePatchType, statePatch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    sec,
+			Action: "stamp-fluentbit-config-hash",
+			Now:    r.now.Now(),
+		}, func(ctx context.Context) error {
+			_, perr := r.cs.CoreV1().Secrets("fluent-system").Patch(ctx, "passiontech-pipeline",
+				types.MergePatchType, statePatch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("stamp rolled-config-hash on secret fluent-system/passiontech-pipeline: %w", err)
 		}
-		log.Info("fleet already rolled for this config — stamping secret only",
-			"secret", "fluent-system/passiontech-pipeline", "hash", hash)
+		if executed {
+			log.Info("fleet already rolled for this config — stamping secret only",
+				"secret", "fluent-system/passiontech-pipeline", "hash", hash)
+		}
 		return res, nil
 	}
 
@@ -273,11 +284,26 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 			"daemonset", "fluent-system/fluent-bit")
 		return res, nil
 	}
-	restartPatch := kube.RestartTemplatePatchAnnos(r.now.Now(),
+	restartPatch := kube.RestartTemplatePatchAnnos(gateNow,
 		map[string]string{kube.AnnoRolledConfigHash: hash})
-	if _, err := r.cs.AppsV1().DaemonSets("fluent-system").Patch(ctx, "fluent-bit",
-		types.StrategicMergePatchType, restartPatch, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            r.cs,
+		Obj:           ds,
+		Action:        "restart-fluentbit-daemonset",
+		Now:           gateNow,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, perr := r.cs.AppsV1().DaemonSets("fluent-system").Patch(ctx, "fluent-bit",
+			types.StrategicMergePatchType, restartPatch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
+		kube.ReleaseWorkloadKey(ctx, "fluent-system/DaemonSet/fluent-bit")
 		return ctrl.Result{}, fmt.Errorf("rollout-restart patch daemonset fluent-system/fluent-bit: %w", err)
+	}
+	if !executed {
+		kube.ReleaseWorkloadKey(ctx, "fluent-system/DaemonSet/fluent-bit")
+		return res, nil
 	}
 	// State written only AFTER the restart succeeded (bash ordering):
 	// writing first would silently swallow the drift if restart failed.
@@ -288,8 +314,16 @@ func (r *fluentBitRoller) Reconcile(ctx context.Context, _ reconcile.Request) (c
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("render rolled-config-hash patch: %w", err)
 	}
-	if _, err := r.cs.CoreV1().Secrets("fluent-system").Patch(ctx, "passiontech-pipeline",
-		types.MergePatchType, statePatch, metav1.PatchOptions{}); err != nil {
+	if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     r.cs,
+		Obj:    sec,
+		Action: "stamp-fluentbit-config-hash",
+		Now:    gateNow,
+	}, func(ctx context.Context) error {
+		_, perr := r.cs.CoreV1().Secrets("fluent-system").Patch(ctx, "passiontech-pipeline",
+			types.MergePatchType, statePatch, metav1.PatchOptions{})
+		return perr
+	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("stamp rolled-config-hash on secret fluent-system/passiontech-pipeline: %w", err)
 	}
 	log.Info("ROLL: restarted fluent-bit for config",

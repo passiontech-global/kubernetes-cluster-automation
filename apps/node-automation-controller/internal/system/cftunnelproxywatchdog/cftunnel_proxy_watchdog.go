@@ -51,6 +51,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -369,22 +370,39 @@ func (w *cfTunnelProxyWatchdog) resyncUnreadyProxies(ctx context.Context) (int, 
 	if err != nil {
 		return 0, fmt.Errorf("marshal resync patch: %w", err)
 	}
+	patched := 0
 	for i := range epsItems {
-		if _, err := w.cs.DiscoveryV1().EndpointSlices(w.namespace).Patch(ctx,
-			epsItems[i].Name, types.MergePatchType,
-			patch, metav1.PatchOptions{}); err != nil {
+		eps := &epsItems[i]
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    eps,
+			Action: "resync-proxy-endpointslice",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			_, perr := w.cs.DiscoveryV1().EndpointSlices(w.namespace).Patch(ctx,
+				eps.Name, types.MergePatchType,
+				patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			return 0, fmt.Errorf("resync patch endpointslice/%s: %w",
-				epsItems[i].Name, err)
+				eps.Name, err)
+		}
+		if executed {
+			patched++
 		}
 	}
-	// Delivered-only: the pacing stamp lands after every slice took
+	if patched == 0 {
+		return 0, nil
+	}
+	// Delivered-only: the pacing stamp lands after at least one slice took
 	// the annotation — a failed patch loop returns above and the
 	// next sweep retries ungated.
 	w.lastResync.Stamp(cfTunnelProxySliceService, now)
 	log.Info("ACTION: forced proxy config resync",
 		"namespace", w.namespace, "notReadyPods", len(unready),
-		"pods", unready, "slices", len(epsItems))
-	return len(epsItems), nil
+		"pods", unready, "slices", patched)
+	return patched, nil
 }
 
 // clearStaleStall is check 2: drop a lingering
@@ -444,9 +462,18 @@ func (w *cfTunnelProxyWatchdog) clearStaleStall(ctx context.Context) (bool, erro
 	patch := []byte(fmt.Sprintf(
 		`[{"op":"test","path":"/status/conditions/%d/reason","value":"ProgressDeadlineExceeded"},`+
 			`{"op":"remove","path":"/status/conditions/%d"}]`, idx, idx))
-	if _, err := w.cs.AppsV1().Deployments(w.namespace).Patch(ctx,
-		cfTunnelProxyDeployName, types.JSONPatchType, patch,
-		metav1.PatchOptions{}, "status"); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     w.cs,
+		Obj:    d,
+		Action: "clear-stale-progress-deadline",
+		Now:    w.now.Now(),
+	}, func(ctx context.Context) error {
+		_, perr := w.cs.AppsV1().Deployments(w.namespace).Patch(ctx,
+			cfTunnelProxyDeployName, types.JSONPatchType, patch,
+			metav1.PatchOptions{}, "status")
+		return perr
+	})
+	if err != nil {
 		if apierrors.IsInvalid(err) || apierrors.IsConflict(err) {
 			log.Info("stale-stall clear raced with the deployment "+
 				"controller — retrying next sweep",
@@ -455,6 +482,9 @@ func (w *cfTunnelProxyWatchdog) clearStaleStall(ctx context.Context) (bool, erro
 		}
 		return false, fmt.Errorf("patch deployment %s/%s status: %w",
 			w.namespace, cfTunnelProxyDeployName, err)
+	}
+	if !executed {
+		return false, nil
 	}
 	log.Info("CLEAR: removed stale ProgressDeadlineExceeded condition — "+
 		"helm can upgrade again",

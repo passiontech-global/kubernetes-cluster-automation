@@ -106,10 +106,12 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	if s.webhookKinds == nil {
 		s.webhookKinds = map[string]string{}
 	}
+	seenHooks := map[string]bool{}
 	var hooks []failClosedHook
 	snap.ForEachWebhookConfig(func(cfg guardstate.WebhookConfigView) {
 		for _, h := range cfg.Hooks {
 			s.webhookKinds[h.Name] = cfg.Kind
+			seenHooks[h.Name] = true
 			if !guardstate.FailClosed(h.FailurePolicy) || h.Service == nil ||
 				h.Service.Namespace == "" || h.Service.Name == "" {
 				continue
@@ -122,6 +124,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 			})
 		}
 	})
+	s.pruneWebhookKinds(snap, seenHooks)
 
 	if len(hooks) == 0 {
 		s.emitted.Prune(webhookPostureRiskGauge.DeleteLabelValues)
@@ -260,6 +263,21 @@ func (s *Sweeper) carryKind(kind string) {
 		if s.webhookKinds[k.webhook] == kind {
 			s.emitted.Emit(k, lv...)
 		}
+	}
+}
+
+func (s *Sweeper) pruneWebhookKinds(snap *guardstate.Snapshot, seen map[string]bool) {
+	for name, kind := range s.webhookKinds {
+		if seen[name] {
+			continue
+		}
+		if kind == guardstate.KindMutating && snap.MWCErr != nil {
+			continue
+		}
+		if kind == guardstate.KindValidating && snap.VWCErr != nil {
+			continue
+		}
+		delete(s.webhookKinds, name)
 	}
 }
 

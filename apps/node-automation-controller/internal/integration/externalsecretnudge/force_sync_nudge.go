@@ -202,7 +202,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		// empty-key-audit — clear the empty skeleton BEFORE stamping: ESO can
 		// leave a len(Data)==0 target Secret behind after a failed
 		// sync, and the forced reconcile recreates it populated.
-		n.deleteEmptySkeletonSecret(ctx, es)
+		n.deleteEmptySkeletonSecret(ctx, es, now)
 		patch, err := kube.MergePatchAnnos(map[string]any{
 			esForceSyncAnno: strconv.FormatInt(now.Unix(), 10),
 			// Same moment in RFC3339 — the persisted cooldown
@@ -212,14 +212,26 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		if err != nil {
 			return err
 		}
-		if _, err := n.dyn.Resource(esGVR).Namespace(es.GetNamespace()).Patch(ctx,
-			es.GetName(), types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     n.cs,
+			Obj:    es,
+			Action: "force-sync-externalsecret",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			_, perr := n.dyn.Resource(esGVR).Namespace(es.GetNamespace()).Patch(ctx,
+				es.GetName(), types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			// Tolerated per-ES failure: absorbed (log + continue,
 			// nil return) so it never reaches the periodic wrapper —
 			// IncError here keeps it on the alert path.
 			metrics.IncError(n.queue)
 			log.Error(err, "force-sync patch failed", "es", key)
 			continue // per-ES failures must not starve the rest
+		}
+		if !executed {
+			continue
 		}
 		nudgedNow++
 		log.Info("ACTION: force-sync ExternalSecret", "es", key,
@@ -404,7 +416,7 @@ func esDeclaredKeys(es *unstructured.Unstructured) map[string]bool {
 // tolerated: the skeleton survives for the next stamp cycle and the
 // force-sync itself is still worth stamping.
 func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
-	es *unstructured.Unstructured) {
+	es *unstructured.Unstructured, now time.Time) {
 	if n.cs == nil {
 		return
 	}
@@ -424,11 +436,31 @@ func (n *externalSecretNudge) deleteEmptySkeletonSecret(ctx context.Context,
 	if !v.skeleton {
 		return // carries data or not ESO-owned — not the empty-skeleton shape
 	}
-	if err := n.cs.CoreV1().Secrets(ns).Delete(ctx, target,
-		kube.UIDDeleteOptions(v.skeletonUID, metav1.DeletePropagationBackground)); err != nil {
+	targetObj := metav1.Object(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: target, UID: v.skeletonUID},
+	})
+	if sec, rerr := n.readTargetSecret(ctx, ns, target); rerr == nil && sec != nil {
+		targetObj = sec
+	}
+	if heal.ObjectSelfHealMode(ctx, es) != "" && heal.ObjectSelfHealMode(ctx, targetObj) == "" {
+		targetObj = es
+	}
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:     n.cs,
+		Obj:    targetObj,
+		Action: "delete-empty-skeleton-secret",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		return n.cs.CoreV1().Secrets(ns).Delete(ctx, target,
+			kube.UIDDeleteOptions(v.skeletonUID, metav1.DeletePropagationBackground))
+	})
+	if err != nil {
 		metrics.IncError(n.queue)
 		log.Error(err, "empty skeleton secret delete failed",
 			"es", ns+"/"+name, "secret", target)
+		return
+	}
+	if !executed {
 		return
 	}
 	log.Info("DELETE secret: empty skeleton owned by failing ExternalSecret — "+

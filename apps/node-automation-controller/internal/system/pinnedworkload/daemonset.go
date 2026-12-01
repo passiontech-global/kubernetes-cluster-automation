@@ -23,6 +23,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -130,11 +131,21 @@ func (s DaemonSetSpec) Reconcile(ctx context.Context) (ctrl.Result, error) {
 		return res, nil
 	}
 
-	log.Info(s.PatchLog, "daemonset", ref)
-	if _, err := s.CS.AppsV1().DaemonSets(s.Namespace).Patch(ctx,
-		s.Name, types.StrategicMergePatchType,
-		s.Patch, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     s.CS,
+		Obj:    ds,
+		Action: "patch-pinned-daemonset",
+	}, func(ctx context.Context) error {
+		_, perr := s.CS.AppsV1().DaemonSets(s.Namespace).Patch(ctx,
+			s.Name, types.StrategicMergePatchType,
+			s.Patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch daemonset %s: %w", ref, err)
+	}
+	if executed {
+		log.Info(s.PatchLog, "daemonset", ref)
 	}
 	return res, nil
 }

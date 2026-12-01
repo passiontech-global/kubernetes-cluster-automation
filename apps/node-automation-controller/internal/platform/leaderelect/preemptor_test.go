@@ -324,3 +324,102 @@ func TestSweepIdempotentAfterPreempt(t *testing.T) {
 		t.Fatalf("already-preempted: reason=%q err=%v, want no-op", reason, err)
 	}
 }
+
+func TestSweepSidecarRestartDoesNotPreemptLiveLeader(t *testing.T) {
+	oldStart := metav1.NewTime(testNow.Add(-5 * time.Minute))
+	newStart := metav1.NewTime(testNow.Add(-30 * time.Second))
+	newFinish := metav1.NewTime(testNow.Add(-35 * time.Second))
+	readyNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{
+			Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	makePod := func(statuses ...corev1.ContainerStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: DefaultNamespace, Name: "node-automation-controller-abc12"},
+			Spec: corev1.PodSpec{NodeName: "node-a"},
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: statuses,
+			},
+		}
+	}
+
+	for _, sidecar := range []string{"linkerd-proxy", "istio-proxy", "vault-agent", "envoy"} {
+		t.Run("default ContainerName ignores restarted "+sidecar+" when manager is alive", func(t *testing.T) {
+			pod := makePod(
+				corev1.ContainerStatus{
+					Name:  "manager",
+					Ready: true,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: oldStart}},
+				},
+				corev1.ContainerStatus{
+					Name:         sidecar,
+					RestartCount: 1,
+					State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: newStart}},
+					LastTerminationState: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{FinishedAt: newFinish},
+					},
+				},
+			)
+			p, now := preemptorWith(staleLease(), pod, readyNode)
+			p.primeSweep(t)
+			reason, err := p.freezeSweep(t, now)
+			if err != nil || reason != "" {
+				t.Fatalf("sidecar %s restart preempted live leader: reason=%q err=%v", sidecar, reason, err)
+			}
+		})
+
+		t.Run("multi-container without manager ignores known sidecar "+sidecar, func(t *testing.T) {
+			pod := makePod(
+				corev1.ContainerStatus{
+					Name:  "controller",
+					Ready: true,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: oldStart}},
+				},
+				corev1.ContainerStatus{
+					Name:         sidecar,
+					RestartCount: 1,
+					State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				},
+			)
+			p, now := preemptorWith(staleLease(), pod, readyNode)
+			p.primeSweep(t)
+			reason, err := p.freezeSweep(t, now)
+			if err != nil || reason != "" {
+				t.Fatalf("sidecar %s crash preempted live leader: reason=%q err=%v", sidecar, reason, err)
+			}
+		})
+	}
+
+	t.Run("explicit ContainerName inspects only named container", func(t *testing.T) {
+		pod := makePod(
+			corev1.ContainerStatus{
+				Name:  "controller",
+				Ready: true,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: oldStart}},
+			},
+			corev1.ContainerStatus{
+				Name:  "helper",
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: newStart}},
+			},
+		)
+		p, now := preemptorWith(staleLease(), pod, readyNode)
+		p.ContainerName = "controller"
+		p.primeSweep(t)
+		reason, err := p.freezeSweep(t, now)
+		if err != nil || reason != "" {
+			t.Fatalf("unrelated helper container restart preempted live leader: reason=%q err=%v", reason, err)
+		}
+
+		pod.Status.ContainerStatuses[0].State.Running.StartedAt = newStart
+		p2, now2 := preemptorWith(staleLease(), pod, readyNode)
+		p2.ContainerName = "controller"
+		p2.primeSweep(t)
+		reason, err = p2.freezeSweep(t, now2)
+		if err != nil || reason != ReasonContainerRestarted {
+			t.Fatalf("named container restart: reason=%q err=%v, want %q", reason, err, ReasonContainerRestarted)
+		}
+	})
+}

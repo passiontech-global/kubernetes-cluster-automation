@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -337,16 +338,26 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 	if j.pvcMountThreatenableWithCensus(ctx, pvc, census) {
 		return false
 	}
+	now := j.now.Now()
 	log.Info("PATCH-FINALIZER: stuck PVC unreferenced by every live pod — removing pvc-protection",
 		"pvc", pvc.Namespace+"/"+pvc.Name,
-		"terminatingFor", j.now.Now().Sub(pvc.DeletionTimestamp.Time).Truncate(time.Minute))
+		"terminatingFor", now.Sub(pvc.DeletionTimestamp.Time).Truncate(time.Minute))
 	payload, err := kube.MergePatchFinalizers(pvc.ResourceVersion, nil)
 	if err != nil {
 		metrics.IncError(j.queue)
 		return false
 	}
-	if _, err := j.cs.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx,
-		pvc.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    pvc,
+		Action: "strip-pvc-protection-finalizer",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := j.cs.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx,
+			pvc.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		switch {
 		case apierrors.IsNotFound(err):
 			// The claim is gone — nothing left to protect; treat as
@@ -366,7 +377,7 @@ func (j *failedJobsJanitor) unstickPVCProtectionWithCensus(ctx context.Context,
 			"pvc", pvc.Namespace+"/"+pvc.Name)
 		return false
 	}
-	return true
+	return executed
 }
 
 // pvcMountThreatenable reports whether the claim's volume may still

@@ -141,9 +141,6 @@ func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
 				return
 			}
 		}
-		if heal.CheckDryRun(ctx, w.cs, dep, "stamp-force-resync") {
-			return
-		}
 		patch, err := kube.MergePatchAnnos(map[string]any{
 			cfTunnelResyncAnno: strconv.FormatInt(now.Unix(), 10),
 		})
@@ -151,10 +148,22 @@ func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
 			metrics.IncError(w.queue)
 			return
 		}
-		if _, err := w.cs.AppsV1().Deployments(w.namespace).Patch(
-			ctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    dep,
+			Action: "stamp-force-resync",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			_, perr := w.cs.AppsV1().Deployments(w.namespace).Patch(
+				ctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			metrics.IncError(w.queue)
 			log.Error(err, "stamp gateway force-resync failed", "deployment", w.namespace+"/"+dep.Name)
+			return
+		}
+		if !executed {
 			return
 		}
 		w.syncHealCooldown.Stamp(w.namespace, now)

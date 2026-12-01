@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -219,6 +220,7 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 	// Order with no wedged Challenge is kept (issuance still
 	// progressing); the delete itself is UID-preconditioned on the
 	// object the list vetted.
+	var orderDeleted bool
 	deleted, _, _ := reap.Sweep(ctx, log, []*unstructured.Unstructured{stuck},
 		reap.Options[*unstructured.Unstructured]{
 			Confirm: func(ctx context.Context, o *unstructured.Unstructured) (bool, error) {
@@ -235,14 +237,30 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 					"cert", key, "order", o.GetName())
 			},
 			Delete: func(ctx context.Context, o *unstructured.Unstructured) error {
-				return r.dyn.Resource(orderGVR).Namespace(ns).
-					Delete(ctx, o.GetName(), kube.UIDDeleteOptions(o.GetUID(), ""))
+				targetObj := metav1.Object(o)
+				if heal.ObjectSelfHealMode(ctx, cert) != "" && heal.ObjectSelfHealMode(ctx, o) == "" {
+					targetObj = cert
+				}
+				executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+					CS:     r.cs,
+					Obj:    targetObj,
+					Action: "delete-stuck-acme-order",
+					Now:    now,
+				}, func(ctx context.Context) error {
+					return r.dyn.Resource(orderGVR).Namespace(ns).
+						Delete(ctx, o.GetName(), kube.UIDDeleteOptions(o.GetUID(), ""))
+				})
+				if derr != nil {
+					return derr
+				}
+				orderDeleted = executed
+				return nil
 			},
 			OnError: reap.DeleteErrorHandler("order",
 				func(o *unstructured.Unstructured) string { return o.GetNamespace() + "/" + o.GetName() },
 				func() { metrics.IncError(r.queue) }),
 		})
-	if deleted == 0 {
+	if deleted == 0 || !orderDeleted {
 		return false
 	}
 	st.total++

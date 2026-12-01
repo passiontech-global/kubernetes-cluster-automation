@@ -60,6 +60,7 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -148,6 +149,7 @@ type replicationMetricKey struct{ namespace, name, source string }
 type replicatedSecretRef struct {
 	namespace, name, source string
 	dest                    []byte
+	obj                     *corev1.Secret
 }
 
 // replicateToSourceRef is one push-source TLS Secret carrying literal

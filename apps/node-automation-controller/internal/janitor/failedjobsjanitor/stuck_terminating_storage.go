@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -207,7 +208,16 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 		metrics.IncError(j.queue)
 		return false
 	}
-	if _, err := j.cs.CoreV1().PersistentVolumes().Patch(ctx, pv.Name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    pv,
+		Action: "strip-pv-protection-finalizer",
+		Now:    j.now.Now(),
+	}, func(ctx context.Context) error {
+		_, perr := j.cs.CoreV1().PersistentVolumes().Patch(ctx, pv.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return true
 		}
@@ -223,6 +233,9 @@ func (j *failedJobsJanitor) unstickPVProtectionWithCensus(ctx context.Context, p
 		}
 		metrics.IncError(j.queue)
 		log.Error(err, "pv-protection finalizer strip failed", "pv", pv.Name)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	log.Info("ACTION: removed orphan pv-protection finalizer", "pv", pv.Name)
@@ -287,8 +300,17 @@ func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstr
 		metrics.IncError(j.queue)
 		return false, finalizers
 	}
-	if _, err := j.dyn.Resource(kube.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).
-		Patch(ctx, vs.GetName(), types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    vs,
+		Action: "strip-volumesnapshot-bound-protection",
+		Now:    j.now.Now(),
+	}, func(ctx context.Context) error {
+		_, perr := j.dyn.Resource(kube.GVRVolumeSnapshot).Namespace(vs.GetNamespace()).
+			Patch(ctx, vs.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
@@ -303,6 +325,9 @@ func (j *failedJobsJanitor) unstickVolumeSnapshot(ctx context.Context, vs *unstr
 		metrics.IncError(j.queue)
 		log.Error(err, "volumesnapshot bound-protection finalizer strip failed",
 			"volumesnapshot", vs.GetNamespace()+"/"+vs.GetName())
+		return false, finalizers
+	}
+	if !executed {
 		return false, finalizers
 	}
 	log.Info("ACTION: removed orphan volumesnapshot-bound-protection finalizer",
@@ -347,8 +372,17 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 		metrics.IncError(j.queue)
 		return false, finalizers
 	}
-	if _, err := j.dyn.Resource(kube.GVRVolumeSnapshotContent).
-		Patch(ctx, vsc.GetName(), types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    vsc,
+		Action: "strip-volumesnapshotcontent-bound-protection",
+		Now:    j.now.Now(),
+	}, func(ctx context.Context) error {
+		_, perr := j.dyn.Resource(kube.GVRVolumeSnapshotContent).
+			Patch(ctx, vsc.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
@@ -363,6 +397,9 @@ func (j *failedJobsJanitor) unstickVolumeSnapshotContent(ctx context.Context, vs
 		metrics.IncError(j.queue)
 		log.Error(err, "volumesnapshotcontent bound-protection finalizer strip failed",
 			"volumesnapshotcontent", vsc.GetName())
+		return false, finalizers
+	}
+	if !executed {
 		return false, finalizers
 	}
 	log.Info("ACTION: removed orphan volumesnapshotcontent-bound-protection finalizer",

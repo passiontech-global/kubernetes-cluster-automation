@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -83,11 +84,22 @@ func (j *concourseWorkdirJanitor) deletePod(ctx context.Context, name string, ol
 	// UID precondition: oldUID was re-fetched right before this call
 	// — if the object already churned to a new UID, the delete must
 	// conflict rather than remove a pod we never vetted.
-	if err := j.cs.CoreV1().Pods(cjNamespace).Delete(dctx, name,
-		kube.UIDDeleteOptions(oldUID, "")); err != nil && !apierrors.IsNotFound(err) {
+	podObj := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cjNamespace, Name: name, UID: oldUID}}
+	executed, err := heal.DeleteObject(dctx, heal.MutationOpts{
+		CS:     j.cs,
+		Obj:    podObj,
+		Action: "delete-concourse-worker-pod",
+	}, func(c context.Context) error {
+		return j.cs.CoreV1().Pods(cjNamespace).Delete(c, name,
+			kube.UIDDeleteOptions(oldUID, ""))
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete pod %s: %w", name, err)
 	}
-	err := wait.PollUntilContextCancel(dctx, j.cfg.fastPoll, true,
+	if !executed {
+		return nil
+	}
+	err = wait.PollUntilContextCancel(dctx, j.cfg.fastPoll, true,
 		func(ctx context.Context) (bool, error) {
 			p, err := j.cs.CoreV1().Pods(cjNamespace).Get(ctx, name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {

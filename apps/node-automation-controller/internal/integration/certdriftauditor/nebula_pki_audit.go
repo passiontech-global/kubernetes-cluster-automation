@@ -109,28 +109,43 @@ func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 		return nil
 	}
 
-	if heal.CheckDryRun(ctx, a.cs, liveCJ, "trigger-nebula-rotator-job") {
-		heal.RefundGrant(now)
-		return nil
-	}
-
 	suffix := fmt.Sprintf("-rotator-%d", now.Unix())
 	job := kube.ManualJobFromCronJob(liveCJ, suffix, map[string]string{
 		"passiontech.dev/nebula-rotator-trigger": liveCJ.Name,
 	})
-	if _, err := a.cs.BatchV1().Jobs(nebulaPKINamespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+	executed, err := heal.CreateObject(ctx, heal.MutationOpts{
+		CS:            a.cs,
+		Obj:           liveCJ,
+		Action:        "trigger-nebula-rotator-job",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, cerr := a.cs.BatchV1().Jobs(nebulaPKINamespace).Create(ctx, job, metav1.CreateOptions{})
+		return cerr
+	})
+	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			heal.RefundGrant(now)
 			return nil
 		}
 		return fmt.Errorf("create nebula rotator job %s/%s: %w", nebulaPKINamespace, job.Name, err)
 	}
+	if !executed {
+		return nil
+	}
 
 	if err := heal.StampPersisted(ctx, liveCJ,
 		func(ctx context.Context, data []byte) error {
-			_, perr := a.cs.BatchV1().CronJobs(nebulaPKINamespace).
-				Patch(ctx, liveCJ.Name, types.MergePatchType, data, metav1.PatchOptions{})
-			return perr
+			_, serr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     a.cs,
+				Obj:    liveCJ,
+				Action: "stamp-annotation",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				_, perr := a.cs.BatchV1().CronJobs(nebulaPKINamespace).
+					Patch(ctx, liveCJ.Name, types.MergePatchType, data, metav1.PatchOptions{})
+				return perr
+			})
+			return serr
 		}, kube.AnnoLastNebulaRotatorTrigger, &a.nebulaRotatorHeals, ledgerKey, now); err != nil {
 		metrics.IncError(a.queue)
 		log.Error(err, "stamp nebula-cert-rotator trigger cooldown failed", "cronjob", ledgerKey)

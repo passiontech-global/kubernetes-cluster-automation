@@ -70,9 +70,9 @@ var podCacheLabelSelector = func() labels.Selector {
 func buildCacheOptions(crdSize *kube.CRDSizeTable, watchCRDs, watchPods bool) cache.Options {
 	byObj := map[client.Object]cache.ByObject{
 		&appsv1.DaemonSet{}: {
+			// kube-system only — covers both konnectivity-agent and
+			// calico-node without widening to the cluster.
 			Namespaces: map[string]cache.Config{"kube-system": {}},
-			Field: fields.SelectorFromSet(
-				fields.Set{"metadata.name": "konnectivity-agent"}),
 		},
 		&appsv1.Deployment{}: {
 			Namespaces: map[string]cache.Config{"kube-system": {}},

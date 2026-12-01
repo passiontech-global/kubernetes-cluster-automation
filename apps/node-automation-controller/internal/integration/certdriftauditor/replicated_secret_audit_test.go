@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -18,6 +19,8 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -41,7 +44,7 @@ func TestForceReplicationResyncStrips(t *testing.T) {
 		},
 	})
 	now := time.Now()
-	a := newCertDriftAuditor(cs, nil, now)
+	a := newCertDriftAuditor(cs, cdaDyn(), now)
 	a.forceReplicationResync(ctx, resyncRef, resyncKey)
 
 	s, err := cs.CoreV1().Secrets("app").Get(ctx, "dest-tls", metav1.GetOptions{})
@@ -97,7 +100,7 @@ func TestForceReplicationResyncPatchError(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	now := time.Now()
-	a := newCertDriftAuditor(cs, nil, now)
+	a := newCertDriftAuditor(cs, cdaDyn(), now)
 	a.queue = "cert-drift-auditor"
 	before := testutil.QueueErrorCount(t, "cert-drift-auditor")
 	a.forceReplicationResync(ctx, resyncRef, resyncKey)
@@ -244,7 +247,7 @@ func TestDirectSyncReplicatedSecretCooldownDisabledAndError(t *testing.T) {
 		cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-		a := newCertDriftAuditor(cs, nil, time.Now())
+		a := newCertDriftAuditor(cs, cdaDyn(), time.Now())
 		a.queue = "cert-drift-auditor"
 		before := testutil.QueueErrorCount(t, "cert-drift-auditor")
 		a.directSyncReplicatedSecret(ctx, resyncRef, resyncKey, &corev1.Secret{
@@ -409,4 +412,109 @@ func TestReplicateToMissingTargetsDetection(t *testing.T) {
 	}]; pinned {
 		t.Fatal("converged present secret remained pinned in seenReplication after namespace list error")
 	}
+}
+
+func TestReplicatedSecretAuditGatesAndDryRun(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("maintenance mutex active defers resync and direct sync", func(t *testing.T) {
+		dest := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "app", Name: "dest-tls",
+				Annotations: map[string]string{replicatedFromVersionAnno: "42"},
+			},
+		}
+		cordoned := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		cs := fake.NewSimpleClientset(dest, cordoned)
+		patches := 0
+		cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		a := newCertDriftAuditor(cs, cdaDyn(), now)
+		a.forceReplicationResync(ctx, resyncRef, resyncKey)
+		a.directSyncReplicatedSecret(ctx, resyncRef, resyncKey, &corev1.Secret{
+			Data: map[string][]byte{"tls.crt": []byte("NEW")},
+		})
+		if patches != 0 {
+			t.Fatalf("expected 0 patches under active maintenance mutex, got %d", patches)
+		}
+	})
+
+	t.Run("dry-run suppresses resync and refunds budget", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		dest := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "app", Name: "dest-tls",
+				Annotations: map[string]string{
+					replicatedFromVersionAnno: "42",
+					kube.AnnoSelfHeal:         "audit",
+				},
+			},
+		}
+		cs := fake.NewSimpleClientset(dest)
+		patches := 0
+		cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		dyn := cdaDyn()
+		a := newCertDriftAuditor(cs, dyn, now)
+		ref := resyncRef
+		ref.obj = dest
+		a.forceReplicationResync(ctx, ref, resyncKey)
+		if patches != 0 {
+			t.Fatalf("expected 0 patches under self-heal=audit, got %d", patches)
+		}
+		if _, stamped := a.resyncHeals.Last(replStreakKey(resyncKey)); stamped {
+			t.Fatal("dry-run must not stamp resyncHeals")
+		}
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after", now); !proceed {
+			t.Fatal("expected budget grant to be refunded after dry-run suppression")
+		}
+	})
+
+	t.Run("FluxPatchGate defers Flux-owned secret after loop threshold and refunds budget", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		heal.ConfigureFluxConflictLoop(2, 30*time.Minute)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureFluxConflictLoop(0, 0)
+		})
+		dest := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "app", Name: "dest-tls",
+				ManagedFields: []metav1.ManagedFieldsEntry{
+					{Manager: "kustomize-controller", Operation: "Update"},
+				},
+			},
+		}
+		// Prime FluxPatchGate so next call trips the loop limit (max=2).
+		if !heal.FluxPatchGate("secret", dest, "replicated-secret-audit:app/dest-tls", now.Add(-time.Minute)) {
+			t.Fatal("priming FluxPatchGate failed")
+		}
+		cs := fake.NewSimpleClientset(dest)
+		patches := 0
+		cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches++
+			return false, nil, nil
+		})
+		dyn := cdaDyn()
+		a := newCertDriftAuditor(cs, dyn, now)
+		ref := resyncRef
+		ref.obj = dest
+		a.directSyncReplicatedSecret(ctx, ref, resyncKey, &corev1.Secret{
+			Data: map[string][]byte{"tls.crt": []byte("NEW")},
+		})
+		if patches != 0 {
+			t.Fatalf("expected 0 patches after FluxPatchGate tripped, got %d", patches)
+		}
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-flux", now); !proceed {
+			t.Fatal("expected budget grant to be refunded after FluxPatchGate deferral")
+		}
+	})
 }

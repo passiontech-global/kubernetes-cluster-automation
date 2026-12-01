@@ -3,6 +3,7 @@ package probefw
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -14,6 +15,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
@@ -141,4 +143,61 @@ func TestExtendedSnapshotCensusesAndServicesByNS(t *testing.T) {
 	if got := counts["ingresses"].Load(); got != 2 {
 		t.Fatalf("ingresses LIST count after InvalidateSweep = %d, want 2", got)
 	}
+}
+
+func TestResetConfigMapsAndSecretsUnlockBeforeReset(t *testing.T) {
+	// Hold m.mu directly on one ConfigMap memo and one Secret memo to simulate
+	// an in-flight slow apiserver GET, then verify resetConfigMaps/resetSecrets
+	// release s.muConfigMaps/s.muSecrets before calling m.reset() so readers
+	// for other keys proceed without blocking.
+	cs := fake.NewSimpleClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cm-fast"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sec-fast"}},
+	)
+
+	d := &Deps{CS: cs}
+	ctx := WithSweepSnapshot(t.Context(), d)
+	s := ctx.Value(sweepCtxKey{}).(*sweepSnapshot)
+
+	slowCM := s.configMapMemo(types.NamespacedName{Namespace: "ns", Name: "cm-slow"})
+	slowSec := s.secretMemo(types.NamespacedName{Namespace: "ns", Name: "sec-slow"})
+	slowCM.mu.Lock()
+	slowSec.mu.Lock()
+
+	cmResetDone := make(chan struct{})
+	secResetDone := make(chan struct{})
+	go func() {
+		s.resetConfigMaps()
+		close(cmResetDone)
+	}()
+	go func() {
+		s.resetSecrets()
+		close(secResetDone)
+	}()
+	// Give the reset goroutines a moment to snapshot and block on slowCM/slowSec m.mu.
+	time.Sleep(20 * time.Millisecond)
+
+	fastDone := make(chan struct{})
+	go func() {
+		if _, err := d.GetConfigMap(ctx, "ns", "cm-fast"); err != nil {
+			t.Errorf("GetConfigMap fast: %v", err)
+		}
+		if _, err := d.GetSecret(ctx, "ns", "sec-fast"); err != nil {
+			t.Errorf("GetSecret fast: %v", err)
+		}
+		close(fastDone)
+	}()
+
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		slowCM.mu.Unlock()
+		slowSec.mu.Unlock()
+		t.Fatal("GetConfigMap/GetSecret for unrelated key blocked while resetConfigMaps/resetSecrets waited on slow memo")
+	}
+
+	slowCM.mu.Unlock()
+	slowSec.mu.Unlock()
+	<-cmResetDone
+	<-secResetDone
 }

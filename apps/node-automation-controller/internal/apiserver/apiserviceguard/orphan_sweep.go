@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -122,15 +123,26 @@ func (o *orphanSweep) sweepOrphans(ctx context.Context, snap *apiServiceSnapshot
 		// confirm and the delete — a same-named APIService recreated
 		// in between is not ours to reap.
 		uid := svc.GetUID()
-		if err := g.dyn.Resource(apiServiceGVR).
-			Delete(ctx, svc.GetName(), kube.UIDDeleteOptions(uid, "")); err != nil {
-			if apierrors.IsNotFound(err) {
-				// Raced with another reaper — resolved.
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     g.cs,
+			Obj:    svc,
+			Action: "delete-orphan-apiservice",
+			Now:    g.now.Now(),
+		}, func(ctx context.Context) error {
+			return g.dyn.Resource(apiServiceGVR).
+				Delete(ctx, svc.GetName(), kube.UIDDeleteOptions(uid, ""))
+		})
+		if err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				// Raced with another reaper or recreated with a new UID — resolved.
 				continue
 			}
 			log.Error(err, "orphan apiservice delete failed",
 				"apiservice", svc.GetName())
 			metrics.IncError(g.queue)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		deleted++

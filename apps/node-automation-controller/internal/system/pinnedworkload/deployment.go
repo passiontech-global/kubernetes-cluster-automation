@@ -23,6 +23,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -150,12 +151,22 @@ func (s DeploymentSpec) Reconcile(ctx context.Context) (ctrl.Result, error) {
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("render patch body for deployment %s: %w", ref, err)
 	}
-	log.Info("PATCH: "+s.Name+" drifted — restoring pinned spec",
-		"deployment", ref, "wantReplicas", wantReplicas)
-	if _, err := s.CS.AppsV1().Deployments(s.Namespace).Patch(ctx,
-		s.Name, types.StrategicMergePatchType,
-		patch, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     s.CS,
+		Obj:    d,
+		Action: "patch-pinned-deployment",
+	}, func(ctx context.Context) error {
+		_, perr := s.CS.AppsV1().Deployments(s.Namespace).Patch(ctx,
+			s.Name, types.StrategicMergePatchType,
+			patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("patch deployment %s: %w", ref, err)
+	}
+	if executed {
+		log.Info("PATCH: "+s.Name+" drifted — restoring pinned spec",
+			"deployment", ref, "wantReplicas", wantReplicas)
 	}
 	return res, nil
 }

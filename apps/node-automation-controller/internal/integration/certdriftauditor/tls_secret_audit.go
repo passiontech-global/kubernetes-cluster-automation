@@ -66,6 +66,7 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 					replicated = append(replicated, replicatedSecretRef{
 						namespace: s.Namespace, name: s.Name,
 						source: src, dest: s.Data["tls.crt"],
+						obj: &corev1.Secret{ObjectMeta: *s.ObjectMeta.DeepCopy()},
 					})
 				}
 				if targets := parseLiteralReplicateTo(s.Namespace, s.Annotations[replicateToAnno]); len(targets) > 0 {
@@ -259,24 +260,31 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	// document every restart-by-annotation module patches with
 	// (Strategy merge; containers merge by name, the template
 	// annotation triggers the rollout).
-	if _, err := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx, kube.LinkerdIdentityName,
-		types.StrategicMergePatchType, kube.RestartTemplatePatch(now),
-		metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            a.cs,
+		Obj:           deploy,
+		Action:        "rollout-linkerd-identity",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(ctx context.Context) error {
+		_, perr := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx, kube.LinkerdIdentityName,
+			types.StrategicMergePatchType, kube.RestartTemplatePatch(now),
+			metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		if apierrors.IsNotFound(err) {
-			// The Deployment vanished between the Get above and this
-			// Patch: no mutation landed, so the maintenance/budget
-			// grant from heal.Gate was bought for nothing. Hand it
-			// back exactly once and leave the fingerprint unlatched
-			// — the next sweep retries once the Deployment is back
-			// (wave3.2/issuer-404-refund).
-			heal.RefundGrant(now)
 			log.Info("skip issuer rollout: linkerd-identity vanished mid-patch — grant refunded",
 				"namespace", kube.LinkerdNS, "name", kube.LinkerdIdentityName)
 			return
 		}
 		metrics.IncError(a.queue)
 		log.Error(err, "linkerd-identity rollout stamp failed")
+		return
+	}
+	if !executed {
+		kube.ReleaseWorkloadKey(ctx, wKey)
 		return
 	}
 	// The rollout is delivered — latch the new fingerprint and the
@@ -291,10 +299,18 @@ func (a *certDriftAuditor) auditLinkerdIssuer(ctx context.Context, s *corev1.Sec
 	log.Info("ACTION: issuer cert rotated (serial changed) — stamped rollout annotation on linkerd-identity")
 	if err := heal.StampPersisted(ctx, deploy,
 		func(ctx context.Context, data []byte) error {
-			_, err := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx,
-				kube.LinkerdIdentityName, types.StrategicMergePatchType,
-				data, metav1.PatchOptions{})
-			return err
+			_, serr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     a.cs,
+				Obj:    deploy,
+				Action: "stamp-annotation",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				_, perr := a.cs.AppsV1().Deployments(kube.LinkerdNS).Patch(ctx,
+					kube.LinkerdIdentityName, types.StrategicMergePatchType,
+					data, metav1.PatchOptions{})
+				return perr
+			})
+			return serr
 		},
 		kube.AnnoLastLinkerdIssuerRollout, &a.linkerdIssuerHeals,
 		kube.LinkerdIdentityName, now); err != nil {

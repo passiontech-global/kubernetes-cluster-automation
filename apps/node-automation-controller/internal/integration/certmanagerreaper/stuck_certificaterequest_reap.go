@@ -22,6 +22,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -193,6 +194,7 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 	// The stuck CR carries its UID from the list that vetted it —
 	// the delete is preconditioned on that UID so a same-named CR
 	// recreated since the list is not reaped.
+	var crDeleted bool
 	deleted, _, _ := reap.Sweep(ctx, log, []*unstructured.Unstructured{stuck},
 		reap.Options[*unstructured.Unstructured]{
 			LogTarget: func(log logr.Logger, cr *unstructured.Unstructured) {
@@ -201,14 +203,30 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 					"cert", key, "certificaterequest", cr.GetName())
 			},
 			Delete: func(ctx context.Context, cr *unstructured.Unstructured) error {
-				return r.dyn.Resource(certificateRequestGVR).Namespace(ns).
-					Delete(ctx, cr.GetName(), kube.UIDDeleteOptions(cr.GetUID(), ""))
+				targetObj := metav1.Object(cr)
+				if heal.ObjectSelfHealMode(ctx, cert) != "" && heal.ObjectSelfHealMode(ctx, cr) == "" {
+					targetObj = cert
+				}
+				executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+					CS:     r.cs,
+					Obj:    targetObj,
+					Action: "delete-stuck-certificaterequest",
+					Now:    now,
+				}, func(ctx context.Context) error {
+					return r.dyn.Resource(certificateRequestGVR).Namespace(ns).
+						Delete(ctx, cr.GetName(), kube.UIDDeleteOptions(cr.GetUID(), ""))
+				})
+				if derr != nil {
+					return derr
+				}
+				crDeleted = executed
+				return nil
 			},
 			OnError: reap.DeleteErrorHandler("certificaterequest",
 				func(cr *unstructured.Unstructured) string { return cr.GetNamespace() + "/" + cr.GetName() },
 				func() { metrics.IncError(r.queue) }),
 		})
-	if deleted == 0 {
+	if deleted == 0 || !crDeleted {
 		return false
 	}
 	st.total++
@@ -260,8 +278,16 @@ func (r *certManagerReaper) patchResetsAnnotation(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	_, err = r.dyn.Resource(certificateGVR).Namespace(cert.GetNamespace()).
-		Patch(ctx, cert.GetName(), types.MergePatchType, patch, metav1.PatchOptions{})
+	_, err = heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     r.cs,
+		Obj:    cert,
+		Action: "stamp-acme-order-resets",
+		Now:    r.now.Now(),
+	}, func(ctx context.Context) error {
+		_, perr := r.dyn.Resource(certificateGVR).Namespace(cert.GetNamespace()).
+			Patch(ctx, cert.GetName(), types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
 	return err
 }
 

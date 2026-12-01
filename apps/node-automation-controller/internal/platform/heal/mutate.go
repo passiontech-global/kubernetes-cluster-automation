@@ -33,6 +33,12 @@ type MutationOpts struct {
 	// before executing the write.
 	FluxKind string
 	FluxKey  string
+	// TargetModule and TargetKey, when both are non-empty, refund one
+	// per-target circuit-breaker grant via RefundTarget at Now on
+	// dry-run suppression, FluxPatchGate deferral, or non-executed
+	// API responses (403/404/409/AlreadyExists).
+	TargetModule string
+	TargetKey    string
 }
 
 // PatchObject runs patchFn after checking dry-run/self-heal and optional
@@ -71,24 +77,29 @@ func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context
 		now = time.Now()
 	}
 	if CheckDryRunAt(ctx, opts.CS, opts.Obj, opts.Action, now) {
-		if opts.BudgetGranted {
-			budgetRefund(now)
-		}
+		refundMutationGrants(opts, now)
 		return false, nil
 	}
 	if opts.FluxKind != "" && !FluxPatchGate(opts.FluxKind, opts.Obj, opts.FluxKey, now) {
-		if opts.BudgetGranted {
-			budgetRefund(now)
-		}
+		refundMutationGrants(opts, now)
 		return false, nil
 	}
 	if err := fn(ctx); err != nil {
-		if opts.BudgetGranted && isNonExecutedAPIError(err) {
-			budgetRefund(now)
+		if isNonExecutedAPIError(err) {
+			refundMutationGrants(opts, now)
 		}
 		return false, err
 	}
 	return true, nil
+}
+
+func refundMutationGrants(opts MutationOpts, now time.Time) {
+	if opts.BudgetGranted {
+		budgetRefund(now)
+	}
+	if opts.TargetModule != "" && opts.TargetKey != "" {
+		RefundTarget(opts.TargetModule, opts.TargetKey, now)
+	}
 }
 
 func isNonExecutedAPIError(err error) bool {

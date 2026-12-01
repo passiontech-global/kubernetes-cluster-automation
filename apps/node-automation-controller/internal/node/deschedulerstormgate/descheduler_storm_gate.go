@@ -77,6 +77,7 @@ import (
 	"fmt"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,6 +91,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -314,15 +316,24 @@ func (r *deschedulerStormGate) Reconcile(ctx context.Context, _ reconcile.Reques
 // descheduler Deployment (kubectl annotate --overwrite equivalent) —
 // used on the steady-replicas path only; the scale path folds the
 // same annotation into its replicas patch above.
-func annotateStormDecision(ctx context.Context, cs kubernetes.Interface, value string) error {
+func annotateStormDecision(ctx context.Context, cs kubernetes.Interface,
+	deploy *appsv1.Deployment, value string, now time.Time) error {
 	payload, err := kube.MergePatchAnnos(map[string]any{
 		stormGateDecisionAnno: value,
 	})
 	if err != nil {
 		return fmt.Errorf("marshal %s patch: %w", stormGateDecisionAnno, err)
 	}
-	if _, err := cs.AppsV1().Deployments("kube-system").Patch(ctx,
-		"descheduler", types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	if _, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     cs,
+		Obj:    deploy,
+		Action: "annotate-descheduler-decision",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := cs.AppsV1().Deployments("kube-system").Patch(ctx,
+			"descheduler", types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	}); err != nil {
 		return fmt.Errorf("patch %s on deployment kube-system/descheduler: %w",
 			stormGateDecisionAnno, err)
 	}

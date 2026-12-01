@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -128,17 +129,27 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 			kept = append(kept, f)
 		}
 	}
+	now := c.now.Now()
 	log.Info("PATCH-FINALIZERS: stuck VolumeAttachment on a dead node — stripping attacher finalizers to free the volume",
 		"va", va.Name, "node", va.Spec.NodeName,
 		"pv", ptr.Deref(va.Spec.Source.PersistentVolumeName, "?"),
-		"terminatingFor", c.now.Now().Sub(va.DeletionTimestamp.Time).Truncate(time.Minute),
+		"terminatingFor", now.Sub(va.DeletionTimestamp.Time).Truncate(time.Minute),
 		"finalizers", va.Finalizers, "keeping", kept)
 	payload, err := kube.MergePatchFinalizers(va.ResourceVersion, kept)
 	if err != nil {
 		return err
 	}
-	if _, err := c.cs.StorageV1().VolumeAttachments().Patch(ctx, va.Name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     c.cs,
+		Obj:    va,
+		Action: "strip-va-finalizers",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, perr := c.cs.StorageV1().VolumeAttachments().Patch(ctx, va.Name,
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		switch {
 		case apierrors.IsNotFound(err):
 			// The VA was deleted under us — nothing left to strip.
@@ -156,6 +167,9 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 		log.Error(err, "stuck volumeattachment finalizer strip failed",
 			"va", va.Name, "node", va.Spec.NodeName)
 		return err
+	}
+	if !executed {
+		return nil
 	}
 	metrics.VolumeAttachmentFinalizersRemovedTotal.
 		WithLabelValues(va.Spec.NodeName).Inc()

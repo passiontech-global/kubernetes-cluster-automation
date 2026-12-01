@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -138,6 +139,12 @@ func TestObserveHealthCheck(t *testing.T) {
 	// the exact float.
 	if got := stalenessValue(t, check, "kuberhealthy"); got < 913.5 || got > 914.5 {
 		t.Fatalf("seconds_since_success = %v, want ~913.5", got)
+	}
+
+	pinnedNow := time.Now().Add(-120 * time.Second)
+	ObserveHealthCheckAt(check, true, 0, pinnedNow)
+	if got := stalenessValue(t, check, "kuberhealthy"); got < 119.5 || got > 125.0 {
+		t.Fatalf("seconds_since_success with pinned now = %v, want ~120", got)
 	}
 }
 

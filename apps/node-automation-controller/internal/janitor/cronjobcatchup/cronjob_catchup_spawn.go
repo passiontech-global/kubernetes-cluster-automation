@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -76,10 +77,22 @@ func (c *cronJobCatchup) spawn(ctx context.Context, log logr.Logger, cj *batchv1
 	job := kube.ManualJobFromCronJob(liveCJ, suffix, map[string]string{
 		catchupLabel: liveCJ.Name,
 	})
-	if _, err := c.cs.BatchV1().Jobs(liveCJ.Namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+	executed, err := heal.CreateObject(ctx, heal.MutationOpts{
+		CS:     c.cs,
+		Obj:    liveCJ,
+		Action: "spawn-catchup-job",
+		Now:    now,
+	}, func(ctx context.Context) error {
+		_, cerr := c.cs.BatchV1().Jobs(liveCJ.Namespace).Create(ctx, job, metav1.CreateOptions{})
+		return cerr
+	})
+	if err != nil {
 		metrics.IncError(c.queue)
 		log.Error(err, "create catch-up job failed",
 			"cronjob", liveCJ.Namespace+"/"+liveCJ.Name, "job", job.Name)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	if c.lastCatchup == nil {

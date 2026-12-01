@@ -267,20 +267,12 @@ func (u *helmReleaseUnlocker) unwedgeDue(ctx context.Context,
 			continue
 		}
 		prevStamp, hadPrevStamp := u.stall.unwedged.Last(key)
-		acted, err := u.unwedgeAct(ctx, gvr, hr, dep, plan, jobCache)
+		acted, err := u.unwedgeAct(ctx, gvr, hr, dep, plan, jobCache, now)
 		newStamp, hasNewStamp := u.stall.unwedged.Last(key)
 		rsScaled := hasNewStamp && (!hadPrevStamp || !newStamp.Equal(prevStamp))
 		if err == nil || rsScaled {
 			att.count++
 			att.last = now
-		}
-		if err == nil && !acted {
-			// The Gate grant above bought no heal — hand it
-			// back (same contract as heal.EvictPodV's
-			// PDB-429 refund). Errors keep the grant — an
-			// attempted actuation that failed mid-patch is
-			// the documented "spent a cheap token" case.
-			heal.RefundGrant(now)
 		}
 		switch {
 		case err != nil:
@@ -333,13 +325,13 @@ func (u *helmReleaseUnlocker) unwedgeAnalyze(ctx context.Context,
 
 // unwedgeAct is the MUTATING half: scale the old ReplicaSet down by
 // the minimum that provably frees a node, reap the failed hook Jobs,
-// stamp the HR retry token. Runs only after heal.Gate granted — the
-// caller owns cooldown/attempt accounting. acted=false + err=nil is
-// unreachable today (a verified plan always actuates) but keeps the
-// RefundGrant pairing honest if a future early-exit lands here.
+// stamp the HR retry token. Runs only after heal.Gate granted at gateNow
+// — the caller owns cooldown/attempt accounting, while unwedgeAct refunds
+// the grant via BudgetGranted:true on the RS PatchObject (or on the
+// pre-patch marshal error) whenever the RS scale-down does not execute.
 func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	gvr schema.GroupVersionResource, hr *unstructured.Unstructured,
-	dep *appsv1.Deployment, plan *stallPlan, jobCache *hookJobCache) (bool, error) {
+	dep *appsv1.Deployment, plan *stallPlan, jobCache *hookJobCache, gateNow time.Time) (bool, error) {
 	log := logf.FromContext(ctx)
 	key := hr.GetNamespace() + "/" + hr.GetName()
 
@@ -361,14 +353,15 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 		"spec":     map[string]any{"replicas": desired},
 	})
 	if err != nil {
+		heal.RefundGrant(gateNow)
 		return false, err
 	}
-	actNow := u.now.Now()
 	rsExecuted, err := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:     u.cs,
-		Obj:    dep,
-		Action: "scale-down-stalled-rs",
-		Now:    actNow,
+		CS:            u.cs,
+		Obj:           dep,
+		Action:        "scale-down-stalled-rs",
+		Now:           gateNow,
+		BudgetGranted: true,
 	}, func(ctx context.Context) error {
 		_, perr := u.cs.AppsV1().ReplicaSets(dep.Namespace).Patch(ctx, plan.target.Name,
 			types.MergePatchType, patch, metav1.PatchOptions{})
@@ -384,7 +377,7 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	// Stamp the cooldown as soon as the RS scale-down lands so a failure
 	// on the subsequent HR annotation patch cannot re-scale another replica
 	// without cooldown/attempt accounting.
-	u.stall.unwedged.Stamp(key, actNow)
+	u.stall.unwedged.Stamp(key, gateNow)
 	// helm-stall-unwedge: the failed upgrade usually left a Failed helm-hook Job
 	// behind in the release namespace — helm refuses to re-run a
 	// hook while its Job object still exists, so the retry would
@@ -398,7 +391,7 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 	// forceAt runs the upgrade even with no drift. Without the
 	// reset token a stalled HR would consume the freed scheduling
 	// window and stay parked.
-	token := actNow.UTC().Format(time.RFC3339)
+	token := gateNow.UTC().Format(time.RFC3339)
 	patch, err = kube.MergePatchAnnos(map[string]any{
 		fluxReconcileAnno:        token,
 		fluxResetAnno:            token,
@@ -412,7 +405,7 @@ func (u *helmReleaseUnlocker) unwedgeAct(ctx context.Context,
 		CS:     u.cs,
 		Obj:    hr,
 		Action: "annotate-helmrelease-unwedge",
-		Now:    actNow,
+		Now:    gateNow,
 	}, func(ctx context.Context) error {
 		_, perr := u.dyn.Resource(gvr).Namespace(hr.GetNamespace()).Patch(ctx, hr.GetName(),
 			types.MergePatchType, patch, metav1.PatchOptions{})

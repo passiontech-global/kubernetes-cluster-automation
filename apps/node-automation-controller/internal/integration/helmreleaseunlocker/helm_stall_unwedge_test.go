@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -14,12 +15,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
 	kfake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -694,3 +699,82 @@ func TestHRStalledRollout(t *testing.T) {
 
 // Package-wide test context shared by this package's _test files.
 var ctx = context.Background()
+
+func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("409 Conflict on ReplicaSet patch refunds budget grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		hr, objs := stallFixture()
+		dyn := newDynFake(hr)
+		cs := kfake.NewSimpleClientset(objs...)
+		cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "connect-old", nil)
+		})
+		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		u.now = shared.NewClock(func() time.Time { return now })
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-conflict", now)
+		if unver || !proceed {
+			t.Fatalf("expected budget grant to be refunded on RS 409 conflict: proceed=%v unver=%v", proceed, unver)
+		}
+	})
+
+	t.Run("dry-run suppression on Deployment refunds budget grant exactly once (no double refund)", func(t *testing.T) {
+		heal.ConfigureBudget(2, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		hr, objs := stallFixture()
+		for _, o := range objs {
+			if d, ok := o.(*appsv1.Deployment); ok {
+				d.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
+			}
+		}
+		dyn := newDynFake(hr)
+		cs := kfake.NewSimpleClientset(objs...)
+		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		u.now = shared.NewClock(func() time.Time { return now })
+
+		// Pre-consume 1 of 2 grants so only 1 grant remains for unwedge.
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "pre", now); !proceed {
+			t.Fatal("failed to consume pre-grant")
+		}
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Exactly 1 grant should remain (unwedge consumed 1 and refunded 1).
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "probe-1", now); !proceed {
+			t.Fatal("expected 1 remaining grant after single refund")
+		}
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "probe-2", now); proceed {
+			t.Fatal("expected budget exhausted after consuming the 1 remaining grant (double refund occurred!)")
+		}
+	})
+
+	t.Run("409 Conflict on HR patch after RS scaled keeps budget grant spent", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		hr, objs := stallFixture()
+		dyn := newDynFake(hr)
+		dyn.PrependReactor("patch", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, "connect", nil)
+		})
+		cs := kfake.NewSimpleClientset(objs...)
+		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		u.now = shared.NewClock(func() time.Time { return now })
+
+		if err := u.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-hr-conflict", now); proceed {
+			t.Fatal("expected budget grant to stay spent after RS was already scaled down")
+		}
+	})
+}

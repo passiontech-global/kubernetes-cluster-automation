@@ -894,3 +894,25 @@ func TestAPIServiceGuardSnapshotAndEventsUseWatchCacheRV0(t *testing.T) {
 		t.Fatalf("backingPodTargets Pods ListOptions = %+v, want strong read ResourceVersion=\"\"", got)
 	}
 }
+
+func TestOrphanSweepConflictIsBenignSkip(t *testing.T) {
+	apiSvc := asgObj("v1beta1.dead.example.com", "gone-ns", "svc")
+	dyn := asgDynFake(apiSvc)
+	dyn.PrependReactor("delete", "apiservices", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apiregistration.k8s.io", Resource: "apiservices"}, "v1beta1.dead.example.com", errors.New("uid conflict"))
+	})
+	cs := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}})
+	g := &apiServiceGuard{
+		cs:    cs,
+		dyn:   dyn,
+		queue: "apiservice-guard",
+		now:   func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) },
+	}
+	before := testutil.QueueErrorCount(t, "apiservice-guard")
+	if err := g.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := testutil.QueueErrorCount(t, "apiservice-guard") - before; got != 0 {
+		t.Fatalf("conflict on orphan APIService delete incremented queue errors by %v, want 0", got)
+	}
+}

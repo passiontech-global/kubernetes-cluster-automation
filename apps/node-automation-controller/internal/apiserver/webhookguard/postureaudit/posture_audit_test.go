@@ -257,3 +257,57 @@ func TestPostureAuditCarriesForwardOnListError(t *testing.T) {
 		t.Fatalf("expected 3 series carried forward on transient list error, got %d", n)
 	}
 }
+
+func TestPostureAuditPrunesStaleWebhookKinds(t *testing.T) {
+	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	vwc := &admissionv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "v1"},
+		Webhooks: []admissionv1.ValidatingWebhook{{
+			Name: "keep.example.com",
+		}, {
+			Name: "stale.example.com",
+		}},
+	}
+	mwc := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "m1"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name: "mhook.example.com",
+		}},
+	}
+	cs := fake.NewSimpleClientset(vwc, mwc)
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 1: %v", err)
+	}
+	if len(s.webhookKinds) != 3 {
+		t.Fatalf("webhookKinds = %v, want 3 entries", s.webhookKinds)
+	}
+
+	// Remove stale.example.com and simulate transient MWC list failure:
+	// stale.example.com must be pruned while mhook.example.com is retained
+	// for carryKind because MWCErr != nil.
+	vwc.Webhooks = vwc.Webhooks[:1]
+	if _, err := cs.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, vwc, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cs.PrependReactor("list", "mutatingwebhookconfigurations", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("mwc list error")
+	})
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if _, ok := s.webhookKinds["stale.example.com"]; ok {
+		t.Fatal("stale.example.com was not pruned from webhookKinds")
+	}
+	if _, ok := s.webhookKinds["keep.example.com"]; !ok {
+		t.Fatal("keep.example.com missing from webhookKinds")
+	}
+	if _, ok := s.webhookKinds["mhook.example.com"]; !ok {
+		t.Fatal("mhook.example.com should be retained while MWCErr != nil")
+	}
+}

@@ -15,11 +15,13 @@ package calicocontrollerspatcher
 
 import (
 	"context"
+	"errors"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -58,12 +60,16 @@ var calicoNodePatch = []byte(`{"spec":{"template":{"spec":{"containers":[{"name"
 var onlyCalicoControllersDeployment = pinnedworkload.OnlyNamespacedName(
 	calicoControllersNamespace, calicoControllersName)
 
+// onlyCalicoNodeDaemonSet pins the DaemonSet watch to kube-system/calico-node.
+var onlyCalicoNodeDaemonSet = pinnedworkload.OnlyNamespacedName(
+	calicoControllersNamespace, calicoNodeName)
+
 type calicoControllersPatcher struct {
 	cs     kubernetes.Interface
 	reader kube.CachedObjectReader
 }
 
-// Setup reconciles kube-system/calico-kube-controllers.
+// Setup reconciles kube-system/calico-kube-controllers and kube-system/calico-node.
 // CALICO_CONTROLLERS_PATCHER_ENABLED=false (resolved by SetupModules into
 // Deps.Disabled) skips registration entirely.
 func Setup(d shared.Deps) error {
@@ -76,17 +82,19 @@ func Setup(d shared.Deps) error {
 		return ctrl.NewControllerManagedBy(d.Mgr).
 			Named(d.Name).
 			For(&appsv1.Deployment{}, builder.WithPredicates(onlyCalicoControllersDeployment)).
+			Watches(&appsv1.DaemonSet{}, &handler.EnqueueRequestForObject{},
+				builder.WithPredicates(onlyCalicoNodeDaemonSet)).
 			Complete(shared.CountReconcile(d.Name, r.Reconcile))
 	})
 }
 
 // Reconcile delegates to the shared pinned-Deployment skeleton for
 // calico-kube-controllers (replicas left zero so .spec.replicas is never
-// pinned) and then reconciles kube-system/calico-node DaemonSet to keep
+// pinned) and independently reconciles kube-system/calico-node DaemonSet to keep
 // IP_AUTODETECTION_METHOD=kubernetes-internal-ip pinned against k0s stack
 // applier reverts. Both skip cleanly on NotFound (Cilium clusters).
 func (r *calicoControllersPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.Result, error) {
-	res, err := pinnedworkload.DeploymentSpec{
+	depRes, depErr := pinnedworkload.DeploymentSpec{
 		CS:         r.cs,
 		Reader:     r.reader,
 		Namespace:  calicoControllersNamespace,
@@ -96,11 +104,9 @@ func (r *calicoControllersPatcher) Reconcile(ctx context.Context, _ reconcile.Re
 		Drifted:    calicoControllersNeedsPatch,
 		PatchBody:  calicoControllersPatchBody,
 	}.Reconcile(ctx)
-	if err != nil {
-		return res, err
-	}
-	if _, dsErr := (pinnedworkload.DaemonSetSpec{
+	dsRes, dsErr := pinnedworkload.DaemonSetSpec{
 		CS:         r.cs,
+		Reader:     r.reader,
 		Namespace:  calicoControllersNamespace,
 		Name:       calicoNodeName,
 		Container:  calicoNodeContainer,
@@ -109,10 +115,21 @@ func (r *calicoControllersPatcher) Reconcile(ctx context.Context, _ reconcile.Re
 		Settled:    kube.DaemonSetSettled,
 		Drifted:    calicoNodeNeedsPatch,
 		Patch:      calicoNodePatch,
-	}).Reconcile(ctx); dsErr != nil {
-		return ctrl.Result{}, dsErr
+	}.Reconcile(ctx)
+	return mergeReconcileResults(depRes, dsRes), errors.Join(depErr, dsErr)
+}
+
+func mergeReconcileResults(a, b ctrl.Result) ctrl.Result {
+	var out ctrl.Result
+	switch {
+	case a.RequeueAfter > 0 && b.RequeueAfter > 0:
+		out.RequeueAfter = min(a.RequeueAfter, b.RequeueAfter)
+	case a.RequeueAfter > 0:
+		out.RequeueAfter = a.RequeueAfter
+	case b.RequeueAfter > 0:
+		out.RequeueAfter = b.RequeueAfter
 	}
-	return res, nil
+	return out
 }
 
 // calicoNodeNeedsPatch reports whether kube-system/calico-node lacks
