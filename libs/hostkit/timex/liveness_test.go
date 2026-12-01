@@ -152,3 +152,22 @@ func TestLivenessConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLivenessCheckZeroAllocHealthy(t *testing.T) {
+	var now atomic.Int64
+	l := NewLivenessWithClock(func() time.Duration {
+		return time.Duration(now.Load())
+	})
+	for range 8 {
+		b := l.Register("loop", time.Minute)
+		b.Beat()
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := l.Check(); err != nil {
+			t.Fatalf("Check = %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Check() healthy allocs = %v, want 0", allocs)
+	}
+}

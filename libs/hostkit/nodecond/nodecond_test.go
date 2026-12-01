@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 81 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
-// ReadonlyFilesystem + the LocalRemediationInProgress coordination
-// condition) = 87. The constant must be enumerated here or it silently
-// escapes every coverage assertion below.
+// 85 latch-backed + 7 non-heartbeat-owned (4 kubelet/permanent +
+// ReadonlyFilesystem + LocalRemediationInProgress +
+// SpotTerminationPending) = 92. The constant must be enumerated here
+// or it silently escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (81).
+	// Latch-backed (85).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -55,15 +55,21 @@ var allConditionNames = []string{
 	SystemSliceOOMPressure,
 	RDMAFabricDegraded,
 	GPUFabricDegraded,
+	StorageFabricDegraded,
+	RAIDArrayDegraded,
+	CgroupFrozenWedge,
+	PodCgroupPidsPressure,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
 	KernelDeadlock, ReadonlyFilesystem, InodePressure,
 	HostNetworkProblems, ClusterNetworkProblems,
 	HostNetworkProblem, ClusterNetworkProblem,
-	// L1 coordination condition: stamped from a node annotation, never
-	// heartbeat-swept by the agent's own latch producer.
+	// L1 coordination conditions: stamped from a node annotation or
+	// on-demand IMDS probe, never heartbeat-swept by the agent's
+	// latch producer.
 	CondLocalRemediation,
+	SpotTerminationPending,
 }
 
 // notHeartbeatManaged is the complement inside allConditionNames —
@@ -74,7 +80,8 @@ var notHeartbeatManaged = []string{
 	KernelDeadlock, // permanent latch, never reconciles False
 	ClusterNetworkProblems,
 	HostNetworkProblem, ClusterNetworkProblem,
-	CondLocalRemediation, // L1 annotation, not an agent latch
+	CondLocalRemediation,   // L1 annotation, not an agent latch
+	SpotTerminationPending, // spot-IMDS watcher writes/clears on demand
 }
 
 // foreignStormGateNames are StormGateNames members with no constant
@@ -94,8 +101,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 87 {
-		t.Fatalf("allConditionNames = %d entries, want 87 (81 latch-backed + 6 non-heartbeat-owned)",
+	if len(allConditionNames) != 92 {
+		t.Fatalf("allConditionNames = %d entries, want 92 (85 latch-backed + 7 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -125,6 +132,7 @@ type conditionClass struct {
 	networkMountHung bool // NetworkMountHungPreCordonNames — the 5m network/FUSE mount hang fuse
 	nodeOverloaded   bool // NodeOverloadedPreCordonNames — the 15m sustained load fuse
 	thinPool         bool // ThinPoolPreCordonNames — the 5m thin-pool/ZFS storage pressure fuse
+	storageFabric    bool // StorageFabricPreCordonNames — the 5m iSCSI/NVMe-oF storage fabric fuse
 }
 
 // conditionClasses is the exhaustive {Partition, StormGate,
@@ -253,6 +261,14 @@ var conditionClasses = map[string]conditionClass{
 	SystemSliceOOMPressure:      {stormGate: true},
 	RDMAFabricDegraded:          {stormGate: true},
 	GPUFabricDegraded:           {stormGate: true},
+	// Wave-13A self-healing classifications: StorageFabricDegraded rides
+	// its own 5m StorageFabricPreCordonNames fuse + storm gate;
+	// RAIDArrayDegraded, CgroupFrozenWedge, and PodCgroupPidsPressure
+	// gate descheduler storms only (no precordon).
+	StorageFabricDegraded: {stormGate: true, storageFabric: true},
+	RAIDArrayDegraded:     {stormGate: true},
+	CgroupFrozenWedge:     {stormGate: true},
+	PodCgroupPidsPressure: {stormGate: true},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -290,6 +306,7 @@ func TestAllConditionsExplicitlyClassified(t *testing.T) {
 		{"NetworkMountHungPreCordonNames", NetworkMountHungPreCordonNames, func(c conditionClass) bool { return c.networkMountHung }},
 		{"NodeOverloadedPreCordonNames", NodeOverloadedPreCordonNames, func(c conditionClass) bool { return c.nodeOverloaded }},
 		{"ThinPoolPreCordonNames", ThinPoolPreCordonNames, func(c conditionClass) bool { return c.thinPool }},
+		{"StorageFabricPreCordonNames", StorageFabricPreCordonNames, func(c conditionClass) bool { return c.storageFabric }},
 	}
 	for _, l := range lists {
 		inList := make(map[string]bool, len(l.list))
@@ -315,6 +332,7 @@ func TestListsHaveNoDuplicateEntries(t *testing.T) {
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
 		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
+		"StorageFabricPreCordonNames":    StorageFabricPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -346,6 +364,7 @@ func TestListEntriesAreDeclaredConstantsOrPinnedForeign(t *testing.T) {
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
 		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
+		"StorageFabricPreCordonNames":    StorageFabricPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -378,7 +397,7 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 	if !swept[InodePressure] {
 		t.Error("HeartbeatSweptNames must contain InodePressure (agent inode latch, inode-pressure)")
 	}
-	// Every remaining constant — exactly the 81 latch-backed — in.
+	// Every remaining constant — exactly the 85 latch-backed — in.
 	latchBacked := 0
 	for _, name := range allConditionNames {
 		if name == ReadonlyFilesystem {
@@ -399,8 +418,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 81 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 81", latchBacked)
+	if latchBacked != 85 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 85", latchBacked)
 	}
 }
 
@@ -415,6 +434,7 @@ func TestHangAndClockSkewListsDisjoint(t *testing.T) {
 		{"NetworkMountHungPreCordonNames", NetworkMountHungPreCordonNames},
 		{"NodeOverloadedPreCordonNames", NodeOverloadedPreCordonNames},
 		{"ThinPoolPreCordonNames", ThinPoolPreCordonNames},
+		{"StorageFabricPreCordonNames", StorageFabricPreCordonNames},
 	}
 	owner := make(map[string]string)
 	for _, l := range lists {
@@ -453,6 +473,7 @@ func TestLegacyControllerSpellingsAbsent(t *testing.T) {
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
 		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
+		"StorageFabricPreCordonNames":    StorageFabricPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -485,7 +506,7 @@ func TestAllPreCordonConditionsInStormGate(t *testing.T) {
 	for _, name := range StormGateNames {
 		gate[name] = true
 	}
-	for _, list := range [][]string{HangPreCordonNames, ClockSkewPreCordonNames, DiskPreFailPreCordonNames, NetworkMountHungPreCordonNames, NodeOverloadedPreCordonNames, ThinPoolPreCordonNames} {
+	for _, list := range [][]string{HangPreCordonNames, ClockSkewPreCordonNames, DiskPreFailPreCordonNames, NetworkMountHungPreCordonNames, NodeOverloadedPreCordonNames, ThinPoolPreCordonNames, StorageFabricPreCordonNames} {
 		for _, name := range list {
 			if !gate[name] {
 				t.Errorf("StormGateNames must contain pre-cordon condition %q", name)
@@ -648,5 +669,20 @@ func TestKuredRebootInProgressAnno(t *testing.T) {
 	got, ok := ParseAnnoTime("2026-11-14T20:04:04Z")
 	if !ok || !got.Equal(want) {
 		t.Fatalf("ParseAnnoTime(kured stamp) = (%v, %v), want (%v, true)", got, ok, want)
+	}
+}
+
+func TestSpotTerminationPendingAndWave13AContract(t *testing.T) {
+	if SpotTerminationPending != "SpotTerminationPending" {
+		t.Fatalf("SpotTerminationPending = %q, want SpotTerminationPending", SpotTerminationPending)
+	}
+	if AgentHeartbeatManaged(SpotTerminationPending) {
+		t.Fatal("SpotTerminationPending must NOT be in HeartbeatSweptNames")
+	}
+	if !reflect.DeepEqual(StorageFabricPreCordonNames, []string{StorageFabricDegraded}) {
+		t.Fatalf("StorageFabricPreCordonNames = %v, want [%s]", StorageFabricPreCordonNames, StorageFabricDegraded)
+	}
+	if len(HeartbeatSweptNames) != 86 {
+		t.Fatalf("len(HeartbeatSweptNames) = %d, want 86", len(HeartbeatSweptNames))
 	}
 }

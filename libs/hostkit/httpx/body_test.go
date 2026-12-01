@@ -1,9 +1,12 @@
 package httpx
 
 import (
+	"bufio"
 	"bytes"
+	json "encoding/json/v2"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -115,5 +118,109 @@ func TestReadAllBounded(t *testing.T) {
 	wantErr := errors.New("read fail")
 	if _, err := ReadAllBounded(&errAfterReader{payload: []byte("ab"), err: wantErr}, 10); !errors.Is(err, wantErr) {
 		t.Fatalf("errAfterReader = %v, want %v", err, wantErr)
+	}
+}
+
+func TestNewBoundedReaderAndLimitReader(t *testing.T) {
+	// Nil-safe.
+	var nilBR *BoundedReader
+	if nilBR.Truncated() || nilBR.N() != 0 || nilBR.Err() != nil {
+		t.Fatal("nil BoundedReader accessors returned non-zero")
+	}
+	if n, err := NewBoundedReader(nil, 10).Read(make([]byte, 4)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("nil reader Read = (%d, %v), want (0, EOF)", n, err)
+	}
+
+	// Zero-length buffer Read is a no-op.
+	br := NewBoundedReader(strings.NewReader("abc"), 2)
+	if n, err := br.Read(nil); n != 0 || err != nil {
+		t.Fatalf("zero-len Read = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Exact fit with NewBoundedReader: not truncated, no error.
+	brExact := NewBoundedReader(strings.NewReader("hello"), 5)
+	got, err := io.ReadAll(brExact)
+	if err != nil || string(got) != "hello" || brExact.Truncated() || brExact.N() != 5 || brExact.Err() != nil {
+		t.Fatalf("exact NewBoundedReader = (%q, %v, trunc=%v, n=%d)", got, err, brExact.Truncated(), brExact.N())
+	}
+
+	// 1 byte over cap with NewBoundedReader: returns ErrBodyTooLarge and delivers only maxBytes.
+	brOver := NewBoundedReader(strings.NewReader("hello!"), 5)
+	got, err = io.ReadAll(brOver)
+	if !errors.Is(err, ErrBodyTooLarge) || string(got) != "hello" || !brOver.Truncated() || brOver.N() != 5 || !errors.Is(brOver.Err(), ErrBodyTooLarge) {
+		t.Fatalf("over NewBoundedReader = (%q, %v, trunc=%v, n=%d)", got, err, brOver.Truncated(), brOver.N())
+	}
+	// Idempotent subsequent Read after overflow.
+	if n, err := brOver.Read(make([]byte, 4)); n != 0 || !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("post-overflow Read = (%d, %v), want (0, ErrBodyTooLarge)", n, err)
+	}
+
+	// LimitReader soft-truncates with io.EOF and sets Truncated().
+	lrOver := LimitReader(strings.NewReader("hello!"), 5)
+	got, err = io.ReadAll(lrOver)
+	if err != nil || string(got) != "hello" || !lrOver.Truncated() || lrOver.N() != 5 || !errors.Is(lrOver.Err(), ErrBodyTooLarge) {
+		t.Fatalf("over LimitReader = (%q, %v, trunc=%v, n=%d)", got, err, lrOver.Truncated(), lrOver.N())
+	}
+
+	// Zero and negative caps.
+	if got, err := io.ReadAll(NewBoundedReader(strings.NewReader("x"), -1)); !errors.Is(err, ErrBodyTooLarge) || len(got) != 0 {
+		t.Fatalf("negative cap non-empty = (%q, %v)", got, err)
+	}
+	lrZeroEmpty := LimitReader(strings.NewReader(""), 0)
+	if got, err := io.ReadAll(lrZeroEmpty); err != nil || len(got) != 0 || lrZeroEmpty.Truncated() {
+		t.Fatalf("zero cap empty = (%q, %v, trunc=%v)", got, err, lrZeroEmpty.Truncated())
+	}
+
+	// math.MaxInt64 cap does not overflow.
+	brMax := NewBoundedReader(strings.NewReader("ok"), math.MaxInt64)
+	if got, err := io.ReadAll(brMax); err != nil || string(got) != "ok" || brMax.Truncated() {
+		t.Fatalf("MaxInt64 cap = (%q, %v, trunc=%v)", got, err, brMax.Truncated())
+	}
+
+	// json.UnmarshalRead integration (exact fit vs oversized).
+	type payload struct {
+		OK bool `json:"ok"`
+	}
+	var p1 payload
+	brJSON := NewBoundedReader(strings.NewReader(`{"ok":true}`), 11)
+	if err := json.UnmarshalRead(brJSON, &p1); err != nil || !p1.OK || brJSON.Truncated() {
+		t.Fatalf("UnmarshalRead exact = (%+v, %v, trunc=%v)", p1, err, brJSON.Truncated())
+	}
+	var p2 payload
+	brJSONOver := NewBoundedReader(strings.NewReader(`{"ok":true}`+strings.Repeat(" ", 32)), 16)
+	if err := json.UnmarshalRead(brJSONOver, &p2); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("UnmarshalRead over err = %v, want ErrBodyTooLarge", err)
+	}
+
+	// bufio.Scanner integration (exact line boundary then overflow).
+	sc := bufio.NewScanner(NewBoundedReader(strings.NewReader("line1\nline2\n"), 6))
+	var lines []string
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if !errors.Is(sc.Err(), ErrBodyTooLarge) || len(lines) != 1 || lines[0] != "line1" {
+		t.Fatalf("Scanner over = (lines=%v, err=%v)", lines, sc.Err())
+	}
+}
+
+func TestDrainOnClose(t *testing.T) {
+	if DrainOnClose(nil, 1024) != nil {
+		t.Fatal("DrainOnClose(nil) != nil")
+	}
+	inner := &trackingReadCloser{r: strings.NewReader("0123456789abcdef")}
+	rc := DrainOnClose(inner, 6)
+	buf := make([]byte, 2)
+	if n, err := rc.Read(buf); err != nil || n != 2 {
+		t.Fatalf("Read = (%d, %v)", n, err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	// Second Close is idempotent.
+	if err := rc.Close(); err != nil {
+		t.Fatalf("second Close = %v", err)
+	}
+	if !inner.closed || inner.read != 8 {
+		t.Fatalf("inner closed=%v read=%d, want true and 8", inner.closed, inner.read)
 	}
 }

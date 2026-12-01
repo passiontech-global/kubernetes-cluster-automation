@@ -98,7 +98,7 @@ type Liveness struct {
 	// Beat and Check (must be monotonically non-decreasing).
 	Now func() time.Duration
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	loops  []*Beat
 	epoch  time.Time
 	exempt atomic.Bool
@@ -224,9 +224,9 @@ func (l *Liveness) Beats() []*Beat {
 	if l == nil || l.exempt.Load() {
 		return nil
 	}
-	l.mu.Lock()
+	l.mu.RLock()
 	out := slices.Clone(l.loops)
-	l.mu.Unlock()
+	l.mu.RUnlock()
 	return out
 }
 
@@ -237,11 +237,10 @@ func (l *Liveness) Check() error {
 	if l == nil || l.exempt.Load() {
 		return nil
 	}
-	l.mu.Lock()
-	loops := slices.Clone(l.loops)
-	l.mu.Unlock()
 	now := l.monoNow()
-	for _, b := range loops {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for _, b := range l.loops {
 		last := time.Duration(b.lastBeat.Load())
 		var threshold time.Duration
 		if last == 0 {

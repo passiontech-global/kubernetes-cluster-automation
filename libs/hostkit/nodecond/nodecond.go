@@ -19,13 +19,6 @@
 //	ControlPlaneFrozen → ControlPlaneCertReloadStale
 package nodecond
 
-import (
-	"slices"
-	"strconv"
-	"strings"
-	"time"
-)
-
 // Latch-backed NodeConditions — each maps 1:1 to a state-<name>
 // latch the node-host-agent writes (internal/latchdefs) and the
 // nodereporter reflects onto Node.Status.Conditions with a fresh
@@ -151,6 +144,12 @@ const (
 	SystemSliceOOMPressure      = "SystemSliceOOMPressure"      // cgroup v2 system.slice kubelet/containerd/k0sworker oom_kill delta or sustained high pressure (system-slice-oom-pressure latch)
 	RDMAFabricDegraded          = "RDMAFabricDegraded"          // InfiniBand/RDMA HCA port link or error degradation sustained >=5m (rdma-fabric-degraded latch)
 	GPUFabricDegraded           = "GPUFabricDegraded"           // nvidia-fabricmanager unhealthy or GPU thermal throttling (gpu-fabric-degraded latch)
+
+	// Wave-13A self-healing additions.
+	StorageFabricDegraded = "StorageFabricDegraded" // iSCSI/NVMe-oF session failed or wedged >=5m (storage-fabric-degraded latch)
+	RAIDArrayDegraded     = "RAIDArrayDegraded"     // /proc/mdstat degraded or failed RAID member (raid-array-degraded latch)
+	CgroupFrozenWedge     = "CgroupFrozenWedge"     // Running non-Terminating pod cgroup.freeze==1 >=2 cycles (cgroup-frozen-wedge latch)
+	PodCgroupPidsPressure = "PodCgroupPidsPressure" // pod cgroup pids.current >= 90% of pids.max (pod-cgroup-pids-pressure latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -181,6 +180,13 @@ const (
 // heartbeat has been frozen past its episode TTL.
 const CondLocalRemediation = "LocalRemediationInProgress"
 
+// SpotTerminationPending is the non-latch-backed NodeCondition written
+// and cleared on demand by the agent's spot-IMDS watcher through
+// nodes/status when a cloud spot/preemption interruption notice is
+// active. NOT in HeartbeatSweptNames — spot_imds.go manages it directly
+// and spot-termination-coord-guard checks its freshness.
+const SpotTerminationPending = "SpotTerminationPending"
+
 // Monitor- and kubelet-owned NodeConditions — not latch-backed.
 // KernelDeadlock and ReadonlyFilesystem are the NPD monitor ports
 // the nodereporter evaluates from kmsg signatures and the host
@@ -206,8 +212,8 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 81
-// latch-backed conditions plus ReadonlyFilesystem (82 total; the NPD
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 85
+// latch-backed conditions plus ReadonlyFilesystem (86 total; the NPD
 // mount monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 // kubelet itself never emits a condition of this type, so a frozen
@@ -275,6 +281,9 @@ var HeartbeatSweptNames = []string{
 	// Wave-12 self-healing additions.
 	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
 	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
+	// Wave-13A self-healing additions.
+	StorageFabricDegraded, RAIDArrayDegraded,
+	CgroupFrozenWedge, PodCgroupPidsPressure,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -383,6 +392,14 @@ var ThinPoolPreCordonNames = []string{
 	StorageThinPoolPressure,
 }
 
+// StorageFabricPreCordonNames is the storage fabric degradation condition
+// on its own 5-minute fuse — sustained iSCSI/NVMe-oF session failure
+// stalls block volume I/O on the affected worker, so the node is
+// cordoned after 5m (guarded fleet-wide against SAN outages).
+var StorageFabricPreCordonNames = []string{
+	StorageFabricDegraded,
+}
+
 // StormGateNames are the node-unhealthy conditions the
 // descheduler-storm-gate treats as "rebalancing is actively
 // harmful": while any is True (or a storm taint sits on the node)
@@ -477,6 +494,10 @@ var StormGateNames = []string{
 	// descheduler storms while the node is actively degraded.
 	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
 	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
+	// Wave-13A self-healing additions: all 4 new conditions gate
+	// descheduler storms while the node is actively degraded.
+	StorageFabricDegraded, RAIDArrayDegraded,
+	CgroupFrozenWedge, PodCgroupPidsPressure,
 }
 
 // PartitionNames are the network-partition conditions the
@@ -487,117 +508,4 @@ var PartitionNames = []string{
 	HostNetworkProblems, ClusterNetworkProblems,
 	HostNetworkProblem, ClusterNetworkProblem,
 	NebulaIsolated, NebulaPMTUBlackhole, NebulaMTUBlackhole,
-}
-
-// heartbeatSweptSet backs AgentHeartbeatManaged — built once from
-// HeartbeatSweptNames so the freshness gate stays O(1) per probe.
-var heartbeatSweptSet = func() map[string]struct{} {
-	set := make(map[string]struct{}, len(HeartbeatSweptNames))
-	for _, name := range HeartbeatSweptNames {
-		set[name] = struct{}{}
-	}
-	return set
-}()
-
-// KuredLockAnno is the reboot-drain lock annotation kured holds on
-// the node it is draining (weave.works/kured-node-lock). L1
-// (nodecoord) checks it on the NODE object and L3
-// (node-automation-controller's maintenance mutex) reads the same
-// key off the kured DaemonSet — one spelling, both sides.
-const KuredLockAnno = "weave.works/kured-node-lock"
-
-// KuredRebootTaintKey is the taint kured places on a node it is
-// rebooting (weave.works/kured-node-reboot).
-const KuredRebootTaintKey = "weave.works/kured-node-reboot"
-
-// KuredRebootInProgressAnno is the RFC3339 timestamp annotation kured
-// writes on a node when initiating a reboot drain. If kured crashes or
-// aborts mid-drain, the annotation can remain stranded indefinitely.
-const KuredRebootInProgressAnno = "weave.works/kured-reboot-in-progress"
-
-// CoordVerdict is the decoded Cluster→Node maintenance state both
-// apps derive from the same annotation pair (and optional node taints)
-// — the L1 nodecoord cache and any L3 re-derivation must agree
-// bit-for-bit.
-type CoordVerdict struct {
-	// Active is the hold signal: a live maintenance stamp
-	// (MaintenanceUntil > now) OR the kured drain lock/reboot taint
-	// present.
-	Active bool
-	// MaintenanceUntil is the parsed
-	// AnnoClusterMaintenanceUntil — zero when absent/unparseable.
-	MaintenanceUntil time.Time
-	// KuredLocked reports the kured drain-lock annotation or reboot
-	// taint present — it carries NO timestamp, so consumers needing a
-	// freshness bound apply their own TTL on top of this verdict.
-	KuredLocked bool
-}
-
-// ParseAnnoTime parses an annotation timestamp — RFC3339Nano (which
-// also accepts RFC3339 without fractional seconds) first, then a bare
-// unix-seconds integer (the legacy stamp format several annotations
-// still carry and the hand-set escape hatch). ok=false on
-// absent/empty/unparseable input: callers treat a stamp they cannot
-// read as no stamp at all, never as now.
-func ParseAnnoTime(raw string) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}, false
-	}
-	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return t, true
-	}
-	// Bare unix seconds — but only a plausible epoch: a stamp past
-	// 2100 is almost certainly misspelled (e.g. milliseconds pasted
-	// as seconds, which once locked maintenance until year 57836),
-	// and a non-positive value is never a real stamp.
-	if ts, err := strconv.ParseInt(raw, 10, 64); err == nil &&
-		ts > 0 && ts <= 4102444800 {
-		return time.Unix(ts, 0), true
-	}
-	return time.Time{}, false
-}
-
-// EvaluateCoordAnnos folds a node's annotation map into the
-// Cluster→Node maintenance verdict — the single decode both the L1
-// nodecoord cache and L3-side consumers share. KuredLocked is pure
-// presence (the value is a JSON lock document, not a timestamp);
-// Active is KuredLocked OR a MaintenanceUntil still in the future
-// at now.
-func EvaluateCoordAnnos(annos map[string]string, now time.Time) CoordVerdict {
-	var v CoordVerdict
-	if t, ok := ParseAnnoTime(annos[AnnoClusterMaintenanceUntil]); ok {
-		v.MaintenanceUntil = t
-	}
-	v.KuredLocked = annos[KuredLockAnno] != ""
-	v.Active = v.KuredLocked || v.MaintenanceUntil.After(now)
-	return v
-}
-
-// EvaluateCoord folds a node's annotation map and taint keys into the
-// Cluster→Node maintenance verdict. KuredLocked is true when either
-// KuredLockAnno is present in annos or KuredRebootTaintKey is present
-// in taintKeys.
-func EvaluateCoord(annos map[string]string, taintKeys []string, now time.Time) CoordVerdict {
-	v := EvaluateCoordAnnos(annos, now)
-	if !v.KuredLocked && slices.Contains(taintKeys, KuredRebootTaintKey) {
-		v.KuredLocked = true
-		v.Active = true
-	}
-	return v
-}
-
-// AgentHeartbeatManaged reports whether cond is a nodereporter-
-// owned condition that carries a live LastHeartbeatTime stamp —
-// the set the cluster-side freshness gate consults before acting:
-// a condition in HeartbeatSweptNames whose heartbeat is frozen is
-// a zombie (the reporter that owns it is dead) and must not drive
-// taints, evictions or cordons. Kubelet-native conditions
-// (MemoryPressure, DiskPressure, …) and the permanent KernelDeadlock
-// latch answer false — their LastHeartbeatTime is not the
-// reporter's liveness signal. (InodePressure IS managed: since inode-pressure
-// the agent latches it and kubelet never emits the type.)
-func AgentHeartbeatManaged(cond string) bool {
-	_, ok := heartbeatSweptSet[cond]
-	return ok
 }
