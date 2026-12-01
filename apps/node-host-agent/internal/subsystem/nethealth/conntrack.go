@@ -479,10 +479,49 @@ func canonicalIP(raw string) (string, netip.Addr, bool) {
 	return addr.String(), addr, true
 }
 
+const deadPodListPageLimit = 500
+
 func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[string]bool) (map[string]bool, bool) {
-	podList, err := n.cfg.Client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, false
+	livePodIPs := make(map[string]bool)
+	terminalPodIPs := make(map[string]bool)
+	var nonHostPodIPs []string
+
+	// Use ResourceVersion="0" (apiserver watch-cache read) with Limit/Continue
+	// pagination to avoid cluster-wide quorum reads and large single-page
+	// PodList memory spikes in the 512Mi DaemonSet.
+	opts := metav1.ListOptions{ResourceVersion: "0", Limit: deadPodListPageLimit}
+	for {
+		podList, err := n.cfg.Client.CoreV1().Pods("").List(ctx, opts)
+		if err != nil {
+			return nil, false
+		}
+		for i := range podList.Items {
+			p := &podList.Items[i]
+			isTerminal := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+			recordPodIP := func(raw string) {
+				ip, _, ok := canonicalIP(raw)
+				if !ok {
+					return
+				}
+				if !p.Spec.HostNetwork {
+					nonHostPodIPs = append(nonHostPodIPs, ip)
+				}
+				if isTerminal {
+					terminalPodIPs[ip] = true
+				} else {
+					livePodIPs[ip] = true
+				}
+			}
+			recordPodIP(p.Status.PodIP)
+			for _, pip := range p.Status.PodIPs {
+				recordPodIP(pip.IP)
+			}
+		}
+		if podList.Continue == "" {
+			break
+		}
+		opts.Continue = podList.Continue
+		opts.ResourceVersion = ""
 	}
 	nodeList, err := n.cfg.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
 	if err != nil {
@@ -502,30 +541,8 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 			delete(n.knownPodIPs, ip)
 		}
 	}
-
-	livePodIPs := make(map[string]bool)
-	terminalPodIPs := make(map[string]bool)
-	for i := range podList.Items {
-		p := &podList.Items[i]
-		isTerminal := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
-		recordPodIP := func(raw string) {
-			ip, _, ok := canonicalIP(raw)
-			if !ok {
-				return
-			}
-			if !p.Spec.HostNetwork {
-				n.knownPodIPs[ip] = now
-			}
-			if isTerminal {
-				terminalPodIPs[ip] = true
-			} else {
-				livePodIPs[ip] = true
-			}
-		}
-		recordPodIP(p.Status.PodIP)
-		for _, pip := range p.Status.PodIPs {
-			recordPodIP(pip.IP)
-		}
+	for _, ip := range nonHostPodIPs {
+		n.knownPodIPs[ip] = now
 	}
 
 	liveEndpointIPs := make(map[string]bool)

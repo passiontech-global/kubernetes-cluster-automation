@@ -144,14 +144,23 @@ exit 1`)
 		// the host mount namespace the same file is /var/lib/k0s/...
 		// — sqlite3Host owns that translation (a real nsenter exec
 		// is not unit-testable).
-		for _, tc := range []struct{ in, want string }{
-			{"/host/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
-			{"/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"}, // standalone: already host-side
-			{"/host/db/state.db", "/db/state.db"},
+		for _, tc := range []struct{ hr, in, want string }{
+			{"", "/host/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
+			{"/host", "/host/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
+			{"/host2", "/host2/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"},
+			{"/host2/", "/host2/db/state.db", "/db/state.db"},
+			{"/", "/var/lib/k0s/db/state.db", "/var/lib/k0s/db/state.db"}, // standalone: already host-side
+			{"/host", "/host/db/state.db", "/db/state.db"},
+			{"/host2", "/host/db/state.db", "/host/db/state.db"}, // mismatched hostRoot stays untouched
 		} {
-			if _, host := sqlite3Host(tc.in); host != tc.want {
-				t.Fatalf("sqlite3Host(%q) host=%q want %q", tc.in, host, tc.want)
+			if _, host := sqlite3Host(tc.hr, tc.in); host != tc.want {
+				t.Fatalf("sqlite3Host(%q, %q) host=%q want %q", tc.hr, tc.in, host, tc.want)
 			}
+		}
+		r1, _ := sqlite3Host("/host2", "/host2/var/lib/k0s/db/state.db")
+		r2, _ := sqlite3Host("/host2/", "/host2/db/state.db")
+		if r1 != r2 {
+			t.Fatal("sqlite3Host allocated a fresh hostexec.Runner across identical cleaned HostRoot calls")
 		}
 	})
 }

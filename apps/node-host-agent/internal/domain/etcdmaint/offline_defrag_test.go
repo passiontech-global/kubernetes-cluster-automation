@@ -5,6 +5,7 @@
 package etcdmaint
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -87,6 +88,9 @@ func TestTempEtcdProcKillWait(t *testing.T) {
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("Wait took %v — escalation path should not fire", d)
 	}
+	if err := p.log.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("p.log.Close() after Wait = %v, want os.ErrClosed", err)
+	}
 }
 
 func TestTempEtcdProcWaitEscalatesToSIGKILL(t *testing.T) {
@@ -103,5 +107,8 @@ func TestTempEtcdProcWaitEscalatesToSIGKILL(t *testing.T) {
 	}
 	if d := time.Since(start); d < killGracePeriod-2*time.Second {
 		t.Fatalf("Wait returned after %v — escalation fired early", d)
+	}
+	if err := p.log.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("p.log.Close() after escalated Wait = %v, want os.ErrClosed", err)
 	}
 }

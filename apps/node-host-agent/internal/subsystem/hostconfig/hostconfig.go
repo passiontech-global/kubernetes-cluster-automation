@@ -244,10 +244,8 @@ type Reconciler struct {
 	// CycleWithErrors reports it. Cycles run on a single goroutine.
 	cur *cyc
 
-	// watchOnce keeps the vars/certs poller single-flight: an agent
-	// panic-restart re-invokes Run on the same ctx and must not stack
-	// a second Poll goroutine (routeGuardOnce parity in nethealth).
-	watchOnce sync.Once
+	// watchPoll overrides defaultWatchPoll in tests; 0 -> defaultWatchPoll.
+	watchPoll time.Duration
 
 	// cycleMu serializes converges across the RunAll goroutines —
 	// Cycle mutates the shared per-cycle handle r.cur, and the old
@@ -296,10 +294,27 @@ func New(cfg Config, reg prometheus.Registerer) (*Reconciler, error) {
 
 func (r *Reconciler) Name() string { return "hostconfig" }
 
+// watcherPollLooper adapts Watcher.Poll to cycle.Looper with Exempt liveness:
+// the poller parks on ctx without heartbeating, so its child Liveness
+// registry must be exempt from /healthz staleness checks.
+type watcherPollLooper struct{ w Watcher }
+
+func (l watcherPollLooper) Name() string { return "hostconfig-poll" }
+func (l watcherPollLooper) Run(ctx context.Context) {
+	cycle.Exempt(ctx)
+	l.w.Poll(ctx)
+}
+
 // Run converges immediately, then on Interval or vars/cert changes.
 func (r *Reconciler) Run(ctx context.Context) {
+	watchPoll := r.watchPoll
+	if watchPoll <= 0 {
+		watchPoll = defaultWatchPoll
+	}
+	loops := []cycle.Looper{
+		cycle.Every("hostconfig", r.cfg.Interval, r.runCycle),
+	}
 	if r.cfg.Watcher != nil {
-		r.watchOnce.Do(func() { go r.cfg.Watcher.Poll(ctx) })
 		// Swallow the startup edge: the watch loop below calls
 		// Changed() on its up-front run (cycle.Every fires fn
 		// immediately), and the pre-Poll fallback reads "no baseline
@@ -307,23 +322,27 @@ func (r *Reconciler) Run(ctx context.Context) {
 		// converge right after the startup cycle (hubsync's Run
 		// seeds the same way).
 		r.cfg.Watcher.Changed()
+		// Run Poll inside RunAll so every supervisor restart launches
+		// a fresh Poll bound to this attempt's ctx (and tears it down
+		// cleanly when RunAll exits).
+		loops = append(loops,
+			watcherPollLooper{w: r.cfg.Watcher},
+			// The watch poller is auxiliary — a wedged fsnotify/poll
+			// must never trip /healthz and kill the agent while the
+			// interval converge keeps working. EveryExempt gives it a
+			// child Liveness registry marked invisible to the staleness
+			// check.
+			cycle.EveryExempt("hostconfig-watch", watchPoll,
+				func(ctx context.Context) {
+					if r.cfg.Watcher.Changed() {
+						logger().Info("hostconfig: vars/certs changed — converging",
+							"node", r.cfg.NodeName)
+						r.runCycle(ctx)
+					}
+				}),
+		)
 	}
-	cycle.RunAll(ctx,
-		cycle.Every("hostconfig", r.cfg.Interval, r.runCycle),
-		// The watch poller is auxiliary — a wedged fsnotify/poll
-		// must never trip /healthz and kill the agent while the
-		// interval converge keeps working. EveryExempt gives it a
-		// child Liveness registry marked invisible to the staleness
-		// check.
-		cycle.EveryExempt("hostconfig-watch", defaultWatchPoll,
-			func(ctx context.Context) {
-				if r.cfg.Watcher != nil && r.cfg.Watcher.Changed() {
-					logger().Info("hostconfig: vars/certs changed — converging",
-						"node", r.cfg.NodeName)
-					r.runCycle(ctx)
-				}
-			}),
-	)
+	cycle.RunAll(ctx, loops...)
 }
 
 // runCycle serializes Cycle across the interval and watch goroutines.

@@ -320,8 +320,11 @@ func (c *cyc) apiLBHaproxy(container, sockDir, socket string) {
 			regexp.QuoteMeta(sockDir) + `:/run/haproxy["']?`)
 		if !mountRe.Match(cb) {
 			line := "      - " + sockDir + ":/run/haproxy"
-			ns := lineInFile(string(cb), `\A\z`, line, lbgSockMountRe.String())
-			composeChanged, _ = r.writeManaged(composeFile, []byte(ns), 0o644)
+			if ns, err := lineInFile(string(cb), `\A\z`, line, lbgSockMountRe.String()); err != nil {
+				c.err("api-lb-vm: compose lineinfile failed", "path", composeFile, "error", err)
+			} else {
+				composeChanged, _ = r.writeManaged(composeFile, []byte(ns), 0o644)
+			}
 		}
 	}
 

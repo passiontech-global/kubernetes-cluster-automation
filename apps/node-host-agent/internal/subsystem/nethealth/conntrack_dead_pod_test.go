@@ -206,7 +206,7 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 		}
 	})
 
-	t.Run("IPv6 canonicalization spares live pods, passes -f ipv6 on flush, and drops ResourceVersion=0 on Pods list", func(t *testing.T) {
+	t.Run("IPv6 canonicalization spares live pods, passes -f ipv6 on flush, and uses ResourceVersion=0 + Limit on Pods list", func(t *testing.T) {
 		e := fixture(t, nil)
 		e.n.cfg.ConntrackDeadPodUDPFlush = true
 		e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
@@ -224,11 +224,11 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 				Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "fd00:10:244::20"},
 			},
 		)
-		var podListRVs []string
+		var podListOpts []metav1.ListOptions
 		e.n.cfg.Client = &podListOptsClient{
 			Interface: cs,
 			onListPods: func(opts metav1.ListOptions) {
-				podListRVs = append(podListRVs, opts.ResourceVersion)
+				podListOpts = append(podListOpts, opts)
 			},
 		}
 
@@ -254,15 +254,110 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 		if e.host.Ran("fd00:10:244::99") {
 			t.Fatalf("non-DNAT IPv6 entry with mixed notation was flushed: %v", e.host.Cmds())
 		}
-		if len(podListRVs) != 2 {
-			t.Fatalf("expected 2 Pods().List calls, got %d", len(podListRVs))
+		if len(podListOpts) != 2 {
+			t.Fatalf("expected 2 Pods().List calls, got %d", len(podListOpts))
 		}
-		for i, rv := range podListRVs {
-			if rv != "" {
-				t.Fatalf("Pods().List call %d used ResourceVersion=%q, want empty (quorum read)", i, rv)
+		for i, opts := range podListOpts {
+			if opts.ResourceVersion != "0" || opts.Limit != deadPodListPageLimit {
+				t.Fatalf("Pods().List call %d opts = %+v, want ResourceVersion=\"0\" Limit=%d",
+					i, opts, deadPodListPageLimit)
 			}
 		}
 	})
+
+	t.Run("paginates Pods list across Continue tokens with ResourceVersion=0 and Limit", func(t *testing.T) {
+		e := fixture(t, nil)
+		e.n.cfg.ConntrackDeadPodUDPFlush = true
+		e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
+		cs := testutil.FakeKube(
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+				Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
+			},
+		)
+		var podListOpts []metav1.ListOptions
+		e.n.cfg.Client = &paginatedPodsClient{
+			Interface: cs,
+			pages: func(opts metav1.ListOptions) (*corev1.PodList, error) {
+				podListOpts = append(podListOpts, opts)
+				if opts.Continue == "" {
+					return &corev1.PodList{
+						ListMeta: metav1.ListMeta{Continue: "page-2"},
+						Items: []corev1.Pod{{
+							ObjectMeta: metav1.ObjectMeta{Name: "dead-p1", Namespace: "default"},
+							Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "10.244.1.20"},
+						}},
+					}, nil
+				}
+				return &corev1.PodList{
+					Items: []corev1.Pod{{
+						ObjectMeta: metav1.ObjectMeta{Name: "live-p2", Namespace: "default"},
+						Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.10"},
+					}},
+				}, nil
+			},
+		}
+		table := conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.10", "10.244.1.5") +
+			conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.20", "10.244.1.5")
+		testutil.WriteFile(t, e.n.cfg.ConntrackTableFile, table)
+
+		e.n.Cycle(context.Background())
+		e.n.Cycle(context.Background())
+
+		if !e.host.Ran("conntrack -D -p udp --reply-src 10.244.1.20") {
+			t.Fatalf("expected dead pod on page 1 to be flushed, cmds=%v", e.host.Cmds())
+		}
+		if e.host.Ran("--reply-src 10.244.1.10") {
+			t.Fatalf("live pod on page 2 was flushed: %v", e.host.Cmds())
+		}
+		if len(podListOpts) != 4 {
+			t.Fatalf("expected 4 paginated Pods().List calls across 2 cycles, got %d", len(podListOpts))
+		}
+		for i := 0; i < len(podListOpts); i += 2 {
+			p1, p2 := podListOpts[i], podListOpts[i+1]
+			if p1.ResourceVersion != "0" || p1.Limit != deadPodListPageLimit || p1.Continue != "" {
+				t.Fatalf("page 1 opts = %+v, want ResourceVersion=\"0\" Limit=%d Continue=\"\"",
+					p1, deadPodListPageLimit)
+			}
+			if p2.ResourceVersion != "" || p2.Limit != deadPodListPageLimit || p2.Continue != "page-2" {
+				t.Fatalf("page 2 opts = %+v, want ResourceVersion=\"\" Limit=%d Continue=\"page-2\"",
+					p2, deadPodListPageLimit)
+			}
+		}
+	})
+}
+
+type paginatedPodsClient struct {
+	kubernetes.Interface
+	pages func(metav1.ListOptions) (*corev1.PodList, error)
+}
+
+func (c *paginatedPodsClient) CoreV1() typedcorev1.CoreV1Interface {
+	return &paginatedPodsCoreV1{
+		CoreV1Interface: c.Interface.CoreV1(),
+		pages:           c.pages,
+	}
+}
+
+type paginatedPodsCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	pages func(metav1.ListOptions) (*corev1.PodList, error)
+}
+
+func (c *paginatedPodsCoreV1) Pods(ns string) typedcorev1.PodInterface {
+	return &paginatedPods{
+		PodInterface: c.CoreV1Interface.Pods(ns),
+		pages:        c.pages,
+	}
+}
+
+type paginatedPods struct {
+	typedcorev1.PodInterface
+	pages func(metav1.ListOptions) (*corev1.PodList, error)
+}
+
+func (p *paginatedPods) List(_ context.Context, opts metav1.ListOptions) (*corev1.PodList, error) {
+	return p.pages(opts)
 }
 
 type podListOptsClient struct {

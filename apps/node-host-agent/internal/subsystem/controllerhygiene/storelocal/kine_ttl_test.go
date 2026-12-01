@@ -627,18 +627,15 @@ func TestKineTTLCtxErrAbortsCachedWedgedDead(t *testing.T) {
 	if !e.HasState(cdeps.StateKineTTLDead) {
 		t.Fatal("precondition: kine-ttl-dead not latched")
 	}
-	if got := e.H.ReadState(cdeps.FileTTLWedgedPID); got != "3050" {
-		t.Fatalf("precondition: FileTTLWedgedPID=%q want 3050", got)
+	if got := e.H.ReadState(cdeps.FileTTLWedgedPID); !strings.HasPrefix(got, "3050:") {
+		t.Fatalf("precondition: FileTTLWedgedPID=%q want prefix 3050:", got)
 	}
 	if len(e.Kills) != 0 {
 		t.Fatalf("precondition: young pid killed: %v", e.Kills)
 	}
 
-	// Cycle 2: pid survived past MinProcAge with cached ttlDead + cancelled ctx.
-	if err := os.RemoveAll(filepath.Join(e.Proc, "3050")); err != nil {
-		t.Fatal(err)
-	}
-	e.MkProc(t, 3050, "kine", []string{"kine"}, 400)
+	// Cycle 2: same pid+starttime survived past MinProcAge (advance uptime) with cached ttlDead + cancelled ctx.
+	testutil.WriteFile(t, filepath.Join(e.Proc, "uptime"), "86740.0 0.0\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	ttl.Run(ctx)
@@ -799,4 +796,58 @@ func TestKineTTLDeadHoldSuspectLogAfterCooldownAndExitClear(t *testing.T) {
 	if n := e.CountLogLines("holding kill"); n != 2 {
 		t.Fatalf("expected fresh holding kill log on new episode, got %d:\n%s", n, e.LogLines())
 	}
+}
+
+func TestKineTTLWedgedPIDStarttimeAndLegacyCompat(t *testing.T) {
+	t.Run("PID reuse with new starttime does not falsely cache wedged state", func(t *testing.T) {
+		e := fixture(t)
+		e.MkProc(t, 3060, "kine", []string{"kine"}, 1000)
+		e.Journal = "E TTL initial list failed\n"
+		e.H.Cycle(context.Background())
+		if !e.HasState(cdeps.StateKineTTLDead) {
+			t.Fatal("precondition: kine-ttl-dead not latched")
+		}
+		firstSaved := e.H.ReadState(cdeps.FileTTLWedgedPID)
+		if !strings.HasPrefix(firstSaved, "3060:") {
+			t.Fatalf("FileTTLWedgedPID=%q want <pid>:<starttime>", firstSaved)
+		}
+
+		// Kernel recycles PID 3060 for a fresh healthy kine (different starttime, clean journal).
+		if err := os.RemoveAll(filepath.Join(e.Proc, "3060")); err != nil {
+			t.Fatal(err)
+		}
+		e.MkProc(t, 3060, "kine", []string{"kine"}, 120)
+		e.Journal = ""
+		e.H.Cycle(context.Background())
+
+		if e.HasState(cdeps.StateKineTTLDead) {
+			t.Fatal("fresh kine reusing PID 3060 stayed falsely latched as StateKineTTLDead")
+		}
+		if got := e.H.ReadState(cdeps.FileTTLWedgedPID); got != "" {
+			t.Fatalf("FileTTLWedgedPID=%q want cleared", got)
+		}
+	})
+
+	t.Run("legacy plain PID format remains backward compatible", func(t *testing.T) {
+		e := fixture(t)
+		e.MkProc(t, 3061, "kine", []string{"kine"}, 1000)
+		// Seed legacy plain PID file + active StateKineTTLDead latch with aged-out journal.
+		e.H.State.Enter(cdeps.StateKineTTLDead, "legacy")
+		e.H.WriteState(cdeps.FileTTLWedgedPID, "3061")
+		e.H.State.Incr(cdeps.FileCtrTTLRewedge)
+		e.H.State.RateSpend(cdeps.FileRateTTLKill) // keep kill in cooldown
+		e.Journal = ""
+
+		e.H.Cycle(context.Background())
+
+		if !e.HasState(cdeps.StateKineTTLDead) {
+			t.Fatal("legacy FileTTLWedgedPID did not preserve StateKineTTLDead for live wedged pid")
+		}
+		if rew := e.H.State.Counter(cdeps.FileCtrTTLRewedge); rew != 1 {
+			t.Fatalf("rewedge counter=%d want 1 (must not double-count on legacy upgrade)", rew)
+		}
+		if got := e.H.ReadState(cdeps.FileTTLWedgedPID); !strings.HasPrefix(got, "3061:") {
+			t.Fatalf("FileTTLWedgedPID=%q want upgraded to 3061:<starttime>", got)
+		}
+	})
 }

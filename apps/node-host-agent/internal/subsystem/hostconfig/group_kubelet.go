@@ -433,8 +433,12 @@ func (c *cyc) groupPulls() {
 				if !kv.ok {
 					continue
 				}
-				s = lineInFile(s, "(?m)^"+kv.key+":", kv.key+": "+kv.val,
-					`(?m)^kind: KubeletConfiguration`)
+				if ns, err := lineInFile(s, "(?m)^"+kv.key+":", kv.key+": "+kv.val,
+					`(?m)^kind: KubeletConfiguration`); err != nil {
+					c.err("T7: kubelet config lineinfile failed", "key", kv.key, "error", err)
+				} else {
+					s = ns
+				}
 			}
 			// evictionMinimumReclaim is a nested MAP — normalize the
 			// block when it semantically drifts (key-order/quote
@@ -442,9 +446,13 @@ func (c *cyc) groupPulls() {
 			want := c.evictionMinReclaimMap()
 			if !emrMapEqual(emrDump(s), want) {
 				s = t17EmrBlockRe.ReplaceAllString(s, "")
-				s = lineInFile(s, `\A\z`, // never matches → insert
+				if ns, err := lineInFile(s, `\A\z`, // never matches → insert
 					strings.TrimSuffix(evictionBlock(want), "\n"),
-					`(?m)^kind: KubeletConfiguration`)
+					`(?m)^kind: KubeletConfiguration`); err != nil {
+					c.err("T7: kubelet config eviction block lineinfile failed", "error", err)
+				} else {
+					s = ns
+				}
 			}
 			// The write result matters: a failed write must not fall
 			// through silently to the containerd drop-ins with the

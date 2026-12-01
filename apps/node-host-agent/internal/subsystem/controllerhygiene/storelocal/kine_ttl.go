@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -119,7 +120,8 @@ func (c *TTLCheck) Run(ctx context.Context) {
 	// still-dead kine. Skip the journal entirely for the recorded
 	// pid — the dedupe below keeps rew and the kill cadences keep
 	// applying until the supervisor hands us a new pid.
-	ttlDead := c.d.ReadState(cdeps.FileTTLWedgedPID) == strconv.Itoa(kpid) &&
+	savedWedged := c.d.ReadState(cdeps.FileTTLWedgedPID)
+	ttlDead := matchWedgedPID(savedWedged, kpid, kstart) &&
 		c.d.State.Exists(cdeps.StateKineTTLDead)
 	if !ttlDead {
 		since := now.Add(-time.Duration(kage) * time.Second)
@@ -194,15 +196,20 @@ func (c *TTLCheck) Run(ctx context.Context) {
 
 	c.d.State.Enter(cdeps.StateKineTTLDead,
 		fmt.Sprintf("pid=%d age=%ds", kpid, int(kage)))
-	// Each wedged pid counts once (dedupe ttl-last-wedged-pid); a pid
-	// change = respawn after kill/crash — re-wedging on the new pid
-	// is "kill cannot cure" evidence → accumulate rewedge.
+	// Each wedged pid+starttime counts once (dedupe ttl-last-wedged-pid);
+	// a new pid or reused pid with a different starttime = respawn after
+	// kill/crash — re-wedging on the new instance is "kill cannot cure"
+	// evidence → accumulate rewedge.
 	rew := 0
-	if strconv.Itoa(kpid) != c.d.ReadState(cdeps.FileTTLWedgedPID) {
-		c.d.State.WriteEpochFile(filepath.Join(c.d.State.Dir, cdeps.FileTTLWedgedPID),
-			int64(kpid))
+	wedgedVal := wedgedPIDValue(kpid, kstart)
+	if !matchWedgedPID(savedWedged, kpid, kstart) {
+		c.d.WriteState(cdeps.FileTTLWedgedPID, wedgedVal)
 		rew = c.d.State.Incr(cdeps.FileCtrTTLRewedge)
 	} else {
+		if savedWedged != wedgedVal && kstart != "" {
+			// Upgrade legacy plain <pid> file in place without double-counting.
+			c.d.WriteState(cdeps.FileTTLWedgedPID, wedgedVal)
+		}
 		rew = c.d.State.Counter(cdeps.FileCtrTTLRewedge)
 	}
 
@@ -337,4 +344,29 @@ func (c *TTLCheck) isEmbeddedEtcd() bool {
 		}
 	}
 	return false
+}
+
+func wedgedPIDValue(pid int, startTime string) string {
+	if startTime == "" {
+		return strconv.Itoa(pid)
+	}
+	return strconv.Itoa(pid) + ":" + startTime
+}
+
+func matchWedgedPID(saved string, pid int, startTime string) bool {
+	if saved == "" {
+		return false
+	}
+	pidStr := strconv.Itoa(pid)
+	if savedPID, savedStart, hasSep := strings.Cut(saved, ":"); hasSep {
+		if savedPID != pidStr {
+			return false
+		}
+		if startTime == "" || savedStart == "" {
+			return true
+		}
+		return savedStart == startTime
+	}
+	// Backward-compatible match when legacy plain <pid> exists on disk.
+	return saved == pidStr
 }

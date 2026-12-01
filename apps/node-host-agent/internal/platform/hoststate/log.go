@@ -19,6 +19,9 @@ import (
 // plus a slog mirror for `kubectl logs` debugging. Best-effort: an
 // unwritable log file never fails a check.
 func (s *Store) AppendLog(msg string) {
+	if s == nil {
+		return
+	}
 	s.log().Info(msg)
 	s.appendFile(msg)
 }
@@ -26,6 +29,9 @@ func (s *Store) AppendLog(msg string) {
 // AppendLogWarn is AppendLog for failure/degraded paths — the file
 // line is identical (NPD contract), the slog mirror is Warn-level.
 func (s *Store) AppendLogWarn(msg string) {
+	if s == nil {
+		return
+	}
 	s.log().Warn(msg)
 	s.appendFile(msg)
 }

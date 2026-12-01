@@ -266,7 +266,7 @@ func (d *Deps) BuildTaskMap() (map[string][]CtrTask, bool) {
 			// A permission/IO error silently degrades the task
 			// map — surface it so force-delete decisions aren't
 			// the only trace of running on incomplete data.
-			if !os.IsNotExist(err) {
+			if !os.IsNotExist(err) && d.State != nil {
 				d.State.AppendLog(fmt.Sprintf(
 					"suspect: ctr task root %s unreadable: %v — task map incomplete",
 					root, err))

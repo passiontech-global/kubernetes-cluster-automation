@@ -396,3 +396,25 @@ func TestCycleLeasesMemoization(t *testing.T) {
 		t.Fatalf("LeasesOnce called %d times, want 1", calls)
 	}
 }
+
+// TestBuildTaskMapNilStateUnreadableRoot — regression test for B9:
+// an unreadable task root (non-ENOENT error) must mark the task map
+// incomplete without panicking when d.State is nil.
+func TestBuildTaskMapNilStateUnreadableRoot(t *testing.T) {
+	rootFile := filepath.Join(t.TempDir(), "not-a-dir")
+	wdepstest.WriteFile(t, rootFile, "plain file")
+	d := &wdeps.Deps{
+		Cfg: wdeps.Config{
+			CtrTaskRoot:    rootFile,
+			SandboxCtlRoot: filepath.Join(t.TempDir(), "absent"),
+		},
+		State: nil,
+	}
+	m, complete := d.BuildTaskMap()
+	if complete {
+		t.Fatal("BuildTaskMap returned complete=true on unreadable task root")
+	}
+	if len(m) != 0 {
+		t.Fatalf("expected empty map, got %+v", m)
+	}
+}

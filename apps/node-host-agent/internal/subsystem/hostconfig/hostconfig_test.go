@@ -14,6 +14,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/topology"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -209,13 +210,26 @@ func TestRateSpendSweepsTmpOnRenameFailure(t *testing.T) {
 	}
 }
 
-// TestRunStartsWatcherOnce — a panic-restart of Run must not stack a
-// second Watcher.Poll goroutine (routeGuardOnce parity).
-type countWatcher struct{ polls atomic.Int32 }
+// TestRunRestartsWatcherPerAttempt — each Run attempt starts a fresh
+// Watcher.Poll bound to its own ctx and tears down the previous Poll
+// before Run returns (so restarts neither lose Poll nor stack duplicates).
+type countWatcher struct {
+	polls  atomic.Int32
+	active atomic.Int32
+	maxAct atomic.Int32
+}
 
 func (w *countWatcher) Changed() bool { return false }
 func (w *countWatcher) Poll(ctx context.Context) {
 	w.polls.Add(1)
+	cur := w.active.Add(1)
+	for {
+		prev := w.maxAct.Load()
+		if cur <= prev || w.maxAct.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer w.active.Add(-1)
 	<-ctx.Done()
 }
 
@@ -228,7 +242,7 @@ func TestRunStartsWatcherOnce(t *testing.T) {
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	deadline := time.Now().Add(5 * time.Second)
-	for w.polls.Load() == 0 {
+	for w.polls.Load() < 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("watcher never started")
 		}
@@ -237,13 +251,87 @@ func TestRunStartsWatcherOnce(t *testing.T) {
 	// First Run exits (panic-restart path returns then re-invokes).
 	cancel()
 	<-done
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	go r.Run(ctx2)
-	time.Sleep(50 * time.Millisecond) // let a buggy second Poll start
-	if got := w.polls.Load(); got != 1 {
-		t.Fatalf("Poll started %d times, want 1", got)
+	if w.active.Load() != 0 {
+		t.Fatalf("Poll still active (%d) after Run exited", w.active.Load())
 	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() { r.Run(ctx2); close(done2) }()
+	deadline = time.Now().Add(5 * time.Second)
+	for w.polls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("watcher did not restart on attempt #2")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel2()
+	<-done2
+	if got := w.polls.Load(); got != 2 {
+		t.Fatalf("Poll started %d times, want 2 (one per attempt)", got)
+	}
+	if got := w.maxAct.Load(); got != 1 {
+		t.Fatalf("max concurrent Polls = %d, want 1", got)
+	}
+}
+
+// TestRunRestartKeepsDirWatcherPolling — regression test for B2:
+// Run(ctx1) -> cancel ctx1 -> Run(ctx2) with a real *fileconf.DirWatcher
+// must keep detecting file changes on attempt #2.
+func TestRunRestartKeepsDirWatcherPolling(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/coredns -version":               "CoreDNS-1.14.7",
+		"dig @127.0.0.1":                                "10.0.1.10",
+		"dpkg-query -W -f=${db:Status-Status} fail2ban": "installed",
+		"sshd -T": "passwordauthentication no",
+	}, nil)
+	w := &fileconf.DirWatcher{Dirs: []string{vars}, Period: 5 * time.Millisecond}
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		DownloadDir: t.TempDir(), Interval: time.Hour, Watcher: w,
+		Runner: sr, DNSProbe: dnsProbeAnyOK(), TCPProbe: tcpProbeAllOK(),
+		ListenAddrsFn: listenAddrsFake(),
+		Clock:         timex.NewCell(func() time.Time { return time.Unix(1_700_000_000, 0) }),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.watchPoll = 10 * time.Millisecond
+
+	waitCycles := func(want float64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for promtestutil.ToFloat64(r.cycles.WithLabelValues("verify", "ok")) < want {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %v verify cycles (got %v)",
+					want, promtestutil.ToFloat64(r.cycles.WithLabelValues("verify", "ok")))
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() { r.Run(ctx1); close(done1) }()
+	waitCycles(1)
+	cancel1()
+	<-done1
+
+	// Attempt #2: startup converge runs (cycles -> 2), then a file change
+	// in vars must trigger a watch-edge converge (cycles -> 3).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() { r.Run(ctx2); close(done2) }()
+	waitCycles(2)
+
+	if err := os.WriteFile(filepath.Join(vars, "extra.yaml"), []byte("k: v\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitCycles(3)
+	cancel2()
+	<-done2
 }
 
 // ---------- Reconciler identity + systemd verb wrappers ----------

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -215,11 +216,12 @@ func (j *Janitor) sweepIPMonitors() {
 		return
 	}
 	for _, pid := range pids {
-		// Comm pre-filter: only `ip` (or a busybox-ip applet)
-		// procs can be monitors — every other pid skips the
-		// cmdline read. An unreadable stat falls through to the
-		// old path.
-		if st, ok := j.proc.Stat(pid); ok && st.HasComm &&
+		// Comm pre-filter + single /proc/<pid>/stat read: only `ip`
+		// (or a busybox-ip applet) procs can be monitors — every
+		// other pid skips the cmdline read. An unreadable stat falls
+		// through to the ppid-unreadable suspect branch.
+		st, hasStat := j.proc.Stat(pid)
+		if hasStat && st.HasComm &&
 			st.Comm != "ip" && st.Comm != "busybox" {
 			continue
 		}
@@ -228,17 +230,31 @@ func (j *Janitor) sweepIPMonitors() {
 			continue
 		}
 		cmdline := strings.Join(argv, " ")
-		ppid, ok := j.proc.PPID(pid)
-		if !ok {
+		if !hasStat || len(st.Fields) < 2 {
 			j.state.AppendLog(fmt.Sprintf(
 				"suspect: ip monitor pid=%d (%s) — ppid unreadable, skipping",
 				pid, cmdline))
 			continue
 		}
-		if ppid == 1 {
-			j.killIPMonitor(pid, cmdline, "reparented to init")
+		ppid, err := strconv.Atoi(st.Fields[1])
+		if err != nil || ppid < 0 {
+			j.state.AppendLog(fmt.Sprintf(
+				"suspect: ip monitor pid=%d (%s) — ppid unreadable, skipping",
+				pid, cmdline))
 			continue
 		}
+		var comm, startTime string
+		if st.HasComm {
+			comm = st.Comm
+		}
+		if len(st.Fields) > 19 {
+			startTime = st.Fields[19]
+		}
+		if ppid == 1 {
+			j.killIPMonitor(pid, cmdline, "reparented to init", comm, startTime)
+			continue
+		}
+		pcomm, pstart, _ := j.proc.Identity(ppid)
 		parent := strings.Join(j.proc.Cmdline(ppid), " ")
 		switch {
 		case parent == "":
@@ -257,7 +273,7 @@ func (j *Janitor) sweepIPMonitors() {
 			// Retired script still looping (e.g. the unit was torn
 			// down but the shell survived): kill the loop first so
 			// the monitor can't be respawned, then the monitor.
-			if err := j.cfg.killFn(ppid, syscall.SIGKILL); err != nil {
+			if err := j.proc.KillPIDVerified(j.cfg.killFn, ppid, syscall.SIGKILL, pcomm, pstart); err != nil {
 				j.state.AppendLog(fmt.Sprintf(
 					"suspect: kill legacy script pid=%d failed: %v", ppid, err))
 			} else {
@@ -266,7 +282,7 @@ func (j *Janitor) sweepIPMonitors() {
 				j.actions.WithLabelValues(checkIPMonitor, "kill").Inc()
 			}
 			j.killIPMonitor(pid, cmdline,
-				fmt.Sprintf("legacy parent pid=%d", ppid))
+				fmt.Sprintf("legacy parent pid=%d", ppid), comm, startTime)
 		default:
 			j.state.AppendLog(fmt.Sprintf(
 				"suspect: ip monitor pid=%d has non-legacy parent pid=%d (%s) — skipping",
@@ -276,8 +292,8 @@ func (j *Janitor) sweepIPMonitors() {
 	j.cycles.WithLabelValues(checkIPMonitor, "ok").Inc()
 }
 
-func (j *Janitor) killIPMonitor(pid int, cmdline, why string) {
-	if err := j.cfg.killFn(pid, syscall.SIGKILL); err != nil {
+func (j *Janitor) killIPMonitor(pid int, cmdline, why, comm, startTime string) {
+	if err := j.proc.KillPIDVerified(j.cfg.killFn, pid, syscall.SIGKILL, comm, startTime); err != nil {
 		j.state.AppendLog(fmt.Sprintf(
 			"suspect: kill orphan ip monitor pid=%d failed: %v", pid, err))
 		return
@@ -288,16 +304,29 @@ func (j *Janitor) killIPMonitor(pid int, cmdline, why string) {
 	j.actions.WithLabelValues(checkIPMonitor, "kill").Inc()
 }
 
-// isIPMonitorArgv matches a standalone iproute2 monitor:
-// `<...>/ip [-flags...] monitor [objects...]`. Requiring the FIRST
-// non-flag argument to be exactly "monitor" keeps `ip netns monitor`,
-// `ip link show` etc. out — only the long-running event watcher
-// matches.
+// isIPMonitorArgv matches a standalone iproute2 or BusyBox ip monitor:
+// `<...>/ip [-flags...] monitor [objects...]` or
+// `<...>/busybox ip [-flags...] monitor [objects...]`.
+// Requiring the FIRST non-flag argument to be exactly "monitor" keeps
+// `ip netns monitor`, `ip link show` etc. out — only the long-running
+// event watcher matches.
 func isIPMonitorArgv(argv []string) bool {
-	if len(argv) < 2 || filepath.Base(argv[0]) != "ip" {
+	if len(argv) < 2 {
 		return false
 	}
-	for _, a := range argv[1:] {
+	var args []string
+	switch filepath.Base(argv[0]) {
+	case "ip":
+		args = argv[1:]
+	case "busybox":
+		if len(argv) < 3 || argv[1] != "ip" {
+			return false
+		}
+		args = argv[2:]
+	default:
+		return false
+	}
+	for _, a := range args {
 		if strings.HasPrefix(a, "-") {
 			continue // -ts/-t/-s/-4/-o/-d flags precede the subcommand
 		}

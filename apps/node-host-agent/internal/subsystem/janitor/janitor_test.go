@@ -824,3 +824,80 @@ func TestSweepClearsFreshBootScopedLatchesOnReboot(t *testing.T) {
 		t.Fatalf("reap action count=%v want 3", got)
 	}
 }
+
+func TestIsIPMonitorArgvBusyBox(t *testing.T) {
+	cases := []struct {
+		argv []string
+		want bool
+	}{
+		{[]string{"/sbin/ip", "monitor"}, true},
+		{[]string{"/sbin/ip", "-ts", "-o", "monitor", "route"}, true},
+		{[]string{"busybox", "ip", "monitor"}, true},
+		{[]string{"/bin/busybox", "ip", "-ts", "monitor", "rule", "route"}, true},
+		{[]string{"/bin/busybox", "ip", "netns", "monitor"}, false},
+		{[]string{"/bin/busybox", "ip", "-o", "link", "show"}, false},
+		{[]string{"/bin/busybox", "ip"}, false},
+		{[]string{"/bin/busybox", "sh", "-c", "ip monitor"}, false},
+	}
+	for _, tc := range cases {
+		if got := isIPMonitorArgv(tc.argv); got != tc.want {
+			t.Errorf("isIPMonitorArgv(%v)=%v want %v", tc.argv, got, tc.want)
+		}
+	}
+}
+
+func TestKillsBusyBoxOrphanIPMonitor(t *testing.T) {
+	e := jfixture(t)
+	e.mkProc(t, 4242, 1, "/bin/busybox", "ip", "-ts", "monitor", "rule", "route")
+	e.mkProc(t, 4243, 1, "/bin/busybox", "ip", "netns", "monitor")
+
+	e.j.Sweep(context.Background())
+
+	if len(e.kills) != 1 || e.kills[0].pid != 4242 || e.kills[0].sig != syscall.SIGKILL {
+		t.Fatalf("kills=%v want single SIGKILL on busybox ip monitor pid 4242", e.kills)
+	}
+	if !e.logContains(t, "ACTION: killed orphan ip monitor pid=4242") {
+		t.Fatal("missing busybox orphan-kill ACTION log")
+	}
+}
+
+func TestIPMonitorPIDReuseAbortsKill(t *testing.T) {
+	t.Run("monitor identity mismatch aborts kill", func(t *testing.T) {
+		e := jfixture(t)
+		e.mkProc(t, 4242, 1, "/sbin/ip", "-ts", "monitor")
+		// Pass stale starttime (50 in stat vs 999 expected) to simulate PID reuse.
+		e.j.killIPMonitor(4242, "/sbin/ip -ts monitor", "reparented to init", "ip", "999")
+
+		if len(e.kills) != 0 {
+			t.Fatalf("kills=%v want none on starttime mismatch", e.kills)
+		}
+		if !e.logContains(t, "starttime changed") {
+			t.Fatal("missing starttime mismatch suspect log")
+		}
+	})
+
+	t.Run("mid-sweep monitor PID reuse after parent kill aborts kill", func(t *testing.T) {
+		e := jfixture(t)
+		e.mkProc(t, 5555, 1, "/bin/sh", "/usr/local/sbin/nebula-route-guard.sh")
+		e.mkProc(t, 4343, 5555, "/bin/busybox", "ip", "-ts", "monitor")
+
+		origKill := e.j.cfg.killFn
+		e.j.cfg.killFn = func(pid int, sig syscall.Signal) error {
+			if pid == 5555 && sig == syscall.SIGKILL {
+				// Simulate pid 4343 exiting and being reused by sshd before monitor kill.
+				testutil.WriteFile(t, filepath.Join(e.proc, "4343", "stat"),
+					"4343 (sshd) S 1 0 0 0 -1 4194304 100 0 0 0 0 0 0 0 20 0 1 0 9999 0 0 0\n")
+			}
+			return origKill(pid, sig)
+		}
+
+		e.j.Sweep(context.Background())
+
+		if len(e.kills) != 1 || e.kills[0].pid != 5555 {
+			t.Fatalf("kills=%v want only legacy script pid 5555 killed", e.kills)
+		}
+		if !e.logContains(t, "comm changed") {
+			t.Fatal("missing comm-changed abort log for reused monitor PID")
+		}
+	})
+}

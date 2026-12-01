@@ -160,9 +160,17 @@ func (w *DirWatcher) Poll(ctx context.Context) {
 	w.mu.Lock()
 	if w.last == "" {
 		w.last = initFP
+	} else if initFP != w.last {
+		w.dirty = true
+		w.last = initFP
 	}
 	w.polled = true
 	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.polled = false
+		w.mu.Unlock()
+	}()
 
 	t := time.NewTicker(p)
 	defer t.Stop()

@@ -37,8 +37,11 @@ const maxErrorBodyDrain = 64 << 10
 // LineInFile is ansible lineinfile parity: replace the LAST line
 // matching re with line; when absent insert after the last line
 // matching insAfter (or append at EOF).
-func LineInFile(content, re, line, insAfter string) string {
-	rex := regexp.MustCompile(re)
+func LineInFile(content, re, line, insAfter string) (string, error) {
+	rex, err := regexp.Compile(re)
+	if err != nil {
+		return "", fmt.Errorf("lineinfile re %q: %w", re, err)
+	}
 	if loc := findLastMatch(rex, content); loc != nil {
 		nl := strings.IndexByte(content[loc[0]:], '\n')
 		end := len(content)
@@ -48,24 +51,27 @@ func LineInFile(content, re, line, insAfter string) string {
 		if !strings.HasSuffix(line, "\n") {
 			line += "\n"
 		}
-		return content[:loc[0]] + line + content[end:]
+		return content[:loc[0]] + line + content[end:], nil
 	}
 	if insAfter != "" {
-		ia := regexp.MustCompile(insAfter)
+		ia, err := regexp.Compile(insAfter)
+		if err != nil {
+			return "", fmt.Errorf("lineinfile insAfter %q: %w", insAfter, err)
+		}
 		if loc := findLastMatch(ia, content); loc != nil {
 			nl := strings.IndexByte(content[loc[0]:], '\n')
 			end := loc[0] + nl + 1
 			if nl < 0 {
 				end = len(content)
-				return content[:end] + "\n" + line + "\n"
+				return content[:end] + "\n" + line + "\n", nil
 			}
-			return content[:end] + line + "\n" + content[end:]
+			return content[:end] + line + "\n" + content[end:], nil
 		}
 	}
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	return content + line + "\n"
+	return content + line + "\n", nil
 }
 
 func findLastMatch(re *regexp.Regexp, s string) []int {

@@ -5,6 +5,7 @@
 package fileconf
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -262,4 +263,77 @@ func TestDirWatcherDanglingSymlinkSkipped(t *testing.T) {
 	if w.fingerprint() != sumBefore {
 		t.Fatal("dangling symlink not excluded from the fingerprint")
 	}
+}
+
+// TestDirWatcherPollResetOnExit — when Poll exits (e.g. Run attempt
+// cancelled), w.polled resets to false so Changed() falls back to
+// fingerprinting and a second Poll resumes detecting changes.
+func TestDirWatcherPollResetOnExit(t *testing.T) {
+	dir := t.TempDir()
+	w := &DirWatcher{Dirs: []string{dir}, Period: 5 * time.Millisecond}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() { defer close(done1); w.Poll(ctx1) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	waitFor("Poll #1 active", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.polled
+	})
+	cancel1()
+	<-done1
+
+	w.mu.Lock()
+	polledAfterExit := w.polled
+	w.mu.Unlock()
+	if polledAfterExit {
+		t.Fatal("w.polled stayed true after Poll exited")
+	}
+
+	// File added while Poll is stopped must still be caught via fallback.
+	if err := os.WriteFile(filepath.Join(dir, "a.yaml"), []byte("v: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !w.Changed() {
+		t.Fatal("Changed missed change via fallback after Poll exited")
+	}
+	if w.Changed() {
+		t.Fatal("Changed fired twice for same fallback change")
+	}
+
+	// Second Poll restarts cleanly and latches new changes.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan struct{})
+	go func() { defer close(done2); w.Poll(ctx2) }()
+	waitFor("Poll #2 active", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.polled
+	})
+	if err := os.WriteFile(filepath.Join(dir, "b.yaml"), []byte("v: 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("Poll #2 dirty latch", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.dirty
+	})
+	if !w.Changed() {
+		t.Fatal("Changed missed change latched by Poll #2")
+	}
+	cancel2()
+	<-done2
 }

@@ -65,7 +65,8 @@ func (s *Store) ReconcileBoot(currentBootID string) BootReconcileResult {
 	res.CurrentBootID = currentBootID
 
 	s.shared.mu.Lock()
-	if _, err := os.Stat(s.Dir); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		s.log().Debug("watchdog state dir create failed", "dir", s.Dir, "error", err)
 		s.shared.mu.Unlock()
 		return res
 	}

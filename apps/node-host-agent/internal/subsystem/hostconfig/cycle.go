@@ -470,7 +470,7 @@ func defStr(v, d string) string { return converge.DefStr(v, d) }
 // lineInFile is ansible lineinfile parity: replace the LAST line
 // matching re with line; when absent insert after the last line
 // matching insAfter (or append at EOF).
-func lineInFile(s, re, line, insAfter string) string {
+func lineInFile(s, re, line, insAfter string) (string, error) {
 	return converge.LineInFile(s, re, line, insAfter)
 }
 

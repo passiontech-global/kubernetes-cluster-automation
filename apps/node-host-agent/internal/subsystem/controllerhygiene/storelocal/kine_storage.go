@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
@@ -129,7 +130,7 @@ func (c *StorageCheck) Run(ctx context.Context) {
 		c.d.Cycles.WithLabelValues(cdeps.CheckKineStorage, "checkpoint_cooldown").Inc()
 		return
 	}
-	err := CheckpointFn(ctx, c.kineDBPath())
+	err := CheckpointFn(withHostRoot(ctx, c.d.Cfg.HostRoot), c.kineDBPath())
 	switch {
 	case errors.Is(err, ErrNoSQLite3):
 		// No sqlite3 on the host — skip WITHOUT spending the
@@ -196,18 +197,55 @@ func dirSizeBounded(root string, maxEntries int) (int64, error) {
 	return total, err
 }
 
-// sqlite3Host splits a pod-view db path into the hostexec runner +
-// host-side path the nsenter wrap needs. "/host/..." is the
-// DaemonSet host mount (the cdeps path convention); anything else is
-// already a host path — standalone hostRoot "/" runs unwrapped, so
-// container-side IS host-side there.
-func sqlite3Host(dbPath string) (*hostexec.Runner, string) {
-	hr, host := "/", dbPath
-	if rest, ok := strings.CutPrefix(dbPath, "/host/"); ok {
-		hr, host = "/host", "/"+rest
+type hostRootCtxKey struct{}
+
+func withHostRoot(ctx context.Context, hostRoot string) context.Context {
+	if hostRoot == "" {
+		return ctx
 	}
-	return hostexec.New(hostexec.Config{HostRoot: hr,
-		Timeout: kineCheckpointBudget, ScrubSystemdEnv: true}), host
+	return context.WithValue(ctx, hostRootCtxKey{}, hostRoot)
+}
+
+func hostRootFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(hostRootCtxKey{}).(string)
+	return v
+}
+
+var sqlite3Runners sync.Map // clean HostRoot -> *hostexec.Runner
+
+func cachedSQLiteRunner(hr string) *hostexec.Runner {
+	if v, ok := sqlite3Runners.Load(hr); ok {
+		return v.(*hostexec.Runner)
+	}
+	r := hostexec.New(hostexec.Config{
+		HostRoot:        hr,
+		Timeout:         kineCheckpointBudget,
+		ScrubSystemdEnv: true,
+	})
+	actual, _ := sqlite3Runners.LoadOrStore(hr, r)
+	return actual.(*hostexec.Runner)
+}
+
+// sqlite3Host splits a pod-view db path into the cached hostexec runner +
+// host-side path the nsenter wrap needs using the configured hostRoot
+// (falling back to hostexec.DefaultHostRoot when hostRoot is empty).
+// Standalone hostRoot "/" runs unwrapped so container-side IS host-side.
+func sqlite3Host(hostRoot, dbPath string) (*hostexec.Runner, string) {
+	hr, host := "/", dbPath
+	if hostRoot == "" {
+		hostRoot = hostexec.DefaultHostRoot
+	}
+	cleanHR := filepath.Clean(hostRoot)
+	if cleanHR != "/" {
+		prefix := strings.TrimRight(cleanHR, "/") + "/"
+		if rest, ok := strings.CutPrefix(dbPath, prefix); ok {
+			hr, host = cleanHR, "/"+rest
+		}
+	}
+	return cachedSQLiteRunner(hr), host
 }
 
 // sqlite3Missing reports whether an exec failure means "no sqlite3
@@ -258,7 +296,7 @@ func walCheckpointBusy(out string) bool {
 // implements no sd_notify protocol — the scrub guarded the
 // systemctl/journalctl paths only.
 func sqlite3WALCheckpoint(ctx context.Context, dbPath string) error {
-	r, hostDB := sqlite3Host(dbPath)
+	r, hostDB := sqlite3Host(hostRootFromCtx(ctx), dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
 		kineCheckpointBudget, "sqlite3", hostDB,
 		"PRAGMA busy_timeout=5000; PRAGMA wal_checkpoint(TRUNCATE);")
@@ -285,7 +323,7 @@ func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
 	if !c.d.State.RateOK(KineLargeObjectsRateFile, LargeObjectsCooldown) {
 		return
 	}
-	rows, err := LargeObjectsFn(ctx, c.kineDBPath())
+	rows, err := LargeObjectsFn(withHostRoot(ctx, c.d.Cfg.HostRoot), c.kineDBPath())
 	switch {
 	case errors.Is(err, ErrNoSQLite3):
 		return // cooldown unspent — retry once sqlite3 exists
@@ -322,7 +360,7 @@ func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
 // ErrNoSQLite3 when the host has no sqlite3 so the caller skips
 // without spending the cooldown.
 func sqlite3KineLargeObjects(ctx context.Context, dbPath string) ([]KineLargeObject, error) {
-	r, hostDB := sqlite3Host(dbPath)
+	r, hostDB := sqlite3Host(hostRootFromCtx(ctx), dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
 		kineLargeObjectsBudget, "sqlite3", hostDB,
 		"PRAGMA busy_timeout=5000; SELECT name, length(value) "+

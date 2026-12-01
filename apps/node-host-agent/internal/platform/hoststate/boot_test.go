@@ -200,4 +200,26 @@ func TestReconcileBootEdgeCases(t *testing.T) {
 			t.Fatal("expected IsRebootPending(boot-new)=false after ClearRebootPending")
 		}
 	})
+
+	t.Run("missing state dir is created and records boot-id on fresh boot", func(t *testing.T) {
+		s, _, _ := newTestStore(t)
+		s.Dir = filepath.Join(t.TempDir(), "nested", "watchdog")
+
+		res := s.ReconcileBoot("boot-fresh")
+		if res.Rebooted {
+			t.Fatalf("fresh boot treated as reboot: %+v", res)
+		}
+		if got := strings.TrimSpace(testutil.ReadFile(t, filepath.Join(s.Dir, bootIDFile))); got != "boot-fresh" {
+			t.Fatalf("boot-id=%q want boot-fresh", got)
+		}
+		if s.IsRebootPending("boot-fresh") {
+			t.Fatal("fresh boot should not set npd-reboot-pending")
+		}
+	})
+}
+
+func TestNilStoreAppendLogNoPanic(t *testing.T) {
+	var s *Store
+	s.AppendLog("safe no-op")
+	s.AppendLogWarn("safe no-op warn")
 }

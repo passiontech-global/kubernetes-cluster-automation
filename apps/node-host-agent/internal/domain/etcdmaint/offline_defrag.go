@@ -207,6 +207,9 @@ func (t *tempEtcdProc) Kill() error {
 }
 
 func (t *tempEtcdProc) Wait() error {
+	if t.log != nil {
+		defer func() { _ = t.log.Close() }()
+	}
 	done := make(chan error, 1)
 	go func() { done <- t.cmd.Wait() }()
 	var err error
@@ -218,7 +221,6 @@ func (t *tempEtcdProc) Wait() error {
 		}
 		err = <-done
 	}
-	_ = t.log.Close()
 	return err
 }
 

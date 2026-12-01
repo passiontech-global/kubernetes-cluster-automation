@@ -107,8 +107,27 @@ func TestLineInFile(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := LineInFile(tc.content, tc.re, tc.line, tc.insAfter); got != tc.want {
+			got, err := LineInFile(tc.content, tc.re, tc.line, tc.insAfter)
+			if err != nil {
+				t.Fatalf("LineInFile unexpected error: %v", err)
+			}
+			if got != tc.want {
 				t.Fatalf("LineInFile = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		re       string
+		insAfter string
+	}{
+		{name: "invalid re returns error", re: `[unclosed`, insAfter: ""},
+		{name: "invalid insAfter returns error", re: `^zzz`, insAfter: `[unclosed`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LineInFile("a\nb\n", tc.re, "x", tc.insAfter); err == nil {
+				t.Fatal("expected error for invalid regexp, got nil")
 			}
 		})
 	}
