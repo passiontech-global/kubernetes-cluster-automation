@@ -1,0 +1,462 @@
+// native_sidecar_health_guard_test.go — unit and race tests for
+// native-sidecar-health-guard (startup_wedge, silent_oom_loop, termination_hang,
+// workload label normalization, opt-in /resize + DeletePodHeal fallback,
+// standalone/DB-quorum exclusions, dry-run, and gauge cleanup).
+package rollout
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+)
+
+func nativeSidecarMakePod(ns, name, workloadRS, sidecar string, age time.Duration, now time.Time) *corev1.Pod {
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			UID:               types.UID("uid-" + ns + "-" + name),
+			CreationTimestamp: metav1.NewTime(now.Add(-age)),
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			InitContainers: []corev1.Container{
+				{
+					Name:          sidecar,
+					Image:         "envoy:1.30",
+					RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+						Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+					},
+				},
+			},
+			Containers: []corev1.Container{
+				{Name: "app", Image: "app:v1"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodRunning,
+			StartTime: ptr.To(metav1.NewTime(now.Add(-age))),
+		},
+	}
+	if workloadRS != "" {
+		p.OwnerReferences = []metav1.OwnerReference{
+			{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       workloadRS,
+				UID:        types.UID("uid-rs-" + workloadRS),
+				Controller: ptr.To(true),
+			},
+		}
+	}
+	return p
+}
+
+func nativeSidecarReadyNode(name string) *corev1.Node {
+	n := probetest.ReadyWorkerNode(name, "", 0, false)
+	n.Status.Allocatable = corev1.ResourceList{
+		corev1.ResourceMemory: resource.MustParse("16Gi"),
+	}
+	return n
+}
+
+func TestNativeSidecarHealthyAndRegularInitIgnored(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	healthy := nativeSidecarMakePod("apps", "api-6f7b9c8d4-abc12", "api-6f7b9c8d4", "proxy", 30*time.Minute, now)
+	healthy.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:    "proxy",
+			Started: ptr.To(true),
+			Ready:   true,
+			State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-30 * time.Minute))}},
+		},
+	}
+	healthy.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:    "app",
+			Started: ptr.To(true),
+			Ready:   true,
+			State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-29 * time.Minute))}},
+		},
+	}
+
+	// Regular initContainer (no restartPolicy: Always) stuck must NOT be flagged.
+	regInit := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "apps",
+			Name:              "worker-xyz",
+			UID:               "uid-reg",
+			CreationTimestamp: metav1.NewTime(now.Add(-45 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "migrate", Image: "migrate:v1"}},
+			Containers:     []corev1.Container{{Name: "app", Image: "app:v1"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "migrate", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(healthy, regInit)
+	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
+	probetest.FreezeNow(p.Deps, now)
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected healthy Pass, got %+v", res)
+	}
+}
+
+func TestNativeSidecarStartupWedgeAndPrecedingInitOrder(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Too young (5m < 10m) — should not flag yet.
+	young := nativeSidecarMakePod("apps", "young-6f7b9c8d4-x1", "young-6f7b9c8d4", "sidecar", 5*time.Minute, now)
+	young.Status.Phase = corev1.PodPending
+	young.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:    "sidecar",
+			Started: ptr.To(false),
+			Ready:   false,
+			State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-5 * time.Minute))}},
+		},
+	}
+
+	// Wedged >=10m blocking main container -> MUST flag with normalized workload "web".
+	wedged := nativeSidecarMakePod("apps", "web-7d8f9a1b2-k9m2p", "web-7d8f9a1b2", "istio-proxy", 15*time.Minute, now)
+	wedged.Status.Phase = corev1.PodPending
+	wedged.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:    "istio-proxy",
+			Started: ptr.To(false),
+			Ready:   false,
+			State:   corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		},
+	}
+
+	// Earlier regular initContainer stuck; native sidecar only in PodInitializing -> do NOT blame sidecar.
+	blockedEarlier := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "apps",
+			Name:              "earlier-init-1",
+			UID:               "uid-earlier",
+			CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "wait-db", Image: "busybox"},
+				{Name: "mesh", Image: "envoy", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)},
+			},
+			Containers: []corev1.Container{{Name: "app", Image: "app:v1"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodPending,
+			StartTime: ptr.To(metav1.NewTime(now.Add(-20 * time.Minute))),
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "wait-db", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-20 * time.Minute))}}},
+				{Name: "mesh", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(young, wedged, blockedEarlier)
+	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
+	probetest.FreezeNow(p.Deps, now)
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected startup_wedge failure, got %+v", res)
+	}
+	if !strings.Contains(res.Why, "apps/web[istio-proxy]") || !strings.Contains(res.Why, "startup_wedge") {
+		t.Fatalf("unexpected Why: %s", res.Why)
+	}
+	if strings.Contains(res.Why, "web-7d8f9a1b2-k9m2p") {
+		t.Fatalf("Why must not leak raw pod name: %s", res.Why)
+	}
+	m := probetest.FindMetric(t, "node_automation_native_sidecar_unhealthy", map[string]string{
+		"namespace": "apps",
+		"workload":  "web",
+		"sidecar":   "istio-proxy",
+		"reason":    "startup_wedge",
+	})
+	if m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected startup_wedge metric=1 for normalized workload 'web', got %v", m)
+	}
+	// Ensure no heal ran when opt-in env is false.
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, wedged.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("pod should not be deleted when heal disabled: %v", err)
+	}
+	// Warning event emitted.
+	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != nativeSidecarEventReason {
+		t.Fatalf("expected 1 Warning Event, got %+v (err=%v)", evs.Items, err)
+	}
+
+	// Recover pod and verify gauge series is deleted.
+	wedged.Status.Phase = corev1.PodRunning
+	wedged.Status.InitContainerStatuses[0] = corev1.ContainerStatus{
+		Name: "istio-proxy", Started: ptr.To(true), Ready: true,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}
+	wedged.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, wedged, metav1.UpdateOptions{})
+	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res2.Pass {
+		t.Fatalf("expected Pass after recovery, got %+v", res2)
+	}
+	if m2 := probetest.FindMetric(t, "node_automation_native_sidecar_unhealthy", map[string]string{
+		"namespace": "apps", "workload": "web", "sidecar": "istio-proxy", "reason": "startup_wedge",
+	}); m2 != nil {
+		t.Fatalf("expected recovered metric deleted, got %v", m2)
+	}
+}
+
+func TestNativeSidecarSilentOOMLoopAndTerminationHang(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Pod created 15m ago with 2 OOMKills on sidecar while main stays Running+Ready.
+	oomPod := nativeSidecarMakePod("apps", "orders-5c6d7e8f9-p1", "orders-5c6d7e8f9", "vault-agent", 15*time.Minute, now)
+	oomPod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:         "vault-agent",
+			RestartCount: 2,
+			Started:      ptr.To(true),
+			Ready:        true,
+			State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-2 * time.Minute))}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					Reason:     "OOMKilled",
+					ExitCode:   137,
+					FinishedAt: metav1.NewTime(now.Add(-2 * time.Minute)),
+				},
+			},
+		},
+	}
+	oomPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name:    "app",
+			Started: ptr.To(true),
+			Ready:   true,
+			State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-14 * time.Minute))}},
+		},
+	}
+
+	// Job pod whose main container terminated 3m ago, while sidecar stays Running.
+	jobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "batch",
+			Name:              "nightly-etl-abcde",
+			UID:               "uid-job-pod",
+			CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+			OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: "batch/v1", Kind: "Job", Name: "nightly-etl", Controller: ptr.To(true)},
+			},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "cloudsql-proxy", Image: "proxy:v1", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)},
+			},
+			Containers: []corev1.Container{{Name: "etl", Image: "etl:v1"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "cloudsql-proxy", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-10 * time.Minute))}}},
+			},
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "etl", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.NewTime(now.Add(-3 * time.Minute))}}},
+			},
+		},
+	}
+
+	// Pod with DeletionTimestamp set 3m ago while sidecar stays Running.
+	delPod := nativeSidecarMakePod("apps", "worker-1", "", "log-shipper", 20*time.Minute, now)
+	delPod.Labels = map[string]string{"app.kubernetes.io/name": "worker"}
+	delPod.DeletionTimestamp = ptr.To(metav1.NewTime(now.Add(-3 * time.Minute)))
+	delPod.Finalizers = []string{"kubernetes"}
+	delPod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "log-shipper", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-20 * time.Minute))}}},
+	}
+
+	cs := fake.NewSimpleClientset(oomPod, jobPod, delPod)
+	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
+	probetest.FreezeNow(p.Deps, now)
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected failures, got %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_native_sidecar_unhealthy", map[string]string{
+		"namespace": "apps", "workload": "orders", "sidecar": "vault-agent", "reason": "silent_oom_loop",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected silent_oom_loop metric=1, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_native_sidecar_unhealthy", map[string]string{
+		"namespace": "batch", "workload": "nightly-etl", "sidecar": "cloudsql-proxy", "reason": "termination_hang",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected job termination_hang metric=1, got %v", m)
+	}
+	if m := probetest.FindMetric(t, "node_automation_native_sidecar_unhealthy", map[string]string{
+		"namespace": "apps", "workload": "worker", "sidecar": "log-shipper", "reason": "termination_hang",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected DeletionTimestamp termination_hang metric=1, got %v", m)
+	}
+
+	// Clean up gauges after test.
+	_ = cs.CoreV1().Pods("apps").Delete(ctx, oomPod.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("batch").Delete(ctx, jobPod.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("apps").Delete(ctx, delPod.Name, metav1.DeleteOptions{})
+	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+}
+
+func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
+	t.Setenv(nativeSidecarHealEnv, "true")
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1) Pod eligible for /resize (+25%: 128Mi -> 160Mi).
+	resizePod := nativeSidecarMakePod("apps", "billing-6f7b9c8d4-r1", "billing-6f7b9c8d4", "proxy", 15*time.Minute, now)
+	resizePod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{
+			Name: "proxy", RestartCount: 2, Started: ptr.To(true), Ready: true,
+			State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", FinishedAt: metav1.NewTime(now.Add(-1 * time.Minute))}},
+		},
+	}
+	resizePod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+
+	// 2) Controller-owned wedged pod -> should be bounced via DeletePodHeal.
+	bouncePod := nativeSidecarMakePod("apps", "checkout-6f7b9c8d4-b1", "checkout-6f7b9c8d4", "proxy", 15*time.Minute, now)
+	bouncePod.Status.Phase = corev1.PodPending
+	bouncePod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(false), Ready: false, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+
+	// 3) Standalone wedged pod -> NEVER deleted.
+	standalonePod := nativeSidecarMakePod("apps", "standalone-1", "", "proxy", 15*time.Minute, now)
+	standalonePod.Status.Phase = corev1.PodPending
+	standalonePod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "proxy", Started: ptr.To(false), Ready: false, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+
+	// 4) DB quorum wedged pod -> NEVER deleted.
+	dbPod := nativeSidecarMakePod("db", "pg-cluster-1", "pg-cluster", "backup-agent", 15*time.Minute, now)
+	dbPod.OwnerReferences[0].Kind = "StatefulSet"
+	dbPod.Labels = map[string]string{"app.kubernetes.io/name": "percona"}
+	dbPod.Status.Phase = corev1.PodPending
+	dbPod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+		{Name: "backup-agent", Started: ptr.To(false), Ready: false, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+
+	// 5) Dry-run annotated pod -> resize suppressed, NOT deleted.
+	dryPod := nativeSidecarMakePod("apps", "dry-6f7b9c8d4-d1", "dry-6f7b9c8d4", "proxy", 15*time.Minute, now)
+	dryPod.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
+	dryPod.Status.InitContainerStatuses = resizePod.Status.InitContainerStatuses
+	dryPod.Status.ContainerStatuses = resizePod.Status.ContainerStatuses
+
+	cs := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod, bouncePod, standalonePod, dbPod, dryPod)
+	var resizePatches [][]byte
+	cs.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		if pa.GetSubresource() == "resize" {
+			resizePatches = append(resizePatches, pa.GetPatch())
+			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
+	probetest.FreezeNow(p.Deps, now)
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res.Pass {
+		t.Fatalf("expected check failure when unhealthy pods present")
+	}
+
+	// Verify /resize patch applied ONLY for resizePod (not dryPod) and targeted initContainers with 160Mi.
+	if len(resizePatches) != 1 {
+		t.Fatalf("expected 1 resize patch, got %d", len(resizePatches))
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(resizePatches[0], &parsed); err != nil {
+		t.Fatalf("unmarshal resize patch: %v", err)
+	}
+	specMap := parsed["spec"].(map[string]any)
+	ics := specMap["initContainers"].([]any)
+	ic0 := ics[0].(map[string]any)
+	resMap := ic0["resources"].(map[string]any)["limits"].(map[string]any)
+	if resMap["memory"] != "160Mi" {
+		t.Fatalf("expected +25%% resize to 160Mi, got %v", resMap["memory"])
+	}
+
+	// Verify bouncePod was deleted, while standalonePod, dbPod, dryPod remain.
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, bouncePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected bouncePod to be deleted, err=%v", err)
+	}
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, standalonePod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("standalonePod must NEVER be deleted: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("db").Get(ctx, dbPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("DB quorum pod must NEVER be deleted: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("apps").Get(ctx, dryPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("dry-run pod must NEVER be deleted: %v", err)
+	}
+
+	// Test /resize unsupported (422) -> falls back to DeletePodHeal on controller-owned pod.
+	cs2 := fake.NewSimpleClientset(nativeSidecarReadyNode("worker-1"), resizePod)
+	cs2.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		if pa.GetSubresource() == "resize" {
+			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status:  metav1.StatusFailure,
+				Code:    http.StatusUnprocessableEntity,
+				Reason:  metav1.StatusReasonInvalid,
+				Message: "resize initContainers unsupported",
+			}}
+		}
+		return false, nil, nil
+	})
+	p2 := probetest.NewCheckProber(cs2, nil, NewNativeSidecarHealthGuardCheck)
+	probetest.FreezeNow(p2.Deps, now)
+	_ = probetest.RunCheck(ctx, p2.Deps, p2.Checks[0])
+	if _, err := cs2.CoreV1().Pods("apps").Get(ctx, resizePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected fallback DeletePodHeal when /resize returns 422, err=%v", err)
+	}
+
+	// Verify 2x cap helper directly.
+	orig := resource.MustParse("128Mi")
+	cur := resource.MustParse("220Mi")
+	capped := nativeSidecarComputeNewLimit(cur, orig)
+	if capped.String() != "256Mi" {
+		t.Fatalf("expected 2x cap at 256Mi, got %s", capped.String())
+	}
+	_ = schema.GroupVersionResource{}
+	_ = probefw.Result{}
+}
