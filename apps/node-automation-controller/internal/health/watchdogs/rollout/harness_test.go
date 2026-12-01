@@ -1,0 +1,36 @@
+// harness_test.go — the test wiring the check tests in this package
+// share: the ctx shorthand and the testProber/testProberDyn wrappers
+// binding this package's check constructors to the shared probetest
+// prober (MustCheck, LedgerKeys live in probetest).
+package rollout
+
+import (
+	"context"
+
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+)
+
+var ctx = context.Background()
+
+var harnessChecks = []func(*probefw.Deps) probefw.Check{
+	NewCriticalDaemonSetStarvationCheck,
+	NewDaemonSetRolloutWedgeCheck,
+	NewDeploymentRolloutWedgeCheck,
+	NewInitContainerWedgeGuardCheck,
+	NewReadinessGateWedgeGuardCheck,
+	NewSchedulingGateWedgeGuardCheck,
+	NewStatefulSetRolloutUnstickCheck,
+	NewTopologySpreadZoneDeadlockCheck,
+}
+
+func testProber(cs *fake.Clientset) *probetest.Prober {
+	return probetest.NewCheckProber(cs, nil, harnessChecks...)
+}
+
+func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *probetest.Prober {
+	return probetest.NewCheckProber(cs, dyn, harnessChecks...)
+}

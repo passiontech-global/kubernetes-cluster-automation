@@ -102,7 +102,7 @@ byte-stable with the shell-operator alerts).
   domains split per product once a family is self-contained:
   `health/datastore/{dragonfly,nats,percona,postgres,rabbitmq,scylla}`,
   `health/gitops/olm`, `health/nethealth/{cilium,cloudflared,gateway,linkerd,liqo}`,
-  `health/storage/{localpv,pvc}`, `health/watchdogs/{leases,sprawl}`,
+  `health/storage/{localpv,pvc}`, `health/watchdogs/{apiserver,cronjob,leases,resources,rollout,security,sprawl}`,
   plus the direct `health/nodehealth` and `health/ported` domains;
   `health/clusterhealthprobes` is the sweep module itself and
   `health/probetest` is sanctioned test scaffolding shared across

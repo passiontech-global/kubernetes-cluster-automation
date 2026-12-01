@@ -28,7 +28,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/localpv"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/pvc"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/apiserver"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/cronjob"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/leases"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/resources"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/rollout"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/security"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/sprawl"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -58,13 +63,13 @@ var healthRows = []shared.Module{
 	{Name: "pod-restarts", Group: groupHealth, CheckReg: &shared.CheckReg{Name: ported.CheckNamePodRestarts, New: ported.NewPodRestartsCheck}},
 	{Name: "pod-status-check", Group: groupHealth, CheckReg: &shared.CheckReg{Name: ported.CheckNamePodStatus, New: ported.NewPodStatusCheck}},
 	{Name: "resource-quota-check", Group: groupHealth, CheckReg: &shared.CheckReg{Name: ported.CheckNameResourceQuota, New: ported.NewResourceQuotaCheck}},
-	{Name: "kcm-workqueue-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameKCMWorkqueue, New: watchdogs.NewKcmWorkqueueCheck}},
-	{Name: "operator-workqueue-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameOperatorWorkqueue, New: watchdogs.NewOperatorWorkqueueCheck}},
+	{Name: "kcm-workqueue-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameKCMWorkqueue, New: apiserver.NewKcmWorkqueueCheck}},
+	{Name: "operator-workqueue-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameOperatorWorkqueue, New: apiserver.NewOperatorWorkqueueCheck}},
 	{Name: "stateful-masterless-services", Group: groupHealth, CheckReg: &shared.CheckReg{Name: datastore.CheckNameStatefulMasterless, New: datastore.NewStatefulMasterlessCheck}},
 	{Name: "rabbitmq-suspended-listener", Group: groupHealth, CheckReg: &shared.CheckReg{Name: rabbitmq.CheckNameRabbitMQSuspended, New: rabbitmq.NewRabbitMQSuspendedCheck}},
 	{Name: "localpv-stranded-pods", Group: groupHealth, CheckReg: &shared.CheckReg{Name: localpv.CheckNameLocalPVStranded, New: localpv.NewLocalPVStrandedCheck}},
 	{Name: "olm-subscription-health", Group: groupHealth, CheckReg: &shared.CheckReg{Name: olm.CheckNameOLMHealth, New: olm.NewOlmHealthCheck}},
-	{Name: "scheduler-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameSchedulerWatchdog, New: watchdogs.NewSchedulerWatchdogCheck}},
+	{Name: "scheduler-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameSchedulerWatchdog, New: apiserver.NewSchedulerWatchdogCheck}},
 	{Name: "mesh-controlplane-watchdog", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameMeshWatchdog, New: watchdogs.NewMeshControlPlaneCheck}},
 	{Name: "node-hang-precordon", Group: groupHealth, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameNodeHang, New: nodehealth.NewNodeHangCheck}},
 	{Name: "linkerd-endpoint-sync", Group: groupHealth, CheckReg: &shared.CheckReg{Name: linkerd.CheckNameLinkerdEndpointSync, New: linkerd.NewLinkerdEndpointSyncCheck}},
@@ -103,7 +108,7 @@ var healthRows = []shared.Module{
 	{Name: "cilium-datapath-map-guard", Group: groupHealth, CheckReg: &shared.CheckReg{Name: cilium.CheckNameCiliumDatapathMapGuard, New: cilium.NewCiliumDatapathMapGuardCheck}},
 	{Name: "cilium-l2-lease-guard", Group: groupHealth, CheckReg: &shared.CheckReg{Name: cilium.CheckNameCiliumL2LeaseGuard, New: cilium.NewCiliumL2LeaseGuardCheck}},
 	{Name: "observability-pipeline-guard", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameObservabilityPipelineGuard, New: watchdogs.NewObservabilityPipelineGuardCheck}},
-	{Name: "apiserver-relist-storm-breaker", Group: groupHealth, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAPIServerRelistStorm, New: watchdogs.NewAPIServerRelistStormCheck}},
+	{Name: "apiserver-relist-storm-breaker", Group: groupHealth, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerRelistStorm, New: apiserver.NewAPIServerRelistStormCheck}},
 	// The gated gitops check rows carry the section's only per-check
 	// registration gates; they close out the roster — the sweep
 	// order contract puts them after the always-on block.
@@ -120,72 +125,72 @@ var healthRows = []shared.Module{
 	// apf-selfheal-shield — keeps the APF PriorityLevelConfiguration/
 	// FlowSchema shield for self-heal traffic converged (appended per
 	// the self-healing wave's roster order).
-	{Name: "apf-selfheal-shield", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APF_SHIELD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAPFSelfHealShield, New: watchdogs.NewAPFSelfHealShieldCheck}},
+	{Name: "apf-selfheal-shield", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APF_SHIELD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPFSelfHealShield, New: apiserver.NewAPFSelfHealShieldCheck}},
 	// The three L3 workload/drain unstickers — appended after the APF
 	// row per the self-healing wave's roster order.
-	{Name: "statefulset-rollout-unstick", Group: groupHealth, GateEnv: "NODE_AUTOMATION_STATEFULSET_ROLLOUT_UNSTICK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameStatefulSetRolloutUnstick, New: watchdogs.NewStatefulSetRolloutUnstickCheck}},
-	{Name: "daemonset-rollout-wedge", Group: groupHealth, GateEnv: "NODE_AUTOMATION_DAEMONSET_ROLLOUT_WEDGE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameDaemonSetRolloutWedge, New: watchdogs.NewDaemonSetRolloutWedgeCheck}},
-	{Name: "cronjob-forbid-zombie", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRONJOB_FORBID_ZOMBIE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameCronJobForbidZombie, New: watchdogs.NewCronJobForbidZombieCheck}},
+	{Name: "statefulset-rollout-unstick", Group: groupHealth, GateEnv: "NODE_AUTOMATION_STATEFULSET_ROLLOUT_UNSTICK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameStatefulSetRolloutUnstick, New: rollout.NewStatefulSetRolloutUnstickCheck}},
+	{Name: "daemonset-rollout-wedge", Group: groupHealth, GateEnv: "NODE_AUTOMATION_DAEMONSET_ROLLOUT_WEDGE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameDaemonSetRolloutWedge, New: rollout.NewDaemonSetRolloutWedgeCheck}},
+	{Name: "cronjob-forbid-zombie", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRONJOB_FORBID_ZOMBIE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: cronjob.CheckNameCronJobForbidZombie, New: cronjob.NewCronJobForbidZombieCheck}},
 	// The six self-healing wave-2 checks — appended after the
 	// existing roster per the plan; each carries its own
 	// NODE_AUTOMATION_*_ENABLED registration gate.
-	{Name: "apiserver-write-storm-breaker", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WRITE_STORM_BREAKER_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAPIServerWriteStorm, New: watchdogs.NewAPIServerWriteStormCheck}},
-	{Name: "critical-daemonset-starvation", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRITICAL_DS_STARVATION_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameCriticalDSStarvation, New: watchdogs.NewCriticalDaemonSetStarvationCheck}},
+	{Name: "apiserver-write-storm-breaker", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WRITE_STORM_BREAKER_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerWriteStorm, New: apiserver.NewAPIServerWriteStormCheck}},
+	{Name: "critical-daemonset-starvation", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRITICAL_DS_STARVATION_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameCriticalDSStarvation, New: rollout.NewCriticalDaemonSetStarvationCheck}},
 	{Name: "coredns-forward-saturation", Group: groupHealth, GateEnv: "NODE_AUTOMATION_COREDNS_FORWARD_SATURATION_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameCoreDNSForwardSaturation, New: nethealth.NewCoreDNSForwardSaturationCheck}},
 	{Name: "hpa-scaling-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_HPA_SCALING_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameHPAScalingGuard, New: gitops.NewHPAScalingGuardCheck}},
-	{Name: "deployment-rollout-wedge", Group: groupHealth, GateEnv: "NODE_AUTOMATION_DEPLOYMENT_ROLLOUT_WEDGE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameDeploymentRolloutWedge, New: watchdogs.NewDeploymentRolloutWedgeCheck}},
-	{Name: "subpath-config-drift", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SUBPATH_CONFIG_DRIFT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameSubPathConfigDrift, New: watchdogs.NewSubPathConfigDriftCheck}},
+	{Name: "deployment-rollout-wedge", Group: groupHealth, GateEnv: "NODE_AUTOMATION_DEPLOYMENT_ROLLOUT_WEDGE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameDeploymentRolloutWedge, New: rollout.NewDeploymentRolloutWedgeCheck}},
+	{Name: "subpath-config-drift", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SUBPATH_CONFIG_DRIFT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameSubPathConfigDrift, New: resources.NewSubPathConfigDriftCheck}},
 	// Self-healing wave-3 checks — appended at end of healthRows.
 	{Name: "service-selector-blackhole", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SERVICE_BLACKHOLE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameServiceSelectorBlackhole, New: nethealth.NewServiceSelectorBlackholeCheck}},
-	{Name: "topology-spread-zone-deadlock", Group: groupHealth, GateEnv: "NODE_AUTOMATION_TOPOLOGY_ZONE_DEADLOCK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameTopologyZoneDeadlock, New: watchdogs.NewTopologySpreadZoneDeadlockCheck}},
+	{Name: "topology-spread-zone-deadlock", Group: groupHealth, GateEnv: "NODE_AUTOMATION_TOPOLOGY_ZONE_DEADLOCK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameTopologyZoneDeadlock, New: rollout.NewTopologySpreadZoneDeadlockCheck}},
 	// Wave 4A checks — appended at end of healthRows.
-	{Name: "admission-security-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ADMISSION_SECURITY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAdmissionSecurityGuard, New: watchdogs.NewAdmissionSecurityGuardCheck}},
+	{Name: "admission-security-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ADMISSION_SECURITY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameAdmissionSecurityGuard, New: security.NewAdmissionSecurityGuardCheck}},
 	// Wave 4B checks — appended at end of healthRows.
 	{Name: "cilium-policy-bgp-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CILIUM_POLICY_BGP_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: cilium.CheckNameCiliumPolicyBGPGuard, New: cilium.NewCiliumPolicyBGPGuardCheck}},
 	{Name: "service-traffic-policy-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SERVICE_TRAFFIC_POLICY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameServiceTrafficPolicyGuard, New: nethealth.NewServiceTrafficPolicyGuardCheck}},
 	{Name: "pvc-lifecycle-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_PVC_LIFECYCLE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNamePVCLifecycleGuard, New: pvc.NewPVCLifecycleGuardCheck}},
-	{Name: "workload-admission-block-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKLOAD_ADMISSION_BLOCK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameWorkloadAdmissionBlockGuard, New: watchdogs.NewWorkloadAdmissionBlockGuardCheck}},
+	{Name: "workload-admission-block-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKLOAD_ADMISSION_BLOCK_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameWorkloadAdmissionBlockGuard, New: security.NewWorkloadAdmissionBlockGuardCheck}},
 	// Wave 4C checks — appended at end of healthRows.
 	{Name: "gitops-mass-prune-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_GITOPS_MASS_PRUNE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameGitOpsMassPruneGuard, New: gitops.NewGitOpsMassPruneGuardCheck}},
 	{Name: "image-resilience-auditor", Group: groupHealth, GateEnv: "NODE_AUTOMATION_IMAGE_RESILIENCE_AUDITOR_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameImageResilienceAuditor, New: nodehealth.NewImageResilienceAuditorCheck}},
 	// Wave 5 checks — appended at end of healthRows.
 	{Name: "volumesnapshot-lifecycle-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_VOLUMESNAPSHOT_LIFECYCLE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameVolumeSnapshotLifecycleGuard, New: pvc.NewVolumeSnapshotLifecycleGuardCheck}},
 	{Name: "dra-claim-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_DRA_CLAIM_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameDRAClaimWedgeGuard, New: nodehealth.NewDRAClaimWedgeGuardCheck}},
-	{Name: "pod-resize-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_POD_RESIZE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNamePodResizeWedgeGuard, New: watchdogs.NewPodResizeWedgeGuardCheck}},
-	{Name: "ingress-nginx-retirement-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INGRESS_NGINX_RETIREMENT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameIngressNginxRetirementGuard, New: watchdogs.NewIngressNginxRetirementGuardCheck}},
+	{Name: "pod-resize-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_POD_RESIZE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNamePodResizeWedgeGuard, New: resources.NewPodResizeWedgeGuardCheck}},
+	{Name: "ingress-nginx-retirement-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INGRESS_NGINX_RETIREMENT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameIngressNginxRetirementGuard, New: security.NewIngressNginxRetirementGuardCheck}},
 	{Name: "workload-connection-skew-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKLOAD_CONNECTION_SKEW_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: connectionskew.CheckNameWorkloadConnectionSkewGuard, New: connectionskew.NewWorkloadConnectionSkewGuardCheck}},
 	// Wave 6 checks — appended at end of healthRows.
 	{Name: "pvc-auto-expand", Group: groupHealth, GateEnv: "NODE_AUTOMATION_PVC_AUTO_EXPAND_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNamePVCAutoExpand, New: pvc.NewPVCAutoExpandCheck}},
-	{Name: "oom-inplace-resize-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_OOM_INPLACE_RESIZE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameOOMInplaceResizeGuard, New: watchdogs.NewOOMInplaceResizeGuardCheck}},
+	{Name: "oom-inplace-resize-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_OOM_INPLACE_RESIZE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameOOMInplaceResizeGuard, New: resources.NewOOMInplaceResizeGuardCheck}},
 	{Name: "netpol-egress-lockout-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_NETPOL_EGRESS_LOCKOUT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameNetpolEgressLockoutGuard, New: nethealth.NewNetpolEgressLockoutGuardCheck}},
 	{Name: "service-cidr-exhaustion-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SERVICE_CIDR_EXHAUSTION_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameServiceCIDRExhaustionGuard, New: nethealth.NewServiceCIDRExhaustionGuardCheck}},
-	{Name: "root-ca-drift-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ROOT_CA_DRIFT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameRootCADriftGuard, New: watchdogs.NewRootCADriftGuardCheck}},
-	{Name: "kms-secret-canary-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KMS_CANARY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameKMSCanaryGuard, New: watchdogs.NewKMSCanaryGuardCheck}},
-	{Name: "crd-stored-versions-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRD_STORED_VERSIONS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameCRDStoredVersionsGuard, New: watchdogs.NewCRDStoredVersionsGuardCheck}},
-	{Name: "autoscaler-quota-posture-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_AUTOSCALER_QUOTA_POSTURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAutoscalerQuotaPostureGuard, New: watchdogs.NewAutoscalerQuotaPostureGuardCheck}},
+	{Name: "root-ca-drift-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ROOT_CA_DRIFT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameRootCADriftGuard, New: security.NewRootCADriftGuardCheck}},
+	{Name: "kms-secret-canary-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KMS_CANARY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameKMSCanaryGuard, New: security.NewKMSCanaryGuardCheck}},
+	{Name: "crd-stored-versions-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRD_STORED_VERSIONS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameCRDStoredVersionsGuard, New: apiserver.NewCRDStoredVersionsGuardCheck}},
+	{Name: "autoscaler-quota-posture-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_AUTOSCALER_QUOTA_POSTURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameAutoscalerQuotaPostureGuard, New: resources.NewAutoscalerQuotaPostureGuardCheck}},
 	{Name: "zone-gray-failure-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ZONE_GRAY_FAILURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameZoneGrayFailureGuard, New: nodehealth.NewZoneGrayFailureGuardCheck}},
-	{Name: "init-container-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INIT_CONTAINER_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameInitContainerWedgeGuard, New: watchdogs.NewInitContainerWedgeGuardCheck}},
+	{Name: "init-container-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INIT_CONTAINER_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameInitContainerWedgeGuard, New: rollout.NewInitContainerWedgeGuardCheck}},
 	// Wave 7 standalone checks — appended at end of healthRows.
-	{Name: "readiness-gate-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_READINESS_GATE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameReadinessGateWedgeGuard, New: watchdogs.NewReadinessGateWedgeGuardCheck}},
-	{Name: "scheduling-gate-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SCHEDULING_GATE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameSchedulingGateWedgeGuard, New: watchdogs.NewSchedulingGateWedgeGuardCheck}},
-	{Name: "workload-dangling-refs-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKLOAD_DANGLING_REFS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameWorkloadDanglingRefsGuard, New: watchdogs.NewWorkloadDanglingRefsGuardCheck}},
+	{Name: "readiness-gate-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_READINESS_GATE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameReadinessGateWedgeGuard, New: rollout.NewReadinessGateWedgeGuardCheck}},
+	{Name: "scheduling-gate-wedge-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SCHEDULING_GATE_WEDGE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: rollout.CheckNameSchedulingGateWedgeGuard, New: rollout.NewSchedulingGateWedgeGuardCheck}},
+	{Name: "workload-dangling-refs-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKLOAD_DANGLING_REFS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameWorkloadDanglingRefsGuard, New: resources.NewWorkloadDanglingRefsGuardCheck}},
 	{Name: "service-lb-lifecycle-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SERVICE_LB_LIFECYCLE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameServiceLBLifecycleGuard, New: nethealth.NewServiceLBLifecycleGuardCheck}},
-	{Name: "apiserver-admission-token-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_ADMISSION_TOKEN_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAPIServerAdmissionTokenGuard, New: watchdogs.NewAPIServerAdmissionTokenGuardCheck}},
-	{Name: "k8s-upgrade-gang-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K8S_UPGRADE_GANG_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameK8sUpgradeGangGuard, New: watchdogs.NewK8sUpgradeGangGuardCheck}},
+	{Name: "apiserver-admission-token-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_ADMISSION_TOKEN_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerAdmissionTokenGuard, New: apiserver.NewAPIServerAdmissionTokenGuardCheck}},
+	{Name: "k8s-upgrade-gang-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_K8S_UPGRADE_GANG_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameK8sUpgradeGangGuard, New: resources.NewK8sUpgradeGangGuardCheck}},
 	{Name: "cluster-hygiene-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CLUSTER_HYGIENE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameClusterHygieneGuard, New: nodehealth.NewClusterHygieneGuardCheck}},
 	// Wave 8 standalone checks — appended at end of healthRows.
 	{Name: "csi-stale-volume-inuse-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CSI_STALE_VOLUME_INUSE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: pvc.CheckNameCSIStaleVolumeInUseGuard, New: pvc.NewCSIStaleVolumeInUseGuard}},
 	{Name: "autoscaler-runaway-breaker", Group: groupHealth, GateEnv: "NODE_AUTOMATION_AUTOSCALER_RUNAWAY_BREAKER_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameAutoscalerRunawayBreaker, New: gitops.NewAutoscalerRunawayBreaker}},
 	{Name: "pod-terminating-sigkill-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_POD_TERMINATING_SIGKILL_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNamePodTerminatingSigkillGuard, New: nodehealth.NewPodTerminatingSigkillGuard}},
 	{Name: "service-endpoints-hygiene-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_SERVICE_ENDPOINTS_HYGIENE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameServiceEndpointsHygieneGuard, New: nethealth.NewServiceEndpointsHygieneGuard}},
-	{Name: "env-secret-config-drift", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ENV_SECRET_CONFIG_DRIFT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameEnvSecretConfigDrift, New: watchdogs.NewEnvSecretConfigDrift}},
-	{Name: "cronjob-allow-runaway-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRONJOB_ALLOW_RUNAWAY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameCronJobAllowRunawayGuard, New: watchdogs.NewCronJobAllowRunawayGuard}},
-	{Name: "apiserver-event-churn-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_EVENT_CHURN_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameAPIServerEventChurnGuard, New: watchdogs.NewAPIServerEventChurnGuard}},
-	{Name: "kyverno-updaterequest-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KYVERNO_UPDATEREQUEST_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameKyvernoUpdateRequestGuard, New: watchdogs.NewKyvernoUpdateRequestGuard}},
+	{Name: "env-secret-config-drift", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ENV_SECRET_CONFIG_DRIFT_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameEnvSecretConfigDrift, New: resources.NewEnvSecretConfigDrift}},
+	{Name: "cronjob-allow-runaway-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CRONJOB_ALLOW_RUNAWAY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: cronjob.CheckNameCronJobAllowRunawayGuard, New: cronjob.NewCronJobAllowRunawayGuard}},
+	{Name: "apiserver-event-churn-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_APISERVER_EVENT_CHURN_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameAPIServerEventChurnGuard, New: apiserver.NewAPIServerEventChurnGuard}},
+	{Name: "kyverno-updaterequest-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KYVERNO_UPDATEREQUEST_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameKyvernoUpdateRequestGuard, New: security.NewKyvernoUpdateRequestGuard}},
 	// Wave 9 standalone checks — appended at end of healthRows.
-	{Name: "kms-secret-migrator", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KMS_SECRET_MIGRATOR_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameKMSSecretMigrator, New: watchdogs.NewKMSSecretMigrator}},
-	{Name: "liveness-probe-cascade-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_LIVENESS_PROBE_CASCADE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameLivenessProbeCascadeGuard, New: watchdogs.NewLivenessProbeCascadeGuard}},
-	{Name: "cpu-cfs-throttle-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CPU_CFS_THROTTLE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: watchdogs.CheckNameCPUCFSThrottleGuard, New: watchdogs.NewCPUCFSThrottleGuard}},
+	{Name: "kms-secret-migrator", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KMS_SECRET_MIGRATOR_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameKMSSecretMigrator, New: security.NewKMSSecretMigrator}},
+	{Name: "liveness-probe-cascade-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_LIVENESS_PROBE_CASCADE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameLivenessProbeCascadeGuard, New: resources.NewLivenessProbeCascadeGuard}},
+	{Name: "cpu-cfs-throttle-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CPU_CFS_THROTTLE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameCPUCFSThrottleGuard, New: resources.NewCPUCFSThrottleGuard}},
 	{Name: "autoscaler-nodeclaim-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_AUTOSCALER_NODECLAIM_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameAutoscalerNodeClaimGuard, New: nodehealth.NewAutoscalerNodeClaimGuard}},
 	{Name: "externaldns-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_EXTERNALDNS_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameExternalDNSHealthGuard, New: nethealth.NewExternalDNSHealthGuard}},
 	{Name: "argo-rollouts-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ARGO_ROLLOUTS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameArgoRolloutsGuard, New: gitops.NewArgoRolloutsGuard}},

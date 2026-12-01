@@ -16,37 +16,10 @@ import (
 
 var ctx = context.Background()
 
-// harnessChecks is this package's check roster in sweep order — both
-// wrappers below pass the same slice through probetest.NewCheckProber.
 var harnessChecks = []func(*probefw.Deps) probefw.Check{
-	NewKcmWorkqueueCheck,
-	NewOperatorWorkqueueCheck,
-	NewSchedulerWatchdogCheck,
 	NewMeshControlPlaneCheck,
 	NewObservabilityPipelineGuardCheck,
 	NewOnePasswordConnectSyncCheck,
-	NewAPIServerRelistStormCheck,
-	NewAPFSelfHealShieldCheck,
-	NewStatefulSetRolloutUnstickCheck,
-	NewDaemonSetRolloutWedgeCheck,
-	NewCronJobForbidZombieCheck,
-	NewTopologySpreadZoneDeadlockCheck,
-	NewAdmissionSecurityGuardCheck,
-	NewWorkloadAdmissionBlockGuardCheck,
-	NewPodResizeWedgeGuardCheck,
-	NewIngressNginxRetirementGuardCheck,
-	NewReadinessGateWedgeGuardCheck,
-	NewSchedulingGateWedgeGuardCheck,
-	NewWorkloadDanglingRefsGuardCheck,
-	NewAPIServerAdmissionTokenGuardCheck,
-	NewK8sUpgradeGangGuardCheck,
-	NewEnvSecretConfigDrift,
-	NewCronJobAllowRunawayGuard,
-	NewAPIServerEventChurnGuard,
-	NewKyvernoUpdateRequestGuard,
-	NewKMSSecretMigrator,
-	NewLivenessProbeCascadeGuard,
-	NewCPUCFSThrottleGuard,
 }
 
 func testProber(cs *fake.Clientset) *probetest.Prober {

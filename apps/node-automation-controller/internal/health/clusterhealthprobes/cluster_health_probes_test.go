@@ -42,7 +42,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/localpv"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/pvc"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/apiserver"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/cronjob"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/leases"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/resources"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/rollout"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/security"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/sprawl"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -92,13 +97,13 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: ported.CheckNamePodRestarts, New: ported.NewPodRestartsCheck},
 		{Name: ported.CheckNamePodStatus, New: ported.NewPodStatusCheck},
 		{Name: ported.CheckNameResourceQuota, New: ported.NewResourceQuotaCheck},
-		{Name: watchdogs.CheckNameKCMWorkqueue, New: watchdogs.NewKcmWorkqueueCheck},
-		{Name: watchdogs.CheckNameOperatorWorkqueue, New: watchdogs.NewOperatorWorkqueueCheck},
+		{Name: apiserver.CheckNameKCMWorkqueue, New: apiserver.NewKcmWorkqueueCheck},
+		{Name: apiserver.CheckNameOperatorWorkqueue, New: apiserver.NewOperatorWorkqueueCheck},
 		{Name: datastore.CheckNameStatefulMasterless, New: datastore.NewStatefulMasterlessCheck},
 		{Name: rabbitmq.CheckNameRabbitMQSuspended, New: rabbitmq.NewRabbitMQSuspendedCheck},
 		{Name: localpv.CheckNameLocalPVStranded, New: localpv.NewLocalPVStrandedCheck},
 		{Name: olm.CheckNameOLMHealth, New: olm.NewOlmHealthCheck},
-		{Name: watchdogs.CheckNameSchedulerWatchdog, New: watchdogs.NewSchedulerWatchdogCheck},
+		{Name: apiserver.CheckNameSchedulerWatchdog, New: apiserver.NewSchedulerWatchdogCheck},
 		{Name: watchdogs.CheckNameMeshWatchdog, New: watchdogs.NewMeshControlPlaneCheck},
 		{Name: nodehealth.CheckNameNodeHang, New: nodehealth.NewNodeHangCheck},
 		{Name: linkerd.CheckNameLinkerdEndpointSync, New: linkerd.NewLinkerdEndpointSyncCheck},
@@ -137,7 +142,7 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: cilium.CheckNameCiliumDatapathMapGuard, New: cilium.NewCiliumDatapathMapGuardCheck},
 		{Name: cilium.CheckNameCiliumL2LeaseGuard, New: cilium.NewCiliumL2LeaseGuardCheck},
 		{Name: watchdogs.CheckNameObservabilityPipelineGuard, New: watchdogs.NewObservabilityPipelineGuardCheck},
-		{Name: watchdogs.CheckNameAPIServerRelistStorm, New: watchdogs.NewAPIServerRelistStormCheck},
+		{Name: apiserver.CheckNameAPIServerRelistStorm, New: apiserver.NewAPIServerRelistStormCheck},
 		// The three gated gitops rows close out the roster —
 		// the sweep-order contract keeps them after the always-on
 		// sequence.
@@ -146,63 +151,63 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: gitops.CheckNameImagePullSecretAuditor, New: gitops.NewImagePullSecretAuditorCheck},
 		{Name: gitops.CheckNameArgoCDAgentSpin, New: gitops.NewArgoCDAgentSpinCheck},
 		{Name: nethealth.CheckNameApiserverNodeReachability, New: nethealth.NewApiserverNodeReachabilityCheck},
-		{Name: watchdogs.CheckNameAPFSelfHealShield, New: watchdogs.NewAPFSelfHealShieldCheck},
-		{Name: watchdogs.CheckNameStatefulSetRolloutUnstick, New: watchdogs.NewStatefulSetRolloutUnstickCheck},
-		{Name: watchdogs.CheckNameDaemonSetRolloutWedge, New: watchdogs.NewDaemonSetRolloutWedgeCheck},
-		{Name: watchdogs.CheckNameCronJobForbidZombie, New: watchdogs.NewCronJobForbidZombieCheck},
-		{Name: watchdogs.CheckNameAPIServerWriteStorm, New: watchdogs.NewAPIServerWriteStormCheck},
-		{Name: watchdogs.CheckNameCriticalDSStarvation, New: watchdogs.NewCriticalDaemonSetStarvationCheck},
+		{Name: apiserver.CheckNameAPFSelfHealShield, New: apiserver.NewAPFSelfHealShieldCheck},
+		{Name: rollout.CheckNameStatefulSetRolloutUnstick, New: rollout.NewStatefulSetRolloutUnstickCheck},
+		{Name: rollout.CheckNameDaemonSetRolloutWedge, New: rollout.NewDaemonSetRolloutWedgeCheck},
+		{Name: cronjob.CheckNameCronJobForbidZombie, New: cronjob.NewCronJobForbidZombieCheck},
+		{Name: apiserver.CheckNameAPIServerWriteStorm, New: apiserver.NewAPIServerWriteStormCheck},
+		{Name: rollout.CheckNameCriticalDSStarvation, New: rollout.NewCriticalDaemonSetStarvationCheck},
 		{Name: nethealth.CheckNameCoreDNSForwardSaturation, New: nethealth.NewCoreDNSForwardSaturationCheck},
 		{Name: gitops.CheckNameHPAScalingGuard, New: gitops.NewHPAScalingGuardCheck},
-		{Name: watchdogs.CheckNameDeploymentRolloutWedge, New: watchdogs.NewDeploymentRolloutWedgeCheck},
-		{Name: watchdogs.CheckNameSubPathConfigDrift, New: watchdogs.NewSubPathConfigDriftCheck},
+		{Name: rollout.CheckNameDeploymentRolloutWedge, New: rollout.NewDeploymentRolloutWedgeCheck},
+		{Name: resources.CheckNameSubPathConfigDrift, New: resources.NewSubPathConfigDriftCheck},
 		{Name: nethealth.CheckNameServiceSelectorBlackhole, New: nethealth.NewServiceSelectorBlackholeCheck},
-		{Name: watchdogs.CheckNameTopologyZoneDeadlock, New: watchdogs.NewTopologySpreadZoneDeadlockCheck},
-		{Name: watchdogs.CheckNameAdmissionSecurityGuard, New: watchdogs.NewAdmissionSecurityGuardCheck},
+		{Name: rollout.CheckNameTopologyZoneDeadlock, New: rollout.NewTopologySpreadZoneDeadlockCheck},
+		{Name: security.CheckNameAdmissionSecurityGuard, New: security.NewAdmissionSecurityGuardCheck},
 		{Name: cilium.CheckNameCiliumPolicyBGPGuard, New: cilium.NewCiliumPolicyBGPGuardCheck},
 		{Name: nethealth.CheckNameServiceTrafficPolicyGuard, New: nethealth.NewServiceTrafficPolicyGuardCheck},
 		{Name: pvc.CheckNamePVCLifecycleGuard, New: pvc.NewPVCLifecycleGuardCheck},
-		{Name: watchdogs.CheckNameWorkloadAdmissionBlockGuard, New: watchdogs.NewWorkloadAdmissionBlockGuardCheck},
+		{Name: security.CheckNameWorkloadAdmissionBlockGuard, New: security.NewWorkloadAdmissionBlockGuardCheck},
 		{Name: gitops.CheckNameGitOpsMassPruneGuard, New: gitops.NewGitOpsMassPruneGuardCheck},
 		{Name: nodehealth.CheckNameImageResilienceAuditor, New: nodehealth.NewImageResilienceAuditorCheck},
 		// Wave 5 checks — appended at end of healthRows.
 		{Name: pvc.CheckNameVolumeSnapshotLifecycleGuard, New: pvc.NewVolumeSnapshotLifecycleGuardCheck},
 		{Name: nodehealth.CheckNameDRAClaimWedgeGuard, New: nodehealth.NewDRAClaimWedgeGuardCheck},
-		{Name: watchdogs.CheckNamePodResizeWedgeGuard, New: watchdogs.NewPodResizeWedgeGuardCheck},
-		{Name: watchdogs.CheckNameIngressNginxRetirementGuard, New: watchdogs.NewIngressNginxRetirementGuardCheck},
+		{Name: resources.CheckNamePodResizeWedgeGuard, New: resources.NewPodResizeWedgeGuardCheck},
+		{Name: security.CheckNameIngressNginxRetirementGuard, New: security.NewIngressNginxRetirementGuardCheck},
 		{Name: connectionskew.CheckNameWorkloadConnectionSkewGuard, New: connectionskew.NewWorkloadConnectionSkewGuardCheck},
 		// Wave 6 checks — appended at end of healthRows.
 		{Name: pvc.CheckNamePVCAutoExpand, New: pvc.NewPVCAutoExpandCheck},
-		{Name: watchdogs.CheckNameOOMInplaceResizeGuard, New: watchdogs.NewOOMInplaceResizeGuardCheck},
+		{Name: resources.CheckNameOOMInplaceResizeGuard, New: resources.NewOOMInplaceResizeGuardCheck},
 		{Name: nethealth.CheckNameNetpolEgressLockoutGuard, New: nethealth.NewNetpolEgressLockoutGuardCheck},
 		{Name: nethealth.CheckNameServiceCIDRExhaustionGuard, New: nethealth.NewServiceCIDRExhaustionGuardCheck},
-		{Name: watchdogs.CheckNameRootCADriftGuard, New: watchdogs.NewRootCADriftGuardCheck},
-		{Name: watchdogs.CheckNameKMSCanaryGuard, New: watchdogs.NewKMSCanaryGuardCheck},
-		{Name: watchdogs.CheckNameCRDStoredVersionsGuard, New: watchdogs.NewCRDStoredVersionsGuardCheck},
-		{Name: watchdogs.CheckNameAutoscalerQuotaPostureGuard, New: watchdogs.NewAutoscalerQuotaPostureGuardCheck},
+		{Name: security.CheckNameRootCADriftGuard, New: security.NewRootCADriftGuardCheck},
+		{Name: security.CheckNameKMSCanaryGuard, New: security.NewKMSCanaryGuardCheck},
+		{Name: apiserver.CheckNameCRDStoredVersionsGuard, New: apiserver.NewCRDStoredVersionsGuardCheck},
+		{Name: resources.CheckNameAutoscalerQuotaPostureGuard, New: resources.NewAutoscalerQuotaPostureGuardCheck},
 		{Name: nodehealth.CheckNameZoneGrayFailureGuard, New: nodehealth.NewZoneGrayFailureGuardCheck},
-		{Name: watchdogs.CheckNameInitContainerWedgeGuard, New: watchdogs.NewInitContainerWedgeGuardCheck},
+		{Name: rollout.CheckNameInitContainerWedgeGuard, New: rollout.NewInitContainerWedgeGuardCheck},
 		// Wave 7 standalone checks — appended at end of healthRows.
-		{Name: watchdogs.CheckNameReadinessGateWedgeGuard, New: watchdogs.NewReadinessGateWedgeGuardCheck},
-		{Name: watchdogs.CheckNameSchedulingGateWedgeGuard, New: watchdogs.NewSchedulingGateWedgeGuardCheck},
-		{Name: watchdogs.CheckNameWorkloadDanglingRefsGuard, New: watchdogs.NewWorkloadDanglingRefsGuardCheck},
+		{Name: rollout.CheckNameReadinessGateWedgeGuard, New: rollout.NewReadinessGateWedgeGuardCheck},
+		{Name: rollout.CheckNameSchedulingGateWedgeGuard, New: rollout.NewSchedulingGateWedgeGuardCheck},
+		{Name: resources.CheckNameWorkloadDanglingRefsGuard, New: resources.NewWorkloadDanglingRefsGuardCheck},
 		{Name: nethealth.CheckNameServiceLBLifecycleGuard, New: nethealth.NewServiceLBLifecycleGuardCheck},
-		{Name: watchdogs.CheckNameAPIServerAdmissionTokenGuard, New: watchdogs.NewAPIServerAdmissionTokenGuardCheck},
-		{Name: watchdogs.CheckNameK8sUpgradeGangGuard, New: watchdogs.NewK8sUpgradeGangGuardCheck},
+		{Name: apiserver.CheckNameAPIServerAdmissionTokenGuard, New: apiserver.NewAPIServerAdmissionTokenGuardCheck},
+		{Name: resources.CheckNameK8sUpgradeGangGuard, New: resources.NewK8sUpgradeGangGuardCheck},
 		{Name: nodehealth.CheckNameClusterHygieneGuard, New: nodehealth.NewClusterHygieneGuardCheck},
 		// Wave 8 standalone checks — appended at end of healthRows.
 		{Name: pvc.CheckNameCSIStaleVolumeInUseGuard, New: pvc.NewCSIStaleVolumeInUseGuard},
 		{Name: gitops.CheckNameAutoscalerRunawayBreaker, New: gitops.NewAutoscalerRunawayBreaker},
 		{Name: nodehealth.CheckNamePodTerminatingSigkillGuard, New: nodehealth.NewPodTerminatingSigkillGuard},
 		{Name: nethealth.CheckNameServiceEndpointsHygieneGuard, New: nethealth.NewServiceEndpointsHygieneGuard},
-		{Name: watchdogs.CheckNameEnvSecretConfigDrift, New: watchdogs.NewEnvSecretConfigDrift},
-		{Name: watchdogs.CheckNameCronJobAllowRunawayGuard, New: watchdogs.NewCronJobAllowRunawayGuard},
-		{Name: watchdogs.CheckNameAPIServerEventChurnGuard, New: watchdogs.NewAPIServerEventChurnGuard},
-		{Name: watchdogs.CheckNameKyvernoUpdateRequestGuard, New: watchdogs.NewKyvernoUpdateRequestGuard},
+		{Name: resources.CheckNameEnvSecretConfigDrift, New: resources.NewEnvSecretConfigDrift},
+		{Name: cronjob.CheckNameCronJobAllowRunawayGuard, New: cronjob.NewCronJobAllowRunawayGuard},
+		{Name: apiserver.CheckNameAPIServerEventChurnGuard, New: apiserver.NewAPIServerEventChurnGuard},
+		{Name: security.CheckNameKyvernoUpdateRequestGuard, New: security.NewKyvernoUpdateRequestGuard},
 		// Wave 9 standalone checks — appended at end of healthRows.
-		{Name: watchdogs.CheckNameKMSSecretMigrator, New: watchdogs.NewKMSSecretMigrator},
-		{Name: watchdogs.CheckNameLivenessProbeCascadeGuard, New: watchdogs.NewLivenessProbeCascadeGuard},
-		{Name: watchdogs.CheckNameCPUCFSThrottleGuard, New: watchdogs.NewCPUCFSThrottleGuard},
+		{Name: security.CheckNameKMSSecretMigrator, New: security.NewKMSSecretMigrator},
+		{Name: resources.CheckNameLivenessProbeCascadeGuard, New: resources.NewLivenessProbeCascadeGuard},
+		{Name: resources.CheckNameCPUCFSThrottleGuard, New: resources.NewCPUCFSThrottleGuard},
 		{Name: nodehealth.CheckNameAutoscalerNodeClaimGuard, New: nodehealth.NewAutoscalerNodeClaimGuard},
 		{Name: nethealth.CheckNameExternalDNSHealthGuard, New: nethealth.NewExternalDNSHealthGuard},
 		{Name: gitops.CheckNameArgoRolloutsGuard, New: gitops.NewArgoRolloutsGuard},
@@ -233,7 +238,7 @@ func TestRunEmitsAllChecksPassing(t *testing.T) {
 	}
 	for _, check := range []string{
 		ported.CheckNameDNS, ported.CheckNameHTTPContent, ported.CheckNamePodRestarts,
-		ported.CheckNamePodStatus, ported.CheckNameResourceQuota, watchdogs.CheckNameKCMWorkqueue,
+		ported.CheckNamePodStatus, ported.CheckNameResourceQuota, apiserver.CheckNameKCMWorkqueue,
 	} {
 		v, ok := probetest.HealthGauge(t, check, "OK")
 		if !ok || v != 1 {
