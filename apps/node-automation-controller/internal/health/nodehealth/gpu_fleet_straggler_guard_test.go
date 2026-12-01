@@ -490,4 +490,23 @@ func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
 			t.Fatalf("expected next eligible zombie pod evicted when earlier pod had self-heal=disabled, got err=%v", err)
 		}
 	})
+
+	t.Run("amd.com/gpu pod is recognized by gpuPodAllocatesGPU", func(t *testing.T) {
+		amdPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "rocm-worker"},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name: "train",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							gpuResourceAMD: resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+		}
+		if !gpuPodAllocatesGPU(amdPod) {
+			t.Fatal("gpuPodAllocatesGPU must return true for amd.com/gpu pods")
+		}
+	})
 }

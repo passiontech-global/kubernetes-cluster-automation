@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -113,12 +114,13 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 			"kms secret canary failed: ", ", ")
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKMSCanaryGuard)
 	c.runCooldown.Stamp("canary", now)
 	c.seq++
 	nonce := fmt.Sprintf("%d-%d", now.UnixNano(), c.seq)
 	wantBytes := []byte(nonce)
 
-	canaryErr := c.kmsCanaryWriteAndRead(ctx, wantBytes)
+	canaryErr := c.kmsCanaryWriteAndRead(ctx, now, wantBytes)
 	switch {
 	case canaryErr == nil:
 		c.lastFindings = nil
@@ -171,8 +173,9 @@ func (c *kmsCanaryCheck) Run(ctx context.Context) probefw.Result {
 
 var errKMSCanaryMismatch = errors.New("quorum read payload mismatch")
 
-func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, payload []byte) error {
+func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, now time.Time, payload []byte) error {
 	secrets := c.CS.CoreV1().Secrets(c.canaryNS)
+	dryRunSkipped := false
 	writeErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		existing, err := secrets.Get(ctx, kmsCanarySecretName, metav1.GetOptions{ResourceVersion: ""})
 		switch {
@@ -187,24 +190,54 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, payload []by
 					kmsCanaryDataKey: payload,
 				},
 			}
-			_, cerr := secrets.Create(ctx, sec, metav1.CreateOptions{})
+			executed, cerr := heal.CreateObject(ctx, heal.MutationOpts{
+				CS:     c.CS,
+				Obj:    sec,
+				Action: "kms-canary-write",
+				Now:    now,
+			}, func(cctx context.Context) error {
+				_, err := secrets.Create(cctx, sec, metav1.CreateOptions{})
+				return err
+			})
 			if apierrors.IsAlreadyExists(cerr) {
 				return apierrors.NewConflict(corev1.Resource("secrets"), kmsCanarySecretName, cerr)
+			}
+			if cerr == nil && !executed {
+				dryRunSkipped = true
 			}
 			return cerr
 		case err != nil:
 			return err
 		default:
-			uerr := kmsCanaryUpdateSecret(ctx, secrets, existing, payload)
+			updated := existing.DeepCopy()
+			if updated.Data == nil {
+				updated.Data = make(map[string][]byte, 1)
+			}
+			updated.Data[kmsCanaryDataKey] = payload
+			executed, uerr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     c.CS,
+				Obj:    existing,
+				Action: "kms-canary-write",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, err := secrets.Update(pctx, updated, metav1.UpdateOptions{})
+				return err
+			})
 			if apierrors.IsNotFound(uerr) {
 				// Secret was deleted between Get and Update; trigger retry to re-create.
 				return apierrors.NewConflict(corev1.Resource("secrets"), kmsCanarySecretName, uerr)
+			}
+			if uerr == nil && !executed {
+				dryRunSkipped = true
 			}
 			return uerr
 		}
 	})
 	if writeErr != nil {
 		return writeErr
+	}
+	if dryRunSkipped {
+		return nil
 	}
 
 	got, err := secrets.Get(ctx, kmsCanarySecretName, metav1.GetOptions{ResourceVersion: ""})
@@ -215,23 +248,6 @@ func (c *kmsCanaryCheck) kmsCanaryWriteAndRead(ctx context.Context, payload []by
 		return fmt.Errorf("%w: got %d bytes, want %d", errKMSCanaryMismatch, len(got.Data[kmsCanaryDataKey]), len(payload))
 	}
 	return nil
-}
-
-func kmsCanaryUpdateSecret(
-	ctx context.Context,
-	secrets interface {
-		Update(ctx context.Context, secret *corev1.Secret, opts metav1.UpdateOptions) (*corev1.Secret, error)
-	},
-	existing *corev1.Secret,
-	payload []byte,
-) error {
-	updated := existing.DeepCopy()
-	if updated.Data == nil {
-		updated.Data = make(map[string][]byte, 1)
-	}
-	updated.Data[kmsCanaryDataKey] = payload
-	_, err := secrets.Update(ctx, updated, metav1.UpdateOptions{})
-	return err
 }
 
 func (c *kmsCanaryCheck) kmsCanaryIsolateNamespaces(ctx context.Context, log logr.Logger) []string {

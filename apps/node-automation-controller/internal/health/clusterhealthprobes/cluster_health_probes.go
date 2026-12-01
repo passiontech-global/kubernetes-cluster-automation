@@ -191,6 +191,7 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 // not silently.
 func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, setupConfigFromEnv, func(cfg setupConfig) error {
+		cfg.probes.StaggerHeavy = true
 		p, err := newClusterHealthProber(d, cfg.probes)
 		if err != nil {
 			return err
@@ -277,6 +278,9 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	// per resource per run. Checks invalidate it on their own
 	// mutations via Deps.InvalidateSweep.
 	ctx = probefw.WithSweepSnapshot(ctx, p.Deps)
+	if p.Cfg.StaggerHeavy {
+		ctx = probefw.WithSweepStagger(ctx)
+	}
 	// Deps.Heals accumulates one stamp per healed target under keys
 	// that outlive the object (pod/controller names) — bound the
 	// shared ledger once per sweep at the widest cooldown it serves.

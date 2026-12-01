@@ -25,7 +25,7 @@ import (
 // memoized census stays valid, the tombstone set does the hiding.
 func (d *Deps) AllPods(ctx context.Context) ([]corev1.Pod, error) {
 	s := sweepSnap(ctx)
-	pods, err := s.pods.get(func(bool) ([]corev1.Pod, error) {
+	pods, err := s.pods.get(ctx, func(bool) ([]corev1.Pod, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -148,8 +148,10 @@ type podNodeIndex struct {
 // returned map is SHARED — snapshot payloads are read-only.
 func (d *Deps) PodNodes(ctx context.Context) (map[string]string, error) {
 	s := sweepSnap(ctx)
-	idx, err := s.podNodes.get(func(bool) (podNodeIndex, error) {
-		pods, err := d.AllPods(ctx)
+	idx, err := s.podNodes.get(ctx, func(bool) (podNodeIndex, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		pods, err := d.AllPods(lctx)
 		if err != nil {
 			return podNodeIndex{}, err
 		}

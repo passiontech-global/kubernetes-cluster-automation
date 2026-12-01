@@ -552,4 +552,15 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 			t.Fatalf("403 Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})
+
+	t.Run("explicit false annotation opts out even when reloadEnabled is true", func(t *testing.T) {
+		chk := &envSecretConfigDriftCheck{reloadEnabled: true}
+		w := envDriftWorkload{
+			kind: "Deployment", ns: "apps", name: "opt-out",
+			annos: map[string]string{annoAutoReloadOnSecretDrift: "false"},
+		}
+		if chk.envDriftHealEligible(w) {
+			t.Fatal("expected envDriftHealEligible false when anno=false overrides reloadEnabled=true")
+		}
+	})
 }

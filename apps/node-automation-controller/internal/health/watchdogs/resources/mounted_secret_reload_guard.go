@@ -80,9 +80,12 @@ type mountedSecretReloadGuardCheck struct {
 // NewMountedSecretReloadGuardCheck constructs the mounted-secret-reload-guard check.
 func NewMountedSecretReloadGuardCheck(d *probefw.Deps) probefw.Check {
 	return &mountedSecretReloadGuardCheck{
-		Deps:    d,
-		hashes:  map[string]string{},
-		cadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
+		Deps:   d,
+		hashes: map[string]string{},
+		cadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameMountedSecretReloadGuard,
+		},
 	}
 }
 
@@ -103,7 +106,10 @@ func (c *mountedSecretReloadGuardCheck) Run(ctx context.Context) probefw.Result 
 	c.eventCooldown.PruneExpired(now, mountedSecretEventCooldown)
 	c.reloadHeals.PruneExpired(now, mountedSecretReloadCooldown)
 
-	return c.cadence.Run(now, func() probefw.Result {
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameMountedSecretReloadGuard
+	}
+	return c.cadence.RunIn(ctx, now, func() probefw.Result {
 		return c.runScan(ctx, log, now)
 	})
 }

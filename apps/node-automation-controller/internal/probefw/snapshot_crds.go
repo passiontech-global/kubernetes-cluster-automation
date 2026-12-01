@@ -49,7 +49,7 @@ func (d *Deps) AllUnstructured(ctx context.Context,
 		s.unstructReads[gvr] = m
 	}
 	s.muUnstructs.Unlock()
-	return m.get(func(bool) ([]unstructured.Unstructured, error) {
+	return m.get(ctx, func(bool) ([]unstructured.Unstructured, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,

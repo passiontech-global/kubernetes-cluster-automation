@@ -83,9 +83,15 @@ type apiObjectSprawlReportGCCheck struct {
 // because the GC is idempotent (the object is simply gone next sweep).
 func NewAPIObjectSprawlReportGCCheck(d *probefw.Deps) probefw.Check {
 	return &apiObjectSprawlReportGCCheck{
-		Deps:                  d,
-		kineCadence:           probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
-		historyCadence:        probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
+		Deps: d,
+		kineCadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-kine",
+		},
+		historyCadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameAPIObjectSprawlReportGC + "-history",
+		},
 		historyGCEnabled:      envx.Gate("NODE_AUTOMATION_SPRAWL_HISTORY_GC_ENABLED", true),
 		orphanScrapeGCEnabled: envx.Gate("ORPHAN_SCRAPE_CRD_GC_ENABLED", false),
 	}
@@ -294,10 +300,15 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 			}
 			continue
 		}
-		// gcCompleted kinds GC on status.phase — a payload field the
-		// metadata endpoint does not serve, so these keep the
-		// full-object census.
-		items, err := p.AllUnstructured(ctx, rk.gvr)
+		// gcCompleted kinds read metadata via ListPartialOrFallback (RV="0"),
+		// fetching full status.phase via targeted Get ONLY for aged items
+		// past sprawlOrphanMinAge to avoid cluster-wide full-CR list bloat.
+		items, err := kube.ListPartialOrFallback(ctx, p.Meta, p.CS,
+			p.Dyn, rk.gvr, metav1.NamespaceAll,
+			metav1.ListOptions{
+				Limit:           probefw.HealthListPageSize,
+				ResourceVersion: "0",
+			})
 		switch {
 		case kube.IsCRDAbsent(err):
 			continue // CRD absent on this cluster — skip silently
@@ -309,18 +320,23 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 		deletedCount := 0
 		deletedAny := false
 		for i := range items {
-			obj := &items[i]
-			perNS[obj.GetNamespace()]++
+			metaObj := &items[i]
+			perNS[metaObj.GetNamespace()]++
 			ciTotal++
 			// rollout-scale-flap — terminal-phase argo records past the retention
 			// threshold GC like the orphan reports: same budget, same
 			// UID-preconditioned delete, same evidence surface. The
 			// phase test gates it — a Running/Pending analysis is a
 			// live canary gate.
-			if !kube.AgeAtLeast(obj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
+			if p.Dyn == nil || !kube.AgeAtLeast(metaObj.GetCreationTimestamp().Time, now, sprawlOrphanMinAge) {
 				continue
 			}
-			phase, _ := kube.NestedString(obj.Object, "status", "phase")
+			fullObj, gerr := p.Dyn.Resource(rk.gvr).Namespace(metaObj.GetNamespace()).
+				Get(ctx, metaObj.GetName(), metav1.GetOptions{})
+			if gerr != nil {
+				continue
+			}
+			phase, _ := kube.NestedString(fullObj.Object, "status", "phase")
 			if !argoCompletedPhases[phase] {
 				continue
 			}
@@ -329,7 +345,7 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 				continue // GC capped this cycle — still counted
 			}
 			if p.deleteOrphanReport(ctx, log,
-				sprawlKindRef{rk.gvr, rk.kind, rk.resource}, obj) {
+				sprawlKindRef{rk.gvr, rk.kind, rk.resource}, fullObj) {
 				orphanBudget--
 				deletedCount++
 				deletedAny = true
@@ -372,7 +388,10 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	if p.historyCadence.Cycles == 0 && p.historyCadence.Interval == 0 {
 		p.historyCadence.Cycles = probefw.HeavyScanCycles
 	}
-	if due, _ := p.historyCadence.Due(now); due {
+	if p.historyCadence.StaggerKey == "" {
+		p.historyCadence.StaggerKey = CheckNameAPIObjectSprawlReportGC + "-history"
+	}
+	if due, _ := p.historyCadence.DueIn(ctx, now); due {
 		if err := p.gcWorkloadHistorySprawl(ctx, log, now, &objects, &historyRep); err != nil {
 			return probefw.Result{Infra: err}
 		}
@@ -403,7 +422,10 @@ func (p *apiObjectSprawlReportGCCheck) Run(ctx context.Context) probefw.Result {
 	if p.kineCadence.Cycles == 0 && p.kineCadence.Interval == 0 {
 		p.kineCadence.Cycles = probefw.HeavyScanCycles
 	}
-	if due, _ := p.kineCadence.Due(now); due {
+	if p.kineCadence.StaggerKey == "" {
+		p.kineCadence.StaggerKey = CheckNameAPIObjectSprawlReportGC + "-kine"
+	}
+	if due, _ := p.kineCadence.DueIn(ctx, now); due {
 		before := len(objects.Findings())
 		if err := p.auditKineLargeObjects(ctx, &objects, &kineRep); err != nil {
 			return probefw.Result{Infra: err}

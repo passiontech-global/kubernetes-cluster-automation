@@ -453,7 +453,7 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 	// Verify 2x cap helper directly.
 	orig := resource.MustParse("128Mi")
 	cur := resource.MustParse("220Mi")
-	capped := nativeSidecarComputeNewLimit(cur, orig)
+	capped := probefw.ComputeResizedLimit(corev1.ResourceMemory, cur, orig, nativeSidecarOneMiB, nativeSidecarOneMiB, nativeSidecarMaxMultiplier)
 	if capped.String() != "256Mi" {
 		t.Fatalf("expected 2x cap at 256Mi, got %s", capped.String())
 	}

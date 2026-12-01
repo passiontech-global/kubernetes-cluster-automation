@@ -38,6 +38,7 @@ const (
 	topologyDeadZoneMinAge     = 10 * time.Minute
 	topologyPendingMinAge      = 10 * time.Minute
 	topologyRestoreMinAge      = 10 * time.Minute
+	topologyKnownZoneTTL       = 24 * time.Hour
 	topologyPatchCooldown      = 30 * time.Minute
 	topologyEventCooldown      = 30 * time.Minute
 	topologyZoneKey            = corev1.LabelTopologyZone
@@ -68,7 +69,7 @@ type topologySpreadZoneDeadlockCheck struct {
 	*probefw.Deps
 
 	relaxEnabled        bool
-	knownZones          map[string]bool
+	knownZones          map[string]time.Time
 	zoneDeadSince       state.FirstSeenLedger
 	zoneAllHealthySince state.FirstSeenLedger
 	podPendingSince     state.FirstSeenLedger
@@ -89,7 +90,9 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, topologyEventCooldown)
 	c.healCooldowns.PruneExpired(now, topologyPatchCooldown)
-	c.knownZones = map[string]bool{}
+	if c.knownZones == nil {
+		c.knownZones = map[string]time.Time{}
+	}
 	var rep probefw.SweepReport
 	log := logf.FromContext(ctx)
 
@@ -125,7 +128,7 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 		if z == "" {
 			continue
 		}
-		c.knownZones[z] = true
+		c.knownZones[z] = now
 		if isWorkerReadyUncordoned(n) {
 			healthyInZone[z]++
 		}
@@ -134,7 +137,12 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 	// are scaled down/deleted so DoNotSchedule is not prematurely restored
 	// until Ready uncordoned workers return in that zone.
 	for z := range recordedZones {
-		c.knownZones[z] = true
+		c.knownZones[z] = now
+	}
+	for z, seenAt := range c.knownZones {
+		if now.Sub(seenAt) > topologyKnownZoneTTL {
+			delete(c.knownZones, z)
+		}
 	}
 
 	healthyZoneCount := 0

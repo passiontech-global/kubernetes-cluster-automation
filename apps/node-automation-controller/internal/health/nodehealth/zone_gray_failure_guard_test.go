@@ -1,17 +1,24 @@
 package nodehealth
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -351,6 +358,75 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		gotA1, _ = cs.CoreV1().Nodes().Get(ctx, "a1", metav1.GetOptions{})
 		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) || !kube.HasTaint(gotA1.Spec.Taints, "dedicated") {
 			t.Fatalf("expected zone-gray-failure removed while preserving dedicated taint, got %+v", gotA1.Spec.Taints)
+		}
+	})
+
+	t.Run("single broken app rollout CrashLoopBackOff does not degrade workers; 403 taint refunds fleet grant", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+		base := time.Date(2026, 11, 25, 16, 0, 0, 0, time.UTC)
+
+		a1 := zoneGrayTestWorker("a1", "az-a", true)
+		a2 := zoneGrayTestWorker("a2", "az-a", true)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		mkCrashPod := func(ns, name, node, rsName string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: ns,
+					Name:      name,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rsName,
+						UID: "rs-uid", Controller: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{NodeName: node},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  "app",
+						State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+					}},
+				},
+			}
+		}
+
+		// Two CrashLoop pods on each worker in az-a, but ALL from ONE broken Deployment rollout ("web").
+		p1 := mkCrashPod("apps", "web-1", "a1", "web-7b9c4d8f")
+		p2 := mkCrashPod("apps", "web-2", "a1", "web-8c9d5e1a")
+		p3 := mkCrashPod("apps", "web-3", "a2", "web-7b9c4d8f")
+		p4 := mkCrashPod("apps", "web-4", "a2", "web-8c9d5e1a")
+
+		csSingle := fake.NewSimpleClientset(a1, a2, b1, c1, p1, p2, p3, p4)
+		pSingle := probetest.NewCheckProber(csSingle, nil, NewZoneGrayFailureGuardCheck)
+		probetest.FreezeNow(pSingle.Deps, base)
+		chkSingle := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, pSingle)
+		_ = probetest.RunCheck(ctx, chkSingle.Deps, chkSingle)
+		probetest.FreezeNow(pSingle.Deps, base.Add(15*time.Minute))
+		if res := probetest.RunCheck(ctx, chkSingle.Deps, chkSingle); !res.Pass {
+			t.Fatalf("single broken app rollout must NOT taint/flag zone, got %+v", res)
+		}
+
+		// Now test 403 on all node taint patches refunds fleet grant.
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		a1Cond := zoneGrayTestWorker("a1", "az-a", false)
+		cs403 := fake.NewSimpleClientset(a1Cond, b1, c1)
+		cs403.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("nodes"), "a1", errors.New("forbidden"))
+		})
+		p403 := probetest.NewCheckProber(cs403, nil, NewZoneGrayFailureGuardCheck)
+		probetest.FreezeNow(p403.Deps, base)
+		chk403 := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p403)
+
+		_ = probetest.RunCheck(ctx, chk403.Deps, chk403)
+		probetest.FreezeNow(p403.Deps, base.Add(11*time.Minute))
+		_ = probetest.RunCheck(ctx, chk403.Deps, chk403)
+
+		proceed, _ := chk403.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, base.Add(11*time.Minute))
+		if !proceed {
+			t.Fatal("expected fleet budget refunded when patched == 0 (all patches returned 403)")
 		}
 	})
 }

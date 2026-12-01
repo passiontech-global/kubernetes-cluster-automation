@@ -62,8 +62,11 @@ type workloadDanglingRefsGuardCheck struct {
 // NewWorkloadDanglingRefsGuardCheck constructs the workload-dangling-refs-guard check.
 func NewWorkloadDanglingRefsGuardCheck(d *probefw.Deps) probefw.Check {
 	return &workloadDanglingRefsGuardCheck{
-		Deps:    d,
-		cadence: probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
+		Deps: d,
+		cadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameWorkloadDanglingRefsGuard,
+		},
 	}
 }
 
@@ -93,8 +96,11 @@ func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result
 	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
 		c.cadence.Cycles = probefw.HeavyScanCycles
 	}
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameWorkloadDanglingRefsGuard
+	}
 
-	return c.cadence.Run(now, func() probefw.Result {
+	return c.cadence.RunIn(ctx, now, func() probefw.Result {
 		workloads, err := c.collectActiveWorkloads(ctx)
 		if err != nil {
 			return probefw.Result{Infra: err}

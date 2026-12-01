@@ -21,7 +21,7 @@ import (
 // the armed/loaded decision can never split across racing readers.
 func (d *Deps) AllNodes(ctx context.Context) ([]corev1.Node, error) {
 	s := sweepSnap(ctx)
-	return s.nodes.get(func(forceCS bool) ([]corev1.Node, error) {
+	return s.nodes.get(ctx, func(forceCS bool) ([]corev1.Node, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		if forceCS {
@@ -36,8 +36,10 @@ func (d *Deps) AllNodes(ctx context.Context) ([]corev1.Node, error) {
 // The map values point into the census slice (read-only contract).
 func (d *Deps) nodeIndex(ctx context.Context) (map[string]*corev1.Node, error) {
 	s := sweepSnap(ctx)
-	return s.nodeByName.get(func(bool) (map[string]*corev1.Node, error) {
-		nodes, err := d.AllNodes(ctx)
+	return s.nodeByName.get(ctx, func(bool) (map[string]*corev1.Node, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		nodes, err := d.AllNodes(lctx)
 		if err != nil {
 			return nil, err
 		}
@@ -74,8 +76,10 @@ func (d *Deps) Node(ctx context.Context, name string) (*corev1.Node, error) {
 // the serial sweep shares it across checks.
 func (d *Deps) NodeZones(ctx context.Context) (map[string]string, error) {
 	s := sweepSnap(ctx)
-	return s.nodeZones.get(func(bool) (map[string]string, error) {
-		nodes, err := d.AllNodes(ctx)
+	return s.nodeZones.get(ctx, func(bool) (map[string]string, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		nodes, err := d.AllNodes(lctx)
 		if err != nil {
 			return nil, err
 		}

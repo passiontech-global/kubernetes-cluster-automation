@@ -193,6 +193,9 @@ type Config struct {
 	Timeouts       TimeoutsConfig
 	HTTPContent    HTTPContentConfig
 	ObsBackendMode promq.ObsBackendMode
+	// StaggerHeavy enables deterministic initial HeavyCadence staggering in
+	// periodic production sweeps while leaving direct check tests un-staggered.
+	StaggerHeavy bool
 }
 
 // TimeoutsConfig bounds remote calls at two levels: Check is the

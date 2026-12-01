@@ -28,7 +28,7 @@ import (
 // endpoint-desync checks used to each list on their own.
 func (d *Deps) AllEndpointSlices(ctx context.Context) ([]discoveryv1.EndpointSlice, error) {
 	s := sweepSnap(ctx)
-	return s.slices.get(func(bool) ([]discoveryv1.EndpointSlice, error) {
+	return s.slices.get(ctx, func(bool) ([]discoveryv1.EndpointSlice, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -60,7 +60,7 @@ func (d *Deps) EndpointSlicesForService(ctx context.Context,
 // AllServices is the service twin.
 func (d *Deps) AllServices(ctx context.Context) ([]corev1.Service, error) {
 	s := sweepSnap(ctx)
-	return s.services.get(func(bool) ([]corev1.Service, error) {
+	return s.services.get(ctx, func(bool) ([]corev1.Service, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -74,7 +74,7 @@ func (d *Deps) AllServices(ctx context.Context) ([]corev1.Service, error) {
 // pay one cluster-wide list per sweep.
 func (d *Deps) AllServiceAccounts(ctx context.Context) ([]corev1.ServiceAccount, error) {
 	s := sweepSnap(ctx)
-	return s.serviceAccounts.get(func(bool) ([]corev1.ServiceAccount, error) {
+	return s.serviceAccounts.get(ctx, func(bool) ([]corev1.ServiceAccount, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -86,7 +86,7 @@ func (d *Deps) AllServiceAccounts(ctx context.Context) ([]corev1.ServiceAccount,
 // AllNamespaces is the namespace twin.
 func (d *Deps) AllNamespaces(ctx context.Context) ([]corev1.Namespace, error) {
 	s := sweepSnap(ctx)
-	return s.namespaces.get(func(bool) ([]corev1.Namespace, error) {
+	return s.namespaces.get(ctx, func(bool) ([]corev1.Namespace, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -102,7 +102,7 @@ func (d *Deps) AllNamespaces(ctx context.Context) ([]corev1.Namespace, error) {
 // safe and the single largest read saving after Pods.
 func (d *Deps) AllEvents(ctx context.Context) ([]corev1.Event, error) {
 	s := sweepSnap(ctx)
-	return s.events.get(func(bool) ([]corev1.Event, error) {
+	return s.events.get(ctx, func(bool) ([]corev1.Event, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -140,7 +140,7 @@ func (d *Deps) EventsWithReason(ctx context.Context, reason string) ([]corev1.Ev
 // all; callers find their Lease by namespace+name in the result.
 func (d *Deps) AllLeases(ctx context.Context) ([]coordinationv1.Lease, error) {
 	s := sweepSnap(ctx)
-	return s.leases.get(func(bool) ([]coordinationv1.Lease, error) {
+	return s.leases.get(ctx, func(bool) ([]coordinationv1.Lease, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -174,8 +174,10 @@ func (d *Deps) LeasesFetchedAt(ctx context.Context) time.Time {
 // propagate so callers keep their fail-open/closed semantics.
 func (d *Deps) Lease(ctx context.Context, ns, name string) (*coordinationv1.Lease, error) {
 	s := sweepSnap(ctx)
-	idx, err := s.leaseIndex.get(func(bool) (map[types.NamespacedName]*coordinationv1.Lease, error) {
-		leases, err := d.AllLeases(ctx)
+	idx, err := s.leaseIndex.get(ctx, func(bool) (map[types.NamespacedName]*coordinationv1.Lease, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		leases, err := d.AllLeases(lctx)
 		if err != nil {
 			return nil, err
 		}
@@ -193,8 +195,10 @@ func (d *Deps) Lease(ctx context.Context, ns, name string) (*coordinationv1.Leas
 // propagate).
 func (d *Deps) Service(ctx context.Context, ns, name string) (*corev1.Service, error) {
 	s := sweepSnap(ctx)
-	idx, err := s.serviceIndex.get(func(bool) (map[types.NamespacedName]*corev1.Service, error) {
-		svcs, err := d.AllServices(ctx)
+	idx, err := s.serviceIndex.get(ctx, func(bool) (map[types.NamespacedName]*corev1.Service, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		svcs, err := d.AllServices(lctx)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +218,7 @@ func (d *Deps) Service(ctx context.Context, ns, name string) (*corev1.Service, e
 // read-only.
 func (d *Deps) AllValidatingWebhookConfigurations(ctx context.Context) ([]admissionv1.ValidatingWebhookConfiguration, error) {
 	s := sweepSnap(ctx)
-	return s.validatingWebhooks.get(func(bool) ([]admissionv1.ValidatingWebhookConfiguration, error) {
+	return s.validatingWebhooks.get(ctx, func(bool) ([]admissionv1.ValidatingWebhookConfiguration, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -225,7 +229,7 @@ func (d *Deps) AllValidatingWebhookConfigurations(ctx context.Context) ([]admiss
 
 func (d *Deps) AllMutatingWebhookConfigurations(ctx context.Context) ([]admissionv1.MutatingWebhookConfiguration, error) {
 	s := sweepSnap(ctx)
-	return s.mutatingWebhooks.get(func(bool) ([]admissionv1.MutatingWebhookConfiguration, error) {
+	return s.mutatingWebhooks.get(ctx, func(bool) ([]admissionv1.MutatingWebhookConfiguration, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -238,7 +242,7 @@ func (d *Deps) AllMutatingWebhookConfigurations(ctx context.Context) ([]admissio
 // retirement and preStop checks. Read-only.
 func (d *Deps) AllIngresses(ctx context.Context) ([]networkingv1.Ingress, error) {
 	s := sweepSnap(ctx)
-	return s.ingresses.get(func(bool) ([]networkingv1.Ingress, error) {
+	return s.ingresses.get(ctx, func(bool) ([]networkingv1.Ingress, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -250,7 +254,7 @@ func (d *Deps) AllIngresses(ctx context.Context) ([]networkingv1.Ingress, error)
 // AllIngressClasses is the cluster-scoped IngressClass census. Read-only.
 func (d *Deps) AllIngressClasses(ctx context.Context) ([]networkingv1.IngressClass, error) {
 	s := sweepSnap(ctx)
-	return s.ingressClasses.get(func(bool) ([]networkingv1.IngressClass, error) {
+	return s.ingressClasses.get(ctx, func(bool) ([]networkingv1.IngressClass, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -263,7 +267,7 @@ func (d *Deps) AllIngressClasses(ctx context.Context) ([]networkingv1.IngressCla
 // by netpol-egress-lockout-guard and admission-security-guard. Read-only.
 func (d *Deps) AllNetworkPolicies(ctx context.Context) ([]networkingv1.NetworkPolicy, error) {
 	s := sweepSnap(ctx)
-	return s.networkPolicies.get(func(bool) ([]networkingv1.NetworkPolicy, error) {
+	return s.networkPolicies.get(ctx, func(bool) ([]networkingv1.NetworkPolicy, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -275,7 +279,7 @@ func (d *Deps) AllNetworkPolicies(ctx context.Context) ([]networkingv1.NetworkPo
 // AllClusterRoleBindings is the cluster-scoped RBAC ClusterRoleBinding census. Read-only.
 func (d *Deps) AllClusterRoleBindings(ctx context.Context) ([]rbacv1.ClusterRoleBinding, error) {
 	s := sweepSnap(ctx)
-	return s.clusterRoleBindings.get(func(bool) ([]rbacv1.ClusterRoleBinding, error) {
+	return s.clusterRoleBindings.get(ctx, func(bool) ([]rbacv1.ClusterRoleBinding, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -287,7 +291,7 @@ func (d *Deps) AllClusterRoleBindings(ctx context.Context) ([]rbacv1.ClusterRole
 // AllRoleBindings is the RBAC RoleBinding census across all namespaces. Read-only.
 func (d *Deps) AllRoleBindings(ctx context.Context) ([]rbacv1.RoleBinding, error) {
 	s := sweepSnap(ctx)
-	return s.roleBindings.get(func(bool) ([]rbacv1.RoleBinding, error) {
+	return s.roleBindings.get(ctx, func(bool) ([]rbacv1.RoleBinding, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -299,7 +303,7 @@ func (d *Deps) AllRoleBindings(ctx context.Context) ([]rbacv1.RoleBinding, error
 // AllResourceQuotas is the core/v1 ResourceQuota census across all namespaces. Read-only.
 func (d *Deps) AllResourceQuotas(ctx context.Context) ([]corev1.ResourceQuota, error) {
 	s := sweepSnap(ctx)
-	return s.resourceQuotas.get(func(bool) ([]corev1.ResourceQuota, error) {
+	return s.resourceQuotas.get(ctx, func(bool) ([]corev1.ResourceQuota, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -311,7 +315,7 @@ func (d *Deps) AllResourceQuotas(ctx context.Context) ([]corev1.ResourceQuota, e
 // AllLimitRanges is the core/v1 LimitRange census across all namespaces. Read-only.
 func (d *Deps) AllLimitRanges(ctx context.Context) ([]corev1.LimitRange, error) {
 	s := sweepSnap(ctx)
-	return s.limitRanges.get(func(bool) ([]corev1.LimitRange, error) {
+	return s.limitRanges.get(ctx, func(bool) ([]corev1.LimitRange, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -323,7 +327,7 @@ func (d *Deps) AllLimitRanges(ctx context.Context) ([]corev1.LimitRange, error) 
 // AllPriorityClasses is the scheduling.k8s.io/v1 PriorityClass census. Read-only.
 func (d *Deps) AllPriorityClasses(ctx context.Context) ([]schedulingv1.PriorityClass, error) {
 	s := sweepSnap(ctx)
-	return s.priorityClasses.get(func(bool) ([]schedulingv1.PriorityClass, error) {
+	return s.priorityClasses.get(ctx, func(bool) ([]schedulingv1.PriorityClass, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -341,7 +345,7 @@ func (d *Deps) AllPriorityClasses(ctx context.Context) ([]schedulingv1.PriorityC
 // AllRuntimeClasses is the node.k8s.io/v1 RuntimeClass census. Read-only.
 func (d *Deps) AllRuntimeClasses(ctx context.Context) ([]nodev1.RuntimeClass, error) {
 	s := sweepSnap(ctx)
-	return s.runtimeClasses.get(func(bool) ([]nodev1.RuntimeClass, error) {
+	return s.runtimeClasses.get(ctx, func(bool) ([]nodev1.RuntimeClass, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -361,7 +365,7 @@ func (d *Deps) AllRuntimeClasses(ctx context.Context) ([]nodev1.RuntimeClass, er
 // Returned objects alias snapshot state — treat as read-only.
 func (d *Deps) GetConfigMap(ctx context.Context, ns, name string) (*corev1.ConfigMap, error) {
 	s := sweepSnap(ctx)
-	return s.configMapMemo(types.NamespacedName{Namespace: ns, Name: name}).get(func(bool) (*corev1.ConfigMap, error) {
+	return s.configMapMemo(types.NamespacedName{Namespace: ns, Name: name}).get(ctx, func(bool) (*corev1.ConfigMap, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return d.CS.CoreV1().ConfigMaps(ns).Get(lctx, name, metav1.GetOptions{})
@@ -374,7 +378,7 @@ func (d *Deps) GetConfigMap(ctx context.Context, ns, name string) (*corev1.Confi
 // treat as read-only.
 func (d *Deps) GetSecret(ctx context.Context, ns, name string) (*corev1.Secret, error) {
 	s := sweepSnap(ctx)
-	return s.secretMemo(types.NamespacedName{Namespace: ns, Name: name}).get(func(bool) (*corev1.Secret, error) {
+	return s.secretMemo(types.NamespacedName{Namespace: ns, Name: name}).get(ctx, func(bool) (*corev1.Secret, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return d.CS.CoreV1().Secrets(ns).Get(lctx, name, metav1.GetOptions{})

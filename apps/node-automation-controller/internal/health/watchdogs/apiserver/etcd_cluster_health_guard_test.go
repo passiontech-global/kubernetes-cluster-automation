@@ -3,7 +3,10 @@ package apiserver
 import (
 	"context"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = ""
 	chk := NewEtcdClusterHealthGuardCheck(d)
 
 	// No Prometheus reachable -> clean no-op pass.
@@ -143,12 +147,12 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 		t.Fatalf("expected 6 EtcdClusterIssue Warning events, got %d err=%v", len(evs.Items), err)
 	}
 
-	// Sweep 3: Prometheus temporarily unavailable -> carry forward without Infra error.
+	// Sweep 3: Prometheus temporarily unavailable -> carry forward with Infra error.
 	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(d, base.Add(18*time.Minute))
 	resCarry := probetest.RunCheck(context.Background(), d, chk)
-	if resCarry.Pass || resCarry.Infra != nil {
-		t.Fatalf("expected carried failure without Infra error on Prom outage, got %+v", resCarry)
+	if resCarry.Pass || resCarry.Infra == nil {
+		t.Fatalf("expected carried failure with Infra error on Prom outage, got %+v", resCarry)
 	}
 
 	// Sweep 4: Recovery -> pass + all gauges pruned.
@@ -193,5 +197,38 @@ func TestEtcdClusterHealthGuardIgnoresNaNInfLearner(t *testing.T) {
 	res := probetest.RunCheck(context.Background(), d, chk)
 	if !res.Pass {
 		t.Fatalf("NaN/Inf learner samples must be ignored, got %+v", res)
+	}
+}
+
+func TestEtcdClusterHealthGuardPromQueryErrorReportsInfraWithoutPriorAlert(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	var queries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		queries.Add(1)
+		if strings.Contains(q, "etcd_mvcc_db_total_size_in_bytes") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	d := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if res.Pass || res.Infra == nil {
+		t.Fatalf("expected Pass=false and Infra!=nil on PromQuery error with empty ledger, got %+v", res)
+	}
+	if queries.Load() != 6 {
+		t.Fatalf("expected all 6 independent PromQL queries to finish without cross-cancel, got %d", queries.Load())
 	}
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -184,7 +185,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 ) {
 	candidates := make([]*corev1.PersistentVolumeClaim, 0, len(stalledPVCs))
 	for _, pvc := range stalledPVCs {
-		if pvc.Namespace == "kube-system" {
+		if probefw.IsProtectedSystemNamespace(pvc.Namespace) {
 			continue
 		}
 		pvcAnno := strings.TrimSpace(kube.EffectiveAnno(ctx, pvc, pvcResizeBounceAnno))
@@ -207,7 +208,8 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 	podsByPVC := make(map[string][]*corev1.Pod)
 	for i := range pods {
 		pod := &pods[i]
-		if pod.Namespace == "kube-system" ||
+		if probefw.IsProtectedSystemNamespace(pod.Namespace) ||
+			probefw.IsDBQuorumWorkload(pod.Labels) ||
 			pod.DeletionTimestamp != nil ||
 			kube.IsPodDeleted(ctx, pod.UID) ||
 			pod.Status.Phase == corev1.PodSucceeded ||
@@ -278,6 +280,10 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 			case err != nil:
 				metrics.IncError(p.Name)
 				log.Error(err, "pvc-resize pod eviction failed", "pvc", pvcKey, "pod", podKey)
+				if apierrors.IsForbidden(err) {
+					heal.RefundGrant(now)
+				}
+				return false, err
 			case refused:
 				heal.RefundGrant(now)
 				if notFound {

@@ -46,17 +46,22 @@ func subPathReferencedObjects(podSpec *corev1.PodSpec) (cms, secs []string) {
 	return cms, secs
 }
 
-func subPathWorkloadUsesForbiddenSecret(w subPathWorkload, forbiddenSecs map[string]bool) bool {
-	if len(forbiddenSecs) == 0 {
-		return false
+func subPathWorkloadForbiddenReason(w subPathWorkload, forbiddenCMs, forbiddenSecs map[string]bool) string {
+	if len(forbiddenCMs) == 0 && len(forbiddenSecs) == 0 {
+		return ""
 	}
-	_, secs := subPathReferencedObjects(w.podSpec)
+	cms, secs := subPathReferencedObjects(w.podSpec)
 	for _, s := range secs {
 		if forbiddenSecs[w.ns+"/"+s] {
-			return true
+			return "secret get forbidden (403)"
 		}
 	}
-	return false
+	for _, cm := range cms {
+		if forbiddenCMs[w.ns+"/"+cm] {
+			return "configmap get forbidden (403)"
+		}
+	}
+	return ""
 }
 
 func subPathFreshPods(w subPathWorkload, pods []*corev1.Pod,

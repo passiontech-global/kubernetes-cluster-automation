@@ -33,6 +33,7 @@ type rabbitMQSuspendedCheck struct {
 	//   - rbHealed: "ns/pod" → last delete — the 30m heal cooldown.
 	rbSuspendedSince state.FirstSeenLedger
 	rbHealed         state.CooldownSet
+	emittedHeals     map[string][2]string
 }
 
 // newRabbitMQSuspendedCheck builds the rabbitmq-suspended-listener check — both ledgers
@@ -185,6 +186,17 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Infra: fmt.Errorf("list rabbitmq pods: %w", err)}
 	}
 
+	presentPods := make(map[string]bool, len(pods))
+	for i := range pods {
+		presentPods[pods[i].Namespace+"/"+pods[i].Name] = true
+	}
+	for k, labels := range p.emittedHeals {
+		if !presentPods[k] {
+			rabbitMQSuspendedHealsTotal.DeleteLabelValues(labels[0], labels[1])
+			delete(p.emittedHeals, k)
+		}
+	}
+
 	live := map[string]bool{} // "ns/pod/uid" suspended signatures this sweep
 	var rep probefw.SweepReport
 	var due []corev1.Pod
@@ -277,6 +289,10 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		}
 		rabbitMQSuspendedHealsTotal.
 			WithLabelValues(pod.Namespace, pod.Name).Inc()
+		if p.emittedHeals == nil {
+			p.emittedHeals = map[string][2]string{}
+		}
+		p.emittedHeals[key] = [2]string{pod.Namespace, pod.Name}
 		log.Info("DELETE: suspended-listener rabbitmq pod — quorum verified",
 			"pod", key)
 	}

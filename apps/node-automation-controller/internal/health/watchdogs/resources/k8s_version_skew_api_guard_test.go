@@ -239,3 +239,38 @@ func TestK8sVersionSkewAPIGuardServerVersionErrSkipsHelmScan(t *testing.T) {
 		t.Fatalf("expected clean Pass when serverVersion recovers to 1.31, got %+v", res2)
 	}
 }
+
+func TestK8sVersionSkewAPIGuardCachesServerVersionPerCadence(t *testing.T) {
+	k8sVersionSkewGauge.Reset()
+	helmRemovedAPIGauge.Reset()
+	t.Cleanup(func() {
+		k8sVersionSkewGauge.Reset()
+		helmRemovedAPIGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	node := makeSkewNode("n1", "v1.33.1", "containerd://1.7.20", "6.8.0-45-generic")
+	cs := fake.NewSimpleClientset(node)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
+
+	var calls int
+	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+		calls++
+		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.2"}, nil
+	}
+
+	probetest.FreezeNow(d, base)
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	if calls != 1 {
+		t.Fatalf("ServerVersion calls within 30m cadence = %d, want 1", calls)
+	}
+
+	probetest.FreezeNow(d, base.Add(31*time.Minute))
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	if calls != 2 {
+		t.Fatalf("ServerVersion calls after 30m cadence = %d, want 2", calls)
+	}
+}

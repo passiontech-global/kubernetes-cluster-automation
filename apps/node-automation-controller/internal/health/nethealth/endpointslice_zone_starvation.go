@@ -266,7 +266,7 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 	if p.CS == nil {
 		return
 	}
-	key := "topology-mode-strip:" + svc.Namespace + "/" + svc.Name
+	key := probefw.SelfHealKey(CheckNameEndpointSliceZoneStarvation, "topology-mode-strip:"+svc.Namespace+"/"+svc.Name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, key,
 		topologyModeStripCooldown, now)
 	if unverifiable {
@@ -299,6 +299,7 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 	}
 	legacyMode := kube.EffectiveAnno(ctx, svc, corev1.AnnotationTopologyMode)
 	kube.RecordAnnoPatch(ctx, svc, patch)
+	p.InvalidateServices(ctx)
 	p.Heals.Stamp(key, now)
 	log.Info("stripped legacy service.kubernetes.io/topology-mode annotation conflicting with spec.trafficDistribution",
 		"service", svc.Namespace+"/"+svc.Name,

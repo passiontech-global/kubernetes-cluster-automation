@@ -35,6 +35,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -299,8 +300,21 @@ func zoneGrayNodeZone(n *corev1.Node) string {
 }
 
 type zoneGrayNodePods struct {
-	total     int
-	unhealthy int
+	total              int
+	unhealthy          int
+	unhealthyWorkloads map[string]bool
+}
+
+func zoneGrayPodWorkloadKey(pod *corev1.Pod) string {
+	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
+		if ctrl.Kind == "ReplicaSet" {
+			if depName := kube.DeploymentFromReplicaSetName(ctrl.Name); depName != "" {
+				return pod.Namespace + "/Deployment/" + depName
+			}
+		}
+		return pod.Namespace + "/" + ctrl.Kind + "/" + ctrl.Name
+	}
+	return pod.Namespace + "/Pod/" + pod.Name
 }
 
 func zoneGrayPodHealthByNode(pods []corev1.Pod) map[string]zoneGrayNodePods {
@@ -315,6 +329,10 @@ func zoneGrayPodHealthByNode(pods []corev1.Pod) map[string]zoneGrayNodePods {
 		np.total++
 		if !probefw.PodRunningReady(pod) || zoneGrayPodCrashLoop(pod) {
 			np.unhealthy++
+			if np.unhealthyWorkloads == nil {
+				np.unhealthyWorkloads = map[string]bool{}
+			}
+			np.unhealthyWorkloads[zoneGrayPodWorkloadKey(pod)] = true
 		}
 		out[pod.Spec.NodeName] = np
 	}
@@ -344,7 +362,7 @@ func zoneGrayWorkerDegraded(n *corev1.Node, np zoneGrayNodePods, promErr bool) b
 			return true
 		}
 	}
-	if np.total >= 2 && np.unhealthy >= 2 && float64(np.unhealthy)/float64(np.total) >= 0.50 {
+	if np.total >= 2 && np.unhealthy >= 2 && len(np.unhealthyWorkloads) >= 2 && float64(np.unhealthy)/float64(np.total) >= 0.50 {
 		return true
 	}
 	return promErr
@@ -410,8 +428,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	}
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
-	attempted := false
-	taintedAny := false
+	patched := 0
 	for _, w := range untainted {
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     c.CS,
@@ -423,7 +440,6 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 				corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
-			attempted = true
 			metrics.IncError(c.Name)
 			log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
 			continue
@@ -431,20 +447,17 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		if !executed {
 			continue
 		}
-		attempted = true
-		taintedAny = true
+		patched++
 	}
-	if !attempted {
+	if patched == 0 {
 		heal.RefundGrant(now)
 		return false
 	}
-	if taintedAny {
-		c.Heals.Stamp(healKey, now)
-		c.InvalidateNodes(ctx)
-		log.Info("TAINT: zone gray-failure shed applied PreferNoSchedule to zone workers",
-			"zone", b.zone, "degraded", len(b.degradedWorkers), "totalWorkers", len(b.workers))
-	}
-	return taintedAny
+	c.Heals.Stamp(healKey, now)
+	c.InvalidateNodes(ctx)
+	log.Info("TAINT: zone gray-failure shed applied PreferNoSchedule to zone workers",
+		"zone", b.zone, "degraded", len(b.degradedWorkers), "totalWorkers", len(b.workers))
+	return true
 }
 
 func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(

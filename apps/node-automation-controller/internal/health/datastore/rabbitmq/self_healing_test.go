@@ -244,3 +244,43 @@ func TestCheckRabbitMQSuspendedCooldown(t *testing.T) {
 		t.Fatal("pod deleted inside the 30m heal cooldown")
 	}
 }
+
+func TestCheckRabbitMQSuspendedPrunesAbsentPodCounterSeries(t *testing.T) {
+	base := time.Now()
+	replicas := int32(3)
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "mq", Name: "rabbitmq"},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"app.kubernetes.io/component": "rabbitmq"}},
+		},
+	}
+	stuck := shRabbitPod("mq", "rabbitmq-0", "u0", true, false)
+	stuck.Annotations = map[string]string{
+		kube.AnnoFirstSeenRabbitSuspended: `{"mq/rabbitmq-0/u0":"` +
+			base.Add(-11*time.Minute).UTC().Format(time.RFC3339) + `"}`}
+	peer1 := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
+	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
+	cs := fake.NewSimpleClientset(sts, stuck, peer1, peer2)
+	p := testProberDyn(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return base }
+	t.Cleanup(func() {
+		rabbitMQSuspendedHealsTotal.DeleteLabelValues("mq", "rabbitmq-0")
+	})
+
+	chk := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p)
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
+		map[string]string{"namespace": "mq", "pod": "rabbitmq-0"}); m == nil {
+		t.Fatal("expected heals counter series present after heal")
+	}
+
+	// Next sweep with rabbitmq-0 absent must prune the CounterVec series.
+	p.Now = func() time.Time { return base.Add(2 * time.Minute) }
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
+		map[string]string{"namespace": "mq", "pod": "rabbitmq-0"}); m != nil {
+		t.Fatalf("expected absent pod CounterVec series deleted, got %v", m)
+	}
+}

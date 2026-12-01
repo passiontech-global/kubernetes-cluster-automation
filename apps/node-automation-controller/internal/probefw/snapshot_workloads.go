@@ -22,7 +22,7 @@ import (
 // storage checks (resize stalls, stranded localpv pods) read.
 func (d *Deps) AllPVCs(ctx context.Context) ([]corev1.PersistentVolumeClaim, error) {
 	s := sweepSnap(ctx)
-	pvcs, err := s.pvcs.get(func(bool) ([]corev1.PersistentVolumeClaim, error) {
+	pvcs, err := s.pvcs.get(ctx, func(bool) ([]corev1.PersistentVolumeClaim, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -41,7 +41,7 @@ func (d *Deps) AllPVCs(ctx context.Context) ([]corev1.PersistentVolumeClaim, err
 // volume fleet.
 func (d *Deps) AllPersistentVolumes(ctx context.Context) ([]corev1.PersistentVolume, error) {
 	s := sweepSnap(ctx)
-	return s.pvs.get(func(bool) ([]corev1.PersistentVolume, error) {
+	return s.pvs.get(ctx, func(bool) ([]corev1.PersistentVolume, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -53,7 +53,7 @@ func (d *Deps) AllPersistentVolumes(ctx context.Context) ([]corev1.PersistentVol
 // AllStatefulSets is the statefulset twin.
 func (d *Deps) AllStatefulSets(ctx context.Context) ([]appsv1.StatefulSet, error) {
 	s := sweepSnap(ctx)
-	return s.statefulSets.get(func(bool) ([]appsv1.StatefulSet, error) {
+	return s.statefulSets.get(ctx, func(bool) ([]appsv1.StatefulSet, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -65,7 +65,7 @@ func (d *Deps) AllStatefulSets(ctx context.Context) ([]appsv1.StatefulSet, error
 // AllDeployments is the deployment twin.
 func (d *Deps) AllDeployments(ctx context.Context) ([]appsv1.Deployment, error) {
 	s := sweepSnap(ctx)
-	return s.deployments.get(func(bool) ([]appsv1.Deployment, error) {
+	return s.deployments.get(ctx, func(bool) ([]appsv1.Deployment, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -77,7 +77,7 @@ func (d *Deps) AllDeployments(ctx context.Context) ([]appsv1.Deployment, error) 
 // AllDaemonSets is the daemonset twin.
 func (d *Deps) AllDaemonSets(ctx context.Context) ([]appsv1.DaemonSet, error) {
 	s := sweepSnap(ctx)
-	return s.daemonSets.get(func(bool) ([]appsv1.DaemonSet, error) {
+	return s.daemonSets.get(ctx, func(bool) ([]appsv1.DaemonSet, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -95,7 +95,7 @@ func (d *Deps) AllDaemonSets(ctx context.Context) ([]appsv1.DaemonSet, error) {
 // the first check to need it pays the one LIST per sweep.
 func (d *Deps) AllReplicaSets(ctx context.Context) ([]metav1.PartialObjectMetadata, error) {
 	s := sweepSnap(ctx)
-	return s.replicaSets.get(func(bool) ([]metav1.PartialObjectMetadata, error) {
+	return s.replicaSets.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListPartialOrFallback(lctx, d.Meta, d.CS, d.Dyn,
@@ -112,7 +112,7 @@ func (d *Deps) AllReplicaSets(ctx context.Context) ([]metav1.PartialObjectMetada
 // sweep.
 func (d *Deps) AllTypedReplicaSets(ctx context.Context) ([]appsv1.ReplicaSet, error) {
 	s := sweepSnap(ctx)
-	return s.typedReplicaSets.get(func(bool) ([]appsv1.ReplicaSet, error) {
+	return s.typedReplicaSets.get(ctx, func(bool) ([]appsv1.ReplicaSet, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -126,7 +126,7 @@ func (d *Deps) AllTypedReplicaSets(ctx context.Context) ([]appsv1.ReplicaSet, er
 // the LIST, once per sweep.
 func (d *Deps) AllCronJobs(ctx context.Context) ([]batchv1.CronJob, error) {
 	s := sweepSnap(ctx)
-	return s.cronJobs.get(func(bool) ([]batchv1.CronJob, error) {
+	return s.cronJobs.get(ctx, func(bool) ([]batchv1.CronJob, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -140,7 +140,7 @@ func (d *Deps) AllCronJobs(ctx context.Context) ([]batchv1.CronJob, error) {
 // heal, wedged-namespace owner chains) pay the LIST, once per sweep.
 func (d *Deps) AllJobs(ctx context.Context) ([]batchv1.Job, error) {
 	s := sweepSnap(ctx)
-	return s.jobs.get(func(bool) ([]batchv1.Job, error) {
+	return s.jobs.get(ctx, func(bool) ([]batchv1.Job, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -154,7 +154,7 @@ func (d *Deps) AllJobs(ctx context.Context) ([]batchv1.Job, error) {
 // resolve a pod's PDB coverage from it instead of a per-pod GET.
 func (d *Deps) AllPDBs(ctx context.Context) ([]policyv1.PodDisruptionBudget, error) {
 	s := sweepSnap(ctx)
-	return s.pdbs.get(func(bool) ([]policyv1.PodDisruptionBudget, error) {
+	return s.pdbs.get(ctx, func(bool) ([]policyv1.PodDisruptionBudget, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -167,7 +167,7 @@ func (d *Deps) AllPDBs(ctx context.Context) ([]policyv1.PodDisruptionBudget, err
 // across PVC lifecycle and auto-expand checks. Read-only.
 func (d *Deps) AllStorageClasses(ctx context.Context) ([]storagev1.StorageClass, error) {
 	s := sweepSnap(ctx)
-	return s.storageClasses.get(func(bool) ([]storagev1.StorageClass, error) {
+	return s.storageClasses.get(ctx, func(bool) ([]storagev1.StorageClass, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -180,7 +180,7 @@ func (d *Deps) AllStorageClasses(ctx context.Context) ([]storagev1.StorageClass,
 // scaling and posture checks. Read-only.
 func (d *Deps) AllHPAs(ctx context.Context) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
 	s := sweepSnap(ctx)
-	return s.hpas.get(func(bool) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
+	return s.hpas.get(ctx, func(bool) ([]autoscalingv2.HorizontalPodAutoscaler, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -199,7 +199,7 @@ func (d *Deps) AllHPAs(ctx context.Context) ([]autoscalingv2.HorizontalPodAutosc
 // namespaces, shared by rollout-wedge and history-GC checks. Read-only.
 func (d *Deps) AllControllerRevisions(ctx context.Context) ([]appsv1.ControllerRevision, error) {
 	s := sweepSnap(ctx)
-	return s.controllerRevisions.get(func(bool) ([]appsv1.ControllerRevision, error) {
+	return s.controllerRevisions.get(ctx, func(bool) ([]appsv1.ControllerRevision, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -212,7 +212,7 @@ func (d *Deps) AllControllerRevisions(ctx context.Context) ([]appsv1.ControllerR
 // Read-only.
 func (d *Deps) AllCSINodes(ctx context.Context) ([]storagev1.CSINode, error) {
 	s := sweepSnap(ctx)
-	return s.csiNodes.get(func(bool) ([]storagev1.CSINode, error) {
+	return s.csiNodes.get(ctx, func(bool) ([]storagev1.CSINode, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,
@@ -231,7 +231,7 @@ func (d *Deps) AllCSINodes(ctx context.Context) ([]storagev1.CSINode, error) {
 // across the cluster. Read-only.
 func (d *Deps) AllVolumeAttachments(ctx context.Context) ([]storagev1.VolumeAttachment, error) {
 	s := sweepSnap(ctx)
-	return s.volumeAttachments.get(func(bool) ([]storagev1.VolumeAttachment, error) {
+	return s.volumeAttachments.get(ctx, func(bool) ([]storagev1.VolumeAttachment, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		return kube.ListAll(lctx,

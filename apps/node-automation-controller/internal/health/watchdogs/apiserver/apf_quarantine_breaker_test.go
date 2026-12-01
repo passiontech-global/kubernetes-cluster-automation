@@ -2,7 +2,10 @@ package apiserver
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +34,7 @@ func TestAPFQuarantineBreakerCleanNoOpWithoutPrometheus(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = ""
 	chk := NewAPFQuarantineBreakerCheck(d)
 
 	res := probetest.RunCheck(context.Background(), d, chk)
@@ -198,12 +202,12 @@ func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
 		t.Fatalf("expected active gauge=1, got %v", got)
 	}
 
-	// Sweep 3: Prometheus temporarily unreachable -> carry forward gauges without Infra error.
+	// Sweep 3: Prometheus temporarily unreachable -> carry forward gauges with Infra error.
 	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(d, base.Add(8*time.Minute))
 	resCarry := probetest.RunCheck(context.Background(), d, chk)
-	if resCarry.Pass || resCarry.Infra != nil {
-		t.Fatalf("expected carried failure without Infra error on Prom outage, got %+v", resCarry)
+	if resCarry.Pass || resCarry.Infra == nil {
+		t.Fatalf("expected carried failure with Infra error on Prom outage, got %+v", resCarry)
 	}
 	if m := probetest.FindMetric(t, "node_automation_apf_quarantine_active", map[string]string{
 		"namespace": "observability", "service_account": "metrics-scraper",
@@ -385,4 +389,41 @@ func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testi
 			t.Fatalf("expected 2 paginated calls and 2 FlowSchemas, got calls=%d len=%d", calls, len(got))
 		}
 	})
+}
+
+func TestAPFQuarantineBreakerPromQueryErrorReportsInfraWithoutPriorAlert(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	var queries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.FormValue("query")
+		queries.Add(1)
+		if strings.Contains(q, "apiserver_request_total") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	d := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewAPFQuarantineBreakerCheck(d)
+
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if res.Pass || res.Infra == nil {
+		t.Fatalf("expected Pass=false and Infra!=nil on PromQuery error with empty ledger, got %+v", res)
+	}
+	if queries.Load() != 3 {
+		t.Fatalf("expected all 3 independent PromQL queries to finish without cross-cancel, got %d", queries.Load())
+	}
 }

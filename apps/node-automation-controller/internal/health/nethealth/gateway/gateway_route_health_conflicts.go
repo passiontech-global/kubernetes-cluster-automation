@@ -16,7 +16,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -97,20 +96,6 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 	if p.CS == nil {
 		return
 	}
-	type secretMemo struct {
-		sec *corev1.Secret
-		err error
-	}
-	memo := map[string]secretMemo{}
-	getSecret := func(ns, name string) (*corev1.Secret, error) {
-		sk := ns + "/" + name
-		if m, ok := memo[sk]; ok {
-			return m.sec, m.err
-		}
-		sec, err := p.CS.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
-		memo[sk] = secretMemo{sec: sec, err: err}
-		return sec, err
-	}
 
 	for i := range gws {
 		gw := &gws[i]
@@ -118,7 +103,7 @@ func (p *gatewayRouteHealthCheck) scanGatewayTLSCertRefs(
 		ct := gw.GetCreationTimestamp()
 		persistedNow := !ct.IsZero() && now.Sub(ct.Time) >= gatewayRouteUnhealthyMinAge
 		for _, ref := range gatewayAllCertSecretRefs(gw) {
-			sec, err := getSecret(ref.ns, ref.name)
+			sec, err := p.GetSecret(ctx, ref.ns, ref.name)
 			if err != nil {
 				switch {
 				case apierrors.IsNotFound(err):

@@ -138,6 +138,17 @@ func (d *Deps) InvalidateEndpointSlices(ctx context.Context) {
 	}
 }
 
+// InvalidateServices drops the Service census AND its ns/name index —
+// the Service twin of InvalidateLeases for a check that patched a
+// Service mid-sweep (stripping legacy topology-mode annotations).
+// A no-op outside a sweep.
+func (d *Deps) InvalidateServices(ctx context.Context) {
+	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
+		s.services.reset()
+		s.serviceIndex.reset()
+	}
+}
+
 // InvalidateLeases drops the Lease census AND its ns/name index —
 // the lease twin of InvalidatePods for a check that deleted or
 // patched a Lease mid-sweep (the cilium L2 announce-lease guard's

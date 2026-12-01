@@ -19,6 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func TestCPUCFSThrottleGuardSustainedDetectionAndInplaceResize(t *testing.T) {
@@ -186,8 +187,43 @@ func TestCPUCFSThrottleGuardRespectsDryRunAnd2xCap(t *testing.T) {
 	}
 
 	// Verify 2x baseline cap math: orig=100m, cur=180m -> +25% = 225m -> clamped to 200m.
-	capped := cpuCFSComputeNewLimit(resource.MustParse("180m"), resource.MustParse("100m"))
+	capped := probefw.ComputeResizedLimit(corev1.ResourceCPU, resource.MustParse("180m"), resource.MustParse("100m"), cpuCFSMinBumpMilli, cpuCFSRoundStepMilli, cpuCFSMaxMultiplier)
 	if capped.MilliValue() != 200 {
 		t.Fatalf("capped limit = %dm, want 200m (2x baseline)", capped.MilliValue())
+	}
+}
+
+func TestCPUCFSPrunesOrigLimitsWhenPromHitsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer srv.Close()
+
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "live-pod", UID: "live-uid"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
+	}
+	cs := fake.NewSimpleClientset(livePod)
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p.Deps, time.Now())
+
+	chk := probetest.MustCheck[*cpuCFSGuardCheck](t, p)
+	liveKey := cpuCFSOrigLimitKey(livePod, "app")
+	staleKey := "kube-system/gone-pod/gone-uid/app"
+	chk.origLimits[liveKey] = resource.MustParse("100m")
+	chk.origLimits[staleKey] = resource.MustParse("200m")
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass on empty Prom hits, got %+v", res)
+	}
+	if _, ok := chk.origLimits[liveKey]; !ok {
+		t.Fatal("live pod origLimits entry was wrongly pruned")
+	}
+	if _, ok := chk.origLimits[staleKey]; ok {
+		t.Fatal("stale origLimits entry for deleted pod was NOT pruned when hits=0")
 	}
 }

@@ -18,6 +18,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 func kmsCanaryTestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probetest.Prober {
@@ -196,6 +197,47 @@ func TestKMSSecretCanaryGuard(t *testing.T) {
 		probetest.VerifySweep(sctx)
 		if !res.Pass || res.Infra != nil || attempts != 2 {
 			t.Fatalf("expected 409 Conflict retry to pass in 2 attempts, got res=%+v attempts=%d", res, attempts)
+		}
+	})
+
+	t.Run("dry-run skips creating or updating canary Secret without error", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KMS_CANARY_NAMESPACE", "node-ops")
+		t.Setenv("NODE_AUTOMATION_KMS_CANARY_INTERVAL", "5m")
+
+		existing := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "node-ops", Name: kmsCanarySecretName, ResourceVersion: "1"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{kmsCanaryDataKey: []byte("initial")},
+		}
+		for _, tc := range []struct {
+			name string
+			objs []runtime.Object
+		}{
+			{name: "create path", objs: nil},
+			{name: "update path", objs: []runtime.Object{existing}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cs := fake.NewSimpleClientset(tc.objs...)
+				var writes int
+				cs.PrependReactor("create", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+					writes++
+					return false, nil, nil
+				})
+				cs.PrependReactor("update", "secrets", func(a ktesting.Action) (bool, runtime.Object, error) {
+					writes++
+					return false, nil, nil
+				})
+
+				p := kmsCanaryTestProber(t, cs, now)
+				chk := probetest.MustCheck[*kmsCanaryCheck](t, p)
+
+				sctx := heal.WithForceDryRun(probetest.SweepCtx(context.Background(), chk.Deps))
+				res := chk.Run(sctx)
+				probetest.VerifySweep(sctx)
+				if !res.Pass || res.Infra != nil || writes != 0 {
+					t.Fatalf("expected dry-run Pass with 0 secret writes, got res=%+v writes=%d", res, writes)
+				}
+			})
 		}
 	})
 }

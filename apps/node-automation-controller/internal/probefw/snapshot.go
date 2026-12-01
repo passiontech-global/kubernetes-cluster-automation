@@ -53,12 +53,7 @@ package probefw
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
-	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -116,225 +111,7 @@ func snapshotListOpts() metav1.ListOptions {
 // and Deps methods resolve it, so no other package can inject one.
 type sweepCtxKey struct{}
 
-// memo is the generic (value, err, loaded) triple every census kind
-// carries, replacing the hand-rolled (mu, items, err, set) quads
-// that made InvalidateSweep a hand-maintained list of kinds — the
-// leases census was missing from it, so a mid-sweep Lease mutation
-// stayed visible to every later check. T is the WHOLE memoized
-// value: a slice for censuses ([]corev1.Pod), a map for the derived
-// joins (map[string]string).
-//
-// Locking: the sweep drives its checks serially inside one
-// shared.Periodic goroutine, but check BODIES increasingly fan out
-// into bounded worker pools (per-pod probes), so any two goroutines
-// can now reach the same memoized read at once. The mutex guards
-// all fields: same-kind readers serialize on the first load (the
-// second waits for the memo instead of double-LISTing or racing the
-// write), different kinds never contend. Locks are only ever taken
-// one at a time per goroutine (the derived joins take their own
-// lock, then the census's), so there is no ordering cycle to
-// deadlock on.
-//
-// The FIRST caller pays the load — including its error, which is
-// memoized with it (a transient apiserver failure must read
-// identically to every check in the cycle rather than costing a
-// retry storm) — and every later caller reads the copy.
-// verifySnapshots is the test-only mutation guard: when enabled,
-// every memo fingerprints its items at load and re-verifies on each
-// later get — an in-place write to a shared census object (the
-// map/slice mutation bug class the sweep overlay exists to kill)
-// panics inside the offending read instead of silently corrupting
-// every later check's view. probetest's init() enables it, so every
-// test binary that links the shared scaffolding gets the guard;
-// production binaries never import probetest and pay nothing (the
-// flag stays false — no hashing, no behavior change).
-var verifySnapshots atomic.Bool
-
-// EnableSnapshotVerify turns on the memo mutation guard — called
-// once from probetest's init; idempotent and irreversible (a test
-// binary wants it everywhere).
-func EnableSnapshotVerify() { verifySnapshots.Store(true) }
-
-// fingerprintValue renders one memoized payload deterministically —
-// fmt's %#v sorts map keys, so the same logical census always hashes
-// identically regardless of Go's map iteration order.
-func fingerprintValue[T any](v T) string {
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%#v", v) // hash.Hash writes never fail
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-type memo[T any] struct {
-	mu    sync.Mutex
-	items T
-	err   error
-	set   bool
-	// verifyHash is the load-time content fingerprint — populated
-	// only under verifySnapshots (test binaries); "" disables the
-	// per-get re-check.
-	verifyHash string
-	// fetchedAt is the instant the load ran — the "as-of" timestamp
-	// age-window checks must measure against, stamped by the
-	// snapshot's clock (Deps.Now when WithSweepSnapshot got Deps,
-	// else time.Now). p.Now() at CHECK-run time lags the fetch by
-	// however long the worker queue delayed this check (up to
-	// PerCheck × pool depth behind the sweep's first reader), which
-	// would overstate every window the census feeds — a Lease
-	// renewed 9m before the fetch reads 11m-stale to a check that
-	// ran 2m late. The injected clock keeps test fixtures that
-	// freeze Deps.Now consistent: their renewTime/annotation
-	// timestamps derive from the same frozen base, so age windows
-	// measured against a real wall clock would misjudge them.
-	fetchedAt time.Time
-	// now stamps fetchedAt — armed by newSweepSnapshot for every
-	// declared memo and copied onto lazily-created ones (unstruct
-	// reads, prom dedup). Nil falls back to time.Now so a bare
-	// &memo[T]{} literal still works.
-	now func() time.Time
-	// forceCS is the nodes-only one-shot: InvalidateNodes arms it so
-	// the NEXT load reads d.CS directly instead of the informer
-	// cache (which lags a just-patched node by the sync delay). It
-	// is consumed INSIDE the first-load critical section — a reader
-	// can never observe "armed" without also performing the forced
-	// load, and two racing readers cannot split the decision.
-	forceCS bool
-}
-
-// get returns the memoized (items, err), running load on the first
-// call. load receives the consumed forceCS flag — only the nodes
-// census branches on it; every other kind ignores the parameter.
-// The FIRST caller's result — error included — is memoized for the
-// sweep (the census contract: a transient apiserver failure must
-// read identically to every check in the cycle rather than costing
-// a retry storm per check).
-func (m *memo[T]) get(load func(forceCS bool) (T, error)) (T, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.set {
-		// Flip m.set and consume m.forceCS only after load returns
-		// normally so a panic inside load leaves the memo unset (not
-		// poisoned with zero items and nil error). Returned err != nil
-		// still memoizes per the sweep-census contract.
-		items, err := load(m.forceCS)
-		m.forceCS = false
-		m.items, m.err = items, err
-		m.fetchedAt = m.nowTime()
-		m.set = true
-		if verifySnapshots.Load() {
-			m.verifyHash = fingerprintValue(m.items)
-		}
-	} else {
-		m.verifyLocked()
-	}
-	return m.items, m.err
-}
-
-// getLive is get's no-memoize-on-error twin for wire reads whose
-// transient failure must NOT be replayed to later callers —
-// PromQuery's Prometheus round-trip today. The load still runs
-// under m.mu so identical concurrent queries never double-fly, but
-// m.set flips ONLY on a successful load: a failed query leaves the
-// memo empty and the next caller retries the wire. That removes
-// the reset-after-get race the prom memo used to carry — a sibling
-// get landing between get's unlock and the caller's m.reset() read
-// the just-memoized error and replayed it for the rest of the
-// sweep. (Census memos keep memoizing errors on purpose — see
-// get.)
-func (m *memo[T]) getLive(load func() (T, error)) (T, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.set {
-		m.verifyLocked()
-		return m.items, m.err
-	}
-	items, err := load()
-	if err != nil {
-		// Not memoized — set stays false so the next caller
-		// retries instead of inheriting this transient failure.
-		return items, err
-	}
-	m.items, m.err, m.set = items, nil, true
-	m.fetchedAt = m.nowTime()
-	if verifySnapshots.Load() {
-		m.verifyHash = fingerprintValue(m.items)
-	}
-	return m.items, nil
-}
-
-// nowTime stamps fetchedAt — the armed snapshot clock, or
-// time.Now for a bare memo literal.
-func (m *memo[T]) nowTime() time.Time {
-	if m.now != nil {
-		return m.now()
-	}
-	return time.Now()
-}
-
-// setNow arms the fetch stamp — newSweepSnapshot calls it on every
-// declared memo so they share the sweep's clock.
-func (m *memo[T]) setNow(fn func() time.Time) { m.now = fn }
-
-// verifyLocked re-checks the load-time fingerprint — caller MUST
-// hold m.mu. Shared by get/getLive's hit path and verify()'s
-// post-sweep sweep.
-func (m *memo[T]) verifyLocked() {
-	if m.verifyHash != "" &&
-		fingerprintValue(m.items) != m.verifyHash {
-		// The shared census was written in place — exactly the
-		// corruption the sweep overlay routes around. Panicking
-		// surfaces it at the read (or the post-sweep verify)
-		// instead of silently corrupting every later check's view
-		// (test builds only — verifyHash is never populated in
-		// production).
-		panic(fmt.Sprintf(
-			"probefw: sweep snapshot census %T mutated in place", m.items))
-	}
-}
-
-// verify re-checks the memo's fingerprint under its own lock — the
-// per-memo half of VerifySweepSnapshotUnmutated.
-func (m *memo[T]) verify() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.verifyLocked()
-}
-
-// fetched reports when the memoized load ran — zero until the first
-// get completes (callers pair it with the census read, which is what
-// populates it).
-func (m *memo[T]) fetched() time.Time {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.fetchedAt
-}
-
-// reset returns the memo to its never-loaded state — items, err,
-// loaded flag, fetchedAt AND any armed forceCS (InvalidateNodes
-// re-arms after via resetForced).
-func (m *memo[T]) reset() {
-	m.mu.Lock()
-	var zero T
-	m.items, m.err, m.set, m.forceCS = zero, nil, false, false
-	m.fetchedAt = time.Time{}
-	m.verifyHash = ""
-	m.mu.Unlock()
-}
-
-// resetForced is reset + arm in ONE critical section — the
-// post-invalidate nodes read must bypass the informer cache, and a
-// reader slipping between two separate reset/arm calls could pay a
-// cached load and leave the arm dangling.
-func (m *memo[T]) resetForced() {
-	m.mu.Lock()
-	var zero T
-	m.items, m.err, m.set = zero, nil, false
-	m.fetchedAt = time.Time{}
-	m.verifyHash = ""
-	m.forceCS = true
-	m.mu.Unlock()
-}
-
-// sweepSnapshot carries one sweep's memoized reads. Every census is
+// sweepSnapshot carries one sweep's memoized reads (memo[T] lives in snapshot_memo.go).
 // a memo[T]; the derived placement/key joins (NodeZones, PodNodes,
 // LeaseIndex, ServiceIndex) are memos of their own so they invalidate
 // alongside their census. unstructReads stays a map — the dynamic
@@ -515,10 +292,19 @@ type sweepSnapshot struct {
 	resets []func()
 }
 
-type memoMember interface {
-	reset()
-	verify()
-	setNow(func() time.Time)
+// detachCallerCtx returns a context preserving caller's sweep values (snapshot,
+// overlay) while detaching caller's PerCheck cancellation when inside a sweep,
+// so a single check's deadline cannot poison derived joins (PodNodes/NodeZones).
+func (s *sweepSnapshot) detachCallerCtx(caller context.Context) (context.Context, context.CancelFunc) {
+	if s.ctx == nil {
+		return context.WithTimeout(caller, snapshotListTimeout)
+	}
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(caller), snapshotListTimeout)
+	stop := context.AfterFunc(s.ctx, cancel)
+	return lctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // newSweepSnapshot builds an empty snapshot and binds its blanket
@@ -564,62 +350,6 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		s.resetSecrets,
 	}
 	return s
-}
-
-type obsTargetMemo struct {
-	target   promq.ObsTarget
-	detected bool
-}
-
-// promMemo returns the per-key memo for this sweep — created
-// lazily on first use, shared by every later identical key. The
-// caller composes the key (PromQuery uses endpoint+query); the
-// map itself is key-agnostic.
-func (s *sweepSnapshot) promMemo(key string) *memo[[]promq.Sample] {
-	s.promMu.Lock()
-	defer s.promMu.Unlock()
-	if s.promQueries == nil {
-		s.promQueries = map[string]*memo[[]promq.Sample]{}
-	}
-	m, ok := s.promQueries[key]
-	if !ok {
-		m = &memo[[]promq.Sample]{now: s.nowFn}
-		s.promQueries[key] = m
-	}
-	return m
-}
-
-// promCircuitThreshold is the consecutive transport-failure count
-// that opens the per-sweep Prometheus circuit — three strikes means
-// the endpoint is down, not flaky.
-const promCircuitThreshold = 3
-
-// promCircuitOpen reports whether the sweep's Prometheus circuit
-// has tripped — callers fast-fail instead of paying another dial.
-func (s *sweepSnapshot) promCircuitOpen() bool {
-	s.promMu.Lock()
-	defer s.promMu.Unlock()
-	return s.promOpen
-}
-
-// promNoteResult feeds one query outcome into the circuit breaker.
-// Only transport-level failures (promq.TransportError — the request
-// never got an HTTP response) advance the streak; a success OR any
-// server-side answer proves reachability and resets it. promOpen,
-// once set, stays set for the sweep.
-func (s *sweepSnapshot) promNoteResult(err error) {
-	var te *promq.TransportError
-	transportFail := err != nil && errors.As(err, &te)
-	s.promMu.Lock()
-	defer s.promMu.Unlock()
-	if !transportFail {
-		s.promFails = 0
-		return
-	}
-	s.promFails++
-	if s.promFails >= promCircuitThreshold {
-		s.promOpen = true
-	}
 }
 
 // resetUnstructs drops every per-GVR dynamic memo — the unstructured

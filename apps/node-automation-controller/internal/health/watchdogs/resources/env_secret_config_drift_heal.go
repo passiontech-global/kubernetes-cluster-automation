@@ -237,10 +237,14 @@ func (p *envSecretConfigDriftCheck) envDriftHealEligible(w envDriftWorkload) boo
 	if probefw.IsProtectedSystemNamespace(w.ns) || probefw.IsDBQuorumWorkload(w.template) {
 		return false
 	}
-	if p.reloadEnabled {
+	val := strings.TrimSpace(w.annos[annoAutoReloadOnSecretDrift])
+	if strings.EqualFold(val, "false") {
+		return false
+	}
+	if strings.EqualFold(val, "true") {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(w.annos[annoAutoReloadOnSecretDrift]), "true")
+	return p.reloadEnabled
 }
 
 func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,

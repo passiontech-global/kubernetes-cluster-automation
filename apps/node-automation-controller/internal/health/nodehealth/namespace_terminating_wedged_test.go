@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +27,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -426,9 +429,13 @@ type sweepDiscovery struct {
 	discovery.DiscoveryInterfaces
 	lists []*metav1.APIResourceList
 	err   error
+	calls *atomic.Int32
 }
 
 func (d sweepDiscovery) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
+	if d.calls != nil {
+		d.calls.Add(1)
+	}
 	return d.lists, d.err
 }
 
@@ -746,4 +753,53 @@ func TestNsFinalizerSweepNilDyn(t *testing.T) {
 	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
 		t.Fatal("wedged namespace must FAIL with nil dyn")
 	}
+}
+
+func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
+	namespaceTerminatingWedgedGauge.Reset()
+	t.Cleanup(namespaceTerminatingWedgedGauge.Reset)
+
+	t.Run("ServerPreferredResources is called once across multiple wedged namespaces", func(t *testing.T) {
+		var discCalls atomic.Int32
+		cs := fake.NewSimpleClientset(nsWedged("wedged-1", 25*time.Minute), nsWedged("wedged-2", 30*time.Minute))
+		scs := sweepClientset{
+			Interface: cs,
+			disc:      sweepDiscovery{lists: nsSweepLists(), calls: &discCalls},
+		}
+		dyn := nsSweepDyn()
+		p := probetest.NewCheckProber(scs, dyn, NewNamespaceTerminatingWedgedCheck)
+		_ = p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+		if got := discCalls.Load(); got != 1 {
+			t.Fatalf("ServerPreferredResources calls across 2 namespaces = %d, want 1", got)
+		}
+	})
+
+	t.Run("all-403 finalizer strip refunds fleet heal grant", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		now := time.Now()
+		ns := nsWedged("wedged-403", 25*time.Minute)
+		foo := sweepFoo("wedged-403", "dead-cr", []string{"app.example.com/finalizer"}, "Deployment", "gone")
+		cs := fake.NewSimpleClientset(ns)
+		scs := sweepClientset{
+			Interface: cs,
+			disc:      sweepDiscovery{lists: nsSweepLists()},
+		}
+		kinds := testutil.DynListKinds()
+		kinds[fooGVR] = "FooList"
+		kinds[bazGVR] = "BazList"
+		fdyn := testutil.NewFakeDyn(kinds, foo)
+		fdyn.PrependReactor("patch", "foos", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(fooGVR.GroupResource(), "dead-cr", errors.New("forbidden"))
+		})
+		p := probetest.NewCheckProber(scs, fdyn, NewNamespaceTerminatingWedgedCheck)
+		probetest.FreezeNow(p.Deps, now)
+
+		_ = p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+
+		if proceed, unverifiable := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); unverifiable || !proceed {
+			t.Fatalf("expected fleet heal grant refunded after all-403 finalizer strip (proceed=%v unverifiable=%v)", proceed, unverifiable)
+		}
+	})
 }

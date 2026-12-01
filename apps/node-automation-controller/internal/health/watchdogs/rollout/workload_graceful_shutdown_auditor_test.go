@@ -309,3 +309,56 @@ func TestGracefulShutdownFailedPreStopHookEventAndCRDAbsent(t *testing.T) {
 		t.Fatalf("expected Pass after event aged out/deleted, got %+v", res2)
 	}
 }
+
+func TestGracefulShutdownSameNameDeploymentAndStatefulSet(t *testing.T) {
+	t.Cleanup(func() {
+		gracefulShutdownHazardGauge.DeleteLabelValues("apps", "shared", gracefulShutdownReasonMissingPreStop)
+	})
+	now := time.Now()
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shared-svc"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": "shared"}},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "shared",
+			UID:         "dep-uid",
+			Annotations: map[string]string{gracefulShutdownExemptAnno: "true"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(2)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shared"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "web", Image: "nginx"}},
+				},
+			},
+		},
+	}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shared", UID: "sts-uid"},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(2)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shared"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "web", Image: "nginx"}},
+				},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(svc, dep, sts)
+	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewWorkloadGracefulShutdownAuditorCheck)
+	probetest.FreezeNow(p.Deps, now)
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res.Pass {
+		t.Fatalf("StatefulSet sharing Deployment name must NOT be dropped: %+v", res)
+	}
+	if m := probetest.FindMetric(t, "node_automation_workload_graceful_shutdown_hazard", map[string]string{
+		"namespace": "apps", "workload": "shared", "reason": gracefulShutdownReasonMissingPreStop,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected missing_prestop gauge=1 for shared StatefulSet, got %v", m)
+	}
+}

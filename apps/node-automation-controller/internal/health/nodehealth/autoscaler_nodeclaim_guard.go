@@ -354,7 +354,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 			return
 		}
 		if !proceed {
-			return
+			continue
 		}
 
 		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{

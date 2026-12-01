@@ -90,7 +90,10 @@ func NewKMSSecretMigrator(d *probefw.Deps) probefw.Check {
 		Deps:        d,
 		targetKeyID: strings.TrimSpace(envx.Getenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "")),
 		healEnabled: envx.Gate("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", false),
-		cadence:     probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
+		cadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameKMSSecretMigrator,
+		},
 	}
 }
 
@@ -106,8 +109,11 @@ func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
 	if c.cadence.Interval <= 0 && c.cadence.Cycles == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
 	}
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameKMSSecretMigrator
+	}
 
-	return c.cadence.Run(now, func() probefw.Result {
+	return c.cadence.RunIn(ctx, now, func() probefw.Result {
 		return c.runScan(ctx, log, now)
 	})
 }

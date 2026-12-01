@@ -111,7 +111,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	if _, err := c.PromEndpointCtx(ctx); err != nil {
 		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus endpoint unavailable", "error", err)
-		return c.carryForwardResult()
+		return c.carryForwardResult(nil)
 	}
 
 	var (
@@ -120,39 +120,39 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		totErr, useErr, quotaErr             error
 		walErr, leaderErr, lrErr             error
 	)
-	eg, qctx := errgroup.WithContext(ctx)
+	var eg errgroup.Group
 	eg.SetLimit(6)
 	eg.Go(func() error {
-		totSamples, totErr = c.PromQuery(qctx, etcdDBTotalSizeQuery)
-		return totErr
+		totSamples, totErr = c.PromQuery(ctx, etcdDBTotalSizeQuery)
+		return nil
 	})
 	eg.Go(func() error {
-		useSamples, useErr = c.PromQuery(qctx, etcdDBInUseSizeQuery)
-		return useErr
+		useSamples, useErr = c.PromQuery(ctx, etcdDBInUseSizeQuery)
+		return nil
 	})
 	eg.Go(func() error {
-		quotaSamples, quotaErr = c.PromQuery(qctx, etcdQuotaBackendQuery)
-		return quotaErr
+		quotaSamples, quotaErr = c.PromQuery(ctx, etcdQuotaBackendQuery)
+		return nil
 	})
 	eg.Go(func() error {
-		walSamples, walErr = c.PromQuery(qctx, etcdWALFsyncP99Query)
-		return walErr
+		walSamples, walErr = c.PromQuery(ctx, etcdWALFsyncP99Query)
+		return nil
 	})
 	eg.Go(func() error {
-		leaderSamples, leaderErr = c.PromQuery(qctx, etcdLeaderChanges15mQ)
-		return leaderErr
+		leaderSamples, leaderErr = c.PromQuery(ctx, etcdLeaderChanges15mQ)
+		return nil
 	})
 	eg.Go(func() error {
-		lrSamples, lrErr = c.PromQuery(qctx, etcdIsLearnerQuery)
-		return lrErr
+		lrSamples, lrErr = c.PromQuery(ctx, etcdIsLearnerQuery)
+		return nil
 	})
 	_ = eg.Wait()
 
-	if totErr != nil || useErr != nil || quotaErr != nil || walErr != nil || leaderErr != nil || lrErr != nil {
+	if qerr := cmp.Or(totErr, useErr, quotaErr, walErr, leaderErr, lrErr); qerr != nil {
 		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus query unavailable",
 			"totErr", totErr, "useErr", useErr, "quotaErr", quotaErr,
 			"walErr", walErr, "leaderErr", leaderErr, "lrErr", lrErr)
-		return c.carryForwardResult()
+		return c.carryForwardResult(qerr)
 	}
 
 	var findings []etcdIssueFinding
@@ -273,9 +273,9 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		"etcd cluster issue: ", ", ")
 }
 
-func (c *etcdClusterHealthGuardCheck) carryForwardResult() probefw.Result {
+func (c *etcdClusterHealthGuardCheck) carryForwardResult(err error) probefw.Result {
 	var rep probefw.SweepReport
-	rep.CarryLedger(&c.emitted, "prometheus unavailable")
+	rep.CarryAsInfra(&c.emitted, "prometheus unavailable", err)
 	return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
 		"etcd cluster issue: ", ", ")
 }

@@ -163,6 +163,10 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		p.localPVHealed.Stamp(pvcKey, now)
 		localPVEphemeralHealsTotal.
 			WithLabelValues(h.pvc.Namespace, h.pvc.Name, h.node).Inc()
+		if p.ephemeralHealSeries == nil {
+			p.ephemeralHealSeries = map[string][3]string{}
+		}
+		p.ephemeralHealSeries[h.pvc.Namespace+"/"+h.pvc.Name+"/"+h.node] = [3]string{h.pvc.Namespace, h.pvc.Name, h.node}
 		log.Info("DELETE: ephemeral localpv pvc+pod stranded on a confirmed-dead node — StatefulSet rebinds on a live node",
 			"pvc", pvcKey, "pod", h.pod.Namespace+"/"+h.pod.Name,
 			"node", h.node, "reason", h.reason,

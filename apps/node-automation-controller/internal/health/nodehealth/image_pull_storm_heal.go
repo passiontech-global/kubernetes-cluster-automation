@@ -140,21 +140,6 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		}
 	}
 
-	secretCache := map[string]*corev1.Secret{}
-	getSecret := func(ns, name string) *corev1.Secret {
-		sk := ns + "/" + name
-		if s, cached := secretCache[sk]; cached {
-			return s
-		}
-		s, err := p.CS.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			secretCache[sk] = nil
-			return nil
-		}
-		secretCache[sk] = s
-		return s
-	}
-
 	deletes := 0
 	for _, cand := range cands {
 		if deletes >= imagePullRecoveryMaxDeletes {
@@ -167,7 +152,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 			if ref.Name == "" {
 				continue
 			}
-			if sec := getSecret(pod.Namespace, ref.Name); sec != nil && secretUpdatedSince(sec, cand.baseline) {
+			if sec, err := p.GetSecret(ctx, pod.Namespace, ref.Name); err == nil && sec != nil && secretUpdatedSince(sec, cand.baseline) {
 				reason = "secret_rotated"
 				break
 			}

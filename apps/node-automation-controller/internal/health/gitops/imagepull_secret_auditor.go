@@ -59,8 +59,11 @@ type imagePullSecretAuditorCheck struct {
 // emitted ledgers are zero-value usable.
 func NewImagePullSecretAuditorCheck(d *probefw.Deps) probefw.Check {
 	return &imagePullSecretAuditorCheck{
-		Deps:    d,
-		cadence: probefw.HeavyCadence{Cycles: probefw.HeavyScanCycles},
+		Deps: d,
+		cadence: probefw.HeavyCadence{
+			Cycles:     probefw.HeavyScanCycles,
+			StaggerKey: CheckNameImagePullSecretAuditor,
+		},
 	}
 }
 
@@ -134,8 +137,11 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 	if p.cadence.Cycles == 0 && p.cadence.Interval == 0 {
 		p.cadence.Cycles = probefw.HeavyScanCycles
 	}
+	if p.cadence.StaggerKey == "" {
+		p.cadence.StaggerKey = CheckNameImagePullSecretAuditor
+	}
 
-	return p.cadence.Run(now, func() probefw.Result {
+	return p.cadence.RunIn(ctx, now, func() probefw.Result {
 		census, err := p.collectPullSecretCensus(ctx)
 		if err != nil {
 			return probefw.Result{Infra: err}

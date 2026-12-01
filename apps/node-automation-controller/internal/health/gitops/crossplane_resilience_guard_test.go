@@ -652,4 +652,37 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			t.Fatalf("expected preserved firstSeen timer to flag ProviderRevision at 11m, got %+v", res)
 		}
 	})
+
+	t.Run("unrelated pod matching provider prefix in app namespace is never deleted", func(t *testing.T) {
+		provAuth := crossplaneProviderObj("provider-aws", "Healthy", "False", "CredentialsError", "401 Unauthorized", now.Add(-15*time.Minute))
+		w1 := crossplaneNode("worker-1", true)
+		unrelated := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "app",
+				Name:              "provider-aws-helper",
+				UID:               "uid-app-helper",
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+			},
+			Spec: corev1.PodSpec{NodeName: "worker-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		unrelated.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "Deployment", Name: "provider-aws-helper",
+			UID: "uid-dep-helper", Controller: ptr.To(true),
+		}}
+
+		cs := fake.NewSimpleClientset(w1, unrelated)
+		dyn := crossplaneNewDyn(nil, provAuth)
+		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		if _, err := cs.CoreV1().Pods("app").Get(ctx, "provider-aws-helper", metav1.GetOptions{}); err != nil {
+			t.Fatalf("unrelated app/provider-aws-helper pod must NEVER be deleted: %v", err)
+		}
+	})
 }

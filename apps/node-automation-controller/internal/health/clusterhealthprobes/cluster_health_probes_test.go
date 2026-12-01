@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/dragonfly"
@@ -49,6 +51,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/rollout"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/security"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/sprawl"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -400,10 +403,11 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// reach AllPods on empty fakes (+1 each), while the other 5 Wave 10
 	// checks skip/return cleanly (+0) -> fifty-eight total.
 	// Wave 11: multicluster-mesh-trust-guard and crossplane-resilience-guard
-	// reach AllPods on empty fakes (+1 each), while gpu-fleet-straggler-guard
-	// skips/returns cleanly on empty nodes (+0) -> sixty total.
-	if got := errCount() - before; got != 60 {
-		t.Fatalf("run errors delta = %v, want 60", got)
+	// reach AllPods on empty fakes (+1 each), gpu-fleet-straggler-guard
+	// skips/returns cleanly on empty nodes (+0), and post-B4 apf-quarantine-breaker
+	// & etcd-cluster-health-guard report Infra on failed PromQuery (+2) -> 62 total.
+	if got := errCount() - before; got != 62 {
+		t.Fatalf("run errors delta = %v, want 62", got)
 	}
 }
 
@@ -873,4 +877,100 @@ func TestSharedHealsRetainsMultiHourCooldownsAndBootUsesInjectedClock(t *testing
 	if p.Heals.CooledDown("linkerd-sync/ns/svc", 24*time.Hour, cur) {
 		t.Fatal("expired 24h entry should be pruned at +25h")
 	}
+}
+
+func TestSnapshotParallelismSlowMemoAndForceDryRun(t *testing.T) {
+	t.Setenv("HEALTH_CHECK_PARALLELISM", "3")
+
+	cs := fake.NewSimpleClientset()
+	releasePods := make(chan struct{})
+	defer close(releasePods)
+	podsEntered := make(chan struct{})
+	var podsOnce sync.Once
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podsOnce.Do(func() { close(podsEntered) })
+		<-releasePods
+		return false, nil, nil
+	})
+
+	p := testProber(cs)
+	p.NodeReader = nopNodeReader{}
+	p.parallelism = clampCheckParallelism(3)
+	p.Cfg.Timeouts.PerCheck = 60 * time.Millisecond
+
+	var slowAFinished, slowBFinished, fastPassed, sawForceDryRun atomic.Bool
+	var fastErrMsg atomic.Value
+	p.checks = []checkEntry{
+		{
+			name: "slow-pods-a",
+			check: funcCheck{fn: func(ctx context.Context) probefw.Result {
+				_, err := p.AllPods(ctx)
+				slowAFinished.Store(true)
+				if err == nil {
+					return probefw.Result{Pass: true}
+				}
+				return probefw.Result{Infra: err}
+			}},
+		},
+		{
+			name: "slow-pods-b",
+			check: funcCheck{fn: func(ctx context.Context) probefw.Result {
+				select {
+				case <-podsEntered:
+				case <-ctx.Done():
+					return probefw.Result{Infra: ctx.Err()}
+				}
+				_, err := p.AllPods(ctx)
+				slowBFinished.Store(true)
+				if err == nil {
+					return probefw.Result{Pass: true}
+				}
+				return probefw.Result{Infra: err}
+			}},
+		},
+		{
+			name: "fast-nodes-dryrun",
+			check: funcCheck{fn: func(ctx context.Context) probefw.Result {
+				select {
+				case <-podsEntered:
+				case <-ctx.Done():
+					fastErrMsg.Store(fmt.Sprintf("waited podsEntered: %v", ctx.Err()))
+					return probefw.Result{Infra: ctx.Err()}
+				}
+				if _, err := p.AllNodes(ctx); err != nil {
+					fastErrMsg.Store(fmt.Sprintf("AllNodes: %v", err))
+					return probefw.Result{Infra: err}
+				}
+				sawForceDryRun.Store(heal.IsDryRunContext(ctx))
+				fastPassed.Store(true)
+				return probefw.Result{Pass: true}
+			}},
+		},
+	}
+
+	start := time.Now()
+	if err := p.run(heal.WithForceDryRun(t.Context())); err != nil {
+		t.Fatalf("p.run failed: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if !slowAFinished.Load() || !slowBFinished.Load() {
+		t.Fatalf("expected both stalled-snapshot waiters to honor PerCheck deadline (a=%v b=%v)",
+			slowAFinished.Load(), slowBFinished.Load())
+	}
+	if !fastPassed.Load() {
+		t.Fatalf("expected fast check to run concurrently under HEALTH_CHECK_PARALLELISM without starving (err=%v)", fastErrMsg.Load())
+	}
+	if !sawForceDryRun.Load() {
+		t.Fatal("expected heal.WithForceDryRun context flag propagated into concurrent checks")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("sweep took %v; expected quick PerCheck exit on stalled memo", elapsed)
+	}
+}
+
+type nopNodeReader struct{}
+
+func (nopNodeReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return nil
 }

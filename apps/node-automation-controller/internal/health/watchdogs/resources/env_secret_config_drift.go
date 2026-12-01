@@ -83,7 +83,10 @@ func NewEnvSecretConfigDrift(d *probefw.Deps) probefw.Check {
 		reloadEnabled: envx.Gate("NODE_AUTOMATION_ENV_CONFIG_DRIFT_RELOAD_ENABLED", false),
 		hashes:        map[string]string{},
 		driftSince:    map[string]time.Time{},
-		cadence:       probefw.HeavyCadence{Interval: envDriftScanInterval},
+		cadence: probefw.HeavyCadence{
+			Interval:   envDriftScanInterval,
+			StaggerKey: CheckNameEnvSecretConfigDrift,
+		},
 	}
 }
 
@@ -219,7 +222,10 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, envDriftEventCooldown)
 	p.reloadHeals.PruneExpired(now, envDriftReloadCooldown)
-	return p.cadence.Run(now, func() probefw.Result {
+	if p.cadence.StaggerKey == "" {
+		p.cadence.StaggerKey = CheckNameEnvSecretConfigDrift
+	}
+	return p.cadence.RunIn(ctx, now, func() probefw.Result {
 		var rep probefw.SweepReport
 		return p.runScan(ctx, log, now, &rep)
 	})

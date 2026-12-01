@@ -4,6 +4,7 @@ package probefw
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -161,5 +162,65 @@ func TestPatchWorkloadAndStamp(t *testing.T) {
 	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
 	if got.Annotations[kube.AnnoLastSubPathReload] == "" {
 		t.Fatal("expected StampPersisted annotation written on Deployment")
+	}
+}
+
+func TestHeavyCadenceStagger(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	// Without WithSweepStagger, first RunIn executes immediately for unit tests.
+	plain := HeavyCadence{Cycles: HeavyScanCycles, StaggerKey: "check-a"}
+	plainRuns := 0
+	plain.RunIn(t.Context(), now, func() Result {
+		plainRuns++
+		return Result{Pass: true}
+	})
+	if plainRuns != 1 {
+		t.Fatalf("expected immediate first run without WithSweepStagger, got %d", plainRuns)
+	}
+
+	// With WithSweepStagger, cycle-gated checks spread their initial scan across 1..HeavyScanCycles.
+	staggerCtx := WithSweepStagger(t.Context())
+	firstFireCycle := map[int]int{}
+	for i := range 24 {
+		c := HeavyCadence{Cycles: HeavyScanCycles, StaggerKey: fmt.Sprintf("heavy-cycle-%d", i)}
+		firedAt := 0
+		for cyc := 1; cyc <= HeavyScanCycles; cyc++ {
+			c.RunIn(staggerCtx, now, func() Result {
+				if firedAt == 0 {
+					firedAt = cyc
+				}
+				return Result{Pass: true}
+			})
+		}
+		if firedAt == 0 {
+			t.Fatalf("check %d never fired within %d cycles", i, HeavyScanCycles)
+		}
+		firstFireCycle[firedAt]++
+	}
+	if len(firstFireCycle) < 2 {
+		t.Fatalf("expected cycle stagger to spread across multiple cycles, got %v", firstFireCycle)
+	}
+
+	// Interval-gated checks spread their first scan across HeavyScanInterval.
+	firstFireMin := map[int]int{}
+	for i := range 24 {
+		c := HeavyCadence{Interval: HeavyScanInterval, StaggerKey: fmt.Sprintf("heavy-interval-%d", i)}
+		firedMin := -1
+		for m := 0; m <= 30; m += 5 {
+			c.RunIn(staggerCtx, now.Add(time.Duration(m)*time.Minute), func() Result {
+				if firedMin < 0 {
+					firedMin = m
+				}
+				return Result{Pass: true}
+			})
+		}
+		if firedMin < 0 {
+			t.Fatalf("interval check %d never fired within 30m", i)
+		}
+		firstFireMin[firedMin]++
+	}
+	if len(firstFireMin) < 2 {
+		t.Fatalf("expected interval stagger to spread across multiple slots, got %v", firstFireMin)
 	}
 }

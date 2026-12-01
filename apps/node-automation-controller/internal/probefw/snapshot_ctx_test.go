@@ -99,41 +99,98 @@ func TestWithSweepSnapshotBindsNowDynamically(t *testing.T) {
 	}
 }
 
-// A check running under an already-DEAD per-check ctx must still get
-// a live LIST: the snapshot captured the sweep ctx at install, so
-// the census populates under it instead of inheriting the caller's
-// expired deadline.
+// A check whose per-check ctx cancels mid-LIST must unblock immediately
+// while the shared LIST keeps running under the captured sweep ctx and
+// populates the census for subsequent checks.
 func TestSweepSnapshotListsUnderSweepCtx(t *testing.T) {
-	cs := &ctxCaptureCS{Interface: fake.NewSimpleClientset(
+	listStarted := make(chan struct{})
+	listRelease := make(chan struct{})
+	baseCS := fake.NewSimpleClientset(
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Namespace: "apps", Name: "web-1"}})}
+			Namespace: "apps", Name: "web-1"}})
+	baseCS.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		close(listStarted)
+		<-listRelease
+		return false, nil, nil
+	})
+	cs := &ctxCaptureCS{Interface: baseCS}
 	d := &Deps{CS: cs}
 
 	sweepCtx := WithSweepSnapshot(t.Context())
-	deadCheckCtx, cancel := context.WithCancel(sweepCtx)
-	cancel() // the check's PerCheck ctx already expired
+	checkCtx, cancel := context.WithCancel(sweepCtx)
 
-	pods, err := d.AllPods(deadCheckCtx)
-	if err != nil {
-		t.Fatalf("AllPods under a dead per-check ctx = %v — "+
-			"the snapshot must list under the sweep ctx", err)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.AllPods(checkCtx)
+		errCh <- err
+	}()
+	<-listStarted
+	cancel() // check 1's PerCheck ctx expires mid-LIST
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected check 1 AllPods to abort with context.Canceled while LIST blocked")
+		}
+	case <-time.After(2 * time.Second):
+		close(listRelease)
+		t.Fatal("check 1 AllPods ignored ctx.Done() while snapshot LIST blocked")
 	}
-	if len(pods) != 1 {
-		t.Fatalf("AllPods = %d pods, want 1", len(pods))
+
+	close(listRelease)
+	// Wait briefly for flight completion, then read cached census even with a dead ctx.
+	deadline := time.Now().Add(2 * time.Second)
+	for !sweepSnap(sweepCtx).pods.isSet() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if !cs.podListHadCtx || cs.podListCtxErr != nil {
 		t.Fatalf("pod LIST ran under ctx err=%v — the per-check "+
 			"deadline must not poison the shared census",
 			cs.podListCtxErr)
 	}
-	// The memoized read then serves every later check without a new
-	// LIST — same dead ctx, same live data.
+	// The memoized read then serves every later check without a new LIST.
 	cs.podListHadCtx = false
-	if _, err := d.AllPods(deadCheckCtx); err != nil {
+	pods, err := d.AllPods(checkCtx)
+	if err != nil {
 		t.Fatalf("memoized AllPods = %v", err)
+	}
+	if len(pods) != 1 {
+		t.Fatalf("AllPods = %d pods, want 1", len(pods))
 	}
 	if cs.podListHadCtx {
 		t.Fatal("memoized census issued a second LIST")
+	}
+}
+
+// A slow snapshot fill must not starve a concurrent waiter past its own
+// ctx.Done() deadline.
+func TestMemoGetHonorsWaiterCtxDeadline(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var m memo[[]string]
+
+	go func() {
+		_, _ = m.get(context.Background(), func(bool) ([]string, error) {
+			close(started)
+			<-release
+			return []string{"ok"}, nil
+		})
+	}()
+	<-started
+
+	waiterCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := m.get(waiterCtx, func(bool) ([]string, error) {
+		t.Fatal("concurrent waiter must not invoke load twice")
+		return nil, nil
+	})
+	close(release)
+	if err == nil {
+		t.Fatal("expected waiter error on ctx timeout")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("waiter blocked %s past ctx deadline", elapsed)
 	}
 }
 

@@ -436,4 +436,57 @@ func TestPVCResizeBouncePDBCooldownAndHold(t *testing.T) {
 			t.Fatalf("expected Job pod and PVC false-vetoed pod skipped, got evicted=%v", *evicted)
 		}
 	})
+
+	t.Run("protected system namespaces and DB quorum workloads are never evicted; eviction error refunds target breaker", func(t *testing.T) {
+		pvcResizeStalledGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_PVC_RESIZE_BOUNCE_ENABLED", "true")
+
+		// Protected namespace PVC + DB quorum pod in tenant namespace.
+		pvcMon := pvcWithCondition("kube-system", "prom-pvc", corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+		pvcMon.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+		monPod := makePVCStallPod("kube-system", "prom-0", "prom-pvc", stsOwner, nil)
+
+		pvcDB := pvcWithCondition("db", "pg-data-0", corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+		pvcDB.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+		quorumPod := makePVCStallPod("db", "pg-0", "pg-data-0", stsOwner, nil)
+		quorumPod.Labels = map[string]string{"cnpg.io/cluster": "pg"}
+
+		// Eligible tenant PVC whose first eviction returns 403 -> must refund target breaker.
+		pvcApp := pvcWithCondition("apps", "app-pvc", corev1.PersistentVolumeClaimFileSystemResizePending, time.Hour)
+		pvcApp.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-time.Hour))
+		appPod := makePVCStallPod("apps", "web-0", "app-pvc", stsOwner, nil)
+
+		failFirst := true
+		cs := fake.NewSimpleClientset(pvcMon, monPod, pvcDB, quorumPod, pvcApp, appPod)
+		evicted := capturePVCStallEvictions(cs, func(ev *policyv1.Eviction) (bool, error) {
+			if ev.Namespace == "apps" && failFirst {
+				failFirst = false
+				return true, apierrors.NewForbidden(corev1.Resource("pods"), ev.Name, nil)
+			}
+			return false, nil
+		})
+
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+
+		p := testProberDyn(cs, probetest.OpDyn())
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
+
+		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx1)
+		probetest.VerifySweep(sctx1)
+		if len(*evicted) != 0 {
+			t.Fatalf("expected 0 evictions on first sweep (mon/quorum skipped, app 403), got %v", *evicted)
+		}
+
+		// With target breaker limit=1, a non-refunded 403 would block apps/app-pvc on sweep 2.
+		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx2)
+		probetest.VerifySweep(sctx2)
+		if len(*evicted) != 1 || (*evicted)[0] != "apps/web-0" {
+			t.Fatalf("expected refunded target breaker to allow apps/web-0 on sweep 2, got %v", *evicted)
+		}
+	})
 }

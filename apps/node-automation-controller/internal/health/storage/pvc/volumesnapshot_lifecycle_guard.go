@@ -352,6 +352,10 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 		case err != nil:
 			metrics.IncError(c.Name)
 			log.Error(err, "snapshot-controller eviction failed", "pod", podKey)
+			if apierrors.IsForbidden(err) {
+				heal.RefundGrant(now)
+			}
+			return false, err
 		case refused:
 			heal.RefundGrant(now)
 			if notFound {

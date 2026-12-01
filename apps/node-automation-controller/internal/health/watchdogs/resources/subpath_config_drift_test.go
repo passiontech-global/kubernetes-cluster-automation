@@ -1487,3 +1487,53 @@ func TestSubPathSecret403AndLaterPodsInErrorDoesNotDuplicateFinding(t *testing.T
 		t.Fatalf("expected 403 carry finding for a-sec-app, got %q", res.Why)
 	}
 }
+
+func TestSubPathConfigMap403ToleratedAndWorkloadListErrorCarried(t *testing.T) {
+	subPathConfigDriftGauge.Reset()
+	t.Cleanup(subPathConfigDriftGauge.Reset)
+
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	depCM := makeSubPathDep("apps", "cm-app", "locked-cm", "", nil)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "locked-cm"},
+		Data:       map[string]string{"flags.yaml": "v1"},
+	}
+	cs := fake.NewSimpleClientset(depCM, cm)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+
+	// Sweep 1 + 2 + 3: drift past minAge so cm-app is live in p.emitted.
+	_ = chk.Run(probetest.SweepCtx(ctx, d))
+	cm2 := cm.DeepCopy()
+	cm2.Data["flags.yaml"] = "v2"
+	_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, d))
+	chk.reloadHeals.Stamp(probefw.SelfHealKey(CheckNameSubPathConfigDrift, "Deployment/apps/cm-app"),
+		now.Add(2*subPathScanInterval+subPathDriftMinAge))
+	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
+	if res := chk.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		t.Fatal("expected FAIL once ConfigMap subPath drifted")
+	}
+
+	// ConfigMap returns 403 -> carried symmetrically with Secret 403 (no Infra error).
+	cs.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "locked-cm", errors.New("forbidden"))
+	})
+	probetest.FreezeNow(d, now.Add(3*subPathScanInterval+subPathDriftMinAge+3*time.Minute))
+	res := chk.Run(probetest.SweepCtx(ctx, d))
+	if res.Infra != nil || res.Pass || !strings.Contains(res.Why, "configmap get forbidden (403)") {
+		t.Fatalf("expected ConfigMap 403 carried cleanly without Infra, got %+v", res)
+	}
+
+	// Deployment list failure carries prior emitted ledger as Infra.
+	cs.PrependReactor("list", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver timeout")
+	})
+	probetest.FreezeNow(d, now.Add(4*subPathScanInterval+subPathDriftMinAge+4*time.Minute))
+	resErr := chk.Run(probetest.SweepCtx(ctx, d))
+	if resErr.Infra == nil || resErr.Pass || !strings.Contains(resErr.Why, "deployment list error") {
+		t.Fatalf("expected CarryAsInfra to carry prior finding on deployment list error, got %+v", resErr)
+	}
+}

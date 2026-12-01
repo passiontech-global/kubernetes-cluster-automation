@@ -541,7 +541,7 @@ func TestMemoGetPanicDoesNotPoisonMemo(t *testing.T) {
 
 	func() {
 		defer func() { _ = recover() }()
-		_, _ = m.get(func(forceCS bool) ([]string, error) {
+		_, _ = m.get(t.Context(), func(forceCS bool) ([]string, error) {
 			calls++
 			gotForce = forceCS
 			panic("boom inside list")
@@ -558,7 +558,7 @@ func TestMemoGetPanicDoesNotPoisonMemo(t *testing.T) {
 		t.Fatal("m.forceCS was cleared despite panicking load")
 	}
 
-	items, err := m.get(func(forceCS bool) ([]string, error) {
+	items, err := m.get(t.Context(), func(forceCS bool) ([]string, error) {
 		calls++
 		gotForce = forceCS
 		return []string{"ok"}, nil

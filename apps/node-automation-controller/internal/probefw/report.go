@@ -100,6 +100,14 @@ func (r *SweepReport) CarryLedgerWhere(ledger *state.GaugeLedger[string], reason
 	r.CarryLedgerTo(ledger, reason, r, pred)
 }
 
+// CarryAsInfra carries any held tuples from ledger while recording err as an
+// infra failure so unavailable probes (e.g. Prometheus down) report
+// Pass=false with Infra!=nil even when ledger has no prior tuples.
+func (r *SweepReport) CarryAsInfra(ledger *state.GaugeLedger[string], reason string, err error) {
+	r.CarryLedger(ledger, reason)
+	r.InfraErr(err)
+}
+
 // CarryLedgerTo carries held tuples from ledger matching pred (nil
 // matches all) into r, and appends the corresponding findings into
 // summary (defaulting to r when nil). Multi-report checks whose gauge

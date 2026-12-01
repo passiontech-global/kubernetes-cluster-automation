@@ -399,3 +399,37 @@ func TestHealStrandedEphemeralUnverifiable(t *testing.T) {
 		t.Fatalf("run_errors delta = %v, want 1 — fail closed is counted", got)
 	}
 }
+
+func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
+	localPVEphemeralHealsTotal.DeleteLabelValues("concourse", "concourse-work-dir-concourse-worker-0", "dead-node")
+	t.Cleanup(func() {
+		localPVStrandedPodsGauge.DeleteLabelValues(
+			"concourse", "concourse-worker-0", "concourse-work-dir-concourse-worker-0", "dead-node", strandedReasonMissingNode)
+		localPVEphemeralHealsTotal.DeleteLabelValues("concourse", "concourse-work-dir-concourse-worker-0", "dead-node")
+	})
+	base := time.Now()
+	cs := fake.NewSimpleClientset(
+		pendingPodForPVC("concourse", "concourse-worker-0",
+			"concourse-work-dir-concourse-worker-0", 12*time.Minute, base),
+		testPVC("concourse", "concourse-work-dir-concourse-worker-0",
+			"pvc-aaa", "", corev1.ClaimBound),
+		nodePinnedPV("pvc-aaa", "dead-node"))
+	p, chk := strandedProber(cs)
+	p.Now = func() time.Time { return base }
+
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
+		map[string]string{"namespace": "concourse",
+			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m == nil {
+		t.Fatal("expected ephemeral heals counter series present after heal")
+	}
+
+	// Subsequent sweep sees the deleted PVC is absent and prunes the CounterVec series.
+	p.Now = func() time.Time { return base.Add(2 * time.Minute) }
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
+		map[string]string{"namespace": "concourse",
+			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m != nil {
+		t.Fatalf("expected absent PVC CounterVec series deleted, got %v", m)
+	}
+}

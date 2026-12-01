@@ -109,12 +109,13 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, oomResizeEventCooldown)
 
+	var rep probefw.SweepReport
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+		rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", err))
+		return rep.Result(&c.emitted, oomResizeBurstGauge.DeleteLabelValues,
+			"oom restart burst: ", ", ")
 	}
-
-	var rep probefw.SweepReport
 	liveBaselines := map[string]bool{}
 	var candidates []oomResizeCandidate
 

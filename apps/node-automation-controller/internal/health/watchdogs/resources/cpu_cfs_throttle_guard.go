@@ -155,6 +155,26 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	if len(hits) == 0 {
 		c.firstSeen.Prune(func(string) bool { return false })
+		if len(c.origLimits) > 0 {
+			pods, perr := c.AllPods(ctx)
+			if perr != nil {
+				rep.CarryAsInfra(&c.emitted, "pod list error", fmt.Errorf("list pods: %w", perr))
+				return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
+					"cpu cfs throttling sustained: ", ", ")
+			}
+			liveOrigKeys := make(map[string]bool, len(pods))
+			for i := range pods {
+				p := &pods[i]
+				for _, ct := range p.Spec.Containers {
+					liveOrigKeys[cpuCFSOrigLimitKey(p, ct.Name)] = true
+				}
+			}
+			for k := range c.origLimits {
+				if !liveOrigKeys[k] {
+					delete(c.origLimits, k)
+				}
+			}
+		}
 		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
 			"cpu cfs throttling sustained: ", ", ")
 	}

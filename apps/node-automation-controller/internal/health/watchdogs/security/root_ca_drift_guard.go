@@ -80,11 +80,14 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
 	}
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameRootCADriftGuard
+	}
 
-	return c.cadence.Run(now, func() probefw.Result {
+	return c.cadence.RunIn(ctx, now, func() probefw.Result {
 		var rep probefw.SweepReport
 
-		refCM, err := c.CS.CoreV1().ConfigMaps(rootCAReferenceNS).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+		refCM, err := c.GetConfigMap(ctx, rootCAReferenceNS, rootCAConfigMapName)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				log.V(1).Info("kube-system/kube-root-ca.crt absent — root CA drift check skipped")

@@ -139,6 +139,7 @@ func init() {
 // Run sweeps the DaemonSet census for rollout wedges.
 func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 	p.wedgeEmitted.Begin()
+	p.hostPortEmitted.Begin()
 	log := logf.FromContext(ctx)
 	now := p.Now()
 	p.hostPortEvents.PruneExpired(now, hostPortDeadlockEventCooldown)

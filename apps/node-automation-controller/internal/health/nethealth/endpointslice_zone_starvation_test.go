@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // zonedWorker builds a Ready worker node labeled into zone.
@@ -338,5 +340,46 @@ func TestEndpointSliceEffectiveAnnoOverlay(t *testing.T) {
 	kube.RecordAnnoPatch(sctx, svc, payload)
 	if topologyAuditedService(sctx, svc) {
 		t.Fatal("topologyAuditedService must honor mid-sweep overlay deletion")
+	}
+}
+
+func TestStripConflictingTopologyModeInvalidatesServicesAndUsesSelfHealKey(t *testing.T) {
+	now := time.Now()
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "pref-svc",
+			Annotations: map[string]string{corev1.AnnotationTopologyMode: topologyModeAuto},
+		},
+		Spec: corev1.ServiceSpec{
+			TrafficDistribution: ptr.To(corev1.ServiceTrafficDistributionPreferClose),
+		},
+	}
+	cs := fake.NewSimpleClientset(svc)
+	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewEndpointSliceZoneStarvationCheck)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p)
+
+	sctx := probetest.SweepCtx(ctx, p.Deps)
+	// Warm the AllServices memo first.
+	svcs1, err := p.Deps.AllServices(sctx)
+	if err != nil || len(svcs1) != 1 {
+		t.Fatalf("warm AllServices = (%d, %v), want 1", len(svcs1), err)
+	}
+
+	chk.stripConflictingTopologyMode(sctx, logr.Discard(), svc, now)
+
+	// Verify SelfHealKey cooldown was stamped.
+	wantKey := probefw.SelfHealKey(CheckNameEndpointSliceZoneStarvation, "topology-mode-strip:apps/pref-svc")
+	if _, ok := chk.Heals.Last(wantKey); !ok {
+		t.Fatalf("expected cooldown stamped under SelfHealKey %q", wantKey)
+	}
+	// Verify InvalidateServices caused AllServices to re-list and see the stripped annotation.
+	svcs2, err := p.Deps.AllServices(sctx)
+	if err != nil || len(svcs2) != 1 {
+		t.Fatalf("re-read AllServices = (%d, %v), want 1", len(svcs2), err)
+	}
+	if _, exists := svcs2[0].Annotations[corev1.AnnotationTopologyMode]; exists {
+		t.Fatalf("expected topology-mode annotation stripped in refreshed AllServices census, got %v", svcs2[0].Annotations)
 	}
 }

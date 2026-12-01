@@ -20,10 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -256,9 +253,21 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		}
 	}
 
+	var rsOwners map[string]metav1.OwnerReference
+	if len(recent) > 0 || (c.antiThrashEnabled && len(pods) > 0) {
+		rsOwners = map[string]metav1.OwnerReference{}
+		if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
+			for i := range rss {
+				if ctrl := metav1.GetControllerOf(&rss[i]); ctrl != nil {
+					rsOwners[rss[i].Namespace+"/"+rss[i].Name] = *ctrl
+				}
+			}
+		}
+	}
+
 	if len(recent) == 0 {
 		if c.antiThrashEnabled {
-			c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, map[string]bool{})
+			c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, pods, rsOwners, map[string]bool{})
 		}
 		return
 	}
@@ -267,14 +276,6 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 	if podErr == nil {
 		for i := range pods {
 			podByKey[pods[i].Namespace+"/"+pods[i].Name] = &pods[i]
-		}
-	}
-	rsOwners := map[string]metav1.OwnerReference{}
-	if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
-		for i := range rss {
-			if ctrl := metav1.GetControllerOf(&rss[i]); ctrl != nil {
-				rsOwners[rss[i].Namespace+"/"+rss[i].Name] = *ctrl
-			}
 		}
 	}
 	nodePoolByNode := map[string]string{}
@@ -367,8 +368,8 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 	if !c.antiThrashEnabled {
 		return
 	}
-	c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, thrashingKeys)
-	c.applyAntiThrashStamps(ctx, log, now, thrashing, poolByName, depByKey)
+	c.reconcileAntiThrashRemovals(ctx, log, now, pools, deps, pods, rsOwners, thrashingKeys)
+	c.applyAntiThrashStamps(ctx, log, now, thrashing, poolByName, depByKey, pods, rsOwners)
 }
 
 func resolveKarpenterThrashTarget(
@@ -477,355 +478,5 @@ func thrashRegardingRef(
 		Kind:      t.kind,
 		Namespace: t.ns,
 		Name:      t.workload,
-	}
-}
-
-func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
-	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	thrashing []*karpenterThrashTarget,
-	poolByName map[string]*unstructured.Unstructured,
-	depByKey map[string]*appsv1.Deployment,
-) {
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
-	until := now.Add(nodeClaimAntiThrashTTL).UTC().Format(time.RFC3339)
-
-	for _, t := range thrashing {
-		switch t.kind {
-		case "Deployment":
-			dep := depByKey[t.ns+"/"+t.workload]
-			if dep == nil || dep.DeletionTimestamp != nil || probefw.IsProtectedSystemNamespace(dep.Namespace) {
-				continue
-			}
-			tmplAnnos := kube.EffectiveTemplateAnnos(ctx, dep, dep.Spec.Template.Annotations)
-			if tmplAnnos[nodeClaimAnnoDoNotDisrupt] == "true" {
-				continue
-			}
-			wKey := dep.Namespace + "/Deployment/" + dep.Name
-			if !kube.TryReserveWorkloadKey(ctx, wKey) {
-				continue
-			}
-			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-deploy/"+dep.Namespace+"/"+dep.Name)
-			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
-			if unverifiable {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-				metrics.IncError(c.Name)
-				return
-			}
-			if !proceed {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-				continue
-			}
-			targetKey := "Deployment/" + dep.Namespace + "/" + dep.Name
-			allowed, _ := heal.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-			if !allowed {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-				heal.RefundGrant(now)
-				continue
-			}
-
-			patch, err := kube.MergePatchAnnosWithFields(
-				map[string]any{nodeClaimAnnoAntiThrashUntil: until},
-				map[string]any{
-					"spec": map[string]any{
-						"template": map[string]any{
-							"metadata": map[string]any{
-								"annotations": map[string]any{
-									nodeClaimAnnoDoNotDisrupt: "true",
-								},
-							},
-						},
-					},
-				},
-			)
-			if err != nil {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-				metrics.IncError(c.Name)
-				continue
-			}
-			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:            c.CS,
-				Obj:           dep,
-				Action:        "karpenter-antithrash-deployment",
-				Now:           now,
-				BudgetGranted: true,
-				FluxKind:      "deployment",
-				FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
-				TargetModule:  CheckNameAutoscalerNodeClaimGuard,
-				TargetKey:     targetKey,
-			}, func(pctx context.Context) error {
-				_, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(
-					pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
-				)
-				return err
-			})
-			if perr != nil {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-				if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-					metrics.IncError(c.Name)
-				}
-				log.Error(perr, "Karpenter anti-thrash Deployment patch failed", "deployment", dep.Namespace+"/"+dep.Name)
-				continue
-			}
-			if executed {
-				c.Heals.Stamp(healKey, now)
-				kube.RecordAnnoPatch(ctx, dep, patch)
-				kube.RecordTemplateAnnos(ctx, dep, map[string]string{nodeClaimAnnoDoNotDisrupt: "true"})
-				c.InvalidateDeployments(ctx)
-				log.Info("ACTION: stamped karpenter.sh/do-not-disrupt on thrashing Deployment",
-					"deployment", dep.Namespace+"/"+dep.Name, "until", until)
-			} else {
-				kube.ReleaseWorkloadKey(ctx, wKey)
-			}
-
-		case "NodePool":
-			np := poolByName[t.workload]
-			if np == nil || np.GetDeletionTimestamp() != nil {
-				continue
-			}
-			if kube.EffectiveAnno(ctx, np, nodeClaimAnnoDoNotDisrupt) == "true" {
-				continue
-			}
-			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-nodepool/"+np.GetName())
-			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
-			if unverifiable {
-				metrics.IncError(c.Name)
-				return
-			}
-			if !proceed {
-				continue
-			}
-			targetKey := "NodePool/" + np.GetName()
-			allowed, _ := heal.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-			if !allowed {
-				heal.RefundGrant(now)
-				continue
-			}
-
-			patch, err := kube.MergePatchAnnos(map[string]any{
-				nodeClaimAnnoDoNotDisrupt:    "true",
-				nodeClaimAnnoAntiThrashUntil: until,
-			})
-			if err != nil {
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-				metrics.IncError(c.Name)
-				continue
-			}
-			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:            c.CS,
-				Obj:           np,
-				Action:        "karpenter-antithrash-nodepool",
-				Now:           now,
-				BudgetGranted: true,
-				FluxKind:      "nodepool",
-				FluxKey:       "nodepool/" + np.GetName(),
-				TargetModule:  CheckNameAutoscalerNodeClaimGuard,
-				TargetKey:     targetKey,
-			}, func(pctx context.Context) error {
-				_, err := c.Dyn.Resource(nodeClaimGVRNodePool).Patch(
-					pctx, np.GetName(), types.MergePatchType, patch, metav1.PatchOptions{},
-				)
-				return err
-			})
-			if perr != nil {
-				if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-					metrics.IncError(c.Name)
-				}
-				log.Error(perr, "Karpenter anti-thrash NodePool patch failed", "nodepool", np.GetName())
-				continue
-			}
-			if executed {
-				c.Heals.Stamp(healKey, now)
-				kube.RecordAnnoPatch(ctx, np, patch)
-				c.InvalidateUnstructuredGVR(ctx, nodeClaimGVRNodePool)
-				log.Info("ACTION: stamped karpenter.sh/do-not-disrupt on thrashing NodePool",
-					"nodepool", np.GetName(), "until", until)
-			}
-		}
-	}
-}
-
-func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
-	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	pools []unstructured.Unstructured,
-	deps []appsv1.Deployment,
-	thrashingKeys map[string]bool,
-) {
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
-
-	dirtyDeps := false
-	for i := range deps {
-		dep := &deps[i]
-		if dep.DeletionTimestamp != nil {
-			continue
-		}
-		untilStr := kube.EffectiveAnno(ctx, dep, nodeClaimAnnoAntiThrashUntil)
-		if untilStr == "" {
-			continue
-		}
-		key := dep.Namespace + "/Deployment/" + dep.Name
-		if thrashingKeys[key] {
-			continue
-		}
-		until, ok := kube.ParseAnnoTime(untilStr)
-		if !ok || now.Before(until) {
-			continue
-		}
-		if !kube.TryReserveWorkloadKey(ctx, key) {
-			continue
-		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-deploy/"+dep.Namespace+"/"+dep.Name), 0, now)
-		if unverifiable {
-			kube.ReleaseWorkloadKey(ctx, key)
-			metrics.IncError(c.Name)
-			return
-		}
-		if !proceed {
-			kube.ReleaseWorkloadKey(ctx, key)
-			continue
-		}
-		targetKey := "Deployment/" + dep.Namespace + "/" + dep.Name
-		allowed, _ := heal.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-		if !allowed {
-			kube.ReleaseWorkloadKey(ctx, key)
-			heal.RefundGrant(now)
-			continue
-		}
-
-		patch, err := kube.MergePatchAnnosWithFields(
-			map[string]any{nodeClaimAnnoAntiThrashUntil: nil},
-			map[string]any{
-				"spec": map[string]any{
-					"template": map[string]any{
-						"metadata": map[string]any{
-							"annotations": map[string]any{
-								nodeClaimAnnoDoNotDisrupt: nil,
-							},
-						},
-					},
-				},
-			},
-		)
-		if err != nil {
-			kube.ReleaseWorkloadKey(ctx, key)
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-			continue
-		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
-			Obj:           dep,
-			Action:        "clear-karpenter-antithrash-deployment",
-			Now:           now,
-			BudgetGranted: true,
-			TargetModule:  CheckNameAutoscalerNodeClaimGuard,
-			TargetKey:     targetKey,
-		}, func(pctx context.Context) error {
-			_, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(
-				pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
-			)
-			return err
-		})
-		if perr != nil {
-			kube.ReleaseWorkloadKey(ctx, key)
-			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
-			}
-			log.Error(perr, "clear Karpenter anti-thrash Deployment patch failed", "deployment", dep.Namespace+"/"+dep.Name)
-			continue
-		}
-		if executed {
-			kube.RecordAnnoPatch(ctx, dep, patch)
-			dirtyDeps = true
-			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
-			log.Info("ACTION: removed karpenter.sh/do-not-disrupt after 30m calm", "deployment", dep.Namespace+"/"+dep.Name)
-		} else {
-			kube.ReleaseWorkloadKey(ctx, key)
-		}
-	}
-	if dirtyDeps {
-		c.InvalidateDeployments(ctx)
-	}
-
-	dirtyPools := false
-	for i := range pools {
-		np := &pools[i]
-		if np.GetDeletionTimestamp() != nil {
-			continue
-		}
-		untilStr := kube.EffectiveAnno(ctx, np, nodeClaimAnnoAntiThrashUntil)
-		if untilStr == "" {
-			continue
-		}
-		key := "/NodePool/" + np.GetName()
-		if thrashingKeys[key] {
-			continue
-		}
-		until, ok := kube.ParseAnnoTime(untilStr)
-		if !ok || now.Before(until) {
-			continue
-		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-nodepool/"+np.GetName()), 0, now)
-		if unverifiable {
-			metrics.IncError(c.Name)
-			return
-		}
-		if !proceed {
-			continue
-		}
-		targetKey := "NodePool/" + np.GetName()
-		allowed, _ := heal.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-		if !allowed {
-			heal.RefundGrant(now)
-			continue
-		}
-
-		patch, err := kube.MergePatchAnnos(map[string]any{
-			nodeClaimAnnoDoNotDisrupt:    nil,
-			nodeClaimAnnoAntiThrashUntil: nil,
-		})
-		if err != nil {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-			continue
-		}
-		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
-			Obj:           np,
-			Action:        "clear-karpenter-antithrash-nodepool",
-			Now:           now,
-			BudgetGranted: true,
-			TargetModule:  CheckNameAutoscalerNodeClaimGuard,
-			TargetKey:     targetKey,
-		}, func(pctx context.Context) error {
-			_, err := c.Dyn.Resource(nodeClaimGVRNodePool).Patch(
-				pctx, np.GetName(), types.MergePatchType, patch, metav1.PatchOptions{},
-			)
-			return err
-		})
-		if perr != nil {
-			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
-			}
-			log.Error(perr, "clear Karpenter anti-thrash NodePool patch failed", "nodepool", np.GetName())
-			continue
-		}
-		if executed {
-			kube.RecordAnnoPatch(ctx, np, patch)
-			dirtyPools = true
-			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
-			log.Info("ACTION: removed karpenter.sh/do-not-disrupt after 30m calm", "nodepool", np.GetName())
-		}
-	}
-	if dirtyPools {
-		c.InvalidateUnstructuredGVR(ctx, nodeClaimGVRNodePool)
 	}
 }

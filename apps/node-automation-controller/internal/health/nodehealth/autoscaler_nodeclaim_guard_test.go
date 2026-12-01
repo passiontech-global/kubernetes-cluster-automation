@@ -19,6 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -334,11 +335,16 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	if err != nil {
 		t.Fatalf("get dep: %v", err)
 	}
-	if gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "true" {
-		t.Fatalf("expected %s=true on Deployment pod template, got %+v", nodeClaimAnnoDoNotDisrupt, gotDep.Spec.Template.Annotations)
+	if gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
+		t.Fatalf("Deployment spec.template/metadata must NEVER be patched (avoid rolling restarts), got tmpl=%+v meta=%+v",
+			gotDep.Spec.Template.Annotations, gotDep.Annotations)
 	}
-	if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] == "" {
-		t.Fatalf("expected %s on Deployment metadata", nodeClaimAnnoAntiThrashUntil)
+	gotPod, err := csOn.CoreV1().Pods("apps").Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pod: %v", err)
+	}
+	if gotPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "true" || gotPod.Annotations[nodeClaimAnnoAntiThrashUntil] == "" {
+		t.Fatalf("expected %s=true + TTL directly on Pod, got %+v", nodeClaimAnnoDoNotDisrupt, gotPod.Annotations)
 	}
 
 	gotNP, err := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
@@ -349,16 +355,15 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 		t.Fatalf("expected do-not-disrupt + TTL on NodePool, got %+v", gotNP.GetAnnotations())
 	}
 
-	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove.
+	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove from Pod & NodePool.
 	probetest.FreezeNow(pOn.Deps, base.Add(35*time.Minute))
 	resCalm := probetest.RunCheck(ctx, pOn.Deps, chk)
 	if !resCalm.Pass {
 		t.Fatalf("expected Pass after 30m calm, got %+v", resCalm)
 	}
-	clearedDep, _ := csOn.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
-	if clearedDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || clearedDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
-		t.Fatalf("expected anti-thrash annotations removed after 30m calm, got tmpl=%+v meta=%+v",
-			clearedDep.Spec.Template.Annotations, clearedDep.Annotations)
+	clearedPod, _ := csOn.CoreV1().Pods("apps").Get(ctx, pod.Name, metav1.GetOptions{})
+	if clearedPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || clearedPod.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
+		t.Fatalf("expected Pod anti-thrash annotations removed after 30m calm, got %+v", clearedPod.Annotations)
 	}
 	clearedNP, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
 	if clearedNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" || clearedNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" {
@@ -489,10 +494,22 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 				},
 			},
 		}
+		fluxPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "flux-web-rs-pod1",
+				UID:       "pod-flux-uid",
+				Labels:    map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps"},
+				Annotations: map[string]string{
+					nodeClaimAnnoDoNotDisrupt:    "true",
+					nodeClaimAnnoAntiThrashUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				},
+			},
+		}
 		kinds := testutil.DynListKinds()
 		kinds[nodeClaimGVRNodePool] = "NodePoolList"
 		dyn := testutil.NewFakeDyn(kinds, np)
-		cs := fake.NewSimpleClientset(dep)
+		cs := fake.NewSimpleClientset(dep, fluxPod)
 		p := testProberDyn(cs, dyn)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
@@ -502,10 +519,16 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 			t.Fatalf("expected Pass with no thrash events, got %+v", res)
 		}
 		gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-web", metav1.GetOptions{})
-		if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" ||
-			gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
-			t.Fatalf("expected Flux-labeled Deployment anti-thrash annotations cleared, got meta=%+v tmpl=%+v",
-				gotDep.Annotations, gotDep.Spec.Template.Annotations)
+		if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
+			t.Fatalf("expected legacy Deployment anti-thrash TTL annotation cleared, got meta=%+v", gotDep.Annotations)
+		}
+		if gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "true" {
+			t.Fatalf("expected Deployment spec.template left untouched (no rolling restart), got tmpl=%+v", gotDep.Spec.Template.Annotations)
+		}
+		gotFluxPod, _ := cs.CoreV1().Pods("apps").Get(ctx, "flux-web-rs-pod1", metav1.GetOptions{})
+		if gotFluxPod.Annotations[nodeClaimAnnoAntiThrashUntil] != "" ||
+			gotFluxPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
+			t.Fatalf("expected Flux-labeled Pod anti-thrash annotations cleared, got %+v", gotFluxPod.Annotations)
 		}
 		gotNP, _ := dyn.Resource(nodeClaimGVRNodePool).Get(ctx, "flux-pool", metav1.GetOptions{})
 		if gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" ||
@@ -513,4 +536,54 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 			t.Fatalf("expected Flux-labeled NodePool anti-thrash annotations cleared, got %+v", gotNP.GetAnnotations())
 		}
 	})
+}
+
+func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	mkOrphan := func(name string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "karpenter.sh/v1",
+			"kind":       "NodeClaim",
+			"metadata": map[string]any{
+				"name":              name,
+				"uid":               "uid-" + name,
+				"creationTimestamp": base.Add(-25 * time.Minute).Format(time.RFC3339),
+			},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{
+						"type":               "Ready",
+						"status":             "False",
+						"lastTransitionTime": base.Add(-25 * time.Minute).Format(time.RFC3339),
+					},
+				},
+			},
+		}}
+	}
+
+	ncA := mkOrphan("nc-a")
+	ncB := mkOrphan("nc-b")
+	kinds := testutil.DynListKinds()
+	kinds[kube.GVRKarpenterNodeClaim] = "NodeClaimList"
+	dyn := testutil.NewFakeDyn(kinds, ncA, ncB)
+	cs := fake.NewSimpleClientset()
+
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+
+	// Put first sorted orphan (nc-a) in cooldown; nc-b must still be GC'd.
+	chk.Heals.Stamp(probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "nc-a"), base.Add(-1*time.Minute))
+
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list nodeclaims: %v", err)
+	}
+	if len(remaining.Items) != 1 || remaining.Items[0].GetName() != "nc-a" {
+		t.Fatalf("expected nc-b GC'd while cooled-down nc-a remained, got %+v", remaining.Items)
+	}
 }

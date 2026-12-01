@@ -591,4 +591,49 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatal("404 on VolumeSnapshot must prune stale vs-failed series")
 		}
 	})
+
+	t.Run("eviction error refunds target breaker instead of swallowing failure", func(t *testing.T) {
+		volumeSnapshotStuckGauge.Reset()
+		volumeSnapshotFailedGauge.Reset()
+		t.Cleanup(func() {
+			volumeSnapshotStuckGauge.Reset()
+			volumeSnapshotFailedGauge.Reset()
+		})
+
+		old := now.Add(-45 * time.Minute)
+		ctrlPod := makeSnapCtrlPod("kube-system", "snapshot-controller-0", "uid-ctrl-err", false, time.Hour, now,
+			map[string]string{"app": "snapshot-controller"}, "registry.k8s.io/sig-storage/snapshot-controller:v8.0.0")
+		cs := fake.NewSimpleClientset(ctrlPod)
+		failFirst := true
+		evicted := captureEvictions(cs, func(ev *policyv1.Eviction) (bool, error) {
+			if failFirst {
+				failFirst = false
+				return true, apierrors.NewForbidden(corev1.Resource("pods"), ev.Name, errors.New("forbidden"))
+			}
+			return false, nil
+		})
+		dyn := probetest.OpDyn(makeVSObj("apps", "stuck-vs", &old, nil, nil, false, nil))
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+
+		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx1)
+		probetest.VerifySweep(sctx1)
+		if len(*evicted) != 0 {
+			t.Fatalf("expected 0 evictions on 403, got %v", *evicted)
+		}
+
+		// With target breaker limit=1, refunded target grant allows eviction on next sweep.
+		probetest.FreezeNow(p.Deps, now.Add(31*time.Minute))
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx2)
+		probetest.VerifySweep(sctx2)
+		if len(*evicted) != 1 || (*evicted)[0] != "kube-system/snapshot-controller-0" {
+			t.Fatalf("expected refunded target breaker to allow retry eviction, got %v", *evicted)
+		}
+	})
 }

@@ -91,7 +91,7 @@ func (d *Deps) ObsTarget(ctx context.Context) (promq.ObsTarget, bool) {
 	}
 
 	s := sweepSnap(ctx)
-	res, _ := s.obsTarget.get(func(bool) (obsTargetMemo, error) {
+	res, _ := s.obsTarget.get(ctx, func(bool) (obsTargetMemo, error) {
 		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		target, detected := promq.AutoDetectTarget(lctx, d.HTTPClient, d.Cfg.ObsBackendMode)
@@ -133,7 +133,7 @@ func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 // transient errors or undetermined results un-memoized.
 func (d *Deps) PromBackend(ctx context.Context) promq.BackendKind {
 	s := sweepSnap(ctx)
-	backend, err := s.promBackend.getLive(func() (promq.BackendKind, error) {
+	backend, err := s.promBackend.getLive(ctx, func() (promq.BackendKind, error) {
 		var endpoint string
 		var err error
 		if d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit && d.promEndpointOverride == "" {
@@ -207,7 +207,7 @@ func (d *Deps) PromQuery(ctx context.Context, query string) ([]promq.Sample, err
 	// next identical query retries the wire. (The old get+reset
 	// pair raced: a sibling get between the unlock and the reset
 	// replayed the just-cached error to the whole sweep.)
-	v, err := m.getLive(func() ([]promq.Sample, error) {
+	v, err := m.getLive(ctx, func() ([]promq.Sample, error) {
 		// Per-sweep circuit breaker: once Prometheus has proven
 		// unreachable (promCircuitThreshold consecutive transport
 		// failures), every NEW query fast-fails for the rest of

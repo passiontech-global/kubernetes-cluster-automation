@@ -1,0 +1,96 @@
+// resize_test.go — unit tests for shared ResizeContainerInPlace helpers.
+package probefw
+
+import (
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
+)
+
+func TestResizeContainerInPlaceCPUAndDryRun(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0", UID: "pod-1"},
+		Spec: corev1.PodSpec{
+			NodeName: "w1",
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+					Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+				},
+			}},
+		},
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2000m")},
+		},
+	}
+
+	var patches int
+	cs := fake.NewSimpleClientset(pod, node)
+	cs.PrependReactor("patch", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		patches++
+		return false, nil, nil
+	})
+	d := NewDeps("test", cs, testhelp.NewDynamicClient(), nil, Config{})
+
+	var heals state.CooldownSet
+	origLimits := map[string]resource.Quantity{}
+	nodeUsed := NodeAllocatedResource([]corev1.Pod{*pod}, corev1.ResourceCPU)
+	opts := ResizeContainerOpts{
+		CheckName:     "test-resize",
+		Pod:           pod,
+		Container:     "app",
+		Resource:      corev1.ResourceCPU,
+		Now:           now,
+		MinBump:       50,
+		RoundStep:     25,
+		MaxMultiplier: 2,
+		NodeByName:    map[string]*corev1.Node{"w1": node},
+		NodeUsed:      nodeUsed,
+		Heals:         &heals,
+		HealKey:       "apps/web-0/app",
+		Cooldown:      30 * time.Minute,
+		OrigLimits:    origLimits,
+		BaselineKey:   "apps/web-0/pod-1/app",
+		OrigAnno:      "passiontech.dev/orig-cpu",
+		RecordAct:     "record-orig",
+		ResizeAct:     "inplace-resize",
+	}
+
+	// Dry-run suppresses all writes.
+	out, _, _, _, err := d.ResizeContainerInPlace(heal.WithForceDryRun(t.Context()), logr.Discard(), opts)
+	if err != nil || out != ResizeDryRun || patches != 0 {
+		t.Fatalf("dry-run = (%v, %v, patches=%d), want (ResizeDryRun, nil, 0)", out, err, patches)
+	}
+
+	// Normal mode patches /resize + baseline annotation.
+	ctx := WithSweepSnapshot(t.Context(), d)
+	out, fromQ, toQ, origQ, err := d.ResizeContainerInPlace(ctx, logr.Discard(), opts)
+	if err != nil || out != ResizeApplied {
+		t.Fatalf("normal = (%v, %v), want ResizeApplied", out, err)
+	}
+	if fromQ.String() != "200m" || toQ.String() != "250m" || origQ.String() != "200m" {
+		t.Fatalf("quantities = from=%s to=%s orig=%s", fromQ.String(), toQ.String(), origQ.String())
+	}
+	if patches != 2 {
+		t.Fatalf("expected 2 patches (/resize + orig anno), got %d", patches)
+	}
+	if nodeUsed["w1"] != 250 {
+		t.Fatalf("nodeUsed[w1] = %d, want 250", nodeUsed["w1"])
+	}
+}

@@ -89,6 +89,7 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 		return probefw.Result{Infra: fmt.Errorf("list namespaces: %w", err)}
 	}
 	var rep probefw.SweepReport
+	var discCache nsDiscoveryCache
 	for i := range nss {
 		ns := &nss[i]
 		if ns.DeletionTimestamp == nil ||
@@ -97,7 +98,7 @@ func (p *namespaceTerminatingWedgedCheck) Run(ctx context.Context) probefw.Resul
 		}
 		rep.Emit(namespaceTerminatingWedgedGauge, ns.Name,
 			[]string{ns.Name}, nsStuckDiagnostic(ns, now))
-		p.nsFinalizerSweep(ctx, log, ns.Name, now)
+		p.nsFinalizerSweep(ctx, log, ns.Name, now, &discCache)
 	}
 	return rep.Result(&p.emitted, namespaceTerminatingWedgedGauge.DeleteLabelValues,
 		"namespaces wedged Terminating >"+nsTerminatingMinAge.String()+": ", " | ")
@@ -191,13 +192,19 @@ func finalizerAttributedToOwner(f string, obj metav1.Object) bool {
 	return d == name || strings.HasPrefix(d, name+".")
 }
 
+type nsDiscoveryCache struct {
+	loaded bool
+	lists  []*metav1.APIResourceList
+	err    error
+}
+
 // nsFinalizerSweep enumerates namespaced resources in a wedged
 // namespace via discovery and strips strippable finalizers from
 // terminating CRs whose controller owner no longer exists. Throttled
 // per namespace; a discovery failure skips the sweep (detection
 // already FAILed the check).
 func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
-	log logr.Logger, nsName string, now time.Time) {
+	log logr.Logger, nsName string, now time.Time, discCache *nsDiscoveryCache) {
 
 	if p.Dyn == nil {
 		return
@@ -219,7 +226,15 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
-	lists, err := p.CS.Discovery().ServerPreferredResources()
+	if discCache == nil {
+		discCache = &nsDiscoveryCache{}
+	}
+	firstLoad := !discCache.loaded
+	if firstLoad {
+		discCache.lists, discCache.err = p.CS.Discovery().ServerPreferredResources()
+		discCache.loaded = true
+	}
+	lists, err := discCache.lists, discCache.err
 	if err != nil {
 		// ServerPreferredResources returns the resolved group lists
 		// AND *discovery.ErrGroupDiscoveryFailed when even one
@@ -238,7 +253,9 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 				"namespace", nsName, "error", err)
 			return
 		}
-		metrics.IncError(p.Name)
+		if firstLoad {
+			metrics.IncError(p.Name)
+		}
 		log.Info("WARN: partial discovery failure — sweeping the resolved groups",
 			"namespace", nsName, "error", err)
 	}
@@ -280,7 +297,10 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			// typed or dynamic client, never on a real API failure.
 			items, lerr := kube.ListPartialOrFallback(ctx,
 				p.Meta, p.CS, p.Dyn, gvr, nsName,
-				metav1.ListOptions{Limit: kube.DefaultListPageSize})
+				metav1.ListOptions{
+					Limit:           kube.DefaultListPageSize,
+					ResourceVersion: "0",
+				})
 			if lerr != nil {
 				// Forbidden (RBAC pending), NotFound/NoMatch
 				// (resource gone mid-sweep) are expected skips —
@@ -410,9 +430,12 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 		case apierrors.IsForbidden(rawErr):
 			// Expected until the RBAC rollout grants patch on the CR —
-			// not an apiserver failure, don't count a run error.
+			// not an apiserver failure or an actionable mutation; report
+			// attempted=false so if every strip fails with 403 the sweep
+			// refunds its fleet heal grant.
 			log.Info("WARN: finalizer strip forbidden (RBAC pending)",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
+			return false, false
 		case perr != nil:
 			metrics.IncError(p.Name)
 			log.Error(perr, "finalizer strip failed",

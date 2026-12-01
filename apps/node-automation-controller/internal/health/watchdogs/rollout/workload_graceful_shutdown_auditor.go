@@ -99,14 +99,20 @@ type workloadGracefulShutdownAuditorCheck struct {
 // workload-graceful-shutdown-auditor HeavyCadence check.
 func NewWorkloadGracefulShutdownAuditorCheck(d *probefw.Deps) probefw.Check {
 	return &workloadGracefulShutdownAuditorCheck{
-		Deps:    d,
-		cadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
+		Deps: d,
+		cadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameWorkloadGracefulShutdownAuditor,
+		},
 	}
 }
 
 func (c *workloadGracefulShutdownAuditorCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
-	return c.cadence.Run(now, func() probefw.Result {
+	if c.cadence.StaggerKey == "" {
+		c.cadence.StaggerKey = CheckNameWorkloadGracefulShutdownAuditor
+	}
+	return c.cadence.RunIn(ctx, now, func() probefw.Result {
 		return c.runAudit(ctx, now)
 	})
 }
@@ -199,7 +205,7 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 		if !gracefulShutdownMatchesAnyService(svcsByNS[dep.Namespace], dep.Spec.Template.Labels) {
 			continue
 		}
-		wlKey := dep.Namespace + "/" + dep.Name
+		wlKey := "Deployment/" + dep.Namespace + "/" + dep.Name
 		exposedWLs[wlKey] = gracefulShutdownWorkload{
 			kind:           "Deployment",
 			apiVersion:     "apps/v1",
@@ -219,10 +225,7 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 		if !gracefulShutdownMatchesAnyService(svcsByNS[sts.Namespace], sts.Spec.Template.Labels) {
 			continue
 		}
-		wlKey := sts.Namespace + "/" + sts.Name
-		if _, exists := exposedWLs[wlKey]; exists {
-			continue
-		}
+		wlKey := "StatefulSet/" + sts.Namespace + "/" + sts.Name
 		exposedWLs[wlKey] = gracefulShutdownWorkload{
 			kind:           "StatefulSet",
 			apiVersion:     "apps/v1",
@@ -597,13 +600,15 @@ func gracefulShutdownResolveEventWorkload(
 					depName = kube.DeploymentFromReplicaSetName(ref.Name)
 				}
 				if depName != "" {
-					if _, ok := exposedWLs[ns+"/"+depName]; ok {
-						return ns + "/" + depName
+					k := "Deployment/" + ns + "/" + depName
+					if _, ok := exposedWLs[k]; ok {
+						return k
 					}
 				}
 			case "StatefulSet":
-				if _, ok := exposedWLs[ns+"/"+ref.Name]; ok {
-					return ns + "/" + ref.Name
+				k := "StatefulSet/" + ns + "/" + ref.Name
+				if _, ok := exposedWLs[k]; ok {
+					return k
 				}
 			}
 		}
@@ -613,19 +618,22 @@ func gracefulShutdownResolveEventWorkload(
 	if idx := strings.LastIndexByte(podName, '-'); idx > 0 {
 		prefix := podName[:idx]
 		if _, digitsErr := strconv.Atoi(podName[idx+1:]); digitsErr == nil {
-			if wl, ok := exposedWLs[ns+"/"+prefix]; ok && wl.kind == "StatefulSet" {
-				return ns + "/" + prefix
+			k := "StatefulSet/" + ns + "/" + prefix
+			if _, ok := exposedWLs[k]; ok {
+				return k
 			}
 		}
 		if rsName := kube.DeploymentFromReplicaSetName(podName); rsName != "" {
 			if depName := rsOwner[ns+"/"+rsName]; depName != "" {
-				if _, ok := exposedWLs[ns+"/"+depName]; ok {
-					return ns + "/" + depName
+				k := "Deployment/" + ns + "/" + depName
+				if _, ok := exposedWLs[k]; ok {
+					return k
 				}
 			}
 			if depName := kube.DeploymentFromReplicaSetName(rsName); depName != "" {
-				if _, ok := exposedWLs[ns+"/"+depName]; ok {
-					return ns + "/" + depName
+				k := "Deployment/" + ns + "/" + depName
+				if _, ok := exposedWLs[k]; ok {
+					return k
 				}
 			}
 		}

@@ -8,6 +8,7 @@
 package resources
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -513,6 +514,34 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		_ = oomResizeRunSweep(chk, p.Deps)
 		if len(*patches) != 2 || !strings.Contains((*patches)[1].patch, `"sidecar"`) {
 			t.Fatalf("expected sidecar resized independently of coredns cooldown, got %+v", *patches)
+		}
+	})
+
+	t.Run("pod list error carries prior emitted OOM alert as Infra", func(t *testing.T) {
+		oomResizeBurstGauge.Reset()
+		pod := oomResizeMakePod("apps", "burst-app", "n1", "app", "128Mi", "128Mi",
+			3, base.Add(-5*time.Minute), base.Add(-1*time.Minute), nil)
+		cs := fake.NewSimpleClientset(pod)
+		p := oomResizeTestProber(cs)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+
+		res1 := oomResizeRunSweep(chk, p.Deps)
+		if res1.Pass || res1.Infra != nil {
+			t.Fatalf("expected initial OOM burst FAIL, got %+v", res1)
+		}
+
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("pod list failed")
+		})
+		res2 := oomResizeRunSweep(chk, p.Deps)
+		if res2.Infra == nil || res2.Pass || !strings.Contains(res2.Why, "pod list error") {
+			t.Fatalf("expected CarryAsInfra on pod list failure, got %+v", res2)
+		}
+		if m := probetest.FindMetric(t, "node_automation_oom_inplace_resize_burst", map[string]string{
+			"namespace": "apps", "pod": "burst-app", "container": "app",
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried OOM burst gauge=1 across pod list error, got %v", m)
 		}
 	})
 }

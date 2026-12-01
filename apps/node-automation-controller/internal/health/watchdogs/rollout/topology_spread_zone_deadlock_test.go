@@ -1,6 +1,7 @@
 package rollout
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -287,5 +289,80 @@ func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(
 	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 		t.Fatalf("expected DoNotSchedule restored once az-b recovered, got %s", gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
+	}
+}
+
+func TestTopologySpreadPersistsKnownZoneWhenKarpenterDeletesDeadAZBefore10m(t *testing.T) {
+	topologyZoneDeadlockGauge.Reset()
+	t.Cleanup(topologyZoneDeadlockGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_TOPOLOGY_ZONE_RELAX_ENABLED", "true")
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	nA := zoneWorkerNode("worker-a", "az-a", true, false)
+	nB := zoneWorkerNode("worker-b", "az-b", false, false) // az-b is dead at T=0
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", UID: "dep-uid"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+						MaxSkew:           1,
+						TopologyKey:       corev1.LabelTopologyZone,
+						WhenUnsatisfiable: corev1.DoNotSchedule,
+					}},
+				},
+			},
+		},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-rs", UID: "rs-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "Deployment", Name: "api", UID: "dep-uid", Controller: ptr.To(true),
+			}},
+		},
+	}
+	pend := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-rs-pend", UID: "pod-uid",
+			CreationTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid", Controller: ptr.To(true),
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodScheduled,
+				Status:             corev1.ConditionFalse,
+				Message:            "0/1 nodes are available: 1 node(s) didn't match pod topology spread constraints.",
+				LastTransitionTime: metav1.NewTime(now.Add(-15 * time.Minute)),
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
+	p := testProber(cs)
+	p.Now = func() time.Time { return now }
+	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+
+	// Sweep 1 at T=0: observes az-b as known & dead.
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+
+	// Karpenter deletes all nodes in az-b at T=3m (BEFORE the 10m deadlock window!).
+	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-b", metav1.DeleteOptions{})
+	p.InvalidateNodes(ctx)
+
+	// Sweep 2 at T=11m: az-b must still be remembered in knownZones so deadlock is detected & relaxed!
+	now = now.Add(11 * time.Minute)
+	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if res.Pass || !strings.Contains(res.Why, "az-b") {
+		t.Fatalf("expected az-b deadlock detected despite node deletion before 10m, got %+v", res)
+	}
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
+		t.Fatalf("expected Deployment relaxed to ScheduleAnyway, got %s",
+			gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
 	}
 }

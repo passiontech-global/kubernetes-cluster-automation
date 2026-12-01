@@ -221,4 +221,31 @@ func TestSweepReportCarryLedger(t *testing.T) {
 			t.Fatalf("summary Verdict = %+v", res)
 		}
 	})
+
+	t.Run("CarryAsInfra reports Infra error even when ledger is empty", func(t *testing.T) {
+		var ledger state.GaugeLedger[string]
+		var rep SweepReport
+		wantErr := errors.New("prom down")
+		rep.CarryAsInfra(&ledger, "prometheus unavailable", wantErr)
+		res := rep.Result(&ledger, func(...string) bool { return true }, "prefix: ", ", ")
+		if res.Pass || !errors.Is(res.Infra, wantErr) || res.Why != "" {
+			t.Fatalf("empty CarryAsInfra Result = %+v, want Pass=false Infra=wantErr", res)
+		}
+	})
+
+	t.Run("CarryAsInfra carries prior tuples alongside Infra error", func(t *testing.T) {
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{"k1": {"a"}}, func(...string) bool { return true })
+		var rep SweepReport
+		wantErr := errors.New("prom down")
+		rep.CarryAsInfra(&ledger, "prometheus unavailable", wantErr)
+		var deleted [][]string
+		res := rep.Result(&ledger, recDelete(&deleted), "prefix: ", ", ")
+		if res.Pass || !errors.Is(res.Infra, wantErr) || res.Why != "prefix: k1 (prometheus unavailable)" {
+			t.Fatalf("non-empty CarryAsInfra Result = %+v", res)
+		}
+		if len(deleted) != 0 {
+			t.Fatalf("carried tuple deleted: %v", deleted)
+		}
+	})
 }

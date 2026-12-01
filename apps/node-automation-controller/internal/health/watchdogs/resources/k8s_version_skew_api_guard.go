@@ -103,6 +103,8 @@ type k8sVersionSkewAPIGuardCheck struct {
 	eventCooldown    state.CooldownSet
 	helmCadence      probefw.HeavyCadence
 	lastHelmFindings []helmRemovedAPIFinding
+	serverVerAt      time.Time
+	cachedServerVer  k8sMinorVer
 }
 
 // NewK8sVersionSkewAPIGuardCheck constructs the k8s-version-skew-api-guard check,
@@ -121,7 +123,10 @@ func NewK8sVersionSkewAPIGuardCheck(d *probefw.Deps) probefw.Check {
 	return &k8sVersionSkewAPIGuardCheck{
 		Deps:                d,
 		targetMinorOverride: target,
-		helmCadence:         probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
+		helmCadence: probefw.HeavyCadence{
+			Interval:   probefw.HeavyScanInterval,
+			StaggerKey: CheckNameK8sVersionSkewAPIGuard,
+		},
 	}
 }
 
@@ -145,7 +150,7 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var skewRep, helmRep, summaryRep probefw.SweepReport
 
-	srvVer, srvErr := c.getServerVersion(ctx)
+	srvVer, srvErr := c.getServerVersion(ctx, now)
 	if srvErr != nil {
 		skewRep.CarryLedgerTo(&c.skewEmitted, "apiserver version query failed", &summaryRep, nil)
 		summaryRep.InfraErr(fmt.Errorf("server version: %w", srvErr))
@@ -223,7 +228,14 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 	return summaryRep.Verdict("k8s version skew / api guard: ", ", ")
 }
 
-func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(ctx context.Context) (k8sMinorVer, error) {
+func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(ctx context.Context, now time.Time) (k8sMinorVer, error) {
+	cadenceTTL := c.helmCadence.Interval
+	if cadenceTTL <= 0 {
+		cadenceTTL = probefw.HeavyScanInterval
+	}
+	if !c.serverVerAt.IsZero() && now.Sub(c.serverVerAt) < cadenceTTL {
+		return c.cachedServerVer, nil
+	}
 	var info *version.Info
 	var err error
 	if c.serverVersionFn != nil {
@@ -234,13 +246,15 @@ func (c *k8sVersionSkewAPIGuardCheck) getServerVersion(ctx context.Context) (k8s
 	if err != nil {
 		return k8sMinorVer{}, err
 	}
-	if info == nil {
-		return k8sMinorVer{}, nil
+	var parsed k8sMinorVer
+	if info != nil {
+		if v, ok := parseVersionInfo(info); ok {
+			parsed = v
+		}
 	}
-	if v, ok := parseVersionInfo(info); ok {
-		return v, nil
-	}
-	return k8sMinorVer{}, nil
+	c.cachedServerVer = parsed
+	c.serverVerAt = now
+	return parsed, nil
 }
 
 func (c *k8sVersionSkewAPIGuardCheck) resolveTargetMinor(srv k8sMinorVer) k8sMinorVer {
@@ -254,7 +268,7 @@ func (c *k8sVersionSkewAPIGuardCheck) resolveTargetMinor(srv k8sMinorVer) k8sMin
 }
 
 func (c *k8sVersionSkewAPIGuardCheck) scanHelmDue(ctx context.Context, log logr.Logger, now time.Time, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
-	if due, _ := c.helmCadence.Due(now); !due {
+	if due, _ := c.helmCadence.DueIn(ctx, now); !due {
 		return c.lastHelmFindings, nil
 	}
 	findings, err := c.scanHelmReleases(ctx, log, target)
@@ -351,8 +365,9 @@ func majorityValue(counts map[string]int) string {
 
 func (c *k8sVersionSkewAPIGuardCheck) scanHelmReleases(ctx context.Context, log logr.Logger, target k8sMinorVer) ([]helmRemovedAPIFinding, error) {
 	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
-		LabelSelector: "owner=helm,status=deployed",
-		Limit:         probefw.HealthListPageSize,
+		LabelSelector:   "owner=helm,status=deployed",
+		Limit:           probefw.HealthListPageSize,
+		ResourceVersion: "0",
 	}, kube.Secrets(c.CS, metav1.NamespaceAll))
 	if err != nil {
 		if apierrors.IsForbidden(err) {

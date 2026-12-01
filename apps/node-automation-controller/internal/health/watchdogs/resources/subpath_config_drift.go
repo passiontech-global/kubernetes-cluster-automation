@@ -53,7 +53,10 @@ func NewSubPathConfigDriftCheck(d *probefw.Deps) probefw.Check {
 		Deps:       d,
 		hashes:     map[string]string{},
 		driftSince: map[string]time.Time{},
-		cadence:    probefw.HeavyCadence{Interval: subPathScanInterval},
+		cadence: probefw.HeavyCadence{
+			Interval:   subPathScanInterval,
+			StaggerKey: CheckNameSubPathConfigDrift,
+		},
 	}
 }
 
@@ -112,7 +115,10 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, subPathEventCooldown)
 	p.reloadHeals.PruneExpired(now, subPathReloadCooldown)
-	return p.cadence.Run(now, func() probefw.Result {
+	if p.cadence.StaggerKey == "" {
+		p.cadence.StaggerKey = CheckNameSubPathConfigDrift
+	}
+	return p.cadence.RunIn(ctx, now, func() probefw.Result {
 		var rep probefw.SweepReport
 		return p.runScan(ctx, log, now, &rep)
 	})
@@ -124,7 +130,9 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 
 	deps, err := p.AllDeployments(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list deployments: %w", err)}
+		rep.CarryAsInfra(&p.emitted, "deployment list error", fmt.Errorf("list deployments: %w", err))
+		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
+			"subpath config drift: ", ", ")
 	}
 	for i := range deps {
 		d := &deps[i]
@@ -138,7 +146,9 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 	}
 	sts, err := p.AllStatefulSets(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list statefulsets: %w", err)}
+		rep.CarryAsInfra(&p.emitted, "statefulset list error", fmt.Errorf("list statefulsets: %w", err))
+		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
+			"subpath config drift: ", ", ")
 	}
 	for i := range sts {
 		s := &sts[i]
@@ -152,7 +162,9 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 	}
 	dss, err := p.AllDaemonSets(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list daemonsets: %w", err)}
+		rep.CarryAsInfra(&p.emitted, "daemonset list error", fmt.Errorf("list daemonsets: %w", err))
+		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
+			"subpath config drift: ", ", ")
 	}
 	for i := range dss {
 		d := &dss[i]
@@ -188,13 +200,22 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 
 	cmData := map[string]map[string]string{}
 	secretData := map[string]map[string][]byte{}
+	forbiddenCMs := map[string]bool{}
+	forbiddenSecs := map[string]bool{}
 	var fetchMu sync.Mutex
-	eg, egctx := errgroup.WithContext(ctx)
+	var eg errgroup.Group
 	eg.SetLimit(4)
 	for ref := range needCMs {
 		eg.Go(func() error {
-			cm, gerr := p.GetConfigMap(egctx, ref.ns, ref.name)
+			cm, gerr := p.GetConfigMap(ctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
+				return nil
+			}
+			if apierrors.IsForbidden(gerr) {
+				log.V(1).Info("subpath-config-drift skipped configmap (403)", "configmap", ref.ns+"/"+ref.name, "error", gerr)
+				fetchMu.Lock()
+				forbiddenCMs[ref.ns+"/"+ref.name] = true
+				fetchMu.Unlock()
 				return nil
 			}
 			if gerr != nil {
@@ -213,10 +234,9 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 			return nil
 		})
 	}
-	forbiddenSecs := map[string]bool{}
 	for ref := range needSecs {
 		eg.Go(func() error {
-			sec, gerr := p.GetSecret(egctx, ref.ns, ref.name)
+			sec, gerr := p.GetSecret(ctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -237,7 +257,9 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		return probefw.Result{Infra: err}
+		rep.CarryAsInfra(&p.emitted, "configmap/secret get error", err)
+		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
+			"subpath config drift: ", ", ")
 	}
 
 	seenKeys := map[string]bool{}
@@ -246,10 +268,10 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 	podsByNS := map[string][]*corev1.Pod{}
 	for _, w := range active {
 		key := w.kind + "/" + w.ns + "/" + w.name
-		if subPathWorkloadUsesForbiddenSecret(w, forbiddenSecs) {
+		if forbiddenReason := subPathWorkloadForbiddenReason(w, forbiddenCMs, forbiddenSecs); forbiddenReason != "" {
 			seenKeys[key] = true
 			flaggedKeys[key] = true
-			rep.CarryLedgerWhere(&p.emitted, "secret get forbidden (403)", func(k string, _ []string) bool {
+			rep.CarryLedgerWhere(&p.emitted, forbiddenReason, func(k string, _ []string) bool {
 				return k == key
 			})
 			continue
