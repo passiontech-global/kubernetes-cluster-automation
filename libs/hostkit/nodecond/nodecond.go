@@ -141,6 +141,9 @@ const (
 	// Wave-10 self-healing additions.
 	CNIInterfaceReclaimed   = "CNIInterfaceReclaimed"   // systemd-networkd reload/reexec reclaimed cilium_host/cilium_net carrier/IP (cni-interface-reclaimed latch)
 	StorageThinPoolPressure = "StorageThinPoolPressure" // LVM thin-pool data/metadata or ZFS zpool capacity threshold breached (storage-thinpool-pressure latch)
+
+	// Wave-11 self-healing additions.
+	GPUPCIeDegraded = "GPUPCIeDegraded" // NVIDIA/AMD GPU PCIe link width or >=2-gen speed downgrade sustained >=5m (gpu-pcie-degraded latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -196,7 +199,7 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 75
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 76
 // latch-backed conditions plus ReadonlyFilesystem (the NPD mount
 // monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
@@ -260,6 +263,8 @@ var HeartbeatSweptNames = []string{
 	CPUThermalThrottled, NetstackDropPressure,
 	// Wave-10 self-healing additions.
 	CNIInterfaceReclaimed, StorageThinPoolPressure,
+	// Wave-11 self-healing additions.
+	GPUPCIeDegraded,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -451,6 +456,10 @@ var StormGateNames = []string{
 	// descheduler storms while cilium_host/cilium_net recovers;
 	// StorageThinPoolPressure gates storms alongside its 5m precordon fuse.
 	CNIInterfaceReclaimed, StorageThinPoolPressure,
+	// Wave-11 self-healing additions: GPUPCIeDegraded gates
+	// descheduler storms without triggering HangPreCordonNames
+	// (the controller applies a soft PreferNoSchedule taint).
+	GPUPCIeDegraded,
 }
 
 // PartitionNames are the network-partition conditions the
