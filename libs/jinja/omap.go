@@ -10,7 +10,6 @@ package jinja
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -302,20 +301,6 @@ func (m *OMap) StrMap(k string) map[string]string {
 		out[kk] = scalarStr(om.vals[kk])
 	}
 	return out
-}
-
-// omFromStringMap boxes a plain Go string map into an *OMap with
-// sorted keys — dict2items needs the OMap item shape, and Go's
-// random map order would make the output nondeterministic.
-func omFromStringMap[V any](m map[string]V) *OMap {
-	// slices.Sorted(maps.Keys) — the collect-then-sort.Strings dance
-	// every map-key walk used to spell out by hand.
-	keys := slices.Sorted(maps.Keys(m))
-	om := NewOMapCap(len(m))
-	for _, k := range keys {
-		om.Set(k, m[k])
-	}
-	return om
 }
 
 // Items returns ordered [key,value] pairs (jinja dict2items shape).

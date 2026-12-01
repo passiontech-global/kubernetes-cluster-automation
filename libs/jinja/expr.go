@@ -54,7 +54,8 @@ func (e callExpr) eval(s *scope) (any, error) {
 // of filters or attribute hops) evaluate in O(1) Go stack space instead
 // of recursing down the left spine.
 func evalPostfixChain(root expr, s *scope) (any, error) {
-	var chain []expr
+	var buf [8]expr
+	chain := buf[:0]
 	cur := root
 	for {
 		switch x := cur.(type) {
@@ -182,7 +183,8 @@ type binExpr struct {
 func (e binExpr) eval(s *scope) (any, error) {
 	// Unwind the left-leaning binary spine iteratively so wide flat
 	// chains (e.g. 1 + 1 + ... or a or b or ...) run in O(1) Go stack.
-	var chain []binExpr
+	var buf [8]binExpr
+	chain := buf[:0]
 	cur := expr(e)
 	for {
 		b, ok := cur.(binExpr)
@@ -280,7 +282,8 @@ type testExpr struct {
 }
 
 func (e testExpr) eval(s *scope) (any, error) {
-	var chain []testExpr
+	var buf [8]testExpr
+	chain := buf[:0]
 	cur := expr(e)
 	for {
 		te, ok := cur.(testExpr)

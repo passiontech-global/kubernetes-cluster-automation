@@ -2,7 +2,11 @@
 // difference, union, flatten, min, max, zip, dict2items, items2dict.
 package jinja
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
 
 // filterUnique keeps the first occurrence of each element —
 // membership is deepEq (whose scalar arm is numEq), so 1 and 1.0
@@ -290,11 +294,22 @@ func filterDict2Items(v any) (any, error) {
 	case *OMap:
 		return &List{t.Items()}, nil
 	case map[string]any:
-		return &List{omFromStringMap(t).Items()}, nil
+		return dict2ItemsMap(t), nil
 	case map[string]string:
-		return &List{omFromStringMap(t).Items()}, nil
+		return dict2ItemsMap(t), nil
 	}
 	return &List{}, nil
+}
+
+func dict2ItemsMap[V any](m map[string]V) *List {
+	out := make([]any, 0, len(m))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		p := NewOMapCap(2)
+		p.Set("key", k)
+		p.Set("value", m[k])
+		out = append(out, p)
+	}
+	return &List{out}
 }
 
 // filterItems2Dict is ansible items2dict(items, key_name='key',

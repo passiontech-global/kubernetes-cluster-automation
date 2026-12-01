@@ -308,17 +308,10 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 		}
 		return nil
 	case string:
-		// Necessary bound up front: even an unescaped s plus its
-		// two quotes must fit the remaining budget. The escaped
-		// form can still overshoot (up to ~6x) — writeJSONString
-		// is void, so the b.Len() check right after catches it.
-		// Checking rem/6 here instead would falsely reject every
-		// valid ASCII string over ~2.67MiB.
 		if rem := maxStringBytes - b.Len() - 2; len(s) > rem {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
-		writeJSONString(s, b)
-		if b.Len() > maxStringBytes {
+		if !writeJSONStringBounded(s, b, maxStringBytes) {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
 		return nil
@@ -433,6 +426,10 @@ const jsonHexDigits = "0123456789abcdef"
 // UTF-8 bytes as \ufffd, everything else verbatim. Straight into b:
 // no intermediate []byte per string.
 func writeJSONString(s string, b *strings.Builder) {
+	_ = writeJSONStringBounded(s, b, 0)
+}
+
+func writeJSONStringBounded(s string, b *strings.Builder, maxBytes int) bool {
 	b.WriteByte('"')
 	start := 0
 	for i := 0; i < len(s); {
@@ -465,6 +462,9 @@ func writeJSONString(s string, b *strings.Builder) {
 			}
 			i++
 			start = i
+			if maxBytes > 0 && b.Len() > maxBytes {
+				return false
+			}
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
@@ -478,6 +478,9 @@ func writeJSONString(s string, b *strings.Builder) {
 			b.WriteRune(utf8.RuneError)
 			i += size
 			start = i
+			if maxBytes > 0 && b.Len() > maxBytes {
+				return false
+			}
 			continue
 		}
 		// U+2028 (LINE SEPARATOR) and U+2029 (PARAGRAPH SEPARATOR)
@@ -491,6 +494,9 @@ func writeJSONString(s string, b *strings.Builder) {
 			b.WriteByte(jsonHexDigits[r&0xF])
 			i += size
 			start = i
+			if maxBytes > 0 && b.Len() > maxBytes {
+				return false
+			}
 		} else {
 			i += size
 		}
@@ -499,6 +505,7 @@ func writeJSONString(s string, b *strings.Builder) {
 		b.WriteString(s[start:])
 	}
 	b.WriteByte('"')
+	return maxBytes <= 0 || b.Len() <= maxBytes
 }
 
 // writeJSONFloat writes f exactly as encoding/json's floatEncoder

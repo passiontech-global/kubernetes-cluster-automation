@@ -113,16 +113,21 @@ func pyFormat(format string, args []any) (string, error) {
 			// precision can't force an absurd rune slice.
 			if digits, ok := specPrecDigits(spec); ok {
 				if n := clampSpecNum(digits); n >= 0 {
-					if rs := []rune(sv); len(rs) > n {
-						sv = string(rs[:n])
+					count := 0
+					for idx := range sv {
+						if count == n {
+							sv = sv[:idx]
+							break
+						}
+						count++
 					}
 				}
 			}
 			width := specWidth(spec)
 			if strings.Contains(spec, "-") {
-				b.WriteString(fmt.Sprintf("%-"+strconv.Itoa(width)+"s", sv))
+				fmt.Fprintf(&b, "%-*s", width, sv)
 			} else if width > 0 {
-				b.WriteString(fmt.Sprintf("%"+strconv.Itoa(width)+"s", sv))
+				fmt.Fprintf(&b, "%*s", width, sv)
 			} else {
 				b.WriteString(sv)
 			}

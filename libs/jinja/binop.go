@@ -33,7 +33,9 @@ func binOp(op string, l, r any) (any, error) {
 				if len(ls)+len(rs) > maxSeqElems {
 					return nil, fmt.Errorf("+: concatenated sequence exceeds %d elements", maxSeqElems)
 				}
-				out := append(append([]any{}, ls...), rs...)
+				out := make([]any, 0, len(ls)+len(rs))
+				out = append(out, ls...)
+				out = append(out, rs...)
 				if _, isList := l.(*List); isList {
 					return &List{out}, nil
 				}
