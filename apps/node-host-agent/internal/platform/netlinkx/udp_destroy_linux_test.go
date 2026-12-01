@@ -5,6 +5,7 @@ package netlinkx
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -132,5 +133,98 @@ func TestDumpConnectedAndBoundUDPAndDestroyUDPSockets(t *testing.T) {
 	// Non-existent PID returns error from InNetNS.
 	if _, err := DestroyUDPSockets(999999999, []UDPSocketTarget{{Family: unix.AF_INET}}); err == nil {
 		t.Fatal("expected error for non-existent PID")
+	}
+}
+
+func TestDumpTCPAndUDPDoesNotReuseFDOnTCPError(t *testing.T) {
+	sp1, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(sp1[1]) }()
+	sp2, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		_ = unix.Close(sp1[0])
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(sp2[1]) }()
+
+	src4 := net.ParseIP("10.244.1.5").To4()
+	dst4 := net.ParseIP("10.244.2.99").To4()
+	// Leftover TCP ESTABLISHED packet queued in sp1[0]'s recv buffer when TCP dump aborts.
+	staleTCP := buildFakeDiagReply(1, unix.AF_INET, tcpStateEstablished, 8080, 54321, src4, dst4)
+	if _, werr := unix.Write(sp1[1], staleTCP); werr != nil {
+		t.Fatal(werr)
+	}
+	// Genuine UDP socket packet queued on fresh sp2[0].
+	freshUDP := buildFakeDiagReply(201, unix.AF_INET, tcpStateEstablished, 41000, 53, src4, dst4)
+	if _, werr := unix.Write(sp2[1], freshUDP); werr != nil {
+		t.Fatal(werr)
+	}
+
+	openCalls := 0
+	openSock := func() (int, error) {
+		openCalls++
+		if openCalls == 1 {
+			return sp1[0], nil
+		}
+		return sp2[0], nil
+	}
+	tcpDump := func(_ int, _ []byte, _ *TCPCensus) error {
+		return unix.ENOBUFS
+	}
+	udpDump := func(fd int, buf []byte) ([]ConnectedUDPSocket, error) {
+		var out []ConnectedUDPSocket
+		rerr := diagRecvLoop(fd, buf, "test udp recv", func(b []byte) (bool, error) {
+			return parseConnectedUDP(b, unix.AF_INET, &out)
+		})
+		return out, rerr
+	}
+	boundDump := func(_ int, _ []byte, _ map[uint16]bool) error {
+		return nil
+	}
+
+	_, tcpErr, socks, _, udpErr := dumpTCPAndUDPWith(openSock, tcpDump, udpDump, boundDump)
+	if !errors.Is(tcpErr, unix.ENOBUFS) {
+		t.Fatalf("tcpErr = %v, want ENOBUFS", tcpErr)
+	}
+	if udpErr != nil {
+		t.Fatalf("udpErr = %v, want nil", udpErr)
+	}
+	if openCalls != 2 {
+		t.Fatalf("openSock calls = %d, want 2 (fresh fd after tcpErr)", openCalls)
+	}
+	if cerr := unix.Close(sp1[0]); !errors.Is(cerr, unix.EBADF) {
+		t.Fatalf("expected aborted tcp fd to already be closed, close err=%v", cerr)
+	}
+	if len(socks) != 1 || socks[0].SrcPort != 41000 || socks[0].DstPort != 53 {
+		t.Fatalf("socks = %+v, want only fresh UDP 41000->53 (no leaked TCP 8080->54321)", socks)
+	}
+
+	// If reopening the socket fails after tcpErr, udpDump must NOT run and udpErr propagates.
+	sp3, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(sp3[1]) }()
+	reopenFailCalls := 0
+	udpCalled := false
+	_, tcpErr2, socks2, _, udpErr2 := dumpTCPAndUDPWith(
+		func() (int, error) {
+			reopenFailCalls++
+			if reopenFailCalls == 1 {
+				return sp3[0], nil
+			}
+			return -1, unix.EPERM
+		},
+		tcpDump,
+		func(int, []byte) ([]ConnectedUDPSocket, error) {
+			udpCalled = true
+			return nil, nil
+		},
+		boundDump,
+	)
+	if !errors.Is(tcpErr2, unix.ENOBUFS) || !errors.Is(udpErr2, unix.EPERM) || len(socks2) != 0 || udpCalled {
+		t.Fatalf("reopen failure got tcpErr=%v udpErr=%v socks=%v udpCalled=%v", tcpErr2, udpErr2, socks2, udpCalled)
 	}
 }

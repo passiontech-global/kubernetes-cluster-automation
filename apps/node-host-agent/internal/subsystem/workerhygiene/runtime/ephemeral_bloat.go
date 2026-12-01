@@ -187,16 +187,29 @@ func (c *EphemeralBloatCheck) scanPodLogContainers(e *wdeps.CycleEnv, podByUID m
 }
 
 func (c *EphemeralBloatCheck) scanUpperdirContainers(e *wdeps.CycleEnv, podByUID map[string]*corev1.Pod, totals map[ephemeralKey]int64) bool {
+	mountIDs := snapshotMountIDs(c.d, e)
+	if mountIDs == nil {
+		// Mountinfo unreadable: cannot separate active container upperdirs
+		// from immutable committed image layers.
+		return true
+	}
+	if len(mountIDs) == 0 {
+		return false
+	}
 	snapRoot := c.d.Cfg.Disk.WLayerSnapshotsDir
 	snaps, readErr := readDirNamesChecked(snapRoot)
 	if len(snaps) == 0 {
 		return readErr
 	}
-	mountIDs := snapshotMountIDs(c.d, e)
 	taskInfo := c.cycleTaskIdentityMap(e)
 
 	for _, snap := range snaps {
 		id := filepath.Base(snap)
+		if mountIDs[id] == "" {
+			// Only active container upperdir= mounts are ephemeral container
+			// writes; unmounted entries are immutable committed image layers.
+			continue
+		}
 		size, _ := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
 		if size <= 0 {
 			continue

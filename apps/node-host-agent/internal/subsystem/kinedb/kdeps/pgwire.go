@@ -26,15 +26,10 @@ func (d *Deps) wireQuery(ctx context.Context, user, pass, appName, sql string) (
 	} else if !d.wireEnabled() {
 		return "", false, nil
 	}
-	pool, err := d.pgPool(addr, user, pass, appName, false, isDirect)
-	if err != nil {
-		d.warnWireFallback(err)
-		return "", false, nil
-	}
 	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer cancel()
 
-	conn, err := pool.Acquire(cctx)
+	conn, err := d.pgAcquire(cctx, addr, user, pass, appName, false, isDirect)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -112,15 +107,10 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 		}
 	}
 
-	pool, err := d.pgPool(addr, user, pass, appName, true, isDirect)
-	if err != nil {
-		d.warnWireFallback(err)
-		return "", false, nil
-	}
 	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
 	defer cancel()
 
-	conn, err := pool.Acquire(cctx)
+	conn, err := d.pgAcquire(cctx, addr, user, pass, appName, true, isDirect)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -187,15 +177,10 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 }
 
 func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName string, lockID int64, body string) (string, bool, error) {
-	pool, err := d.pgPool(d.Cfg.DirectWireAddr, user, pass, appName, true, true)
-	if err != nil {
-		d.warnWireFallback(err)
-		return "", false, nil
-	}
 	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
 	defer cancel()
 
-	conn, err := pool.Acquire(cctx)
+	conn, err := d.pgAcquire(cctx, d.Cfg.DirectWireAddr, user, pass, appName, true, true)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()

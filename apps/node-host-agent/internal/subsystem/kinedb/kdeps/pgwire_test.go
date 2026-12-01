@@ -7,13 +7,18 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/puddle/v2"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -620,8 +625,16 @@ func TestPGPoolEvictsAndClosesOnPasswordRotationAndDirectNonTxTimeout(t *testing
 	if poolCount != 1 {
 		t.Fatalf("pgPools len = %d, want 1 after superseded pool eviction", poolCount)
 	}
-	if _, err := p1.Acquire(ctx); err == nil {
-		t.Fatal("superseded pool p1 was not closed")
+	deadline := time.Now().Add(time.Second)
+	for {
+		_, aerr := p1.Acquire(ctx)
+		if errors.Is(aerr, puddle.ErrClosedPool) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("superseded pool p1 was not closed asynchronously (last err=%v)", aerr)
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// Non-tx query over DirectWireAddr routes to direct pool with AfterConnect statement_timeout.
@@ -639,5 +652,132 @@ func TestPGPoolEvictsAndClosesOnPasswordRotationAndDirectNonTxTimeout(t *testing
 	srv.mu.Unlock()
 	if !sawStmtTimeout {
 		t.Fatalf("expected AfterConnect SET statement_timeout for direct non-tx query, got queries=%v", srv.queries)
+	}
+}
+
+func TestPGPoolRotationDoesNotBlockSlowQueryAndRetriesErrClosedPool(t *testing.T) {
+	ctx := context.Background()
+
+	slowEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var slowOnce sync.Once
+	srv := startFakePG(t, func(_, sql string) fakePGReply {
+		if strings.Contains(sql, "SLOW_QUERY") {
+			slowOnce.Do(func() { close(slowEntered) })
+			<-releaseSlow
+			return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"slow"}}}
+		}
+		return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"fast"}}}
+	})
+
+	fr := testutil.NewFakeExec()
+	cfg := Config{
+		GuardStateDir:  t.TempDir(),
+		TextfileDir:    t.TempDir(),
+		WireAddr:       srv.lis.Addr().String(),
+		DirectWireAddr: srv.lis.Addr().String(),
+		UseWire:        true,
+		Run:            fr.RunStdin,
+		CmdTimeout:     10 * time.Second,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDeps(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+
+	// 1. Start a slow query holding a connection on the pass-1 pool.
+	slowDone := make(chan error, 1)
+	go func() {
+		_, qerr := d.PsqlQuery(ctx, "pg", "postgres", "pass-1", AppNameMaint, "SELECT 'SLOW_QUERY'")
+		slowDone <- qerr
+	}()
+
+	select {
+	case <-slowEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseSlow)
+		t.Fatal("timed out waiting for slow query to enter server")
+	}
+
+	// 2. Rotate password to pass-2 while slow query is STILL in-flight on pass-1.
+	//    Must NOT block waiting for pass-1's pool to drain.
+	rotDone := make(chan error, 1)
+	go func() {
+		out, qerr := d.PsqlQuery(ctx, "pg", "postgres", "pass-2", AppNameMaint, "SELECT 1")
+		if qerr == nil && out != "fast\n" {
+			qerr = errors.New("unexpected output: " + out)
+		}
+		rotDone <- qerr
+	}()
+
+	select {
+	case rerr := <-rotDone:
+		if rerr != nil {
+			close(releaseSlow)
+			t.Fatalf("password rotation query failed while slow query held old pool: %v", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("password rotation blocked on synchronous superseded.Close()")
+	}
+
+	close(releaseSlow)
+	if serr := <-slowDone; serr != nil {
+		t.Fatalf("slow query failed: %v", serr)
+	}
+
+	// 3. Direct unit check of pgAcquireWith retry on puddle.ErrClosedPool.
+	closedPool, err := d.pgPool(cfg.WireAddr, "postgres", "closed-test", AppNameProbe, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openPool, err := d.pgPool(cfg.WireAddr, "postgres", "open-test", AppNameProbe, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPool.Close()
+	var calls atomic.Int32
+	conn, err := pgAcquireWith(ctx, func() (*pgxpool.Pool, error) {
+		if calls.Add(1) == 1 {
+			return closedPool, nil
+		}
+		return openPool, nil
+	})
+	if err != nil {
+		t.Fatalf("pgAcquireWith did not retry puddle.ErrClosedPool: %v", err)
+	}
+	conn.Release()
+	if calls.Load() != 2 {
+		t.Fatalf("pgAcquireWith calls = %d, want 2", calls.Load())
+	}
+
+	// 4. Concurrent PsqlQuery + password rotation sharing AppNameMaint must not fall back.
+	if _, qerr := d.PsqlQuery(ctx, "pg", "postgres", "rot-a", AppNameMaint, "SELECT 1"); qerr != nil {
+		t.Fatalf("warm rot-a query failed: %v", qerr)
+	}
+	var wg sync.WaitGroup
+	var failCount atomic.Int32
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			pw := "rot-b"
+			if id == 0 {
+				pw = "rot-b"
+			}
+			for range 5 {
+				if _, qerr := d.PsqlQuery(ctx, "pg", "postgres", pw, AppNameMaint, "SELECT 1"); qerr != nil {
+					failCount.Add(1)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	if failCount.Load() != 0 || fr.Count() != 0 {
+		t.Fatalf("concurrent rotation failures=%d cliFallbacks=%d", failCount.Load(), fr.Count())
 	}
 }

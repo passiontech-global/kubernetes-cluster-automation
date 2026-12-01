@@ -92,31 +92,60 @@ func DumpConnectedAndBoundUDP(pid int) ([]ConnectedUDPSocket, map[uint16]bool, e
 	return socks, bound, err
 }
 
-// DumpTCPAndUDP enters pid's network namespace ONCE, opens one
+// DumpTCPAndUDP enters pid's network namespace ONCE, opens a
 // NETLINK_SOCK_DIAG socket, and runs both the TCP census and the
-// connected+bound UDP dump in that shared pass.
+// connected+bound UDP dump. If the TCP dump fails, it replaces the
+// netlink fd before running the UDP dump so unread TCP diag packets
+// cannot leak into the UDP results.
 func DumpTCPAndUDP(pid int) (tcp TCPCensus, tcpErr error, socks []ConnectedUDPSocket, bound map[uint16]bool, udpErr error) {
 	err := InNetNS(pid, func() error {
-		fd, err := diagSock()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = unix.Close(fd) }()
-
-		bufp := diagBufPool.Get().(*[]byte)
-		defer diagBufPool.Put(bufp)
-		buf := *bufp
-
-		tcpErr = tcpCensusDumpWithFD(fd, buf, &tcp)
-		socks, udpErr = dumpConnectedUDPWithFD(fd, buf)
-		if udpErr == nil && len(socks) > 0 {
-			bound = map[uint16]bool{}
-			udpErr = udpBoundPortsWithFD(fd, buf, bound)
-		}
+		tcp, tcpErr, socks, bound, udpErr = dumpTCPAndUDPWith(
+			diagSock, tcpCensusDumpWithFD, dumpConnectedUDPWithFD, udpBoundPortsWithFD)
 		return nil
 	})
 	if err != nil {
 		return TCPCensus{}, err, nil, nil, err
+	}
+	return tcp, tcpErr, socks, bound, udpErr
+}
+
+func dumpTCPAndUDPWith(
+	openSock func() (int, error),
+	tcpDump func(int, []byte, *TCPCensus) error,
+	udpDump func(int, []byte) ([]ConnectedUDPSocket, error),
+	boundDump func(int, []byte, map[uint16]bool) error,
+) (tcp TCPCensus, tcpErr error, socks []ConnectedUDPSocket, bound map[uint16]bool, udpErr error) {
+	fd, err := openSock()
+	if err != nil {
+		return TCPCensus{}, err, nil, nil, err
+	}
+	defer func() {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	bufp := diagBufPool.Get().(*[]byte)
+	defer diagBufPool.Put(bufp)
+	buf := *bufp
+
+	tcpErr = tcpDump(fd, buf, &tcp)
+	if tcpErr != nil {
+		// Never reuse a netlink fd after an aborted TCP dump: unread TCP
+		// inet_diag_msg packets or NLMSG_DONE in the recv buffer would
+		// corrupt or prematurely terminate the subsequent UDP dump.
+		_ = unix.Close(fd)
+		fd = -1
+		fd, udpErr = openSock()
+		if udpErr != nil {
+			fd = -1
+			return tcp, tcpErr, nil, nil, udpErr
+		}
+	}
+	socks, udpErr = udpDump(fd, buf)
+	if udpErr == nil && len(socks) > 0 {
+		bound = map[uint16]bool{}
+		udpErr = boundDump(fd, buf, bound)
 	}
 	return tcp, tcpErr, socks, bound, udpErr
 }

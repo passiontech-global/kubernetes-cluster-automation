@@ -1,11 +1,14 @@
 // gpu_fabric.go — 12B.1 GPU fabric health & thermal throttling detector
 // (GPUFabricDegraded).
 //
-// Presence-gated: only runs when NVIDIA/AMD GPU PCI devices exist OR
-// nvidia-fabricmanager.service unit exists (zero work on CPU-only nodes).
+// Presence-gated: only runs when NVIDIA/AMD GPU PCI devices exist
+// (zero work on CPU-only nodes even when nvidia-fabricmanager.service
+// is pre-installed in a golden image).
 // Checks:
-//  1. nvidia-fabricmanager.service systemd health (auto-restarts behind L1
-//     HoldLocalAction + 30m cooldown if failed/inactive on multi-GPU/NVSwitch hosts).
+//  1. nvidia-fabricmanager.service systemd health — strictly gated on
+//     GPU PCI devices AND NVSwitch (0x0680) presence AND unit
+//     enabled/failed state (auto-restarts behind L1 HoldLocalAction +
+//     30m cooldown).
 //  2. GPU thermal throttling via pure-Go sysfs hwmon reads (or injectable
 //     GPUFabricThermalFn seam).
 //
@@ -41,46 +44,45 @@ func (r *Runner) updateGPUFabric(ctx context.Context) {
 	if !ok {
 		devs = nil
 	}
-	hostRoot := r.deps.HostRoot
-	if hostRoot == "" {
-		hostRoot = "/"
-	}
-	fmExists := r.fabricManagerUnitExists(ctx, hostRoot, len(devs) > 0)
-
-	// Presence gate: neither GPU PCI devices nor nvidia-fabricmanager.service -> immediate no-op.
-	if len(devs) == 0 && !fmExists {
+	// Presence gate: no GPU PCI devices -> immediate no-op (even if
+	// nvidia-fabricmanager.service is pre-baked in a golden image).
+	if len(devs) == 0 {
 		r.gpuFabric.thermalTicks = 0
 		r.gpuFabric.cleanTicks = 0
 		return
 	}
 
+	hostRoot := r.deps.HostRoot
+	if hostRoot == "" {
+		hostRoot = "/"
+	}
+
 	var reasons []string
 	fmDegraded := false
 
-	if fmExists && r.deps.Systemd != nil {
+	// Fabricmanager is only required on GPU nodes with NVSwitch (0x0680),
+	// and an intentionally disabled+inactive unit must never latch/restart.
+	if hasNVSwitchDevice(hostRoot) && r.fabricManagerUnitExists(ctx, hostRoot, true) && r.deps.Systemd != nil {
 		active, err := r.deps.Systemd.Active(ctx, gpuFabricManagerUnit)
 		if err == nil && !active {
-			fmDegraded = true
-			reasons = append(reasons, gpuFabricManagerUnit+" inactive/failed")
-			if len(devs) >= 2 || len(devs) == 0 || hasNVSwitchDevice(hostRoot) {
+			enabled, eerr := r.deps.Systemd.Enabled(ctx, gpuFabricManagerUnit)
+			if (eerr == nil && enabled) || r.deps.Systemd.ServiceState(ctx, gpuFabricManagerUnit) == "failed" {
+				fmDegraded = true
+				reasons = append(reasons, gpuFabricManagerUnit+" inactive/failed")
 				r.maybeRestartFabricManager(ctx)
 			}
 		}
 	}
 
 	thermalThrottled := false
-	if len(devs) > 0 || r.deps.GPUFabricThermalFn != nil {
-		throttled, detail, tok := r.readGPUFabricThermal(ctx, devs)
-		if tok && throttled {
-			r.gpuFabric.thermalTicks++
-			if r.gpuFabric.thermalTicks >= gpuFabricThermalTicks {
-				thermalThrottled = true
-				reasons = append(reasons, detail)
-			}
-		} else if tok {
-			r.gpuFabric.thermalTicks = 0
+	throttled, detail, tok := r.readGPUFabricThermal(ctx, devs)
+	if tok && throttled {
+		r.gpuFabric.thermalTicks++
+		if r.gpuFabric.thermalTicks >= gpuFabricThermalTicks {
+			thermalThrottled = true
+			reasons = append(reasons, detail)
 		}
-	} else {
+	} else if tok {
 		r.gpuFabric.thermalTicks = 0
 	}
 

@@ -1,17 +1,24 @@
 package nodereporter
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -79,6 +86,14 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		defer srv.Close()
 
 		e := fixture(t)
+		var metadataPatchCount atomic.Int32
+		e.cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pa := action.(k8stesting.PatchAction)
+			if pa.GetSubresource() != "status" {
+				metadataPatchCount.Add(1)
+			}
+			return false, nil, nil
+		})
 		dmiDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dmiDir, "sys_vendor"), []byte("Amazon EC2\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -93,7 +108,7 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 			t.Fatalf("spotTerminationGauge = %v, want 0", got)
 		}
 
-		// Termination notice arrives: gauge 1 + SpotTerminationNotice Event + maintenance anno.
+		// Termination notice arrives: gauge 1 + SpotTerminationNotice Event + nodes/status condition (no nodes metadata patch).
 		actionBody.Store(`{"action":"terminate","time":"2026-12-01T16:05:00Z"}`)
 		e.cycle()
 		if got := promtestutil.ToFloat64(e.r.spotTerminationGauge); got != 1 {
@@ -112,10 +127,74 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		if !foundSpot {
 			t.Fatal("expected SpotTerminationNotice Warning Event")
 		}
+		if got := metadataPatchCount.Load(); got != 0 {
+			t.Fatalf("expected 0 nodes metadata patches (RBAC forbids nodes patch), got %d", got)
+		}
 		node := e.node(t)
-		ts, ok := nodecond.ParseAnnoTime(node.Annotations[nodecond.AnnoClusterMaintenanceUntil])
-		if !ok || ts.Sub(e.now) < 4*time.Minute {
-			t.Fatalf("expected AnnoClusterMaintenanceUntil +5m, got %q (ok=%v)", node.Annotations[nodecond.AnnoClusterMaintenanceUntil], ok)
+		if _, hasAnno := node.Annotations[nodecond.AnnoClusterMaintenanceUntil]; hasAnno {
+			t.Fatalf("agent must not patch metadata annotation %s, got %q",
+				nodecond.AnnoClusterMaintenanceUntil, node.Annotations[nodecond.AnnoClusterMaintenanceUntil])
+		}
+		var spotCond *corev1.NodeCondition
+		for i := range node.Status.Conditions {
+			if node.Status.Conditions[i].Type == spotTerminationConditionType {
+				spotCond = &node.Status.Conditions[i]
+				break
+			}
+		}
+		if spotCond == nil || spotCond.Status != corev1.ConditionTrue || spotCond.Reason != "SpotTerminationNotice" {
+			t.Fatalf("expected %s=True (Reason=SpotTerminationNotice) on nodes/status, got %+v",
+				spotTerminationConditionType, spotCond)
+		}
+	})
+
+	t.Run("status_patch_error_logs_warn_and_retries_next_cycle", func(t *testing.T) {
+		e := fixture(t)
+		e.r.cfg.SpotIMDSEnabled = true
+		e.r.cfg.SpotIMDSProvider = "gcp"
+		e.r.cfg.spotIMDSFetchFn = func(_ context.Context, _ *http.Request) (int, []byte, error) {
+			return http.StatusOK, []byte("TRUE\n"), nil
+		}
+
+		var rejectSpotPatch atomic.Bool
+		rejectSpotPatch.Store(true)
+		e.cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pa := action.(k8stesting.PatchAction)
+			if pa.GetSubresource() != "status" {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, pa.GetName(), nil)
+			}
+			if rejectSpotPatch.Load() && bytes.Contains(pa.GetPatch(), []byte(spotTerminationConditionType)) {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes", Group: ""}, pa.GetName(), nil)
+			}
+			return false, nil, nil
+		})
+
+		var logBuf bytes.Buffer
+		prevLog := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		t.Cleanup(func() { slog.SetDefault(prevLog) })
+
+		e.cycle()
+		if !strings.Contains(logBuf.String(), "spot termination status condition patch failed") {
+			t.Fatalf("expected Warn log on spot status condition patch failure, got %q", logBuf.String())
+		}
+		if !e.r.spotCoordUntil.IsZero() {
+			t.Fatalf("spotCoordUntil must remain zero after failed status patch, got %v", e.r.spotCoordUntil)
+		}
+
+		// Clear failure and ensure next cycle retries and sets the condition.
+		rejectSpotPatch.Store(false)
+		e.cycle()
+		node := e.node(t)
+		found := false
+		for _, c := range node.Status.Conditions {
+			if c.Type == spotTerminationConditionType && c.Status == corev1.ConditionTrue {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %s=True after retry cycle", spotTerminationConditionType)
 		}
 	})
 }

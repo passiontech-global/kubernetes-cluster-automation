@@ -24,15 +24,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
-	spotIMDSTimeout          = 2 * time.Second
-	spotIMDSMaxBodyBytes     = 64 << 10
-	spotMaintenanceLead      = 5 * time.Minute
-	spotMaintenanceRefresh   = 2 * time.Minute
-	spotAzureChassisAssetTag = "7783-7084-3265-9085-8269-3286-77"
+	spotIMDSTimeout              = 2 * time.Second
+	spotIMDSMaxBodyBytes         = 64 << 10
+	spotMaintenanceRefresh       = 2 * time.Minute
+	spotTerminationConditionType = "SpotTerminationPending"
+	spotAzureChassisAssetTag     = "7783-7084-3265-9085-8269-3286-77"
 )
 
 var spotHTTPClient = &http.Client{
@@ -122,6 +121,7 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	}
 	if !imminent {
 		r.spotTerminationGauge.Set(0)
+		r.spotCoordUntil = time.Time{}
 		return
 	}
 
@@ -130,7 +130,7 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	if eerr := r.emitEvent(ctx, "SpotTerminationNotice", note, corev1.EventTypeWarning); eerr != nil {
 		logger().Warn("nodereporter: spot termination event emit failed", "error", eerr)
 	}
-	r.stampSpotMaintenance(ctx)
+	r.stampSpotMaintenance(ctx, note)
 }
 
 func (r *Reporter) querySpotTermination(ctx context.Context, provider string) (imminent bool, detail string, err error) {
@@ -251,25 +251,47 @@ func (r *Reporter) queryAzureSpotIMDS(ctx context.Context, base string) (bool, s
 	return false, "", nil
 }
 
-func (r *Reporter) stampSpotMaintenance(ctx context.Context) {
+// stampSpotMaintenance signals spot termination via the RBAC-permitted
+// nodes/status subresource (SpotTerminationPending=True) rather than
+// patching metadata.annotations (the agent ClusterRole grants
+// nodes/status patch and pods patch, never nodes metadata patch;
+// node-automation-controller's spot-termination-coord-guard observes the
+// condition and stamps AnnoClusterMaintenanceUntil).
+func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) {
 	now := r.cfg.Clock.Now()
 	if !r.spotCoordUntil.IsZero() && now.Before(r.spotCoordUntil) {
 		return
 	}
-	until := now.Add(spotMaintenanceLead).UTC().Format(time.RFC3339)
+	transitionTime := metav1.NewTime(now)
+	if existing, gerr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
+		metav1.GetOptions{ResourceVersion: "0"}); gerr == nil {
+		for _, c := range existing.Status.Conditions {
+			if string(c.Type) == spotTerminationConditionType &&
+				c.Status == corev1.ConditionTrue &&
+				!c.LastTransitionTime.IsZero() {
+				transitionTime = c.LastTransitionTime
+				break
+			}
+		}
+	}
 	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{
-			"annotations": map[string]string{
-				nodecond.AnnoClusterMaintenanceUntil: until,
-			},
+		"status": map[string]any{
+			"conditions": []map[string]any{{
+				"type":               spotTerminationConditionType,
+				"status":             string(corev1.ConditionTrue),
+				"reason":             "SpotTerminationNotice",
+				"message":            note,
+				"lastHeartbeatTime":  now.UTC().Format(time.RFC3339),
+				"lastTransitionTime": transitionTime.UTC().Format(time.RFC3339),
+			}},
 		},
 	})
 	if err != nil {
 		return
 	}
 	if _, err := r.cfg.Client.CoreV1().Nodes().Patch(ctx, r.cfg.NodeName,
-		types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		logger().Debug("nodereporter: spot maintenance annotation patch skipped",
+		types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status"); err != nil {
+		logger().Warn("nodereporter: spot termination status condition patch failed",
 			"node", r.cfg.NodeName, "error", err)
 		return
 	}

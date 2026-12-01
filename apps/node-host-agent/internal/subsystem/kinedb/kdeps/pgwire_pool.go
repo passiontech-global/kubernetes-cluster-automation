@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/puddle/v2"
 )
 
 const (
@@ -159,7 +160,10 @@ func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) 
 	}
 	d.pgMu.Unlock()
 	if superseded != nil {
-		superseded.Close()
+		// Close asynchronously: Pool.Close blocks until all in-flight
+		// connections are released, so closing synchronously would stall
+		// password rotation behind any slow query on the old pool.
+		go superseded.Close()
 		superseded = nil
 	}
 
@@ -202,7 +206,7 @@ func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) 
 	if existing, ok := d.pgPools[key]; ok {
 		if existing.pass == pass {
 			d.pgMu.Unlock()
-			pool.Close()
+			go pool.Close()
 			return existing.pool, nil
 		}
 		superseded = existing.pool
@@ -210,9 +214,37 @@ func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) 
 	d.pgPools[key] = pgPoolEntry{pass: pass, pool: pool}
 	d.pgMu.Unlock()
 	if superseded != nil {
-		superseded.Close()
+		go superseded.Close()
 	}
 	return pool, nil
+}
+
+func (d *Deps) pgAcquire(cctx context.Context, addr, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Conn, error) {
+	return pgAcquireWith(cctx, func() (*pgxpool.Pool, error) {
+		return d.pgPool(addr, user, pass, appName, isMaint, isDirect)
+	})
+}
+
+func pgAcquireWith(cctx context.Context, getPool func() (*pgxpool.Pool, error)) (*pgxpool.Conn, error) {
+	for attempt := range 2 {
+		pool, err := getPool()
+		if err != nil {
+			return nil, err
+		}
+		conn, err := pool.Acquire(cctx)
+		if err == nil {
+			return conn, nil
+		}
+		// Retry once if a concurrent password rotation evicted and closed the
+		// pool between getPool() and pool.Acquire() (either ErrClosedPool or
+		// pool-close cancelling an in-flight dial while cctx is still alive).
+		if attempt == 0 && cctx.Err() == nil &&
+			(errors.Is(err, puddle.ErrClosedPool) || errors.Is(err, context.Canceled)) {
+			continue
+		}
+		return nil, err
+	}
+	return nil, puddle.ErrClosedPool
 }
 
 func (d *Deps) warnWireFallback(err error) {

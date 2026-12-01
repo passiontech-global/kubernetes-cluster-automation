@@ -111,3 +111,81 @@ func TestEphemeralBloatPressureGateAndAttribution(t *testing.T) {
 		t.Fatalf("offenders gauge after recovery = %v, want 0", got)
 	}
 }
+
+func TestEphemeralBloatSkipsImmutableCommittedImageLayers(t *testing.T) {
+	e := fixture(t)
+	logsDir := filepath.Join(t.TempDir(), "pods-logs")
+	snapsDir := filepath.Join(t.TempDir(), "snapshots")
+	e.H.Cfg.Disk.PodLogsDir = logsDir
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapsDir
+	e.H.Cfg.Disk.EphemeralBloatWatermark = 0.78
+	e.H.Cfg.Disk.EphemeralBloatThresholdBytes = 1024
+
+	podUID := types.UID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ml",
+			Name:      "trainer",
+			UID:       podUID,
+		},
+	}
+
+	// Immutable committed image layer (snapshot 999) has NO mountinfo upperdir entry.
+	wdepstest.WriteFile(t, filepath.Join(snapsDir, "999", "fs", "cuda.so"), "layer")
+	// Active container upperdir (snapshot 42) IS mounted in mountinfo and small (< threshold).
+	wdepstest.WriteFile(t, filepath.Join(snapsDir, "42", "fs", "tmp.txt"), "ok")
+	wdepstest.WriteFile(t,
+		filepath.Join(e.H.Cfg.CtrTaskRoot, "cid-42", "config.json"),
+		`{"annotations":{"io.kubernetes.pod.uid":"`+string(podUID)+`","io.kubernetes.container.name":"train"}}`)
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"100 1 259:1 / "+filepath.Join(e.H.Cfg.CtrTaskRoot, "cid-42", "rootfs")+" rw - overlay overlay rw,upperdir="+filepath.Join(snapsDir, "42", "fs")+"\n")
+
+	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 100
+		st.Bavail = 10 // 90% used > 78% watermark
+		return nil
+	}
+
+	var walked []string
+	ce := &wdeps.CycleEnv{
+		Pods:         []corev1.Pod{pod},
+		APIOK:        true,
+		WorkerActive: true,
+		WalkOnce: func(root string) (int64, bool) {
+			walked = append(walked, root)
+			if strings.Contains(root, filepath.Join("999", "fs")) {
+				return 10 << 30, false
+			}
+			if strings.Contains(root, filepath.Join("42", "fs")) {
+				return 512, false
+			}
+			return 0, false
+		},
+	}
+
+	chk := e.H.Check(wdeps.CheckEphemeralBloat)
+	chk.Run(context.Background(), ce)
+
+	for _, p := range walked {
+		if strings.Contains(p, filepath.Join("999", "fs")) {
+			t.Fatalf("immutable image layer %q was walked by ephemeral bloat check", p)
+		}
+	}
+	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("immutable image layer falsely latched ContainerEphemeralBloat")
+	}
+	if got := promtestutil.ToFloat64(e.H.ContainerEphemeralBloatOffenders); got != 0 {
+		t.Fatalf("offenders gauge = %v, want 0", got)
+	}
+
+	// Unreadable mountinfo must also never fall back to walking immutable image layers.
+	walked = nil
+	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "missing-mountinfo")
+	chk.Run(context.Background(), ce)
+	if len(walked) != 0 {
+		t.Fatalf("expected 0 snapshot walks when mountinfo is unreadable, got %v", walked)
+	}
+	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("unreadable mountinfo falsely latched ContainerEphemeralBloat")
+	}
+}
