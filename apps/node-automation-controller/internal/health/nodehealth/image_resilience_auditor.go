@@ -57,27 +57,31 @@ var (
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(workloadImageResilienceRiskGauge, unboundedEmptyDirGauge)
+	ctrlmetrics.Registry.MustRegister(workloadImageResilienceRiskGauge, unboundedEmptyDirGauge, ghostEphemeralStorageGauge)
 }
 
 type imageResilienceAuditorCheck struct {
 	*probefw.Deps
 
-	auditNamespaces map[string]bool
-	failOnRisk      bool
-	emitted         state.GaugeLedger[string]
-	emptyDirEmitted state.GaugeLedger[string]
-	emptyDirEvents  state.CooldownSet
+	auditNamespaces            map[string]bool
+	failOnRisk                 bool
+	ephemeralBloatEvictEnabled bool
+	emitted                    state.GaugeLedger[string]
+	emptyDirEmitted            state.GaugeLedger[string]
+	ghostEphemeralEmitted      state.GaugeLedger[string]
+	emptyDirEvents             state.CooldownSet
 }
 
 // NewImageResilienceAuditorCheck builds the image-resilience-auditor check,
-// resolving its namespace allowlist and fail-on-risk gate once at construction.
+// resolving its namespace allowlist, fail-on-risk gate, and ephemeral-bloat
+// eviction gate once at construction.
 func NewImageResilienceAuditorCheck(d *probefw.Deps) probefw.Check {
 	nsRaw := envx.Getenv("NODE_AUTOMATION_IMAGE_AUDIT_NAMESPACES", defaultImageAuditNamespaces)
 	return &imageResilienceAuditorCheck{
-		Deps:            d,
-		auditNamespaces: kube.ParseCommaSet(nsRaw),
-		failOnRisk:      envx.Gate("NODE_AUTOMATION_IMAGE_RESILIENCE_FAIL_ON_RISK", false),
+		Deps:                       d,
+		auditNamespaces:            kube.ParseCommaSet(nsRaw),
+		failOnRisk:                 envx.Gate("NODE_AUTOMATION_IMAGE_RESILIENCE_FAIL_ON_RISK", false),
+		ephemeralBloatEvictEnabled: envx.Gate("NODE_AUTOMATION_EPHEMERAL_BLOAT_EVICT_ENABLED", false),
 	}
 }
 
@@ -105,6 +109,7 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 	var emptyDirRep probefw.SweepReport
+	var ghostEphemeralRep probefw.SweepReport
 	flagged := map[string]bool{}
 	emptyDirFlagged := map[string]bool{}
 
@@ -246,6 +251,9 @@ func (c *imageResilienceAuditorCheck) Run(ctx context.Context) probefw.Result {
 		auditEmptyDirs(pod.Namespace, "Pod", pod.Name, pod.UID, pod.Spec)
 	}
 
+	c.auditGhostEphemeralStorage(ctx, log, now, pods, &rep, &ghostEphemeralRep)
+
+	ghostEphemeralRep.Close(&c.ghostEphemeralEmitted, ghostEphemeralStorageGauge.DeleteLabelValues)
 	emptyDirRep.Close(&c.emptyDirEmitted, unboundedEmptyDirGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, workloadImageResilienceRiskGauge.DeleteLabelValues,
 		"workload image resilience risk: ", ", ")

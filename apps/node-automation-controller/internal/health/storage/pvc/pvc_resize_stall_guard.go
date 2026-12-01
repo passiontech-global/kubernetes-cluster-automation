@@ -58,13 +58,15 @@ type pvcResizeStallGuardCheck struct {
 	// emitted is the emitted-gauge ledger — a tuple that stops
 	// being reported gets DeleteLabelValues'd rather than leaking a
 	// stale 1 (zero value usable; the serial sweep needs no lock).
-	emitted state.GaugeLedger[string]
+	emitted    state.GaugeLedger[string]
+	modEmitted state.GaugeLedger[string]
 	// seen: "ns/pvc/condition" → first sweep a resize condition
 	// held — the persistence clock for conditions whose
 	// lastTransitionTime never landed (a can't-tell timestamp reads
 	// as fresh observation, never as stalled-on-arrival); pruned on
 	// resolve so a flap re-arms.
-	seen state.FirstSeenLedger
+	seen          state.FirstSeenLedger
+	eventCooldown state.CooldownSet
 }
 
 // NewPVCResizeStallGuardCheck builds the pvc-resize check — resolves
@@ -95,7 +97,7 @@ var pvcResizeStalledGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 }, []string{"namespace", "pvc", "condition"})
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(pvcResizeStalledGauge)
+	ctrlmetrics.Registry.MustRegister(pvcResizeStalledGauge, pvcModifyVolumeStuckGauge)
 }
 
 // pvcResizeStallConditions are the two in-flight expansion markers —
@@ -115,6 +117,7 @@ var pvcResizeStallConditions = map[corev1.PersistentVolumeClaimConditionType]boo
 func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
+	p.eventCooldown.PruneExpired(now, pvcModifyEventCooldown)
 	minAge := p.minAge
 	if minAge <= 0 {
 		minAge = pvcResizeStallDefaultMinAge
@@ -126,6 +129,7 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var rep probefw.SweepReport
+	var modRep probefw.SweepReport
 	live := map[string]bool{} // zero-timestamp ledger keys still holding
 	var fsResizeStalled []*corev1.PersistentVolumeClaim
 	for i := range pvcs {
@@ -167,12 +171,14 @@ func (p *pvcResizeStallGuardCheck) Run(ctx context.Context) probefw.Result {
 			fsResizeStalled = append(fsResizeStalled, pvc)
 		}
 	}
+	p.checkModifyVolumeStatus(ctx, log, pvcs, now, minAge, live, &rep, &modRep)
 	p.seen.Prune(func(k string) bool { return live[k] })
 
 	if len(fsResizeStalled) > 0 {
 		p.bounceStalledFSResizePods(ctx, log, fsResizeStalled, now)
 	}
 
+	modRep.Close(&p.modEmitted, pvcModifyVolumeStuckGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted, pvcResizeStalledGauge.DeleteLabelValues,
 		"pvc resize stalled: ", ", ")
 }

@@ -79,7 +79,9 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(
 		nodeClaimStuckGauge,
 		nodeClaimPoolSaturatedGauge,
-		nodeClaimConsolidationThrashGauge)
+		nodeClaimConsolidationThrashGauge,
+		capiPausedForgottenGauge,
+		cloudNetworkQuotaExhaustedGauge)
 }
 
 type nodeClaimGuardCheck struct {
@@ -88,11 +90,13 @@ type nodeClaimGuardCheck struct {
 	gcEnabled         bool
 	antiThrashEnabled bool
 
-	firstSeen      state.FirstSeenLedger
-	emitted        state.GaugeLedger[string]
-	emittedPoolSat state.GaugeLedger[string]
-	emittedThrash  state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
+	firstSeen         state.FirstSeenLedger
+	emitted           state.GaugeLedger[string]
+	emittedPoolSat    state.GaugeLedger[string]
+	emittedThrash     state.GaugeLedger[string]
+	emittedCAPIPaused state.GaugeLedger[string]
+	emittedCloudQuota state.GaugeLedger[string]
+	eventCooldown     state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
@@ -117,15 +121,21 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.eventCooldown.PruneExpired(now, nodeClaimEventCooldown)
 
 	var rep probefw.SweepReport
+	var capiPausedRep probefw.SweepReport
+	var cloudQuotaRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
 	var gcCandidates []nodeClaimGCCandidate
+	hasAutoscalerObjects := false
 
 	if c.Dyn != nil {
 		var claims []unstructured.Unstructured
 		gcCandidates, claims = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
-		c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
-		c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
+		hasMachines := c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
+		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
+		hasCAPIObjs := c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
+		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs
 	}
+	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
 	c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
@@ -134,6 +144,8 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		c.gcOrphanNodeClaims(ctx, log, now, gcCandidates)
 	}
 
+	capiPausedRep.Close(&c.emittedCAPIPaused, capiPausedForgottenGauge.DeleteLabelValues)
+	cloudQuotaRep.Close(&c.emittedCloudQuota, cloudNetworkQuotaExhaustedGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, nodeClaimStuckGauge.DeleteLabelValues,
 		"autoscaler nodeclaim/machine issues: ", ", ")
 }
@@ -217,17 +229,17 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) {
+) bool {
 	machines, err := c.safeAllUnstructured(ctx, kube.GVRCAPIMachine)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return
+			return false
 		}
 		rep.CarryLedgerWhere(&c.emitted, "machine list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "Machine"
 		})
 		rep.InfraErr(fmt.Errorf("list capi machines: %w", err))
-		return
+		return false
 	}
 
 	for i := range machines {
@@ -269,6 +281,7 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 		c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 			fmt.Sprintf("CAPI Machine %s/%s non-Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
 	}
+	return len(machines) > 0
 }
 
 func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(

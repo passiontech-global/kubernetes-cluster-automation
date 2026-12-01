@@ -1,0 +1,231 @@
+// datastore_wedge_guard_ext.go — Wave 12B.3 presence-gated Redis/Valkey
+// MISCONF (bgsave/aof failure) and ClickHouse Keeper/Readonly-Table
+// (ReadonlyReplica / RejectedInserts) detectors inside datastore-wedge-guard.
+//
+// Strictly presence-gated: PromQL queries only run when matching Redis/Valkey
+// or ClickHouse Pods/Services exist in the cluster. Detect-only: emits
+// node_automation_datastore_wedge with distinct reasons (bgsave_misconf,
+// readonly_replica, rejected_inserts) and cooldown-deduped Warning Events
+// (DatastoreRedisBgsaveMisconf, DatastoreClickHouseReadonly).
+//
+// SYMBOL HYGIENE: every package-private symbol uses the dsWedge* prefix.
+package datastore
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+)
+
+const (
+	dsWedgeRedisMisconfQuery = `(redis_rdb_last_bgsave_status == 0) or (valkey_rdb_last_bgsave_status == 0) or (redis_aof_last_bgrewrite_status == 0) or (valkey_aof_last_bgrewrite_status == 0)`
+	dsWedgeClickHouseQuery   = `(ClickHouseMetrics_ReadonlyReplica > 0) or (rate(ClickHouseProfileEvents_RejectedInserts[5m]) > 0)`
+
+	dsWedgeReasonBgsaveMisconf   = "bgsave_misconf"
+	dsWedgeReasonReadonlyReplica = "readonly_replica"
+	dsWedgeReasonRejectedInserts = "rejected_inserts"
+
+	dsWedgeEventRedisMisconf       = "DatastoreRedisBgsaveMisconf"
+	dsWedgeEventClickHouseReadonly = "DatastoreClickHouseReadonly"
+)
+
+func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+) {
+	svcs, svcErr := c.AllServices(ctx)
+	pods, podErr := c.AllPods(ctx)
+
+	hasRedis := false
+	hasClickHouse := false
+	if svcErr == nil {
+		for i := range svcs {
+			svc := &svcs[i]
+			if svc.DeletionTimestamp != nil {
+				continue
+			}
+			if dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "redis", "valkey") {
+				hasRedis = true
+			}
+			if dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "clickhouse") ||
+				svc.Labels["clickhouse.altinity.com/chi"] != "" {
+				hasClickHouse = true
+			}
+		}
+	} else if !apierrors.IsForbidden(svcErr) {
+		rep.InfraErr(fmt.Errorf("list services: %w", svcErr))
+	}
+
+	if podErr == nil {
+		for i := range pods {
+			pod := &pods[i]
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
+			if dsWedgeMatchesWorkload(pod.Name, pod.Labels, pod.Spec.Containers, "redis", "valkey") {
+				hasRedis = true
+			}
+			if dsWedgeMatchesWorkload(pod.Name, pod.Labels, pod.Spec.Containers, "clickhouse") ||
+				pod.Labels["clickhouse.altinity.com/chi"] != "" {
+				hasClickHouse = true
+			}
+		}
+	} else if !apierrors.IsForbidden(podErr) {
+		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+	}
+
+	if svcErr != nil && podErr != nil {
+		rep.CarryLedgerWhere(&c.emitted, "datastore presence list failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && ((lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) || lv[0] == "clickhouse")
+		})
+		return
+	}
+
+	if !hasRedis && !hasClickHouse {
+		return
+	}
+
+	if _, err := c.PromEndpointCtx(ctx); err != nil {
+		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
+				(hasClickHouse && lv[0] == "clickhouse"))
+		})
+		return
+	}
+
+	if hasRedis {
+		c.checkRedisBgsaveMisconf(ctx, log, now, rep)
+	}
+	if hasClickHouse {
+		c.checkClickHouseReadonly(ctx, log, now, rep)
+	}
+}
+
+func (c *dsWedgeGuardCheck) checkRedisBgsaveMisconf(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+) {
+	samples, err := c.PromQuery(ctx, dsWedgeRedisMisconfQuery)
+	if err != nil {
+		rep.CarryLedgerWhere(&c.emitted, "prometheus redis/valkey misconf query failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf
+		})
+		return
+	}
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value != 0 {
+			continue
+		}
+		ns := cmp.Or(s.Metric["namespace"], "default")
+		target := cmp.Or(s.Metric["cluster"], s.Metric["service"], s.Metric["pod"], s.Metric["instance"], "valkey")
+		metricName := s.Metric["__name__"]
+
+		key := "valkey/" + ns + "/" + target + "/" + dsWedgeReasonBgsaveMisconf
+		rep.Emit(dsWedgeGauge, key,
+			[]string{"valkey", ns, target, dsWedgeReasonBgsaveMisconf},
+			fmt.Sprintf("Redis/Valkey %s/%s %s (%s=0)", ns, target, dsWedgeReasonBgsaveMisconf, cmp.Or(metricName, "bgsave/aof")))
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
+			"dswedge.redis.misconf."+ns+"."+target, dsWedgeEventCooldown, now, kube.WarningEvent{
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       ns,
+				},
+				Reason:            dsWedgeEventRedisMisconf,
+				Note:              fmt.Sprintf("Redis/Valkey %s/%s persistence snapshot/AOF failed (%s=0; risk of MISCONF write refusal)", ns, target, cmp.Or(metricName, "bgsave/aof")),
+				ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+				Now:               now,
+			})
+	}
+}
+
+func (c *dsWedgeGuardCheck) checkClickHouseReadonly(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	rep *probefw.SweepReport,
+) {
+	samples, err := c.PromQuery(ctx, dsWedgeClickHouseQuery)
+	if err != nil {
+		rep.CarryLedgerWhere(&c.emitted, "prometheus clickhouse query failed", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "clickhouse"
+		})
+		return
+	}
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
+			continue
+		}
+		reason := dsWedgeReasonRejectedInserts
+		if strings.Contains(s.Metric["__name__"], "ReadonlyReplica") {
+			reason = dsWedgeReasonReadonlyReplica
+		}
+		ns := cmp.Or(s.Metric["namespace"], "default")
+		target := cmp.Or(s.Metric["cluster"], s.Metric["chi"], s.Metric["service"], s.Metric["pod"], s.Metric["instance"], "clickhouse")
+
+		key := "clickhouse/" + ns + "/" + target + "/" + reason
+		rep.Emit(dsWedgeGauge, key,
+			[]string{"clickhouse", ns, target, reason},
+			fmt.Sprintf("ClickHouse %s/%s %s (%.2g)", ns, target, reason, s.Value))
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
+			"dswedge.clickhouse."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, kube.WarningEvent{
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       ns,
+				},
+				Reason:            dsWedgeEventClickHouseReadonly,
+				Note:              fmt.Sprintf("ClickHouse %s/%s reports %s (value=%.2g; Keeper/ZooKeeper readonly-table wedge)", ns, target, reason, s.Value),
+				ReportingInstance: cmp.Or(c.Name, CheckNameDatastoreWedgeGuard),
+				Now:               now,
+			})
+	}
+}
+
+func dsWedgeMatchesWorkload(name string, labels map[string]string, ctrs []corev1.Container, tokens ...string) bool {
+	containsAny := func(s string) bool {
+		low := strings.ToLower(s)
+		for _, tok := range tokens {
+			if strings.Contains(low, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	if containsAny(name) {
+		return true
+	}
+	for _, k := range []string{
+		"app.kubernetes.io/name",
+		"app",
+		"app.kubernetes.io/part-of",
+		"app.kubernetes.io/component",
+		"app.kubernetes.io/instance",
+	} {
+		if containsAny(labels[k]) {
+			return true
+		}
+	}
+	for i := range ctrs {
+		if containsAny(ctrs[i].Name) || containsAny(ctrs[i].Image) {
+			return true
+		}
+	}
+	return false
+}

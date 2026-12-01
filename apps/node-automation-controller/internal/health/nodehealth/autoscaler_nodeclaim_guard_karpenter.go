@@ -66,7 +66,7 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 	now time.Time,
 	claims []unstructured.Unstructured,
 	rep *probefw.SweepReport,
-) {
+) bool {
 	var poolRep probefw.SweepReport
 	var thrashRep probefw.SweepReport
 
@@ -75,14 +75,14 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 			thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
-			return
+			return false
 		}
 		poolRep.CarryLedgerTo(&c.emittedPoolSat, "nodepool list error", rep, nil)
 		thrashRep.CarryLedgerTo(&c.emittedThrash, "nodepool list error", rep, nil)
 		poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 		thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
 		rep.InfraErr(fmt.Errorf("list karpenter nodepools: %w", err))
-		return
+		return false
 	}
 
 	pods, podErr := c.AllPods(ctx)
@@ -96,6 +96,7 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 
 	c.scanConsolidationThrash(ctx, log, now, pools, claims, pods, podErr, &thrashRep, rep)
 	thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+	return len(pools) > 0
 }
 
 func (c *nodeClaimGuardCheck) scanNodePoolLimits(

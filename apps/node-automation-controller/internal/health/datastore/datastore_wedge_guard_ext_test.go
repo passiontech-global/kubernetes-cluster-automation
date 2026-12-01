@@ -1,0 +1,238 @@
+package datastore
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+)
+
+func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	var queries []string
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		mu.Lock()
+		queries = append(queries, q)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(promSrv.Close)
+
+	t.Run("no Redis/Valkey and no ClickHouse issues zero new PromQL queries", func(t *testing.T) {
+		mu.Lock()
+		queries = nil
+		mu.Unlock()
+
+		appPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0", Labels: map[string]string{"app": "web"}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.25"}}},
+		}
+		cs := fake.NewSimpleClientset(appPod)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected clean Pass, got %+v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, q := range queries {
+			if strings.Contains(q, "bgsave") || strings.Contains(q, "ClickHouse") {
+				t.Fatalf("unexpected presence-gated PromQL query when stacks absent: %q", q)
+			}
+		}
+	})
+
+	t.Run("only Redis/Valkey present queries Redis/Valkey only", func(t *testing.T) {
+		mu.Lock()
+		queries = nil
+		mu.Unlock()
+
+		redisSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "valkey-primary"},
+		}
+		cs := fake.NewSimpleClientset(redisSvc)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		mu.Lock()
+		defer mu.Unlock()
+		sawRedis, sawCH := false, false
+		for _, q := range queries {
+			if strings.Contains(q, "bgsave") {
+				sawRedis = true
+			}
+			if strings.Contains(q, "ClickHouse") {
+				sawCH = true
+			}
+		}
+		if !sawRedis || sawCH {
+			t.Fatalf("expected sawRedis=true sawCH=false, got sawRedis=%v sawCH=%v queries=%v", sawRedis, sawCH, queries)
+		}
+	})
+
+	t.Run("only ClickHouse present queries ClickHouse only", func(t *testing.T) {
+		mu.Lock()
+		queries = nil
+		mu.Unlock()
+
+		chPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "analytics", Name: "analytics-shard0-0", Labels: map[string]string{"clickhouse.altinity.com/chi": "main"}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "ch", Image: "clickhouse/clickhouse-server:24.8"}}},
+		}
+		cs := fake.NewSimpleClientset(chPod)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		mu.Lock()
+		defer mu.Unlock()
+		sawRedis, sawCH := false, false
+		for _, q := range queries {
+			if strings.Contains(q, "bgsave") {
+				sawRedis = true
+			}
+			if strings.Contains(q, "ClickHouse") {
+				sawCH = true
+			}
+		}
+		if sawRedis || !sawCH {
+			t.Fatalf("expected sawRedis=false sawCH=true, got sawRedis=%v sawCH=%v queries=%v", sawRedis, sawCH, queries)
+		}
+	})
+}
+
+func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	var mode atomic.Int32 // 0=active, 1=recovered, 2=prom-error
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.FormValue("query")
+		if mode.Load() == 2 && (strings.Contains(q, "bgsave") || strings.Contains(q, "ClickHouse")) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if mode.Load() == 1 {
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			return
+		}
+		switch {
+		case q == dsWedgeRedisMisconfQuery:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+				`{"metric":{"__name__":"redis_rdb_last_bgsave_status","namespace":"cache","pod":"redis-master-0"},"value":[1700000000,"0"]},`+
+				`{"metric":{"__name__":"valkey_aof_last_bgrewrite_status","namespace":"cache","service":"valkey-ok"},"value":[1700000000,"1"]}]}}`)
+		case q == dsWedgeClickHouseQuery:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+				`{"metric":{"__name__":"ClickHouseMetrics_ReadonlyReplica","namespace":"analytics","chi":"events-ch"},"value":[1700000000,"3"]},`+
+				`{"metric":{"namespace":"analytics","chi":"events-ch"},"value":[1700000000,"12.5"]}]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}
+	}))
+	t.Cleanup(promSrv.Close)
+
+	redisPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "redis-master-0"},
+	}
+	chSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "analytics", Name: "clickhouse-events"},
+	}
+	cs := fake.NewSimpleClientset(redisPod, chSvc)
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = promSrv.URL
+	p.HTTPClient = promSrv.Client()
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+
+	// Sweep 1: detects bgsave_misconf, readonly_replica, rejected_inserts; ignores value=1 on valkey-ok.
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass {
+		t.Fatalf("expected FAIL when Redis MISCONF and ClickHouse readonly/rejected_inserts active, got %+v", res1)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "valkey", "namespace": "cache", "target": "redis-master-0", "reason": "bgsave_misconf"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected Redis bgsave_misconf gauge=1, got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "valkey", "namespace": "cache", "target": "valkey-ok", "reason": "bgsave_misconf"}); g != nil {
+		t.Fatalf("unexpected gauge for healthy valkey-ok (value=1), got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "clickhouse", "namespace": "analytics", "target": "events-ch", "reason": "readonly_replica"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected ClickHouse readonly_replica gauge=1, got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "clickhouse", "namespace": "analytics", "target": "events-ch", "reason": "rejected_inserts"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected ClickHouse rejected_inserts gauge=1, got %v", g)
+	}
+
+	evsCache, _ := cs.EventsV1().Events("cache").List(ctx, metav1.ListOptions{})
+	if len(evsCache.Items) != 1 || evsCache.Items[0].Reason != dsWedgeEventRedisMisconf {
+		t.Fatalf("expected 1 %s event, got %+v", dsWedgeEventRedisMisconf, evsCache.Items)
+	}
+	evsCH, _ := cs.EventsV1().Events("analytics").List(ctx, metav1.ListOptions{})
+	if len(evsCH.Items) != 2 {
+		t.Fatalf("expected 2 ClickHouse Warning events (readonly_replica + rejected_inserts), got %d", len(evsCH.Items))
+	}
+	for _, ev := range evsCH.Items {
+		if ev.Reason != dsWedgeEventClickHouseReadonly {
+			t.Fatalf("unexpected ClickHouse event reason %q", ev.Reason)
+		}
+	}
+
+	// Sweep 2 (+5m): PromQL error carries held tuples without dropping gauges; events deduped.
+	mode.Store(2)
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	resErr := probetest.RunCheck(ctx, p.Deps, chk)
+	if resErr.Pass {
+		t.Fatalf("expected carried FAIL on PromQL error, got %+v", resErr)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "valkey", "namespace": "cache", "target": "redis-master-0", "reason": "bgsave_misconf"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected Redis gauge carried across PromQL error, got %v", g)
+	}
+
+	// Sweep 3 (+10m): recovered -> gauges pruned and check passes.
+	mode.Store(1)
+	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+	resRec := probetest.RunCheck(ctx, p.Deps, chk)
+	if !resRec.Pass {
+		t.Fatalf("expected Pass after recovery, got %+v", resRec)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "valkey", "namespace": "cache", "target": "redis-master-0", "reason": "bgsave_misconf"}); g != nil {
+		t.Fatalf("expected stale Redis gauge pruned, got %v", g)
+	}
+	if g := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "clickhouse", "namespace": "analytics", "target": "events-ch", "reason": "readonly_replica"}); g != nil {
+		t.Fatalf("expected stale ClickHouse readonly_replica gauge pruned, got %v", g)
+	}
+}

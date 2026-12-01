@@ -115,6 +115,7 @@ func (c *dsWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	c.checkElasticsearch(ctx, log, now, &rep)
 	c.checkKafkaAndValkey(ctx, log, now, &rep)
+	c.checkRedisPersistenceAndClickHouse(ctx, log, now, &rep)
 
 	return rep.Result(&c.emitted, dsWedgeGauge.DeleteLabelValues,
 		"datastore wedges: ", ", ")
