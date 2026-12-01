@@ -114,10 +114,11 @@ func yamlValueBudgetAt(v any, depth int, steps, bytes *int) (*yaml3.Node, error)
 	}
 	switch t := v.(type) {
 	case *OMap:
-		return yamlMapNode(t.Keys(), func(k string) any {
-			vv, _ := t.Get(k)
-			return vv
-		}, depth, steps, bytes)
+		var vals map[string]any
+		if t != nil {
+			vals = t.vals
+		}
+		return yamlMapNode(t.Keys(), vals, depth, steps, bytes)
 	case *List:
 		if t == nil {
 			return yamlSeqNode(nil, depth, steps, bytes)
@@ -131,12 +132,12 @@ func yamlValueBudgetAt(v any, depth int, steps, bytes *int) (*yaml3.Node, error)
 		if steps != nil && len(t) > walkMaxSteps-*steps {
 			return nil, fmt.Errorf("yaml: value walk exceeds %d steps (exponentially branching value?)", walkMaxSteps)
 		}
-		return yamlMapNode(slices.Sorted(maps.Keys(t)), func(k string) any { return t[k] }, depth, steps, bytes)
+		return yamlMapNode(slices.Sorted(maps.Keys(t)), t, depth, steps, bytes)
 	case map[string]string:
 		if steps != nil && len(t) > walkMaxSteps-*steps {
 			return nil, fmt.Errorf("yaml: value walk exceeds %d steps (exponentially branching value?)", walkMaxSteps)
 		}
-		return yamlMapNode(slices.Sorted(maps.Keys(t)), func(k string) any { return t[k] }, depth, steps, bytes)
+		return yamlMapNode(slices.Sorted(maps.Keys(t)), t, depth, steps, bytes)
 	case Undefined:
 		return yamlLeafNodeBudget(nil, bytes)
 	default:
@@ -146,7 +147,7 @@ func yamlValueBudgetAt(v any, depth int, steps, bytes *int) (*yaml3.Node, error)
 
 // yamlMapNode emits a block MappingNode whose Content alternates
 // key,value in the given key order.
-func yamlMapNode(keys []string, get func(string) any, depth int, steps, bytes *int) (*yaml3.Node, error) {
+func yamlMapNode[V any](keys []string, vals map[string]V, depth int, steps, bytes *int) (*yaml3.Node, error) {
 	if len(keys) == 0 {
 		if err := addYAMLBudget(bytes, 2); err != nil {
 			return nil, err
@@ -171,7 +172,7 @@ func yamlMapNode(keys []string, get func(string) any, depth int, steps, bytes *i
 		if err != nil {
 			return nil, err
 		}
-		vn, err := yamlValueBudgetAt(get(k), depth+1, steps, bytes)
+		vn, err := yamlValueBudgetAt(vals[k], depth+1, steps, bytes)
 		if err != nil {
 			return nil, err
 		}

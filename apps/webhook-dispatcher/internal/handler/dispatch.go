@@ -231,7 +231,7 @@ func (h *Handler) dispatch(resources []concourse.Resource,
 	if len(resources) < workers {
 		workers = len(resources)
 	}
-	jobs := make(chan concourse.Resource)
+	jobs := make(chan concourse.Resource, workers)
 	var wg sync.WaitGroup
 	var checked atomic.Int64
 	for range workers {

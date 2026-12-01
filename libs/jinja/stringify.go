@@ -189,11 +189,10 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			vv, _ := t.Get(k)
 			b.WriteByte('\'')
 			b.WriteString(k)
 			b.WriteString("': ")
-			writeStringifyAt(vv, b, depth+1, steps)
+			writeStringifyAt(t.vals[k], b, depth+1, steps)
 		}
 		b.WriteByte('}')
 		return
@@ -265,10 +264,11 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 	}
 	switch t := v.(type) {
 	case *OMap:
-		return writeJSONMap(t.Keys(), func(k string) any {
-			vv, _ := t.Get(k)
-			return vv
-		}, b, depth, steps)
+		var vals map[string]any
+		if t != nil {
+			vals = t.vals
+		}
+		return writeJSONMap(t.Keys(), vals, b, depth, steps)
 	case *List:
 		if t == nil {
 			return writeJSONList(nil, b, depth, steps)
@@ -285,9 +285,9 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 	case map[string]any:
 		// Plain Go maps carry no order — sort keys for deterministic
 		// output, same as encoding/json did.
-		return writeJSONMap(slices.Sorted(maps.Keys(t)), func(k string) any { return t[k] }, b, depth, steps)
+		return writeJSONMap(slices.Sorted(maps.Keys(t)), t, b, depth, steps)
 	case map[string]string:
-		return writeJSONMap(slices.Sorted(maps.Keys(t)), func(k string) any { return t[k] }, b, depth, steps)
+		return writeJSONMap(slices.Sorted(maps.Keys(t)), t, b, depth, steps)
 	case Undefined:
 		b.WriteString("null")
 		return nil
@@ -357,7 +357,7 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 }
 
 // writeJSONMap emits {"k":v,...} walking keys in the given order.
-func writeJSONMap(keys []string, get func(string) any, b *strings.Builder, depth int, steps *int) error {
+func writeJSONMap[V any](keys []string, vals map[string]V, b *strings.Builder, depth int, steps *int) error {
 	b.WriteByte('{')
 	for i, k := range keys {
 		if b.Len() > maxStringBytes {
@@ -375,7 +375,7 @@ func writeJSONMap(keys []string, get func(string) any, b *strings.Builder, depth
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
 		b.WriteByte(':')
-		if err := writeJSONAt(get(k), b, depth+1, steps); err != nil {
+		if err := writeJSONAt(vals[k], b, depth+1, steps); err != nil {
 			return err
 		}
 	}

@@ -95,17 +95,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}-${{ hashFiles('**/*.go') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
           restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('**/go.mod', '**/go.sum') }}-
             go-build-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
 
       - name: Cache moon workspace cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .moon/cache
-          key: moon-${{ runner.os }}-${{ inputs.app }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/**', '**/moon.yml', '**/go.mod', '**/go.sum', '**/*.go', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
-          restore-keys: moon-${{ runner.os }}-
+          key: moon-${{ runner.os }}-${{ inputs.app }}-${{ hashFiles('mise.toml', '.golangci.yml', '.moon/workspace.yml', '.moon/tasks/*.yml', '**/moon.yml', '**/go.mod', '**/go.sum', 'apps/*/docs/env.md', 'apps/*/ENV.md', 'apps/node-host-agent/internal/subsystem/hostconfig/templates/**', 'apps/node-host-agent/internal/subsystem/hubsync/testdata/**', '.github/workflows/**') }}
+          restore-keys: |
+            moon-${{ runner.os }}-${{ inputs.app }}-
+            moon-${{ runner.os }}-
 
       - name: Compute version and changelog
         id: rel

@@ -9,7 +9,6 @@ package jinja
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -177,11 +176,13 @@ func toIterBounded(v any, maxElems int) ([]any, error) {
 // iterates a mapping's keys, and Go's random map order would make
 // `for k in map` / `| join` / `| sort` output nondeterministic.
 func sortedMapKeys[V any](m map[string]V) []any {
-	keys := slices.Sorted(maps.Keys(m))
-	out := make([]any, len(keys))
-	for i, k := range keys {
-		out[i] = k
+	out := make([]any, 0, len(m))
+	for k := range m {
+		out = append(out, k)
 	}
+	slices.SortFunc(out, func(a, b any) int {
+		return strings.Compare(a.(string), b.(string))
+	})
 	return out
 }
 

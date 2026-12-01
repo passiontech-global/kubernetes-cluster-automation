@@ -58,7 +58,11 @@ func filterRegexFindall(v any, args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return regexFindallBounded(entry, Stringify(v))
+	s := Stringify(v)
+	if len(s) > maxStringBytes {
+		return nil, fmt.Errorf("regex_findall: input exceeds %d bytes", maxStringBytes)
+	}
+	return regexFindallBounded(entry, s)
 }
 
 func filterRegexSearch(v any, args []any) (any, error) {
@@ -69,7 +73,11 @@ func filterRegexSearch(v any, args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := re.FindStringSubmatch(Stringify(v))
+	s := Stringify(v)
+	if len(s) > maxStringBytes {
+		return nil, fmt.Errorf("regex_search: input exceeds %d bytes", maxStringBytes)
+	}
+	m := re.FindStringSubmatch(s)
 	if len(m) > 1 {
 		out := make([]any, 0, len(m)-1)
 		for _, g := range m[1:] {

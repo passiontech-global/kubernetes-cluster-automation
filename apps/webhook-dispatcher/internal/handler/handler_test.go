@@ -1101,7 +1101,7 @@ func TestRegisterMetricsAndFailBodyRead(t *testing.T) {
 	t.Run("max_bytes_error", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
-		h.failBodyRead(rec, req, "del-1", "push", "push", &http.MaxBytesError{Limit: 10})
+		h.failBodyRead(rec, req, "del-1", "push", &http.MaxBytesError{Limit: 10})
 		if rec.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("status=%d want 413", rec.Code)
 		}
@@ -1110,7 +1110,7 @@ func TestRegisterMetricsAndFailBodyRead(t *testing.T) {
 	t.Run("generic_read_error", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
-		h.failBodyRead(rec, req, "del-2", "push", "push", errors.New("unexpected EOF"))
+		h.failBodyRead(rec, req, "del-2", "push", errors.New("unexpected EOF"))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status=%d want 400", rec.Code)
 		}
@@ -1216,6 +1216,7 @@ func TestUnauthenticatedSlowBodyDoesNotExhaustReqSem(t *testing.T) {
 		pr, pw := io.Pipe()
 		pipes[i] = pw
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", pr)
+		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", i/8+1, 10000+i)
 		req.Header.Set("X-GitHub-Event", "push")
 		req.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("0", 64))
 		slowWG.Go(func() {
@@ -1380,6 +1381,7 @@ func TestPreAuthConcurrencyCapRejectsWith503(t *testing.T) {
 		pr, pw := io.Pipe()
 		pipes[i] = pw
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", pr)
+		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", i/8+1, 10000+i)
 		req.Header.Set("X-GitHub-Event", "push")
 		req.Header.Set("X-Hub-Signature-256", "sha256="+strings.Repeat("0", 64))
 		slowWG.Go(func() {

@@ -8,11 +8,13 @@ import (
 )
 
 type scope struct {
-	vars      map[string]any
-	parent    *scope
-	env       *Env
-	lookup    func(name string) any // external var resolver (checked after local scope chain)
-	loopSteps *int                  // render-scoped cumulative {% for %} step counter
+	vars         map[string]any
+	parent       *scope
+	env          *Env
+	lookup       func(name string) any // external var resolver (checked after local scope chain)
+	loopSteps    *int                  // render-scoped cumulative {% for %} step counter
+	seqOps       *int                  // render-scoped cumulative sequence-filter compare budget
+	flattenSteps *int                  // render-scoped cumulative |flatten walk step counter
 }
 
 func burnLoopStep(steps *int) error {
@@ -225,10 +227,12 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 		steps = new(int)
 	}
 	inner := &scope{
-		vars:      make(map[string]any, len(n.names)+2),
-		parent:    s,
-		env:       s.env,
-		loopSteps: steps,
+		vars:         make(map[string]any, len(n.names)+2),
+		parent:       s,
+		env:          s.env,
+		loopSteps:    steps,
+		seqOps:       s.seqOps,
+		flattenSteps: s.flattenSteps,
 	}
 	// Apply the `if` filters first: the loop var is bound for each
 	// candidate and every condition must be Truthy for the item to

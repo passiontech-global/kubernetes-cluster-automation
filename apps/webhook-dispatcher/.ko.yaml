@@ -4,7 +4,7 @@
 # VERSION is read from the environment at build time (ko templating):
 #   VERSION=v1.2.3 KO_DOCKER_REPO=ghcr.io/passiontech-global/webhook-dispatcher \
 #     ko build --sbom=none --tags "$VERSION,latest" ./cmd/dispatcher
-defaultBaseImage: gcr.io/distroless/static:nonroot
+defaultBaseImage: gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 builds:
   - id: webhook-dispatcher
     main: ./cmd/dispatcher

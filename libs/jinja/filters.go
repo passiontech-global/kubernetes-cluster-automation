@@ -277,11 +277,23 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		// attribute=None) — see filters_sort.go for the key machinery.
 		return filterSort(v, args, kw)
 	case "unique":
-		return filterUnique(v)
+		var ops *int
+		if s != nil {
+			ops = s.seqOps
+		}
+		return filterUniqueBudget(v, ops)
 	case "difference":
-		return filterDifference(v, args)
+		var ops *int
+		if s != nil {
+			ops = s.seqOps
+		}
+		return filterDifferenceBudget(v, args, ops)
 	case "union":
-		return filterUnion(v, args)
+		var ops *int
+		if s != nil {
+			ops = s.seqOps
+		}
+		return filterUnionBudget(v, args, ops)
 	case "dict2items":
 		return filterDict2Items(v)
 	case "items2dict":
@@ -596,7 +608,11 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		}
 		return sb.String(), nil
 	case "flatten":
-		return filterFlatten(v)
+		var steps *int
+		if s != nil {
+			steps = s.flattenSteps
+		}
+		return filterFlattenBudget(v, steps)
 	case "zip":
 		return filterZip(v, args)
 	case "equalto", "eq":

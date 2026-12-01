@@ -29,6 +29,7 @@ linters:
   default: standard
 
   enable:
+    - bidichk         # detect dangerous unicode bidirectional characters
     - bodyclose       # ensure HTTP response bodies are closed
     - copyloopvar     # unneeded loop-var copies (pre-1.22 idiom)
     - depguard        # import-layer rules (see settings.depguard)
@@ -470,7 +471,7 @@ linters:
       # Keep leaf allow-list checks (hostkit-stdlib-only, jinja-allowed-deps)
       # active on test files; only exclude app test scaffolding rules.
       - linters: [depguard]
-        path: ^apps/.*_test\.go$
+        path: ^(apps/[^/]+/)?(cmd|internal)/.*_test\.go$
       - linters: [staticcheck]
         path: _test\.go$
         text: "SA1019"

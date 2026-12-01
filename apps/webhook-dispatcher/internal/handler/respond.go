@@ -20,7 +20,7 @@ import (
 // like a client disconnect (-> 400) both surface as a read error —
 // split them on MaxBytesError.
 func (h *Handler) failBodyRead(w http.ResponseWriter, r *http.Request,
-	delivery, event, eventMetric string, err error) {
+	delivery, eventMetric string, err error) {
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
 		deliveriesTotal.WithLabelValues(eventMetric, "payload_too_large").Inc()

@@ -63,16 +63,49 @@ func pyFormat(format string, args []any) (string, error) {
 			if !validFmtSpec(spec, false) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			b.WriteString(fmt.Sprintf("%"+safeFmtSpec(spec)+"d", iv))
-		case 'x', 'X':
-			iv, ok := ToInt(a)
-			if !ok {
-				return "", fmt.Errorf("format: %%%s%c arg %v is not a number", spec, conv, a)
+			if spec == "" {
+				var buf [24]byte
+				b.Write(strconv.AppendInt(buf[:0], iv, 10))
+			} else {
+				fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+"d", iv)
 			}
+		case 'x', 'X':
 			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			b.WriteString(fmt.Sprintf("%"+safeFmtSpec(spec)+string(conv), iv))
+			if u, ok := asUint64(a); ok {
+				if spec == "" {
+					var buf [24]byte
+					hex := strconv.AppendUint(buf[:0], u, 16)
+					if conv == 'X' {
+						for idx, ch := range hex {
+							if ch >= 'a' && ch <= 'f' {
+								hex[idx] = ch - ('a' - 'A')
+							}
+						}
+					}
+					b.Write(hex)
+				} else {
+					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+string(conv), u)
+				}
+			} else if iv, ok := ToInt(a); ok {
+				if spec == "" {
+					var buf [24]byte
+					hex := strconv.AppendInt(buf[:0], iv, 16)
+					if conv == 'X' {
+						for idx, ch := range hex {
+							if ch >= 'a' && ch <= 'f' {
+								hex[idx] = ch - ('a' - 'A')
+							}
+						}
+					}
+					b.Write(hex)
+				} else {
+					fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+string(conv), iv)
+				}
+			} else {
+				return "", fmt.Errorf("format: %%%s%c arg %v is not a number", spec, conv, a)
+			}
 		case 'f', 'F', 'e', 'E', 'g', 'G':
 			fv, ok := toFloat(a)
 			if !ok {
@@ -81,7 +114,7 @@ func pyFormat(format string, args []any) (string, error) {
 			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			b.WriteString(fmt.Sprintf("%"+safeFmtSpec(spec)+string(conv), fv))
+			fmt.Fprintf(&b, "%"+safeFmtSpec(spec)+string(conv), fv)
 		case 'c':
 			// %c takes flags/width only — no precision.
 			if !validFmtSpec(spec, false) {
@@ -107,7 +140,12 @@ func pyFormat(format string, args []any) (string, error) {
 			if !validFmtSpec(spec, true) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
-			sv := Stringify(a)
+			var sv string
+			if conv == 'r' {
+				sv = pyRepr(a)
+			} else {
+				sv = Stringify(a)
+			}
 			// %.Ns truncates the string form (python precision
 			// semantics on %s) — clamped like width so a huge
 			// precision can't force an absurd rune slice.
@@ -148,6 +186,46 @@ func pyFormat(format string, args []any) (string, error) {
 		return "", fmt.Errorf("format: not all arguments converted (%d given)", len(args))
 	}
 	return b.String(), nil
+}
+
+// pyRepr renders v in Python repr() style — strings are single-quoted
+// (or double-quoted if they contain ' and no ") with standard escapes.
+func pyRepr(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return Stringify(v)
+	}
+	quote := byte('\'')
+	if strings.IndexByte(s, '\'') >= 0 && strings.IndexByte(s, '"') < 0 {
+		quote = '"'
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte(quote)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case quote:
+			b.WriteByte('\\')
+			b.WriteByte(quote)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte(quote)
+	return b.String()
 }
 
 // specDigits returns spec[i:j] — the run of characters satisfying

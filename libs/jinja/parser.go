@@ -120,11 +120,7 @@ func parseTemplate(text string) ([]tnode, error) {
 			continue
 		}
 		stmt := strings.TrimSpace(body)
-		fields := strings.Fields(stmt)
-		kw := ""
-		if len(fields) > 0 {
-			kw = fields[0]
-		}
+		kw := leadingIdent(stmt)
 		switch kw {
 		case "set":
 			restStmt := strings.TrimSpace(strings.TrimPrefix(stmt, "set"))
@@ -384,4 +380,14 @@ func isIdentifier(s string) bool {
 		}
 	}
 	return true
+}
+
+// leadingIdent extracts the leading identifier token (e.g. "if" from
+// "if(x)") so parenthesized tags without whitespace parse cleanly.
+func leadingIdent(s string) string {
+	i := 0
+	for i < len(s) && isNameChar(s[i]) {
+		i++
+	}
+	return s[:i]
 }

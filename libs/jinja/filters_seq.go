@@ -15,11 +15,21 @@ import (
 // dedupe through a set is semantics-free — anything else (1 vs 1.0,
 // mixed shapes) stays on the deepEq scan.
 func filterUnique(v any) (any, error) {
+	return filterUniqueBudget(v, new(int))
+}
+
+func filterUniqueBudget(v any, ops *int) (any, error) {
+	if ops == nil {
+		ops = new(int)
+	}
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("unique: %w", err)
 	}
 	if allPlainStrings(items) {
+		if err := chargeSeqOps(ops, len(items), "unique"); err != nil {
+			return nil, err
+		}
 		seen := make(map[string]struct{}, min(len(items), maxSeqElems))
 		var out []any
 		for _, it := range items {
@@ -35,6 +45,9 @@ func filterUnique(v any) (any, error) {
 		return &List{out}, nil
 	}
 	if allPlainInts(items) {
+		if err := chargeSeqOps(ops, len(items), "unique"); err != nil {
+			return nil, err
+		}
 		seen := make(map[int64]struct{}, min(len(items), maxSeqElems))
 		var out []any
 		for _, it := range items {
@@ -49,7 +62,7 @@ func filterUnique(v any) (any, error) {
 		}
 		return &List{out}, nil
 	}
-	out, err := appendUniqueBudget(nil, items, maxSeqElems, "unique", new(int))
+	out, err := appendUniqueBudget(nil, items, maxSeqElems, "unique", ops)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +74,13 @@ func filterUnique(v any) (any, error) {
 // hash-set membership (equality, like deepEq's string arm); the
 // deepEq scan would be O(len(v)×len(excl)).
 func filterDifference(v any, args []any) (any, error) {
+	return filterDifferenceBudget(v, args, new(int))
+}
+
+func filterDifferenceBudget(v any, args []any, ops *int) (any, error) {
+	if ops == nil {
+		ops = new(int)
+	}
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("difference: %w", err)
@@ -73,6 +93,9 @@ func filterDifference(v any, args []any) (any, error) {
 		}
 	}
 	if allPlainStrings(items) && allPlainStrings(excl) {
+		if err := chargeSeqOps(ops, len(items)+len(excl), "difference"); err != nil {
+			return nil, err
+		}
 		drop := make(map[string]struct{}, len(excl))
 		for _, e := range excl {
 			drop[e.(string)] = struct{}{}
@@ -89,6 +112,9 @@ func filterDifference(v any, args []any) (any, error) {
 		return &List{out}, nil
 	}
 	if allPlainInts(items) && allPlainInts(excl) {
+		if err := chargeSeqOps(ops, len(items)+len(excl), "difference"); err != nil {
+			return nil, err
+		}
 		drop := make(map[int64]struct{}, len(excl))
 		for _, e := range excl {
 			drop[e.(int64)] = struct{}{}
@@ -104,10 +130,9 @@ func filterDifference(v any, args []any) (any, error) {
 		}
 		return &List{out}, nil
 	}
-	ops := 0
 	var out []any
 	for _, it := range items {
-		hit, err := containsDeepEqBudget(excl, it, &ops, "difference")
+		hit, err := containsDeepEqBudget(excl, it, ops, "difference")
 		if err != nil {
 			return nil, err
 		}
@@ -126,6 +151,13 @@ func filterDifference(v any, args []any) (any, error) {
 // keeping the first occurrence of each value. Every operand
 // all-plain-string → one shared hash set across the sweep.
 func filterUnion(v any, args []any) (any, error) {
+	return filterUnionBudget(v, args, new(int))
+}
+
+func filterUnionBudget(v any, args []any, ops *int) (any, error) {
+	if ops == nil {
+		ops = new(int)
+	}
 	seed, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("union: %w", err)
@@ -133,11 +165,13 @@ func filterUnion(v any, args []any) (any, error) {
 	rest := make([][]any, len(args))
 	allStrings := allPlainStrings(seed)
 	allInts := allPlainInts(seed)
+	totalLen := len(seed)
 	for i, a := range args {
 		rest[i], err = toIterBounded(a, maxSeqElems)
 		if err != nil {
 			return nil, fmt.Errorf("union: %w", err)
 		}
+		totalLen += len(rest[i])
 		if allStrings && !allPlainStrings(rest[i]) {
 			allStrings = false
 		}
@@ -146,6 +180,9 @@ func filterUnion(v any, args []any) (any, error) {
 		}
 	}
 	if allInts {
+		if err := chargeSeqOps(ops, totalLen, "union"); err != nil {
+			return nil, err
+		}
 		seen := make(map[int64]struct{}, min(len(seed), maxSeqElems))
 		var out []any
 		add := func(items []any) error {
@@ -172,6 +209,9 @@ func filterUnion(v any, args []any) (any, error) {
 		return &List{out}, nil
 	}
 	if allStrings {
+		if err := chargeSeqOps(ops, totalLen, "union"); err != nil {
+			return nil, err
+		}
 		seen := make(map[string]struct{}, min(len(seed), maxSeqElems))
 		var out []any
 		add := func(items []any) error {
@@ -197,13 +237,12 @@ func filterUnion(v any, args []any) (any, error) {
 		}
 		return &List{out}, nil
 	}
-	ops := 0
-	out, err := appendUniqueBudget(nil, seed, maxSeqElems, "union", &ops)
+	out, err := appendUniqueBudget(nil, seed, maxSeqElems, "union", ops)
 	if err != nil {
 		return nil, err
 	}
 	for _, items := range rest {
-		out, err = appendUniqueBudget(out, items, maxSeqElems, "union", &ops)
+		out, err = appendUniqueBudget(out, items, maxSeqElems, "union", ops)
 		if err != nil {
 			return nil, err
 		}
@@ -262,6 +301,19 @@ func appendUniqueBudget(out, items []any, limit int, filter string, ops *int) ([
 		}
 	}
 	return out, nil
+}
+
+func chargeSeqOps(ops *int, n int, filter string) error {
+	if ops == nil || n <= 0 {
+		return nil
+	}
+	const maxRenderSeqElems = 10_000_000
+	if *ops >= maxRenderSeqElems || n > maxRenderSeqElems-*ops {
+		*ops = maxRenderSeqElems + 1
+		return fmt.Errorf("%s: sequence element budget exceeded (%d)", filter, maxRenderSeqElems)
+	}
+	*ops += n
+	return nil
 }
 
 // containsDeepEqBudget reports whether v deep-equals any element of list,
@@ -350,13 +402,15 @@ func filterItems2Dict(v any, args []any, kw map[string]any) (any, error) {
 	return m, nil
 }
 
-// filterFlatten recursively expands nested lists into one flat list.
-func filterFlatten(v any) (any, error) {
+// filterFlattenBudget recursively expands nested lists into one flat list.
+func filterFlattenBudget(v any, steps *int) (any, error) {
+	if steps == nil {
+		steps = new(int)
+	}
 	var out []any
-	steps := 0
 	var rec func(x any, depth int) error
 	rec = func(x any, depth int) error {
-		if stepBudgetExhausted(&steps) {
+		if stepBudgetExhausted(steps) {
 			return fmt.Errorf("flatten: walk exceeds %d steps (branching cycle or DAG?)", walkMaxSteps)
 		}
 		// Only real lists nest. ToIter char-splits strings and

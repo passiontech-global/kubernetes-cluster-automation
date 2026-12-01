@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 // isBindMountRenameErr is always false off unix — the EBUSY/EXDEV
@@ -29,24 +30,32 @@ type fileIdentity struct {
 func statFileIdentity(string) (fileIdentity, bool) { return fileIdentity{}, false }
 
 func openDirectWrite(path string) (*os.File, bool, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+
 	const attempts = 3
 	for range attempts {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			if rerr := os.Remove(path); rerr != nil {
+		if fi, err := root.Lstat(base); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if rerr := root.Remove(base); rerr != nil {
 				return nil, false, rerr
 			}
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := root.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		if err == nil {
 			return f, true, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, false, err
 		}
-		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if fi, lerr := root.Lstat(base); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		f, err = os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
+		f, err = root.OpenFile(base, os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err == nil {
 			return f, false, nil
 		}

@@ -45,7 +45,11 @@ func runTest(name string, v any, args []any) (bool, error) {
 				"pattern", Stringify(args[0]), "error", err)
 			return false, nil
 		}
-		return re.MatchString(Stringify(v)), nil
+		s := Stringify(v)
+		if len(s) > maxStringBytes {
+			return false, fmt.Errorf("search: input exceeds %d bytes", maxStringBytes)
+		}
+		return re.MatchString(s), nil
 	case "equalto", "eq":
 		if len(args) == 0 {
 			return false, nil

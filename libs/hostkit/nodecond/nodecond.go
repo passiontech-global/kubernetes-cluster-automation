@@ -200,8 +200,8 @@ const (
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
 // and re-stamps LastHeartbeatTime on each cycle while alive: all 76
-// latch-backed conditions plus ReadonlyFilesystem (the NPD mount
-// monitor rides the same heartbeat patch). InodePressure is in since
+// latch-backed conditions plus ReadonlyFilesystem (77 total; the NPD
+// mount monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 // kubelet itself never emits a condition of this type, so a frozen
 // heartbeat on it can only be a dead reporter's zombie. Deliberately

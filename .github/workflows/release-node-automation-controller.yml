@@ -28,7 +28,8 @@ on:
       # graph changes fire releases too.
       - "libs/hostkit/go.mod"
       - "libs/hostkit/go.sum"
-      - ".moon/**"
+      - ".moon/workspace.yml"
+      - ".moon/tasks/*.yml"
       - "mise.toml"
       - ".github/workflows/release-app.yml"
       - ".github/workflows/release-node-automation-controller.yml"

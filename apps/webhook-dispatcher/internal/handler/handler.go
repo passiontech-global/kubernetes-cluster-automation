@@ -21,6 +21,7 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -71,8 +72,11 @@ const (
 	// unauthenticated flood of valid-format bogus signatures cannot
 	// bypass reqSem and OOM the process, while keeping reqSem isolated
 	// for verified deliveries.
-	maxPreAuthRequests = 256
-	maxPreAuthBytes    = 32 << 20 // 32 MiB
+	maxPreAuthRequests   = 256
+	maxPreAuthBytes      = 32 << 20 // 32 MiB
+	maxPreAuthPerIP      = 32
+	maxTrackedPreAuthIPs = 4096
+	preAuthReadDeadline  = 5 * time.Second
 )
 
 var errPreAuthBudget = errors.New("pre-auth body byte budget exceeded")
@@ -225,10 +229,14 @@ type Handler struct {
 	// reqSem bounds concurrent admitted requests (maxInflightRequests).
 	reqSem chan struct{}
 	// preAuthSem and preAuthBytes bound concurrent pre-auth buffered
-	// reads on handled events before reqSem admission.
+	// reads on handled events before reqSem admission; preAuthByIP
+	// caps concurrent unauthenticated reads per client IP.
 	preAuthSem      chan struct{}
 	preAuthBytes    atomic.Int64
 	preAuthMaxBytes int64
+	preAuthIPMu     sync.Mutex
+	preAuthByIP     map[string]int
+	preAuthDeadline time.Duration
 	// drainMu guards draining + the request-scope wg.Add: Wait sets
 	// draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
@@ -253,7 +261,60 @@ func New(secret string, b Backend) *Handler {
 		reqSem:          make(chan struct{}, maxInflightRequests),
 		preAuthSem:      make(chan struct{}, maxPreAuthRequests),
 		preAuthMaxBytes: maxPreAuthBytes,
+		preAuthByIP:     make(map[string]int),
+		preAuthDeadline: preAuthReadDeadline,
 	}
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (h *Handler) acquirePreAuth(w http.ResponseWriter, r *http.Request,
+	delivery, eventMetric string) (func(), bool) {
+	select {
+	case h.preAuthSem <- struct{}{}:
+	default:
+		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthSem)
+		return nil, false
+	}
+	ip := clientIP(r)
+	h.preAuthIPMu.Lock()
+	if h.preAuthByIP == nil {
+		h.preAuthByIP = make(map[string]int)
+	}
+	cur := h.preAuthByIP[ip]
+	if cur >= maxPreAuthPerIP || (cur == 0 && len(h.preAuthByIP) >= maxTrackedPreAuthIPs) {
+		h.preAuthIPMu.Unlock()
+		<-h.preAuthSem
+		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthIP)
+		return nil, false
+	}
+	h.preAuthByIP[ip] = cur + 1
+	h.preAuthIPMu.Unlock()
+
+	if h.preAuthDeadline > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.preAuthDeadline))
+	}
+
+	var released atomic.Bool
+	return func() {
+		if !released.CompareAndSwap(false, true) {
+			return
+		}
+		h.preAuthIPMu.Lock()
+		if n := h.preAuthByIP[ip]; n <= 1 {
+			delete(h.preAuthByIP, ip)
+		} else {
+			h.preAuthByIP[ip] = n - 1
+		}
+		h.preAuthIPMu.Unlock()
+		<-h.preAuthSem
+	}, true
 }
 
 func (h *Handler) tryReservePreAuthBytes(n int64) bool {
@@ -285,6 +346,7 @@ const (
 	refusalReqSem       = "req_sem"
 	refusalPreAuthSem   = "preauth_sem"
 	refusalPreAuthBytes = "preauth_bytes"
+	refusalPreAuthIP    = "preauth_ip"
 )
 
 // refuseAdmission answers 503 for drain, reqSem, or pre-auth saturation.
@@ -372,13 +434,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Reject declared-oversized payloads immediately after signature
 	// format validation (preserving 401 for unsigned probes) and before
-	// touching bodyPool, reqSem, or reading r.Body. Wrap r.Body with
-	// MaxBytesReader and mark Connection: close so net/http does not
-	// drain an oversized body on keep-alive.
+	// touching bodyPool, reqSem, or reading r.Body. Mark Connection:
+	// close so net/http does not drain an oversized body on keep-alive.
 	if r.ContentLength > maxBodyBytes {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		w.Header().Set("Connection", "close")
-		h.failBodyRead(w, r, delivery, event, eventMetric,
+		h.failBodyRead(w, r, delivery, eventMetric,
 			&http.MaxBytesError{Limit: maxBodyBytes})
 		return
 	}
@@ -454,21 +514,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // tracking, and acknowledges 202.
 func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 	delivery, event, eventMetric, sig string) {
-	// Gate unauthenticated streaming HMAC reads behind preAuthSem so an
-	// unhandled-event flood cannot bypass pre-auth concurrency limits.
-	select {
-	case h.preAuthSem <- struct{}{}:
-	default:
-		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthSem)
+	// Gate unauthenticated streaming HMAC reads behind preAuthSem +
+	// per-IP limit so an unhandled-event flood cannot bypass pre-auth
+	// concurrency limits.
+	releasePreAuth, ok := h.acquirePreAuth(w, r, delivery, eventMetric)
+	if !ok {
 		return
-	}
-	preAuthHeld := true
-	releasePreAuth := func() {
-		if !preAuthHeld {
-			return
-		}
-		preAuthHeld = false
-		<-h.preAuthSem
 	}
 	defer releasePreAuth()
 
@@ -483,7 +534,7 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 		http.MaxBytesReader(w, r.Body, maxBodyBytes), sig)
 	releasePreAuth()
 	if err != nil {
-		h.failBodyRead(w, r, delivery, event, eventMetric, err)
+		h.failBodyRead(w, r, delivery, eventMetric, err)
 		return
 	}
 	if !matched {
@@ -509,13 +560,12 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	delivery, event, eventMetric, sig string) (payload, bool) {
 	// The four handled events DO parse the payload — bound pre-auth
-	// concurrency and aggregate buffered bytes before borrowing from
-	// bodyPool and streaming through SignatureTee so an unauthenticated
-	// flood cannot OOM the process, while keeping reqSem isolated.
-	select {
-	case h.preAuthSem <- struct{}{}:
-	default:
-		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthSem)
+	// concurrency, per-IP concurrency, and aggregate buffered bytes
+	// before borrowing from bodyPool and streaming through SignatureTee
+	// so an unauthenticated flood cannot OOM the process, while keeping
+	// reqSem isolated.
+	releasePreAuthSlot, ok := h.acquirePreAuth(w, r, delivery, eventMetric)
+	if !ok {
 		return payload{}, false
 	}
 
@@ -540,7 +590,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 
 	initCap := int64(cap(cw.buf))
 	if !h.tryReservePreAuthBytes(initCap) {
-		<-h.preAuthSem
+		releasePreAuthSlot()
 		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthBytes)
 		return payload{}, false
 	}
@@ -556,7 +606,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 			h.preAuthBytes.Add(-cw.reserved)
 			cw.reserved = 0
 		}
-		<-h.preAuthSem
+		releasePreAuthSlot()
 	}
 	defer releasePreAuth()
 
@@ -567,7 +617,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 			h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthBytes)
 			return payload{}, false
 		}
-		h.failBodyRead(w, r, delivery, event, eventMetric, err)
+		h.failBodyRead(w, r, delivery, eventMetric, err)
 		return payload{}, false
 	}
 	if !matched {

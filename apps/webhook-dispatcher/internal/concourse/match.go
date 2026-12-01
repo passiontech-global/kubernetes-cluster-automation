@@ -369,22 +369,26 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 	nextUpdated := make([]int64, len(pipelines))
 	toFetch := make([]int, 0, len(pipelines))
 	for i, p := range pipelines {
-		varsQuery[i] = instanceVarsQuery(p.InstanceVars)
-		k := pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
-		keys[i] = k
 		// When not forced and the ATC reports a positive last_updated
 		// matching our cached snapshot for this (name, instance_vars)
 		// that strictly predates the previous fetch's 1-second
 		// granularity window, reuse its parsed resources without
-		// re-GETting /config. Updates within prevFetchedAt.Unix()-1
-		// (same-second updates or boundary skew) always re-fetch.
+		// re-GETting /config. Only compute instanceVarsQuery here when
+		// the cache-hit predicate can actually match; misses defer it
+		// to the parallel fetch worker pool.
 		if !forced && p.LastUpdated > 0 && !prevFetchedAt.IsZero() &&
-			p.LastUpdated < prevFetchedAt.Unix()-1 {
+			p.LastUpdated < prevFetchedAt.Unix()-1 && len(prevUpdated) > 0 {
+			vq := instanceVarsQuery(p.InstanceVars)
+			k := pipelineKey{name: p.Name, varsQuery: vq}
 			if prevTS, ok := prevUpdated[k]; ok && prevTS == p.LastUpdated {
+				varsQuery[i] = vq
+				keys[i] = k
 				results[i] = getPrevByPipeline()[k]
 				nextUpdated[i] = p.LastUpdated
 				continue
 			}
+			varsQuery[i] = vq
+			keys[i] = k
 		}
 		toFetch = append(toFetch, i)
 	}
@@ -409,12 +413,16 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 	// order and dedup are unchanged.
 	if len(toFetch) > 0 {
 		workers := min(fetchIndexWorkers, len(toFetch))
-		jobs := make(chan int)
+		jobs := make(chan int, workers)
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Go(func() {
 				for i := range jobs {
 					p := pipelines[i]
+					if keys[i].name == "" {
+						varsQuery[i] = instanceVarsQuery(p.InstanceVars)
+						keys[i] = pipelineKey{name: p.Name, varsQuery: varsQuery[i]}
+					}
 					res, err := c.fetchPipelineConfig(ctx, p.Name, varsQuery[i])
 					if err != nil {
 						var se *statusError

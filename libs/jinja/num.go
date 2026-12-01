@@ -11,7 +11,6 @@ package jinja
 import (
 	"fmt"
 	"math"
-	"math/big"
 	"math/bits"
 )
 
@@ -260,17 +259,55 @@ func exactFloorDivMod(op string, lneg bool, lm uint64,
 }
 
 // magFloatCmp orders an exact integer magnitude (neg, mag) against
-// a FINITE float64 without float64 rounding — big.Rat holds the
-// float's exact binary value (every float64 is k×2^e), so
-// uint64(2^64-1) correctly compares below 2^64.0 where float64
-// math collapsed both onto the same value and broke == transitivity
-// across the int/float boundary.
+// a FINITE float64 without float64 rounding or big.Rat allocation.
 func magFloatCmp(neg bool, mag uint64, f float64) int {
-	r := new(big.Rat).SetUint64(mag)
-	if neg {
-		r.Neg(r)
+	if mag == 0 {
+		if f == 0 {
+			return 0
+		}
+		if f > 0 {
+			return -1
+		}
+		return 1
 	}
-	return r.Cmp(new(big.Rat).SetFloat64(f))
+	if neg && f >= 0 {
+		return -1
+	}
+	if !neg && f <= 0 {
+		return 1
+	}
+	const (
+		two53 = 9007199254740992.0     // 2^53: exact in float64
+		two64 = 18446744073709551616.0 // 2^64: exact in float64
+	)
+	af := math.Abs(f)
+	var magCmp int
+	switch {
+	case af >= two64:
+		magCmp = -1
+	case af >= two53:
+		// Every float64 in [2^53, 2^64) is an exact integer.
+		um := uint64(af)
+		if mag < um {
+			magCmp = -1
+		} else if mag > um {
+			magCmp = 1
+		}
+	case mag > 1<<53:
+		magCmp = 1
+	default:
+		// Both mag <= 2^53 and af < 2^53 are exact in float64.
+		fm := float64(mag)
+		if fm < af {
+			magCmp = -1
+		} else if fm > af {
+			magCmp = 1
+		}
+	}
+	if neg {
+		return -magCmp
+	}
+	return magCmp
 }
 
 // finiteFloat reports whether v is a float64/float32 that is neither

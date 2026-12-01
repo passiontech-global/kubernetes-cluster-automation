@@ -19,6 +19,9 @@ import (
 // failures (sweeping the staging file) without a real filesystem
 // fault. Same seam hostutil exposes, so its delegation can keep its
 // existing stubs pointed here.
+//
+// Deprecated: mutate via SetRenameFile, which guards swaps with
+// renameSeamMu and keeps parallel callers race-free.
 var RenameFile = os.Rename
 
 // Opts tunes WriteFile — the shared staging→fsync→rename core. The
