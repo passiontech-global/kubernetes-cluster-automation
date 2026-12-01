@@ -510,3 +510,138 @@ func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
 		}
 	})
 }
+
+func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
+	ctx := t.Context()
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+
+	makeFabricNode := func(name string, rdmaCap bool, condType string, status corev1.ConditionStatus, hb time.Time) *corev1.Node {
+		n := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-node-" + name)},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				},
+			},
+		}
+		if rdmaCap {
+			n.Status.Capacity = corev1.ResourceList{"rdma/hca": resource.MustParse("1")}
+			n.Status.Allocatable = corev1.ResourceList{"rdma/hca": resource.MustParse("1")}
+		} else {
+			n.Status.Capacity = corev1.ResourceList{gpuResourceNvidia: resource.MustParse("8")}
+			n.Status.Allocatable = corev1.ResourceList{gpuResourceNvidia: resource.MustParse("8")}
+		}
+		if condType != "" {
+			n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
+				Type:               corev1.NodeConditionType(condType),
+				Status:             status,
+				Reason:             "FabricDegraded",
+				Message:            "fabric link/switch degraded",
+				LastHeartbeatTime:  metav1.NewTime(hb),
+				LastTransitionTime: metav1.NewTime(hb),
+			})
+		}
+		return n
+	}
+
+	t.Run("RDMAFabricDegraded and GPUFabricDegraded taint PreferNoSchedule and auto-untaint on recovery", func(t *testing.T) {
+		rdmaNode := makeFabricNode("rdma-n1", true, nodecond.RDMAFabricDegraded, corev1.ConditionTrue, base)
+		gpuFabNode := makeFabricNode("gpu-fab-n1", false, nodecond.GPUFabricDegraded, corev1.ConditionTrue, base)
+		healthyRDMA := makeFabricNode("rdma-healthy", true, nodecond.RDMAFabricDegraded, corev1.ConditionFalse, base)
+
+		cs := fake.NewSimpleClientset(rdmaNode, gpuFabNode, healthyRDMA)
+		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p.Cfg.HTTPContent.URL = ""
+		probetest.FreezeNow(p.Deps, base)
+
+		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		if res.Pass || res.Infra != nil {
+			t.Fatalf("expected check failure when RDMAFabricDegraded and GPUFabricDegraded are True, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+			"node": "rdma-n1", "reason": gpuStragglerReasonRDMAFabricDegraded,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected straggler gauge=1 for rdma-n1, got %v", m)
+		}
+		if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+			"node": "gpu-fab-n1", "reason": gpuStragglerReasonGPUFabricDegraded,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected straggler gauge=1 for gpu-fab-n1, got %v", m)
+		}
+
+		for _, name := range []string{"rdma-n1", "gpu-fab-n1"} {
+			n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
+				t.Fatalf("expected PreferNoSchedule taint on %s", name)
+			}
+		}
+		nHealthy, err := cs.CoreV1().Nodes().Get(ctx, "rdma-healthy", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kube.HasTaint(nHealthy.Spec.Taints, gpuStragglerTaintKey) {
+			t.Fatal("healthy RDMA node must not be tainted")
+		}
+
+		// Recover both nodes (False / absent) and verify auto-untaint.
+		n1, _ := cs.CoreV1().Nodes().Get(ctx, "rdma-n1", metav1.GetOptions{})
+		n1.Status.Conditions = []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			{Type: corev1.NodeConditionType(nodecond.RDMAFabricDegraded), Status: corev1.ConditionFalse, LastHeartbeatTime: metav1.NewTime(base.Add(2 * time.Minute))},
+		}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n1, metav1.UpdateOptions{})
+
+		n2, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-fab-n1", metav1.GetOptions{})
+		n2.Status.Conditions = []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+		}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n2, metav1.UpdateOptions{})
+
+		probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
+		res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		if !res.Pass {
+			t.Fatalf("expected clean pass after recovery, got %+v", res)
+		}
+		for _, name := range []string{"rdma-n1", "gpu-fab-n1"} {
+			n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
+				t.Fatalf("expected taint removed after recovery on %s", name)
+			}
+		}
+	})
+
+	t.Run("dry-run and maintenance block RDMAFabricDegraded taint", func(t *testing.T) {
+		rdmaNode := makeFabricNode("rdma-dry", true, nodecond.RDMAFabricDegraded, corev1.ConditionTrue, base)
+		cs := fake.NewSimpleClientset(rdmaNode)
+		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p.Cfg.HTTPContent.URL = ""
+		probetest.FreezeNow(p.Deps, base)
+
+		heal.ConfigureDryRun(true, nil)
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		heal.ConfigureDryRun(false, nil)
+		n, _ := cs.CoreV1().Nodes().Get(ctx, "rdma-dry", metav1.GetOptions{})
+		if kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
+			t.Fatal("dry-run must not taint node")
+		}
+
+		// Cordoned node triggers cluster maintenance mutex -> blocks taint.
+		maintNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "worker-maint"},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		_, _ = cs.CoreV1().Nodes().Create(ctx, maintNode, metav1.CreateOptions{})
+		p.Deps.InvalidateNodes(ctx)
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		n, _ = cs.CoreV1().Nodes().Get(ctx, "rdma-dry", metav1.GetOptions{})
+		if kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
+			t.Fatal("maintenance window must block taint")
+		}
+	})
+}

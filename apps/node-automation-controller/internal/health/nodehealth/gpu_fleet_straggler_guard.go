@@ -33,6 +33,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -76,9 +77,11 @@ const (
 	// SW_POWER_CAP (0x4) | HW_SLOWDOWN (0x8) | SW_THERMAL (0x20) | HW_THERMAL (0x40) | HW_POWER_BRAKE (0x80).
 	gpuStragglerThrottleMask uint64 = 0x4 | 0x8 | 0x20 | 0x40 | 0x80
 
-	gpuStragglerReasonPCIeDegraded    = "pcie_degraded"
-	gpuStragglerReasonClockThrottle   = "clock_throttle"
-	gpuStragglerReasonRowRemapFailure = "row_remap_failure"
+	gpuStragglerReasonPCIeDegraded       = "pcie_degraded"
+	gpuStragglerReasonRDMAFabricDegraded = "rdma_fabric_degraded"
+	gpuStragglerReasonGPUFabricDegraded  = "gpu_fabric_degraded"
+	gpuStragglerReasonClockThrottle      = "clock_throttle"
+	gpuStragglerReasonRowRemapFailure    = "row_remap_failure"
 
 	gpuStragglerEventNode   = "GPUStragglerDetected"
 	gpuStragglerEventZombie = "GPUZombieWorkloadDetected"
@@ -245,18 +248,31 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 		stragglerReasons[node][reason] = detail
 	}
 
-	// 1) NodeCondition GPUPCIeDegraded=True (fresh heartbeat).
+	// 1) NodeConditions GPUPCIeDegraded / RDMAFabricDegraded / GPUFabricDegraded = True (fresh heartbeat).
+	condSpecs := []struct {
+		condType string
+		reason   string
+	}{
+		{nodecond.GPUPCIeDegraded, gpuStragglerReasonPCIeDegraded},
+		{nodecond.RDMAFabricDegraded, gpuStragglerReasonRDMAFabricDegraded},
+		{nodecond.GPUFabricDegraded, gpuStragglerReasonGPUFabricDegraded},
+	}
 	for i := range nodes {
 		n := &nodes[i]
-		cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.GPUPCIeDegraded))
-		if cond == nil || cond.Status != corev1.ConditionTrue {
+		if !gpuStragglerIsGPUNode(n) {
 			continue
 		}
-		if !kube.CondHeartbeatLive(cond, gpuStragglerCondHeartbeatMaxAge, now) {
-			continue
+		for _, spec := range condSpecs {
+			cond := kube.NodeCondition(n, corev1.NodeConditionType(spec.condType))
+			if cond == nil || cond.Status != corev1.ConditionTrue {
+				continue
+			}
+			if !kube.CondHeartbeatLive(cond, gpuStragglerCondHeartbeatMaxAge, now) {
+				continue
+			}
+			detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, spec.condType, cmp.Or(cond.Reason, cond.Message, "degraded"))
+			addStraggler(n.Name, spec.reason, detail)
 		}
-		detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, nodecond.GPUPCIeDegraded, cmp.Or(cond.Reason, cond.Message, "degraded"))
-		addStraggler(n.Name, gpuStragglerReasonPCIeDegraded, detail)
 	}
 
 	// 2) DCGM PromQL straggler signals.
@@ -361,17 +377,27 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 }
 
 func gpuStragglerIsGPUNode(n *corev1.Node) bool {
-	if q, ok := n.Status.Capacity[gpuResourceNvidia]; ok && q.Value() > 0 {
+	hasFabricRes := func(rl corev1.ResourceList) bool {
+		for _, k := range []corev1.ResourceName{gpuResourceNvidia, gpuResourceAMD} {
+			if q, ok := rl[k]; ok && q.Value() > 0 {
+				return true
+			}
+		}
+		for k, q := range rl {
+			ks := string(k)
+			if (strings.HasPrefix(ks, "rdma/") || strings.HasPrefix(ks, "mellanox.com/")) && q.Value() > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if hasFabricRes(n.Status.Capacity) || hasFabricRes(n.Status.Allocatable) {
 		return true
 	}
-	if q, ok := n.Status.Allocatable[gpuResourceNvidia]; ok && q.Value() > 0 {
-		return true
-	}
-	if q, ok := n.Status.Capacity[gpuResourceAMD]; ok && q.Value() > 0 {
-		return true
-	}
-	if cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.GPUPCIeDegraded)); cond != nil {
-		return true
+	for _, ct := range []string{nodecond.GPUPCIeDegraded, nodecond.RDMAFabricDegraded, nodecond.GPUFabricDegraded} {
+		if kube.NodeCondition(n, corev1.NodeConditionType(ct)) != nil {
+			return true
+		}
 	}
 	return false
 }

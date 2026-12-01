@@ -85,7 +85,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 124-check roster in sweep order, which is what
+// the full 130-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -229,6 +229,13 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: nethealth.CheckNameMultiClusterMeshTrustGuard, New: nethealth.NewMultiClusterMeshTrustGuardCheck},
 		{Name: gitops.CheckNameCrossplaneResilienceGuard, New: gitops.NewCrossplaneResilienceGuardCheck},
 		{Name: nodehealth.CheckNameGPUFleetStragglerGuard, New: nodehealth.NewGPUFleetStragglerGuardCheck},
+		// Wave 12 standalone checks — appended at end of healthRows.
+		{Name: apiserver.CheckNameSSAFieldManagerWarGuard, New: apiserver.NewSSAFieldManagerWarGuardCheck},
+		{Name: security.CheckNameSATokenCertLifecycleGuard, New: security.NewSATokenCertLifecycleGuardCheck},
+		{Name: nodehealth.CheckNameAITrainingGangGuard, New: nodehealth.NewAITrainingGangGuardCheck},
+		{Name: nethealth.CheckNameIstioAmbientEnvoyGuard, New: nethealth.NewIstioAmbientEnvoyGuardCheck},
+		{Name: pvc.CheckNameVolSyncDRRPOGuard, New: pvc.NewVolSyncDRRPOGuardCheck},
+		{Name: nodehealth.CheckNameSpotTerminationCoordGuard, New: nodehealth.NewSpotTerminationCoordGuardCheck},
 	}
 }
 
@@ -406,8 +413,11 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// reach AllPods on empty fakes (+1 each), gpu-fleet-straggler-guard
 	// skips/returns cleanly on empty nodes (+0), and post-B4 apf-quarantine-breaker
 	// & etcd-cluster-health-guard report Infra on failed PromQuery (+2) -> 62 total.
-	if got := errCount() - before; got != 62 {
-		t.Fatalf("run errors delta = %v, want 62", got)
+	// Wave 12: extended pvc-resize-stall-guard (+1) and Wave 12 checks
+	// (ssa-field-manager-war-guard, istio-ambient-envoy-guard,
+	// spot-termination-coord-guard) (+3) report Infra on failed list -> 66 total.
+	if got := errCount() - before; got != 66 {
+		t.Fatalf("run errors delta = %v, want 66", got)
 	}
 }
 

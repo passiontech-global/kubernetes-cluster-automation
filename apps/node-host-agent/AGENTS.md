@@ -41,13 +41,14 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   `KnownLatchName`/`SharedOwners` lookups, and `CondDefs` — the
   latch→NodeCondition surface registry (type name, OK/problem
   reason+message, alt latches) that nodereporter projects into its
-  rendered-condition order. The NodeCondition surface is 82 name
-  constants in `libs/hostkit/nodecond` (76 in the latch-backed
+  rendered-condition order. The NodeCondition surface is 87 name
+  constants in `libs/hostkit/nodecond` (81 in the latch-backed
   declaration block + 5 monitor/kubelet-owned + the nodes/status
-  `CondLocalRemediation`), of which 76 are latch-backed — 75
+  `CondLocalRemediation`), of which 81 are latch-backed — 80
   `CondDefs` rows plus the `WatchdogStale` probe entry in
-  `nodereporter`'s 76-entry `conditionOrder`;
-  `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 76.
+  `nodereporter`'s 81-entry `conditionOrder`;
+  `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 81
+  (plus `ReadonlyFilesystem`, 82 in `HeartbeatSweptNames`).
   Stdlib-only; both the platform leaf (`hoststate` imports it for
   shared-owner validation) and every producing subsystem import it.
 - `internal/platform/*` — leaf libraries: cycle (period loop +

@@ -208,6 +208,13 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"multicluster-mesh-trust-guard", "health"},
 	{"crossplane-resilience-guard", "health"},
 	{"gpu-fleet-straggler-guard", "health"},
+	// Wave 12 standalone checks — appended at end.
+	{"ssa-field-manager-war-guard", "health"},
+	{"sa-token-cert-lifecycle-guard", "health"},
+	{"ai-training-gang-guard", "health"},
+	{"istio-ambient-envoy-guard", "health"},
+	{"volsync-dr-rpo-guard", "health"},
+	{"spot-termination-coord-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -528,6 +535,17 @@ var goldenMetricFamilies = []string{
 	"node_automation_crossplane_provider_degraded",
 	"node_automation_gpu_straggler_node",
 	"node_automation_gpu_zombie_workload",
+	// Wave 12 standalone + extension check metrics.
+	"node_automation_ghost_ephemeral_storage_risk",
+	"node_automation_pvc_volume_attributes_modify_stuck",
+	"node_automation_capi_paused_forgotten",
+	"node_automation_cloud_network_quota_exhausted",
+	"node_automation_ssa_field_manager_war",
+	"node_automation_sa_token_cert_issue",
+	"node_automation_ai_training_gang_stall",
+	"node_automation_istio_envoy_issue",
+	"node_automation_volsync_dr_issue",
+	"node_automation_spot_termination_active",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

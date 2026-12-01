@@ -20,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func makeGhostEphemeralPod(ns, name, nodeName, ephLimit string, withEmptyDir bool, owner *metav1.OwnerReference, annos, labels map[string]string) *corev1.Pod {
@@ -67,7 +68,7 @@ func makeEphemeralBloatNode(name string, condTrue bool, heartbeat time.Time) *co
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Status: corev1.NodeStatus{
 			Conditions: []corev1.NodeCondition{{
-				Type:              corev1.NodeConditionType(condContainerEphemeralBloat),
+				Type:              corev1.NodeConditionType(nodecond.ContainerEphemeralBloat),
 				Status:            status,
 				LastHeartbeatTime: metav1.NewTime(heartbeat),
 			}},

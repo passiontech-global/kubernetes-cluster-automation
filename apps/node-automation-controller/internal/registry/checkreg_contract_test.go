@@ -210,6 +210,13 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"multicluster-mesh-trust-guard",
 		"crossplane-resilience-guard",
 		"gpu-fleet-straggler-guard",
+		// Wave 12 standalone checks — appended at end of healthRows.
+		"ssa-field-manager-war-guard",
+		"sa-token-cert-lifecycle-guard",
+		"ai-training-gang-guard",
+		"istio-ambient-envoy-guard",
+		"volsync-dr-rpo-guard",
+		"spot-termination-coord-guard",
 	}
 	var got []string
 	for _, m := range Modules {

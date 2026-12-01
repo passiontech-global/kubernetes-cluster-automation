@@ -34,6 +34,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -43,7 +44,6 @@ const (
 	ghostEphemeralCondHeartbeatMax = 10 * time.Minute
 	ghostEphemeralEventReason      = "GhostEphemeralStorageLimit"
 	ghostEphemeralEvictAnno        = "passiontech.dev/ephemeral-bloat-evict"
-	condContainerEphemeralBloat    = "ContainerEphemeralBloat"
 	priorityClassSystemClusterCrit = "system-cluster-critical"
 	priorityClassSystemNodeCrit    = "system-node-critical"
 )
@@ -188,7 +188,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 	bloatedNodes := make(map[string]bool)
 	for i := range nodes {
 		n := &nodes[i]
-		cond := kube.NodeCondition(n, corev1.NodeConditionType(condContainerEphemeralBloat))
+		cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.ContainerEphemeralBloat))
 		if cond != nil && cond.Status == corev1.ConditionTrue &&
 			kube.CondHeartbeatLive(cond, ghostEphemeralCondHeartbeatMax, now) {
 			bloatedNodes[n.Name] = true
