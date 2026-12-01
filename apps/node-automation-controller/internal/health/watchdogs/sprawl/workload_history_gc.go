@@ -33,6 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -78,6 +79,7 @@ type historyGCTarget struct {
 	name      string
 	uid       types.UID
 	createdAt time.Time
+	obj       metav1.Object
 }
 
 type depLookup struct {
@@ -175,20 +177,27 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 				log.Info("DELETE: extended sprawl GC",
 					"kind", t.kind, "object", t.ns+"/"+t.name, "uid", t.uid)
 			},
-			Delete: func(ctx context.Context, t historyGCTarget) error {
+			Delete: func(dctx context.Context, t historyGCTarget) error {
+				dctx = heal.WithModuleIfUnset(dctx, CheckNameAPIObjectSprawlReportGC)
 				opts := kube.UIDDeleteOptions(t.uid, "")
-				var derr error
-				switch t.kind {
-				case sprawlKindReplicaSetZero:
-					derr = p.CS.AppsV1().ReplicaSets(t.ns).Delete(ctx, t.name, opts)
-				case sprawlKindControllerRevOrphan:
-					derr = p.CS.AppsV1().ControllerRevisions(t.ns).Delete(ctx, t.name, opts)
-				case sprawlKindSATokenOrphan:
-					derr = p.CS.CoreV1().Secrets(t.ns).Delete(ctx, t.name, opts)
-				default:
-					return fmt.Errorf("unknown sprawl history target kind %q", t.kind)
-				}
-				if derr == nil {
+				executed, derr := heal.DeleteObject(dctx, heal.MutationOpts{
+					CS:     p.CS,
+					Obj:    t.obj,
+					Action: "gc-" + t.kind,
+					Now:    now,
+				}, func(octx context.Context) error {
+					switch t.kind {
+					case sprawlKindReplicaSetZero:
+						return p.CS.AppsV1().ReplicaSets(t.ns).Delete(octx, t.name, opts)
+					case sprawlKindControllerRevOrphan:
+						return p.CS.AppsV1().ControllerRevisions(t.ns).Delete(octx, t.name, opts)
+					case sprawlKindSATokenOrphan:
+						return p.CS.CoreV1().Secrets(t.ns).Delete(octx, t.name, opts)
+					default:
+						return fmt.Errorf("unknown sprawl history target kind %q", t.kind)
+					}
+				})
+				if derr == nil && executed {
 					deletedByKind[t.kind]++
 					sprawlHistoryDeletedTotal.WithLabelValues(t.kind).Inc()
 				}
@@ -313,6 +322,7 @@ func (p *apiObjectSprawlReportGCCheck) collectZeroReplicaSetTargets(
 					name:      rs.Name,
 					uid:       rs.UID,
 					createdAt: rs.CreationTimestamp.Time,
+					obj:       rs,
 				})
 			}
 			continue
@@ -357,6 +367,7 @@ func (p *apiObjectSprawlReportGCCheck) collectZeroReplicaSetTargets(
 					name:      rs.Name,
 					uid:       rs.UID,
 					createdAt: rs.CreationTimestamp.Time,
+					obj:       rs,
 				})
 			}
 		}
@@ -467,6 +478,7 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanControllerRevisions(
 				name:      cr.Name,
 				uid:       cr.UID,
 				createdAt: cr.CreationTimestamp.Time,
+				obj:       cr,
 			})
 		}
 	}
@@ -550,6 +562,7 @@ func (p *apiObjectSprawlReportGCCheck) collectOrphanSATokenSecrets(
 						name:      s.Name,
 						uid:       s.UID,
 						createdAt: s.CreationTimestamp.Time,
+						obj:       s,
 					})
 				}
 			}

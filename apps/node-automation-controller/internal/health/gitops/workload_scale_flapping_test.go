@@ -452,3 +452,31 @@ func TestScaleFlappingSTSSpecReplicas(t *testing.T) {
 		t.Fatalf("flapping gauge missing: %v", m)
 	}
 }
+
+func TestScaleFlappingEqualTimestampTieBreakerDeterministic(t *testing.T) {
+	base := time.Now()
+	ts := base.Add(-5 * time.Minute)
+	var objs []runtimeObject
+	for i := range 8 {
+		up := i%2 == 0
+		ev := scaleEvent("apps", "Deployment", "tie-web", up, ts)
+		// Name ordering alternates up/down deterministically at identical timestamps.
+		ev.Name = fmt.Sprintf("ev-%02d", i)
+		ev.UID = types.UID(ev.Name)
+		objs = append(objs, ev)
+	}
+	cs := fake.NewSimpleClientset()
+	// Insert in reverse order to ensure sorting does not depend on input slice order.
+	for i := len(objs) - 1; i >= 0; i-- {
+		e := objs[i].(*corev1.Event)
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := testProberDyn(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return base }
+	res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Pass {
+		t.Fatal("deterministic tie-breaker across equal-timestamp alternating events must detect 7 flips")
+	}
+}

@@ -159,3 +159,64 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 }
+
+func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	repo := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1beta2",
+		"kind":       "ImageRepository",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "flaky-repo", "uid": "ir-flaky"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"reason":             "ScanFailed",
+					"message":            "temporary EOF",
+					"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+	kinds := testutil.DynListKinds()
+	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
+	dyn := testutil.NewFakeDyn(kinds, repo)
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+
+	// Sweep 1: wedged -> recorded in wedgedRepos.
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	if !chk.wedgedRepos["flux-system/flaky-repo"] {
+		t.Fatal("expected flaky-repo recorded in wedgedRepos")
+	}
+
+	// Recover repo under dry-run -> nudge suppressed, wedgedRepos MUST retain entry.
+	_ = unstructured.SetNestedSlice(repo.Object, []any{
+		map[string]any{
+			"type":               "Ready",
+			"status":             "True",
+			"lastTransitionTime": base.Format(time.RFC3339),
+		},
+	}, "status", "conditions")
+	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(ctx, repo, metav1.UpdateOptions{})
+
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	if !chk.wedgedRepos["flux-system/flaky-repo"] {
+		t.Fatal("dry-run suppressed nudge must NOT delete wedgedRepos entry")
+	}
+
+	// Disable dry-run -> nudge executes and deletes wedgedRepos entry.
+	heal.ConfigureDryRun(false, nil)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	if chk.wedgedRepos["flux-system/flaky-repo"] {
+		t.Fatal("executed nudge must delete wedgedRepos entry")
+	}
+	got, _ := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(ctx, "flaky-repo", metav1.GetOptions{})
+	if got.GetAnnotations()[kube.AnnoFluxRequestedAt] == "" {
+		t.Fatal("expected ImageRepository nudge annotation after dry-run cleared")
+	}
+}

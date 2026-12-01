@@ -134,7 +134,8 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
+		rep.InfraErr(fmt.Errorf("list nodes: %w", err))
+		return rep.Verdict("scheduler fault signatures: ", ", ")
 	}
 	schedulable := false
 	for i := range nodes {
@@ -147,7 +148,8 @@ func (p *schedulerWatchdogCheck) Run(ctx context.Context) probefw.Result {
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pending pods: %w", err)}
+		rep.InfraErr(fmt.Errorf("list pending pods: %w", err))
+		return rep.Verdict("scheduler fault signatures: ", ", ")
 	}
 	pending := 0
 	for i := range pods {

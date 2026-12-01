@@ -96,26 +96,49 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	gitFindings, err := c.scanDeprecatedGitRepo(ctx)
 	if err != nil {
-		return probefw.Result{Infra: err}
+		rep.CarryLedger(&c.emitted, "gitRepo scan error")
+		rep.InfraErr(err)
+		return rep.Result(&c.emitted, k8sUpgradeGangIssueGauge.DeleteLabelValues,
+			"k8s upgrade/gang issue: ", ", ")
 	}
 	findings = append(findings, gitFindings...)
 
 	liveFirstSeen := map[string]bool{}
+	var pgErr, kwErr error
 	if c.Dyn != nil {
-		pgFindings, pgErr := c.scanPodGroups(ctx, log, now, liveFirstSeen)
+		var pgFindings []upgradeGangFinding
+		pgFindings, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
 		if pgErr != nil {
 			rep.InfraErr(pgErr)
+			rep.CarryLedgerWhere(&c.emitted, "podgroup scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "PodGroup"
+			})
 		}
 		findings = append(findings, pgFindings...)
 
-		kwFindings, kwErr := c.scanKueueWorkloads(ctx, log, now, liveFirstSeen)
+		var kwFindings []upgradeGangFinding
+		kwFindings, kwErr = c.scanKueueWorkloads(ctx, log, now, liveFirstSeen)
 		if kwErr != nil {
 			rep.InfraErr(kwErr)
+			rep.CarryLedgerWhere(&c.emitted, "kueue workload scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "Workload"
+			})
 		}
 		findings = append(findings, kwFindings...)
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	c.firstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		if pgErr != nil && strings.HasPrefix(k, "podgroup/") {
+			return true
+		}
+		if kwErr != nil && strings.HasPrefix(k, "kueue/") {
+			return true
+		}
+		return false
+	})
 
 	slices.SortFunc(findings, func(a, b upgradeGangFinding) int {
 		if x := cmp.Compare(a.ns, b.ns); x != 0 {

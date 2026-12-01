@@ -94,13 +94,22 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 	// {requestedAt: now}}} merge patch through the closure and
 	// stamps the in-RAM ledger only when the patch lands — a failed
 	// patch must not suppress the next attempt for the window.
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	err := heal.StampPersisted(ctx,
 		kust,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(fluxKustomizationGVR).
-				Namespace(kust.GetNamespace()).
-				Patch(ctx, kust.GetName(), types.MergePatchType,
-					data, metav1.PatchOptions{})
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    kust,
+				Action: "kustomization-requested-at",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.Dyn.Resource(fluxKustomizationGVR).
+					Namespace(kust.GetNamespace()).
+					Patch(pctx, kust.GetName(), types.MergePatchType,
+						data, metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		},
 		kube.AnnoFluxRequestedAt, &p.reconcileHealed, ck, now)
@@ -164,12 +173,21 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	// read. Stamping only requestedAt left the source looking
 	// un-nudged, so every 5m cycle re-bought a heal-budget slot
 	// for the same broken GitRepository.
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxKustomizationHealth)
 	if err := heal.StampPersistedMulti(ctx,
 		src,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(gvr).Namespace(ns).
-				Patch(ctx, name, types.MergePatchType,
-					data, metav1.PatchOptions{})
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    src,
+				Action: "flux-source-requested-at",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.Dyn.Resource(gvr).Namespace(ns).
+					Patch(pctx, name, types.MergePatchType,
+						data, metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		},
 		[]string{kube.AnnoFluxRequestedAt, kube.AnnoLastSourceNudge},

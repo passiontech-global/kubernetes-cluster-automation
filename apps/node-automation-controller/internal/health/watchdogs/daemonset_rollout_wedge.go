@@ -47,6 +47,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -213,11 +214,18 @@ func (p *dsRolloutWedgeCheck) Run(ctx context.Context) probefw.Result {
 	return rep.Verdict("daemonset rollout wedge: ", "; ")
 }
 
+// dsIsRollingUpdate reports whether ds uses RollingUpdate (explicitly or by
+// Kubernetes default when UpdateStrategy.Type is empty).
+func dsIsRollingUpdate(ds *appsv1.DaemonSet) bool {
+	return ds.Spec.UpdateStrategy.Type == "" ||
+		ds.Spec.UpdateStrategy.Type == appsv1.RollingUpdateDaemonSetStrategyType
+}
+
 // dsRolloutWedged reports the budget-pinned signature: a RollingUpdate
 // DaemonSet with updated pods still short of desired AND the
 // unavailable count at or above the effective maxUnavailable budget.
 func dsRolloutWedged(ds *appsv1.DaemonSet) bool {
-	if ds.Spec.UpdateStrategy.Type != appsv1.RollingUpdateDaemonSetStrategyType {
+	if !dsIsRollingUpdate(ds) {
 		return false
 	}
 	if ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled {
@@ -424,6 +432,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	if !p.healEnabled {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameDaemonSetRolloutWedge)
 	dsKey := ds.Namespace + "/" + ds.Name
 	if healed[dsKey] {
 		return
@@ -462,14 +471,20 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		deleted, err = heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
 	}
 	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			heal.RefundTarget(CheckNameDaemonSetRolloutWedge, targetKey, now)
+			heal.RefundGrant(now)
+		}
 		metrics.IncError(p.Name)
 		log.Error(err, "daemonset wedge pod delete failed",
 			"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name)
 		return
 	}
 	if !deleted {
-		// Clean deferral (L1 hold, quorum reservation, 404/409, PVC
-		// guard) — no mutation executed; hand the grant back once.
+		// Clean deferral (dry-run, L1 hold, quorum reservation, 404/409,
+		// PVC guard) — no mutation executed; hand back both the target
+		// circuit-breaker grant and the fleet budget grant once.
+		heal.RefundTarget(CheckNameDaemonSetRolloutWedge, targetKey, now)
 		heal.RefundGrant(now)
 		return
 	}
@@ -481,7 +496,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 }
 
 func dsHasHostPortMaxSurge(ds *appsv1.DaemonSet) bool {
-	if ds.Spec.UpdateStrategy.Type != appsv1.RollingUpdateDaemonSetStrategyType {
+	if !dsIsRollingUpdate(ds) {
 		return false
 	}
 	if ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled {

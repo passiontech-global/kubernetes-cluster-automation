@@ -507,3 +507,29 @@ func TestRelistStormRestoreDeferredDuringMaintenance(t *testing.T) {
 		t.Fatal("restore mutated CronJob while maintenance mutex was held")
 	}
 }
+
+func TestRelistStormRefundsBudgetWhenPatchedZero(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	cj := stormCronJob("tools", "popeye", true, nil, "")
+	cs := fake.NewSimpleClientset(cj)
+	p := relistStormProber(t, cs, 20, 9, nil)
+	ch := relistStormCheck(t, p)
+	ch.seen.Seed("storm", now.Add(-relistStormMinAge-time.Minute))
+	probetest.FreezeNow(p.Deps, now)
+
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerRelistStorm: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+	_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	heal.ConfigureDryRun(false, nil)
+
+	got, _ := cs.BatchV1().CronJobs("tools").Get(ctx, "popeye", metav1.GetOptions{})
+	if got.Spec.Suspend != nil && *got.Spec.Suspend {
+		t.Fatal("dry-run must not suspend CronJob")
+	}
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+		t.Fatal("relist-storm suspend with patched==0 leaked fleet budget grant")
+	}
+}

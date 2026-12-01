@@ -189,3 +189,103 @@ func TestTopologySpreadRelaxRecordsAnnoPatchInOverlay(t *testing.T) {
 		t.Fatal("relaxDeployment must record AnnoTopologyRelaxedBy in sweep overlay")
 	}
 }
+
+func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(t *testing.T) {
+	topologyZoneDeadlockGauge.Reset()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	isCtrl := true
+
+	longName := "very-long-deployment-name-" + "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" +
+		"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" +
+		"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: longName},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+						TopologyKey:       corev1.LabelTopologyZone,
+						WhenUnsatisfiable: corev1.DoNotSchedule,
+						MaxSkew:           1,
+					}},
+				},
+			},
+		},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: longName + "-rs",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: longName, Controller: &isCtrl}},
+		},
+	}
+	pend := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "pend-0",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: rs.Name, Controller: &isCtrl}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodScheduled,
+				Status:             corev1.ConditionFalse,
+				Message:            "0/2 nodes are available: 2 node(s) didn't match pod topology spread constraints.",
+				LastTransitionTime: metav1.NewTime(now.Add(-15 * time.Minute)),
+			}},
+		},
+	}
+
+	nA := zoneWorkerNode("worker-a", "az-a", true, false)
+	nB := zoneWorkerNode("worker-b", "az-b", false, false) // dead zone
+
+	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
+	p := testProber(cs)
+	p.Now = func() time.Time { return now }
+	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+
+	// Sweep 1 + Sweep 2 (+10m): dead zone az-b confirmed -> Deployment relaxed & Event emitted.
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	now = now.Add(10 * time.Minute)
+	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if res2.Pass {
+		t.Fatal("expected dead zone failure after 10m")
+	}
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
+		t.Fatalf("expected ScheduleAnyway after relax, got %s", gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
+	}
+	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	if len(evs.Items) != 1 || len(evs.Items[0].Name) > 253 {
+		t.Fatalf("expected 1 truncated <=253 char event, got count=%d", len(evs.Items))
+	}
+
+	// Delete worker-b completely (scale down dead zone to 0 nodes): az-b must
+	// remain in knownZones via recordedZones so DoNotSchedule is NOT restored!
+	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-b", metav1.DeleteOptions{})
+	p.InvalidateNodes(ctx)
+	p.InvalidateDeployments(ctx)
+	for range 3 {
+		now = now.Add(15 * time.Minute)
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	}
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
+		t.Fatalf("prematurely restored DoNotSchedule while dead zone az-b had 0 nodes")
+	}
+
+	// Add a Ready uncordoned worker back in az-b -> after 10m healthy window, restore!
+	_, _ = cs.CoreV1().Nodes().Create(ctx, zoneWorkerNode("worker-b2", "az-b", true, false), metav1.CreateOptions{})
+	p.InvalidateNodes(ctx)
+	now = now.Add(5 * time.Minute)
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	now = now.Add(30 * time.Minute)
+	p.InvalidateDeployments(ctx)
+	resRestore := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if !resRestore.Pass {
+		t.Fatalf("expected Pass once az-b recovered, got %+v", resRestore)
+	}
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
+		t.Fatalf("expected DoNotSchedule restored once az-b recovered, got %s", gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
+	}
+}

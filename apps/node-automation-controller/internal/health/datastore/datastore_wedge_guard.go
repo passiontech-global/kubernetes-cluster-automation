@@ -54,13 +54,14 @@ const (
 	dsWedgeValkeyFailQuery    = `redis_cluster_slots_pfail > 0 or redis_cluster_slots_fail > 0 or valkey_cluster_slots_pfail > 0 or valkey_cluster_slots_fail > 0`
 	dsWedgeValkeyMigrateQuery = `redis_cluster_slots_state{state=~"migrating|importing"} > 0 or valkey_cluster_slots_state{state=~"migrating|importing"} > 0`
 
-	dsWedgeESMinFreeRatio   = 0.20
-	dsWedgeESMinSweeps      = 2
-	dsWedgeESUnblockCool    = 30 * time.Minute
-	dsWedgeKafkaURPMinAge   = 15 * time.Minute
-	dsWedgeEventCooldown    = 30 * time.Minute
-	dsWedgeHTTPMaxBodyBytes = 2 << 20
-	dsWedgeDrainBytes       = 4096
+	dsWedgeESMinFreeRatio     = 0.20
+	dsWedgeESMinSweeps        = 2
+	dsWedgeESUnblockCool      = 30 * time.Minute
+	dsWedgeKafkaURPMinAge     = 15 * time.Minute
+	dsWedgeEventCooldown      = 30 * time.Minute
+	dsWedgeHTTPMaxBodyBytes   = 2 << 20
+	dsWedgeDrainBytes         = 4096
+	dsWedgeDefaultHTTPTimeout = 10 * time.Second
 
 	dsWedgeEventESReadOnly   = "DatastoreESReadOnlyBlock"
 	dsWedgeEventKafkaURP     = "DatastoreKafkaURPSustained"
@@ -221,16 +222,19 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 			continue
 		}
 
+		epKey := ep.ns + "/" + ep.svcName
 		blockedIndices, qerr := c.fetchESReadOnlyIndices(ctx, ep.baseURL)
 		if qerr != nil {
-			log.V(1).Info("elasticsearch settings probe failed", "service", ep.ns+"/"+ep.svcName, "error", qerr)
+			// Preserve any prior streak on transient HTTP/probe failures
+			// without advancing it toward unblock.
+			liveStreaks[epKey] = true
+			log.V(1).Info("elasticsearch settings probe failed", "service", epKey, "error", qerr)
 			continue
 		}
 		if len(blockedIndices) == 0 {
 			continue
 		}
 
-		epKey := ep.ns + "/" + ep.svcName
 		liveStreaks[epKey] = true
 		c.esStreaks[epKey]++
 
@@ -312,11 +316,13 @@ func dsWedgeESPort(svc *corev1.Service) int32 {
 	return 9200
 }
 
+var dsWedgeFallbackHTTPClient = &http.Client{Timeout: dsWedgeDefaultHTTPTimeout}
+
 func (c *dsWedgeGuardCheck) httpClientOrDefault() *http.Client {
-	if c.HTTPClient != nil {
+	if c.Deps != nil && c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return http.DefaultClient
+	return dsWedgeFallbackHTTPClient
 }
 
 func (c *dsWedgeGuardCheck) fetchESReadOnlyIndices(ctx context.Context, baseURL string) ([]string, error) {

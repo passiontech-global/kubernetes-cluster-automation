@@ -160,6 +160,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 		jobsByKey[j.Namespace+"/"+j.Name] = j
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobAllowRunawayGuard)
 	totalDeleted := 0
 	for _, cj := range targets {
 		if totalDeleted >= cjAllowMaxDeletesPerSweep {
@@ -191,8 +192,15 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 				break
 			}
 			prop := metav1.DeletePropagationBackground
-			err := p.CS.BatchV1().Jobs(job.Namespace).Delete(ctx, job.Name,
-				kube.UIDDeleteOptions(job.UID, prop))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    job,
+				Action: "delete-runaway-job",
+				Now:    now,
+			}, func(dctx context.Context) error {
+				return p.CS.BatchV1().Jobs(job.Namespace).Delete(dctx, job.Name,
+					kube.UIDDeleteOptions(job.UID, prop))
+			})
 			switch {
 			case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
 				continue
@@ -205,6 +213,9 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 				metrics.IncError(p.Name)
 				log.Error(err, "cronjob allow runaway job delete failed",
 					"cronjob", cjKey, "job", job.Namespace+"/"+job.Name)
+				continue
+			}
+			if !executed {
 				continue
 			}
 			attempted = true

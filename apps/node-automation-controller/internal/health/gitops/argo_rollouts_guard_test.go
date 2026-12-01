@@ -1,14 +1,18 @@
 package gitops
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -359,6 +363,72 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		refs := rules[0].(map[string]any)["backendRefs"].([]any)
 		if w0, w1 := argoRollBackendWeight(refs[0].(map[string]any)), argoRollBackendWeight(refs[1].(map[string]any)); w0 != 100 || w1 != 0 {
 			t.Fatalf("expected weights 100/0 for Argo-annotated route, got %d/%d", w0, w1)
+		}
+	})
+
+	t.Run("carries_active_httproute_gauge_on_403", func(t *testing.T) {
+		route := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"namespace": "shop",
+				"name":      "carry-route",
+				"uid":       "hr-carry",
+				"ownerReferences": []any{map[string]any{
+					"apiVersion": "argoproj.io/v1alpha1",
+					"kind":       "Rollout",
+					"name":       "gone-ro",
+					"uid":        "ro-gone",
+				}},
+			},
+			"spec": map[string]any{
+				"rules": []any{map[string]any{
+					"backendRefs": []any{
+						map[string]any{"kind": "Service", "name": "app-stable", "port": int64(80), "weight": int64(50)},
+						map[string]any{"kind": "Service", "name": "app-canary", "port": int64(80), "weight": int64(50)},
+					},
+				}},
+			},
+		}}
+		es := &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "shop", Name: "app-stable-1",
+				Labels: map[string]string{discoveryv1.LabelServiceName: "app-stable"},
+			},
+			Endpoints: []discoveryv1.Endpoint{{
+				Addresses:  []string{"10.0.0.1"},
+				Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+			}},
+		}
+		liveRO := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata":   map[string]any{"namespace": "other", "name": "ok", "uid": "ro-ok"},
+		}}
+		cs := fake.NewSimpleClientset(es)
+		dyn := probetest.OpDyn(liveRO, route)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatal("expected FAIL on orphaned canary route")
+		}
+
+		// Return 403 Forbidden on httproutes list -> active gauge must carry!
+		dyn.PrependReactor("list", "httproutes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+				Status: metav1.StatusFailure,
+				Code:   http.StatusForbidden,
+				Reason: metav1.StatusReasonForbidden,
+			}}
+		})
+		p.InvalidateUnstructuredGVR(ctx, kube.GVRHTTPRoute)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if m := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy", map[string]string{
+			"namespace": "shop", "kind": "HTTPRoute", "name": "carry-route", "reason": argoRollReasonOrphanCanaryWT,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected HTTPRoute gauge carried on 403, got %v", m)
 		}
 	})
 }

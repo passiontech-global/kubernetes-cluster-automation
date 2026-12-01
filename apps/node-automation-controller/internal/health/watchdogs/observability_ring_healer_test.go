@@ -238,4 +238,52 @@ func TestObservabilityRingHealer(t *testing.T) {
 		}
 		_ = obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-0", "UNHEALTHY")
 	})
+
+	t.Run("targetObj nil still honors CheckDryRunAt and emits dry-run signal", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{CheckNameObservabilityPipelineGuard: true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+		var signals []heal.DryRunSignal
+		heal.SetDryRunHook(func(s heal.DryRunSignal) { signals = append(signals, s) })
+		t.Cleanup(func() { heal.SetDryRunHook(nil) })
+
+		staleTS := now.Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		var forgotten atomic.Int32
+		ringSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				forgotten.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"shards":[{"id":"loki-stale-nil-0","state":"UNHEALTHY","address":"10.0.0.11:9095","timestamp":%q}]}`, staleTS)
+		}))
+		defer ringSrv.Close()
+
+		promSrv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "Watchdog") {
+				return []probetest.PromTestSample{{Value: 1}}
+			}
+			return nil
+		})
+		// No Service object in the clientset so targetObj resolves to nil.
+		cs := fake.NewSimpleClientset()
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = ringSrv.Client()
+		probetest.FreezeNow(p.Deps, now)
+
+		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk.ringHealEnabled = true
+		chk.ringEndpoints = []obsRingEndpoint{{
+			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
+		}}
+
+		chk.Run(probetest.SweepCtx(t.Context(), chk.Deps))
+		if forgotten.Load() != 0 {
+			t.Fatalf("expected 0 POST /ring in module dry-run when targetObj == nil, got %d", forgotten.Load())
+		}
+		if len(signals) != 1 || signals[0].Module != CheckNameObservabilityPipelineGuard || signals[0].Action != "forget-ring-peer" {
+			t.Fatalf("expected 1 dry-run signal for forget-ring-peer, got %+v", signals)
+		}
+		_ = obsRingStalePeersGauge.DeleteLabelValues("loki", "loki-stale-nil-0", "UNHEALTHY")
+	})
 }

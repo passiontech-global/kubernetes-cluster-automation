@@ -318,25 +318,36 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	if !proceed {
 		return false
 	}
-	err := p.CS.CoordinationV1().Leases(lease.Namespace).Delete(ctx,
-		lease.Name, kube.UIDDeleteOptions(lease.UID,
-			metav1.DeletePropagationBackground))
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCiliumL2LeaseGuard)
+	var rawErr error
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           lease,
+		Action:        "delete-stale-cilium-l2-lease",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(dctx context.Context) error {
+		rawErr = p.CS.CoordinationV1().Leases(lease.Namespace).Delete(dctx,
+			lease.Name, kube.UIDDeleteOptions(lease.UID,
+				metav1.DeletePropagationBackground))
+		return rawErr
+	})
 	switch {
-	case apierrors.IsNotFound(err):
+	case apierrors.IsNotFound(rawErr):
 		// Another actor (the Cilium agent itself) beat us to it —
-		// the stale holder is gone either way. Refund our unused
-		// fleet budget grant since no delete landed.
-		heal.RefundGrant(now)
+		// the stale holder is gone either way. DeleteObject already
+		// refunded our unused fleet budget grant since no delete landed.
 		p.Heals.Stamp(key, now)
 		return true
-	case apierrors.IsConflict(err):
+	case apierrors.IsConflict(rawErr):
 		// UID precondition fired — a fresh Lease replaced the stale one.
-		heal.RefundGrant(now)
 		return true
 	case err != nil:
 		metrics.IncError(p.Name)
 		log.Info("WARN: stale cilium L2 announce lease delete failed",
 			"lease", lease.Name, "error", err)
+		return false
+	case !executed:
 		return false
 	default:
 		p.Heals.Stamp(key, now)

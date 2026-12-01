@@ -451,15 +451,16 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		return
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
 	// Enforce NODE_AUTOMATION_DRY_RUN_MODULES and passiontech.dev/self-heal
 	// across the cluster, standby pod, and PVC(s) BEFORE any delete.
-	if heal.CheckDryRun(ctx, p.CS, cand.cr, "reseed-cnpg-standby") ||
-		heal.CheckDryRun(ctx, p.CS, cand.pod, "reseed-cnpg-standby") {
+	if heal.CheckDryRunAt(ctx, p.CS, cand.cr, "reseed-cnpg-standby", now) ||
+		heal.CheckDryRunAt(ctx, p.CS, cand.pod, "reseed-cnpg-standby", now) {
 		heal.RefundGrant(now)
 		return
 	}
 	for _, pvc := range cand.pvcs {
-		if heal.CheckDryRun(ctx, p.CS, pvc, "reseed-cnpg-standby") {
+		if heal.CheckDryRunAt(ctx, p.CS, pvc, "reseed-cnpg-standby", now) {
 			heal.RefundGrant(now)
 			return
 		}
@@ -509,27 +510,41 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 
 	mutated := false
 	for _, pvc := range cand.pvcs {
-		derr := p.CS.CoreV1().PersistentVolumeClaims(ns).Delete(
-			ctx, pvc.Name, kube.UIDDeleteOptions(pvc.UID, ""))
+		var rawErr error
+		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    pvc,
+			Action: "reseed-cnpg-standby-pvc",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			rawErr = p.CS.CoreV1().PersistentVolumeClaims(ns).Delete(
+				dctx, pvc.Name, kube.UIDDeleteOptions(pvc.UID, ""))
+			return rawErr
+		})
 		switch {
-		case derr == nil:
+		case executed:
 			mutated = true
 			kube.MarkPVCDeleted(ctx, pvc.UID)
-		case apierrors.IsNotFound(derr):
+		case apierrors.IsNotFound(rawErr):
 			kube.MarkPVCDeleted(ctx, pvc.UID)
-		case apierrors.IsConflict(derr):
+		case apierrors.IsConflict(rawErr):
 			if !mutated {
 				heal.RefundGrant(now)
 			}
 			log.Info("SKIP: cnpg standby pvc delete raced (UID changed)",
 				"pvc", ns+"/"+pvc.Name)
 			return
-		default:
+		case derr != nil:
 			if !mutated {
 				heal.RefundGrant(now)
 			}
 			metrics.IncError(p.Name)
 			log.Error(derr, "cnpg standby pvc delete failed", "pvc", ns+"/"+pvc.Name)
+			return
+		default:
+			if !mutated {
+				heal.RefundGrant(now)
+			}
 			return
 		}
 	}
@@ -548,10 +563,18 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	}
 
 	if err := heal.StampPersisted(ctx, liveCR,
-		func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).
-				Patch(ctx, clusterName, types.MergePatchType, data, metav1.PatchOptions{})
-			return err
+		func(sctx context.Context, data []byte) error {
+			_, perr := heal.PatchObject(sctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    liveCR,
+				Action: "stamp-cnpg-standby-reseed",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).
+					Patch(pctx, clusterName, types.MergePatchType, data, metav1.PatchOptions{})
+				return err
+			})
+			return perr
 		}, kube.AnnoLastCNPGReseed, &p.Heals, key, now); err != nil {
 		metrics.IncError(p.Name)
 		log.Error(err, "cnpg standby reseed: stamp cluster cooldown failed",

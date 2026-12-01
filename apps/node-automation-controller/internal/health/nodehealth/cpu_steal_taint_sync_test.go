@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -384,5 +385,40 @@ func TestCPUStealZeroLastTransitionTimeDoesNotTaint(t *testing.T) {
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
 		t.Fatal("node with zero LastTransitionTime was tainted")
+	}
+}
+
+func TestCPUStealDryRunSuppressesTaintAndRefundsGrant(t *testing.T) {
+	now := time.Now()
+	heal.ConfigureBudget(1, time.Hour)
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameCPUStealTaintSync: true})
+	t.Cleanup(func() {
+		heal.ConfigureBudget(0, 0)
+		heal.ConfigureDryRun(false, nil)
+	})
+	var signals []heal.DryRunSignal
+	heal.SetDryRunHook(func(s heal.DryRunSignal) { signals = append(signals, s) })
+	t.Cleanup(func() { heal.SetDryRunHook(nil) })
+
+	w1 := stealNode("w1", corev1.ConditionTrue, 10*time.Minute)
+	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
+	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, now)
+
+	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Pass {
+		t.Fatalf("sustained steal pressure must fail even under dry-run: %+v", res)
+	}
+	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
+		t.Fatal("dry-run must suppress cpu-steal taint")
+	}
+	if len(signals) != 1 || signals[0].Module != CheckNameCPUStealTaintSync {
+		t.Fatalf("expected 1 cpu-steal dry-run signal, got %+v", signals)
+	}
+	if proceed, _ := p.HealAllowed(ctx, logr.Discard(), &chk.Heals, "after-dry-run", time.Minute, now); !proceed {
+		t.Fatal("dry-run cpu-steal taint must refund fleet heal budget grant")
 	}
 }

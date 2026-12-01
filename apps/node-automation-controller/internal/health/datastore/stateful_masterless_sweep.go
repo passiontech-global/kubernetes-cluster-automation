@@ -195,19 +195,33 @@ func cnpgMasterlessCandidates(pods []corev1.Pod,
 func (p *statefulMasterlessCheck) stampTarget(c masterSvc) (metav1.Object,
 	func(ctx context.Context, data []byte) error) {
 
+	patchViaHeal := func(ctx context.Context, obj metav1.Object, fn func(context.Context) error) error {
+		ctx = heal.WithModuleIfUnset(ctx, CheckNameStatefulMasterless)
+		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    obj,
+			Action: "stamp-stateful-masterless",
+			Now:    p.Now(),
+		}, fn)
+		return err
+	}
 	if c.sts != nil {
 		return c.sts, func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(ctx,
-				c.sts.Name, types.MergePatchType, data,
-				metav1.PatchOptions{})
-			return err
+			return patchViaHeal(ctx, c.sts, func(pctx context.Context) error {
+				_, err := p.CS.AppsV1().StatefulSets(c.sts.Namespace).Patch(pctx,
+					c.sts.Name, types.MergePatchType, data,
+					metav1.PatchOptions{})
+				return err
+			})
 		}
 	}
 	return c.svcObj, func(ctx context.Context, data []byte) error {
-		_, err := p.CS.CoreV1().Services(c.ns).Patch(ctx,
-			c.svc, types.MergePatchType, data,
-			metav1.PatchOptions{})
-		return err
+		return patchViaHeal(ctx, c.svcObj, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Services(c.ns).Patch(pctx,
+				c.svc, types.MergePatchType, data,
+				metav1.PatchOptions{})
+			return err
+		})
 	}
 }
 

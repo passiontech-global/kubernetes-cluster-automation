@@ -47,6 +47,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -181,7 +182,10 @@ func (p *criticalDaemonSetStarvationCheck) Run(ctx context.Context) probefw.Resu
 
 	dss, err := p.AllDaemonSets(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list daemonsets: %w", err)}
+		rep.CarryLedger(&p.emitted, "daemonset list error")
+		rep.InfraErr(fmt.Errorf("list daemonsets: %w", err))
+		return rep.Result(&p.emitted, criticalDSStarvationGauge.DeleteLabelValues,
+			"critical daemonsets starved: ", ", ")
 	}
 	seenKeep := map[string]bool{}
 	healCandidates := map[string][]string{} // dsKey → deprecated keys
@@ -272,6 +276,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 		log.Info("WARN: critical DS starvation node census failed", "error", err)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCriticalDSStarvation)
 	overlay := map[string]map[string]string{}
 	for key, depKeys := range candidates {
 		// Pre-compute WHICH nodes actually miss a needed label —
@@ -279,6 +284,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 		// a budget token on DaemonSets whose deprecated keys every
 		// node already satisfies (post-heal steady state).
 		type nodePatch struct {
+			node *corev1.Node
 			name string
 			need map[string]string
 		}
@@ -308,7 +314,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			if len(needed) == 0 {
 				continue
 			}
-			queue = append(queue, nodePatch{name: n.Name, need: needed})
+			queue = append(queue, nodePatch{node: n, name: n.Name, need: needed})
 		}
 		if len(queue) == 0 {
 			continue // nothing to heal — no grant spent
@@ -327,11 +333,23 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 		for _, np := range queue {
 			patch := []byte(fmt.Sprintf(
 				`{"metadata":{"labels":%s}}`, mustJSONMap(np.need)))
-			if _, err := p.CS.CoreV1().Nodes().Patch(ctx, np.name,
-				types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    np.node,
+				Action: "patch-compat-labels",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.CS.CoreV1().Nodes().Patch(pctx, np.name,
+					types.MergePatchType, patch, metav1.PatchOptions{})
+				return perr
+			})
+			if err != nil {
 				metrics.IncError(p.Name)
 				log.Error(err, "critical DS starvation compat-label patch failed",
 					"node", np.name, "daemonset", key)
+				continue
+			}
+			if !executed {
 				continue
 			}
 			patched++
@@ -347,6 +365,8 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			p.InvalidateNodes(ctx)
 			log.Info("ACTION: patched compat labels for starved daemonset",
 				"daemonset", key, "deprecatedKeys", depKeys, "nodesPatched", patched)
+		} else {
+			heal.RefundGrant(now)
 		}
 	}
 }

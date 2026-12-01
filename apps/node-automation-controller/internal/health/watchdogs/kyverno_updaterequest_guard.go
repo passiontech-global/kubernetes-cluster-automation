@@ -291,10 +291,19 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 		candidates = candidates[:kyvernoURGCMaxPerSweep]
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKyvernoUpdateRequestGuard)
+	now := p.Now()
 	deleted := 0
 	for _, c := range candidates {
-		err := p.Dyn.Resource(gvr).Namespace(c.ns).Delete(ctx, c.name,
-			kube.UIDDeleteOptions(c.uid.GetUID(), ""))
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    c.uid,
+			Action: "gc-kyverno-updaterequest",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			return p.Dyn.Resource(gvr).Namespace(c.ns).Delete(dctx, c.name,
+				kube.UIDDeleteOptions(c.uid.GetUID(), ""))
+		})
 		switch {
 		case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
 			continue
@@ -311,6 +320,9 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 			metrics.IncError(p.Name)
 			log.Error(err, "kyverno updaterequest GC delete failed",
 				"updaterequest", c.ns+"/"+c.name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		deleted++

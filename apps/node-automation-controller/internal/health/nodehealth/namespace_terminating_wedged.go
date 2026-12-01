@@ -218,6 +218,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	if !proceed {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
 	lists, err := p.CS.Discovery().ServerPreferredResources()
 	if err != nil {
 		// ServerPreferredResources returns the resolved group lists
@@ -380,30 +381,41 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 	if err != nil {
 		return false, false
 	}
-	// Past this point a mutation IS attempted — the heal budget's
-	// token is spent whether or not the apiserver accepts the patch.
-	attempted = true
-	if _, err := p.Dyn.Resource(gvr).Namespace(obj.GetNamespace()).Patch(ctx,
-		obj.GetName(), types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	var rawErr error
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    obj,
+		Action: "strip-dead-owner-finalizer",
+		Now:    p.Now(),
+	}, func(pctx context.Context) error {
+		// Past this point a mutation IS attempted — the heal budget's
+		// token is spent whether or not the apiserver accepts the patch.
+		attempted = true
+		_, rawErr = p.Dyn.Resource(gvr).Namespace(obj.GetNamespace()).Patch(pctx,
+			obj.GetName(), types.MergePatchType, payload, metav1.PatchOptions{})
+		return rawErr
+	})
+	if !executed {
 		switch {
-		case apierrors.IsNotFound(err):
+		case apierrors.IsNotFound(rawErr):
 			// The object finished deleting between LIST and PATCH:
 			// the wedged finalizer is already gone, nothing to do.
 			log.Info("finalizer strip skipped — object already deleted",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
-		case apierrors.IsConflict(err):
+		case apierrors.IsConflict(rawErr):
 			// Another controller wrote the object between LIST and
 			// PATCH. Expected race; the next sweep re-reads its RV.
 			log.Info("finalizer strip skipped — object changed mid-sweep",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
-		case apierrors.IsForbidden(err):
+		case apierrors.IsForbidden(rawErr):
 			// Expected until the RBAC rollout grants patch on the CR —
 			// not an apiserver failure, don't count a run error.
 			log.Info("WARN: finalizer strip forbidden (RBAC pending)",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
-		default:
+		case perr != nil:
 			metrics.IncError(p.Name)
-			log.Error(err, "finalizer strip failed",
+			log.Error(perr, "finalizer strip failed",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 		}
 		return false, attempted

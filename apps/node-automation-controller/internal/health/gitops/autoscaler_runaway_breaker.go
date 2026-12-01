@@ -521,6 +521,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayDeployments(
 	now time.Time,
 	findings []autoscalerRunawayFinding,
 ) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerRunawayBreaker)
 	paused := 0
 	dirty := false
 	for _, f := range findings {
@@ -571,18 +572,30 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayDeployments(
 			metrics.IncError(c.Name)
 			continue
 		}
-		if _, err := c.CS.AppsV1().Deployments(f.dep.Namespace).Patch(
-			ctx, f.dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
-		); err != nil {
-			if apierrors.IsForbidden(err) {
-				heal.RefundGrant(now)
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           f.dep,
+			Action:        "pause-runaway-deployment",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(pctx context.Context) error {
+			_, err := c.CS.AppsV1().Deployments(f.dep.Namespace).Patch(
+				pctx, f.dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
+			)
+			return err
+		})
+		if perr != nil {
+			if apierrors.IsForbidden(perr) {
 				log.V(1).Info("WARN: Deployment runaway pause patch forbidden",
-					"deployment", f.dep.Namespace+"/"+f.dep.Name, "error", err)
+					"deployment", f.dep.Namespace+"/"+f.dep.Name, "error", perr)
 				continue
 			}
 			metrics.IncError(c.Name)
-			log.Error(err, "Deployment runaway pause patch failed",
+			log.Error(perr, "Deployment runaway pause patch failed",
 				"deployment", f.dep.Namespace+"/"+f.dep.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 
@@ -607,6 +620,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 	depPods map[string][]*corev1.Pod,
 	pendingLive map[string]bool,
 ) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerRunawayBreaker)
 	dirty := false
 	for i := range deps {
 		dep := &deps[i]
@@ -651,18 +665,30 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 			metrics.IncError(c.Name)
 			continue
 		}
-		if _, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(
-			ctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
-		); err != nil {
-			if apierrors.IsForbidden(err) {
-				heal.RefundGrant(now)
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           dep,
+			Action:        "unpause-recovered-deployment",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(pctx context.Context) error {
+			_, err := c.CS.AppsV1().Deployments(dep.Namespace).Patch(
+				pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
+			)
+			return err
+		})
+		if perr != nil {
+			if apierrors.IsForbidden(perr) {
 				log.V(1).Info("WARN: Deployment runaway unpause patch forbidden",
-					"deployment", dep.Namespace+"/"+dep.Name, "error", err)
+					"deployment", dep.Namespace+"/"+dep.Name, "error", perr)
 				continue
 			}
 			metrics.IncError(c.Name)
-			log.Error(err, "Deployment runaway unpause patch failed",
+			log.Error(perr, "Deployment runaway unpause patch failed",
 				"deployment", dep.Namespace+"/"+dep.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 

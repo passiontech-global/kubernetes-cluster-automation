@@ -143,9 +143,18 @@ func (p *argoCDAppStuckCheck) Run(ctx context.Context) probefw.Result {
 		// first-seen call on this Application shares; heal's
 		// persisted helpers record landed patches on the sweep overlay.
 		patchApp := func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(argocdAppGVR).
-				Namespace(ns).Patch(ctx, name, types.MergePatchType,
-				data, metav1.PatchOptions{})
+			ctx = heal.WithModuleIfUnset(ctx, CheckNameArgoCDAppStuck)
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    app,
+				Action: "stamp-argocd-app-stuck",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.Dyn.Resource(argocdAppGVR).
+					Namespace(ns).Patch(pctx, name, types.MergePatchType,
+					data, metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		}
 

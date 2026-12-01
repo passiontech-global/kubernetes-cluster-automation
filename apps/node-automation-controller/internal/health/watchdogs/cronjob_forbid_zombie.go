@@ -415,8 +415,18 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		return // another actor already cleared it — nothing to do
 	}
 	live.Status.Active = kept
-	if _, err := p.CS.BatchV1().CronJobs(cj.Namespace).UpdateStatus(
-		ctx, live, metav1.UpdateOptions{}); err != nil {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    live,
+		Action: "clear-ghost-active-ref",
+		Now:    now,
+	}, func(pctx context.Context) error {
+		_, uerr := p.CS.BatchV1().CronJobs(cj.Namespace).UpdateStatus(
+			pctx, live, metav1.UpdateOptions{})
+		return uerr
+	})
+	if err != nil {
 		if apierrors.IsForbidden(err) {
 			// RBAC is a stable condition — stamp the cooldown so we
 			// stop retrying the doomed write every sweep. The audit
@@ -435,6 +445,9 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		metrics.IncError(p.Name)
 		log.Error(err, "cronjob forbid zombie: status.active clear failed",
 			"cronjob", key, "job", jobName)
+		return
+	}
+	if !executed {
 		return
 	}
 	p.Heals.Stamp(healKey, now)
@@ -471,15 +484,22 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 	case !proceed:
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobForbidZombie)
 	prop := metav1.DeletePropagationBackground
-	err := p.CS.BatchV1().Jobs(job.Namespace).Delete(ctx, job.Name,
-		kube.UIDDeleteOptions(job.UID, prop))
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           job,
+		Action:        "delete-stalled-job",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(dctx context.Context) error {
+		return p.CS.BatchV1().Jobs(job.Namespace).Delete(dctx, job.Name,
+			kube.UIDDeleteOptions(job.UID, prop))
+	})
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
-		heal.RefundGrant(now) // nothing executed — hand the grant back
 		return
 	case apierrors.IsForbidden(err):
-		heal.RefundGrant(now)
 		log.Info("WARN: cronjob forbid zombie job delete forbidden (RBAC)",
 			"cronjob", key, "job", job.Namespace+"/"+job.Name)
 		return
@@ -487,6 +507,9 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 		metrics.IncError(p.Name)
 		log.Error(err, "cronjob forbid zombie job delete failed",
 			"cronjob", key, "job", job.Namespace+"/"+job.Name)
+		return
+	}
+	if !executed {
 		return
 	}
 	p.Heals.Stamp(healKey, now)

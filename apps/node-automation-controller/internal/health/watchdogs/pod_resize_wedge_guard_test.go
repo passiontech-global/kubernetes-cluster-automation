@@ -649,4 +649,57 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		probetest.VerifySweep(sctxErr)
 		probetest.AssertCounterDelta(t, pErr.Deps.Name, beforeErr, 1)
 	})
+
+	t.Run("RecordTargetHealthy clears target breaker when pod recovers", func(t *testing.T) {
+		podResizeWedgedGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "true")
+		heal.ConfigureBudget(10, time.Hour)
+		heal.ConfigureTargetBreaker(1, 3*time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		defCond := corev1.PodCondition{
+			Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonDeferred, LastTransitionTime: oldTime,
+		}
+		cs := fake.NewSimpleClientset(
+			makeResizePod("apps", "rec-sib", "u-rsib", corev1.PodRunning, true, rsOwner),
+			makeResizePod("apps", "rec-0", "u-r0", corev1.PodRunning, true, rsOwner, defCond),
+		)
+		ev := captureEvictions(cs, nil)
+		p := testProber(cs)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*podResizeWedgeGuardCheck](t, p)
+
+		// Sweep 1: evicts rec-0 (consumes 1/1 target breaker slot).
+		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx1)
+		probetest.VerifySweep(sctx1)
+		if len(*ev) != 1 {
+			t.Fatalf("expected 1 eviction on sweep 1, got %d", len(*ev))
+		}
+
+		// Sweep 2: pod recovered (no wedged pods) -> RecordTargetHealthy resets breaker.
+		_ = cs.CoreV1().Pods("apps").Delete(ctx, "rec-0", metav1.DeleteOptions{})
+		p.InvalidatePods(ctx)
+		probetest.FreezeNow(p.Deps, base.Add(35*time.Minute))
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		if res := chk.Run(sctx2); !res.Pass {
+			t.Fatalf("expected clean Pass after recovery, got %+v", res)
+		}
+		probetest.VerifySweep(sctx2)
+
+		// Sweep 3: new wedged pod under same owner -> must evict (breaker was cleared!).
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx,
+			makeResizePod("apps", "rec-1", "u-r1", corev1.PodRunning, true, rsOwner, defCond), metav1.CreateOptions{})
+		p.InvalidatePods(ctx)
+		probetest.FreezeNow(p.Deps, base.Add(70*time.Minute))
+		sctx3 := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx3)
+		probetest.VerifySweep(sctx3)
+		if len(*ev) != 2 {
+			t.Fatalf("expected breaker cleared by RecordTargetHealthy for 2nd eviction, got %d", len(*ev))
+		}
+	})
 }

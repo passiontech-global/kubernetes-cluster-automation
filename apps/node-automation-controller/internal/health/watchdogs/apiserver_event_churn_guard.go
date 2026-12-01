@@ -38,6 +38,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -386,10 +387,18 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 		candidates = candidates[:eventChurnGCMaxDeletesPerSweep]
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerEventChurnGuard)
 	deleted := 0
 	for _, c := range candidates {
-		err := p.CS.CoreV1().Events(c.ev.Namespace).Delete(ctx, c.ev.Name,
-			kube.UIDDeleteOptions(c.ev.UID, ""))
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    c.ev,
+			Action: "gc-stale-event",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			return p.CS.CoreV1().Events(c.ev.Namespace).Delete(dctx, c.ev.Name,
+				kube.UIDDeleteOptions(c.ev.UID, ""))
+		})
 		switch {
 		case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
 			continue
@@ -401,6 +410,9 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 			metrics.IncError(p.Name)
 			log.Error(err, "event storm GC delete failed",
 				"event", c.ev.Namespace+"/"+c.ev.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		deleted++

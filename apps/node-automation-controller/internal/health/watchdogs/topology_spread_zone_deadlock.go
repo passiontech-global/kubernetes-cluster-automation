@@ -116,7 +116,6 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 
 	recordedZones := topologyRecordedZones(ctx, deploys, stss)
 	healthyInZone := map[string]int{}
-	presentWorkerZones := map[string]bool{}
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) || isVirtualWorkerNode(n) {
@@ -126,16 +125,16 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 		if z == "" {
 			continue
 		}
-		presentWorkerZones[z] = true
 		c.knownZones[z] = true
 		if isWorkerReadyUncordoned(n) {
 			healthyInZone[z]++
 		}
 	}
+	// Always retain recorded dead zones even when all nodes in that zone
+	// are scaled down/deleted so DoNotSchedule is not prematurely restored
+	// until Ready uncordoned workers return in that zone.
 	for z := range recordedZones {
-		if presentWorkerZones[z] {
-			c.knownZones[z] = true
-		}
+		c.knownZones[z] = true
 	}
 
 	healthyZoneCount := 0
@@ -411,7 +410,7 @@ func (c *topologySpreadZoneDeadlockCheck) emitTopologyEvent(ctx context.Context,
 	key := ns + "/" + kind + "/" + name + "/" + zone
 	probefw.EmitWarningDeduped(ctx, c.CS, logf.FromContext(ctx), &c.eventCooldown, key, topologyEventCooldown, now, kube.WarningEvent{
 		Namespace: ns,
-		Name:      fmt.Sprintf("%s.topology-zone-deadlock.%d", name, now.Unix()),
+		Name:      kube.TruncatedEventName("topology-zone-deadlock."+name, key, now),
 		Reason:    "TopologyZoneDeadlock",
 		Note:      fmt.Sprintf("%s %s/%s has Pending pods >=10m blocked by topology.kubernetes.io/zone against dead zone(s) %s", kind, ns, name, zone),
 		Regarding: corev1.ObjectReference{

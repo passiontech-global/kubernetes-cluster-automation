@@ -106,6 +106,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		log.Info("WARN: olm csv auto-patch — list failed", "error", err)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
 	for i := range csvs {
 		csv := &csvs[i]
 		// The ensure/strip mutators write through unstructured
@@ -196,23 +197,35 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			heal.RefundGrant(now)
 			continue
 		}
-		if _, err := p.Dyn.Resource(olmCSVGVR).
-			Namespace(csv.GetNamespace()).Patch(ctx, csv.GetName(),
-			types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            p.CS,
+			Obj:           csv,
+			Action:        "autopatch-olm-csv",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(pctx context.Context) error {
+			_, err := p.Dyn.Resource(olmCSVGVR).
+				Namespace(csv.GetNamespace()).Patch(pctx, csv.GetName(),
+				types.MergePatchType, patch, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
+			if apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
 				// The CSV was deleted under us or changed since the
 				// snapshot — a raced outcome retries next sweep,
-				// not an error.
+				// not an error (PatchObject already refunded budget).
 				log.Info("SKIP: olm csv auto-patch raced — csv gone or changed",
 					"csv", csv.GetNamespace()+"/"+csv.GetName(),
-					"notFound", apierrors.IsNotFound(err),
-					"conflict", apierrors.IsConflict(err))
-				heal.RefundGrant(now)
+					"notFound", apierrors.IsNotFound(perr),
+					"conflict", apierrors.IsConflict(perr))
 				continue
 			}
 			metrics.IncError(p.Name)
-			log.Error(err, "olm csv auto-patch failed",
+			log.Error(perr, "olm csv auto-patch failed",
 				"csv", csv.GetNamespace()+"/"+csv.GetName())
+			continue
+		}
+		if !executed {
 			continue
 		}
 		// Record the annotation half of the delivered patch on the

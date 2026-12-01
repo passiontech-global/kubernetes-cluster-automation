@@ -42,6 +42,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -321,6 +322,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		}
 		return strings.Compare(a.name, b.name)
 	})
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
 	patched := 0
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}
 	for _, t := range targets {
@@ -333,11 +335,23 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			`{"spec":{"suspend":true},"metadata":{"annotations":{%q:%q}}}`,
 			kube.AnnoWriteStormSuspendedBy,
 			now.Format(time.RFC3339)))
-		if _, err := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(ctx,
-			t.name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    t.obj,
+			Action: "write-storm-suspend",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, perr := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(pctx,
+				t.name, types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			metrics.IncError(p.Name)
 			log.Error(err, "write storm flux suspend failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		log.Info("ACTION: suspended flux object for write-storm relief",
@@ -352,6 +366,8 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		for gvr := range mutatedGVRs {
 			p.InvalidateUnstructuredGVR(ctx, gvr)
 		}
+	} else {
+		heal.RefundGrant(now)
 	}
 }
 
@@ -368,12 +384,9 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	if !p.healEnabled {
 		return true
 	}
-	targets := p.stormFluxTargets(ctx, log, true)
-	if targets == nil {
-		return false // census failed — inconclusive, keep armed
-	}
+	targets, allOK := p.stormFluxTargetsChecked(ctx, log, true)
 	if len(targets) == 0 {
-		return true
+		return allOK
 	}
 	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
 		probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), 0, now)
@@ -384,17 +397,32 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	case !proceed:
 		return false
 	}
-	ok := true
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerWriteStorm)
+	ok := allOK
+	restored := 0
 	mutatedGVRs := map[schema.GroupVersionResource]struct{}{}
 	for _, t := range targets {
 		patch := []byte(fmt.Sprintf(
 			`{"spec":{"suspend":false},"metadata":{"annotations":{%q:null}}}`,
 			kube.AnnoWriteStormSuspendedBy))
-		if _, err := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(ctx,
-			t.name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    t.obj,
+			Action: "write-storm-restore",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, perr := p.Dyn.Resource(t.gvr).Namespace(t.ns).Patch(pctx,
+				t.name, types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			metrics.IncError(p.Name)
 			log.Error(err, "write storm flux restore failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
+			ok = false
+			continue
+		}
+		if !executed {
 			ok = false
 			continue
 		}
@@ -402,6 +430,10 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 			"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
 		kube.RecordAnnoPatch(ctx, t.obj, patch)
 		mutatedGVRs[t.gvr] = struct{}{}
+		restored++
+	}
+	if restored == 0 {
+		heal.RefundGrant(now)
 	}
 	for gvr := range mutatedGVRs {
 		p.InvalidateUnstructuredGVR(ctx, gvr)
@@ -409,15 +441,18 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	return ok
 }
 
-// stormFluxTargets collects the Flux objects the breaker may act
-// on. stampedOnly=true returns ONLY objects carrying
-// AnnoWriteStormSuspendedBy (the restore pass); false returns the
-// suspend candidates. A nil return means "census failed" — so a
-// SUCCESSFUL census with zero matches must return a non-nil empty
-// slice, otherwise the restore pass reads a clean "nothing left to
-// restore" as a failed LIST and keeps reliefDue armed forever.
+// stormFluxTargets collects the Flux objects the breaker may act on.
 func (p *apiserverWriteStormCheck) stormFluxTargets(ctx context.Context,
 	log logr.Logger, stampedOnly bool) []*fluxWriteStormObject {
+	out, allOK := p.stormFluxTargetsChecked(ctx, log, stampedOnly)
+	if stampedOnly && !allOK && len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
+	log logr.Logger, stampedOnly bool) ([]*fluxWriteStormObject, bool) {
 
 	out := make([]*fluxWriteStormObject, 0)
 	var gvrs []schema.GroupVersionResource
@@ -427,6 +462,7 @@ func (p *apiserverWriteStormCheck) stormFluxTargets(ctx context.Context,
 	} else if !kube.IsCRDAbsent(err) {
 		gvrs = append(gvrs, kube.GVRHelmReleaseV2)
 	}
+	allOK := true
 	for _, gvr := range gvrs {
 		objs, err := p.AllUnstructured(ctx, gvr)
 		if kube.IsCRDAbsent(err) {
@@ -436,9 +472,7 @@ func (p *apiserverWriteStormCheck) stormFluxTargets(ctx context.Context,
 			metrics.IncError(p.Name)
 			log.Info("WARN: write storm flux census failed",
 				"kind", gvr.Resource, "error", err)
-			if stampedOnly {
-				return nil
-			}
+			allOK = false
 			continue
 		}
 		for i := range objs {
@@ -480,5 +514,5 @@ func (p *apiserverWriteStormCheck) stormFluxTargets(ctx context.Context,
 				gvr: gvr, ns: o.GetNamespace(), name: o.GetName(), obj: o})
 		}
 	}
-	return out
+	return out, allOK
 }

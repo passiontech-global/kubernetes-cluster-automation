@@ -113,8 +113,17 @@ func (p *olmHealthCheck) olmCRPatch(gvr schema.GroupVersionResource,
 	o *unstructured.Unstructured) func(context.Context, []byte) error {
 
 	return func(ctx context.Context, data []byte) error {
-		_, err := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).Patch(ctx,
-			o.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+		ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
+		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    o,
+			Action: "stamp-olm-unhealthy",
+			Now:    p.Now(),
+		}, func(pctx context.Context) error {
+			_, perr := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).Patch(pctx,
+				o.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
+			return perr
+		})
 		return err
 	}
 }

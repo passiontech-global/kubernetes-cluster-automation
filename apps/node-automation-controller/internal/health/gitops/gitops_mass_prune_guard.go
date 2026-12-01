@@ -325,22 +325,37 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		metrics.IncError(c.Name)
 		return false
 	}
-	if _, err := c.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Patch(
-		ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           u,
+		Action:        "mass-prune-suspend-kustomization",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		_, err := c.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Patch(
+			pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
 		switch {
-		case apierrors.IsForbidden(err):
-			heal.RefundGrant(now)
+		case apierrors.IsForbidden(perr):
 			log.V(1).Info("WARN: Flux Kustomization mass-prune suspend forbidden (RBAC pending)",
 				"object", ns+"/"+name)
-		case kube.IsCRDAbsent(err):
-			heal.RefundGrant(now)
+		case kube.IsCRDAbsent(perr):
+			if !apierrors.IsNotFound(perr) {
+				heal.RefundGrant(now)
+			}
 			log.V(1).Info("WARN: Flux Kustomization mass-prune suspend target not found (404)",
-				"object", ns+"/"+name, "error", err)
+				"object", ns+"/"+name, "error", perr)
 			return true
 		default:
 			metrics.IncError(c.Name)
-			log.Error(err, "Flux Kustomization mass-prune suspend failed", "object", ns+"/"+name)
+			log.Error(perr, "Flux Kustomization mass-prune suspend failed", "object", ns+"/"+name)
 		}
+		return false
+	}
+	if !executed {
 		return false
 	}
 	c.suspendHealed.Stamp(ck, now)

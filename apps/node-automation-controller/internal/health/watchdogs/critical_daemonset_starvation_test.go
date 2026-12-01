@@ -7,15 +7,20 @@
 package watchdogs
 
 import (
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // starvedDS builds a DaemonSet with the given desired count and
@@ -184,5 +189,44 @@ func TestCriticalDSNilRequiredAffinityNoPanic(t *testing.T) {
 				"reason": "zero_desired"}) == nil {
 			t.Fatalf("%s missing zero_desired gauge", name)
 		}
+	}
+}
+
+func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	depDS := starvedDS("node-ops", "legacy-ds-b13", 3,
+		map[string]string{"beta.kubernetes.io/os": "linux"})
+	cs := fake.NewSimpleClientset(depDS, gaNode("node-a"))
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	ch := &criticalDaemonSetStarvationCheck{Deps: d}
+
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameCriticalDSStarvation: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	if res.Pass {
+		t.Fatal("expected FAIL on deprecated selector")
+	}
+	heal.ConfigureDryRun(false, nil)
+
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+		t.Fatal("critical-ds compat-label patch with patched==0 leaked fleet budget grant")
+	}
+
+	// Simulate AllDaemonSets error on next sweep -> active gauge must carry forward.
+	cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver down")
+	})
+	d.InvalidateDaemonSets(ctx)
+	resErr := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	if resErr.Infra == nil {
+		t.Fatal("expected Infra error on daemonsets list failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_critical_daemonset_starvation",
+		map[string]string{"namespace": "node-ops", "name": "legacy-ds-b13", "reason": "deprecated_selector"}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected active gauge carried on AllDaemonSets error, got %v", m)
 	}
 }

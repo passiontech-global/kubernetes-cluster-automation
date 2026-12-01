@@ -23,6 +23,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -68,6 +69,7 @@ type orphanScrapeTarget struct {
 	name      string
 	uid       types.UID
 	createdAt time.Time
+	obj       metav1.Object
 }
 
 // isManagedScrapeObject reports whether obj has an ownerReference or carries
@@ -141,6 +143,7 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 				name:      name,
 				uid:       obj.GetUID(),
 				createdAt: obj.GetCreationTimestamp().Time,
+				obj:       obj,
 			})
 		}
 	}
@@ -167,9 +170,18 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 				log.Info("DELETE: orphan scrape CRD (>7d unmanaged)",
 					"kind", t.kind, "object", t.ns+"/"+t.name, "uid", t.uid)
 			},
-			Delete: func(ctx context.Context, t orphanScrapeTarget) error {
-				return p.Dyn.Resource(t.gvr).Namespace(t.ns).Delete(ctx,
-					t.name, kube.UIDDeleteOptions(t.uid, ""))
+			Delete: func(dctx context.Context, t orphanScrapeTarget) error {
+				dctx = heal.WithModuleIfUnset(dctx, CheckNameAPIObjectSprawlReportGC)
+				_, err := heal.DeleteObject(dctx, heal.MutationOpts{
+					CS:     p.CS,
+					Obj:    t.obj,
+					Action: "gc-orphan-scrape-" + t.kind,
+					Now:    now,
+				}, func(octx context.Context) error {
+					return p.Dyn.Resource(t.gvr).Namespace(t.ns).Delete(octx,
+						t.name, kube.UIDDeleteOptions(t.uid, ""))
+				})
+				return err
 			},
 			OnError: func(log logr.Logger, t orphanScrapeTarget, err error) {
 				switch {

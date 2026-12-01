@@ -243,4 +243,66 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 			t.Fatalf("sweep 2 expected ES unblock PUT=1, got res=%+v puts=%d", res2, puts.Load())
 		}
 	})
+
+	t.Run("transient_es_probe_error_preserves_streak_and_fallback_client_bounded", func(t *testing.T) {
+		var failES atomic.Bool
+		var puts atomic.Int32
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				puts.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if failES.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"logs":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+		}))
+		t.Cleanup(esSrv.Close)
+
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "kubelet_volume_stats_available_bytes") {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"logging","persistentvolumeclaim":"my-custom-store-0"},"value":[1700000000,"0.35"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(promSrv.Close)
+
+		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = promSrv.URL
+		p.HTTPClient = promSrv.Client()
+		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+
+		// Sweep 1: streak=1.
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 {
+			t.Fatalf("sweep 1 streak = %d, want 1", got)
+		}
+
+		// Sweep 2: transient 503 -> streak must stay 1 (neither reset to 0 nor incremented to 2).
+		failES.Store(true)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 || puts.Load() != 0 {
+			t.Fatalf("transient error must keep streak=1 without unblock, got streak=%d puts=%d", got, puts.Load())
+		}
+
+		// Sweep 3: ES recovers -> streak advances to 2 and unblocks.
+		failES.Store(false)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if puts.Load() != 1 {
+			t.Fatalf("expected unblock PUT=1 after recovery, got %d", puts.Load())
+		}
+
+		// Fallback HTTP client must have a non-zero timeout (never http.DefaultClient).
+		chk.HTTPClient = nil
+		if c := chk.httpClientOrDefault(); c == http.DefaultClient || c.Timeout <= 0 {
+			t.Fatalf("expected timeout-bounded fallback http.Client, got %+v", c)
+		}
+	})
 }

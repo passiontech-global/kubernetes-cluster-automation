@@ -7,6 +7,7 @@
 package watchdogs
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -367,5 +369,53 @@ func TestWriteStormRestoreDeferredDuringMaintenance(t *testing.T) {
 	got, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("restore mutated Flux object while maintenance mutex was held")
+	}
+}
+
+func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	// 1) Dry-run suppresses all suspend patches (patched == 0) -> budget must refund!
+	ks := fluxKS("apps", "active-ks", false, nil, true)
+	dyn := probetest.OpDyn(ks)
+	d, _ := stormDeps(t, 200, 3, nil)
+	d.Dyn = dyn
+	probetest.FreezeNow(d, now)
+	ch := stormCheck(d, true)
+	ch.seen.Seed("storm", now.Add(-writeStormMinAge-time.Minute))
+
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerWriteStorm: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+	_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	heal.ConfigureDryRun(false, nil)
+
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+		t.Fatal("write-storm suspend with patched==0 leaked fleet budget grant")
+	}
+
+	// 2) Single-GVR list failure during restore must NOT skip restoring healthy GVR objects!
+	now2 := now.Add(2 * time.Hour)
+	stampedKS := fluxKS("apps", "was-stormed", true,
+		map[string]string{kube.AnnoWriteStormSuspendedBy: "2025-01-01T00:00:00Z"}, true)
+	dyn2 := probetest.OpDyn(stampedKS)
+	dyn2.PrependReactor("list", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, context.DeadlineExceeded
+	})
+	d2, _ := stormDeps(t, 0, 0, nil)
+	d2.Dyn = dyn2
+	probetest.FreezeNow(d2, now2)
+	ch2 := stormCheck(d2, true)
+	ch2.suspended = true
+	ch2.reliefDue = true
+
+	_ = ch2.Run(probetest.SweepCtx(ctx, ch2.Deps))
+	got, _ := dyn2.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
+		t.Fatal("single-GVR list failure aborted restore of Kustomization")
+	}
+	if !ch2.reliefDue {
+		t.Fatal("partial GVR restore failure must keep reliefDue armed for retry")
 	}
 }

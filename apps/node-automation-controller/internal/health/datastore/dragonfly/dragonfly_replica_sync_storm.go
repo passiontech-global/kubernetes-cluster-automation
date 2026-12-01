@@ -68,16 +68,19 @@ func init() {
 }
 
 // isDragonflyPod reports whether the pod belongs to a
-// Dragonfly/Valkey workload — app.kubernetes.io/name=dragonfly per
-// the fluxcd shared-spec, with part-of/created-by fallbacks.
+// Dragonfly/Valkey workload — standard app/part-of/component/created-by
+// label keys (avoiding arbitrary unrelated label values).
 func isDragonflyPod(pod *corev1.Pod) bool {
-	if pod.Labels["app.kubernetes.io/name"] == "dragonfly" ||
-		pod.Labels["app.kubernetes.io/part-of"] == "dragonfly" ||
-		pod.Labels["app.kubernetes.io/created-by"] == "dragonfly-operator" {
+	if pod.Labels["app.kubernetes.io/created-by"] == "dragonfly-operator" {
 		return true
 	}
-	for _, v := range pod.Labels {
-		if strings.Contains(v, "dragonfly") {
+	for _, key := range []string{
+		"app.kubernetes.io/name",
+		"app",
+		"app.kubernetes.io/part-of",
+		"app.kubernetes.io/component",
+	} {
+		if strings.Contains(pod.Labels[key], "dragonfly") {
 			return true
 		}
 	}

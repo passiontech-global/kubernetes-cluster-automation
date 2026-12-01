@@ -257,11 +257,20 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	if !proceed {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxHRRetries)
 	if err := heal.StampPersistedMulti(ctx, hr,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.Dyn.Resource(gvr).Namespace(hr.GetNamespace()).
-				Patch(ctx, hr.GetName(), types.MergePatchType, data,
-					metav1.PatchOptions{})
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    hr,
+				Action: "helmrelease-retry-stamp",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.Dyn.Resource(gvr).Namespace(hr.GetNamespace()).
+					Patch(pctx, hr.GetName(), types.MergePatchType, data,
+						metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		},
 		// requestedAt asks for a reconcile, forceAt skips the

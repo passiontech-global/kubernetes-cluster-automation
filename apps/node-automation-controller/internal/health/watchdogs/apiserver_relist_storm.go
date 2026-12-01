@@ -30,6 +30,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -295,17 +296,30 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	case !proceed:
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	patched := 0
 	for _, cj := range targets {
 		patch := []byte(fmt.Sprintf(
 			`{"spec":{"suspend":true},"metadata":{"annotations":{%q:%q}}}`,
 			kube.AnnoRelistStormSuspendedBy,
 			now.Format(time.RFC3339)))
-		if _, err := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(ctx,
-			cj.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    cj,
+			Action: "relist-storm-suspend",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, perr := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(pctx,
+				cj.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			metrics.IncError(p.Name)
 			log.Error(err, "relist storm cronjob suspend failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		log.Info("ACTION: suspended cronjob for relist-storm relief",
@@ -322,12 +336,14 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 	// Stamp the relief cooldown only when the pass DELIVERED at
 	// least one suspend — a pass whose every patch failed (or
 	// whose gate deferred mid-loop) must not suppress the next
-	// storm sweep's retry for the whole window.
+	// storm sweep's retry for the whole window, and refunds its grant.
 	if patched > 0 {
 		p.Heals.Stamp(ck, now)
 		// spec.suspend landed — later checks must see the patched
 		// CronJobs, not the pre-patch census.
 		p.InvalidateCronJobs(ctx)
+	} else {
+		heal.RefundGrant(now)
 	}
 }
 
@@ -366,16 +382,31 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	case !proceed:
 		return false
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIServerRelistStorm)
 	ok := true
+	restored := 0
 	for _, cj := range targets {
 		patch := []byte(fmt.Sprintf(
 			`{"spec":{"suspend":false},"metadata":{"annotations":{%q:null}}}`,
 			kube.AnnoRelistStormSuspendedBy))
-		if _, err := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(ctx,
-			cj.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    cj,
+			Action: "relist-storm-restore",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, perr := p.CS.BatchV1().CronJobs(cj.Namespace).Patch(pctx,
+				cj.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			metrics.IncError(p.Name)
 			log.Error(err, "relist storm cronjob restore failed",
 				"cronjob", cj.Namespace+"/"+cj.Name)
+			ok = false
+			continue
+		}
+		if !executed {
 			ok = false
 			continue
 		}
@@ -385,6 +416,10 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 		// check must not resurrect the cleared stamp off the
 		// pre-patch snapshot.
 		kube.RecordAnnoPatch(ctx, cj, patch)
+		restored++
+	}
+	if restored == 0 {
+		heal.RefundGrant(now)
 	}
 	if ok {
 		// Every restore patch landed — refresh the CronJob census

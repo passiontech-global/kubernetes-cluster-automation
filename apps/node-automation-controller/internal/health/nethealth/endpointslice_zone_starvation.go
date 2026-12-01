@@ -29,7 +29,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -277,14 +276,25 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 	if !proceed {
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameEndpointSliceZoneStarvation)
 	patch := []byte(`{"metadata":{"annotations":{"service.kubernetes.io/topology-mode":null}}}`)
-	if _, err := p.CS.CoreV1().Services(svc.Namespace).Patch(
-		ctx, svc.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
-			heal.RefundGrant(now)
-		}
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           svc,
+		Action:        "strip-topology-mode",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		_, perr := p.CS.CoreV1().Services(svc.Namespace).Patch(
+			pctx, svc.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return perr
+	})
+	if err != nil {
 		log.Error(err, "strip conflicting topology-mode annotation failed",
 			"service", svc.Namespace+"/"+svc.Name)
+		return
+	}
+	if !executed {
 		return
 	}
 	legacyMode := kube.EffectiveAnno(ctx, svc, corev1.AnnotationTopologyMode)

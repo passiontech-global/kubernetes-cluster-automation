@@ -352,14 +352,23 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		}
 	}
 
-	if err := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(
-		ctx, pvc.Name, kube.UIDDeleteOptions(livePVC.UID, metav1.DeletePropagationBackground)); err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			heal.RefundGrant(now)
-			return false
-		}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
+	executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           livePVC,
+		Action:        "gc-orphan-sts-pvc",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(dctx context.Context) error {
+		return c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(
+			dctx, pvc.Name, kube.UIDDeleteOptions(livePVC.UID, metav1.DeletePropagationBackground))
+	})
+	if derr != nil {
 		metrics.IncError(c.Name)
-		log.Error(err, "GC orphan StatefulSet PVC failed", "pvc", pvcKey)
+		log.Error(derr, "GC orphan StatefulSet PVC failed", "pvc", pvcKey)
+		return false
+	}
+	if !executed {
 		return false
 	}
 	kube.MarkPVCDeleted(ctx, livePVC.UID)

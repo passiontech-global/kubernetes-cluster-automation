@@ -489,10 +489,10 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 
-		if err := c.patchPVCStorage(ctx, pvc, targetQty, baselineQty, !hasBaseline); err != nil {
+		executed, err := c.patchPVCStorage(ctx, pvc, targetQty, baselineQty, !hasBaseline, now)
+		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 				heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
-				heal.RefundGrant(now)
 				if apierrors.IsForbidden(err) {
 					log.V(1).Info("WARN: pvc-auto-expand patch forbidden", "pvc", key, "error", err)
 				}
@@ -500,6 +500,10 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			}
 			metrics.IncError(c.Name)
 			log.Error(err, "pvc-auto-expand patch failed", "pvc", key, "target", targetQty.String())
+			continue
+		}
+		if !executed {
+			heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
 			continue
 		}
 
@@ -602,7 +606,8 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 	targetQty resource.Quantity,
 	baselineQty resource.Quantity,
 	setBaselineAnno bool,
-) error {
+	now time.Time,
+) (bool, error) {
 	patch := map[string]any{
 		"spec": map[string]any{
 			"resources": map[string]any{
@@ -625,17 +630,29 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 	}
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {
-		return fmt.Errorf("marshal pvc expand patch: %w", err)
+		heal.RefundGrant(now)
+		return false, fmt.Errorf("marshal pvc expand patch: %w", err)
 	}
-	if _, err := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
-		ctx, pvc.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{},
-	); err != nil {
-		return err
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCAutoExpand)
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           pvc,
+		Action:        "expand-pvc-storage",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		_, perr := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
+			pctx, pvc.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{},
+		)
+		return perr
+	})
+	if err != nil || !executed {
+		return false, err
 	}
 	if len(annoPatchBytes) > 0 {
 		kube.RecordAnnoPatch(ctx, pvc, annoPatchBytes)
 	}
-	return nil
+	return true, nil
 }
 
 func pvcHasActiveResizeCondition(pvc *corev1.PersistentVolumeClaim) bool {

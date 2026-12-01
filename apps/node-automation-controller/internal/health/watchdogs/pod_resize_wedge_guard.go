@@ -67,6 +67,7 @@ type podResizeWedgeGuardCheck struct {
 	firstSeen     state.FirstSeenLedger
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
+	healedTargets map[string]bool
 }
 
 // NewPodResizeWedgeGuardCheck constructs the pod-resize-wedge-guard check.
@@ -90,6 +91,7 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
+	activeTargets := map[string]bool{}
 	var evictCandidates []*corev1.Pod
 	seenEvict := map[string]bool{}
 
@@ -104,6 +106,10 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 			reason, matched := classifyPodResizeCondition(cond)
 			if !matched {
 				continue
+			}
+
+			if ctrl := metav1.GetControllerOf(pod); ctrl != nil {
+				activeTargets[pod.Namespace+"."+ctrl.Name] = true
 			}
 
 			persisted := false
@@ -150,6 +156,13 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+
+	for prev := range c.healedTargets {
+		if !activeTargets[prev] {
+			heal.RecordTargetHealthy(CheckNamePodResizeWedgeGuard, prev)
+			delete(c.healedTargets, prev)
+		}
+	}
 
 	if c.evictEnabled && len(evictCandidates) > 0 {
 		c.evictDeferredPods(ctx, pods, evictCandidates, now)
@@ -243,6 +256,10 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 			}
 		case evicted:
 			attempted++
+			if c.healedTargets == nil {
+				c.healedTargets = map[string]bool{}
+			}
+			c.healedTargets[targetKey] = true
 			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodResizeWedgeGuard).Inc()
 			log.Info("EVICT: wedged PodResizePending(Deferred) pod evicted for reschedule", "pod", podKey)
 		}

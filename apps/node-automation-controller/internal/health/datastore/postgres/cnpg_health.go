@@ -353,10 +353,10 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 				continue
 			}
 			var nextRV string
-			if err := p.unfenceCNPGInstance(ctx, cr, curRV, inst,
-				instances, removed, &nextRV); err != nil {
+			executed, err := p.unfenceCNPGInstance(ctx, cr, curRV, inst,
+				instances, removed, now, &nextRV)
+			if err != nil {
 				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-					heal.RefundGrant(now)
 					log.Info("SKIP: cnpg unfence raced (cluster changed or gone)",
 						"cluster", ns+"/"+name, "instance", inst, "error", err)
 					break
@@ -364,6 +364,9 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 				metrics.IncError(p.Name)
 				log.Error(err, "cnpg unfence patch failed",
 					"cluster", ns+"/"+name, "instance", inst)
+				continue
+			}
+			if !executed {
 				continue
 			}
 			if nextRV != "" {
@@ -477,7 +480,7 @@ func cnpgInstanceOnHealthyNode(ctx context.Context, nsPods []*corev1.Pod,
 // patch error; the caller stamps the cooldown only on success.
 func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 	ctx context.Context, cr *unstructured.Unstructured, curRV, inst string,
-	all []string, removed map[string]bool, nextRV *string) error {
+	all []string, removed map[string]bool, now time.Time, nextRV *string) (bool, error) {
 
 	var next []string
 	for _, s := range all {
@@ -497,20 +500,37 @@ func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 	if len(next) > 0 {
 		enc, err := json.Marshal(next)
 		if err != nil {
-			return err
+			heal.RefundGrant(now)
+			return false, err
 		}
 		patch["metadata"].(map[string]any)["annotations"].(map[string]any)[cnpgFencedInstancesAnno] = string(enc)
 	}
 	data, err := json.Marshal(patch)
 	if err != nil {
-		return err
+		heal.RefundGrant(now)
+		return false, err
 	}
-	patched, err := p.Dyn.Resource(kube.GVRCNPGCluster).
-		Namespace(cr.GetNamespace()).Patch(
-		ctx, cr.GetName(), types.MergePatchType, data,
-		metav1.PatchOptions{})
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
+	var patched *unstructured.Unstructured
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           cr,
+		Action:        "cnpg-unfence-instance",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		var perr error
+		patched, perr = p.Dyn.Resource(kube.GVRCNPGCluster).
+			Namespace(cr.GetNamespace()).Patch(
+			pctx, cr.GetName(), types.MergePatchType, data,
+			metav1.PatchOptions{})
+		return perr
+	})
 	if err != nil {
-		return err
+		return false, err
+	}
+	if !executed {
+		return false, nil
 	}
 	kube.RecordAnnoPatch(ctx, cr, data)
 	// Hand the fresh RV back OUT — never onto cr itself (the census
@@ -518,5 +538,5 @@ func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 	if patched != nil {
 		*nextRV = patched.GetResourceVersion()
 	}
-	return nil
+	return true, nil
 }

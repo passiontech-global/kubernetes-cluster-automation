@@ -409,16 +409,29 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		return false
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	attempted := false
 	taintedAny := false
 	for _, w := range untainted {
-		attempted = true
-		if err := kube.TaintNode(ctx, c.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
-			corev1.TaintEffectPreferNoSchedule); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     c.CS,
+			Obj:    w,
+			Action: "taint-zone-gray-failure",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			return kube.TaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey, zoneGrayTaintValue,
+				corev1.TaintEffectPreferNoSchedule)
+		})
+		if err != nil {
+			attempted = true
 			metrics.IncError(c.Name)
 			log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
 			continue
 		}
+		if !executed {
+			continue
+		}
+		attempted = true
 		taintedAny = true
 	}
 	if !attempted {
@@ -442,16 +455,30 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 	if len(b.taintedWorkers) == 0 {
 		return true
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
+	now := c.Now()
 	allUntainted := true
 	untaintedAny := false
 	for _, w := range b.taintedWorkers {
 		if zoneGrayIsControlPlane(w) {
 			continue
 		}
-		if err := kube.UntaintNode(ctx, c.CS, w.Name, zoneGrayTaintKey); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     c.CS,
+			Obj:    w,
+			Action: "untaint-zone-gray-failure",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			return kube.UntaintNode(pctx, c.CS, w.Name, zoneGrayTaintKey)
+		})
+		if err != nil {
 			allUntainted = false
 			metrics.IncError(c.Name)
 			log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
+			continue
+		}
+		if !executed {
+			allUntainted = false
 			continue
 		}
 		untaintedAny = true

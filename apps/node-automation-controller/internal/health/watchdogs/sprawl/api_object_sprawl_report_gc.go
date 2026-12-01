@@ -19,6 +19,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -485,10 +486,25 @@ func (p *apiObjectSprawlReportGCCheck) reportOwnerGone(ctx context.Context,
 func (p *apiObjectSprawlReportGCCheck) deleteOrphanReport(ctx context.Context,
 	log logr.Logger, rk sprawlKindRef, obj metav1.Object) bool {
 
-	err := p.Dyn.Resource(rk.gvr).Namespace(obj.GetNamespace()).Delete(ctx,
-		obj.GetName(), kube.UIDDeleteOptions(obj.GetUID(), ""))
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPIObjectSprawlReportGC)
+	now := time.Now()
+	if p.Deps != nil && p.Now != nil {
+		now = p.Now()
+	}
+	executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    obj,
+		Action: "gc-orphan-" + rk.kind,
+		Now:    now,
+	}, func(dctx context.Context) error {
+		return p.Dyn.Resource(rk.gvr).Namespace(obj.GetNamespace()).Delete(dctx,
+			obj.GetName(), kube.UIDDeleteOptions(obj.GetUID(), ""))
+	})
 	switch {
 	case err == nil:
+		if !executed {
+			return false
+		}
 		ephemeralReportsDeletedTotal.WithLabelValues(rk.kind).Inc()
 		log.Info("DELETE: orphaned report — owner gone",
 			"kind", rk.kind, "object", obj.GetNamespace()+"/"+obj.GetName())

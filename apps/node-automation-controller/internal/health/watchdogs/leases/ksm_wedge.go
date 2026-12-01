@@ -119,10 +119,19 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 		// (and dies with it) for a restarted operator to resume
 		// rather than re-arming a signature that already held.
 		stampPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.CS.CoreV1().Pods(pod.Namespace).Patch(ctx,
-				pod.Name, types.MergePatchType, data,
-				metav1.PatchOptions{})
-			if err == nil {
+			ctx = heal.WithModuleIfUnset(ctx, CheckNameControllerLeaseGuard)
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    pod,
+				Action: "stamp-ksm-wedge",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.CS.CoreV1().Pods(pod.Namespace).Patch(pctx,
+					pod.Name, types.MergePatchType, data,
+					metav1.PatchOptions{})
+				return perr
+			})
+			if err == nil && executed {
 				kube.RecordAnnoPatch(ctx, pod, data)
 			}
 			return err

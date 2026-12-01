@@ -136,6 +136,12 @@ func (p *controllerLeaseGuardCheck) healStaleLeaseController(
 			oldest = &targets[i]
 		}
 	}
+	if metav1.GetControllerOf(oldest) == nil {
+		log.Info("skip controller lease heal: standalone pod has no controller owner",
+			"lease", lease.Namespace+"/"+lease.Name,
+			"pod", oldest.Namespace+"/"+oldest.Name)
+		return
+	}
 	p.DeletePodHeal(ctx, log, CheckNameControllerLeaseGuard,
 		lease.Namespace+"/"+lease.Name, oldest, leasePodHealCooldown, now)
 }

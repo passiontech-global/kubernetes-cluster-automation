@@ -21,6 +21,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -239,6 +240,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			"node", node, "error", err)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCiliumNodeIPAM)
 	reaped := 0
 	for _, pod := range pods {
 		if pod.DeletionTimestamp != nil ||
@@ -249,10 +251,19 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 		if reaped >= ciliumIPAMMaxReaps {
 			break
 		}
-		err := p.CS.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name,
-			kube.UIDDeleteOptions(pod.UID, ""))
+		var rawErr error
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    pod,
+			Action: "reap-terminal-pod",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			rawErr = p.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name,
+				kube.UIDDeleteOptions(pod.UID, ""))
+			return rawErr
+		})
 		switch {
-		case apierrors.IsNotFound(err), apierrors.IsConflict(err):
+		case apierrors.IsNotFound(rawErr), apierrors.IsConflict(rawErr):
 			// Already gone, or recreated under a fresh UID — no
 			// delete was delivered, but tombstone the observed UID
 			// so later sweep readers hide it. No cooldown stamp.
@@ -261,7 +272,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			metrics.IncError(p.Name)
 			log.Error(err, "terminal pod reap failed",
 				"pod", pod.Namespace+"/"+pod.Name)
-		default:
+		case executed:
 			// heal.DeletePod's tombstone contract, without the
 			// budget/mutex/heal-counter side effects.
 			kube.MarkPodDeleted(ctx, pod.UID)

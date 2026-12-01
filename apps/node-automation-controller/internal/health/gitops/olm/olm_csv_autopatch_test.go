@@ -14,13 +14,16 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // ---------------------------------------------------------------------------
@@ -600,5 +603,27 @@ func TestAutoPatchOperatorCSVsGateAndStamp(t *testing.T) {
 	if patches != 0 {
 		t.Fatalf("re-patched %d times inside the persisted cooldown, want 0",
 			patches)
+	}
+}
+
+func TestAutoPatchOperatorCSVsRefundsBudgetOnForbiddenAndDryRun(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	csv := argocdOperatorCSV("argocd-operator.v2.7.1")
+	dyn := probetest.OpDyn(csv)
+	dyn.PrependReactor("patch", "clusterserviceversions",
+		func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "operators.coreos.com", Resource: "clusterserviceversions"},
+				csv.GetName(), nil)
+		})
+	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	chk := probetest.MustCheck[*olmHealthCheck](t, p)
+
+	chk.autoPatchOperatorCSVs(ctx, logr.Discard(), base)
+	if proceed, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "verify-budget", time.Minute, base); !proceed {
+		t.Fatal("403 Forbidden on CSV autopatch leaked fleet budget grant")
 	}
 }

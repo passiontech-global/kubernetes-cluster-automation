@@ -130,7 +130,6 @@ type taintSyncAxis struct {
 	emittedLedger *state.GaugeLedger[string]
 	gauge         *prometheus.GaugeVec
 	minorityGuard bool
-	enforceDryRun bool
 	label         string
 	condName      string
 	taintAction   string
@@ -165,6 +164,8 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		gauge:         cpuStealTaintedGauge,
 		label:         "cpu-steal",
 		condName:      "CPUStealPressure",
+		taintAction:   "taint-cpu-steal",
+		untaintAction: "untaint-cpu-steal",
 	})
 	thermalRes := p.reconcileAxis(ctx, log, nodes, now, taintSyncAxis{
 		condType:      cpuThermalCond,
@@ -179,7 +180,6 @@ func (p *cpuStealTaintSyncCheck) Run(ctx context.Context) probefw.Result {
 		emittedLedger: &p.thermalEmitted,
 		gauge:         cpuThermalTaintedGauge,
 		minorityGuard: true,
-		enforceDryRun: true,
 		label:         "cpu-thermal",
 		condName:      "CPUThermalThrottled",
 		taintAction:   "taint-cpu-thermal",
@@ -262,8 +262,11 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 		// re-armed the window would keep an already-quiet worker
 		// tainted a full extra 10m).
 		annoPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.CS.CoreV1().Nodes().Patch(ctx, n.Name,
-				types.MergePatchType, data, metav1.PatchOptions{})
+			_, err := p.applyMutation(ctx, n, "stamp-clear-window", now, false, func(pctx context.Context) error {
+				_, perr := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+					types.MergePatchType, data, metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		}
 		if condTrue[n.Name] {
@@ -305,15 +308,13 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 								"node", n.Name, "reason", reason)
 						} else {
 							executed, err := p.applyMutation(ctx, n, axis.taintAction, now,
-								axis.enforceDryRun, true, func(ctx context.Context) error {
+								true, func(ctx context.Context) error {
 									return kube.TaintNode(ctx, p.CS, n.Name,
 										axis.taintKey, axis.taintValue,
 										corev1.TaintEffectPreferNoSchedule)
 								})
 							if err != nil {
-								if axis.enforceDryRun {
-									heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
-								}
+								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
 								metrics.IncError(p.Name)
 								log.Error(err, axis.label+" taint failed", "node", n.Name)
 							} else if !executed {
@@ -337,7 +338,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 					n, axis.clearAnnoKey, n.Name,
 					axis.clearMinAge, now, annoPatch) {
 					executed, err := p.applyMutation(ctx, n, axis.untaintAction, now,
-						axis.enforceDryRun, false, func(ctx context.Context) error {
+						false, func(ctx context.Context) error {
 							return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
 						})
 					if err != nil {
@@ -369,14 +370,9 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 }
 
 func (p *cpuStealTaintSyncCheck) applyMutation(ctx context.Context, obj metav1.Object,
-	action string, now time.Time, enforceDryRun, budgetGranted bool,
+	action string, now time.Time, budgetGranted bool,
 	fn func(context.Context) error) (bool, error) {
-	if !enforceDryRun {
-		if err := fn(ctx); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCPUStealTaintSync)
 	return heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            p.CS,
 		Obj:           obj,

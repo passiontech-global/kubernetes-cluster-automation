@@ -383,11 +383,13 @@ func TestLeaseGuardFlapping(t *testing.T) {
 // the wedged-elector signature — FAIL + gauge and the oldest Running
 // controller pod gets a UID-preconditioned delete.
 func TestLeaseGuardExpiredLeaseBouncesHolder(t *testing.T) {
+	holder := probetest.ReadyPodWithIP("kube-system",
+		"cilium-operator-7d9f4d5b8c-x1", "10.0.0.9", nil)
+	holder.OwnerReferences = ksmOwnerRef("cilium-operator-7d9f4d5b8c")
 	cs := fake.NewSimpleClientset(
 		cpLease("kube-system", "cilium-operator",
 			"cilium-operator-7d9f4d5b8c-x1_abc", 20*time.Minute, 1, time.Now()),
-		probetest.ReadyPodWithIP("kube-system",
-			"cilium-operator-7d9f4d5b8c-x1", "10.0.0.9", nil))
+		holder)
 	_, ch := leaseGuardProber(cs)
 
 	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
@@ -408,11 +410,13 @@ func TestLeaseGuardExpiredLeaseBouncesHolder(t *testing.T) {
 // The 30m cooldown suppresses a repeat bounce: the lease is still
 // stale (still FAIL) but the respawned holder pod survives.
 func TestLeaseGuardExpiredLeaseCooldown(t *testing.T) {
+	orig := probetest.ReadyPodWithIP("kube-system",
+		"cool-op-5bd4f9b7c9-x2", "10.0.0.11", nil)
+	orig.OwnerReferences = ksmOwnerRef("cool-op-5bd4f9b7c9")
 	cs := fake.NewSimpleClientset(
 		cpLease("kube-system", "cool-op",
 			"cool-op-5bd4f9b7c9-x2_def", 20*time.Minute, 1, time.Now()),
-		probetest.ReadyPodWithIP("kube-system",
-			"cool-op-5bd4f9b7c9-x2", "10.0.0.11", nil))
+		orig)
 	_, ch := leaseGuardProber(cs)
 
 	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
@@ -427,6 +431,7 @@ func TestLeaseGuardExpiredLeaseCooldown(t *testing.T) {
 	// cooldown must not delete it again.
 	respawn := probetest.ReadyPodWithIP("kube-system",
 		"cool-op-5bd4f9b7c9-x2", "10.0.0.12", nil)
+	respawn.OwnerReferences = ksmOwnerRef("cool-op-5bd4f9b7c9")
 	respawn.UID = types.UID("uid-respawn")
 	if _, err := cs.CoreV1().Pods("kube-system").
 		Create(ctx, respawn, metav1.CreateOptions{}); err != nil {
@@ -723,5 +728,24 @@ func TestCarryNamespaceRestoresHeldState(t *testing.T) {
 	}
 	if liveLeases["flux-system/op-b"] {
 		t.Fatal("flux-system's transitions leaked into kube-system's carry")
+	}
+}
+
+// Standalone pods (GetControllerOf == nil) matching an expired lease's
+// holderIdentity or "<lease>-*" prefix must still trigger detection but
+// must never be deleted because no controller would recreate them.
+func TestLeaseGuardSkipsStandalonePodHeal(t *testing.T) {
+	lease := cpLease("kube-system", "solo-worker", "solo-worker-pod_123",
+		20*time.Minute, 1, time.Now())
+	standalone := probetest.ReadyPodWithIP("kube-system", "solo-worker-pod", "10.0.0.55", nil)
+	cs := fake.NewSimpleClientset(lease, standalone)
+	_, ch := leaseGuardProber(cs)
+
+	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	if res.Pass {
+		t.Fatal("expired lease with running standalone pod must fail")
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "solo-worker-pod", metav1.GetOptions{}); err != nil {
+		t.Fatalf("standalone pod without controller owner was deleted: %v", err)
 	}
 }

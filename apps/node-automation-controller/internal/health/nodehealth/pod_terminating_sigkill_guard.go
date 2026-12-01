@@ -569,6 +569,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 	now time.Time,
 	findings []podTerminatingFinding,
 ) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePodTerminatingSigkillGuard)
 	cleaned := 0
 	for _, f := range findings {
 		if cleaned >= podTerminatingMaxCleanupsSweep {
@@ -607,24 +608,33 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 			GracePeriodSeconds: ptr.To(int64(0)),
 			Preconditions:      &metav1.Preconditions{UID: ptr.To(f.pod.UID)},
 		}
-		err := c.CS.CoreV1().Pods(f.pod.Namespace).Delete(ctx, f.pod.Name, opts)
+		var rawErr error
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           f.pod,
+			Action:        "force-delete-terminating-pod",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(dctx context.Context) error {
+			rawErr = c.CS.CoreV1().Pods(f.pod.Namespace).Delete(dctx, f.pod.Name, opts)
+			return rawErr
+		})
 		switch {
-		case apierrors.IsNotFound(err):
-			heal.RefundGrant(now)
+		case apierrors.IsNotFound(rawErr):
 			kube.MarkPodDeleted(ctx, f.pod.UID)
 			continue
-		case apierrors.IsConflict(err):
-			heal.RefundGrant(now)
+		case apierrors.IsConflict(rawErr):
 			continue
-		case apierrors.IsForbidden(err):
-			heal.RefundGrant(now)
+		case apierrors.IsForbidden(rawErr):
 			log.V(1).Info("WARN: stuck Terminating pod force-delete forbidden",
-				"pod", f.pod.Namespace+"/"+f.pod.Name, "error", err)
+				"pod", f.pod.Namespace+"/"+f.pod.Name, "error", rawErr)
 			continue
 		case err != nil:
 			metrics.IncError(c.Name)
 			log.Error(err, "stuck Terminating pod force-delete failed",
 				"pod", f.pod.Namespace+"/"+f.pod.Name)
+			continue
+		case !executed:
 			continue
 		}
 

@@ -167,3 +167,46 @@ func TestK8sUpgradeGangGuardCRDAbsentAnd403Skip(t *testing.T) {
 		t.Fatalf("expected graceful pass on 404/403, got %+v", res)
 	}
 }
+
+func TestK8sUpgradeGangGuardPartialScanErrorCarriesActiveGauges(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pgStuck := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "scheduling.k8s.io/v1alpha2",
+		"kind":       "PodGroup",
+		"metadata":   map[string]any{"namespace": "ml", "name": "pg-carry", "uid": "pg-c1"},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type":               "PodGroupScheduled",
+				"status":             "False",
+				"reason":             "PreEnqueue",
+				"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+			}},
+		},
+	}}
+
+	cs := fake.NewSimpleClientset()
+	dyn := testutil.NewFakeDyn(gangListKinds(), pgStuck)
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p)
+
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass {
+		t.Fatal("expected FAIL on stuck PodGroup")
+	}
+
+	// Inject transient 500 on podgroups list -> PodGroup gauge must be carried, not pruned!
+	dyn.PrependReactor("list", "podgroups", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(apierrors.NewBadRequest("boom"))
+	})
+	p.InvalidateUnstructuredGVR(ctx, gvrPodGroupV1Alpha2)
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Infra == nil {
+		t.Fatal("expected Infra error on podgroups list failure")
+	}
+	if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+		"namespace": "ml", "kind": "PodGroup", "name": "pg-carry", "reason": reasonGangPodGroupStuck,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected PodGroup gauge carried across partial scan error, got %v", m)
+	}
+}

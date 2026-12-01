@@ -309,9 +309,11 @@ func TestIsDragonflyPodPredicate(t *testing.T) {
 		want   bool
 	}{
 		{"app.kubernetes.io/name", map[string]string{"app.kubernetes.io/name": "dragonfly"}, true},
+		{"app.kubernetes.io/component", map[string]string{"app.kubernetes.io/component": "dragonfly"}, true},
 		{"part-of", map[string]string{"app.kubernetes.io/part-of": "dragonfly"}, true},
 		{"created-by", map[string]string{"app.kubernetes.io/created-by": "dragonfly-operator"}, true},
-		{"substring value", map[string]string{"app": "dragonfly-df-0"}, true},
+		{"substring value on app", map[string]string{"app": "dragonfly-df-0"}, true},
+		{"arbitrary non-app label ignored", map[string]string{"team": "dragonfly-sre"}, false},
 		{"unrelated", map[string]string{"app": "redis-standalone"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

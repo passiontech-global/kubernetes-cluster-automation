@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -33,6 +34,8 @@ import (
 // ratio. Returns the updated cordoned-worker count.
 func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 	uncordon []string, cordoned int, nodes []corev1.Node) int {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	now := p.Now()
 	slices.Sort(uncordon)
 	nodesDirty := false
 	for _, name := range uncordon {
@@ -52,10 +55,26 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon uncordon patch marshal failed", "node", name)
 			continue
 		}
-		if _, err := p.CS.CoreV1().Nodes().Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		var obj metav1.Object
+		if target != nil {
+			obj = target
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    obj,
+			Action: "node-hang-uncordon",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "hang precordon uncordon patch failed", "node", name)
+			log.Error(perr, "hang precordon uncordon patch failed", "node", name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		nodesDirty = true
@@ -83,6 +102,8 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 // the auto-uncordon.
 func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 	staleStamp []string, nodes []corev1.Node) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	now := p.Now()
 	slices.Sort(staleStamp)
 	nodesDirty := false
 	for _, name := range staleStamp {
@@ -95,10 +116,26 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon stale-stamp patch marshal failed", "node", name)
 			continue
 		}
-		if _, err := p.CS.CoreV1().Nodes().Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		var obj metav1.Object
+		if target != nil {
+			obj = target
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    obj,
+			Action: "node-hang-clear-stale-stamp",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "hang precordon stale-stamp patch failed", "node", name)
+			log.Error(perr, "hang precordon stale-stamp patch failed", "node", name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		nodesDirty = true
@@ -151,6 +188,7 @@ func nodeLocalRemediationActive(ctx context.Context, n *corev1.Node, now time.Ti
 func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 	rep *probefw.SweepReport, nodes []corev1.Node, workers, cordoned int,
 	now time.Time) int {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
 	nodesDirty := false
 	for _, entry := range rep.Sorted() {
 		name, _, _ := strings.Cut(entry, ":")
@@ -193,10 +231,22 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			log.Error(err, "hang precordon patch marshal failed", "node", name)
 			continue
 		}
-		if _, err := p.CS.CoreV1().Nodes().Patch(ctx, name,
-			types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    target,
+			Action: "node-hang-precordon",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "hang precordon patch failed", "node", name)
+			log.Error(perr, "hang precordon patch failed", "node", name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		nodesDirty = true

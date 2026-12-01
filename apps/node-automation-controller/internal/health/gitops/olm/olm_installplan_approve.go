@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -44,6 +43,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		log.Info("WARN: olm installplan scan — list failed", "error", err)
 		return
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
 	for i := range plans {
 		plan := &plans[i]
 		if plan.GetNamespace() != "everest" {
@@ -89,15 +89,25 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			heal.RefundGrant(now)
 			continue
 		}
-		if _, err := p.Dyn.Resource(olmInstallPlanGVR).
-			Namespace(plan.GetNamespace()).Patch(ctx, plan.GetName(),
-			types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				heal.RefundGrant(now)
-			}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            p.CS,
+			Obj:           plan,
+			Action:        "approve-olm-installplan",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(pctx context.Context) error {
+			_, err := p.Dyn.Resource(olmInstallPlanGVR).
+				Namespace(plan.GetNamespace()).Patch(pctx, plan.GetName(),
+				types.MergePatchType, patch, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "olm installplan auto-approve failed",
+			log.Error(perr, "olm installplan auto-approve failed",
 				"installplan", plan.GetNamespace()+"/"+plan.GetName())
+			continue
+		}
+		if !executed {
 			continue
 		}
 		kube.RecordAnnoPatch(ctx, plan, patch)

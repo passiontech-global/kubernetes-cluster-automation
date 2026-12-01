@@ -16,6 +16,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -116,9 +117,10 @@ func init() {
 // reasons — the pair-exclusion key that tells one RollingUpdate's
 // alternating up/down cadence apart from a real tug-of-war.
 type scaleFlapEvent struct {
-	t  time.Time
-	up bool // true = scale up, false = scale down
-	rs string
+	t    time.Time
+	up   bool // true = scale up, false = scale down
+	rs   string
+	name string
 }
 
 // flapKey is the (namespace, kind, name) identity of the workload an
@@ -222,7 +224,7 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		}
 		k := flapKey{ns: ns, kind: io.Kind, name: io.Name}
 		perWorkload[k] = append(perWorkload[k],
-			scaleFlapEvent{t: t, up: up, rs: rs})
+			scaleFlapEvent{t: t, up: up, rs: rs, name: e.Name})
 	}
 
 	var rep probefw.SweepReport
@@ -250,7 +252,22 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		// event's freshest timestamp so a re-emitted event lands by
 		// its latest observation, not its birth.
 		slices.SortFunc(evs, func(a, b scaleFlapEvent) int {
-			return a.t.Compare(b.t)
+			if d := a.t.Compare(b.t); d != 0 {
+				return d
+			}
+			if d := cmp.Compare(a.rs, b.rs); d != 0 {
+				return d
+			}
+			if d := cmp.Compare(a.name, b.name); d != 0 {
+				return d
+			}
+			if a.up != b.up {
+				if !a.up {
+					return -1
+				}
+				return 1
+			}
+			return 0
 		})
 		flips := 0
 		for i := 1; i < len(evs); i++ {

@@ -32,6 +32,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -202,7 +203,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.emitEvents(ctx, log, now, findings)
 
 	if c.gcEnabled && len(findings) > 0 {
-		c.gcTerminalDebugPods(ctx, log, findings)
+		c.gcTerminalDebugPods(ctx, log, now, findings)
 	}
 
 	return rep.Result(&c.emitted, clusterHygieneIssueGauge.DeleteLabelValues,
@@ -269,7 +270,8 @@ func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, log logr.Logg
 	}
 }
 
-func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log logr.Logger, findings []clusterHygieneFinding) {
+func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log logr.Logger, now time.Time, findings []clusterHygieneFinding) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameClusterHygieneGuard)
 	deleted := 0
 	for _, f := range findings {
 		if f.gcPod == nil {
@@ -281,16 +283,25 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 			break
 		}
 		pod := f.gcPod
-		err := c.CS.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
+		var rawErr error
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     c.CS,
+			Obj:    pod,
+			Action: "gc-terminal-debug-pod",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
+			return rawErr
+		})
 		switch {
-		case apierrors.IsNotFound(err):
+		case apierrors.IsNotFound(rawErr):
 			kube.MarkPodDeleted(ctx, pod.UID)
-		case apierrors.IsConflict(err):
+		case apierrors.IsConflict(rawErr):
 			// Recreated with different UID — skip cleanly.
 		case err != nil:
 			metrics.IncError(c.Name)
 			log.Error(err, "orphan terminal debug pod GC failed", "pod", f.target)
-		default:
+		case executed:
 			kube.MarkPodDeleted(ctx, pod.UID)
 			deleted++
 			log.Info("GC: deleted terminal orphan debug pod", "pod", f.target, "phase", pod.Status.Phase)

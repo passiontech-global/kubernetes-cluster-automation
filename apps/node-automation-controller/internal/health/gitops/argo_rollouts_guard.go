@@ -104,15 +104,30 @@ func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	liveFirstSeen := map[string]bool{}
-	rolloutByKey, claimedCanarySvcs, ok := c.scanRollouts(ctx, log, now, &rep, liveFirstSeen)
+	preserveAllFirstSeen := false
+	preserveRouteFirstSeen := false
+	rolloutByKey, claimedCanarySvcs, ok, rolloutsForbidden := c.scanRollouts(ctx, log, now, &rep, liveFirstSeen)
+	if rolloutsForbidden {
+		preserveAllFirstSeen = true
+	}
 	if ok {
-		candidates := c.scanOrphanHTTPRoutes(ctx, log, now, &rep, rolloutByKey, claimedCanarySvcs)
+		candidates, routeForbidden := c.scanOrphanHTTPRoutes(ctx, log, now, &rep, rolloutByKey, claimedCanarySvcs)
+		if routeForbidden {
+			preserveRouteFirstSeen = true
+		}
 		if c.healEnabled && len(candidates) > 0 {
 			c.healOrphanHTTPRoutes(ctx, log, now, candidates)
 		}
 	}
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	if !preserveAllFirstSeen {
+		c.firstSeen.Prune(func(k string) bool {
+			if liveFirstSeen[k] {
+				return true
+			}
+			return preserveRouteFirstSeen && strings.HasPrefix(k, "httproute/")
+		})
+	}
 
 	return rep.Result(&c.emitted, argoRollUnhealthyGauge.DeleteLabelValues,
 		"argo rollouts unhealthy: ", ", ")
@@ -139,15 +154,19 @@ func (c *argoRollGuardCheck) scanRollouts(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) (map[string]*unstructured.Unstructured, map[string]bool, bool) {
+) (map[string]*unstructured.Unstructured, map[string]bool, bool, bool) {
 	rollouts, err := c.safeAllUnstructured(ctx, kube.GVRArgoRollout)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return nil, nil, false
+		if kube.IsCRDAbsent(err) {
+			return nil, nil, false, false
+		}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&c.emitted, "rollout list forbidden (403)")
+			return nil, nil, false, true
 		}
 		rep.CarryLedger(&c.emitted, "rollout list error")
 		rep.InfraErr(fmt.Errorf("list argo rollouts: %w", err))
-		return nil, nil, false
+		return nil, nil, false, true
 	}
 
 	byKey := make(map[string]*unstructured.Unstructured, len(rollouts))
@@ -198,7 +217,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 		}
 	}
 
-	return byKey, claimedCanarySvcs, true
+	return byKey, claimedCanarySvcs, true, false
 }
 
 func argoRollConditionSince(r *unstructured.Unstructured, typesWanted ...string) time.Time {
@@ -238,32 +257,41 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	rep *probefw.SweepReport,
 	rolloutByKey map[string]*unstructured.Unstructured,
 	claimedCanarySvcs map[string]bool,
-) []argoRollOrphanRouteCandidate {
+) ([]argoRollOrphanRouteCandidate, bool) {
 	routes, err := c.safeAllUnstructured(ctx, kube.GVRHTTPRoute)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return nil
+		if kube.IsCRDAbsent(err) {
+			return nil, false
+		}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "httproute list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "HTTPRoute"
+			})
+			return nil, true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "httproute list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "HTTPRoute"
 		})
 		rep.InfraErr(fmt.Errorf("list httproutes: %w", err))
-		return nil
+		return nil, true
 	}
 	if len(routes) == 0 {
-		return nil
+		return nil, false
 	}
 
 	slicesList, err := c.AllEndpointSlices(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			return nil
+			rep.CarryLedgerWhere(&c.emitted, "endpointslice list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "HTTPRoute"
+			})
+			return nil, true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "endpointslice list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "HTTPRoute"
 		})
 		rep.InfraErr(fmt.Errorf("list endpointslices: %w", err))
-		return nil
+		return nil, true
 	}
 	readyEndpointsBySvc := argoRollCountReadyEndpoints(slicesList)
 
@@ -317,7 +345,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 			canarySvcs: orphanCanaries,
 		})
 	}
-	return candidates
+	return candidates, false
 }
 
 func argoRollCountReadyEndpoints(slicesList []discoveryv1.EndpointSlice) map[string]int {

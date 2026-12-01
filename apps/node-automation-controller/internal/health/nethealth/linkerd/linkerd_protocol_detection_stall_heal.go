@@ -271,15 +271,29 @@ func (p *linkerdProtocolDetectionStallCheck) patchLinkerdPodAnno(ctx context.Con
 	if err != nil {
 		return
 	}
-	if _, err := p.CS.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name,
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		// The patch runs after the delete is delivered — a fast
-		// teardown can beat it; NotFound is benign there.
-		if apierrors.IsNotFound(err) {
-			return
-		}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdOpaqueStall)
+	var rawErr error
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    pod,
+		Action: "patch-linkerd-pod-opaque-ports",
+		Now:    p.Now(),
+	}, func(pctx context.Context) error {
+		_, rawErr = p.CS.CoreV1().Pods(pod.Namespace).Patch(pctx, pod.Name,
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return rawErr
+	})
+	if err != nil {
 		log.Info("WARN: linkerd heal — pod annotation patch failed (RBAC?)",
 			"pod", pod.Namespace+"/"+pod.Name, "error", err)
+		return
+	}
+	if !executed {
+		// Dry-run, 404 (fast teardown beat the patch), 409, or 403.
+		if !apierrors.IsNotFound(rawErr) && apierrors.IsForbidden(rawErr) {
+			log.Info("WARN: linkerd heal — pod annotation patch forbidden (RBAC?)",
+				"pod", pod.Namespace+"/"+pod.Name, "error", rawErr)
+		}
 		return
 	}
 	kube.RecordAnnoPatch(ctx, pod, payload)

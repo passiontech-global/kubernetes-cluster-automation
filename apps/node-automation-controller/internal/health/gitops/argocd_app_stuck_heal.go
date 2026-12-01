@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -59,11 +60,24 @@ func (p *argoCDAppStuckCheck) refreshArgoCDApp(ctx context.Context,
 			"application", app.GetNamespace()+"/"+app.GetName())
 		return
 	}
-	if _, err := p.Dyn.Resource(argocdAppGVR).
-		Namespace(app.GetNamespace()).Patch(ctx, app.GetName(),
-		types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
-		log.Error(err, "argocd refresh patch failed",
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameArgoCDAppStuck)
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    app,
+		Action: "argocd-refresh-hard",
+		Now:    now,
+	}, func(pctx context.Context) error {
+		_, err := p.Dyn.Resource(argocdAppGVR).
+			Namespace(app.GetNamespace()).Patch(pctx, app.GetName(),
+			types.MergePatchType, payload, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
+		log.Error(perr, "argocd refresh patch failed",
 			"application", app.GetNamespace()+"/"+app.GetName())
+		return
+	}
+	if !executed {
 		return
 	}
 	// Record the landed patch on the sweep overlay — a later check

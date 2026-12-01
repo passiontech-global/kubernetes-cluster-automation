@@ -27,6 +27,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -249,12 +250,25 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 			"warehouse", key)
 		return
 	}
-	if _, err := p.Dyn.Resource(kube.GVRKargoWarehouse).
-		Namespace(wh.GetNamespace()).Patch(ctx, wh.GetName(),
-		types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameKargoPromotionHealth)
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    wh,
+		Action: "kargo-warehouse-refresh",
+		Now:    now,
+	}, func(pctx context.Context) error {
+		_, err := p.Dyn.Resource(kube.GVRKargoWarehouse).
+			Namespace(wh.GetNamespace()).Patch(pctx, wh.GetName(),
+			types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
 		metrics.IncError(p.Name)
-		log.Error(err, "kargo warehouse refresh patch failed",
+		log.Error(perr, "kargo warehouse refresh patch failed",
 			"warehouse", key)
+		return
+	}
+	if !executed {
 		return
 	}
 	// Record the landed patch on the sweep overlay — a later check

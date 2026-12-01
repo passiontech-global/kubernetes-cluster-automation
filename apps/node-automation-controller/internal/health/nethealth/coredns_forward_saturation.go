@@ -268,10 +268,24 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		metrics.IncError(p.Name)
 		return
 	}
-	if _, err := p.CS.AppsV1().Deployments("kube-system").Patch(ctx,
-		"coredns", types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCoreDNSForwardSaturation)
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            p.CS,
+		Obj:           dep,
+		Action:        "coredns-boost-replicas",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		_, err := p.CS.AppsV1().Deployments("kube-system").Patch(pctx,
+			"coredns", types.MergePatchType, payload, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
 		metrics.IncError(p.Name)
-		log.Error(err, "coredns boost patch failed")
+		log.Error(perr, "coredns boost patch failed")
+		return
+	}
+	if !executed {
 		return
 	}
 	p.Heals.Stamp(ck, now)

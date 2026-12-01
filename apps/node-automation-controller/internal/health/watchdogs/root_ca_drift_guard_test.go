@@ -4,6 +4,7 @@ package watchdogs
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -208,5 +209,53 @@ func TestRootCADriftGuard(t *testing.T) {
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected graceful PASS when kube-system/kube-root-ca.crt absent, got %+v", res)
 		}
+	})
+
+	t.Run("concurrent AllNamespaces with unsorted namespaces does not race or mutate snapshot", func(t *testing.T) {
+		objs := []runtime.Object{
+			rootCANamespace("zeta", corev1.NamespaceActive, time.Hour, now),
+			rootCANamespace("alpha", corev1.NamespaceActive, time.Hour, now),
+			rootCANamespace("kube-system", corev1.NamespaceActive, time.Hour, now),
+			rootCANamespace("mid", corev1.NamespaceActive, time.Hour, now),
+			rootCAConfigMap("kube-system", refCA),
+			rootCAConfigMap("zeta", refCA),
+			rootCAConfigMap("alpha", refCA),
+			rootCAConfigMap("mid", refCA),
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		p := rootCATestProber(t, cs, now)
+		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+
+		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
+		// Prime the shared namespace snapshot before concurrent readers + Run.
+		if _, err := chk.AllNamespaces(sctx); err != nil {
+			t.Fatalf("prime AllNamespaces: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := chk.Run(sctx)
+			if !res.Pass {
+				t.Errorf("expected PASS, got %+v", res)
+			}
+		}()
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				nss, err := chk.AllNamespaces(sctx)
+				if err != nil {
+					t.Errorf("AllNamespaces: %v", err)
+					return
+				}
+				for i := range nss {
+					_ = nss[i].Name
+				}
+			}()
+		}
+		wg.Wait()
+		probetest.VerifySweep(sctx)
 	})
 }

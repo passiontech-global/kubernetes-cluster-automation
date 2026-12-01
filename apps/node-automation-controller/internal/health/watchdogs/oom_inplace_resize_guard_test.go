@@ -467,4 +467,52 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 			t.Fatalf("recreated pod UID should use its own 128Mi origLimit (not old 64Mi 2x cap), got %+v", *patches)
 		}
 	})
+
+	t.Run("cooldown key is scoped per container in multi-container pods", func(t *testing.T) {
+		oomResizeBurstGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_OOM_INPLACE_RESIZE_HEAL_ENABLED", "true")
+
+		node := oomResizeMakeNode("n1", "8Gi")
+		pod := oomResizeMakePod("kube-system", "coredns-multi", "n1", "coredns", "128Mi", "128Mi",
+			3, base.Add(-5*time.Minute), base.Add(-1*time.Minute), nil)
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+			Name: "sidecar",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
+			},
+		})
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name:         "sidecar",
+			RestartCount: 0,
+		})
+
+		cs := fake.NewSimpleClientset(node, pod)
+		patches := oomResizeCapturePatches(cs, nil)
+		p := oomResizeTestProber(cs)
+		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+
+		// Sweep 1: only coredns OOM-bursting -> resized.
+		probetest.FreezeNow(p.Deps, base)
+		_ = oomResizeRunSweep(chk, p.Deps)
+		if len(*patches) != 1 || !strings.Contains((*patches)[0].patch, `"coredns"`) {
+			t.Fatalf("expected coredns resized on sweep 1, got %+v", *patches)
+		}
+
+		// +20m (inside coredns 1h cooldown): sidecar now hits 3 OOMs -> must NOT be blocked by coredns cooldown.
+		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+		u, _ := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-multi", metav1.GetOptions{})
+		u.Status.ContainerStatuses[1].RestartCount = 3
+		u.Status.ContainerStatuses[1].LastTerminationState = corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{
+				Reason:     "OOMKilled",
+				FinishedAt: metav1.NewTime(base.Add(19 * time.Minute)),
+			},
+		}
+		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_ = oomResizeRunSweep(chk, p.Deps)
+		if len(*patches) != 2 || !strings.Contains((*patches)[1].patch, `"sidecar"`) {
+			t.Fatalf("expected sidecar resized independently of coredns cooldown, got %+v", *patches)
+		}
+	})
 }

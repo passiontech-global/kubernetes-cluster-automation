@@ -140,6 +140,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 		podsByNS[pods[i].Namespace] = append(podsByNS[pods[i].Namespace], &pods[i])
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameObservabilityPipelineGuard)
 	p.ringEmitted.Begin()
 	liveSeen := map[string]bool{}
 	allQueriesOK := true

@@ -361,6 +361,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 	now time.Time,
 	candidates []crdStoredVerFinding,
 ) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameCRDStoredVersionsGuard)
 	migratedCRDs := 0
 	for _, cand := range candidates {
 		if migratedCRDs >= crdStoredVerMaxCRDsPerSweep {
@@ -467,15 +468,24 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				continue
 			}
 
-			var ri interface {
-				Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error)
-			}
-			if cr.GetNamespace() != "" {
-				ri = c.Dyn.Resource(crGVR).Namespace(cr.GetNamespace())
-			} else {
-				ri = c.Dyn.Resource(crGVR)
-			}
-			if _, perr := ri.Patch(ctx, cr.GetName(), types.MergePatchType, patchPayload, metav1.PatchOptions{}); perr != nil {
+			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     c.CS,
+				Obj:    cr,
+				Action: "migrate-cr-stored-version",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				var ri interface {
+					Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error)
+				}
+				if cr.GetNamespace() != "" {
+					ri = c.Dyn.Resource(crGVR).Namespace(cr.GetNamespace())
+				} else {
+					ri = c.Dyn.Resource(crGVR)
+				}
+				_, err := ri.Patch(pctx, cr.GetName(), types.MergePatchType, patchPayload, metav1.PatchOptions{})
+				return err
+			})
+			if perr != nil {
 				allMigrated = false
 				if apierrors.IsForbidden(perr) {
 					forbidden = true
@@ -488,6 +498,10 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				log.Error(perr, "CRD storage migration CR patch failed",
 					"crd", cand.name, "cr", crKey)
 				break
+			}
+			if !executed {
+				allMigrated = false
+				continue
 			}
 			patchedCount++
 		}
@@ -516,9 +530,18 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			metrics.IncError(c.Name)
 			continue
 		}
-		if _, serr := c.Dyn.Resource(kube.GVRCustomResourceDefinition).Patch(
-			ctx, cand.name, types.MergePatchType, statusPayload, metav1.PatchOptions{}, "status",
-		); serr != nil {
+		statusExecuted, serr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     c.CS,
+			Obj:    &cand.meta,
+			Action: "prune-crd-stored-versions",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := c.Dyn.Resource(kube.GVRCustomResourceDefinition).Patch(
+				pctx, cand.name, types.MergePatchType, statusPayload, metav1.PatchOptions{}, "status",
+			)
+			return err
+		})
+		if serr != nil {
 			if apierrors.IsForbidden(serr) {
 				log.V(1).Info("CRD /status storedVersions patch skipped (403)",
 					"crd", cand.name, "error", serr)
@@ -535,6 +558,16 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			log.Error(serr, "CRD /status storedVersions patch failed", "crd", cand.name)
 			c.migrateCooldown.Stamp(cand.name, now)
 			migratedCRDs++
+			continue
+		}
+		if !statusExecuted {
+			if patchedCount == 0 {
+				heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
+				heal.RefundGrant(now)
+			} else {
+				c.migrateCooldown.Stamp(cand.name, now)
+				migratedCRDs++
+			}
 			continue
 		}
 

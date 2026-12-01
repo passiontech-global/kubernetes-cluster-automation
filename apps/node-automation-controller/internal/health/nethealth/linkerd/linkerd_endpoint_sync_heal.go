@@ -147,21 +147,31 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
 	healed := false
 	apiErr := false
 	for _, sl := range stale {
-		err := p.CS.DiscoveryV1().EndpointSlices(sl.ns).Delete(ctx, sl.name,
-			kube.UIDDeleteOptions(sl.uid, ""))
+		var rawErr error
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    svc,
+			Action: "delete-stale-endpointslice",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			rawErr = p.CS.DiscoveryV1().EndpointSlices(sl.ns).Delete(dctx, sl.name,
+				kube.UIDDeleteOptions(sl.uid, ""))
+			return rawErr
+		})
 		switch {
-		case err == nil:
+		case executed:
 			healed = true
 			p.InvalidateEndpointSlices(ctx) // slice census changed — drop the snapshot
 			log.Info("DELETE: stale EndpointSlice for endpoint desync — endpointslice-controller rebuild forced",
 				"endpointslice", sl.ns+"/"+sl.name, "service", svcKey)
-		case apierrors.IsNotFound(err):
+		case apierrors.IsNotFound(rawErr):
 			// Already gone — another actor or the controller beat
 			// us to it; nothing to heal.
-		default:
+		case err != nil:
 			apiErr = true
 			metrics.IncError(p.Name)
 			log.Error(err, "stale endpointslice delete failed",

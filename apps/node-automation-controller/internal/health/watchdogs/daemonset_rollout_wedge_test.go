@@ -20,6 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -727,4 +728,59 @@ func TestDaemonSetHostPortMaxSurgeDeadlock(t *testing.T) {
 		t.Fatalf("expected Warning Event, got err=%v count=%d", err, len(evs.Items))
 	}
 	_ = cs
+}
+
+func TestDaemonSetRolloutWedgeRefundsTargetBreakerOnDeferralAndEmptyStrategyType(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	heal.ConfigureTargetBreaker(heal.TargetBreakerLimit, heal.TargetBreakerWindow)
+	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+	heal.ConfigureBudget(10, 5*time.Minute)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	// Empty UpdateStrategy.Type must be treated as Kubernetes default RollingUpdate.
+	ds := wedgedDS("kube-system", "log-agent-default-strategy")
+	ds.Spec.UpdateStrategy.Type = ""
+	if !dsRolloutWedged(ds) {
+		t.Fatal("dsRolloutWedged must treat empty UpdateStrategy.Type as RollingUpdate")
+	}
+	surge := intstr.FromInt(1)
+	ds.Spec.UpdateStrategy.RollingUpdate.MaxSurge = &surge
+	ds.Spec.Template.Spec.Containers = []corev1.Container{{
+		Name:  "agent",
+		Ports: []corev1.ContainerPort{{ContainerPort: 9100, HostPort: 9100}},
+	}}
+	if !dsHasHostPortMaxSurge(ds) {
+		t.Fatal("dsHasHostPortMaxSurge must treat empty UpdateStrategy.Type as RollingUpdate")
+	}
+
+	ds2 := wedgedDS("kube-system", "log-agent-b7")
+	ds2.Spec.UpdateStrategy.Type = ""
+	blocker := dsPod("kube-system", "log-agent-b7", "log-agent-b7-old", "node-c1",
+		false, "CrashLoopBackOff", false)
+	cs, chk := dsWedgeFixture(t, now, ds2, blocker, dsStaticCordonedNode("node-c1"))
+
+	// Seed persistence window.
+	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+
+	// Dry-run across 4 consecutive sweeps (> TargetBreakerLimit=3): every
+	// deferral must refund both the fleet budget grant and the target breaker.
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameDaemonSetRolloutWedge: true})
+	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+	for i := 1; i <= 4; i++ {
+		probetest.FreezeNow(chk.Deps, now.Add(30*time.Minute+time.Duration(i)*time.Minute))
+		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, blocker.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("dry-run must not delete pod: %v", err)
+	}
+
+	// Disable dry-run and run live sweep: target breaker must NOT be open!
+	heal.ConfigureDryRun(false, nil)
+	probetest.FreezeNow(chk.Deps, now.Add(36*time.Minute))
+	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, blocker.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("target circuit breaker leaked on dry-run deferrals and blocked real heal")
+	}
 }

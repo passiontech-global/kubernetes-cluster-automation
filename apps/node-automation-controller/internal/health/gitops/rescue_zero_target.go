@@ -149,21 +149,30 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		return false
 	}
 
-	var patchErr error
-	switch kind {
-	case "Deployment":
-		_, patchErr = d.CS.AppsV1().Deployments(opts.ns).Patch(ctx, opts.targetName,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "StatefulSet":
-		_, patchErr = d.CS.AppsV1().StatefulSets(opts.ns).Patch(ctx, opts.targetName,
-			types.MergePatchType, payload, metav1.PatchOptions{})
-	case "Rollout":
-		_, patchErr = d.Dyn.Resource(kube.GVRArgoRollout).Namespace(opts.ns).
-			Patch(ctx, opts.targetName, types.MergePatchType, payload, metav1.PatchOptions{})
-	}
+	ctx = heal.WithModuleIfUnset(ctx, opts.checkName)
+	executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            d.CS,
+		Obj:           targetObj,
+		Action:        "rescue-zero-scale-target",
+		Now:           now,
+		BudgetGranted: true,
+	}, func(pctx context.Context) error {
+		var perr error
+		switch kind {
+		case "Deployment":
+			_, perr = d.CS.AppsV1().Deployments(opts.ns).Patch(pctx, opts.targetName,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+		case "StatefulSet":
+			_, perr = d.CS.AppsV1().StatefulSets(opts.ns).Patch(pctx, opts.targetName,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+		case "Rollout":
+			_, perr = d.Dyn.Resource(kube.GVRArgoRollout).Namespace(opts.ns).
+				Patch(pctx, opts.targetName, types.MergePatchType, payload, metav1.PatchOptions{})
+		}
+		return perr
+	})
 	if patchErr != nil {
 		if apierrors.IsConflict(patchErr) || apierrors.IsNotFound(patchErr) {
-			heal.RefundGrant(now)
 			log.Info("SKIP: "+opts.sourceLabel+" cold-start rescue raced (target changed or gone)",
 				"target", kind+" "+opts.ns+"/"+opts.targetName)
 			return false
@@ -171,7 +180,10 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		metrics.IncError(d.Name)
 		log.Error(patchErr, opts.sourceLabel+" cold-start rescue scale patch failed",
 			"target", kind+" "+opts.ns+"/"+opts.targetName, "replicas", opts.rescue)
-		return true
+		return !apierrors.IsForbidden(patchErr)
+	}
+	if !executed {
+		return false
 	}
 
 	switch kind {

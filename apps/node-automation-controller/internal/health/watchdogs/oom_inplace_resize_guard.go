@@ -362,7 +362,7 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 			continue
 		}
 
-		healKey := probefw.SelfHealKey(CheckNameOOMInplaceResizeGuard, podKey)
+		healKey := probefw.SelfHealKey(CheckNameOOMInplaceResizeGuard, podKey+"/"+cand.container)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, oomResizeCooldown, now)
 		if unverifiable {
 			metrics.IncError(c.Name)
@@ -389,13 +389,24 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 			continue
 		}
 
-		_, patchErr := c.CS.CoreV1().Pods(pod.Namespace).Patch(
-			ctx, pod.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "resize",
-		)
+		executed, patchErr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.CS,
+			Obj:           pod,
+			Action:        "oom-inplace-resize",
+			Now:           now,
+			BudgetGranted: true,
+		}, func(pctx context.Context) error {
+			_, perr := c.CS.CoreV1().Pods(pod.Namespace).Patch(
+				pctx, pod.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "resize",
+			)
+			return perr
+		})
 		if patchErr != nil {
 			if oomResizeIsUnsupportedOrGone(patchErr) {
 				heal.RefundTarget(CheckNameOOMInplaceResizeGuard, targetKey, now)
-				heal.RefundGrant(now)
+				if !apierrors.IsNotFound(patchErr) && !apierrors.IsForbidden(patchErr) && !apierrors.IsConflict(patchErr) {
+					heal.RefundGrant(now)
+				}
 				log.Info("SKIP: oom-inplace-resize unavailable/rejected on pod",
 					"pod", podKey, "container", cand.container, "error", patchErr)
 				continue
@@ -403,6 +414,10 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 			metrics.IncError(c.Name)
 			log.Error(patchErr, "oom-inplace-resize patch failed",
 				"pod", podKey, "container", cand.container)
+			continue
+		}
+		if !executed {
+			heal.RefundTarget(CheckNameOOMInplaceResizeGuard, targetKey, now)
 			continue
 		}
 
@@ -588,9 +603,18 @@ func (c *oomResizeGuardCheck) recordOrigLimit(
 	if err != nil {
 		return
 	}
-	if _, err := c.CS.CoreV1().Pods(pod.Namespace).Patch(
-		ctx, pod.Name, types.MergePatchType, annoPatch, metav1.PatchOptions{},
-	); err == nil {
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     c.CS,
+		Obj:    pod,
+		Action: "record-oom-orig-limit",
+		Now:    c.Now(),
+	}, func(pctx context.Context) error {
+		_, err := c.CS.CoreV1().Pods(pod.Namespace).Patch(
+			pctx, pod.Name, types.MergePatchType, annoPatch, metav1.PatchOptions{},
+		)
+		return err
+	})
+	if perr == nil && executed {
 		kube.RecordAnnoPatch(ctx, pod, annoPatch)
 	}
 }

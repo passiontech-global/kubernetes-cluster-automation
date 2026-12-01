@@ -33,6 +33,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -186,6 +187,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeCondSweeper)
 	var rep probefw.SweepReport
 	nodesDirty := false
 	present := make(map[string]bool, len(nodes))
@@ -316,10 +318,22 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			log.Error(err, "condition sweeper patch marshal failed", "node", n.Name)
 			continue
 		}
-		if _, err := p.CS.CoreV1().Nodes().Patch(ctx, n.Name,
-			types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "status"); err != nil {
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    n,
+			Action: "clear-zombie-node-condition",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+				types.StrategicMergePatchType, payload, metav1.PatchOptions{}, "status")
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "condition sweeper patch failed", "node", n.Name)
+			log.Error(perr, "condition sweeper patch failed", "node", n.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		if curBootID != "" {
@@ -361,6 +375,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 	ctx context.Context, log logr.Logger, nodes []corev1.Node, now time.Time,
 ) bool {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeCondSweeper)
 	var (
 		dsChecked  bool
 		dsLockRaw  string
@@ -410,11 +425,23 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 				"node", n.Name)
 			continue
 		}
-		if _, err := p.CS.CoreV1().Nodes().Patch(ctx, n.Name,
-			types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    n,
+			Action: "clear-stale-kured-anno",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, n.Name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
 			metrics.IncError(p.Name)
-			log.Error(err, "kured-reboot-in-progress annotation patch failed",
+			log.Error(perr, "kured-reboot-in-progress annotation patch failed",
 				"node", n.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		kube.RecordAnnoPatch(ctx, n, payload)

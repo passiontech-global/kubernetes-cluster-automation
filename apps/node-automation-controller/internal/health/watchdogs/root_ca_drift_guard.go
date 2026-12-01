@@ -10,11 +10,12 @@
 package watchdogs
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -138,15 +139,17 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 		if err != nil {
 			return rootCACarryOnErr(&c.emitted, fmt.Errorf("list namespaces: %w", err))
 		}
-
-		sort.Slice(namespaces, func(i, j int) bool {
-			return namespaces[i].Name < namespaces[j].Name
+		// Clone the shared snapshot slice before sorting so concurrent
+		// sweep checks reading AllNamespaces never race on it.
+		nsList := slices.Clone(namespaces)
+		slices.SortFunc(nsList, func(a, b corev1.Namespace) int {
+			return cmp.Compare(a.Name, b.Name)
 		})
 
 		eventsSent := 0
 		seenKeep := map[string]bool{}
-		for i := range namespaces {
-			ns := &namespaces[i]
+		for i := range nsList {
+			ns := &nsList[i]
 			if ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating {
 				continue
 			}

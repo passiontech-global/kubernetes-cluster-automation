@@ -303,6 +303,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	for _, rs := range rsList {
 		rsUIDs[rs.uid] = true
 	}
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameDeploymentRolloutWedge)
 	deletedPods := 0
 	for _, pod := range pods {
 		terminal := pod.Status.Phase == corev1.PodFailed ||
@@ -314,16 +315,27 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		if owner == nil || owner.Kind != "ReplicaSet" || !rsUIDs[owner.UID] {
 			continue
 		}
-		if err := p.CS.CoreV1().Pods(ns).Delete(ctx, pod.Name,
-			metav1.DeleteOptions{
-				Preconditions: metav1.NewUIDPreconditions(string(pod.UID)),
-			}); err != nil {
+		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    pod,
+			Action: "gc-terminal-rollout-pod",
+			Now:    now,
+		}, func(dctx context.Context) error {
+			return p.CS.CoreV1().Pods(ns).Delete(dctx, pod.Name,
+				metav1.DeleteOptions{
+					Preconditions: metav1.NewUIDPreconditions(string(pod.UID)),
+				})
+		})
+		if err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				continue
 			}
 			metrics.IncError(p.Name)
 			log.Error(err, "rollout wedge terminal pod delete failed",
 				"pod", ns+"/"+pod.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		deletedPods++
@@ -479,8 +491,16 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	}
 	if err := heal.StampPersisted(ctx, d,
 		func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
-				types.MergePatchType, data, metav1.PatchOptions{})
+			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    d,
+				Action: "stamp-deployment-unstick",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.CS.AppsV1().Deployments(ns).Patch(pctx, name,
+					types.MergePatchType, data, metav1.PatchOptions{})
+				return perr
+			})
 			return err
 		}, kube.AnnoLastDeploymentUnstick, &p.nudgeHeals, ck, now); err != nil {
 		metrics.IncError(p.Name)

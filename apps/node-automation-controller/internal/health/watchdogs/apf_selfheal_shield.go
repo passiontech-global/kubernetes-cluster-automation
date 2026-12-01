@@ -266,6 +266,7 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 	log logr.Logger, now time.Time, gate *apfSweepGate,
 	want *flowcontrolv1.PriorityLevelConfiguration) (string, bool) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPFSelfHealShield)
 	plcs := p.CS.FlowcontrolV1().PriorityLevelConfigurations()
 	existing, err := plcs.Get(ctx, apfShieldPLCName, metav1.GetOptions{})
 	switch {
@@ -276,7 +277,18 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		if reason := gate.acquire(ctx, log, "prioritylevelconfiguration/"+apfShieldPLCName); reason != "" {
 			return "missing (" + reason + ")", false
 		}
-		_, err := plcs.Create(ctx, want, metav1.CreateOptions{})
+		executed, err := heal.CreateObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    want,
+			Action: "create-apf-plc",
+			Now:    now,
+		}, func(cctx context.Context) error {
+			_, cerr := plcs.Create(cctx, want, metav1.CreateOptions{})
+			return cerr
+		})
+		if err == nil && !executed {
+			return "missing (dry-run)", false
+		}
 		gate.recordWriteResult(err)
 		if err != nil {
 			return p.writeFailure(log, "create prioritylevelconfiguration", err)
@@ -305,7 +317,18 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		return "spec drifted (" + reason + ")", false
 	}
 	existing.Spec = want.Spec
-	_, err = plcs.Update(ctx, existing, metav1.UpdateOptions{})
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    existing,
+		Action: "update-apf-plc",
+		Now:    now,
+	}, func(pctx context.Context) error {
+		_, uerr := plcs.Update(pctx, existing, metav1.UpdateOptions{})
+		return uerr
+	})
+	if err == nil && !executed {
+		return "spec drifted (dry-run)", false
+	}
 	gate.recordWriteResult(err)
 	if err != nil {
 		return p.writeFailure(log, "update prioritylevelconfiguration", err)
@@ -321,6 +344,7 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 	log logr.Logger, now time.Time, gate *apfSweepGate,
 	want *flowcontrolv1.FlowSchema) (string, bool) {
 
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameAPFSelfHealShield)
 	fss := p.CS.FlowcontrolV1().FlowSchemas()
 	existing, err := fss.Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{})
 	switch {
@@ -331,7 +355,18 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		if reason := gate.acquire(ctx, log, "flowschema/"+apfShieldFlowSchemaName); reason != "" {
 			return "missing (" + reason + ")", false
 		}
-		_, err := fss.Create(ctx, want, metav1.CreateOptions{})
+		executed, err := heal.CreateObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    want,
+			Action: "create-apf-flowschema",
+			Now:    now,
+		}, func(cctx context.Context) error {
+			_, cerr := fss.Create(cctx, want, metav1.CreateOptions{})
+			return cerr
+		})
+		if err == nil && !executed {
+			return "missing (dry-run)", false
+		}
 		gate.recordWriteResult(err)
 		if err != nil {
 			return p.writeFailure(log, "create flowschema", err)
@@ -360,7 +395,18 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		return "spec drifted (" + reason + ")", false
 	}
 	existing.Spec = want.Spec
-	_, err = fss.Update(ctx, existing, metav1.UpdateOptions{})
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     p.CS,
+		Obj:    existing,
+		Action: "update-apf-flowschema",
+		Now:    now,
+	}, func(pctx context.Context) error {
+		_, uerr := fss.Update(pctx, existing, metav1.UpdateOptions{})
+		return uerr
+	})
+	if err == nil && !executed {
+		return "spec drifted (dry-run)", false
+	}
 	gate.recordWriteResult(err)
 	if err != nil {
 		return p.writeFailure(log, "update flowschema", err)

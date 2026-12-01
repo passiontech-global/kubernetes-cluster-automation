@@ -176,3 +176,22 @@ func TestCheckSchedulerFrozenIgnoresSchedulingGates(t *testing.T) {
 		t.Fatalf("scheduler_frozen=%v, want 0 for a gated pod", m.GetGauge().GetValue())
 	}
 }
+
+func TestCheckSchedulerPreservesPreemptionStormWhenNodesListFails(t *testing.T) {
+	objs := []runtime.Object{}
+	for i := range schedulerPreemptionMax + 1 {
+		objs = append(objs, preemptedEvent("apps", fmt.Sprintf("ev-%d", i), time.Minute))
+	}
+	cs := fake.NewSimpleClientset(objs...)
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("nodes list failed")
+	})
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Infra == nil {
+		t.Fatal("expected Infra error when nodes list fails")
+	}
+	if res.Pass || !strings.Contains(res.Why, "preemption storm") {
+		t.Fatalf("expected preemption storm finding preserved despite nodes list error, got %+v", res)
+	}
+}

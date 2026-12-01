@@ -200,8 +200,9 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 
 		// Recovered from transient wedge -> nudge reconcile once if previously wedged.
 		if ready.Status == "True" && c.wedgedRepos[repoKey] {
-			delete(c.wedgedRepos, repoKey)
-			c.nudgeImageRepository(ctx, log, now, gvr, obj)
+			if c.nudgeImageRepository(ctx, log, now, gvr, obj) {
+				delete(c.wedgedRepos, repoKey)
+			}
 		}
 	}
 }
@@ -403,17 +404,19 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 	now time.Time,
 	gvr schema.GroupVersionResource,
 	obj *unstructured.Unstructured,
-) {
+) bool {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxImageAutomationGuard)
 	ns, name := obj.GetNamespace(), obj.GetName()
 	healKey := probefw.SelfHealKey(CheckNameFluxImageAutomationGuard, "nudge/"+ns+"/"+name)
+	// HealAllowedUpgradeOnlyPersisted checks maintenance scope without consuming
+	// a fleet budget grant, so BudgetGranted stays false on heal.PatchObject.
 	proceed, unverifiable := c.HealAllowedUpgradeOnlyPersisted(ctx, log, &c.Heals, obj, kube.AnnoLastFluxImageRepoNudge, healKey, fluxImgNudgeCooldown, now)
 	if unverifiable {
 		metrics.IncError(c.Name)
-		return
+		return false
 	}
 	if !proceed {
-		return
+		return false
 	}
 
 	ts := now.UTC().Format(time.RFC3339Nano)
@@ -423,7 +426,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 	})
 	if err != nil {
 		metrics.IncError(c.Name)
-		return
+		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:       c.CS,
@@ -443,7 +446,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 			metrics.IncError(c.Name)
 		}
 		log.Error(perr, "nudge ImageRepository failed", "imagerepository", ns+"/"+name)
-		return
+		return false
 	}
 	if executed {
 		c.Heals.Stamp(healKey, now)
@@ -451,6 +454,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 		kube.RecordAnnoPatch(ctx, obj, payload)
 		log.Info("ACTION: nudged recovered Flux ImageRepository", "imagerepository", ns+"/"+name)
 	}
+	return executed
 }
 
 func fluxImgIsSuspended(obj *unstructured.Unstructured) bool {
