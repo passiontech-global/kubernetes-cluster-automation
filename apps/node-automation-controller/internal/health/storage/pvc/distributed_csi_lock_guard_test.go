@@ -2,15 +2,22 @@ package pvc
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -425,4 +432,128 @@ func TestDistributedCSICephWarnFirstSeenPreservedOnCRScanError(t *testing.T) {
 		map[string]string{"namespace": "rook-ceph", "cluster": "ceph-warn", "reason": distCSICephReasonHealthWarn}); g == nil || g.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected ceph-warn gauge=1 at +16m after transient error, got %v", g)
 	}
+}
+
+func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing.T) {
+	t.Run("B7 ceph_cluster wins over VMAgent external cluster label", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		sc := &storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "rook-ceph-block"},
+			Provisioner: "rook-ceph.rbd.csi.ceph.com",
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.FormValue("query")
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(q, "ceph_pg_inactive") {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[`+
+					`{"metric":{"namespace":"rook-ceph","cluster":"vmagent-external-env","ceph_cluster":"real-ceph-cluster"},"value":[1700000000,"2"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		cs := fake.NewSimpleClientset(sc)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected FAIL on PG inactive")
+		}
+		if g := probetest.FindMetric(t, "node_automation_ceph_cluster_degraded",
+			map[string]string{"namespace": "rook-ceph", "cluster": "real-ceph-cluster", "reason": distCSICephReasonPGInactive}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected ceph_cluster='real-ceph-cluster' gauge=1, got %v", g)
+		}
+	})
+
+	t.Run("B15 403 on AllEvents preserves rbd/ firstSeen and carries rbd/ gauge", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db",
+				Name:      "pg-b15-0",
+				UID:       "pg-b15-uid",
+			},
+			Spec: corev1.PodSpec{NodeName: "w-new"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "postgres",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+				}},
+			},
+		}
+		ev := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd-b15"},
+			Type:           corev1.EventTypeWarning,
+			Reason:         "FailedMount",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-b15-0"},
+			Message:        "rbd: image csi-vol-b15 is locked by other client",
+			LastTimestamp:  metav1.NewTime(base.Add(-1 * time.Minute)),
+		}
+		cs := fake.NewSimpleClientset(pod, ev)
+		forbidEvents := false
+		cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+			if forbidEvents {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+
+		p := testProber(cs)
+		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+		// Sweep 1 (seed firstSeen), Sweep 2 (+16m -> emits rbd/ gauge).
+		probetest.FreezeNow(p.Deps, base)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Pass {
+			t.Fatal("expected FAIL at +16m for RBD lock")
+		}
+		if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
+			map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-b15-0", "reason": distCSIReasonCephRBDLocked}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected rbd gauge=1 at +16m, got %v", g)
+		}
+
+		// Sweep 3 (+20m): 403 on events must carry rbd/ gauge & preserve rbd/ firstSeen.
+		forbidEvents = true
+		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
+			map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-b15-0", "reason": distCSIReasonCephRBDLocked}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("403 on AllEvents must carry held rbd/ gauge=1, got %v", g)
+		}
+		if !slices.Contains(probetest.LedgerKeys(&chk.firstSeen), "rbd/db/pg-b15-0") {
+			t.Fatalf("403 on AllEvents must preserve rbd/ key in firstSeen")
+		}
+	})
+
+	t.Run("Ceph presence gate skips PromQL when no Ceph CRDs/pods/StorageClasses exist", func(t *testing.T) {
+		var promHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			promHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		cs := fake.NewSimpleClientset()
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected Pass without Ceph, got %+v", res)
+		}
+		if promHits.Load() != 0 {
+			t.Fatalf("expected 0 Ceph PromQL queries when no Ceph present, got %d", promHits.Load())
+		}
+	})
 }

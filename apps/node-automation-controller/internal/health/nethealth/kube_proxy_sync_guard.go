@@ -61,7 +61,7 @@ const (
 	// IPv4/IPv6 series; an idle family's timestamp stays at process start
 	// time while the active family syncs normally).
 	kubeProxySyncStaleQuery           = `time() - max by (node, kubernetes_node, pod, exported_pod, namespace, exported_namespace, instance) (kubeproxy_sync_proxy_rules_last_timestamp_seconds) > 300`
-	kubeProxySyncDurationQuery        = `kubeproxy_sync_proxy_rules_duration_seconds`
+	kubeProxySyncDurationQuery        = `histogram_quantile(0.99, sum by (node, kubernetes_node, pod, exported_pod, namespace, exported_namespace, instance, le) (rate(kubeproxy_sync_proxy_rules_duration_seconds_bucket[5m]))) > 30`
 	kubeProxyIptablesRestoreFailQuery = `increase(kubeproxy_sync_proxy_rules_iptables_restore_failures_total[10m]) > 0`
 	kubeProxyNftablesSyncFailQuery    = `increase(kubeproxy_sync_proxy_rules_nftables_sync_failures_total[10m]) > 0`
 
@@ -185,29 +185,9 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	querySeries := make([][]promq.Sample, len(kubeProxyQueries))
-	queryErrs := make([]error, len(kubeProxyQueries))
-	var eg errgroup.Group
-	eg.SetLimit(len(kubeProxyQueries))
-	for i, q := range kubeProxyQueries {
-		eg.Go(func() error {
-			querySeries[i], queryErrs[i] = c.PromQuery(ctx, q.query)
-			return nil
-		})
-	}
-	_ = eg.Wait()
-
-	hasPromData := false
-	for _, series := range querySeries {
-		if len(series) > 0 {
-			hasPromData = true
-			break
-		}
-	}
-
-	// Clean no-op on kube-proxy-less clusters (e.g. Cilium kube-proxy replacement)
-	// when no kube-proxy pods exist and PromQL returns empty.
-	if len(kubeProxyPods) == 0 && !hasPromData {
+	// Strict presence-gate: clean no-op on kube-proxy-less clusters (e.g.
+	// Cilium kube-proxy replacement) BEFORE firing any PromQL queries.
+	if len(kubeProxyPods) == 0 {
 		c.syncStreaks.Clear()
 		syncRep.Close(&c.syncEmitted, kubeProxySyncDegradedGauge.DeleteLabelValues)
 		nftRep.Close(&c.nftEmitted, kubeProxyNFTCommentRiskGauge.DeleteLabelValues)
@@ -219,39 +199,57 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	anyBounceQueryFailed := false
 	emittedSyncTuples := map[string]bool{}
 
-	for i, q := range kubeProxyQueries {
-		if qerr := queryErrs[i]; qerr != nil {
-			if q.bounceable {
-				anyBounceQueryFailed = true
-			}
-			summaryRep.InfraErr(fmt.Errorf("promql %s: %w", q.reason, qerr))
-			syncRep.CarryLedgerTo(&c.syncEmitted, "promql error", &summaryRep, func(_ string, lv []string) bool {
-				return len(lv) >= 2 && lv[1] == q.reason
+	if _, promErr := c.PromEndpointCtx(ctx); promErr != nil {
+		anyBounceQueryFailed = true
+		log.V(1).Info("kube-proxy-sync-guard promql unavailable, skipping sync queries", "error", promErr)
+		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unavailable", &summaryRep, nil)
+	} else {
+		querySeries := make([][]promq.Sample, len(kubeProxyQueries))
+		queryErrs := make([]error, len(kubeProxyQueries))
+		var eg errgroup.Group
+		eg.SetLimit(len(kubeProxyQueries))
+		for i, q := range kubeProxyQueries {
+			eg.Go(func() error {
+				querySeries[i], queryErrs[i] = c.PromQuery(ctx, q.query)
+				return nil
 			})
-			continue
 		}
-		samples := querySeries[i]
-		if q.reason == kubeProxyReasonSyncStale {
-			samples = kubeProxyFilterDualStackStale(samples, podByNSName, podByIP)
-		}
-		for _, s := range samples {
-			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= q.minValue {
+		_ = eg.Wait()
+
+		for i, q := range kubeProxyQueries {
+			if qerr := queryErrs[i]; qerr != nil {
+				if q.bounceable {
+					anyBounceQueryFailed = true
+				}
+				summaryRep.InfraErr(fmt.Errorf("promql %s: %w", q.reason, qerr))
+				syncRep.CarryLedgerTo(&c.syncEmitted, "promql error", &summaryRep, func(_ string, lv []string) bool {
+					return len(lv) >= 2 && lv[1] == q.reason
+				})
 				continue
 			}
-			nodeName := kubeProxyResolveNode(s, podByNSName, podByIP)
-			tupleKey := nodeName + "/" + q.reason
-			if !emittedSyncTuples[tupleKey] {
-				emittedSyncTuples[tupleKey] = true
-				syncRep.Flag(kubeProxySyncDegradedGauge, tupleKey, []string{nodeName, q.reason})
-				summaryRep.Find(fmt.Sprintf("node %s (%s)", nodeName, q.reason))
-				if eventsEmitted < kubeProxyMaxEvents {
-					if c.emitSyncWarningEvent(ctx, log, now, nodeName, q.reason, s.Value, podByNode[nodeName]) {
-						eventsEmitted++
+			samples := querySeries[i]
+			if q.reason == kubeProxyReasonSyncStale {
+				samples = kubeProxyFilterDualStackStale(samples, podByNSName, podByIP)
+			}
+			for _, s := range samples {
+				if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= q.minValue {
+					continue
+				}
+				nodeName := kubeProxyResolveNode(s, podByNSName, podByIP)
+				tupleKey := nodeName + "/" + q.reason
+				if !emittedSyncTuples[tupleKey] {
+					emittedSyncTuples[tupleKey] = true
+					syncRep.Flag(kubeProxySyncDegradedGauge, tupleKey, []string{nodeName, q.reason})
+					summaryRep.Find(fmt.Sprintf("node %s (%s)", nodeName, q.reason))
+					if eventsEmitted < kubeProxyMaxEvents {
+						if c.emitSyncWarningEvent(ctx, log, now, nodeName, q.reason, s.Value, podByNode[nodeName]) {
+							eventsEmitted++
+						}
 					}
 				}
-			}
-			if q.bounceable && nodeName != "unknown" {
-				bounceNodes[nodeName] = true
+				if q.bounceable && nodeName != "unknown" {
+					bounceNodes[nodeName] = true
+				}
 			}
 		}
 	}

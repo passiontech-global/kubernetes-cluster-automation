@@ -350,6 +350,7 @@ func (p *linkerdH2StreamGuardCheck) scanOutboundBalancers(
 	// metrics-backed signals use (PromQuery would resolve-and-fail
 	// the same way, this just skips the noise).
 	if _, err := p.PromEndpointCtx(ctx); err != nil {
+		p.carryBalancerEmitted(rep, balancerRep)
 		return
 	}
 

@@ -41,11 +41,13 @@ const (
 	// CheckNameVolumeSnapshotLifecycleGuard is the registry check name for R6-K2.
 	CheckNameVolumeSnapshotLifecycleGuard = "volumesnapshot-lifecycle-guard"
 
-	volumeSnapshotStuckDefaultMinAge = 15 * time.Minute
-	volumeSnapshotFailedMinAge       = 2 * time.Hour
-	volumeSnapshotEventCooldown      = 30 * time.Minute
-	volumeSnapshotControllerCooldown = 30 * time.Minute
-	volumeSnapshotEventReason        = "VolumeSnapshotStuck"
+	volumeSnapshotStuckDefaultMinAge     = 15 * time.Minute
+	volumeSnapshotMissingVSCMinAge       = 15 * time.Minute
+	volumeSnapshotTerminatingWedgeMinAge = 30 * time.Minute
+	volumeSnapshotFailedMinAge           = 2 * time.Hour
+	volumeSnapshotEventCooldown          = 30 * time.Minute
+	volumeSnapshotControllerCooldown     = 30 * time.Minute
+	volumeSnapshotEventReason            = "VolumeSnapshotStuck"
 
 	vsReasonNotReady         = "not_ready"
 	vsReasonStatusError      = "status_error"
@@ -114,8 +116,8 @@ func (c *volumeSnapshotLifecycleGuardCheck) Run(ctx context.Context) probefw.Res
 	liveFirstSeen := map[string]bool{}
 	carriedKinds := map[string]bool{}
 
-	vsStuck, vsWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds)
-	vscStuck, vscWedge := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds)
+	vscStuck, vscWedge, vscInfo, vscListed := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshotContent, "VolumeSnapshotContent", &rep, nil, liveFirstSeen, carriedKinds, nil, false)
+	vsStuck, vsWedge, _, _ := c.scanSnapshotKind(ctx, log, now, minAge, kube.GVRVolumeSnapshot, "VolumeSnapshot", &rep, &vsFailedRep, liveFirstSeen, carriedKinds, vscInfo, vscListed)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -149,11 +151,13 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 	vsFailedRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 	carriedKinds map[string]bool,
-) (int, int) {
+	vscInfo map[string]bool,
+	vscListed bool,
+) (int, int, map[string]bool, bool) {
 	items, err := c.AllUnstructured(ctx, gvr)
 	switch {
 	case kube.IsCRDAbsent(err):
-		return 0, 0
+		return 0, 0, nil, false
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("snapshot resource list skipped (403)", "kind", kind, "error", err)
 		carriedKinds[kind] = true
@@ -161,7 +165,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		if vsFailedRep != nil {
 			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list forbidden (403)")
 		}
-		return 0, 0
+		return 0, 0, nil, false
 	case err != nil:
 		rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 		carriedKinds[kind] = true
@@ -169,7 +173,12 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		if vsFailedRep != nil {
 			vsFailedRep.CarryLedger(&c.vsFailedEmitted, kind+" list error")
 		}
-		return 0, 0
+		return 0, 0, nil, false
+	}
+
+	var outVSCInfo map[string]bool
+	if kind == "VolumeSnapshotContent" {
+		outVSCInfo = make(map[string]bool, len(items))
 	}
 
 	stuckCount := 0
@@ -185,6 +194,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		delTS := obj.GetDeletionTimestamp()
 		var reason string
 		var persisted bool
+		var age time.Duration
 
 		if delTS != nil {
 			if len(obj.GetFinalizers()) == 0 {
@@ -193,16 +203,23 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 			reason = vsReasonTerminatingStuck
 			fsKey := kind + "/" + objID + "/" + reason
 			if !delTS.Time.IsZero() {
-				persisted = now.Sub(delTS.Time) >= minAge
+				age = now.Sub(delTS.Time)
+				persisted = age >= minAge
 			} else {
 				liveFirstSeen[fsKey] = true
 				persisted = probefw.Persisted(&c.firstSeen, fsKey, now, minAge, log)
+				if seenAge, ok := c.firstSeen.Seen(fsKey, now); ok {
+					age = seenAge
+				}
 			}
 		} else {
 			readyToUse, _ := kube.NestedBool(obj.Object, "status", "readyToUse")
 			errMap, hasErrMap := kube.NestedMap(obj.Object, "status", "error")
 			errStr, hasErrStr := kube.NestedString(obj.Object, "status", "error")
 			hasErr := (hasErrMap && len(errMap) > 0) || (hasErrStr && errStr != "")
+			if outVSCInfo != nil {
+				outVSCInfo[name] = hasErr
+			}
 			if readyToUse && !hasErr {
 				continue
 			}
@@ -217,10 +234,14 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 			}
 			fsKey := kind + "/" + objID + "/" + reason
 			if !ct.IsZero() {
-				persisted = now.Sub(ct) >= minAge
+				age = now.Sub(ct)
+				persisted = age >= minAge
 			} else {
 				liveFirstSeen[fsKey] = true
 				persisted = probefw.Persisted(&c.firstSeen, fsKey, now, minAge, log)
+				if seenAge, ok := c.firstSeen.Seen(fsKey, now); ok {
+					age = seenAge
+				}
 			}
 		}
 
@@ -229,13 +250,24 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 		}
 
 		stuckCount++
-		// A VolumeSnapshot with status.error is typically a tenant config
-		// mistake (missing PVC / invalid VolumeSnapshotClass) where the
-		// controller IS reconciling. Do not treat it alone as a controller
-		// wedge — only not_ready/terminating_stuck or cluster-scoped VSC
-		// stalls indicate a wedged snapshot-controller.
-		if kind == "VolumeSnapshotContent" || reason != vsReasonStatusError {
+		// Only count genuine snapshot-controller wedges:
+		//  - terminating_stuck >= 30m (on VolumeSnapshot or VolumeSnapshotContent)
+		//  - unbound VolumeSnapshot missing its VolumeSnapshotContent >= 15m
+		// Exclude VolumeSnapshots with non-empty status.boundVolumeSnapshotContentName
+		// whose VolumeSnapshotContent has no error (legitimate large upload in progress)
+		// and tenant status_error snapshots.
+		switch {
+		case reason == vsReasonTerminatingStuck && age >= volumeSnapshotTerminatingWedgeMinAge:
 			wedgeCount++
+		case kind == "VolumeSnapshot" && reason == vsReasonNotReady && age >= volumeSnapshotMissingVSCMinAge:
+			boundVSC, _ := kube.NestedString(obj.Object, "status", "boundVolumeSnapshotContentName")
+			if boundVSC == "" {
+				wedgeCount++
+			} else if vscListed {
+				if _, exists := vscInfo[boundVSC]; !exists {
+					wedgeCount++
+				}
+			}
 		}
 		tupleKey := kind + "/" + objID + "/" + reason
 		rep.Emit(volumeSnapshotStuckGauge, tupleKey,
@@ -243,7 +275,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) scanSnapshotKind(
 			fmt.Sprintf("%s/%s (%s)", kind, objID, reason))
 		c.emitStuckEvent(ctx, log, now, kind, obj, objID, reason)
 	}
-	return stuckCount, wedgeCount
+	return stuckCount, wedgeCount, outVSCInfo, true
 }
 
 func (c *volumeSnapshotLifecycleGuardCheck) carryKindTuples(kind string, rep *probefw.SweepReport) {

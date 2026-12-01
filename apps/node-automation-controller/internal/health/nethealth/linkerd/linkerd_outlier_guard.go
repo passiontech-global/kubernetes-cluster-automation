@@ -276,6 +276,14 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 		return done()
 	}
 
+	pods, err := p.AllPods(ctx)
+	if err != nil {
+		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+	}
+	if len(pods) == 0 {
+		return doneFresh()
+	}
+
 	if _, err := p.PromEndpointCtx(ctx); err != nil {
 		return doneInconclusive()
 	}
@@ -343,10 +351,6 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 		return doneFresh()
 	}
 
-	pods, err := p.AllPods(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
-	}
 	podByKey := map[string]*corev1.Pod{}
 	for i := range pods {
 		podByKey[pods[i].Namespace+"/"+pods[i].Name] = &pods[i]

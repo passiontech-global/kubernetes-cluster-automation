@@ -115,42 +115,51 @@ func (p *ciliumNodeIPAMExhaustionCheck) Run(ctx context.Context) probefw.Result 
 		minFree = ciliumNodeIPAMMinFreeDefault
 	}
 
-	// Prometheus operator IPAM census — cilium_operator_ipam_{used,
-	// available}_ips{target_node} (cilium >=1.15; the old
-	// cilium_ipam_ips{type=used} metric does not exist). A query
-	// failure or an empty result (metric absent on this Cilium
-	// version) degrades to the pod-count path rather than
-	// false-FAILing.
-	usedProm := map[string]float64{}
-	availProm := map[string]float64{}
-	promOK := false
-	if usedSeries, err := p.PromQuery(ctx,
-		`cilium_operator_ipam_used_ips`); err == nil && len(usedSeries) > 0 {
-		if availSeries, aerr := p.PromQuery(ctx,
-			`cilium_operator_ipam_available_ips`); aerr == nil {
-			promOK = true
-			for _, s := range usedSeries {
-				if node := s.Label("target_node", "node",
-					"kubernetes_node"); node != "" {
-					usedProm[node] = s.Value
-				}
-			}
-			for _, s := range availSeries {
-				if node := s.Label("target_node", "node",
-					"kubernetes_node"); node != "" {
-					availProm[node] = s.Value
-				}
-			}
-		}
-	} else if err != nil {
-		log.Info("WARN: cilium_operator_ipam_used_ips query failed — pod-count fallback",
-			"error", err)
-	}
-
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
+	var rep probefw.SweepReport
+	if len(nodes) == 0 {
+		return rep.Result(&p.emitted, ciliumIPAMFreeRatioGauge.DeleteLabelValues,
+			fmt.Sprintf("nodes below %.0f%% free pod IPs: ", minFree*100), ", ")
+	}
+
+	// Prometheus operator IPAM census — cilium_operator_ipam_{used,
+	// available}_ips{target_node} (cilium >=1.15; the old
+	// cilium_ipam_ips{type=used} metric does not exist). Presence-gated on
+	// Cilium + PromEndpointCtx; a query failure or empty result degrades
+	// to the pod-count path rather than false-FAILing.
+	usedProm := map[string]float64{}
+	availProm := map[string]float64{}
+	promOK := false
+	if ciliumClusterPresent(ctx, p.Deps) {
+		if _, epErr := p.PromEndpointCtx(ctx); epErr == nil {
+			if usedSeries, qerr := p.PromQuery(ctx,
+				`cilium_operator_ipam_used_ips`); qerr == nil && len(usedSeries) > 0 {
+				if availSeries, aerr := p.PromQuery(ctx,
+					`cilium_operator_ipam_available_ips`); aerr == nil {
+					promOK = true
+					for _, s := range usedSeries {
+						if node := s.Label("target_node", "node",
+							"kubernetes_node"); node != "" {
+							usedProm[node] = s.Value
+						}
+					}
+					for _, s := range availSeries {
+						if node := s.Label("target_node", "node",
+							"kubernetes_node"); node != "" {
+							availProm[node] = s.Value
+						}
+					}
+				}
+			} else if qerr != nil {
+				log.Info("WARN: cilium_operator_ipam_used_ips query failed — pod-count fallback",
+					"error", qerr)
+			}
+		}
+	}
+
 	pods, err := p.AllPods(ctx)
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
@@ -168,7 +177,6 @@ func (p *ciliumNodeIPAMExhaustionCheck) Run(ctx context.Context) probefw.Result 
 		podCount[pod.Spec.NodeName]++
 	}
 
-	var rep probefw.SweepReport
 	for i := range nodes {
 		node := &nodes[i]
 		var capacity int

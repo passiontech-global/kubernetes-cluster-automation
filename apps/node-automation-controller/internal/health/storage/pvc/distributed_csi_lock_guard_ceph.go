@@ -53,6 +53,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	pods []corev1.Pod,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) bool {
@@ -62,10 +63,12 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	var defaultNS, defaultCluster string
 
 	crScanFailed := false
+	hasCephCR := false
 	if c.Dyn != nil {
 		clusters, err := c.safeAllUnstructured(ctx, distCSIGVRCephCluster)
 		switch {
 		case err == nil:
+			hasCephCR = len(clusters) > 0
 			if len(clusters) == 1 {
 				defaultNS = clusters[0].GetNamespace()
 				defaultCluster = clusters[0].GetName()
@@ -110,29 +113,43 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 		}
 	}
 
-	promPGDegraded := c.scanCephPromQuery(ctx, log,
-		`ceph_pg_inactive > 0`,
-		func(s promq.Sample) bool { return s.Value > 0 },
-		defaultNS, defaultCluster, distCSICephReasonPGInactive,
-		func(ns, cluster string, v float64) string {
-			return fmt.Sprintf("CephCluster %s/%s has %.0f inactive PGs", ns, cluster, v)
-		}, findings)
+	hasCeph := hasCephCR || crScanFailed || distCSIHasCephPods(pods) || c.hasCephStorageClass(ctx)
+	if !hasCeph {
+		cephRep.Close(&c.emittedCeph, distCSICephClusterDegradedGauge.DeleteLabelValues)
+		return crScanFailed
+	}
 
-	promOSDDegraded := c.scanCephPromQuery(ctx, log,
-		`ceph_osd_utilization > 0.85`,
-		func(s promq.Sample) bool { return s.Value > distCSICephOSDUtilMax },
-		defaultNS, defaultCluster, distCSICephReasonOSDNearfull,
-		func(ns, cluster string, v float64) string {
-			return fmt.Sprintf("CephCluster %s/%s OSD utilization %.1f%% (>85%%)", ns, cluster, v*100)
-		}, findings)
+	var promPGDegraded, promOSDDegraded, promMDSDegraded bool
+	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
+		promPGDegraded = true
+		promOSDDegraded = true
+		promMDSDegraded = true
+		log.V(1).Info("Ceph PromQL skipped — prometheus unavailable", "error", epErr)
+	} else {
+		promPGDegraded = c.scanCephPromQuery(ctx, log,
+			`ceph_pg_inactive > 0`,
+			func(s promq.Sample) bool { return s.Value > 0 },
+			defaultNS, defaultCluster, distCSICephReasonPGInactive,
+			func(ns, cluster string, v float64) string {
+				return fmt.Sprintf("CephCluster %s/%s has %.0f inactive PGs", ns, cluster, v)
+			}, findings)
 
-	promMDSDegraded := c.scanCephPromQuery(ctx, log,
-		`ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`,
-		func(s promq.Sample) bool { return s.Value > 0 },
-		defaultNS, defaultCluster, distCSICephReasonMDSHungClients,
-		func(ns, cluster string, v float64) string {
-			return fmt.Sprintf("CephCluster %s/%s has hung/slow CephFS MDS clients (value=%.0f)", ns, cluster, v)
-		}, findings)
+		promOSDDegraded = c.scanCephPromQuery(ctx, log,
+			`ceph_osd_utilization > 0.85`,
+			func(s promq.Sample) bool { return s.Value > distCSICephOSDUtilMax },
+			defaultNS, defaultCluster, distCSICephReasonOSDNearfull,
+			func(ns, cluster string, v float64) string {
+				return fmt.Sprintf("CephCluster %s/%s OSD utilization %.1f%% (>85%%)", ns, cluster, v*100)
+			}, findings)
+
+		promMDSDegraded = c.scanCephPromQuery(ctx, log,
+			`ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`,
+			func(s promq.Sample) bool { return s.Value > 0 },
+			defaultNS, defaultCluster, distCSICephReasonMDSHungClients,
+			func(ns, cluster string, v float64) string {
+				return fmt.Sprintf("CephCluster %s/%s has hung/slow CephFS MDS clients (value=%.0f)", ns, cluster, v)
+			}, findings)
+	}
 
 	keys := make([]string, 0, len(findings))
 	for k := range findings {
@@ -239,7 +256,7 @@ func (c *distCSILockGuardCheck) scanCephPromQuery(
 			continue
 		}
 		ns := cmp.Or(s.Label("namespace"), defaultNS, "rook-ceph")
-		cluster := cmp.Or(s.Label("cluster", "ceph_cluster", "rook_cluster"), defaultCluster, "rook-ceph")
+		cluster := cmp.Or(s.Label("ceph_cluster", "rook_cluster", "cluster"), defaultCluster, "rook-ceph")
 		k := ns + "/" + cluster
 		if cur, ok := maxByCluster[k]; !ok || s.Value > cur.val {
 			maxByCluster[k] = struct {
@@ -250,6 +267,39 @@ func (c *distCSILockGuardCheck) scanCephPromQuery(
 	}
 	for _, entry := range maxByCluster {
 		addCephFinding(findings, entry.ns, entry.cluster, reason, detailFn(entry.ns, entry.cluster, entry.val))
+	}
+	return false
+}
+
+func distCSIHasCephPods(pods []corev1.Pod) bool {
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Namespace == "rook-ceph" || p.Namespace == "ceph-csi" {
+			return true
+		}
+		low := strings.ToLower(p.Name)
+		if strings.HasPrefix(low, "rook-ceph-") ||
+			strings.HasPrefix(low, "csi-rbdplugin") ||
+			strings.HasPrefix(low, "csi-cephfsplugin") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *distCSILockGuardCheck) hasCephStorageClass(ctx context.Context) bool {
+	scs, err := c.AllStorageClasses(ctx)
+	if err != nil {
+		return false
+	}
+	for i := range scs {
+		prov := strings.ToLower(scs[i].Provisioner)
+		if strings.Contains(prov, "ceph") || strings.Contains(prov, "rbd.csi") {
+			return true
+		}
 	}
 	return false
 }

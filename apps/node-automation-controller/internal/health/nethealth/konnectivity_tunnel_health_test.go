@@ -7,8 +7,10 @@ package nethealth
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -575,4 +577,73 @@ func TestKonnectivitySplitBrainTriggeredByDeficit(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "konnectivity-agent-b", metav1.GetOptions{}); err != nil {
 		t.Fatalf("non-split-brain agent must survive: %v", err)
 	}
+}
+
+func TestKonnectivityTimedLogPreventsStaleRetriggerAndPresenceGate(t *testing.T) {
+	t.Run("stale_timestamped_logs_do_not_retrigger_after_cooldown", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		srv := konnPromServer(t, map[string]float64{
+			"konnectivity-agent-a": 1,
+			"konnectivity-agent-b": 2,
+		})
+		podA := konnAgentPod("konnectivity-agent-a", "w1")
+		podA.UID = "uid-a"
+		podB := konnAgentPod("konnectivity-agent-b", "w2")
+		podB.UID = "uid-b"
+		cs := fake.NewSimpleClientset([]runtime.Object{
+			konnCPNode("cp-1"), konnCPNode("cp-2"), podA, podB,
+		}...)
+		p := konnProber(cs, srv)
+		probetest.FreezeNow(p.Deps, base)
+		check := probetest.MustCheck[*konnectivityTunnelHealthCheck](t, p)
+
+		oldTS := base.Add(-1 * time.Minute).Format(time.RFC3339Nano)
+		staleLogs := strings.Repeat(oldTS+" duplicate server connection attempt\n", 5)
+		check.podLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+			if pod.Name == "konnectivity-agent-a" {
+				return staleLogs, nil
+			}
+			return oldTS + " normal log\n", nil
+		}
+
+		// Sweep 1 detects stale-timed lines and advances logScanAt watermark,
+		// triggering heal on pod-a (suppressed by dry-run or first heal -> here pod deleted;
+		// recreate with same namespace/name and OLD log timestamps must NOT trigger again).
+		res1 := check.Run(probetest.SweepCtx(ctx, check.Deps))
+		if res1.Pass {
+			t.Fatal("sweep 1 must fail on split-brain")
+		}
+
+		reborn := konnAgentPod("konnectivity-agent-a", "w1")
+		reborn.UID = "uid-a-reborn"
+		_, _ = cs.CoreV1().Pods("kube-system").Create(ctx, reborn, metav1.CreateOptions{})
+
+		// Past 30m cooldown, same old log timestamps still in buffer -> must NOT trigger split-brain delete!
+		probetest.FreezeNow(p.Deps, base.Add(35*time.Minute))
+		_ = check.Run(probetest.SweepCtx(ctx, check.Deps))
+		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "konnectivity-agent-a", metav1.GetOptions{}); err != nil {
+			t.Fatalf("stale pre-scan log lines must NOT re-trigger pod deletion after cooldown: %v", err)
+		}
+	})
+
+	t.Run("presence_gate_skips_promql_when_no_konnectivity_agents", func(t *testing.T) {
+		var promHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			promHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		cs := fake.NewSimpleClientset(konnCPNode("cp-1"))
+		p := konnProber(cs, srv)
+		check := probetest.MustCheck[*konnectivityTunnelHealthCheck](t, p)
+		res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected clean Pass without konnectivity agents, got %+v", res)
+		}
+		if promHits.Load() != 0 {
+			t.Fatalf("expected 0 PromQL HTTP queries when 0 konnectivity-agent pods exist, got %d", promHits.Load())
+		}
+	})
 }

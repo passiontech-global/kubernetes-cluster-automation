@@ -7,6 +7,7 @@ package linkerd
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -515,5 +516,24 @@ func TestMedianF64(t *testing.T) {
 		if got := probefw.MedianF64(tc.vals); got != tc.want {
 			t.Fatalf("probefw.MedianF64(%v) = %v, want %v", tc.vals, got, tc.want)
 		}
+	}
+}
+
+func TestLinkerdOutlierPresenceGateSkipsPromQL(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	p := testProber(fake.NewSimpleClientset())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when 0 pods exist, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL queries when 0 pods exist, got %d", promHits.Load())
 	}
 }

@@ -117,6 +117,33 @@ func (p *dragonflyReplicaSyncStormCheck) Run(ctx context.Context) probefw.Result
 			dragonflyReplicaSyncStormGauge.DeleteLabelValues, "", ", ")
 	}
 
+	// Presence-gate: inspect Dragonfly CRs + Pods BEFORE firing PromQL.
+	crs, crErr := p.AllUnstructured(ctx, kube.GVRDragonfly)
+	downscaled, crWarnErr := kube.DownscaledClusterCRs(ctx, crs, crErr)
+	if crWarnErr != nil {
+		log.Info("WARN: list dragonflies failed — downscaler awareness off",
+			"error", crWarnErr)
+	}
+
+	pods, err := p.AllPods(ctx)
+	if err != nil {
+		return infraClose(fmt.Errorf("list pods: %w", err))
+	}
+	hasDragonflyPod := false
+	podByKey := make(map[string]*corev1.Pod, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		podByKey[pod.Namespace+"/"+pod.Name] = pod
+		if isDragonflyPod(pod) {
+			hasDragonflyPod = true
+		}
+	}
+	if !hasDragonflyPod && len(crs) == 0 && (crErr == nil || kube.IsCRDAbsent(crErr)) {
+		p.seen.Prune(func(string) bool { return false })
+		var rep probefw.SweepReport
+		return rep.Result(&p.emitted, dragonflyReplicaSyncStormGauge.DeleteLabelValues, "", ", ")
+	}
+
 	// Evidence phase (dragonfly_sync_storm_signals.go): the primary
 	// link-down query + the corroborating sync-storm query. A
 	// primary-signal failure is Infra — a Pass here would read a
@@ -124,31 +151,6 @@ func (p *dragonflyReplicaSyncStormCheck) Run(ctx context.Context) probefw.Result
 	ev, err := p.collectStormEvidence(ctx, log)
 	if err != nil {
 		return infraClose(fmt.Errorf("dragonfly master-link query: %w", err))
-	}
-
-	// A Dragonfly CR the go-kube-downscaler parked at
-	// spec.replicas:0 is asleep on purpose — stale link-down series
-	// for its removed member pods are intent, never storm evidence.
-	// A list failure fails open: the signatures keep their normal
-	// posture.
-	crs, err := p.AllUnstructured(ctx, kube.GVRDragonfly)
-	downscaled, err := kube.DownscaledClusterCRs(ctx, crs, err)
-	if err != nil {
-		log.Info("WARN: list dragonflies failed — downscaler awareness off",
-			"error", err)
-	}
-
-	// Pod census for master-role + ownership checks.
-	pods, err := p.AllPods(ctx)
-	if err != nil {
-		// The link findings this far stay unjudged — but the ledger
-		// hygiene still runs so a stale gauge series does not
-		// outlive the sweep that could not verify it.
-		return infraClose(fmt.Errorf("list pods: %w", err))
-	}
-	podByKey := map[string]*corev1.Pod{}
-	for i := range pods {
-		podByKey[pods[i].Namespace+"/"+pods[i].Name] = &pods[i]
 	}
 
 	// Verdict phase: persisted-window sightings emit the gauge and

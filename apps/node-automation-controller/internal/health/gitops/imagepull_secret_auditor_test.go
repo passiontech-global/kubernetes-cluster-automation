@@ -359,7 +359,7 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "priv-ds", UID: "u-ds"},
 					Spec: appsv1.DaemonSetSpec{
 						Template: corev1.PodTemplateSpec{
-							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: "123456789012.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}}},
+							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "agent", Image: "registry.internal.corp/agent:v1"}}},
 						},
 					},
 				},
@@ -367,7 +367,7 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 			wantPass: false,
 			wantKind: "DaemonSet",
 			wantObj:  "priv-ds",
-			wantReg:  "123456789012.dkr.ecr.us-east-1.amazonaws.com",
+			wantReg:  "registry.internal.corp",
 		},
 		{
 			name: "private registry Pod with Pod.Spec.ImagePullSecrets passes",
@@ -595,5 +595,53 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_imagepull_missing_secret",
 		map[string]string{"namespace": "apps", "kind": "Pod", "name": "priv-pod", "registry": "registry.internal.corp"}); ok {
 		t.Fatal("cycle 7 recovery did not prune node_automation_imagepull_missing_secret")
+	}
+}
+
+func TestPullSecretCredentialProviderRegistriesExempt(t *testing.T) {
+	t.Cleanup(func() { imagePullMissingSecretGauge.Reset() })
+
+	exemptImages := []string{
+		"us-west1-docker.pkg.dev/my-proj/team/app:v1",
+		"europe-docker.pkg.dev/my-proj/team/app:v2",
+		"123456789012.dkr.ecr.us-east-1.amazonaws.com/agent:v1",
+		"mycorp.azurecr.io/platform/svc:v3",
+		"registry.gitlab.com/org/project:latest",
+		"lscr.io/linuxserver/plex:latest",
+	}
+	for _, img := range exemptImages {
+		t.Run("exempt_"+img, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-ok"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: img}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			cs := fake.NewSimpleClientset(pod)
+			p := probetest.NewCheckProber(cs, nil, NewImagePullSecretAuditorCheck)
+			if res := probetest.RunCheck(ctx, p.Deps, p.Checks[0]); !res.Pass || res.Infra != nil {
+				t.Fatalf("expected credential-provider / exempt registry %q to pass without MissingImagePullSecret, got %+v", img, res)
+			}
+		})
+	}
+
+	nonExemptImages := []string{
+		"evil-docker.pkg.dev.attacker.io/app:v1",
+		"notecr.amazonaws.com/app:v1",
+		"azurecr.io.evil.com/app:v1",
+		"evil.registry.gitlab.com/app:v1",
+	}
+	for _, img := range nonExemptImages {
+		t.Run("non_exempt_"+img, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pod-fail"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: img}}},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}
+			cs := fake.NewSimpleClientset(pod)
+			p := probetest.NewCheckProber(cs, nil, NewImagePullSecretAuditorCheck)
+			if res := probetest.RunCheck(ctx, p.Deps, p.Checks[0]); res.Pass {
+				t.Fatalf("expected spoofed/private registry %q to FAIL MissingImagePullSecret", img)
+			}
+		})
 	}
 }

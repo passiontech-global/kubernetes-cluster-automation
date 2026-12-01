@@ -636,4 +636,84 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatalf("expected refunded target breaker to allow retry eviction, got %v", *evicted)
 		}
 	})
+
+	t.Run("bound uploading VolumeSnapshot never increments wedgeCount or bounces controller", func(t *testing.T) {
+		volumeSnapshotStuckGauge.Reset()
+		volumeSnapshotFailedGauge.Reset()
+		t.Cleanup(func() {
+			volumeSnapshotStuckGauge.Reset()
+			volumeSnapshotFailedGauge.Reset()
+		})
+
+		old := now.Add(-2 * time.Hour) // long upload in progress
+		ctrlPod := makeSnapCtrlPod("kube-system", "snapshot-controller-0", "uid-ctrl-upload", true, time.Hour, now,
+			map[string]string{"app": "snapshot-controller"}, "registry.k8s.io/sig-storage/snapshot-controller:v8.0.0")
+		cs := fake.NewSimpleClientset(ctrlPod)
+		evicted := captureEvictions(cs, nil)
+
+		vsUploading := makeVSObj("apps", "big-db-snap", &old, nil, nil, false, nil)
+		_ = unstructured.SetNestedField(vsUploading.Object, "snapcontent-big-db", "status", "boundVolumeSnapshotContentName")
+		vscHealthy := makeVSCObj("snapcontent-big-db", &old, nil, nil, false, nil)
+
+		dyn := probetest.OpDyn(vsUploading, vscHealthy)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+		res := chk.Run(sctx)
+		probetest.VerifySweep(sctx)
+		if res.Pass {
+			t.Fatalf("expected still-not-ready snapshot to emit stuck gauge (Fail), got Pass")
+		}
+		if len(*evicted) != 0 {
+			t.Fatalf("legitimately uploading bound VolumeSnapshot with healthy VSC must NOT bounce snapshot-controller, got evictions=%v", *evicted)
+		}
+	})
+
+	t.Run("terminating_stuck >=30m and unbound missing VSC >=15m bounce Ready controller", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			obj       *unstructured.Unstructured
+			wantEvict int
+		}{
+			{
+				name:      "terminating_stuck 20m (<30m) does not bounce controller",
+				obj:       makeVSObj("apps", "vs-term-20m", ptrTime(now.Add(-time.Hour)), ptrTime(now.Add(-20*time.Minute)), []any{"snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection"}, false, nil),
+				wantEvict: 0,
+			},
+			{
+				name:      "terminating_stuck 35m (>=30m) bounces controller",
+				obj:       makeVSObj("apps", "vs-term-35m", ptrTime(now.Add(-time.Hour)), ptrTime(now.Add(-35*time.Minute)), []any{"snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection"}, false, nil),
+				wantEvict: 1,
+			},
+			{
+				name:      "unbound missing VSC 20m (>=15m) bounces controller",
+				obj:       makeVSObj("apps", "vs-unbound-20m", ptrTime(now.Add(-20*time.Minute)), nil, nil, false, nil),
+				wantEvict: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				volumeSnapshotStuckGauge.Reset()
+				volumeSnapshotFailedGauge.Reset()
+				ctrlPod := makeSnapCtrlPod("kube-system", "snapshot-controller-0", "uid-ctrl-"+tc.name, true, time.Hour, now,
+					map[string]string{"app": "snapshot-controller"}, "registry.k8s.io/sig-storage/snapshot-controller:v8.0.0")
+				cs := fake.NewSimpleClientset(ctrlPod)
+				evicted := captureEvictions(cs, nil)
+				dyn := probetest.OpDyn(tc.obj)
+				p := testProberDyn(cs, dyn)
+				probetest.FreezeNow(p.Deps, now)
+				chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+
+				sctx := probetest.SweepCtx(ctx, chk.Deps)
+				_ = chk.Run(sctx)
+				probetest.VerifySweep(sctx)
+				if len(*evicted) != tc.wantEvict {
+					t.Fatalf("%s: evictions = %v, want %d", tc.name, *evicted, tc.wantEvict)
+				}
+			})
+		}
+	})
 }
+
+func ptrTime(t time.Time) *time.Time { return &t }

@@ -4,8 +4,11 @@ package cilium
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -63,5 +66,28 @@ func TestCiliumBPFMapPressurePromDownInconclusive(t *testing.T) {
 	}
 	if res.Infra == nil {
 		t.Fatalf("prometheus outage must report Infra, got %+v", res)
+	}
+}
+
+func TestCiliumBPFMapPressurePresenceGateNonCiliumCluster(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	// Non-Cilium cluster: kube-system has kube-proxy but no Cilium pods.
+	nonCiliumPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-proxy-abc"},
+	}
+	p := testProber(fake.NewSimpleClientset(nonCiliumPod))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.MustCheck[*ciliumBPFMapPressureCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass on non-Cilium cluster, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL queries on non-Cilium cluster, got %d", promHits.Load())
 	}
 }

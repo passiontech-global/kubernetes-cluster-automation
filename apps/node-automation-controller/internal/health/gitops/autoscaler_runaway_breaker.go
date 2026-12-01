@@ -72,12 +72,17 @@ type replicaSample struct {
 	desired int32
 }
 
+type replicaHistoryEntry struct {
+	scaler  string
+	samples []replicaSample
+}
+
 type autoscalerRunawayBreakerCheck struct {
 	*probefw.Deps
 
 	breakEnabled bool
 
-	replicaHistory map[string][]replicaSample
+	replicaHistory map[string]replicaHistoryEntry
 	pendingSeen    state.FirstSeenLedger
 	emitted        state.GaugeLedger[string]
 	eventCooldown  state.CooldownSet
@@ -166,8 +171,8 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 	// Restore first: auto-unpause any Deployment we paused once pods recover.
 	c.maybeAutoUnpauseDeployments(ctx, log, now, deps, depPods, pendingLive)
 
-	targets, targetErr := c.collectScalerTargets(ctx, log, &rep)
-	if len(targets) == 0 && targetErr {
+	targets, hpaFailed, kedaFailed := c.collectScalerTargets(ctx, log, &rep)
+	if len(targets) == 0 && (hpaFailed || kedaFailed) {
 		c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
 		rep.CarryLedger(&c.emitted, "autoscaler census error")
 		return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
@@ -207,7 +212,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 		}
 
 		liveHistoryKeys[wKey] = true
-		minDesired := c.recordAndMinDesired(wKey, desired, now)
+		minDesired := c.recordAndMinDesired(wKey, t.scaler, desired, now)
 		if desired < autoscalerMinReplicas || desired < 2*minDesired {
 			continue
 		}
@@ -235,10 +240,17 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 		})
 	}
 
-	for k := range c.replicaHistory {
-		if !liveHistoryKeys[k] {
-			delete(c.replicaHistory, k)
+	for k, entry := range c.replicaHistory {
+		if liveHistoryKeys[k] {
+			continue
 		}
+		if kedaFailed && entry.scaler == "keda" {
+			continue
+		}
+		if hpaFailed && entry.scaler == "hpa" {
+			continue
+		}
+		delete(c.replicaHistory, k)
 	}
 	c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
 
@@ -261,6 +273,17 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 				f.minDesired, f.desired, f.readyPods, f.desired, f.failingPods, f.totalPods))
 	}
 
+	if kedaFailed {
+		rep.CarryLedgerWhere(&c.emitted, "keda scaledobject list error", func(_ string, lv []string) bool {
+			return len(lv) >= 4 && lv[3] == "keda"
+		})
+	}
+	if hpaFailed {
+		rep.CarryLedgerWhere(&c.emitted, "hpa list error", func(_ string, lv []string) bool {
+			return len(lv) >= 4 && lv[3] == "hpa"
+		})
+	}
+
 	c.emitRunawayEvents(ctx, log, now, findings)
 	c.maybePauseRunawayDeployments(ctx, log, now, findings)
 
@@ -272,9 +295,10 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 	ctx context.Context,
 	log logr.Logger,
 	rep *probefw.SweepReport,
-) ([]autoscalerTargetRef, bool) {
+) ([]autoscalerTargetRef, bool, bool) {
 	byTarget := map[string]autoscalerTargetRef{}
-	hadErr := false
+	hpaFailed := false
+	kedaFailed := false
 
 	hpas, hpaErr := c.AllHPAs(ctx)
 	switch {
@@ -299,11 +323,14 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 				}
 			}
 		}
-	case kube.IsCRDAbsent(hpaErr) || apierrors.IsForbidden(hpaErr):
-		log.V(1).Info("HPA list skipped", "error", hpaErr)
+	case kube.IsCRDAbsent(hpaErr):
+		log.V(1).Info("HPA list skipped (CRD absent)", "error", hpaErr)
+	case apierrors.IsForbidden(hpaErr):
+		log.V(1).Info("HPA list skipped (403)", "error", hpaErr)
+		hpaFailed = true
 	default:
 		rep.InfraErr(fmt.Errorf("list hpas: %w", hpaErr))
-		hadErr = true
+		hpaFailed = true
 	}
 
 	if c.Dyn != nil {
@@ -331,11 +358,14 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 					ns: so.GetNamespace(), kind: kind, name: name, scaler: "keda",
 				}
 			}
-		case kube.IsCRDAbsent(soErr) || apierrors.IsForbidden(soErr):
-			log.V(1).Info("KEDA ScaledObject list skipped", "error", soErr)
+		case kube.IsCRDAbsent(soErr):
+			log.V(1).Info("KEDA ScaledObject list skipped (CRD absent)", "error", soErr)
+		case apierrors.IsForbidden(soErr):
+			log.V(1).Info("KEDA ScaledObject list skipped (403)", "error", soErr)
+			kedaFailed = true
 		default:
 			rep.InfraErr(fmt.Errorf("list keda scaledobjects: %w", soErr))
-			hadErr = true
+			kedaFailed = true
 		}
 	}
 
@@ -352,15 +382,15 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 		}
 		return cmp.Compare(a.name, b.name)
 	})
-	return out, hadErr
+	return out, hpaFailed, kedaFailed
 }
 
-func (c *autoscalerRunawayBreakerCheck) recordAndMinDesired(key string, desired int32, now time.Time) int32 {
+func (c *autoscalerRunawayBreakerCheck) recordAndMinDesired(key, scaler string, desired int32, now time.Time) int32 {
 	if c.replicaHistory == nil {
-		c.replicaHistory = map[string][]replicaSample{}
+		c.replicaHistory = map[string]replicaHistoryEntry{}
 	}
 	cutoff := now.Add(-autoscalerSurgeWindow)
-	prev := c.replicaHistory[key]
+	prev := c.replicaHistory[key].samples
 	kept := make([]replicaSample, 0, len(prev)+1)
 	minDesired := desired
 	for _, s := range prev {
@@ -373,7 +403,7 @@ func (c *autoscalerRunawayBreakerCheck) recordAndMinDesired(key string, desired 
 		}
 	}
 	kept = append(kept, replicaSample{at: now, desired: desired})
-	c.replicaHistory[key] = kept
+	c.replicaHistory[key] = replicaHistoryEntry{scaler: scaler, samples: kept}
 	return minDesired
 }
 

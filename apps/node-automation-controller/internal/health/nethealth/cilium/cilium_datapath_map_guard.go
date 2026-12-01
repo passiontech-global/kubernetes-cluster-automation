@@ -94,6 +94,29 @@ func (p *ciliumDatapathMapCheck) Run(ctx context.Context) probefw.Result {
 	var rep probefw.SweepReport
 	last := p.emitted.Last()
 
+	if !ciliumClusterPresent(ctx, p.Deps) {
+		return rep.Result(&p.emitted, ciliumDatapathDegradedGauge.DeleteLabelValues,
+			"cilium datapath degraded: ", ", ")
+	}
+
+	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
+		for _, q := range ciliumDatapathQueries {
+			rep.InfraErr(epErr)
+			if lv, held := last[q.reason]; held {
+				rep.Carry(q.reason, lv)
+			}
+		}
+		for _, reason := range []string{"invalid_identity_drops", "nat_ct_map_exhaustion"} {
+			rep.InfraErr(epErr)
+			if lv, held := last[reason]; held {
+				rep.Carry(reason, lv)
+			}
+		}
+		p.checkPodAPIServerBlackhole(ctx, log, last, &rep)
+		return rep.Result(&p.emitted, ciliumDatapathDegradedGauge.DeleteLabelValues,
+			"cilium datapath degraded: ", ", ")
+	}
+
 	querySeries := make([][]promq.Sample, len(ciliumDatapathQueries))
 	queryErrs := make([]error, len(ciliumDatapathQueries))
 	var (

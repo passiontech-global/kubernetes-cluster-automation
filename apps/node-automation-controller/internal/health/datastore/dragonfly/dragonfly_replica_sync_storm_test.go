@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,5 +324,25 @@ func TestIsDragonflyPodPredicate(t *testing.T) {
 				t.Fatalf("isDragonflyPod = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDragonflyPresenceGateSkipsPromQL(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	cs := fake.NewSimpleClientset()
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when Dragonfly absent, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL queries when Dragonfly absent, got %d", promHits.Load())
 	}
 }

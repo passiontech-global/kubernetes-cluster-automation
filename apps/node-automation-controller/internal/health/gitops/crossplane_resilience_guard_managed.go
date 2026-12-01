@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -198,51 +199,87 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	failedProviders = map[string]bool{}
 	anyListInfraErr := false
 
-	for _, mg := range gvrs {
-		grp := &crossplaneCascadeGroup{
-			provider: cmp.Or(mg.Provider, "crossplane"),
-			kind:     mg.Kind,
-			gvr:      mg.GVR,
-		}
-		listErr := c.safeListEach(ctx, mg.GVR, crossplaneManagedCRListOpts(), func(page []unstructured.Unstructured) error {
-			for i := range page {
-				// Copy element so pointer remains valid across pages.
-				item := page[i]
-				delPolicy, _ := kube.NestedString(item.Object, "spec", "deletionPolicy")
-				if item.GetDeletionTimestamp() != nil && !strings.EqualFold(delPolicy, "Orphan") {
-					grp.deletingCount++
-					if grp.firstDeleting == nil {
-						grp.firstDeleting = &item
+	type gvrAuthObs struct {
+		provider string
+		detail   string
+		since    time.Time
+	}
+	type gvrScanResult struct {
+		grp     *crossplaneCascadeGroup
+		listErr error
+		authObs []gvrAuthObs
+	}
+
+	results := make([]gvrScanResult, len(gvrs))
+	var eg errgroup.Group
+	eg.SetLimit(4)
+	for i, mg := range gvrs {
+		eg.Go(func() error {
+			grp := &crossplaneCascadeGroup{
+				provider: cmp.Or(mg.Provider, "crossplane"),
+				kind:     mg.Kind,
+				gvr:      mg.GVR,
+			}
+			var authObs []gvrAuthObs
+			listErr := c.safeListEach(ctx, mg.GVR, crossplaneManagedCRListOpts(), func(page []unstructured.Unstructured) error {
+				for j := range page {
+					// Copy element so pointer remains valid across pages.
+					item := page[j]
+					delPolicy, _ := kube.NestedString(item.Object, "spec", "deletionPolicy")
+					if item.GetDeletionTimestamp() != nil && !strings.EqualFold(delPolicy, "Orphan") {
+						grp.deletingCount++
+						if grp.firstDeleting == nil {
+							grp.firstDeleting = &item
+						}
+					}
+					if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, &item, crossplanePausedAnno)), "true") {
+						grp.unpausedCRs = append(grp.unpausedCRs, &item)
+					}
+					if cond, ok := kube.FindConditionAt(item.Object, "Synced", "status", "conditions"); ok &&
+						cond.Status == "False" &&
+						(crossplaneIsAuthErrorText(cond.Reason) || crossplaneIsAuthErrorText(cond.Message)) {
+						authObs = append(authObs, gvrAuthObs{
+							provider: grp.provider,
+							detail:   cmp.Or(cond.Reason, cond.Message),
+							since:    cond.LastTransitionTime,
+						})
 					}
 				}
-				if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, &item, crossplanePausedAnno)), "true") {
-					grp.unpausedCRs = append(grp.unpausedCRs, &item)
-				}
-				if cond, ok := kube.FindConditionAt(item.Object, "Synced", "status", "conditions"); ok &&
-					cond.Status == "False" &&
-					(crossplaneIsAuthErrorText(cond.Reason) || crossplaneIsAuthErrorText(cond.Message)) {
-					fsKey := "mr-auth/" + grp.provider
-					if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, cond.LastTransitionTime, now, crossplaneUnhealthyMinAge, liveFirstSeen, log) {
-						authStormProviders[grp.provider] = cmp.Or(cond.Reason, cond.Message)
-					}
-				}
+				return nil
+			})
+			results[i] = gvrScanResult{
+				grp:     grp,
+				listErr: listErr,
+				authObs: authObs,
 			}
 			return nil
 		})
-		if listErr != nil {
-			if kube.IsCRDAbsent(listErr) {
+	}
+	_ = eg.Wait()
+
+	for i, mg := range gvrs {
+		res := results[i]
+		grp := res.grp
+		if res.listErr != nil {
+			if kube.IsCRDAbsent(res.listErr) {
 				continue
 			}
 			failedProviders[grp.provider] = true
-			if apierrors.IsForbidden(listErr) {
+			if apierrors.IsForbidden(res.listErr) {
 				continue
 			}
 			anyListInfraErr = true
-			summaryRep.InfraErr(fmt.Errorf("list %s: %w", mg.GVR.Resource, listErr))
+			summaryRep.InfraErr(fmt.Errorf("list %s: %w", mg.GVR.Resource, res.listErr))
 			massRep.CarryLedgerTo(&c.massDeleteEmit, mg.Kind+" list error", summaryRep, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[0] == grp.provider && lv[1] == grp.kind
 			})
 			continue
+		}
+		for _, obs := range res.authObs {
+			fsKey := "mr-auth/" + obs.provider
+			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, obs.since, now, crossplaneUnhealthyMinAge, liveFirstSeen, log) {
+				authStormProviders[obs.provider] = obs.detail
+			}
 		}
 		if grp.deletingCount >= crossplaneMassDeleteThreshold {
 			cascades = append(cascades, grp)
@@ -316,7 +353,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 }
 
 func (c *crossplaneResilienceGuardCheck) emitCachedManagedFindings(
-	degradedProviders map[string]string,
+	liveDegradedProviders map[string]string,
 	massRep *probefw.SweepReport,
 	provRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
@@ -328,10 +365,12 @@ func (c *crossplaneResilienceGuardCheck) emitCachedManagedFindings(
 		}
 		slices.Sort(authProvNames)
 		for _, prov := range authProvNames {
-			if degradedProviders[prov] == crossplaneReasonAuthStorm {
+			if liveDegradedProviders[prov] == crossplaneReasonAuthStorm {
 				continue
 			}
-			crossplaneRecordProviderDegraded(degradedProviders, prov, crossplaneReasonAuthStorm)
+			// Emit gauge/finding only; NEVER mutate liveDegradedProviders from
+			// cached managed findings so recovered providers are not bounced again
+			// between 30m managedCadence windows.
 			detail := c.lastMRAuthStorms[prov]
 			provRep.Flag(crossplaneProviderDegradedGauge, prov+"/"+crossplaneReasonAuthStorm, []string{prov, crossplaneReasonAuthStorm})
 			summaryRep.Find(fmt.Sprintf("Provider/%s %s (%s)", prov, crossplaneReasonAuthStorm, detail))

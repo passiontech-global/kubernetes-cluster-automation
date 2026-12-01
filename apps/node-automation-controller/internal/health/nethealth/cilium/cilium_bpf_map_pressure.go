@@ -72,10 +72,26 @@ func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
 	if threshold <= 0 {
 		threshold = ciliumBPFMapPressureDefault
 	}
+	var rep probefw.SweepReport
+	if !ciliumClusterPresent(ctx, p.Deps) {
+		return rep.Result(&p.emitted, ciliumBPFMapPressureGauge.DeleteLabelValues,
+			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
+				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
+	}
+	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
+		log.Info("WARN: cilium bpf map pressure endpoint unavailable — check inconclusive",
+			"error", epErr)
+		rep.InfraErr(fmt.Errorf("cilium bpf map pressure endpoint: %w", epErr))
+		for k, lv := range p.emitted.Last() {
+			rep.Carry(k, lv)
+		}
+		return rep.Result(&p.emitted, ciliumBPFMapPressureGauge.DeleteLabelValues,
+			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
+				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
+	}
 	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` +
 		strconv.FormatFloat(threshold, 'f', -1, 64)
 	series, err := p.PromQuery(ctx, query)
-	var rep probefw.SweepReport
 	if err != nil {
 		log.Info("WARN: cilium bpf map pressure query failed — check inconclusive",
 			"error", err)

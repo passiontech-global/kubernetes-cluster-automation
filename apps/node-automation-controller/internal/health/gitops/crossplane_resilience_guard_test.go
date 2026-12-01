@@ -685,4 +685,108 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			t.Fatalf("unrelated app/provider-aws-helper pod must NEVER be deleted: %v", err)
 		}
 	})
+
+	t.Run("B9 cached MR auth storm emits gauge between 30m cadence without bouncing recovered provider", func(t *testing.T) {
+		crossplaneMassDeleteGauge.Reset()
+		crossplaneProviderDegradedGauge.Reset()
+
+		// Healthy provider already recovered, but cached MR auth storm from previous
+		// managed cadence window is held in lastMRAuthStorms.
+		provHealthy := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		w1 := crossplaneNode("worker-1", true)
+		provPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "crossplane-system",
+				Name:              "provider-aws-abcde",
+				UID:               "uid-prov-pod-b9",
+				Labels:            map[string]string{"pkg.crossplane.io/provider": "provider-aws"},
+				CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "Deployment", Name: "provider-aws",
+					UID: "uid-dep-aws", Controller: ptr.To(true),
+				}},
+			},
+			Spec: corev1.PodSpec{NodeName: "worker-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		siblingPod := provPod.DeepCopy()
+		siblingPod.Name = "provider-aws-fghij"
+		siblingPod.UID = "uid-prov-pod-b9-sib"
+
+		cs := fake.NewSimpleClientset(w1, provPod, siblingPod)
+		dyn := crossplaneNewDyn(nil, provHealthy)
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
+		chk.lastMRAuthStorms = map[string]string{"provider-aws": "CachedAuthError"}
+		chk.managedCadence.Record(now.Add(-5*time.Minute), probefw.Result{Pass: false})
+
+		probetest.FreezeNow(chk.Deps, now)
+		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		if res.Pass {
+			t.Fatalf("expected cached MR auth storm to keep reporting failure between cadence windows")
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_crossplane_provider_degraded",
+			map[string]string{"provider": "provider-aws", "reason": crossplaneReasonAuthStorm}); !ok || v != 1 {
+			t.Fatalf("expected cached provider_degraded gauge=1, got (%v, %v)", v, ok)
+		}
+		for _, name := range []string{provPod.Name, siblingPod.Name} {
+			if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("cached MR auth storm must NOT bounce recovered provider pod %s: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("B9 concurrent managed GVR listing detects cascades across multiple GVRs", func(t *testing.T) {
+		crossplaneMassDeleteGauge.Reset()
+		crossplaneProviderDegradedGauge.Reset()
+
+		gvrQueue := schema.GroupVersionResource{Group: "sqs.aws.upbound.io", Version: "v1beta1", Resource: "queues"}
+		provHealthy := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		crdBucket := crossplaneManagedCRD("buckets.s3.aws.upbound.io", "s3.aws.upbound.io", "v1beta1", "buckets", "Bucket", "provider-aws")
+		crdQueue := crossplaneManagedCRD("queues.sqs.aws.upbound.io", "sqs.aws.upbound.io", "v1beta1", "queues", "Queue", "provider-aws")
+
+		objs := []runtime.Object{provHealthy, crdBucket, crdQueue}
+		delAt := now.Add(-15 * time.Minute).UTC().Format(time.RFC3339)
+		for i := range 5 {
+			objs = append(objs, &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "s3.aws.upbound.io/v1beta1",
+					"kind":       "Bucket",
+					"metadata": map[string]any{
+						"name":              fmt.Sprintf("b-%d", i),
+						"deletionTimestamp": delAt,
+						"finalizers":        []any{"finalizer.managedresource.crossplane.io"},
+					},
+				},
+			}, &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "sqs.aws.upbound.io/v1beta1",
+					"kind":       "Queue",
+					"metadata": map[string]any{
+						"name":              fmt.Sprintf("q-%d", i),
+						"deletionTimestamp": delAt,
+						"finalizers":        []any{"finalizer.managedresource.crossplane.io"},
+					},
+				},
+			})
+		}
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(map[schema.GroupVersionResource]string{gvrQueue: "QueueList"}, objs...)
+		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+
+		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		if res.Pass {
+			t.Fatalf("expected mass-delete failure across concurrent GVRs")
+		}
+		for _, kind := range []string{"Bucket", "Queue"} {
+			if v, ok := testutil.GaugeSeriesValue(t, "node_automation_crossplane_mass_delete_detected",
+				map[string]string{"provider": "provider-aws", "kind": kind}); !ok || v != 1 {
+				t.Fatalf("expected mass-delete gauge for %s, got (%v, %v)", kind, v, ok)
+			}
+		}
+	})
 }

@@ -184,13 +184,14 @@ func (p *rabbitMQQuorumHealthCheck) Run(ctx context.Context) probefw.Result {
 			if len(parts) == 3 {
 				rep.Flag(rabbitMQQuorumUnhealthyGauge, key+"/"+joined,
 					[]string{parts[1], parts[2], joined})
+				rep.Find(key + "(" + joined + ")")
 			}
 		} else if pod, ok := census.byName[key]; ok {
 			ns := strings.SplitN(key, "/", 2)[0]
 			rep.Flag(rabbitMQQuorumUnhealthyGauge, key+"/"+joined,
 				[]string{ns, pod.Name, joined})
+			rep.Find(key + "(" + joined + ")")
 		}
-		rep.Find(key + "(" + joined + ")")
 	}
 	if promDegraded {
 		// Any failed PromQL family leaves findings incomplete —

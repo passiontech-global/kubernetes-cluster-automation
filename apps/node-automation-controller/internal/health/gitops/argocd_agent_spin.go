@@ -147,23 +147,7 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}
-	// The CPU channel's instant query runs ONCE per sweep — querying
-	// inside the pod loop would stamp N identical PromQL evaluations
-	// for the same series set.
-	series, cpuErr := p.PromQuery(ctx, argocdAgentCPUQuery)
-	cpuOK := cpuErr == nil
-	if cpuErr != nil {
-		log.Info("WARN: argocd-agent spin — cpu channel unavailable",
-			"error", cpuErr)
-	}
-	var rep probefw.SweepReport
-	live := map[string]bool{}
-	// scanLive tracks every pod that passed the candidacy filters —
-	// NOT just the ones the log channel read. A pod whose CPU
-	// channel answered never paid a log fetch this sweep, but it is
-	// still a live candidate: dropping its scan boundary would make
-	// the NEXT log read bootstrap fresh and re-flag error lines the
-	// overlapping 15m tail already counted.
+	var candidatePods []*corev1.Pod
 	scanLive := map[string]bool{}
 	for i := range pods {
 		pod := pods[i]
@@ -174,8 +158,30 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 		if !kube.AgeAtLeast(pod.CreationTimestamp.Time, now, argocdAgentMinAge) {
 			continue // a fresh pod has no spin history worth reading
 		}
+		candidatePods = append(candidatePods, pod)
+		scanLive[pod.Namespace+"/"+pod.Name] = true
+	}
+
+	var rep probefw.SweepReport
+	live := map[string]bool{}
+	if len(candidatePods) == 0 {
+		p.seen.Prune(func(string) bool { return false })
+		probefw.PruneLogScanAt(p.logScanAt, scanLive)
+		return rep.Result(&p.emitted, argocdAgentSpinGauge.DeleteLabelValues,
+			"argocd-agent spin pods: ", ", ")
+	}
+
+	// The CPU channel's instant query runs ONCE per sweep — querying
+	// inside the pod loop would stamp N identical PromQL evaluations
+	// for the same series set.
+	series, cpuErr := p.PromQuery(ctx, argocdAgentCPUQuery)
+	cpuOK := cpuErr == nil
+	if cpuErr != nil {
+		log.Info("WARN: argocd-agent spin — cpu channel unavailable",
+			"error", cpuErr)
+	}
+	for _, pod := range candidatePods {
 		key := pod.Namespace + "/" + pod.Name
-		scanLive[key] = true
 		reason := ""
 		logOK := true
 		if p.cpuSpin(series, pod) {

@@ -660,3 +660,23 @@ func TestMultiClusterMeshTrustGuardNonClusterMeshExternalLabelNoOp(t *testing.T)
 		t.Fatalf("bare agent series with external cluster label must not trigger remote disconnect, got %+v", resCM)
 	}
 }
+
+func TestMultiClusterMeshTrustGuardPresenceGate(t *testing.T) {
+	var promHits int
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		promHits++
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
+	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass without ClusterMesh/SPIRE, got %+v", res)
+	}
+	if promHits != 0 {
+		t.Fatalf("expected 0 PromQL queries when neither ClusterMesh nor SPIRE exists, got %d", promHits)
+	}
+}

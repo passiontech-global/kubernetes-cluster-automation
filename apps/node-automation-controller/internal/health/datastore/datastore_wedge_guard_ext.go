@@ -229,3 +229,79 @@ func dsWedgeMatchesWorkload(name string, labels map[string]string, ctrs []corev1
 	}
 	return false
 }
+
+func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (hasKafka, hasValkey bool) {
+	if pods, err := c.AllPods(ctx); err == nil {
+		for i := range pods {
+			p := &pods[i]
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			if !hasKafka && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "kafka", "strimzi") {
+				hasKafka = true
+			}
+			if !hasValkey && dsWedgeMatchesWorkload(p.Name, p.Labels, p.Spec.Containers, "redis", "valkey") {
+				hasValkey = true
+			}
+			if hasKafka && hasValkey {
+				return true, true
+			}
+		}
+	}
+	if svcs, err := c.AllServices(ctx); err == nil {
+		for i := range svcs {
+			svc := &svcs[i]
+			if svc.DeletionTimestamp != nil {
+				continue
+			}
+			if !hasKafka && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "kafka", "strimzi") {
+				hasKafka = true
+			}
+			if !hasValkey && dsWedgeMatchesWorkload(svc.Name, svc.Labels, nil, "redis", "valkey") {
+				hasValkey = true
+			}
+			if hasKafka && hasValkey {
+				return true, true
+			}
+		}
+	}
+	return hasKafka, hasValkey
+}
+
+func (c *dsWedgeGuardCheck) checkValkeyQuery(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	query, reason string,
+	rep *probefw.SweepReport,
+) {
+	samples, err := c.PromQuery(ctx, query)
+	if err != nil {
+		rep.CarryLedgerWhere(&c.emitted, "prometheus valkey query failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == reason
+		})
+		return
+	}
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || s.Value <= 0 {
+			continue
+		}
+		ns := cmp.Or(s.Metric["namespace"], "default")
+		target := cmp.Or(s.Metric["cluster"], s.Metric["service"], s.Metric["pod"], "valkey")
+		key := "valkey/" + ns + "/" + target + "/" + reason
+		rep.Emit(dsWedgeGauge, key,
+			[]string{"valkey", ns, target, reason},
+			fmt.Sprintf("Valkey/Redis %s/%s %s (%.0f)", ns, target, reason, s.Value))
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, kube.WarningEvent{
+			Namespace: ns,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Name:       ns,
+			},
+			Reason:            dsWedgeEventValkeyWedged,
+			Note:              fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
+			ReportingInstance: c.Name,
+		})
+	}
+}

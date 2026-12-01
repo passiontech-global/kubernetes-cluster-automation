@@ -1281,5 +1281,18 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 		if nodesListed.Load() {
 			t.Fatal("audit-only must skip checkPartition() / AllNodes()")
 		}
+
+		// B15: PromEndpointCtx failure (no Prometheus URL / circuit open) must carry
+		// active outbound balancer gauge instead of clearing it.
+		p.Cfg.HTTPContent.URL = ""
+		probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+2*time.Minute))
+		resCarry := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if resCarry.Pass {
+			t.Fatal("PromEndpointCtx failure must carry live balancer-wedged finding")
+		}
+		if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
+			map[string]string{"namespace": "apps", "pod": "web-1"}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried balancer-wedged gauge=1 on PromEndpointCtx error, got %v", m)
+		}
 	})
 }

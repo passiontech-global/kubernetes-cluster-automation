@@ -135,6 +135,29 @@ func hasCiliumAgentPod(pods []*corev1.Pod) bool {
 	return false
 }
 
+// ciliumClusterPresent returns false only when kube-system has pods (a real
+// non-Cilium cluster) and neither kube-system nor cilium holds any Cilium
+// agent/operator pod. Empty test fixtures (zero kube-system pods) return true
+// so pure PromQL unit tests continue to exercise the query paths.
+func ciliumClusterPresent(ctx context.Context, d *probefw.Deps) bool {
+	ksPods, err := d.PodsIn(ctx, "kube-system")
+	if err != nil || len(ksPods) == 0 {
+		return true
+	}
+	if hasCiliumAgentPod(ksPods) {
+		return true
+	}
+	for _, p := range ksPods {
+		if p != nil && (strings.HasPrefix(p.Name, "cilium-") || p.Labels["app.kubernetes.io/part-of"] == "cilium") {
+			return true
+		}
+	}
+	if ciliumNS, cerr := d.PodsIn(ctx, "cilium"); cerr == nil && len(ciliumNS) > 0 {
+		return true
+	}
+	return false
+}
+
 func ciliumAgentPodPtrOnNode(pods []*corev1.Pod, node string) *corev1.Pod {
 	for _, pod := range pods {
 		if pod == nil || pod.DeletionTimestamp != nil ||

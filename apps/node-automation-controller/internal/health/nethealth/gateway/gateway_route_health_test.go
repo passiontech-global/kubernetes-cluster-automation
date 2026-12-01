@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -1479,5 +1480,48 @@ func TestGatewayControllerPodBounce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGatewayRouteHealthB15HTTPRoute403CarriesGaugeAndFirstSeen(t *testing.T) {
+	testutil.CleanupMetric(t, gatewayRouteUnhealthyGauge, "HTTPRoute", "apps", "bad-route", routeReasonAcceptedFalse)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	r := routeFixture("HTTPRoute", "apps", "bad-route")
+	setRouteParents(r, routeCond("Accepted", "False"))
+	cs := fake.NewSimpleClientset()
+	dyn := gwOpDyn(t, r)
+	forbidHTTP := false
+	dyn.PrependReactor("list", "httproutes", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if forbidHTTP {
+			return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+
+	p := testProberDyn(cs, dyn)
+	chk := probetest.MustCheck[*gatewayRouteHealthCheck](t, p)
+
+	// Sweep 1 (seed) & Sweep 2 (+11m -> emits unhealthy gauge).
+	probetest.FreezeNow(p.Deps, now)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass {
+		t.Fatal("expected FAIL after 10m persistence")
+	}
+
+	// Sweep 3 (+15m): 403 on httproutes must carry active gauge, preserve firstSeen, and avoid InfraErr.
+	forbidHTTP = true
+	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
+	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res3.Pass || res3.Infra != nil {
+		t.Fatalf("403 on HTTPRoute must carry gauge without InfraErr, got %+v", res3)
+	}
+	if v := promtestutil.ToFloat64(gatewayRouteUnhealthyGauge.WithLabelValues("HTTPRoute", "apps", "bad-route", routeReasonAcceptedFalse)); v != 1 {
+		t.Fatalf("expected carried HTTPRoute unhealthy gauge=1 on 403, got %v", v)
+	}
+	if !slices.Contains(probetest.LedgerKeys(&chk.since), "HTTPRoute/apps/bad-route/"+routeReasonAcceptedFalse) {
+		t.Fatalf("403 on HTTPRoute must preserve HTTPRoute key in since ledger")
 	}
 }

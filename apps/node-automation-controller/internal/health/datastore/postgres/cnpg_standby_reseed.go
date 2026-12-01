@@ -25,7 +25,6 @@ package postgres
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -33,16 +32,12 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 const (
@@ -434,170 +429,4 @@ func cnpgConfirmedDeadNode(nodesByName map[string]*corev1.Node, pinned []string)
 		}
 	}
 	return deadNode, deadReason, deadNode != ""
-}
-
-func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
-	ctx context.Context, log logr.Logger, cand *cnpgReseedCandidate, now time.Time) {
-
-	ns, clusterName := cand.cr.GetNamespace(), cand.cr.GetName()
-	key := probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "cnpg-reseed/"+ns+"/"+clusterName)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log, &p.Heals,
-		cand.cr, kube.AnnoLastCNPGReseed, key, cnpgStandbyReseedCooldown, now)
-	if unverifiable {
-		metrics.IncError(p.Name)
-		return
-	}
-	if !proceed {
-		return
-	}
-
-	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
-	// Enforce NODE_AUTOMATION_DRY_RUN_MODULES and passiontech.dev/self-heal
-	// across the cluster, standby pod, and PVC(s) BEFORE any delete.
-	if heal.CheckDryRunAt(ctx, p.CS, cand.cr, "reseed-cnpg-standby", now) ||
-		heal.CheckDryRunAt(ctx, p.CS, cand.pod, "reseed-cnpg-standby", now) {
-		heal.RefundGrant(now)
-		return
-	}
-	for _, pvc := range cand.pvcs {
-		if heal.CheckDryRunAt(ctx, p.CS, pvc, "reseed-cnpg-standby", now) {
-			heal.RefundGrant(now)
-			return
-		}
-	}
-
-	// Live re-confirm both Cluster and Pod right before destructive writes.
-	liveCR, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).Get(ctx, clusterName, metav1.GetOptions{})
-	if err != nil {
-		heal.RefundGrant(now)
-		if !apierrors.IsNotFound(err) {
-			metrics.IncError(p.Name)
-			log.Error(err, "cnpg standby reseed: live cluster get failed (fail closed)",
-				"cluster", ns+"/"+clusterName)
-		}
-		return
-	}
-	if !cnpgClusterReseedEligible(liveCR) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: cnpg cluster no longer eligible on live confirm",
-			"cluster", ns+"/"+clusterName)
-		return
-	}
-	livePrimary, _ := kube.NestedString(liveCR.Object, "status", "currentPrimary")
-	if cnpgPodIsPrimary(cand.pod, livePrimary) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: target pod became primary on live confirm — aborting reseed",
-			"cluster", ns+"/"+clusterName, "pod", cand.pod.Name)
-		return
-	}
-
-	livePod, err := p.CS.CoreV1().Pods(ns).Get(ctx, cand.pod.Name, metav1.GetOptions{})
-	if err != nil {
-		heal.RefundGrant(now)
-		if !apierrors.IsNotFound(err) {
-			metrics.IncError(p.Name)
-			log.Error(err, "cnpg standby reseed: live pod get failed (fail closed)",
-				"pod", ns+"/"+cand.pod.Name)
-		}
-		return
-	}
-	if livePod.UID != cand.pod.UID || !cnpgPodIsPendingStandby(ctx, livePod, livePrimary, now) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: standby pod no longer Pending/unscheduled on live confirm",
-			"pod", ns+"/"+cand.pod.Name, "phase", livePod.Status.Phase, "node", livePod.Spec.NodeName)
-		return
-	}
-
-	mutated := false
-	for _, pvc := range cand.pvcs {
-		var rawErr error
-		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     p.CS,
-			Obj:    pvc,
-			Action: "reseed-cnpg-standby-pvc",
-			Now:    now,
-		}, func(dctx context.Context) error {
-			rawErr = p.CS.CoreV1().PersistentVolumeClaims(ns).Delete(
-				dctx, pvc.Name, kube.UIDDeleteOptions(pvc.UID, ""))
-			return rawErr
-		})
-		switch {
-		case executed:
-			mutated = true
-			kube.MarkPVCDeleted(ctx, pvc.UID)
-		case apierrors.IsNotFound(rawErr):
-			kube.MarkPVCDeleted(ctx, pvc.UID)
-		case apierrors.IsConflict(rawErr):
-			if !mutated {
-				heal.RefundGrant(now)
-			}
-			log.Info("SKIP: cnpg standby pvc delete raced (UID changed)",
-				"pvc", ns+"/"+pvc.Name)
-			return
-		case derr != nil:
-			if !mutated {
-				heal.RefundGrant(now)
-			}
-			metrics.IncError(p.Name)
-			log.Error(derr, "cnpg standby pvc delete failed", "pvc", ns+"/"+pvc.Name)
-			return
-		default:
-			if !mutated {
-				heal.RefundGrant(now)
-			}
-			return
-		}
-	}
-
-	deleted, perr := heal.DeletePod(ctx, p.CS, nil, "", livePod, now)
-	if perr != nil && !apierrors.IsNotFound(perr) {
-		if !mutated {
-			heal.RefundGrant(now)
-		}
-		metrics.IncError(p.Name)
-		log.Error(perr, "cnpg standby pod delete failed", "pod", ns+"/"+livePod.Name)
-		return
-	}
-	if !mutated && !deleted {
-		heal.RefundGrant(now)
-	}
-
-	if err := heal.StampPersisted(ctx, liveCR,
-		func(sctx context.Context, data []byte) error {
-			_, perr := heal.PatchObject(sctx, heal.MutationOpts{
-				CS:     p.CS,
-				Obj:    liveCR,
-				Action: "stamp-cnpg-standby-reseed",
-				Now:    now,
-			}, func(pctx context.Context) error {
-				_, err := p.Dyn.Resource(kube.GVRCNPGCluster).Namespace(ns).
-					Patch(pctx, clusterName, types.MergePatchType, data, metav1.PatchOptions{})
-				return err
-			})
-			return perr
-		}, kube.AnnoLastCNPGReseed, &p.Heals, key, now); err != nil {
-		metrics.IncError(p.Name)
-		log.Error(err, "cnpg standby reseed: stamp cluster cooldown failed",
-			"cluster", ns+"/"+clusterName)
-	}
-	cnpgStandbyReseedsTotal.WithLabelValues(ns, clusterName).Inc()
-	_ = kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
-		Name:      kube.TruncatedEventName("cnpg-standby-reseed."+clusterName, ns+"/"+clusterName+"/"+livePod.Name, now),
-		Namespace: ns,
-		Regarding: corev1.ObjectReference{
-			APIVersion: "postgresql.cnpg.io/v1",
-			Kind:       "Cluster",
-			Namespace:  ns,
-			Name:       clusterName,
-			UID:        liveCR.GetUID(),
-		},
-		Reason: "CNPGStandbyReseed",
-		Note: fmt.Sprintf("Deleted stranded CNPG standby pod %s and %d bound LocalPV PVC(s) pinned to dead node %s (%s) so CNPG can reseed standby",
-			livePod.Name, len(cand.pvcs), cand.deadNode, cand.reason),
-		ReportingInstance: p.Name,
-		Now:               now,
-	})
-	log.Info("ACTION: cnpg standby LocalPV reseed — deleted stranded standby PVC+Pod",
-		"cluster", ns+"/"+clusterName, "pod", livePod.Name,
-		"deadNode", cand.deadNode, "reason", cand.reason, "pvcs", len(cand.pvcs))
 }

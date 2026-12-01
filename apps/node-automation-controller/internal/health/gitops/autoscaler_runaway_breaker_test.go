@@ -1,15 +1,19 @@
 package gitops
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -295,5 +299,80 @@ func TestAutoscalerRunawayIgnoresYoungPendingPods(t *testing.T) {
 		"namespace": "apps", "kind": "Deployment", "name": "surge", "scaler": "hpa",
 	}); !ok || v != 1 {
 		t.Fatalf("runaway gauge = (%v, %v), want (1, true)", v, ok)
+	}
+}
+
+func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "worker", "keda")
+	})
+
+	hpaDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", UID: "dep-api"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-hpa"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "api"},
+		},
+	}
+	kedaDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "worker", UID: "dep-worker"},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	so := probetest.UnstructuredObj("keda.sh/v1alpha1", "ScaledObject", "apps", "worker-so", 1, 1)
+	so.Object["spec"] = map[string]any{
+		"scaleTargetRef": map[string]any{"kind": "Deployment", "name": "worker"},
+	}
+
+	objs := append([]runtime.Object{hpaDep, hpa, kedaDep}, makeDeploymentPods("apps", "api", "api-rs", 2, 0, 0, 0)...)
+	objs = append(objs, makeDeploymentPods("apps", "worker", "worker-rs", 2, 0, 0, 0)...)
+	cs := fake.NewSimpleClientset(objs...)
+	dyn := probetest.OpDyn(so)
+	forbidKEDA := false
+	dyn.PrependReactor("list", "scaledobjects", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidKEDA {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "keda.sh", Resource: "scaledobjects"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+
+	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerRunawayBreaker)
+	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+
+	// Sweep 1: baseline 2 replicas -> Pass.
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Surge KEDA worker to 8 failing replicas -> emits keda gauge.
+	w8 := kedaDep.DeepCopy()
+	w8.Spec.Replicas = ptr.To(int32(8))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, w8, metav1.UpdateOptions{})
+	for _, podObj := range makeDeploymentPods("apps", "worker", "worker-rs", 0, 4, 2, 0)[1:] {
+		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+	}
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass {
+		t.Fatal("expected KEDA runaway failure")
+	}
+
+	// Sweep 3: HPA still succeeds (>=1 targets), ScaledObject list gets 403 ->
+	// must carry KEDA gauge AND preserve KEDA replicaHistory entry!
+	forbidKEDA = true
+	probetest.FreezeNow(p.Deps, base.Add(6*time.Minute))
+	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res3.Pass {
+		t.Fatal("expected carried KEDA runaway gauge on ScaledObject 403")
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_autoscaler_runaway", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "name": "worker", "scaler": "keda",
+	}); !ok || v != 1 {
+		t.Fatalf("expected carried KEDA runaway gauge=1 when HPA succeeds and ScaledObject 403s, got (%v, %v)", v, ok)
+	}
+	if _, ok := chk.replicaHistory["apps/Deployment/worker"]; !ok {
+		t.Fatal("expected KEDA replicaHistory entry preserved across ScaledObject 403")
 	}
 }

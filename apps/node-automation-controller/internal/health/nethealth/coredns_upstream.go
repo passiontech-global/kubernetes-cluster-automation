@@ -101,6 +101,36 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 
+	// Presence-gate: inspect DNS pods FIRST so clusters without CoreDNS or
+	// node-local-dns pay zero PromQL calls.
+	pods, err := p.AllPods(ctx)
+	if err != nil {
+		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+	}
+	dnsByName := map[string]*corev1.Pod{}
+	dnsByNS := map[string][]*corev1.Pod{}
+	for i := range pods {
+		pod := &pods[i]
+		if !isDNSPod(pod) {
+			continue
+		}
+		// Keyed ns/name: bare pod names collide across namespaces and
+		// a cross-ns collision would silently drop the flag below.
+		dnsByName[pod.Namespace+"/"+pod.Name] = pod
+		dnsByNS[pod.Namespace] = append(dnsByNS[pod.Namespace], pod)
+	}
+	if len(dnsByName) == 0 {
+		p.seen.Prune(func(string) bool { return false })
+		var rep probefw.SweepReport
+		return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
+			"coredns/node-local-dns upstream failures: ", ", ")
+	}
+
+	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
+		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", epErr)
+		return p.corednsReadinessFallback(ctx, log, now)
+	}
+
 	// sum by (namespace, pod) — NOT sum by (pod): bare pod names
 	// collide across namespaces (two clusters' kube-system/coredns-*
 	// aside, node-local-dns DaemonSets exist per-node but named
@@ -124,25 +154,6 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	if errH != nil && errS != nil {
 		log.Info("WARN: prometheus unreachable for both coredns queries — readiness fallback")
 		return p.corednsReadinessFallback(ctx, log, now)
-	}
-
-	// Pod census — dns pods only, for name→ns resolution, sibling
-	// health and the heal target.
-	pods, err := p.AllPods(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
-	}
-	dnsByName := map[string]*corev1.Pod{}
-	dnsByNS := map[string][]*corev1.Pod{}
-	for i := range pods {
-		pod := &pods[i]
-		if !isDNSPod(pod) {
-			continue
-		}
-		// Keyed ns/name: bare pod names collide across namespaces and
-		// a cross-ns collision would silently drop the flag below.
-		dnsByName[pod.Namespace+"/"+pod.Name] = pod
-		dnsByNS[pod.Namespace] = append(dnsByNS[pod.Namespace], pod)
 	}
 
 	flagged := map[string]string{} // "ns/name" -> reason detail

@@ -5,6 +5,7 @@ package rabbitmq
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -742,4 +743,49 @@ func TestRabbitSeriesClusterID(t *testing.T) {
 	if got := rabbitSeriesClusterID(promq.Sample{}); got != "-" {
 		t.Fatalf("got %q, want -", got)
 	}
+}
+
+func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
+	t.Run("B27 vanished pod Prom series does not fail check without emitting gauge", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "file_descriptor_limit") {
+				return []probetest.PromTestSample{{
+					// RabbitMQ pod vanished before census, stale Prom series remains.
+					Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-gone"},
+					Value:  1,
+				}}
+			}
+			return nil
+		})
+		// Keep one live healthy rabbitmq pod so census is non-empty and PromQL runs.
+		cs := fake.NewSimpleClientset(rabbitMQMemberPod("mq", "rabbitmq-server-0", true))
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		if !res.Pass {
+			t.Fatalf("stale Prom series for already-vanished pod must NOT fail check without emitting gauge, got %+v", res)
+		}
+	})
+
+	t.Run("presence gate skips PromQL when 0 RabbitMQ pods exist", func(t *testing.T) {
+		var promHits atomic.Int32
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			promHits.Add(1)
+			return nil
+		})
+		cs := fake.NewSimpleClientset()
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+
+		res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected Pass without RabbitMQ pods, got %+v", res)
+		}
+		if promHits.Load() != 0 {
+			t.Fatalf("expected 0 PromQL queries when 0 RabbitMQ pods exist, got %d", promHits.Load())
+		}
+	})
 }

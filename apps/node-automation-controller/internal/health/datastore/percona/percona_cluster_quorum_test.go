@@ -9,6 +9,7 @@ package percona
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,5 +380,25 @@ func TestPatroniLeaderVacantInconclusive(t *testing.T) {
 					vacant, inconclusive)
 			}
 		})
+	}
+}
+
+func TestPerconaPresenceGateSkipsPromQL(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when Percona absent, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 wsrep PromQL queries when Percona absent, got %d", promHits.Load())
 	}
 }

@@ -437,3 +437,29 @@ func TestKubeProxyDualStackIdleIPv6NotStale(t *testing.T) {
 		t.Fatalf("w-ds-2 kube-proxy pod with both families stale must be bounced, got err=%v", err)
 	}
 }
+
+func TestKubeProxySyncGuardB5HistogramQueryAndCiliumNoOp(t *testing.T) {
+	if !strings.Contains(kubeProxySyncDurationQuery, "histogram_quantile(0.99,") ||
+		!strings.Contains(kubeProxySyncDurationQuery, "kubeproxy_sync_proxy_rules_duration_seconds_bucket[5m]") {
+		t.Fatalf("kubeProxySyncDurationQuery must use histogram_quantile(0.99, ... _bucket[5m]), got %q", kubeProxySyncDurationQuery)
+	}
+
+	var promHits int
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		promHits++
+		return nil
+	})
+
+	// Cilium kube-proxy-less cluster: 0 kube-proxy pods -> must issue 0 PromQL queries and return Pass=true.
+	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w-cilium", "", 0, false))
+	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass on kube-proxy-less cluster, got %+v", res)
+	}
+	if promHits != 0 {
+		t.Fatalf("expected 0 PromQL queries when len(kubeProxyPods)==0, got %d", promHits)
+	}
+}

@@ -442,13 +442,10 @@ func (p *postgresWALArchiveGuardCheck) Run(ctx context.Context) probefw.Result {
 // active-flag spelling returns value-0 samples, which flag 1 — a
 // boolean "this slot is bloated" when no byte count exists.
 func (p *postgresWALArchiveGuardCheck) emitSlotBloat(
-	slotRep, rep *probefw.SweepReport, s promq.Sample) {
+	slotRep, rep *probefw.SweepReport, s promq.Sample, podCluster map[string]string) {
 
 	ns := s.Label("namespace")
-	cluster := s.Label("cluster", "postgres_cluster", "pod")
-	if cluster == "" {
-		cluster = "-"
-	}
+	cluster := resolvePromPostgresCluster(ns, s, podCluster)
 	slot := s.Label("slot_name", "slot")
 	if slot == "" {
 		slot = "-"

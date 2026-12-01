@@ -52,8 +52,9 @@ type konnectivityTunnelHealthCheck struct {
 	emitted state.GaugeLedger[string]
 	// podLogFn fetches the recent log tail of a konnectivity-agent pod
 	// for split-brain detection. Nil in production -> reads the last 50
-	// lines via kube.ReadPodLogText; injectable in tests.
-	podLogFn func(ctx context.Context, pod *corev1.Pod) (string, error)
+	// lines via kube.ReadPodLogTailTimed; injectable in tests.
+	podLogFn  func(ctx context.Context, pod *corev1.Pod) (string, error)
+	logScanAt map[string]time.Time
 }
 
 // NewKonnectivityTunnelHealthCheck builds the konnectivity-tunnel-health check — its
@@ -87,6 +88,7 @@ const (
 	// "duplicate server connection attempt" proves the agent is stuck in
 	// a split-brain reconnect loop and triggers bounded rolling-delete.
 	konnSplitBrainLogTailLines = int64(50)
+	konnSplitBrainLogSinceSec  = int64(900)
 	konnSplitBrainMarker       = "duplicate server connection attempt"
 	konnSplitBrainMinMatches   = 5
 	konnLogScanWorkers         = 4
@@ -138,6 +140,25 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	log := logf.FromContext(ctx)
 	now := p.Now()
 
+	var rep probefw.SweepReport
+	pods, err := p.PodsIn(ctx, konnAgentNS)
+	if err != nil {
+		return probefw.Result{Infra: fmt.Errorf("list %s pods: %w", konnAgentNS, err)}
+	}
+	hasAgents := false
+	for _, pod := range pods {
+		if isKonnectivityAgentPod(pod) {
+			hasAgents = true
+			break
+		}
+	}
+	if !hasAgents {
+		p.seen.Prune(func(string) bool { return false })
+		clear(p.logScanAt)
+		return rep.Result(&p.emitted, konnAgentHalfOpenGauge.DeleteLabelValues,
+			"konnectivity-agent pods with half-open tunnels: ", ", ")
+	}
+
 	// expectedCPCount — every agent should hold one open server
 	// connection per Ready control-plane node. Zero Ready CP no
 	// longer skips the check: hub-spoke clusters (k0s workers, the
@@ -165,7 +186,6 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	// pattern) so a monitoring flap cannot prune live half-open
 	// series — and the seen ledger stays untouched so the 10m
 	// persistence windows do not re-arm on a Prometheus outage.
-	var rep probefw.SweepReport
 	carry := func(what string, err error) probefw.Result {
 		log.Info("WARN: "+what+" — half-open signal carried, not evaluated",
 			"error", err)
@@ -201,18 +221,9 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	// series — floored at 1 so an all-agents-at-zero total tunnel
 	// loss still reads as deficit (alerting is the contract; the
 	// heal still requires a healthy peer and never fires on a
-	// server-side outage). The census this needs is the same one
-	// the eval loop below reuses — fetched once here, lazily on
-	// the CP-count path.
+	// server-side outage).
 	expectedConns := float64(expectedCP)
-	var pods []*corev1.Pod
-	podsListed := false
 	if expectedCP == 0 {
-		pods, err = p.PodsIn(ctx, konnAgentNS)
-		if err != nil {
-			return probefw.Result{Infra: fmt.Errorf("list %s pods: %w", konnAgentNS, err)}
-		}
-		podsListed = true
 		peerMax := 0.0
 		for _, pod := range pods {
 			if !isKonnectivityAgentPod(pod) || pod.DeletionTimestamp != nil ||
@@ -244,13 +255,7 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	}
 
 	// Cheap exit first: with no series below the expected count and no
-	// server backend imbalance there is nothing to evaluate — the pods
-	// List (needed only to map a deficit/split-brain onto live pods for
-	// the node label, the peer proof and the heal target) is skipped on
-	// the common path. A wholly empty result reads as healthy here:
-	// konnectivity-agent never scraped is a monitoring gap, not tunnel
-	// evidence. (rep was declared above for the Prometheus-error carry
-	// path — this sweep's emits reuse it.)
+	// server backend imbalance there is nothing to evaluate.
 	deficit := false
 	for _, v := range conns {
 		if v < expectedConns {
@@ -263,19 +268,9 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 		// reconcile still owes the ledgers: seen entries must drop
 		// so a recovering agent re-arms the window. (Returning Pass
 		// without the reconcile would leak series pinned at 1.)
-		// The cheap exit only applies when the emitted ledger is
-		// empty: with held tuples a pod whose series VANISHED this
-		// sweep is indistinguishable from a resolved one until the
-		// pod census runs — "can't tell" must carry, not prune.
 		p.seen.Prune(func(string) bool { return false })
 		return rep.Result(&p.emitted, konnAgentHalfOpenGauge.DeleteLabelValues,
 			"konnectivity-agent pods with half-open tunnels: ", ", ")
-	}
-	if !podsListed {
-		pods, err = p.PodsIn(ctx, konnAgentNS)
-		if err != nil {
-			return probefw.Result{Infra: fmt.Errorf("list %s pods: %w", konnAgentNS, err)}
-		}
 	}
 
 	halfOpen := map[string]bool{} // live-key set for the seen prune
@@ -322,8 +317,26 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	// >=5 "duplicate server connection attempt" matches marks the pod
 	// as split-brain for bounded rolling-delete.
 	splitBrain := map[string]int{}
+	liveLogKeys := make(map[string]bool, len(liveAgents))
+	for _, pod := range liveAgents {
+		liveLogKeys[pod.Namespace+"/"+pod.Name] = true
+	}
 	if (deficit || serverImbalance) && len(liveAgents) > 0 {
-		scans := kube.ScanPodLogs(ctx, liveAgents, konnLogScanWorkers, p.readAgentLogs)
+		// Snapshot watermarks serially before fan-out so worker goroutines stay race-free.
+		prevScans := make([]struct {
+			prev    time.Time
+			scanned bool
+		}, len(liveAgents))
+		idxByPod := make(map[*corev1.Pod]int, len(liveAgents))
+		for i, pod := range liveAgents {
+			key := pod.Namespace + "/" + pod.Name
+			prevScans[i].prev, prevScans[i].scanned = probefw.ReadLogScanAt(p.logScanAt, key)
+			idxByPod[pod] = i
+		}
+		scans := kube.ScanPodLogs(ctx, liveAgents, konnLogScanWorkers, func(lctx context.Context, pod *corev1.Pod) (konnLogScanResult, error) {
+			ps := prevScans[idxByPod[pod]]
+			return p.readAgentLogsTimed(lctx, pod, ps.prev, ps.scanned)
+		})
 		for i, sc := range scans {
 			pod := liveAgents[i]
 			key := pod.Namespace + "/" + pod.Name
@@ -332,11 +345,13 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 					"pod", key, "error", sc.Err)
 				continue
 			}
-			if n := countDuplicateServerAttempts(sc.Value); n >= konnSplitBrainMinMatches {
-				splitBrain[key] = n
+			probefw.AdvanceLogScanAt(&p.logScanAt, key, sc.Value.streamNewest, now)
+			if sc.Value.dupCount >= konnSplitBrainMinMatches {
+				splitBrain[key] = sc.Value.dupCount
 			}
 		}
 	}
+	probefw.PruneLogScanAt(p.logScanAt, liveLogKeys)
 
 	healedThisSweep := 0
 	handled := map[string]bool{}
@@ -439,21 +454,58 @@ func hasServerBackendImbalance(series []promq.Sample) bool {
 	return hasZero && hasPositive
 }
 
-// readAgentLogs fetches the last 50 log lines of a konnectivity-agent pod
-// through the injectable test seam or kube.ReadPodLogText in production.
-func (p *konnectivityTunnelHealthCheck) readAgentLogs(ctx context.Context, pod *corev1.Pod) (string, error) {
-	if p.podLogFn != nil {
-		return p.podLogFn(ctx, pod)
-	}
-	return kube.ReadPodLogText(ctx, p.CS, pod, kube.PodLogOpts{
-		TailLines: konnSplitBrainLogTailLines,
-		MaxBytes:  probefw.LogMaxBytes,
-		Timeout:   probefw.LogTimeout,
-	})
+type konnLogScanResult struct {
+	dupCount     int
+	streamNewest time.Time
 }
 
-// countDuplicateServerAttempts counts occurrences of the konnectivity-agent
-// split-brain log marker ("duplicate server connection attempt").
-func countDuplicateServerAttempts(logText string) int {
-	return strings.Count(strings.ToLower(logText), konnSplitBrainMarker)
+// readAgentLogsTimed fetches the bounded log tail of a konnectivity-agent pod
+// using kube.ReadPodLogTailTimed (SinceSeconds + Timestamps) and counts only
+// split-brain matches newer than prevScan so old log lines never re-trigger
+// bounces after cooldown expires.
+func (p *konnectivityTunnelHealthCheck) readAgentLogsTimed(
+	ctx context.Context,
+	pod *corev1.Pod,
+	prevScan time.Time,
+	scanned bool,
+) (konnLogScanResult, error) {
+	var res konnLogScanResult
+	matchLine := func(line string) bool {
+		ts, hasTS := kube.PodLogLineTS(line)
+		if hasTS && !probefw.LogLineFresh(scanned, ts, prevScan) {
+			return false
+		}
+		if strings.Contains(strings.ToLower(line), konnSplitBrainMarker) {
+			res.dupCount++
+			return true
+		}
+		return false
+	}
+
+	if p.podLogFn != nil {
+		text, err := p.podLogFn(ctx, pod)
+		if err != nil {
+			return konnLogScanResult{}, err
+		}
+		for line := range strings.SplitSeq(text, "\n") {
+			if ts, ok := kube.PodLogLineTS(line); ok && ts.After(res.streamNewest) {
+				res.streamNewest = ts
+			}
+			matchLine(line)
+		}
+		return res, nil
+	}
+
+	_, _, streamNewest, err := kube.ReadPodLogTailTimed(ctx, p.CS, pod, kube.PodLogOpts{
+		TailLines:    konnSplitBrainLogTailLines,
+		SinceSeconds: konnSplitBrainLogSinceSec,
+		MaxBytes:     probefw.LogMaxBytes,
+		Timeout:      probefw.LogTimeout,
+		Timestamps:   true,
+	}, matchLine)
+	if err != nil {
+		return konnLogScanResult{}, err
+	}
+	res.streamNewest = streamNewest
+	return res, nil
 }

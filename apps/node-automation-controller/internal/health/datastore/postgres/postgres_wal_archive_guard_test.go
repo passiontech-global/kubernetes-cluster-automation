@@ -777,3 +777,58 @@ func TestPostgresIdleInTransactionLong(t *testing.T) {
 		t.Fatalf("expected PostgresIdleInTransactionLong event, got %+v (err=%v)", evs, err)
 	}
 }
+
+func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
+	testutil.CleanupMetric(t, postgresWALUnhealthyGauge, "db", "orders-pg", "inactive_slot")
+	testutil.CleanupMetric(t, postgresWALUnhealthyGauge, "db", "orders-pg", "archiver_failing")
+	testutil.CleanupMetric(t, postgresInactiveSlotWALGauge, "db", "orders-pg", "slot_a")
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "pg_replication_slots_retained_bytes") && !strings.Contains(query, "cnpg_pg_"):
+			return []probetest.PromTestSample{{
+				// VMAgent injects external cluster="prod-us-east"; cnpg_cluster / postgres_cluster must win!
+				Labels: map[string]string{
+					"__name__":     "pg_replication_slots_retained_bytes",
+					"namespace":    "db",
+					"cluster":      "prod-us-east",
+					"cnpg_cluster": "orders-pg",
+					"slot_name":    "slot_a",
+				},
+				Value: float64(8 << 30),
+			}}
+		case strings.Contains(query, "pg_stat_archiver_failed_count"):
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{
+					"namespace":        "db",
+					"cluster":          "prod-us-east",
+					"postgres_cluster": "orders-pg",
+				},
+				Value: 5,
+			}}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p.Deps, base)
+
+	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p))
+	if res.Pass {
+		t.Fatal("expected FAIL on inactive_slot + archiver_failing")
+	}
+	for _, reason := range []string{"inactive_slot", "archiver_failing"} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_wal_archive_unhealthy",
+			map[string]string{"namespace": "db", "cluster": "orders-pg", "reason": reason}); !ok || v != 1 {
+			t.Fatalf("expected cluster=orders-pg (not prod-us-east) for reason=%s, got v=%v ok=%v", reason, v, ok)
+		}
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_postgres_inactive_slot_wal_bloat",
+		map[string]string{"namespace": "db", "cluster": "orders-pg", "slot": "slot_a"}); !ok || v != float64(8<<30) {
+		t.Fatalf("expected inactive_slot_wal_bloat cluster=orders-pg, got v=%v ok=%v", v, ok)
+	}
+}

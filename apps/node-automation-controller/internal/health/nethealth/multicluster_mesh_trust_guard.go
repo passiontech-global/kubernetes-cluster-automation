@@ -165,10 +165,17 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		}
 	}
 
-	// Scan kube-system clustermesh-apiserver-* TLS secrets (<14d expiry).
+	// Scan kube-system clustermesh-apiserver-* TLS secrets (<14d expiry) and
+	// trust-manager/SPIRE CRDs BEFORE firing any PromQL queries so clusters
+	// without ClusterMesh or SPIRE pay zero PromQL calls.
 	meshSecretsPresent := c.scanClusterMeshSecrets(ctx, log, now, &meshRep, &summaryRep, &eventsEmitted)
+	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
+	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
 
-	// Run PromQL queries for ClusterMesh remote clusters and SPIRE health.
+	hasClusterMesh := len(meshPods) > 0 || meshSecretsPresent
+	hasSPIRE := spirePodsExist || spireCRDPresent
+
+	// Run PromQL queries only for detected stacks (ClusterMesh and/or SPIRE).
 	var (
 		remoteSamples     []promq.Sample
 		spireAttestSample []promq.Sample
@@ -178,30 +185,35 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		spireUpErr        error
 	)
 	promConfigured := true
-	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
-		promConfigured = false
-		remoteErr = epErr
-		spireAttestErr = epErr
-		spireUpErr = epErr
-	} else {
-		var eg errgroup.Group
-		eg.SetLimit(3)
-		eg.Go(func() error {
-			remoteSamples, remoteErr = c.PromQuery(ctx, mcTrustCiliumRemoteQuery)
-			return nil
-		})
-		eg.Go(func() error {
-			spireAttestSample, spireAttestErr = c.PromQuery(ctx, mcTrustSPIREAttestFailQuery)
-			return nil
-		})
-		eg.Go(func() error {
-			spireUpSample, spireUpErr = c.PromQuery(ctx, mcTrustSPIREServerDownQuery)
-			return nil
-		})
-		_ = eg.Wait()
+	if hasClusterMesh || hasSPIRE {
+		if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
+			promConfigured = false
+			remoteErr = epErr
+			spireAttestErr = epErr
+			spireUpErr = epErr
+		} else {
+			var eg errgroup.Group
+			eg.SetLimit(3)
+			if hasClusterMesh {
+				eg.Go(func() error {
+					remoteSamples, remoteErr = c.PromQuery(ctx, mcTrustCiliumRemoteQuery)
+					return nil
+				})
+			}
+			if hasSPIRE {
+				eg.Go(func() error {
+					spireAttestSample, spireAttestErr = c.PromQuery(ctx, mcTrustSPIREAttestFailQuery)
+					return nil
+				})
+				eg.Go(func() error {
+					spireUpSample, spireUpErr = c.PromQuery(ctx, mcTrustSPIREServerDownQuery)
+					return nil
+				})
+			}
+			_ = eg.Wait()
+		}
 	}
 
-	hasClusterMesh := len(meshPods) > 0 || meshSecretsPresent
 	remoteSyncDegraded := c.evaluateClusterMeshRemote(
 		ctx, log, now, hasClusterMesh, promConfigured,
 		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, &eventsEmitted,
@@ -218,11 +230,8 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		}
 	}
 
-	// Observe-only: trust-manager Bundles & SPIRE ClusterSPIFFEID + PromQL.
-	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
-	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
 	c.evaluateSPIREProm(
-		ctx, log, now, spirePodsExist || spireCRDPresent, promConfigured,
+		ctx, log, now, hasSPIRE, promConfigured,
 		spireAttestSample, spireAttestErr, spireUpSample, spireUpErr,
 		&trustRep, &summaryRep, &eventsEmitted,
 	)

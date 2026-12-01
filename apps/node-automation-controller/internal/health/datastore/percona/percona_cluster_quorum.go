@@ -139,6 +139,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 	live := map[string]bool{}         // every scanned CR — the init ledger's prune set
 	degradedLive := map[string]bool{} // signatures observed THIS sweep — the degraded ledger's
 	var pgClusters []*unstructured.Unstructured
+	hasPXC := false
 	// failedGVRs tracks CRDs whose LIST errored this sweep — their
 	// clusters' first-seen windows and gauge series must survive the
 	// transient failure instead of pruning as "resolved".
@@ -151,7 +152,13 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 			}
 			rep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
 			failedGVRs[gvr] = true
+			if gvr == kube.GVRPerconaXtraDBCluster {
+				hasPXC = true
+			}
 			continue
+		}
+		if gvr == kube.GVRPerconaXtraDBCluster && len(list) > 0 {
+			hasPXC = true
 		}
 		for i := range list {
 			o := &list[i]
@@ -251,7 +258,10 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 	wsrepThis := map[string]string{} // fresh wsrep emits this sweep
 	carriedWsrep := map[string]string{}
 	wsrepOK := true
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
+	if !hasPXC {
+		// Strict presence-gate: skip Galera wsrep PromQL queries when no
+		// PerconaXtraDBCluster CRs exist in the cluster.
+	} else if _, err := p.PromEndpointCtx(ctx); err != nil {
 		wsrepOK = false
 		carryWsrep(carriedWsrep)
 	} else {

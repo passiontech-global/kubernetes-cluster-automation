@@ -132,7 +132,10 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	gcAcceptedFalse := map[string]bool{}
 	gcs, gcErr := p.AllUnstructured(ctx, kube.GVRGatewayClass)
 	switch {
-	case kube.IsCRDAbsent(gcErr) || apierrors.IsForbidden(gcErr):
+	case kube.IsCRDAbsent(gcErr):
+	case apierrors.IsForbidden(gcErr):
+		gcInconclusive = true
+		carryKind("GatewayClass")
 	case gcErr != nil:
 		gcInconclusive = true
 		rep.InfraErr(fmt.Errorf("list gatewayclasses: %w", gcErr))
@@ -167,7 +170,16 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	for _, rk := range routeKinds {
 		routes, err := p.AllUnstructured(ctx, rk.gvr)
 		switch {
-		case kube.IsCRDAbsent(err) || apierrors.IsForbidden(err):
+		case kube.IsCRDAbsent(err):
+			continue
+		case apierrors.IsForbidden(err):
+			routeCensusFailed = true
+			carryKind(rk.kind)
+			if rk.kind == "HTTPRoute" {
+				for ck, clv := range p.conflictEmitted.Last() {
+					conflictRep.Carry(ck, clv)
+				}
+			}
 			continue
 		case err != nil:
 			routeCensusFailed = true
@@ -190,7 +202,10 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 
 	tlsRoutes, _, tlsErr := p.AllUnstructuredFirst(ctx, kube.TLSRouteGVRs)
 	switch {
-	case kube.IsCRDAbsent(tlsErr) || apierrors.IsForbidden(tlsErr):
+	case kube.IsCRDAbsent(tlsErr):
+	case apierrors.IsForbidden(tlsErr):
+		routeCensusFailed = true
+		carryKind("TLSRoute")
 	case tlsErr != nil:
 		routeCensusFailed = true
 		rep.InfraErr(fmt.Errorf("list tlsroutes: %w", tlsErr))
@@ -204,7 +219,10 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 	var bounceCandidates []gwBounceCandidate
 	gws, gwErr := p.AllUnstructured(ctx, kube.GVRGateway)
 	switch {
-	case kube.IsCRDAbsent(gwErr) || apierrors.IsForbidden(gwErr):
+	case kube.IsCRDAbsent(gwErr):
+	case apierrors.IsForbidden(gwErr):
+		routeCensusFailed = true
+		carryKind("Gateway")
 	case gwErr != nil:
 		rep.InfraErr(fmt.Errorf("list gateways: %w", gwErr))
 		carryKind("Gateway")

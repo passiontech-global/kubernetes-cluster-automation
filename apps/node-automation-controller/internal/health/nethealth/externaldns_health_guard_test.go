@@ -81,19 +81,35 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 	t.Setenv("NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED", "true")
 
 	t.Run("transport_wedge_evicts", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		pod := makeExternalDNSPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
 		p := testProber(cs)
+		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		sweepTS := base
 		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
-			return "level=error msg=\"Get https://api.dns: dial tcp 1.2.3.4:443: i/o timeout\"", nil
+			return sweepTS.Format(time.RFC3339) + ` level=error msg="Get https://api.dns: dial tcp 1.2.3.4:443: i/o timeout"`, nil
 		}
 
-		res := probetest.RunCheck(ctx, p.Deps, chk)
-		if res.Pass {
-			t.Fatalf("expected FAIL on transport wedge")
+		// Sweep 1: streak=1 -> detects transport wedge but does not evict yet (B1 StreakLedger >= 2).
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res1.Pass {
+			t.Fatalf("expected FAIL on transport wedge sweep 1")
 		}
-		// EvictPodV issues an eviction action (or delete in fake clientset).
+		for _, a := range cs.Actions() {
+			if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
+				t.Fatalf("must not evict on 1-sweep transport_wedge (StreakLedger requires >= 2)")
+			}
+		}
+
+		// Sweep 2: fresh transport wedge line -> streak=2 triggers eviction.
+		sweepTS = base.Add(2 * time.Minute)
+		probetest.FreezeNow(p.Deps, sweepTS)
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Pass {
+			t.Fatalf("expected FAIL on transport wedge sweep 2")
+		}
 		foundEvict := false
 		for _, a := range cs.Actions() {
 			if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
@@ -101,7 +117,7 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 			}
 		}
 		if !foundEvict {
-			t.Fatalf("expected EvictPodV eviction action on transport wedge")
+			t.Fatalf("expected EvictPodV eviction action on 2nd consecutive transport wedge")
 		}
 	})
 
@@ -216,18 +232,27 @@ func TestExternalDNSHealthGuardLogClassificationBoundaries(t *testing.T) {
 		}
 	}
 
-	// Benign "429 records" on same log stream as transport_wedge must still evict!
+	// Benign "429 records" on same log stream as transport_wedge must still evict after streak >= 2!
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	pod := makeExternalDNSPod("external-dns", "external-dns-1")
 	cs := fake.NewSimpleClientset(pod)
 	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
 	chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+	logTS := base
 	chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
-		return "2026-12-01T10:00:00Z level=info msg=\"Applying 429 changes\"\n" +
-			"2026-12-01T10:00:01Z level=error msg=\"dial tcp 1.2.3.4:443: i/o timeout\"\n", nil
+		return logTS.Format(time.RFC3339) + " level=info msg=\"Applying 429 changes\"\n" +
+			logTS.Add(time.Second).Format(time.RFC3339) + " level=error msg=\"dial tcp 1.2.3.4:443: i/o timeout\"\n", nil
 	}
-	res := probetest.RunCheck(ctx, p.Deps, chk)
-	if res.Pass {
-		t.Fatalf("expected FAIL on transport wedge")
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass {
+		t.Fatalf("expected FAIL on transport wedge sweep 1")
+	}
+	logTS = base.Add(2 * time.Minute)
+	probetest.FreezeNow(p.Deps, logTS)
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass {
+		t.Fatalf("expected FAIL on transport wedge sweep 2")
 	}
 	foundEvict := false
 	for _, a := range cs.Actions() {
@@ -238,4 +263,129 @@ func TestExternalDNSHealthGuardLogClassificationBoundaries(t *testing.T) {
 	if !foundEvict {
 		t.Fatalf("expected EvictPodV eviction on transport_wedge when benign 429 count is present")
 	}
+}
+
+func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_EXTERNALDNS_HEAL_ENABLED", "true")
+
+	hasEvict := func(cs *fake.Clientset) bool {
+		for _, a := range cs.Actions() {
+			if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
+				return true
+			}
+		}
+		return false
+	}
+	makeReadyPod := func(ns, name string) *corev1.Pod {
+		pod := makeExternalDNSPod(ns, name)
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		return pod
+	}
+
+	t.Run("ready_singleton_transport_wedge_blocked", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		pod := makeReadyPod("external-dns", "external-dns-1")
+		cs := fake.NewSimpleClientset(pod)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		logTS := base
+		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+			return logTS.Format(time.RFC3339) + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
+		}
+
+		for i := range 2 {
+			logTS = base.Add(time.Duration(i*2) * time.Minute)
+			probetest.FreezeNow(p.Deps, logTS)
+			if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+				t.Fatalf("sweep %d: expected FAIL", i+1)
+			}
+		}
+		if hasEvict(cs) {
+			t.Fatalf("Ready singleton with 0 siblings must NOT be evicted on transport_wedge")
+		}
+	})
+
+	t.Run("ready_sibling_allows_bounce_on_streak2", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		pod1 := makeReadyPod("external-dns", "external-dns-1")
+		pod2 := makeReadyPod("external-dns", "external-dns-2")
+		pod2.UID = "extdns-uid-2"
+		cs := fake.NewSimpleClientset(pod1, pod2)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		logTS := base
+		chk.readLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
+			if pod.Name == "external-dns-1" {
+				return logTS.Format(time.RFC3339) + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
+			}
+			return "", nil
+		}
+
+		for i := range 2 {
+			logTS = base.Add(time.Duration(i*2) * time.Minute)
+			probetest.FreezeNow(p.Deps, logTS)
+			_ = probetest.RunCheck(ctx, p.Deps, chk)
+		}
+		if !hasEvict(cs) {
+			t.Fatalf("expected eviction when ReadySiblings >= 1 and streak >= 2")
+		}
+	})
+
+	t.Run("ready_singleton_sync_stalled_evicts_only_after_30m", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.FormValue("query"), "last_sync_timestamp_seconds") {
+				_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"external-dns","pod":"external-dns-1"},"value":[1700000000,"1900"]}]}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		pod := makeReadyPod("external-dns", "external-dns-1")
+		cs := fake.NewSimpleClientset(pod)
+		p := testProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatalf("expected FAIL on sync_stalled")
+		}
+		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if hasEvict(cs) {
+			t.Fatalf("Ready singleton must not be evicted before sync_stalled persists >= 30m")
+		}
+
+		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if !hasEvict(cs) {
+			t.Fatalf("Ready singleton must evict once sync_stalled persists >= 30m")
+		}
+	})
+
+	t.Run("stale_log_timestamp_never_retriggers", func(t *testing.T) {
+		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		staleTS := base.Add(-10 * time.Second).Format(time.RFC3339)
+		pod := makeReadyPod("external-dns", "external-dns-1")
+		cs := fake.NewSimpleClientset(pod)
+		p := testProber(cs)
+		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
+			return staleTS + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
+		}
+
+		probetest.FreezeNow(p.Deps, base)
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL to advance watermark")
+		}
+		// Sweep 2 sees the EXACT same old log line timestamped before previous scan -> ignored.
+		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+			t.Fatalf("expected clean Pass on stale already-scanned log line, got %+v", res)
+		}
+	})
 }

@@ -114,6 +114,12 @@ func (c *rabbitCensus) resolvePod(ns, name string) *corev1.Pod {
 // recovery.
 func rabbitPromFindings(ctx context.Context, d *probefw.Deps,
 	log logr.Logger, c *rabbitCensus) (map[string]map[string]bool, bool) {
+	if len(c.members) == 0 && len(c.downscaled) == 0 {
+		return map[string]map[string]bool{}, false
+	}
+	if _, err := d.PromEndpointCtx(ctx); err != nil {
+		return map[string]map[string]bool{}, true
+	}
 	degraded := false
 	findings := rabbitAlarmFindings(ctx, d, log, c, &degraded)
 	rabbitLeaderlessFindings(ctx, d, log, c, findings, &degraded)

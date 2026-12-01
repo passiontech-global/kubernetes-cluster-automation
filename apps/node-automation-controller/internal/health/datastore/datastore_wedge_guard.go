@@ -430,128 +430,90 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 	now time.Time,
 	rep *probefw.SweepReport,
 ) {
+	hasKafka, hasValkey := c.detectKafkaAndValkeyPresence(ctx)
+	if !hasKafka && !hasValkey {
+		c.kafkaFirstSeen.Prune(func(string) bool { return false })
+		return
+	}
+
 	if _, err := c.PromEndpointCtx(ctx); err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
-			return len(lv) > 0 && (lv[0] == "kafka" || lv[0] == "valkey")
+			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") || (hasValkey && lv[0] == "valkey"))
 		})
 		return
 	}
 
-	// Kafka / Strimzi UnderReplicatedPartitions > 0 sustained >=15m with Ready brokers.
-	kafkaSamples, kErr := c.PromQuery(ctx, dsWedgeKafkaURPQuery)
-	if kErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus kafka query failed", func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "kafka"
-		})
-	} else {
-		liveKafka := map[string]bool{}
-		if len(kafkaSamples) > 0 {
-			pods, perr := c.AllPods(ctx)
-			readyNS := map[string]bool{}
-			if perr == nil {
-				for i := range pods {
-					p := &pods[i]
-					low := strings.ToLower(p.Name)
-					if (strings.Contains(low, "kafka") || strings.Contains(low, "strimzi")) && dsWedgePodReady(p) {
-						readyNS[p.Namespace] = true
+	if hasKafka {
+		// Kafka / Strimzi UnderReplicatedPartitions > 0 sustained >=15m with Ready brokers.
+		kafkaSamples, kErr := c.PromQuery(ctx, dsWedgeKafkaURPQuery)
+		if kErr != nil {
+			rep.CarryLedgerWhere(&c.emitted, "prometheus kafka query failed", func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "kafka"
+			})
+		} else {
+			liveKafka := map[string]bool{}
+			if len(kafkaSamples) > 0 {
+				pods, perr := c.AllPods(ctx)
+				readyNS := map[string]bool{}
+				if perr == nil {
+					for i := range pods {
+						p := &pods[i]
+						low := strings.ToLower(p.Name)
+						if (strings.Contains(low, "kafka") || strings.Contains(low, "strimzi")) && dsWedgePodReady(p) {
+							readyNS[p.Namespace] = true
+						}
 					}
 				}
+				for _, s := range kafkaSamples {
+					if math.IsNaN(s.Value) || s.Value <= 0 {
+						continue
+					}
+					ns := s.Metric["namespace"]
+					target := s.Metric["cluster"]
+					if target == "" {
+						target = s.Metric["pod"]
+					}
+					if target == "" {
+						target = "kafka"
+					}
+					if ns == "" {
+						ns = "kafka"
+					}
+					// Confirm brokers are Ready in that namespace if pod census succeeded.
+					if perr == nil && !readyNS[ns] {
+						continue
+					}
+					fsKey := "kafka/" + ns + "/" + target
+					liveKafka[fsKey] = true
+					if !probefw.Persisted(&c.kafkaFirstSeen, fsKey, now, dsWedgeKafkaURPMinAge, log) {
+						continue
+					}
+					rep.Emit(dsWedgeGauge, fsKey,
+						[]string{"kafka", ns, target, "under_replicated_partitions"},
+						fmt.Sprintf("Kafka %s/%s URP=%.0f >=%s", ns, target, s.Value, dsWedgeKafkaURPMinAge))
+					probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.kafka."+ns+"."+target, dsWedgeEventCooldown, now, kube.WarningEvent{
+						Namespace: ns,
+						Regarding: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "Namespace",
+							Name:       ns,
+						},
+						Reason:            dsWedgeEventKafkaURP,
+						Note:              fmt.Sprintf("Kafka %s/%s reports UnderReplicatedPartitions=%.0f >=15m with brokers Ready", ns, target, s.Value),
+						ReportingInstance: c.Name,
+					})
+				}
 			}
-			for _, s := range kafkaSamples {
-				if math.IsNaN(s.Value) || s.Value <= 0 {
-					continue
-				}
-				ns := s.Metric["namespace"]
-				target := s.Metric["cluster"]
-				if target == "" {
-					target = s.Metric["pod"]
-				}
-				if target == "" {
-					target = "kafka"
-				}
-				if ns == "" {
-					ns = "kafka"
-				}
-				// Confirm brokers are Ready in that namespace if pod census succeeded.
-				if perr == nil && !readyNS[ns] {
-					continue
-				}
-				fsKey := "kafka/" + ns + "/" + target
-				liveKafka[fsKey] = true
-				if !probefw.Persisted(&c.kafkaFirstSeen, fsKey, now, dsWedgeKafkaURPMinAge, log) {
-					continue
-				}
-				rep.Emit(dsWedgeGauge, fsKey,
-					[]string{"kafka", ns, target, "under_replicated_partitions"},
-					fmt.Sprintf("Kafka %s/%s URP=%.0f >=%s", ns, target, s.Value, dsWedgeKafkaURPMinAge))
-				probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.kafka."+ns+"."+target, dsWedgeEventCooldown, now, kube.WarningEvent{
-					Namespace: ns,
-					Regarding: corev1.ObjectReference{
-						APIVersion: "v1",
-						Kind:       "Namespace",
-						Name:       ns,
-					},
-					Reason:            dsWedgeEventKafkaURP,
-					Note:              fmt.Sprintf("Kafka %s/%s reports UnderReplicatedPartitions=%.0f >=15m with brokers Ready", ns, target, s.Value),
-					ReportingInstance: c.Name,
-				})
-			}
+			c.kafkaFirstSeen.Prune(func(k string) bool { return liveKafka[k] })
 		}
-		c.kafkaFirstSeen.Prune(func(k string) bool { return liveKafka[k] })
+	} else {
+		c.kafkaFirstSeen.Prune(func(string) bool { return false })
 	}
 
-	// Valkey / Redis Cluster PFAIL/FAIL or MIGRATING/IMPORTING slots.
-	c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyFailQuery, "slot_pfail_fail", rep)
-	c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyMigrateQuery, "slot_migrating_importing", rep)
-}
-
-func (c *dsWedgeGuardCheck) checkValkeyQuery(
-	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	query, reason string,
-	rep *probefw.SweepReport,
-) {
-	samples, err := c.PromQuery(ctx, query)
-	if err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus valkey query failed", func(_ string, lv []string) bool {
-			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == reason
-		})
-		return
-	}
-	for _, s := range samples {
-		if math.IsNaN(s.Value) || s.Value <= 0 {
-			continue
-		}
-		ns := s.Metric["namespace"]
-		if ns == "" {
-			ns = "default"
-		}
-		target := s.Metric["cluster"]
-		if target == "" {
-			target = s.Metric["service"]
-		}
-		if target == "" {
-			target = s.Metric["pod"]
-		}
-		if target == "" {
-			target = "valkey"
-		}
-		key := "valkey/" + ns + "/" + target + "/" + reason
-		rep.Emit(dsWedgeGauge, key,
-			[]string{"valkey", ns, target, reason},
-			fmt.Sprintf("Valkey/Redis %s/%s %s (%.0f)", ns, target, reason, s.Value))
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "dswedge.valkey."+ns+"."+target+"."+reason, dsWedgeEventCooldown, now, kube.WarningEvent{
-			Namespace: ns,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Namespace",
-				Name:       ns,
-			},
-			Reason:            dsWedgeEventValkeyWedged,
-			Note:              fmt.Sprintf("Valkey/Redis Cluster %s/%s wedged (%s=%.0f)", ns, target, reason, s.Value),
-			ReportingInstance: c.Name,
-		})
+	if hasValkey {
+		// Valkey / Redis Cluster PFAIL/FAIL or MIGRATING/IMPORTING slots.
+		c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyFailQuery, "slot_pfail_fail", rep)
+		c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyMigrateQuery, "slot_migrating_importing", rep)
 	}
 }
 

@@ -50,9 +50,11 @@ const (
 	extDNSSourceErrQuery   = `external_dns_source_errors_total`
 	extDNSSyncStaleQuery   = `time() - external_dns_controller_last_sync_timestamp_seconds > 900`
 
-	extDNSEventCooldown = 30 * time.Minute
-	extDNSHealCooldown  = time.Hour
-	extDNSEventReason   = "ExternalDNSUnhealthy"
+	extDNSEventCooldown      = 30 * time.Minute
+	extDNSHealCooldown       = time.Hour
+	extDNSSyncSingletonAge   = 30 * time.Minute
+	extDNSTransportMinStreak = 2
+	extDNSEventReason        = "ExternalDNSUnhealthy"
 
 	extDNSReasonAuthError      = "auth_error"
 	extDNSReasonRateLimited    = "rate_limited"
@@ -81,6 +83,8 @@ type extDNSGuardCheck struct {
 	prevRegistryErrs map[string]float64
 	prevSourceErrs   map[string]float64
 	logWatermarks    map[string]time.Time
+	transportStreaks state.StreakLedger
+	syncStalledSeen  state.FirstSeenLedger
 	emitted          state.GaugeLedger[string]
 	eventCooldown    state.CooldownSet
 }
@@ -139,9 +143,13 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 	if len(extPods) == 0 {
 		clear(c.prevRegistryErrs)
 		clear(c.prevSourceErrs)
+		c.transportStreaks.Clear()
+		c.syncStalledSeen.Prune(func(string) bool { return false })
 		return rep.Result(&c.emitted, extDNSUnhealthyGauge.DeleteLabelValues,
 			"external-dns unhealthy: ", ", ")
 	}
+
+	readyByOwner := probefw.ReadyByOwner(pods)
 
 	slices.SortFunc(extPods, func(a, b *corev1.Pod) int {
 		if d := cmp.Compare(a.Namespace, b.Namespace); d != 0 {
@@ -156,6 +164,8 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var bounceTargets []*extDNSFinding
+	liveTransportStreaks := map[string]bool{}
+	liveSyncStalled := map[string]bool{}
 
 	for _, pod := range extPods {
 		workload := pod.Name
@@ -181,7 +191,8 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 		case extDNSReasonTransportWedge:
 			reason = extDNSReasonTransportWedge
 			detail = logDetail
-			bounceSafe = true
+			liveTransportStreaks[podKey] = true
+			bounceSafe = c.transportStreaks.Hit(podKey) >= extDNSTransportMinStreak
 		default:
 			switch {
 			case syncStale:
@@ -195,6 +206,22 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 			case srcInc:
 				reason = extDNSReasonSourceErrors
 				detail = "source_errors_total increasing"
+				bounceSafe = false
+			}
+		}
+
+		if reason != extDNSReasonTransportWedge {
+			c.transportStreaks.Reset(podKey)
+		}
+		syncStalled30m := false
+		if reason == extDNSReasonSyncStalled {
+			liveSyncStalled[podKey] = true
+			syncStalled30m = probefw.Persisted(&c.syncStalledSeen, podKey, now, extDNSSyncSingletonAge, log)
+		}
+		if bounceSafe {
+			siblings := probefw.ReadySiblings(readyByOwner, pod)
+			singletonAllowed := (reason == extDNSReasonSyncStalled && syncStalled30m) || !kube.PodReadyCond(pod)
+			if siblings < 1 && !singletonAllowed {
 				bounceSafe = false
 			}
 		}
@@ -221,6 +248,9 @@ func (c *extDNSGuardCheck) Run(ctx context.Context) probefw.Result {
 			bounceTargets = append(bounceTargets, f)
 		}
 	}
+
+	c.transportStreaks.Prune(func(k string) bool { return liveTransportStreaks[k] })
+	c.syncStalledSeen.Prune(func(k string) bool { return liveSyncStalled[k] })
 
 	if c.healEnabled && len(bounceTargets) > 0 {
 		for _, f := range bounceTargets {
@@ -347,165 +377,6 @@ func extDNSDetectCounterIncrease(samples []promq.Sample, prev map[string]float64
 			delete(prev, seriesKey)
 		}
 	}
-}
-
-func (c *extDNSGuardCheck) classifyPodLogs(ctx context.Context, pod *corev1.Pod, now time.Time) (string, string) {
-	if pod.Status.Phase != corev1.PodRunning {
-		return "", ""
-	}
-	var text string
-	var err error
-	if c.readLogFn != nil {
-		text, err = c.readLogFn(ctx, pod)
-	} else {
-		text, err = kube.ReadPodLogText(ctx, c.CS, pod, kube.PodLogOpts{
-			TailLines:  probefw.DefaultTailLines,
-			MaxBytes:   probefw.LogMaxBytes,
-			Timeout:    probefw.LogTimeout,
-			Timestamps: true,
-		})
-	}
-	if err != nil || text == "" {
-		return "", ""
-	}
-
-	wmKey := string(pod.UID)
-	prevScan, scanned := probefw.ReadLogScanAt(c.logWatermarks, wmKey)
-	var newestTS time.Time
-
-	classified := ""
-	detail := ""
-	for _, rawLine := range strings.Split(text, "\n") {
-		lineTS, msg := extDNSParseTimestampedLine(rawLine)
-		if lineTS.After(newestTS) {
-			newestTS = lineTS
-		}
-		if !probefw.LogLineFresh(scanned, lineTS, prevScan) {
-			continue
-		}
-		cls, d := extDNSClassifyLine(msg)
-		if cls == "" {
-			continue
-		}
-		// Non-bounce reasons take precedence over transport wedge if both appear.
-		if classified == "" || extDNSReasonPriority(cls) > extDNSReasonPriority(classified) {
-			classified = cls
-			detail = d
-		}
-	}
-
-	probefw.AdvanceLogScanAt(&c.logWatermarks, wmKey, newestTS, now)
-	return classified, detail
-}
-
-func extDNSReasonPriority(reason string) int {
-	switch reason {
-	case extDNSReasonAuthError, extDNSReasonTXTConflict:
-		return 3
-	case extDNSReasonRateLimited:
-		return 2
-	case extDNSReasonTransportWedge:
-		return 1
-	default:
-		return 0
-	}
-}
-
-func extDNSParseTimestampedLine(line string) (time.Time, string) {
-	if sp := strings.IndexByte(line, ' '); sp > 0 {
-		if ts, err := time.Parse(time.RFC3339Nano, line[:sp]); err == nil {
-			return ts, line[sp+1:]
-		}
-	}
-	return time.Time{}, line
-}
-
-func extDNSClassifyLine(line string) (string, string) {
-	low := strings.ToLower(line)
-	switch {
-	case strings.Contains(low, "txt record ownership") ||
-		strings.Contains(low, "does not have txt") ||
-		strings.Contains(low, "already owned by") ||
-		(strings.Contains(low, "txt") && strings.Contains(low, "owner") &&
-			(strings.Contains(low, "conflict") || strings.Contains(low, "mismatch") ||
-				strings.Contains(low, "not owned") || strings.Contains(low, "wrong owner") ||
-				strings.Contains(low, "cannot") || strings.Contains(low, "denied"))):
-		return extDNSReasonTXTConflict, "TXT record ownership conflict"
-	case extDNSHasHTTPStatus(low, "401") ||
-		extDNSHasHTTPStatus(low, "403") ||
-		strings.Contains(low, "unauthorized") ||
-		strings.Contains(low, "forbidden") ||
-		strings.Contains(low, "invalid token") ||
-		strings.Contains(low, "authentication failed"):
-		return extDNSReasonAuthError, "provider authentication/authorization error (401/403)"
-	case extDNSHasHTTPStatus(low, "429") ||
-		strings.Contains(low, "too many requests") ||
-		strings.Contains(low, "rate limit"):
-		return extDNSReasonRateLimited, "provider rate limit (429)"
-	case strings.Contains(low, "i/o timeout") ||
-		strings.Contains(low, "connection reset") ||
-		strings.Contains(low, "tls handshake timeout") ||
-		strings.Contains(low, "context deadline exceeded") ||
-		strings.Contains(low, "dial tcp") ||
-		strings.Contains(low, "unexpected eof"):
-		return extDNSReasonTransportWedge, "HTTP/DNS transport wedge"
-	default:
-		return "", ""
-	}
-}
-
-func extDNSHasHTTPStatus(low, code string) bool {
-	for idx := 0; idx < len(low); {
-		pos := strings.Index(low[idx:], code)
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		end := abs + len(code)
-		prevOK := abs == 0 || !extDNSIsCodeBoundaryChar(low[abs-1])
-		nextOK := end == len(low) || !extDNSIsCodeBoundaryChar(low[end])
-		if prevOK && nextOK && extDNSHasHTTPContext(low, abs, end) {
-			return true
-		}
-		idx = end
-	}
-	return false
-}
-
-func extDNSIsCodeBoundaryChar(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.'
-}
-
-func extDNSHasHTTPContext(low string, start, end int) bool {
-	after := strings.TrimLeft(low[end:], " :=")
-	for _, noun := range []string{"record", "change", "entr", "item", "zone", "dns", "host", "ip", "port", "ms", "sec"} {
-		if strings.HasPrefix(after, noun) {
-			return false
-		}
-	}
-
-	prefixStart := max(0, start-32)
-	prefix := low[prefixStart:start]
-	for _, cue := range []string{
-		"http", "status", "code", "returned", "response", "replied", "responded",
-		"api error", "err:", "err=", "error:", "error=",
-	} {
-		if strings.Contains(prefix, cue) {
-			return true
-		}
-	}
-
-	suffixEnd := min(len(low), end+32)
-	suffix := low[end:suffixEnd]
-	for _, cue := range []string{
-		"unauthorized", "forbidden", "too many requests", "rate limit",
-		"ratelimit", "throttl", "access denied", "auth",
-	} {
-		if strings.Contains(suffix, cue) {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *extDNSGuardCheck) emitWarning(

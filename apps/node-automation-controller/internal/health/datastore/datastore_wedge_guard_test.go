@@ -71,6 +71,13 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 		},
 	}
+	valkeyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "valkey-main-0"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
 	esPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "logging",
@@ -94,7 +101,7 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 		},
 	}
 
-	cs := fake.NewSimpleClientset(kafkaPod, esPod, esSvc)
+	cs := fake.NewSimpleClientset(kafkaPod, valkeyPod, esPod, esSvc)
 	p := testProber(cs)
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
@@ -305,4 +312,34 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 			t.Fatalf("expected timeout-bounded fallback http.Client, got %+v", c)
 		}
 	})
+}
+
+func TestDatastoreWedgeGuardPresenceGateKafkaAndValkey(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+
+	var promHits atomic.Int32
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		promHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(promSrv.Close)
+
+	appPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-0"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.25"}}},
+	}
+	cs := fake.NewSimpleClientset(appPod)
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = promSrv.URL
+	p.HTTPClient = promSrv.Client()
+	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL HTTP requests when Kafka/Valkey/Redis/ClickHouse absent, got %d", promHits.Load())
+	}
 }

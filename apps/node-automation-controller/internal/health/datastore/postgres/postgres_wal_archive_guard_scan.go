@@ -253,18 +253,20 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 			if strings.Contains(series.Metric["__name__"],
 				"replication_slots") ||
 				series.Label("slot_name", "slot") != "" {
-				s.emit(series.Label("namespace"),
-					series.Label("cluster", "postgres_cluster", "pod"),
+				ns := series.Label("namespace")
+				s.emit(ns,
+					resolvePromPostgresCluster(ns, series, s.podCluster),
 					"inactive_slot")
 				// The `and`-joined active-flag spelling returns the
 				// value-0 LHS samples (no byte count) — emitSlotBloat
 				// flags 1 for them; the retained_bytes spelling
 				// carries the retained count.
-				s.p.emitSlotBloat(&s.slotRep, s.rep, series)
+				s.p.emitSlotBloat(&s.slotRep, s.rep, series, s.podCluster)
 				continue
 			}
-			s.emit(series.Label("namespace"),
-				series.Label("cluster", "postgres_cluster", "pod"),
+			ns := series.Label("namespace")
+			s.emit(ns,
+				resolvePromPostgresCluster(ns, series, s.podCluster),
 				"archiver_failing")
 		}
 	}
@@ -297,13 +299,19 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 }
 
 func resolvePromPostgresCluster(ns string, sample promq.Sample, podCluster map[string]string) string {
-	if c := sample.Label("cluster", "postgres_cluster", "cnpg_cluster"); c != "" {
+	if c := sample.Label("cnpg_cluster", "postgres_cluster"); c != "" {
 		return c
 	}
 	if pod := sample.Label("pod"); pod != "" {
 		if c := podCluster[ns+"/"+pod]; c != "" {
 			return c
 		}
+	}
+	if c := sample.Label("cluster"); c != "" {
+		return c
+	}
+	if pod := sample.Label("pod"); pod != "" {
+		return pod
 	}
 	return "-"
 }

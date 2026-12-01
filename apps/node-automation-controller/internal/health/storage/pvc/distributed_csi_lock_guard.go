@@ -158,19 +158,21 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var bounceCandidates []distCSIBounceCandidate
 	if evErr != nil {
-		if !apierrors.IsForbidden(evErr) {
-			rep.CarryLedgerWhere(&c.emitted, "events list error", func(_ string, lv []string) bool {
-				return len(lv) > 3 && lv[3] == distCSIReasonCephRBDLocked
-			})
+		reason := "events list error"
+		if apierrors.IsForbidden(evErr) {
+			reason = "events list forbidden (403)"
 		}
+		rep.CarryLedgerWhere(&c.emitted, reason, func(_ string, lv []string) bool {
+			return len(lv) > 3 && lv[3] == distCSIReasonCephRBDLocked
+		})
 	} else {
 		bounceCandidates = c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
 	}
 	lhScanFailed := c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
-	cephScanFailed := c.scanCephClusterHealth(ctx, log, now, &rep, liveFirstSeen)
+	cephScanFailed := c.scanCephClusterHealth(ctx, log, now, pods, &rep, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
-		if evErr != nil && !apierrors.IsForbidden(evErr) && strings.HasPrefix(k, "rbd/") {
+		if evErr != nil && strings.HasPrefix(k, "rbd/") {
 			return true
 		}
 		if lhScanFailed && strings.HasPrefix(k, "lh-attach/") {

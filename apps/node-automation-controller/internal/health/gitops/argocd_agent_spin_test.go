@@ -472,3 +472,23 @@ func TestScanAgentSpinLinesFreshBoundary(t *testing.T) {
 		t.Fatalf("unparseable-stamp error counted %d — want 1 (fresh)", errs)
 	}
 }
+
+func TestArgoCDAgentSpinPresenceGateSkipsPromQL(t *testing.T) {
+	var promHits atomic.Int32
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		promHits.Add(1)
+		return nil
+	})
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewCheckProber(cs, nil, NewArgoCDAgentSpinCheck)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when ArgoCD pods absent, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL queries when ArgoCD pods absent, got %d", promHits.Load())
+	}
+}
