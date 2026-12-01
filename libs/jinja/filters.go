@@ -158,7 +158,7 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		// jinja2 do_default(value, default_value='', boolean=False) —
 		// the kwargs carry the same parameters the positional args do
 		// (kwargs win, as the python call they mirror would enforce).
-		var def any
+		var def any = ""
 		if len(args) > 0 {
 			def = args[0]
 		}

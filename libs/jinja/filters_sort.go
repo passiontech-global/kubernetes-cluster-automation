@@ -101,7 +101,10 @@ func sortKeyOf(el any, attribute string, caseSensitive bool) (any, error) {
 		for seg := range strings.SplitSeq(attr, ".") {
 			var next any
 			if allDigits(seg) {
-				i, _ := strconv.ParseInt(seg, 10, 64)
+				i, err := strconv.ParseInt(seg, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("sort: bad index %q in attribute %q: %w", seg, attr, err)
+				}
 				v, err := getIndex(cur, i)
 				if err != nil {
 					return nil, fmt.Errorf("sort: bad index %q in attribute %q: %w", seg, attr, err)

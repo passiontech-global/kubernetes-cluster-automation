@@ -364,6 +364,9 @@ func filterFlatten(v any) (any, error) {
 				items[i] = x
 			}
 		default:
+			if len(out) >= flattenMaxOut {
+				return fmt.Errorf("flatten: output exceeds %d elements", flattenMaxOut)
+			}
 			out = append(out, x)
 			return nil
 		}

@@ -189,9 +189,12 @@ func scalarStrAt(v any, depth int, steps *int) string {
 		if n > maxSeqElems {
 			return ""
 		}
-		parts := make([]string, n)
-		for i := range parts {
-			parts[i] = scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
+		parts := make([]string, 0, min(n, walkMaxSteps))
+		for i := range n {
+			if steps != nil && *steps >= walkMaxSteps {
+				break
+			}
+			parts = append(parts, scalarStrAt(rv.Index(i).Interface(), depth+1, steps))
 		}
 		return strings.Join(parts, ",")
 	} else if rv.Kind() == reflect.Map {

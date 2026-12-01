@@ -155,6 +155,13 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 	case []any:
 		b.WriteByte('[')
 		for i, x := range t {
+			if b.Len() > maxStringBytes {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString("[...]")
+				break
+			}
 			if i > 0 {
 				b.WriteString(", ")
 			}
