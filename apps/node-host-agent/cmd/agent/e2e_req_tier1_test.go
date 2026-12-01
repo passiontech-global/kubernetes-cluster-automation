@@ -1777,7 +1777,7 @@ exit 0
 				t.Fatal(err)
 			}
 			content := string(b)
-			if !regexp.MustCompile(`(?im)^\s*FROM\s+(?:--platform=\S+\s+)?golang:1\.27\.4-alpine(?:\s|$)`).MatchString(content) {
+			if !regexp.MustCompile(`(?im)^\s*FROM\s+(?:--platform=\S+\s+)?golang:1\.27\.4-alpine(?:@sha256:[0-9a-f]{64})?(?:\s|$)`).MatchString(content) {
 				t.Fatalf("Dockerfile missing golang:1.27.4-alpine builder:\n%s", content)
 			}
 			if !strings.Contains(content, "ENV GOWORK=off") {
