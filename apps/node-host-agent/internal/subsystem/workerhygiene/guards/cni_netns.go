@@ -65,8 +65,9 @@ func netnsInode(path string) (uint64, bool) {
 }
 
 // netnsInodeChecked distinguishes ENOENT (ok=false, nonENOENT=false)
-// from permission/IO errors (ok=false, nonENOENT=true) so callers never
-// treat an unreadable /proc/<pid>/ns/net as unreferenced.
+// from permission/IO errors or symlinks (ok=false, nonENOENT=true) so
+// callers never treat an unreadable /proc/<pid>/ns/net or symlink as
+// a safe reap candidate.
 func netnsInodeChecked(path string) (ino uint64, ok, nonENOENT bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -77,6 +78,21 @@ func netnsInodeChecked(path string) (ino uint64, ok, nonENOENT bool) {
 		return 0, false, false
 	}
 	return st.Ino, true, false
+}
+
+// isSafeNetnsName guards against path traversal or symlink-name tricks
+// before joining onto /run/netns/<name>.
+func isSafeNetnsName(name string) bool {
+	if !strings.HasPrefix(name, "cni-") {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00 \t\r\n") && !strings.Contains(name, "..")
+}
+
+// isSymlinkPath reports whether path itself (not its target) is a symlink.
+func isSymlinkPath(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink != 0
 }
 
 // liveNetnsInodes collects the nsfs inode of every live process's
@@ -159,6 +175,14 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCNINetns) {
 		return
 	}
+	// Reject a symlinked NetnsDir to prevent directory-escape unmounts.
+	if isSymlinkPath(c.d.Cfg.Net.NetnsDir) {
+		c.d.State.AppendLog(fmt.Sprintf(
+			"suspect: cni-netns-gc netns dir %s is a symlink — scan skipped",
+			c.d.Cfg.Net.NetnsDir))
+		c.d.CycleResult(wdeps.CheckCNINetns, "abort")
+		return
+	}
 	entries, err := os.ReadDir(c.d.Cfg.Net.NetnsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -177,11 +201,11 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// Collect cni-* candidates first — the /proc ns/net stat sweep
 	// only runs when there is something to check.
 	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "cni-") {
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Type()&os.ModeSymlink != 0 || !isSafeNetnsName(ent.Name()) {
 			continue
 		}
-		names = append(names, e.Name())
+		names = append(names, ent.Name())
 	}
 	if len(names) == 0 {
 		pruneCNINetnsMarkers(c.d, nil)
@@ -324,6 +348,12 @@ func (c *CNINetnsCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 // view. The marker is dropped only after the umount succeeds — a
 // failed umount keeps the confirmation so the next cycle retries.
 func reapCNINetns(d *wdeps.Deps, ctx context.Context, name string) {
+	if !isSafeNetnsName(name) || isSymlinkPath(filepath.Join(d.Cfg.Net.NetnsDir, name)) {
+		d.State.AppendLog(fmt.Sprintf(
+			"suspect: cni-netns-gc refusing unsafe or symlinked netns %q",
+			name))
+		return
+	}
 	if d.Cfg.Systemd == nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: cni-netns-gc orphan netns %s confirmed but no systemd client — skip umount",

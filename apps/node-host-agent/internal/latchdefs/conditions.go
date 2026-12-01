@@ -527,4 +527,35 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "GPU PCIe link speed and width at expected capabilities",
 		ProblemReason:  "GPUPCIeDegradedDetected",
 	},
+	// --- wave-12 self-healing wave ---
+	LatchContainerdSnapshotterWedged: {
+		Type:           "ContainerdSnapshotterWedged",
+		DefaultReason:  "ContainerdSnapshotterHealthy",
+		DefaultMessage: "external containerd proxy snapshotter sockets responsive",
+		ProblemReason:  "ContainerdSnapshotterWedgedDetected",
+	},
+	LatchContainerEphemeralBloat: {
+		Type:           "ContainerEphemeralBloat",
+		DefaultReason:  "ContainerEphemeralNormal",
+		DefaultMessage: "container logs and writable layers within ephemeral storage thresholds",
+		ProblemReason:  "ContainerEphemeralBloatDetected",
+	},
+	LatchSystemSliceOOMPressure: {
+		Type:           "SystemSliceOOMPressure",
+		DefaultReason:  "SystemSliceMemoryHealthy",
+		DefaultMessage: "system.slice k0s/kubelet/containerd units free of OOM kills and sustained high memory pressure",
+		ProblemReason:  "SystemSliceOOMPressureDetected",
+	},
+	LatchRDMAFabricDegraded: {
+		Type:           "RDMAFabricDegraded",
+		DefaultReason:  "RDMAFabricHealthy",
+		DefaultMessage: "InfiniBand/RDMA HCA ports active with no sustained link or error degradation",
+		ProblemReason:  "RDMAFabricDegradedDetected",
+	},
+	LatchGPUFabricDegraded: {
+		Type:           "GPUFabricDegraded",
+		DefaultReason:  "GPUFabricHealthy",
+		DefaultMessage: "GPU fabric manager service and GPU thermals within normal bounds",
+		ProblemReason:  "GPUFabricDegradedDetected",
+	},
 }

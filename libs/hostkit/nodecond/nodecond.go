@@ -144,6 +144,13 @@ const (
 
 	// Wave-11 self-healing additions.
 	GPUPCIeDegraded = "GPUPCIeDegraded" // NVIDIA/AMD GPU PCIe link width or >=2-gen speed downgrade sustained >=5m (gpu-pcie-degraded latch)
+
+	// Wave-12 self-healing additions.
+	ContainerdSnapshotterWedged = "ContainerdSnapshotterWedged" // external containerd proxy snapshotter socket/gRPC hung >=3 cycles (containerd-snapshotter-wedged latch)
+	ContainerEphemeralBloat     = "ContainerEphemeralBloat"     // pod log or overlayfs upperdir bloat past threshold under disk pressure (container-ephemeral-bloat latch)
+	SystemSliceOOMPressure      = "SystemSliceOOMPressure"      // cgroup v2 system.slice kubelet/containerd/k0sworker oom_kill delta or sustained high pressure (system-slice-oom-pressure latch)
+	RDMAFabricDegraded          = "RDMAFabricDegraded"          // InfiniBand/RDMA HCA port link or error degradation sustained >=5m (rdma-fabric-degraded latch)
+	GPUFabricDegraded           = "GPUFabricDegraded"           // nvidia-fabricmanager unhealthy or GPU thermal throttling (gpu-fabric-degraded latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -199,8 +206,8 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 76
-// latch-backed conditions plus ReadonlyFilesystem (77 total; the NPD
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 81
+// latch-backed conditions plus ReadonlyFilesystem (82 total; the NPD
 // mount monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 // kubelet itself never emits a condition of this type, so a frozen
@@ -265,6 +272,9 @@ var HeartbeatSweptNames = []string{
 	CNIInterfaceReclaimed, StorageThinPoolPressure,
 	// Wave-11 self-healing additions.
 	GPUPCIeDegraded,
+	// Wave-12 self-healing additions.
+	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
+	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -319,6 +329,9 @@ var HangPreCordonNames = []string{
 	// HeartbeatSweptNames only. EtcdQuorumDegraded stays off too
 	// (control-plane quorum degradation is handled via StormGateNames).
 	MountTablePressure,
+	// Wave-12 self-healing addition: a wedged proxy snapshotter stalls
+	// every image pull/mount on the node — isolate with the 2m hang fuse.
+	ContainerdSnapshotterWedged,
 }
 
 // ClockSkewPreCordonNames are the clock-health conditions on the
@@ -460,6 +473,10 @@ var StormGateNames = []string{
 	// descheduler storms without triggering HangPreCordonNames
 	// (the controller applies a soft PreferNoSchedule taint).
 	GPUPCIeDegraded,
+	// Wave-12 self-healing additions: all 5 new conditions gate
+	// descheduler storms while the node is actively degraded.
+	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
+	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
 }
 
 // PartitionNames are the network-partition conditions the

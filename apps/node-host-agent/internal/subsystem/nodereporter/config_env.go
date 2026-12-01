@@ -38,6 +38,8 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.DurationKnob(envnames.EnvReporterInterval, &cfg.Interval, defaultInterval),
 		envx.StringKnob(envnames.EnvEventNamespace, &cfg.EventNamespace, defaultEventNamespace),
 		envx.StringKnob(envnames.EnvProcRoot, &cfg.ProcRoot, defaultProcRoot),
+		envx.BoolKnob(envnames.EnvSpotIMDSEnabled, &cfg.SpotIMDSEnabled, false),
+		envx.StringKnob(envnames.EnvSpotIMDSProvider, &cfg.SpotIMDSProvider, ""),
 	})
 	return cfg
 }

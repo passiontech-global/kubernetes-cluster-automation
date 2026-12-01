@@ -40,6 +40,9 @@ type CtrConfig struct {
 	ImageGCWatermark float64
 	ImageGCMinAge    time.Duration
 	ImageGCCooldown  time.Duration
+	// SnapshotterSockDir overrides the run dir scanned for external
+	// proxy snapshotter sockets (empty falls back to Disk.HostRunDir).
+	SnapshotterSockDir string
 	// MetaJournalFn is the KR3 journal probe — the cycle-shared
 	// journal snapshot (`journalctl -u k0sworker -u containerd`,
 	// fetched once per cycle through e.JournalOnce). nil → the
@@ -90,5 +93,6 @@ func (g *CtrConfig) envKnobs() []envx.Knob {
 		envx.Float64RatioKnob(envnames.EnvImageGCWatermark, &g.ImageGCWatermark, defaultImageGCWatermark),
 		envx.DurationKnob(envnames.EnvImageGCMinAge, &g.ImageGCMinAge, defaultImageGCMinAge),
 		envx.DurationKnob(envnames.EnvImageGCCooldown, &g.ImageGCCooldown, defaultImageGCCooldown),
+		envx.StringKnob(envnames.EnvCtrSnapshotterSockDir, &g.SnapshotterSockDir, ""),
 	}
 }

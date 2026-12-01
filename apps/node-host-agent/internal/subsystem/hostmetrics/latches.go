@@ -167,6 +167,10 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		latchdefs.LatchStorageThinPoolPressure,
 		// Wave-11 latches — GPU PCIe link downgrade.
 		latchdefs.LatchGPUPCIeDegraded,
+		// Wave-12 latches — system.slice OOM, RDMA fabric, GPU fabric.
+		latchdefs.LatchSystemSliceOOMPressure,
+		latchdefs.LatchRDMAFabricDegraded,
+		latchdefs.LatchGPUFabricDegraded,
 	} {
 		p := c.state.Path(name)
 		if fi, err := os.Stat(p); err == nil {

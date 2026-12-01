@@ -84,9 +84,10 @@ type Reporter struct {
 
 	// NPD-compatible metric names — PrometheusRules query these exact
 	// series (problem_gauge{type=...} == 1, increase(problem_counter{reason=...})).
-	problemGauge   *prometheus.GaugeVec   // labels: type, reason
-	problemCounter *prometheus.CounterVec // labels: reason
-	cycles         *prometheus.CounterVec // labels: result
+	problemGauge         *prometheus.GaugeVec   // labels: type, reason
+	problemCounter       *prometheus.CounterVec // labels: reason
+	cycles               *prometheus.CounterVec // labels: result
+	spotTerminationGauge prometheus.Gauge       // 12B.6 spot IMDS termination imminent
 
 	// Log tail bookkeeping: byte offset into WatchdogLogFile plus a
 	// carry buffer for a line split across two reads. logScanned marks
@@ -117,9 +118,12 @@ type Reporter struct {
 	// (immutable for the OS boot lifetime); bootReconciled and
 	// rebootCleared avoid re-reading boot-id / npd-reboot-pending
 	// on every steady-state cycle once handled.
-	bootID         string
-	bootReconciled bool
-	rebootCleared  bool
+	bootID            string
+	bootReconciled    bool
+	rebootCleared     bool
+	spotProviderFound bool
+	spotProvider      string
+	spotCoordUntil    time.Time
 }
 
 func (r *Reporter) hostBootID() string {
@@ -169,9 +173,13 @@ func New(cfg Config, reg prometheus.Registerer) (*Reporter, error) {
 		// is visible in metrics even though nothing logs.
 		Help: "nodereporter sync cycles by result (started|ok|error).",
 	}, []string{"result"})
+	r.spotTerminationGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_spot_termination_imminent",
+		Help: "Cloud spot/preemptible instance termination notice active from IMDS (1=imminent, 0=none).",
+	})
 
 	if err := subframe.RegisterAll(reg,
-		r.problemGauge, r.problemCounter, r.cycles); err != nil {
+		r.problemGauge, r.problemCounter, r.cycles, r.spotTerminationGauge); err != nil {
 		return nil, fmt.Errorf("register nodereporter metrics: %w", err)
 	}
 	return r, nil
@@ -359,6 +367,7 @@ func (r *Reporter) Cycle(ctx context.Context) {
 			"node", r.cfg.NodeName, "error", err)
 		ok = false
 	}
+	r.pollSpotIMDS(ctx)
 	result := "ok"
 	if !ok {
 		result = "error"

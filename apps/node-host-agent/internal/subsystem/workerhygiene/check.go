@@ -128,6 +128,9 @@ func (h *Hygiene) initChecks() {
 	// Wave-8 self-healing guards — appended at the tail.
 	add(ctr.NewCSIGlobalMount(d))    // wdeps.CheckCSIGlobalMount
 	add(ctr.NewPreemptiveImageGC(d)) // wdeps.CheckPreemptiveImageGC
+	// Wave-12 self-healing guards — appended at the tail.
+	add(ctr.NewSnapshotterWedge(d))   // wdeps.CheckCtrSnapshotter
+	add(runtime.NewEphemeralBloat(d)) // wdeps.CheckEphemeralBloat
 	// A single UNGATED group: the unit-file and uptime gates return
 	// early in Cycle and workerActive gates inside each check
 	// (per-check cycles{check,"gated"}) — none map onto

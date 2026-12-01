@@ -238,4 +238,7 @@ type Deps struct {
 	OrphanSnapshotCount           prometheus.Gauge // count of orphaned containerd overlayfs snapshots
 	// Wave-8 self-healing guards — Prometheus gauges registered on /metrics.
 	CSIGlobalMountStaleCount prometheus.Gauge // count of confirmed stale CSI globalmounts
+	// Wave-12 self-healing guards — Prometheus gauges registered on /metrics.
+	ContainerEphemeralBloatBytes     *prometheus.GaugeVec // top-offender bytes by (namespace, pod, container)
+	ContainerEphemeralBloatOffenders prometheus.Gauge     // count of (namespace, pod, container) entries above threshold
 }

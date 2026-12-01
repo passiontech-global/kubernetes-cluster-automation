@@ -7,6 +7,8 @@ package nodereporter
 
 import (
 	"context"
+	"net/http"
+	"path/filepath"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
@@ -113,6 +115,15 @@ type Config struct {
 	ReadonlyTargets    []string // mountpoints watched for unexpected ro
 	ReadonlyFSTypes    []string // fstypes the ro check applies to
 
+	// --- Optional Cloud Spot IMDS termination poller (12B.6) ---
+	// Strictly presence-gated: disabled by default and never sends
+	// outbound HTTP on bare-metal nodes.
+	SpotIMDSEnabled  bool
+	SpotIMDSProvider string // "", "aws", "gcp", "azure"
+	SpotIMDSDMIDir   string // defaults to <HostRoot>/sys/class/dmi/id
+	SpotIMDSEndpoint string // test override URL
+	spotIMDSFetchFn  func(ctx context.Context, req *http.Request) (status int, body []byte, err error)
+
 	// journalFetch runs `journalctl <args>` on the host (nsenter
 	// wrapper when HostRoot != "/") — nil builds the default via the
 	// systemd package; tests substitute a fake.
@@ -193,5 +204,11 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Clock == nil {
 		c.Clock = timex.NewCell(nil)
+	}
+	if c.SpotIMDSDMIDir == "" {
+		c.SpotIMDSDMIDir = filepath.Join(c.HostRoot, "sys", "class", "dmi", "id")
+	}
+	if c.spotIMDSFetchFn == nil {
+		c.spotIMDSFetchFn = defaultSpotIMDSFetch
 	}
 }

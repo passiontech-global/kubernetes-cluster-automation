@@ -165,6 +165,10 @@ const (
 	defaultImageGCWatermark = 0.78
 	defaultImageGCMinAge    = 24 * time.Hour
 	defaultImageGCCooldown  = 1 * time.Hour
+
+	// Wave-12 container-ephemeral-bloat defaults.
+	defaultEphemeralBloatWatermark = 0.78
+	ephemeralBloatThresholdBytes   = int64(5) << 30 // 5 GiB
 )
 
 // CtrImageRmInterval is the shared last-ctr-image-rm budget — the

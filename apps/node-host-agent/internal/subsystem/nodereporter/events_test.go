@@ -1075,6 +1075,31 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.GPUPCIeDegraded,
 			defaultReason: "GPUPCIeHealthy",
 		},
+		{
+			latch:         latchdefs.LatchContainerdSnapshotterWedged,
+			condType:      nodecond.ContainerdSnapshotterWedged,
+			defaultReason: "ContainerdSnapshotterHealthy",
+		},
+		{
+			latch:         latchdefs.LatchContainerEphemeralBloat,
+			condType:      nodecond.ContainerEphemeralBloat,
+			defaultReason: "ContainerEphemeralNormal",
+		},
+		{
+			latch:         latchdefs.LatchSystemSliceOOMPressure,
+			condType:      nodecond.SystemSliceOOMPressure,
+			defaultReason: "SystemSliceMemoryHealthy",
+		},
+		{
+			latch:         latchdefs.LatchRDMAFabricDegraded,
+			condType:      nodecond.RDMAFabricDegraded,
+			defaultReason: "RDMAFabricHealthy",
+		},
+		{
+			latch:         latchdefs.LatchGPUFabricDegraded,
+			condType:      nodecond.GPUFabricDegraded,
+			defaultReason: "GPUFabricHealthy",
+		},
 	}
 
 	for _, tc := range cases {

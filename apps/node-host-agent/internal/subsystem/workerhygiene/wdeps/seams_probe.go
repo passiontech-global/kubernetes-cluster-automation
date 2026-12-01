@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
 )
 
@@ -69,6 +70,9 @@ type Probe struct {
 	// certificate — used by kubelet-cert to detect reload drift against
 	// the on-disk kubelet-server-current.pem. Seam.
 	TLSPeerCertFn func(ctx context.Context, addr string) (*x509.Certificate, error)
+	// SnapshotterProbeFn probes an external containerd proxy snapshotter
+	// Unix socket with a bounded gRPC Snapshots.List deadline. Seam.
+	SnapshotterProbeFn func(ctx context.Context, socket, snapshotter string, timeout time.Duration) error
 }
 
 func (s *Probe) applyDefaults(c *Config) {
@@ -129,6 +133,9 @@ func (s *Probe) applyDefaults(c *Config) {
 	}
 	if s.TLSPeerCertFn == nil {
 		s.TLSPeerCertFn = tlsDialPeerCert
+	}
+	if s.SnapshotterProbeFn == nil {
+		s.SnapshotterProbeFn = ctrclient.ProbeSnapshotter
 	}
 	if s.PodLogFn == nil {
 		s.PodLogFn = func(ctx context.Context, ns, name string, tail int64) (string, error) {

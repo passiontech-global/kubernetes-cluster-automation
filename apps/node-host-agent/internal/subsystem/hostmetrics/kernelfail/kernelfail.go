@@ -64,6 +64,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kmsg"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -231,6 +232,15 @@ type Deps struct {
 	SysBlockDir  string
 	ZFSModuleDir string
 
+	// Wave-12 additions: system.slice cgroup v2 OOM pressure, RDMA/IB HCA
+	// fabric degradation, and GPU fabricmanager + thermal throttling.
+	CgroupRoot            string
+	SystemSliceUnits      []string
+	SysInfiniBandDir      string
+	Coord                 *nodecoord.Coord
+	GPUFabricThermalFn    func(ctx context.Context, devs []gpuPCIDevice) (throttled bool, detail string, ok bool)
+	GPUFabricUnitExistsFn func(ctx context.Context) bool
+
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
 	// defaultTickInterval.
@@ -332,6 +342,9 @@ type Runner struct {
 	thermal           thermalState
 	netstack          netstackState
 	thinPool          thinPoolState
+	sysSliceOOM       systemSliceOOMState
+	rdma              rdmaState
+	gpuFabric         gpuFabricState
 }
 
 // defaultTickInterval is the latch ticker cadence the warp detector
@@ -404,6 +417,12 @@ func New(d Deps) *Runner {
 	}
 	if d.ZFSModuleDir == "" {
 		d.ZFSModuleDir = filepath.Join(d.HostRoot, "/sys/module/zfs")
+	}
+	if d.CgroupRoot == "" {
+		d.CgroupRoot = filepath.Join(d.HostRoot, "sys", "fs", "cgroup")
+	}
+	if d.SysInfiniBandDir == "" {
+		d.SysInfiniBandDir = filepath.Join(d.HostRoot, "sys", "class", "infiniband")
 	}
 	if d.CPUThermalThrottleWindow <= 0 {
 		d.CPUThermalThrottleWindow = DefaultCPUThermalThrottleWindow
@@ -545,6 +564,9 @@ func (r *Runner) Refresh(ctx context.Context) {
 	r.updateThermal()
 	r.updateNetstackDropPressure()
 	r.updateStorageThinPoolPressure(ctx)
+	r.updateSystemSliceOOMPressure()
+	r.updateRDMAFabric()
+	r.updateGPUFabric(ctx)
 }
 
 // Close releases the /dev/kmsg fd the session holds — the

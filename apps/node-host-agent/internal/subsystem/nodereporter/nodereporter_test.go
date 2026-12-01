@@ -273,6 +273,12 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.StorageThinPoolPressure: {"StorageThinPoolHealthy", "LVM thin-pools and ZFS pools below pressure thresholds"},
 		// wave-11 self-healing latch→condition surface.
 		nodecond.GPUPCIeDegraded: {"GPUPCIeHealthy", "GPU PCIe link speed and width at expected capabilities"},
+		// wave-12 self-healing latch→condition surface.
+		nodecond.ContainerdSnapshotterWedged: {"ContainerdSnapshotterHealthy", "external containerd proxy snapshotter sockets responsive"},
+		nodecond.ContainerEphemeralBloat:     {"ContainerEphemeralNormal", "container logs and writable layers within ephemeral storage thresholds"},
+		nodecond.SystemSliceOOMPressure:      {"SystemSliceMemoryHealthy", "system.slice k0s/kubelet/containerd units free of OOM kills and sustained high memory pressure"},
+		nodecond.RDMAFabricDegraded:          {"RDMAFabricHealthy", "InfiniBand/RDMA HCA ports active with no sustained link or error degradation"},
+		nodecond.GPUFabricDegraded:           {"GPUFabricHealthy", "GPU fabric manager service and GPU thermals within normal bounds"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

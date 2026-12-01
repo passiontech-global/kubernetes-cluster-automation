@@ -234,6 +234,12 @@ var logRules = []logRule{
 	{nodecond.StorageThinPoolPressure, latchdefs.StateEnterRe(latchdefs.LatchStorageThinPoolPressure)},
 	// --- wave-11 self-healing latch→event surface ---
 	{nodecond.GPUPCIeDegraded, latchdefs.StateEnterRe(latchdefs.LatchGPUPCIeDegraded)},
+	// --- wave-12 self-healing latch→event surface ---
+	{nodecond.ContainerdSnapshotterWedged, latchdefs.StateEnterRe(latchdefs.LatchContainerdSnapshotterWedged)},
+	{nodecond.ContainerEphemeralBloat, latchdefs.StateEnterRe(latchdefs.LatchContainerEphemeralBloat)},
+	{nodecond.SystemSliceOOMPressure, latchdefs.StateEnterRe(latchdefs.LatchSystemSliceOOMPressure)},
+	{nodecond.RDMAFabricDegraded, latchdefs.StateEnterRe(latchdefs.LatchRDMAFabricDegraded)},
+	{nodecond.GPUFabricDegraded, latchdefs.StateEnterRe(latchdefs.LatchGPUFabricDegraded)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 }
@@ -278,4 +284,10 @@ var exitLogRules = []logRule{
 	{"StorageThinPoolHealthy", latchdefs.StateExitRe(latchdefs.LatchStorageThinPoolPressure)},
 	// Wave-11 self-healing recovery events (DefaultReason spellings).
 	{"GPUPCIeHealthy", latchdefs.StateExitRe(latchdefs.LatchGPUPCIeDegraded)},
+	// Wave-12 self-healing recovery events (DefaultReason spellings).
+	{"ContainerdSnapshotterHealthy", latchdefs.StateExitRe(latchdefs.LatchContainerdSnapshotterWedged)},
+	{"ContainerEphemeralNormal", latchdefs.StateExitRe(latchdefs.LatchContainerEphemeralBloat)},
+	{"SystemSliceMemoryHealthy", latchdefs.StateExitRe(latchdefs.LatchSystemSliceOOMPressure)},
+	{"RDMAFabricHealthy", latchdefs.StateExitRe(latchdefs.LatchRDMAFabricDegraded)},
+	{"GPUFabricHealthy", latchdefs.StateExitRe(latchdefs.LatchGPUFabricDegraded)},
 }

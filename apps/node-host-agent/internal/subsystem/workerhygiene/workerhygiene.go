@@ -190,13 +190,22 @@ func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 		Name: "node_host_agent_csi_stale_globalmount_count",
 		Help: "Count of confirmed stale CSI globalmount paths without active pods or containerd tasks.",
 	})
+	d.ContainerEphemeralBloatBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_container_ephemeral_bloat_bytes",
+		Help: "Bytes used by container pod logs and overlayfs upperdir exceeding ephemeral bloat threshold.",
+	}, []string{"namespace", "pod", "container"})
+	d.ContainerEphemeralBloatOffenders = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_container_ephemeral_bloat_offenders",
+		Help: "Count of (namespace, pod, container) tuples exceeding container ephemeral bloat threshold.",
+	})
 
 	h := &Hygiene{Deps: d, envCell: &wdeps.CycleEnv{}}
 	if err := subframe.RegisterAll(reg,
 		d.Cycles, d.Actions, d.CiliumAllocated, d.CiliumLeaked,
 		d.CtrIngestsCleaned, d.CgroupMemoryHighThrottledPods,
 		d.OrphanSnapshotBytes, d.OrphanSnapshotCount,
-		d.CSIGlobalMountStaleCount); err != nil {
+		d.CSIGlobalMountStaleCount,
+		d.ContainerEphemeralBloatBytes, d.ContainerEphemeralBloatOffenders); err != nil {
 		return nil, fmt.Errorf("register workerhygiene metrics: %w", err)
 	}
 	h.initChecks()

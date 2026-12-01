@@ -74,6 +74,12 @@ type DiskConfig struct {
 	// aged orphaned containerd overlayfs snapshot directories (default
 	// false — hybrid Wave 5/6 detect-first posture).
 	OrphanSnapshotPruneEnabled bool
+	// EphemeralBloatWatermark gates container-ephemeral-bloat scans of
+	// PodLogsDir and WLayerSnapshotsDir (zero scan below watermark).
+	EphemeralBloatWatermark float64
+	// EphemeralBloatThresholdBytes is the per-(ns,pod,container) size
+	// threshold triggering container-ephemeral-bloat latching and gauges.
+	EphemeralBloatThresholdBytes int64
 }
 
 func (d *DiskConfig) applyDefaults() {
@@ -128,6 +134,12 @@ func (d *DiskConfig) applyDefaults() {
 	if d.WLayerBloatThresholdBytes <= 0 {
 		d.WLayerBloatThresholdBytes = wlayerBloatThresholdBytes
 	}
+	if d.EphemeralBloatWatermark <= 0 {
+		d.EphemeralBloatWatermark = defaultEphemeralBloatWatermark
+	}
+	if d.EphemeralBloatThresholdBytes <= 0 {
+		d.EphemeralBloatThresholdBytes = ephemeralBloatThresholdBytes
+	}
 }
 
 // envKnobs returns the disk-guard env rows — hostPath defaults
@@ -147,5 +159,9 @@ func (d *DiskConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 			&d.WLayerBloatThresholdBytes, wlayerBloatThresholdBytes),
 		envx.BoolKnob(envnames.EnvOrphanSnapshotPruneEnabled,
 			&d.OrphanSnapshotPruneEnabled, false),
+		envx.Float64RatioKnob(envnames.EnvEphemeralBloatWatermark,
+			&d.EphemeralBloatWatermark, defaultEphemeralBloatWatermark),
+		envx.Int64Knob(envnames.EnvEphemeralBloatThresholdBytes,
+			&d.EphemeralBloatThresholdBytes, ephemeralBloatThresholdBytes),
 	}
 }

@@ -152,6 +152,13 @@ var conditionOrder = []string{
 	// Wave-11 self-healing wave — appended at the tail so the 75
 	// existing conditions keep their rendered order.
 	latchdefs.LatchGPUPCIeDegraded,
+	// Wave-12 self-healing wave — appended at the tail so the 76
+	// existing conditions keep their rendered order.
+	latchdefs.LatchContainerdSnapshotterWedged,
+	latchdefs.LatchContainerEphemeralBloat,
+	latchdefs.LatchSystemSliceOOMPressure,
+	latchdefs.LatchRDMAFabricDegraded,
+	latchdefs.LatchGPUFabricDegraded,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

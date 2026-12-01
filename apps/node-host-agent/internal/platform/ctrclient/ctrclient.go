@@ -367,6 +367,48 @@ func (c *Client) RmSnapshot(ctx context.Context, key string) error {
 	return c.wrapErr(conn, "snapshots.Remove", err)
 }
 
+// ProbeSnapshotter probes an external proxy snapshotter Unix socket with a
+// bounded gRPC Snapshots.List call. Returns nil when the snapshotter gRPC
+// server answers within timeout (including Unimplemented/InvalidArgument,
+// which still proves the daemon's event loop is not wedged).
+func ProbeSnapshotter(ctx context.Context, socket, snapshotter string, timeout time.Duration) error {
+	if socket == "" {
+		return fmt.Errorf("%w: empty snapshotter socket path", ErrUnavailable)
+	}
+	if _, err := os.Stat(socket); err != nil {
+		return fmt.Errorf("%w: stat %s: %w", ErrUnavailable, socket, err)
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := grpc.NewClient("unix://"+socket,
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("%w: dial %s: %w", ErrUnavailable, socket, err)
+	}
+	defer func() { _ = conn.Close() }()
+	rctx = metadata.AppendToOutgoingContext(rctx, "containerd-namespace", DefaultNamespace)
+	stream, err := snapshotsv1.NewSnapshotsClient(conn).List(rctx, &snapshotsv1.ListSnapshotsRequest{
+		Snapshotter: snapshotter,
+	})
+	if err != nil {
+		if st, ok := status.FromError(err); ok && (st.Code() == codes.Unimplemented || st.Code() == codes.InvalidArgument) {
+			return nil
+		}
+		return fmt.Errorf("snapshotter probe %s: %w", socket, err)
+	}
+	_, rerr := stream.Recv()
+	if rerr == nil || errors.Is(rerr, io.EOF) {
+		return nil
+	}
+	if st, ok := status.FromError(rerr); ok && (st.Code() == codes.Unimplemented || st.Code() == codes.InvalidArgument) {
+		return nil
+	}
+	return fmt.Errorf("snapshotter probe %s: %w", socket, rerr)
+}
+
 func formatSnapshotKind(k snapshotsv1.Kind) string {
 	switch k {
 	case snapshotsv1.Kind_ACTIVE:

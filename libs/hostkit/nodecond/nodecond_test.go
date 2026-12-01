@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 76 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
+// 81 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
 // ReadonlyFilesystem + the LocalRemediationInProgress coordination
-// condition) = 82. The constant must be enumerated here or it silently
+// condition) = 87. The constant must be enumerated here or it silently
 // escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (76).
+	// Latch-backed (81).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -50,6 +50,11 @@ var allConditionNames = []string{
 	CNIInterfaceReclaimed,
 	StorageThinPoolPressure,
 	GPUPCIeDegraded,
+	ContainerdSnapshotterWedged,
+	ContainerEphemeralBloat,
+	SystemSliceOOMPressure,
+	RDMAFabricDegraded,
+	GPUFabricDegraded,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
@@ -89,8 +94,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 82 {
-		t.Fatalf("allConditionNames = %d entries, want 82 (76 latch-backed + 6 non-heartbeat-owned)",
+	if len(allConditionNames) != 87 {
+		t.Fatalf("allConditionNames = %d entries, want 87 (81 latch-backed + 6 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -240,6 +245,14 @@ var conditionClasses = map[string]conditionClass{
 	// without triggering HangPreCordonNames (controller applies soft
 	// PreferNoSchedule taint).
 	GPUPCIeDegraded: {stormGate: true},
+	// Wave-12 self-healing classifications: ContainerdSnapshotterWedged
+	// takes the 2m hang precordon fuse + storm gate; the remaining four
+	// gate descheduler storms without triggering HangPreCordonNames.
+	ContainerdSnapshotterWedged: {stormGate: true, hangPreCordon: true},
+	ContainerEphemeralBloat:     {stormGate: true},
+	SystemSliceOOMPressure:      {stormGate: true},
+	RDMAFabricDegraded:          {stormGate: true},
+	GPUFabricDegraded:           {stormGate: true},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -365,7 +378,7 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 	if !swept[InodePressure] {
 		t.Error("HeartbeatSweptNames must contain InodePressure (agent inode latch, inode-pressure)")
 	}
-	// Every remaining constant — exactly the 76 latch-backed — in.
+	// Every remaining constant — exactly the 81 latch-backed — in.
 	latchBacked := 0
 	for _, name := range allConditionNames {
 		if name == ReadonlyFilesystem {
@@ -386,8 +399,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 76 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 76", latchBacked)
+	if latchBacked != 81 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 81", latchBacked)
 	}
 }
 

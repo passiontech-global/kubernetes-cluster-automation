@@ -425,6 +425,9 @@ func (f *Fixture) Bind(d *wdeps.Deps) {
 	d.Cfg.Seams.Probe.ProbeUnixSock = func(_ context.Context, socket string, _ time.Duration) error {
 		return f.SockErrs[socket]
 	}
+	d.Cfg.Seams.Probe.SnapshotterProbeFn = func(_ context.Context, socket, _ string, _ time.Duration) error {
+		return f.SockErrs[socket]
+	}
 	// Newer probe seams — canned defaults keep tests hermetic (the
 	// production defaults would dial/exec on the test host).
 	d.Cfg.Seams.Probe.DNSProbeTCP = func(context.Context, string, string, time.Duration) bool {

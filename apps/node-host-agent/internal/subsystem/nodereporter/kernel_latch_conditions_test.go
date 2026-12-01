@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 76 {
-		t.Fatalf("conditionDefs has %d defs, want 76 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 latch→condition surface)",
+	if len(conditionDefs) != 81 {
+		t.Fatalf("conditionDefs has %d defs, want 81 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -474,6 +474,41 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "GPUPCIeHealthy",
 			defaultMsg:    "GPU PCIe link speed and width at expected capabilities",
 			problemReason: "GPUPCIeDegradedDetected",
+		},
+		{
+			latch:         latchdefs.LatchContainerdSnapshotterWedged,
+			condType:      nodecond.ContainerdSnapshotterWedged,
+			defaultReason: "ContainerdSnapshotterHealthy",
+			defaultMsg:    "external containerd proxy snapshotter sockets responsive",
+			problemReason: "ContainerdSnapshotterWedgedDetected",
+		},
+		{
+			latch:         latchdefs.LatchContainerEphemeralBloat,
+			condType:      nodecond.ContainerEphemeralBloat,
+			defaultReason: "ContainerEphemeralNormal",
+			defaultMsg:    "container logs and writable layers within ephemeral storage thresholds",
+			problemReason: "ContainerEphemeralBloatDetected",
+		},
+		{
+			latch:         latchdefs.LatchSystemSliceOOMPressure,
+			condType:      nodecond.SystemSliceOOMPressure,
+			defaultReason: "SystemSliceMemoryHealthy",
+			defaultMsg:    "system.slice k0s/kubelet/containerd units free of OOM kills and sustained high memory pressure",
+			problemReason: "SystemSliceOOMPressureDetected",
+		},
+		{
+			latch:         latchdefs.LatchRDMAFabricDegraded,
+			condType:      nodecond.RDMAFabricDegraded,
+			defaultReason: "RDMAFabricHealthy",
+			defaultMsg:    "InfiniBand/RDMA HCA ports active with no sustained link or error degradation",
+			problemReason: "RDMAFabricDegradedDetected",
+		},
+		{
+			latch:         latchdefs.LatchGPUFabricDegraded,
+			condType:      nodecond.GPUFabricDegraded,
+			defaultReason: "GPUFabricHealthy",
+			defaultMsg:    "GPU fabric manager service and GPU thermals within normal bounds",
+			problemReason: "GPUFabricDegradedDetected",
 		},
 	}
 

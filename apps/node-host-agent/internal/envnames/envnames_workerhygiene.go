@@ -136,4 +136,10 @@ const (
 	EnvImageGCWatermark = "NODE_HOST_AGENT_IMAGE_GC_WATERMARK"
 	EnvImageGCMinAge    = "NODE_HOST_AGENT_IMAGE_GC_MIN_AGE"
 	EnvImageGCCooldown  = "NODE_HOST_AGENT_IMAGE_GC_COOLDOWN"
+
+	// Wave-12 self-healing guards: external proxy snapshotter probe dir
+	// and ephemeral bloat watermark/threshold.
+	EnvCtrSnapshotterSockDir        = "NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR"
+	EnvEphemeralBloatWatermark      = "NODE_HOST_AGENT_EPHEMERAL_BLOAT_WATERMARK"
+	EnvEphemeralBloatThresholdBytes = "NODE_HOST_AGENT_EPHEMERAL_BLOAT_THRESHOLD_BYTES"
 )

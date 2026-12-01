@@ -1,0 +1,113 @@
+package runtime_test
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
+)
+
+func TestEphemeralBloatPressureGateAndAttribution(t *testing.T) {
+	e := fixture(t)
+	logsDir := filepath.Join(t.TempDir(), "pods-logs")
+	snapsDir := filepath.Join(t.TempDir(), "snapshots")
+	e.H.Cfg.Disk.PodLogsDir = logsDir
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snapsDir
+	e.H.Cfg.Disk.EphemeralBloatWatermark = 0.80
+	e.H.Cfg.Disk.EphemeralBloatThresholdBytes = 1024
+
+	podUID := types.UID("11111111-2222-3333-4444-555555555555")
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "prod",
+			Name:      "chatty-api",
+			UID:       podUID,
+		},
+	}
+
+	// Create log bloat (>1024 bytes) and overlayfs upperdir bloat.
+	wdepstest.WriteFile(t,
+		filepath.Join(logsDir, "prod_chatty-api_"+string(podUID), "app", "0.log"),
+		strings.Repeat("a", 2048))
+	wdepstest.WriteFile(t,
+		filepath.Join(snapsDir, "42", "fs", "tmp", "dump.bin"),
+		strings.Repeat("b", 1536))
+	wdepstest.WriteFile(t,
+		filepath.Join(e.H.Cfg.CtrTaskRoot, "cid-42", "config.json"),
+		`{"annotations":{"io.kubernetes.pod.uid":"`+string(podUID)+`","io.kubernetes.container.name":"worker"}}`)
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile,
+		"100 1 259:1 / "+filepath.Join(e.H.Cfg.CtrTaskRoot, "cid-42", "rootfs")+" rw - overlay overlay rw,upperdir="+filepath.Join(snapsDir, "42", "fs")+"\n")
+
+	walkCalls := 0
+	diskRatio := 0.30
+	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 100
+		st.Bavail = uint64((1.0 - diskRatio) * 100)
+		return nil
+	}
+	ce := &wdeps.CycleEnv{
+		Pods:         []corev1.Pod{pod},
+		APIOK:        true,
+		WorkerActive: true,
+		WalkOnce: func(root string) (int64, bool) {
+			walkCalls++
+			if strings.Contains(root, "app") {
+				return 2048, false
+			}
+			if strings.Contains(root, filepath.Join("42", "fs")) {
+				return 1536, false
+			}
+			return 0, false
+		},
+	}
+
+	chk := e.H.Check(wdeps.CheckEphemeralBloat)
+
+	// Healthy disk below watermark: MUST perform zero directory scans.
+	chk.Run(context.Background(), ce)
+	if walkCalls != 0 {
+		t.Fatalf("healthy disk scanned %d paths, want 0", walkCalls)
+	}
+	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("unexpected latch on healthy disk")
+	}
+
+	// Pressured disk above watermark: attributes (ns, pod, container), exports gauges, latches.
+	diskRatio = 0.90
+	chk.Run(context.Background(), ce)
+	if walkCalls == 0 {
+		t.Fatal("expected directory scans when disk exceeds watermark")
+	}
+	if !e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("expected state-container-ephemeral-bloat latch")
+	}
+	if got := promtestutil.ToFloat64(e.H.ContainerEphemeralBloatOffenders); got != 2 {
+		t.Fatalf("offenders gauge = %v, want 2", got)
+	}
+	if got := promtestutil.ToFloat64(e.H.ContainerEphemeralBloatBytes.WithLabelValues("prod", "chatty-api", "app")); got != 2048 {
+		t.Fatalf("app bloat bytes = %v, want 2048", got)
+	}
+	if got := promtestutil.ToFloat64(e.H.ContainerEphemeralBloatBytes.WithLabelValues("prod", "chatty-api", "worker")); got != 1536 {
+		t.Fatalf("worker bloat bytes = %v, want 1536", got)
+	}
+
+	// Recovery below watermark: resets gauges and clears latch.
+	diskRatio = 0.40
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchContainerEphemeralBloat) {
+		t.Fatal("expected latch to clear when disk drops below watermark")
+	}
+	if got := promtestutil.ToFloat64(e.H.ContainerEphemeralBloatOffenders); got != 0 {
+		t.Fatalf("offenders gauge after recovery = %v, want 0", got)
+	}
+}

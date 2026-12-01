@@ -236,6 +236,13 @@ const (
 
 	// Wave-11 self-healing latches.
 	LatchGPUPCIeDegraded = "gpu-pcie-degraded" // W10-15a hostmetrics NVIDIA/AMD GPU PCIe link width or >=2-gen speed downgrade sustained >=5m
+
+	// Wave-12 self-healing latches.
+	LatchContainerdSnapshotterWedged = "containerd-snapshotter-wedged" // 12A.1 workerhygiene external proxy snapshotter socket/gRPC wedged >=3 cycles
+	LatchContainerEphemeralBloat     = "container-ephemeral-bloat"     // 12A.2 workerhygiene pod log or overlayfs upperdir bloat past threshold under disk pressure
+	LatchSystemSliceOOMPressure      = "system-slice-oom-pressure"     // 12A.6 hostmetrics cgroup v2 system.slice oom_kill delta or sustained high pressure
+	LatchRDMAFabricDegraded          = "rdma-fabric-degraded"          // 12B.1 hostmetrics InfiniBand/RDMA HCA link or error degradation sustained >=5m
+	LatchGPUFabricDegraded           = "gpu-fabric-degraded"           // 12B.1 hostmetrics nvidia-fabricmanager unhealthy or GPU thermal throttling
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -428,6 +435,13 @@ var LatchDefs = []LatchDef{
 
 	// Wave-11 self-healing latches.
 	{Name: LatchGPUPCIeDegraded, Owner: "hostmetrics"},
+
+	// Wave-12 self-healing latches.
+	{Name: LatchContainerdSnapshotterWedged, Owner: "workerhygiene"},
+	{Name: LatchContainerEphemeralBloat, Owner: "workerhygiene"},
+	{Name: LatchSystemSliceOOMPressure, Owner: "hostmetrics"},
+	{Name: LatchRDMAFabricDegraded, Owner: "hostmetrics"},
+	{Name: LatchGPUFabricDegraded, Owner: "hostmetrics"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},
