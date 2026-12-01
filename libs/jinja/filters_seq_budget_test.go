@@ -267,4 +267,43 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 			t.Fatalf("mixed large unique took >1s")
 		}
 	})
+
+	t.Run("linear_seq_elems_independent_of_compare_budget", func(t *testing.T) {
+		const chunkLen = 500_000
+		ints := make([]any, chunkLen)
+		for i := range ints {
+			ints[i] = int64(i % 10)
+		}
+		strs := make([]any, chunkLen)
+		for i := range strs {
+			strs[i] = "x"
+		}
+		ctx := map[string]any{
+			"ints": &List{ints},
+			"strs": &List{strs},
+			"maps": makeMaps(0, 2500),
+		}
+
+		// >1,000,000 linear fast-path elements (unique + difference + union = 2.5M)
+		// followed by mixed-type [1, "a"] | unique must succeed.
+		tpl := `{% set _ = ints | unique %}{% set _ = ints | difference(ints) %}{% set _ = strs | union(strs) %}{{ [1, "a"] | unique | length }}`
+		out, err := renderBounded(t, tpl, ctx)
+		if err != nil || out != "2" {
+			t.Fatalf("linear >1M then mixed [1, \"a\"]|unique = (%q, %v), want (\"2\", nil)", out, err)
+		}
+
+		// maxRenderSeqElems (10M) remains enforced across fast-path calls.
+		tplOverElems := `{% for _ in range(11) %}{% set _ = ints | union(ints) %}{% endfor %}`
+		_, err = renderBounded(t, tplOverElems, ctx)
+		if err == nil || !strings.Contains(err.Error(), "sequence element budget exceeded (10000000)") {
+			t.Fatalf("11M fast-path elements err = %v, want sequence element budget exceeded (10000000)", err)
+		}
+
+		// maxSeqCompareOps (1M) remains enforced on slow-path deepEq calls.
+		tplOverOps := `{% set _ = ints | unique %}{{ maps | unique | length }}`
+		_, err = renderBounded(t, tplOverOps, ctx)
+		if err == nil || !strings.Contains(err.Error(), "comparison budget exceeded (1000000 ops)") {
+			t.Fatalf("slow-path >1M ops err = %v, want comparison budget exceeded (1000000 ops)", err)
+		}
+	})
 }

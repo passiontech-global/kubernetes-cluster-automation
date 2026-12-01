@@ -15,19 +15,22 @@ import (
 // dedupe through a set is semantics-free — anything else (1 vs 1.0,
 // mixed shapes) stays on the deepEq scan.
 func filterUnique(v any) (any, error) {
-	return filterUniqueBudget(v, new(int))
+	return filterUniqueBudget(v, new(int), new(int))
 }
 
-func filterUniqueBudget(v any, ops *int) (any, error) {
+func filterUniqueBudget(v any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
+	}
+	if elems == nil {
+		elems = new(int)
 	}
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("unique: %w", err)
 	}
 	if allPlainStrings(items) {
-		if err := chargeSeqOps(ops, len(items), "unique"); err != nil {
+		if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
 			return nil, err
 		}
 		seen := make(map[string]struct{}, min(len(items), maxSeqElems))
@@ -45,7 +48,7 @@ func filterUniqueBudget(v any, ops *int) (any, error) {
 		return &List{out}, nil
 	}
 	if allPlainInts(items) {
-		if err := chargeSeqOps(ops, len(items), "unique"); err != nil {
+		if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
 			return nil, err
 		}
 		seen := make(map[int64]struct{}, min(len(items), maxSeqElems))
@@ -74,12 +77,15 @@ func filterUniqueBudget(v any, ops *int) (any, error) {
 // hash-set membership (equality, like deepEq's string arm); the
 // deepEq scan would be O(len(v)×len(excl)).
 func filterDifference(v any, args []any) (any, error) {
-	return filterDifferenceBudget(v, args, new(int))
+	return filterDifferenceBudget(v, args, new(int), new(int))
 }
 
-func filterDifferenceBudget(v any, args []any, ops *int) (any, error) {
+func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
+	}
+	if elems == nil {
+		elems = new(int)
 	}
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
@@ -93,7 +99,7 @@ func filterDifferenceBudget(v any, args []any, ops *int) (any, error) {
 		}
 	}
 	if allPlainStrings(items) && allPlainStrings(excl) {
-		if err := chargeSeqOps(ops, len(items)+len(excl), "difference"); err != nil {
+		if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
 			return nil, err
 		}
 		drop := make(map[string]struct{}, len(excl))
@@ -112,7 +118,7 @@ func filterDifferenceBudget(v any, args []any, ops *int) (any, error) {
 		return &List{out}, nil
 	}
 	if allPlainInts(items) && allPlainInts(excl) {
-		if err := chargeSeqOps(ops, len(items)+len(excl), "difference"); err != nil {
+		if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
 			return nil, err
 		}
 		drop := make(map[int64]struct{}, len(excl))
@@ -151,12 +157,15 @@ func filterDifferenceBudget(v any, args []any, ops *int) (any, error) {
 // keeping the first occurrence of each value. Every operand
 // all-plain-string → one shared hash set across the sweep.
 func filterUnion(v any, args []any) (any, error) {
-	return filterUnionBudget(v, args, new(int))
+	return filterUnionBudget(v, args, new(int), new(int))
 }
 
-func filterUnionBudget(v any, args []any, ops *int) (any, error) {
+func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	if ops == nil {
 		ops = new(int)
+	}
+	if elems == nil {
+		elems = new(int)
 	}
 	seed, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
@@ -180,7 +189,7 @@ func filterUnionBudget(v any, args []any, ops *int) (any, error) {
 		}
 	}
 	if allInts {
-		if err := chargeSeqOps(ops, totalLen, "union"); err != nil {
+		if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
 			return nil, err
 		}
 		seen := make(map[int64]struct{}, min(len(seed), maxSeqElems))
@@ -209,7 +218,7 @@ func filterUnionBudget(v any, args []any, ops *int) (any, error) {
 		return &List{out}, nil
 	}
 	if allStrings {
-		if err := chargeSeqOps(ops, totalLen, "union"); err != nil {
+		if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
 			return nil, err
 		}
 		seen := make(map[string]struct{}, min(len(seed), maxSeqElems))
@@ -303,16 +312,16 @@ func appendUniqueBudget(out, items []any, limit int, filter string, ops *int) ([
 	return out, nil
 }
 
-func chargeSeqOps(ops *int, n int, filter string) error {
-	if ops == nil || n <= 0 {
+func chargeSeqElems(elems *int, n int, filter string) error {
+	if elems == nil || n <= 0 {
 		return nil
 	}
 	const maxRenderSeqElems = 10_000_000
-	if *ops >= maxRenderSeqElems || n > maxRenderSeqElems-*ops {
-		*ops = maxRenderSeqElems + 1
+	if *elems >= maxRenderSeqElems || n > maxRenderSeqElems-*elems {
+		*elems = maxRenderSeqElems + 1
 		return fmt.Errorf("%s: sequence element budget exceeded (%d)", filter, maxRenderSeqElems)
 	}
-	*ops += n
+	*elems += n
 	return nil
 }
 

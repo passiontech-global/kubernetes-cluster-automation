@@ -277,23 +277,26 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 		// attribute=None) — see filters_sort.go for the key machinery.
 		return filterSort(v, args, kw)
 	case "unique":
-		var ops *int
+		var ops, elems *int
 		if s != nil {
 			ops = s.seqOps
+			elems = s.seqElems
 		}
-		return filterUniqueBudget(v, ops)
+		return filterUniqueBudget(v, ops, elems)
 	case "difference":
-		var ops *int
+		var ops, elems *int
 		if s != nil {
 			ops = s.seqOps
+			elems = s.seqElems
 		}
-		return filterDifferenceBudget(v, args, ops)
+		return filterDifferenceBudget(v, args, ops, elems)
 	case "union":
-		var ops *int
+		var ops, elems *int
 		if s != nil {
 			ops = s.seqOps
+			elems = s.seqElems
 		}
-		return filterUnionBudget(v, args, ops)
+		return filterUnionBudget(v, args, ops, elems)
 	case "dict2items":
 		return filterDict2Items(v)
 	case "items2dict":

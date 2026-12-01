@@ -14,6 +14,7 @@ type scope struct {
 	lookup       func(name string) any // external var resolver (checked after local scope chain)
 	loopSteps    *int                  // render-scoped cumulative {% for %} step counter
 	seqOps       *int                  // render-scoped cumulative sequence-filter compare budget
+	seqElems     *int                  // render-scoped cumulative sequence-filter linear element budget
 	flattenSteps *int                  // render-scoped cumulative |flatten walk step counter
 }
 
@@ -232,6 +233,7 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 		env:          s.env,
 		loopSteps:    steps,
 		seqOps:       s.seqOps,
+		seqElems:     s.seqElems,
 		flattenSteps: s.flattenSteps,
 	}
 	// Apply the `if` filters first: the loop var is bound for each
