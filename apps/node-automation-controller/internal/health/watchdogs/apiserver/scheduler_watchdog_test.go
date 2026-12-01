@@ -460,6 +460,9 @@ func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {
 	if gotDep.Annotations[annoPreemptionOrigReplicas] != "5" {
 		t.Fatalf("expected orig-replicas=5, got %q", gotDep.Annotations[annoPreemptionOrigReplicas])
 	}
+	if gotDep.Annotations[annoPreemptionTrimmedReplicas] != "3" {
+		t.Fatalf("expected trimmed-replicas=3, got %q", gotDep.Annotations[annoPreemptionTrimmedReplicas])
+	}
 	if gotDep.Annotations[annoPreemptionSuspendedUntil] == "" {
 		t.Fatalf("expected %s annotation set", annoPreemptionSuspendedUntil)
 	}
@@ -477,7 +480,9 @@ func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {
 	if *restoredDep.Spec.Replicas != 5 {
 		t.Fatalf("expected Deployment auto-restored to 5 replicas, got %d", *restoredDep.Spec.Replicas)
 	}
-	if restoredDep.Annotations[annoPreemptionOrigReplicas] != "" || restoredDep.Annotations[annoPreemptionSuspendedUntil] != "" {
+	if restoredDep.Annotations[annoPreemptionOrigReplicas] != "" ||
+		restoredDep.Annotations[annoPreemptionTrimmedReplicas] != "" ||
+		restoredDep.Annotations[annoPreemptionSuspendedUntil] != "" {
 		t.Fatalf("expected preemption annotations cleared on restore, got %+v", restoredDep.Annotations)
 	}
 }
@@ -564,4 +569,107 @@ func TestPreemptionBreakerSystemAndStatefulSetAlertOnlyAndDryRun(t *testing.T) {
 		t.Fatalf("self-heal=audit Job must NOT be suspended (dry-run)")
 	}
 	_ = heal.ConfigureDryRun
+}
+
+func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_PREEMPTION_BREAKER_ENABLED", "true")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Deployment trimmed from 5->3, then operator/HPA scaled to 0 during TTL;
+	//    Flux labels present must NOT block bookkeeping annotation cleanup,
+	//    and spec.replicas must stay 0 (never resurrected to 5).
+	scaledZeroDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "scaled-zero",
+			UID:       "sz-uid",
+			Labels: map[string]string{
+				"kustomize.toolkit.fluxcd.io/name": "apps",
+			},
+			Annotations: map[string]string{
+				annoPreemptionOrigReplicas:    "5",
+				annoPreemptionTrimmedReplicas: "3",
+				annoPreemptionSuspendedUntil:  base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(0))},
+	}
+
+	// 2. Deployment with orphaned preemption-suspended-until (missing orig-replicas)
+	//    must have its orphaned annotation cleared rather than staying stuck forever.
+	orphanDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "orphan-ttl",
+			UID:       "or-uid",
+			Labels: map[string]string{
+				"kustomize.toolkit.fluxcd.io/name": "apps",
+			},
+			Annotations: map[string]string{
+				annoPreemptionSuspendedUntil: base.Add(10 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+
+	// 3. Manually resumed Job with Flux labels must still clear its bookkeeping annotation.
+	resumedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "resumed-job",
+			UID:       "rj-uid",
+			Labels: map[string]string{
+				"kustomize.toolkit.fluxcd.io/name": "apps",
+			},
+			Annotations: map[string]string{
+				annoPreemptionSuspendedUntil: base.Add(10 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(false)},
+	}
+
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w1", "", 0, false),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}},
+		scaledZeroDep,
+		orphanDep,
+		resumedJob,
+	)
+	p := testProberDyn(cs, probetest.OpDyn())
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass when no preemption events active, got %+v", res)
+	}
+
+	gotSZ, err := cs.AppsV1().Deployments("apps").Get(ctx, "scaled-zero", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get scaled-zero dep: %v", err)
+	}
+	if *gotSZ.Spec.Replicas != 0 {
+		t.Fatalf("scaled-to-zero Deployment must NOT be resurrected, got replicas=%d", *gotSZ.Spec.Replicas)
+	}
+	if gotSZ.Annotations[annoPreemptionOrigReplicas] != "" ||
+		gotSZ.Annotations[annoPreemptionTrimmedReplicas] != "" ||
+		gotSZ.Annotations[annoPreemptionSuspendedUntil] != "" {
+		t.Fatalf("expected bookkeeping annotations cleared on scaled-zero dep, got %+v", gotSZ.Annotations)
+	}
+
+	gotOrphan, err := cs.AppsV1().Deployments("apps").Get(ctx, "orphan-ttl", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get orphan-ttl dep: %v", err)
+	}
+	if gotOrphan.Annotations[annoPreemptionSuspendedUntil] != "" {
+		t.Fatalf("expected orphaned TTL annotation cleared, got %+v", gotOrphan.Annotations)
+	}
+
+	gotJob, err := cs.BatchV1().Jobs("apps").Get(ctx, "resumed-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get resumed-job: %v", err)
+	}
+	if gotJob.Annotations[annoPreemptionSuspendedUntil] != "" {
+		t.Fatalf("expected resumed-job bookkeeping annotation cleared even with Flux label, got %+v", gotJob.Annotations)
+	}
 }

@@ -6,15 +6,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func TestAPFQuarantineBreakerCleanNoOpWithoutPrometheus(t *testing.T) {
@@ -293,4 +297,92 @@ func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Type != corev1.EventTypeWarning {
 		t.Fatalf("expected Warning event, got %+v err=%v", evs.Items, err)
 	}
+}
+
+func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	t.Run("dry-run refunds fleet grant when PLC/FlowSchema creation is suppressed", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		base := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "apiserver_request_total") {
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"user": "system:serviceaccount:apps:burst"}, Value: 40},
+				}
+			}
+			return nil
+		})
+
+		cs := fake.NewSimpleClientset()
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		d.Cfg.HTTPContent.URL = srv.URL
+		d.HTTPClient = srv.Client()
+		chk := NewAPFQuarantineBreakerCheck(d)
+
+		dryCtx := heal.WithForceDryRun(context.Background())
+		probetest.FreezeNow(d, base)
+		_ = probetest.RunCheck(dryCtx, d, chk)
+		probetest.FreezeNow(d, base.Add(2*time.Minute))
+		_ = probetest.RunCheck(dryCtx, d, chk)
+
+		// Dry-run suppressed PLC creation; fleet budget grant of 1 MUST be refunded.
+		proceed, _ := d.HealAllowed(context.Background(), logr.Discard(), nil, "verify-refund", time.Minute, base.Add(2*time.Minute))
+		if !proceed {
+			t.Fatal("expected fleet budget grant refunded after dry-run suppression in apfQuarantineGate")
+		}
+	})
+
+	t.Run("extractQuarantineActor rejects invalid slash/non-RFC1123 names", func(t *testing.T) {
+		bad := []promq.Sample{
+			{Metric: map[string]string{"user": "a/b/c"}},
+			{Metric: map[string]string{"user": "system:serviceaccount:Bad_NS:ok-sa"}},
+			{Metric: map[string]string{"namespace": "apps", "service_account": "bad/sa"}},
+		}
+		for _, s := range bad {
+			if ns, sa, _, ok := extractQuarantineActor(s); ok {
+				t.Fatalf("expected invalid actor %+v rejected, got ns=%q sa=%q", s.Metric, ns, sa)
+			}
+		}
+		good := promq.Sample{Metric: map[string]string{"user": "apps/valid-sa.1"}}
+		if ns, sa, _, ok := extractQuarantineActor(good); !ok || ns != "apps" || sa != "valid-sa.1" {
+			t.Fatalf("expected valid actor accepted, got ok=%v ns=%q sa=%q", ok, ns, sa)
+		}
+	})
+
+	t.Run("listQuarantineFlowSchemas paginates across Continue tokens", func(t *testing.T) {
+		fs1 := desiredQuarantineFlowSchema("apps", "sa-one", time.Now())
+		fs2 := desiredQuarantineFlowSchema("apps", "sa-two", time.Now())
+		cs2 := fake.NewSimpleClientset()
+		calls := 0
+		cs2.PrependReactor("list", "flowschemas", func(action ktesting.Action) (bool, runtime.Object, error) {
+			calls++
+			if calls == 1 {
+				return true, &flowcontrolv1.FlowSchemaList{
+					ListMeta: metav1.ListMeta{Continue: "page-2"},
+					Items:    []flowcontrolv1.FlowSchema{*fs1},
+				}, nil
+			}
+			return true, &flowcontrolv1.FlowSchemaList{
+				Items: []flowcontrolv1.FlowSchema{*fs2},
+			}, nil
+		})
+		d := probetest.NewDeps(cs2, probetest.OpDyn())
+		chk := NewAPFQuarantineBreakerCheck(d).(*apfQuarantineBreakerCheck)
+		got, err := chk.listQuarantineFlowSchemas(context.Background())
+		if err != nil {
+			t.Fatalf("listQuarantineFlowSchemas error: %v", err)
+		}
+		if calls != 2 || len(got) != 2 {
+			t.Fatalf("expected 2 paginated calls and 2 FlowSchemas, got calls=%d len=%d", calls, len(got))
+		}
+	})
 }

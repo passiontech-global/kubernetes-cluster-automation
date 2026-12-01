@@ -241,8 +241,6 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 			continue
 		}
 
-		rep.Emit(mountedSecretDriftGauge, key, []string{w.ns, w.kind, w.name}, key)
-
 		mayPatch := reloads < mountedSecretMaxReloadsScan
 		reloaded, attempted := c.reloadWorkload(ctx, log, w, digest, now, mayPatch)
 		if attempted {
@@ -255,9 +253,12 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 					eventsEmitted++
 				}
 			}
-		} else if eventsEmitted < mountedSecretMaxEventsScan {
-			if c.emitWarningEvent(ctx, log, w, digest, now) {
-				eventsEmitted++
+		} else {
+			rep.Emit(mountedSecretDriftGauge, key, []string{w.ns, w.kind, w.name}, key)
+			if eventsEmitted < mountedSecretMaxEventsScan {
+				if c.emitWarningEvent(ctx, log, w, digest, now) {
+					eventsEmitted++
+				}
 			}
 		}
 	}

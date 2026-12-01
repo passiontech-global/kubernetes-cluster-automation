@@ -55,7 +55,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) {
+) bool {
 	var cephRep probefw.SweepReport
 	findings := make(map[string]cephDegradedFinding)
 	clusterRefs := make(map[string]corev1.ObjectReference)
@@ -189,6 +189,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	}
 
 	cephRep.Close(&c.emittedCeph, distCSICephClusterDegradedGauge.DeleteLabelValues)
+	return crScanFailed
 }
 
 func addCephFinding(findings map[string]cephDegradedFinding, ns, cluster, reason, detail string) {

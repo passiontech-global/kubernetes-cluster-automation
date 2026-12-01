@@ -285,7 +285,7 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 			if mask&gpuStragglerThrottleMask == 0 {
 				continue
 			}
-			nodeName := gpuResolveSampleNode(s, nodeByIP, podByIP)
+			nodeName := gpuResolveSampleNode(s, nodeByName, nodeByIP, podByIP)
 			if nodeName != "" {
 				throttledNodes[nodeName] |= mask & gpuStragglerThrottleMask
 			}
@@ -315,7 +315,7 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 				continue
 			}
-			nodeName := gpuResolveSampleNode(s, nodeByIP, podByIP)
+			nodeName := gpuResolveSampleNode(s, nodeByName, nodeByIP, podByIP)
 			if nodeName != "" {
 				addStraggler(nodeName, gpuStragglerReasonRowRemapFailure,
 					fmt.Sprintf("node %s DCGM row remap failure (count=%.0f)", nodeName, s.Value))
@@ -406,22 +406,27 @@ func gpuPodAllocatesGPU(p *corev1.Pod) bool {
 	return false
 }
 
-func gpuResolveSampleNode(s promq.Sample, nodeByIP map[string]string, podByIP map[string]*corev1.Pod) string {
+func gpuResolveSampleNode(s promq.Sample, nodeByName map[string]*corev1.Node, nodeByIP map[string]string, podByIP map[string]*corev1.Pod) string {
 	if n := s.Label("node", "kubernetes_node", "Hostname", "hostname"); n != "" {
-		return n
+		if nodeByName[n] != nil {
+			return n
+		}
+		return ""
 	}
 	if inst := s.Metric["instance"]; inst != "" {
 		host := inst
 		if h, _, err := net.SplitHostPort(inst); err == nil && h != "" {
 			host = h
 		}
-		if n := nodeByIP[host]; n != "" {
+		if nodeByName[host] != nil {
+			return host
+		}
+		if n := nodeByIP[host]; n != "" && nodeByName[n] != nil {
 			return n
 		}
-		if p := podByIP[host]; p != nil && p.Spec.NodeName != "" {
+		if p := podByIP[host]; p != nil && p.Spec.NodeName != "" && nodeByName[p.Spec.NodeName] != nil {
 			return p.Spec.NodeName
 		}
-		return host
 	}
 	return ""
 }
@@ -708,7 +713,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 		deleted := c.DeletePodHeal(ctx, log, CheckNameGPUFleetStragglerGuard, targetKey, pod, gpuStragglerZombieCooldown, now)
 		if !deleted {
 			heal.RefundTarget(CheckNameGPUFleetStragglerGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(ctx) {
 				return
 			}
 			continue

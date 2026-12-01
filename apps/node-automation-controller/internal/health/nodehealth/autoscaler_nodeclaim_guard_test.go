@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -367,4 +368,149 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	if keptManual.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" {
 		t.Fatalf("manual do-not-disrupt annotation must NEVER be auto-removed, got %+v", keptManual.GetAnnotations())
 	}
+}
+
+func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *testing.T) {
+	testutil.CleanupMetric(t, nodeClaimConsolidationThrashGauge, "apps", "foo")
+	testutil.CleanupMetric(t, nodeClaimConsolidationThrashGauge, "", "spot-pool")
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("deleted StatefulSet pod foo-db-0 not misattributed to Deployment foo; RS-shaped pod matched", func(t *testing.T) {
+		evSts := &corev1.Event{
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "foo-db-0"},
+		}
+		evDep := &corev1.Event{
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "foo-7b9c4d8f-abcde"},
+		}
+		depByKey := map[string]*appsv1.Deployment{
+			"apps/foo": {ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "foo"}},
+		}
+		if ns, kind, wl := resolveKarpenterThrashTarget(evSts, nil, nil, depByKey, nil, nil); wl != "" {
+			t.Fatalf("expected foo-db-0 NOT attributed to Deployment foo, got (%q,%q,%q)", ns, kind, wl)
+		}
+		if ns, kind, wl := resolveKarpenterThrashTarget(evDep, nil, nil, depByKey, nil, nil); ns != "apps" || kind != "Deployment" || wl != "foo" {
+			t.Fatalf("expected RS-shaped deleted pod matched to apps/Deployment/foo, got (%q,%q,%q)", ns, kind, wl)
+		}
+	})
+
+	t.Run("podErr and nodeErr carry held thrash series without dropping gauges", func(t *testing.T) {
+		np := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "karpenter.sh/v1",
+			"kind":       "NodePool",
+			"metadata":   map[string]any{"name": "spot-pool", "uid": "np-uid"},
+		}}
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "n1",
+				Labels: map[string]string{nodeClaimLabelNodePool: "spot-pool"},
+			},
+		}
+		var objs []runtime.Object
+		objs = append(objs, node)
+		for i := range 5 {
+			objs = append(objs, &corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Namespace: "kube-system", Name: fmt.Sprintf("ev-%d", i), CreationTimestamp: metav1.NewTime(base.Add(-2 * time.Minute))},
+				InvolvedObject: corev1.ObjectReference{Kind: "Node", Name: "n1"},
+				Reason:         "Consolidated",
+				LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+			})
+		}
+		kinds := testutil.DynListKinds()
+		kinds[nodeClaimGVRNodePool] = "NodePoolList"
+		dyn := testutil.NewFakeDyn(kinds, np)
+		cs := fake.NewSimpleClientset(objs...)
+		failPods, failNodes := false, false
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failPods {
+				return true, nil, fmt.Errorf("transient pod list error")
+			}
+			return false, nil, nil
+		})
+		cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failNodes {
+				return true, nil, fmt.Errorf("transient node list error")
+			}
+			return false, nil, nil
+		})
+
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+
+		// Sweep 1: sets spot-pool thrash gauge=1.
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res1.Pass {
+			t.Fatal("expected initial thrash failure")
+		}
+		// Sweep 2: podErr + nodeErr -> must carry thrash gauge without dropping.
+		failPods, failNodes = true, true
+		probetest.FreezeNow(p.Deps, base.Add(time.Minute))
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Pass {
+			t.Fatal("expected carried thrash failure on podErr/nodeErr")
+		}
+		if g := probetest.FindMetric(t, "node_automation_karpenter_consolidation_thrash",
+			map[string]string{"namespace": "", "workload": "spot-pool"}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected held thrash gauge carried across podErr/nodeErr, got %v", g)
+		}
+	})
+
+	t.Run("Flux-labeled Deployment and NodePool still clear expired anti-thrash annotations", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", "true")
+		np := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "karpenter.sh/v1",
+			"kind":       "NodePool",
+			"metadata": map[string]any{
+				"name":   "flux-pool",
+				"uid":    "np-flux-uid",
+				"labels": map[string]any{"kustomize.toolkit.fluxcd.io/name": "infra"},
+				"annotations": map[string]any{
+					nodeClaimAnnoDoNotDisrupt:    "true",
+					nodeClaimAnnoAntiThrashUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				},
+			},
+		}}
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "flux-web",
+				UID:       "dep-flux-uid",
+				Labels:    map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps"},
+				Annotations: map[string]string{
+					nodeClaimAnnoAntiThrashUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: ptr.To(int32(2)),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{nodeClaimAnnoDoNotDisrupt: "true"},
+					},
+				},
+			},
+		}
+		kinds := testutil.DynListKinds()
+		kinds[nodeClaimGVRNodePool] = "NodePoolList"
+		dyn := testutil.NewFakeDyn(kinds, np)
+		cs := fake.NewSimpleClientset(dep)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected Pass with no thrash events, got %+v", res)
+		}
+		gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-web", metav1.GetOptions{})
+		if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" ||
+			gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
+			t.Fatalf("expected Flux-labeled Deployment anti-thrash annotations cleared, got meta=%+v tmpl=%+v",
+				gotDep.Annotations, gotDep.Spec.Template.Annotations)
+		}
+		gotNP, _ := dyn.Resource(nodeClaimGVRNodePool).Get(ctx, "flux-pool", metav1.GetOptions{})
+		if gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" ||
+			gotNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" {
+			t.Fatalf("expected Flux-labeled NodePool anti-thrash annotations cleared, got %+v", gotNP.GetAnnotations())
+		}
+	})
 }

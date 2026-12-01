@@ -163,12 +163,13 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 		t.Fatalf("expected cached pass before 30m heavy scan, got %+v", resCached)
 	}
 
-	// Sweep 3 at T+31m -> detects drift and rolls Deployment, StatefulSet, DaemonSet.
+	// Sweep 3 at T+31m -> detects drift, rolls Deployment/StatefulSet/DaemonSet cleanly,
+	// clears drift gauge, and caches Pass: true for HeavyCadence.
 	t3 := base.Add(31 * time.Minute)
 	probetest.FreezeNow(d, t3)
 	res3 := probetest.RunCheck(context.Background(), d, chk)
-	if res3.Pass {
-		t.Fatal("expected failure on sweep 3 while drift observed and rolled")
+	if !res3.Pass || res3.Infra != nil {
+		t.Fatalf("expected Pass=true after clean secret reload rollout, got %+v", res3)
 	}
 
 	gotDep, _ := cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
@@ -195,8 +196,17 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 		}
 	}
 
-	if got := testutil.ToFloat64(mountedSecretDriftGauge.WithLabelValues("apps", "Deployment", "api")); got != 1 {
-		t.Fatalf("expected drift gauge=1 for Deployment/api, got %v", got)
+	if m := probetest.FindMetric(t, "node_automation_mounted_secret_drift", map[string]string{
+		"namespace": "apps", "kind": "Deployment", "workload": "api",
+	}); m != nil {
+		t.Fatalf("expected drift gauge absent after clean reload, got %v", m)
+	}
+
+	// Sweep 3b within 30m HeavyCadence (T+45m) -> must stay cached Pass: true!
+	probetest.FreezeNow(d, base.Add(45*time.Minute))
+	res3Cached := probetest.RunCheck(context.Background(), d, chk)
+	if !res3Cached.Pass {
+		t.Fatalf("expected cached Pass: true within 30m HeavyCadence after clean reload, got %+v", res3Cached)
 	}
 
 	evs, err := cs.EventsV1().Events("apps").List(context.Background(), metav1.ListOptions{})
@@ -285,12 +295,16 @@ func TestMountedSecretReloadGuardStoredHashDryRunAnd403(t *testing.T) {
 	if gotDep.Spec.Template.Annotations[kube.RestartedAtAnno] != "" {
 		t.Fatal("dry-run must not patch deployment")
 	}
+	if got := testutil.ToFloat64(mountedSecretDriftGauge.WithLabelValues("apps", "Deployment", "pre-stamped")); got != 1 {
+		t.Fatalf("expected drift gauge=1 when reload suppressed by dry-run, got %v", got)
+	}
 
-	// Next heavy scan without dry-run performs the rollout immediately because storedHash != current digest.
+	// Next heavy scan without dry-run performs the rollout immediately because storedHash != current digest,
+	// clears the drift gauge, and returns Pass: true.
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
 	resLive := probetest.RunCheck(context.Background(), d, chk)
-	if resLive.Pass || resLive.Infra != nil {
-		t.Fatalf("expected drift failure (rollout triggered) without Infra error, got %+v", resLive)
+	if !resLive.Pass || resLive.Infra != nil {
+		t.Fatalf("expected Pass=true after clean live reload rollout, got %+v", resLive)
 	}
 	gotDep, _ = cs.AppsV1().Deployments("apps").Get(context.Background(), "pre-stamped", metav1.GetOptions{})
 	if gotDep.Spec.Template.Annotations[kube.RestartedAtAnno] == "" {

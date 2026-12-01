@@ -182,33 +182,37 @@ func (c *k8sVersionSkewAPIGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	target := c.resolveTargetMinor(srvVer)
-	helmFindings, helmErr := c.scanHelmDue(ctx, log, now, target)
-	if helmErr != nil {
-		helmRep.CarryLedgerTo(&c.helmEmitted, "helm secret scan failed", &summaryRep, nil)
-		summaryRep.InfraErr(helmErr)
+	if srvErr != nil && !c.targetMinorOverride.valid {
+		helmRep.CarryLedgerTo(&c.helmEmitted, "apiserver version unavailable", &summaryRep, nil)
 	} else {
-		emittedEvents := 0
-		for _, f := range helmFindings {
-			k := f.namespace + "/" + f.release + "/" + f.gvk
-			helmRep.Flag(helmRemovedAPIGauge, k, []string{f.namespace, f.release, f.gvk})
-			summaryRep.Find(fmt.Sprintf("%s/%s uses removed API %s (target>=%d.%d, removed in %s)",
-				f.namespace, f.release, f.gvk, target.major, target.minor, f.removedIn))
-			if emittedEvents < k8sSkewMaxEventsSweep {
-				note := fmt.Sprintf("Helm release %s/%s manifest contains Kubernetes API %s removed in %s (target %d.%d)",
-					f.namespace, f.release, f.gvk, f.removedIn, target.major, target.minor)
-				if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "helm:"+k, k8sSkewEventCooldown, now, kube.WarningEvent{
-					Namespace: f.namespace,
-					Regarding: corev1.ObjectReference{
-						APIVersion: "v1",
-						Kind:       "Namespace",
-						Name:       f.namespace,
-					},
-					Reason:            helmRemovedAPIEventReason,
-					Note:              note,
-					ReportingInstance: cmp.Or(c.Name, CheckNameK8sVersionSkewAPIGuard),
-				}) {
-					emittedEvents++
+		target := c.resolveTargetMinor(srvVer)
+		helmFindings, helmErr := c.scanHelmDue(ctx, log, now, target)
+		if helmErr != nil {
+			helmRep.CarryLedgerTo(&c.helmEmitted, "helm secret scan failed", &summaryRep, nil)
+			summaryRep.InfraErr(helmErr)
+		} else {
+			emittedEvents := 0
+			for _, f := range helmFindings {
+				k := f.namespace + "/" + f.release + "/" + f.gvk
+				helmRep.Flag(helmRemovedAPIGauge, k, []string{f.namespace, f.release, f.gvk})
+				summaryRep.Find(fmt.Sprintf("%s/%s uses removed API %s (target>=%d.%d, removed in %s)",
+					f.namespace, f.release, f.gvk, target.major, target.minor, f.removedIn))
+				if emittedEvents < k8sSkewMaxEventsSweep {
+					note := fmt.Sprintf("Helm release %s/%s manifest contains Kubernetes API %s removed in %s (target %d.%d)",
+						f.namespace, f.release, f.gvk, f.removedIn, target.major, target.minor)
+					if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "helm:"+k, k8sSkewEventCooldown, now, kube.WarningEvent{
+						Namespace: f.namespace,
+						Regarding: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "Namespace",
+							Name:       f.namespace,
+						},
+						Reason:            helmRemovedAPIEventReason,
+						Note:              note,
+						ReportingInstance: cmp.Or(c.Name, CheckNameK8sVersionSkewAPIGuard),
+					}) {
+						emittedEvents++
+					}
 				}
 			}
 		}

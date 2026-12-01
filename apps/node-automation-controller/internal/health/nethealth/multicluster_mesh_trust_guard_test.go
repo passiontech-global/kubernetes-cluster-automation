@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"maps"
 	"math/big"
 	"strings"
@@ -29,10 +30,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -499,4 +502,97 @@ func TestMultiClusterMeshTrustGuardConcurrency(t *testing.T) {
 	}
 	// Verify unused GVR helper compiles cleanly.
 	_ = schema.GroupVersionResource{}
+}
+
+func TestMultiClusterMeshTrustGuardFirstSeenPreservedAndSelfHealContinue(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("Bundle and ClusterSPIFFEID firstSeen timers preserved on transient list errors", func(t *testing.T) {
+		bundleFail := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "trust.cert-manager.io/v1alpha1",
+				"kind":       "Bundle",
+				"metadata":   map[string]any{"name": "corp-ca", "uid": "uid-b1"},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Synced", "status": "False", "reason": "Err"}},
+				},
+			},
+		}
+		spiffeFail := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "spire.spiffe.io/v1alpha1",
+				"kind":       "ClusterSPIFFEID",
+				"metadata":   map[string]any{"name": "sp-1", "uid": "uid-sp1"},
+				"status":     map[string]any{"stats": map[string]any{"entryFailures": int64(1)}},
+			},
+		}
+		dyn := mcTrustNewDyn(bundleFail, spiffeFail)
+		failCRDs := false
+		dyn.PrependReactor("list", "bundles", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failCRDs {
+				return true, nil, fmt.Errorf("transient bundle error")
+			}
+			return false, nil, nil
+		})
+		dyn.PrependReactor("list", "clusterspiffeids", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failCRDs {
+				return true, nil, fmt.Errorf("transient spiffe error")
+			}
+			return false, nil, nil
+		})
+
+		cs := fake.NewSimpleClientset()
+		p := probetest.NewCheckProber(cs, dyn, NewMultiClusterMeshTrustGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		failCRDs = true
+		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		failCRDs = false
+		probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
+		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		if res.Pass {
+			t.Fatalf("expected preserved Bundle/ClusterSPIFFEID timers to fire at 11m, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_mesh_trust_bundle_unhealthy", map[string]string{
+			"kind": "Bundle", "name": "corp-ca", "reason": mcTrustReasonBundleNotSynced,
+		}); m == nil {
+			t.Fatal("expected Bundle gauge=1 after timer preserved across error")
+		}
+		if m := probetest.FindMetric(t, "node_automation_mesh_trust_bundle_unhealthy", map[string]string{
+			"kind": "ClusterSPIFFEID", "name": "sp-1", "reason": mcTrustReasonSPIFFEIDUnhealthy,
+		}); m == nil {
+			t.Fatal("expected ClusterSPIFFEID gauge=1 after timer preserved across error")
+		}
+	})
+
+	t.Run("self-heal=disabled on one clustermesh pod does not block bouncing next eligible pod", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "cilium_clustermesh") {
+				return []probetest.PromTestSample{{Labels: map[string]string{"target_cluster": "eu-west", "status": "disconnected"}, Value: 1}}
+			}
+			return nil
+		})
+		podOptOut := mcTrustPod("kube-system", "clustermesh-apiserver-optout", "worker-1", now.Add(-2*time.Hour), true)
+		podOptOut.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+		podEligible := mcTrustPod("kube-system", "clustermesh-apiserver-eligible", "worker-1", now.Add(-1*time.Hour), true)
+
+		cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), podOptOut, podEligible)
+		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+		probetest.FreezeNow(p.Deps, now)
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("self-heal=disabled pod must stay untouched: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected eligible clustermesh pod bounced when earlier pod had self-heal=disabled, got err=%v", err)
+		}
+	})
 }

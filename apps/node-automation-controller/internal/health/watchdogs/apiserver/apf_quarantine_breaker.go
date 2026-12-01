@@ -34,6 +34,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -306,12 +307,19 @@ func (c *apfQuarantineBreakerCheck) aggregateStats(lwSamples, respSamples, rejSa
 	return out
 }
 
+func isValidQuarantineSA(ns, sa string) bool {
+	return len(validation.IsDNS1123Label(ns)) == 0 && len(validation.IsDNS1123Subdomain(sa)) == 0
+}
+
 func extractQuarantineActor(s promq.Sample) (ns, sa, user string, ok bool) {
 	ns = strings.TrimSpace(s.Label("namespace"))
 	sa = strings.TrimSpace(s.Label("service_account"))
 	user = strings.TrimSpace(s.Label("user", "client"))
 	if ns != "" && sa != "" {
-		return ns, sa, user, true
+		if isValidQuarantineSA(ns, sa) {
+			return ns, sa, user, true
+		}
+		return "", "", user, false
 	}
 	raw := cmp.Or(user, sa)
 	if raw == "" {
@@ -320,7 +328,7 @@ func extractQuarantineActor(s promq.Sample) (ns, sa, user string, ok bool) {
 	if strings.HasPrefix(raw, "system:serviceaccount:") {
 		rest := strings.TrimPrefix(raw, "system:serviceaccount:")
 		parts := strings.SplitN(rest, ":", 2)
-		if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+		if len(parts) == 2 && isValidQuarantineSA(parts[0], parts[1]) {
 			return parts[0], parts[1], raw, true
 		}
 		return "", "", raw, false
@@ -328,7 +336,7 @@ func extractQuarantineActor(s promq.Sample) (ns, sa, user string, ok bool) {
 	if strings.HasPrefix(raw, "system:") {
 		return "", "", raw, false
 	}
-	if pns, psa, cutOK := strings.Cut(raw, "/"); cutOK && pns != "" && psa != "" {
+	if pns, psa, cutOK := strings.Cut(raw, "/"); cutOK && isValidQuarantineSA(pns, psa) {
 		return pns, psa, raw, true
 	}
 	return "", "", raw, false
@@ -477,7 +485,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 				_, uerr := c.CS.FlowcontrolV1().FlowSchemas().Update(pctx, updated, metav1.UpdateOptions{})
 				return uerr
 			})
-			gate.recordWriteResult(err)
+			gate.recordWriteResult(executed, err)
 			if err != nil {
 				c.logQuarantineWriteErr(log, "update flowschema", fsName, err)
 				continue
@@ -502,7 +510,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			_, cerr := c.CS.FlowcontrolV1().FlowSchemas().Create(cctx, desired, metav1.CreateOptions{})
 			return cerr
 		})
-		gate.recordWriteResult(err)
+		gate.recordWriteResult(executed, err)
 		if err != nil {
 			c.logQuarantineWriteErr(log, "create flowschema", fsName, err)
 			continue
@@ -519,15 +527,21 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 }
 
 func (c *apfQuarantineBreakerCheck) listQuarantineFlowSchemas(ctx context.Context) ([]flowcontrolv1.FlowSchema, error) {
-	list, err := c.CS.FlowcontrolV1().FlowSchemas().List(ctx, metav1.ListOptions{
+	items, err := kube.ListAll(ctx, metav1.ListOptions{
 		Limit: probefw.HealthListPageSize,
+	}, func(lctx context.Context, opts metav1.ListOptions) ([]flowcontrolv1.FlowSchema, string, error) {
+		page, lerr := c.CS.FlowcontrolV1().FlowSchemas().List(lctx, opts)
+		if lerr != nil {
+			return nil, "", lerr
+		}
+		return page.Items, page.Continue, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	var out []flowcontrolv1.FlowSchema
-	for i := range list.Items {
-		fs := list.Items[i]
+	for i := range items {
+		fs := items[i]
 		if strings.HasPrefix(fs.Name, apfQuarantineFSPrefix) ||
 			fs.Labels[apfQuarantineManagedLabel] == apfQuarantineManagedLabelVal {
 			out = append(out, fs)
@@ -617,7 +631,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 			_, e := plcs.Create(cctx, want, metav1.CreateOptions{})
 			return e
 		})
-		gate.recordWriteResult(cerr)
+		gate.recordWriteResult(executed, cerr)
 		if cerr != nil {
 			c.logQuarantineWriteErr(log, "create prioritylevelconfiguration", apfQuarantinePLCName, cerr)
 			return false
@@ -654,7 +668,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 		_, e := plcs.Update(pctx, updated, metav1.UpdateOptions{})
 		return e
 	})
-	gate.recordWriteResult(uerr)
+	gate.recordWriteResult(executed, uerr)
 	if uerr != nil {
 		c.logQuarantineWriteErr(log, "update prioritylevelconfiguration", apfQuarantinePLCName, uerr)
 		return false
@@ -781,8 +795,8 @@ func (g *apfQuarantineGate) acquire(ctx context.Context, log logr.Logger, target
 	return g.granted
 }
 
-func (g *apfQuarantineGate) recordWriteResult(err error) {
-	if err == nil || (!apierrors.IsForbidden(err) && !apierrors.IsAlreadyExists(err) &&
+func (g *apfQuarantineGate) recordWriteResult(executed bool, err error) {
+	if executed || (err != nil && !apierrors.IsForbidden(err) && !apierrors.IsAlreadyExists(err) &&
 		!apierrors.IsConflict(err) && !apierrors.IsNotFound(err)) {
 		g.spent = true
 	}

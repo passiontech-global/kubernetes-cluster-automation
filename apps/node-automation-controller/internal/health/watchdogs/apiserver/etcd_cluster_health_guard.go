@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -235,7 +236,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	liveLearners := map[string]bool{}
 	for _, s := range lrSamples {
-		if s.Value < 1 {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !(s.Value >= 1) {
 			continue
 		}
 		cluster, member := extractEtcdIdentity(s)

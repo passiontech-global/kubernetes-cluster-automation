@@ -278,7 +278,10 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		}
 	}
 	nodePoolByNode := map[string]string{}
-	if nodes, nErr := c.AllNodes(ctx); nErr == nil {
+	nodes, nErr := c.AllNodes(ctx)
+	if nErr != nil {
+		log.Info("WARN: nodes list failed during Karpenter consolidation check", "error", nErr)
+	} else {
 		for i := range nodes {
 			if np := nodes[i].Labels[nodeClaimLabelNodePool]; np != "" {
 				nodePoolByNode[nodes[i].Name] = np
@@ -292,27 +295,10 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		}
 	}
 
-	var depNamesByNS map[string][]string
-	if len(deps) > 0 {
-		depNamesByNS = make(map[string][]string)
-		for i := range deps {
-			depNamesByNS[deps[i].Namespace] = append(depNamesByNS[deps[i].Namespace], deps[i].Name)
-		}
-		for ns := range depNamesByNS {
-			// Longest prefix first so foo-bar beats foo.
-			slices.SortFunc(depNamesByNS[ns], func(a, b string) int {
-				if d := cmp.Compare(len(b), len(a)); d != 0 {
-					return d
-				}
-				return cmp.Compare(a, b)
-			})
-		}
-	}
-
 	counts := make(map[string]*karpenterThrashTarget)
 	for i := range recent {
 		ev := &recent[i]
-		ns, kind, workload := resolveKarpenterThrashTarget(ev, podByKey, rsOwners, depNamesByNS, nodePoolByNode, nodePoolByClaim)
+		ns, kind, workload := resolveKarpenterThrashTarget(ev, podByKey, rsOwners, depByKey, nodePoolByNode, nodePoolByClaim)
 		if workload == "" {
 			continue
 		}
@@ -371,6 +357,13 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 		})
 	}
 
+	if podErr != nil {
+		thrashRep.CarryLedgerTo(&c.emittedThrash, "pods list error", rep, nil)
+	}
+	if nErr != nil {
+		thrashRep.CarryLedgerTo(&c.emittedThrash, "nodes list error", rep, nil)
+	}
+
 	if !c.antiThrashEnabled {
 		return
 	}
@@ -382,7 +375,7 @@ func resolveKarpenterThrashTarget(
 	ev *corev1.Event,
 	podByKey map[string]*corev1.Pod,
 	rsOwners map[string]metav1.OwnerReference,
-	depNamesByNS map[string][]string,
+	depByKey map[string]*appsv1.Deployment,
 	nodePoolByNode map[string]string,
 	nodePoolByClaim map[string]string,
 ) (ns, kind, workload string) {
@@ -420,14 +413,33 @@ func resolveKarpenterThrashTarget(
 			}
 			return "", "", ""
 		}
-		// Evicted/consolidated pod may already be deleted from AllPods; match Deployment prefix.
-		for _, depName := range depNamesByNS[evNS] {
-			if strings.HasPrefix(ref.Name, depName+"-") {
-				return evNS, "Deployment", depName
+		// Evicted/consolidated pod may already be deleted from AllPods; match RS/pod hash shape.
+		if rsName := kube.DeploymentFromReplicaSetName(ref.Name); rsName != "" {
+			if owner, ok := rsOwners[evNS+"/"+rsName]; ok && owner.Kind == "Deployment" && owner.Name != "" {
+				return evNS, "Deployment", owner.Name
+			}
+			if depName := kube.DeploymentFromReplicaSetName(rsName); depName != "" && depByKey[evNS+"/"+depName] != nil {
+				podHash := strings.TrimPrefix(ref.Name, rsName+"-")
+				rsHash := strings.TrimPrefix(rsName, depName+"-")
+				if len(rsHash) >= 5 && len(podHash) >= 3 && !karpenterIsAllDigits(podHash) {
+					return evNS, "Deployment", depName
+				}
 			}
 		}
 	}
 	return "", "", ""
+}
+
+func karpenterIsAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func thrashRegardingRef(
@@ -713,8 +725,6 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 			Action:        "clear-karpenter-antithrash-deployment",
 			Now:           now,
 			BudgetGranted: true,
-			FluxKind:      "deployment",
-			FluxKey:       "deployment/" + dep.Namespace + "/" + dep.Name,
 			TargetModule:  CheckNameAutoscalerNodeClaimGuard,
 			TargetKey:     targetKey,
 		}, func(pctx context.Context) error {
@@ -733,7 +743,6 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		}
 		if executed {
 			kube.RecordAnnoPatch(ctx, dep, patch)
-			kube.RecordTemplateAnnos(ctx, dep, map[string]string{nodeClaimAnnoDoNotDisrupt: ""})
 			dirtyDeps = true
 			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
 			log.Info("ACTION: removed karpenter.sh/do-not-disrupt after 30m calm", "deployment", dep.Namespace+"/"+dep.Name)
@@ -794,8 +803,6 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 			Action:        "clear-karpenter-antithrash-nodepool",
 			Now:           now,
 			BudgetGranted: true,
-			FluxKind:      "nodepool",
-			FluxKey:       "nodepool/" + np.GetName(),
 			TargetModule:  CheckNameAutoscalerNodeClaimGuard,
 			TargetKey:     targetKey,
 		}, func(pctx context.Context) error {

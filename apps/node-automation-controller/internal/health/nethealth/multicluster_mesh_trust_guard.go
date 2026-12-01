@@ -207,7 +207,9 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		ctx, log, now, hasClusterMesh, promConfigured,
 		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, &eventsEmitted,
 	)
-	c.remoteFirstSeen.Prune(func(k string) bool { return liveRemoteFS[k] })
+	if remoteErr == nil {
+		c.remoteFirstSeen.Prune(func(k string) bool { return liveRemoteFS[k] })
+	}
 
 	if c.healEnabled && remoteSyncDegraded && c.remoteSyncStreaks.Count("remote") >= mcTrustSustainedHealHits && len(meshPods) > 0 {
 		c.maybeBounceClusterMeshPod(ctx, log, now, meshPods)
@@ -218,14 +220,22 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	}
 
 	// Observe-only: trust-manager Bundles & SPIRE ClusterSPIFFEID + PromQL.
-	c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
-	spireCRDPresent := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
+	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
+	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
 	c.evaluateSPIREProm(
 		ctx, log, now, spirePodsExist || spireCRDPresent, promConfigured,
 		spireAttestSample, spireAttestErr, spireUpSample, spireUpErr,
 		&trustRep, &summaryRep, &eventsEmitted,
 	)
-	c.trustFirstSeen.Prune(func(k string) bool { return liveTrustFS[k] })
+	c.trustFirstSeen.Prune(func(k string) bool {
+		if bundleScanFailed && strings.HasPrefix(k, "Bundle/") {
+			return true
+		}
+		if spiffeScanFailed && strings.HasPrefix(k, "ClusterSPIFFEID/") {
+			return true
+		}
+		return liveTrustFS[k]
+	})
 
 	meshRep.Close(&c.meshEmitted, mcTrustClusterMeshDegradedGauge.DeleteLabelValues)
 	trustRep.Close(&c.trustEmitted, mcTrustBundleUnhealthyGauge.DeleteLabelValues)
@@ -566,7 +576,7 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 		deleted := c.DeletePodHeal(ctx, log, CheckNameMultiClusterMeshTrustGuard, targetKey, pod, mcTrustHealCooldown, now)
 		if !deleted {
 			heal.RefundTarget(CheckNameMultiClusterMeshTrustGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(ctx) {
 				return
 			}
 			continue
@@ -598,26 +608,26 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 	eventsEmitted *int,
-) {
+) bool {
 	if c.Dyn == nil {
-		return
+		return false
 	}
 	bundles, err := c.safeAllUnstructured(ctx, mcTrustGVRTrustBundle)
 	switch {
 	case kube.IsCRDAbsent(err):
-		return
+		return false
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: trust-manager Bundle list skipped (403)", "error", err)
 		trustRep.CarryLedgerTo(&c.trustEmitted, "bundle list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "Bundle"
 		})
-		return
+		return true
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list trust bundles: %w", err))
 		trustRep.CarryLedgerTo(&c.trustEmitted, "bundle list error", summaryRep, func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "Bundle"
 		})
-		return
+		return true
 	}
 
 	slices.SortFunc(bundles, func(a, b unstructured.Unstructured) int {
@@ -661,6 +671,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 			}
 		}
 	}
+	return false
 }
 
 func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
@@ -671,26 +682,26 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 	eventsEmitted *int,
-) bool {
+) (crdPresent, scanFailed bool) {
 	if c.Dyn == nil {
-		return false
+		return false, false
 	}
 	ids, err := c.safeAllUnstructured(ctx, mcTrustGVRClusterSPIFFEID)
 	switch {
 	case kube.IsCRDAbsent(err):
-		return false
+		return false, false
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("WARN: ClusterSPIFFEID list skipped (403)", "error", err)
 		trustRep.CarryLedgerTo(&c.trustEmitted, "clusterspiffeid list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "ClusterSPIFFEID"
 		})
-		return true
+		return true, true
 	case err != nil:
 		summaryRep.InfraErr(fmt.Errorf("list clusterspiffeids: %w", err))
 		trustRep.CarryLedgerTo(&c.trustEmitted, "clusterspiffeid list error", summaryRep, func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "ClusterSPIFFEID"
 		})
-		return true
+		return true, true
 	}
 
 	slices.SortFunc(ids, func(a, b unstructured.Unstructured) int {
@@ -733,7 +744,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 			}
 		}
 	}
-	return true
+	return true, false
 }
 
 func mcTrustClusterSPIFFEIDUnhealthy(sp *unstructured.Unstructured) (bool, time.Time, string) {

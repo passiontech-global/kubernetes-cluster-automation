@@ -2,6 +2,7 @@ package apiserver
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +163,35 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 		"cluster": "main", "member": "etcd-1", "reason": etcdReasonDBQuotaCrit,
 	}); m != nil {
 		t.Fatal("expected gauge pruned on recovery")
+	}
+}
+
+func TestEtcdClusterHealthGuardIgnoresNaNInfLearner(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "etcd_server_is_learner") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-nan"}, Value: math.NaN()},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-inf"}, Value: math.Inf(1)},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	probetest.FreezeNow(d, base)
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	probetest.FreezeNow(d, base.Add(20*time.Minute))
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if !res.Pass {
+		t.Fatalf("NaN/Inf learner samples must be ignored, got %+v", res)
 	}
 }

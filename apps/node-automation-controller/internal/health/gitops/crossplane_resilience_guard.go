@@ -67,7 +67,7 @@ const (
 	crossplanePauseCooldown       = 30 * time.Minute
 	crossplaneEventCooldown       = 30 * time.Minute
 	crossplaneMassDeleteThreshold = 5
-	crossplaneMaxManagedGVRs      = 100
+	crossplaneMaxManagedGVRs      = 500
 	crossplaneMaxPausePerSweep    = 50
 	crossplaneMaxEvents           = 20
 
@@ -116,6 +116,12 @@ type crossplaneManagedGVR struct {
 	Namespaced bool
 }
 
+type crossplaneCascadeFinding struct {
+	provider      string
+	kind          string
+	deletingCount int
+}
+
 type crossplaneResilienceGuardCheck struct {
 	*probefw.Deps
 
@@ -124,6 +130,10 @@ type crossplaneResilienceGuardCheck struct {
 	// managedGVRsFn is an optional test seam overriding CRD-based discovery of
 	// Managed CR GVRs.
 	managedGVRsFn func(ctx context.Context) ([]crossplaneManagedGVR, error)
+
+	managedCadence   probefw.HeavyCadence
+	lastCascades     []crossplaneCascadeFinding
+	lastMRAuthStorms map[string]string
 
 	firstSeen      state.FirstSeenLedger
 	massDeleteEmit state.GaugeLedger[string]
@@ -137,8 +147,9 @@ type crossplaneResilienceGuardCheck struct {
 // at construction.
 func NewCrossplaneResilienceGuardCheck(d *probefw.Deps) probefw.Check {
 	return &crossplaneResilienceGuardCheck{
-		Deps:         d,
-		pauseEnabled: envx.Gate(crossplanePauseEnv, true),
+		Deps:           d,
+		pauseEnabled:   envx.Gate(crossplanePauseEnv, true),
+		managedCadence: probefw.HeavyCadence{Interval: probefw.HeavyScanInterval},
 	}
 }
 
@@ -157,6 +168,9 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	switch {
 	case kube.IsCRDAbsent(err):
 		c.firstSeen.Prune(func(string) bool { return false })
+		c.managedCadence.Reset()
+		c.lastCascades = nil
+		c.lastMRAuthStorms = nil
 		massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 		provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 		return probefw.Result{Pass: true}
@@ -212,7 +226,8 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	// Scan ProviderRevisions for active unhealthy revisions.
 	revToProvider := map[string]string{}
 	revs, revErr := c.safeAllUnstructured(ctx, crossplaneGVRProviderRevision)
-	if revErr != nil && !kube.IsCRDAbsent(revErr) && !apierrors.IsForbidden(revErr) {
+	revScanFailed := revErr != nil && !kube.IsCRDAbsent(revErr)
+	if revScanFailed && !apierrors.IsForbidden(revErr) {
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providerrevisions: %w", revErr))
 	} else if revErr == nil {
 		slices.SortFunc(revs, func(a, b unstructured.Unstructured) int {
@@ -255,10 +270,26 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	}
 
 	// Discover and scan Managed CRs for mass-delete cascades and auth-storm conditions.
-	c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
+	mrAllFailed, failedMRAuthProviders := c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
 		liveFirstSeen, &massRep, &provRep, &summaryRep, &eventsEmitted)
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	c.firstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		if revScanFailed && strings.HasPrefix(k, "providerrev/") {
+			return true
+		}
+		if strings.HasPrefix(k, "mr-auth/") {
+			if mrAllFailed {
+				return true
+			}
+			if failedMRAuthProviders[strings.TrimPrefix(k, "mr-auth/")] {
+				return true
+			}
+		}
+		return false
+	})
 
 	// Default-ON safe heal: bounce at most 1 wedged controller-owned provider pod.
 	c.reconcileProviderPods(ctx, log, now, providerNames, degradedProviders, revToProvider)
@@ -377,7 +408,7 @@ func crossplaneRevisionOwnerProvider(rev *unstructured.Unstructured, providerNam
 	return ""
 }
 
-func (c *crossplaneResilienceGuardCheck) discoverManagedGVRs(ctx context.Context, providerNames []string) ([]crossplaneManagedGVR, error) {
+func (c *crossplaneResilienceGuardCheck) discoverManagedGVRs(ctx context.Context, log logr.Logger, providerNames []string) ([]crossplaneManagedGVR, error) {
 	if c.managedGVRsFn != nil {
 		return c.managedGVRsFn(ctx)
 	}
@@ -414,6 +445,8 @@ func (c *crossplaneResilienceGuardCheck) discoverManagedGVRs(ctx context.Context
 		return cmp.Compare(a.GVR.Resource, b.GVR.Resource)
 	})
 	if len(out) > crossplaneMaxManagedGVRs {
+		log.Info("WARN: crossplane managed CRD list truncated at cap",
+			"total", len(out), "cap", crossplaneMaxManagedGVRs)
 		out = out[:crossplaneMaxManagedGVRs]
 	}
 	return out, nil
@@ -439,12 +472,12 @@ func crossplaneCRDToManagedGVR(crd *unstructured.Unstructured, providerNames []s
 			}
 		}
 	}
-
-	version, hasDeletionPolicy := crossplaneServedManagedVersion(crd)
-	if version == "" {
+	if !hasProviderLabel && !hasManagedCategory {
 		return crossplaneManagedGVR{}, false
 	}
-	if !hasProviderLabel && !hasDeletionPolicy && !hasManagedCategory {
+
+	version := crossplaneServedManagedVersion(crd)
+	if version == "" {
 		return crossplaneManagedGVR{}, false
 	}
 	if provider == "" {
@@ -463,13 +496,12 @@ func crossplaneCRDToManagedGVR(crd *unstructured.Unstructured, providerNames []s
 	}, true
 }
 
-func crossplaneServedManagedVersion(crd *unstructured.Unstructured) (version string, hasDeletionPolicy bool) {
+func crossplaneServedManagedVersion(crd *unstructured.Unstructured) string {
 	rawVersions, ok := kube.NestedSlice(crd.Object, "spec", "versions")
 	if !ok {
-		return "", false
+		return ""
 	}
 	fallbackVer := ""
-	fallbackDelPol := false
 	for _, rv := range rawVersions {
 		vm, ok := rv.(map[string]any)
 		if !ok {
@@ -484,18 +516,14 @@ func crossplaneServedManagedVersion(crd *unstructured.Unstructured) (version str
 			continue
 		}
 		storage, _ := kube.NestedBool(vm, "storage")
-		_, hasDel := kube.NestedMap(vm, "schema", "openAPIV3Schema", "properties", "spec", "properties", "deletionPolicy")
 		if storage {
-			return name, hasDel
+			return name
 		}
 		if fallbackVer == "" {
 			fallbackVer = name
-			fallbackDelPol = hasDel
-		} else if !fallbackDelPol && hasDel {
-			fallbackDelPol = true
 		}
 	}
-	return fallbackVer, fallbackDelPol
+	return fallbackVer
 }
 
 func crossplaneGuessProviderFromGroup(group string, providerNames []string) string {
@@ -507,6 +535,13 @@ func crossplaneGuessProviderFromGroup(group string, providerNames []string) stri
 		}
 	}
 	return group
+}
+
+func crossplaneManagedCRListOpts() metav1.ListOptions {
+	return metav1.ListOptions{
+		Limit:           probefw.HealthListPageSize,
+		ResourceVersion: "0",
+	}
 }
 
 type crossplaneCascadeGroup struct {
@@ -530,16 +565,23 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	provRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 	eventsEmitted *int,
-) {
-	gvrs, err := c.discoverManagedGVRs(ctx, providerNames)
+) (allFailed bool, failedProviders map[string]bool) {
+	if due, _ := c.managedCadence.Due(now); !due {
+		c.emitCachedManagedFindings(degradedProviders, massRep, provRep, summaryRep)
+		return true, nil
+	}
+
+	gvrs, err := c.discoverManagedGVRs(ctx, log, providerNames)
 	if err != nil {
 		summaryRep.InfraErr(fmt.Errorf("discover crossplane managed CRDs: %w", err))
 		massRep.CarryLedgerTo(&c.massDeleteEmit, "managed CRD discovery error", summaryRep, nil)
-		return
+		return true, nil
 	}
 
 	var cascades []*crossplaneCascadeGroup
 	authStormProviders := map[string]string{}
+	failedProviders = map[string]bool{}
+	anyListInfraErr := false
 
 	for _, mg := range gvrs {
 		grp := &crossplaneCascadeGroup{
@@ -547,9 +589,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 			kind:     mg.Kind,
 			gvr:      mg.GVR,
 		}
-		listErr := c.safeListEach(ctx, mg.GVR, metav1.ListOptions{
-			Limit: probefw.HealthListPageSize,
-		}, func(page []unstructured.Unstructured) error {
+		listErr := c.safeListEach(ctx, mg.GVR, crossplaneManagedCRListOpts(), func(page []unstructured.Unstructured) error {
 			for i := range page {
 				// Copy element so pointer remains valid across pages.
 				item := page[i]
@@ -575,9 +615,14 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 			return nil
 		})
 		if listErr != nil {
-			if kube.IsCRDAbsent(listErr) || apierrors.IsForbidden(listErr) {
+			if kube.IsCRDAbsent(listErr) {
 				continue
 			}
+			failedProviders[grp.provider] = true
+			if apierrors.IsForbidden(listErr) {
+				continue
+			}
+			anyListInfraErr = true
 			summaryRep.InfraErr(fmt.Errorf("list %s: %w", mg.GVR.Resource, listErr))
 			massRep.CarryLedgerTo(&c.massDeleteEmit, mg.Kind+" list error", summaryRep, func(_ string, lv []string) bool {
 				return len(lv) >= 2 && lv[0] == grp.provider && lv[1] == grp.kind
@@ -619,7 +664,13 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 		}
 		return cmp.Compare(a.kind, b.kind)
 	})
+	cachedCascades := make([]crossplaneCascadeFinding, 0, len(cascades))
 	for _, grp := range cascades {
+		cachedCascades = append(cachedCascades, crossplaneCascadeFinding{
+			provider:      grp.provider,
+			kind:          grp.kind,
+			deletingCount: grp.deletingCount,
+		})
 		tupleKey := grp.provider + "/" + grp.kind
 		massRep.Flag(crossplaneMassDeleteGauge, tupleKey, []string{grp.provider, grp.kind})
 		summaryRep.Find(fmt.Sprintf("%s/%s mass-delete (%d deleting)", grp.provider, grp.kind, grp.deletingCount))
@@ -639,6 +690,42 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 		if c.pauseEnabled && len(grp.unpausedCRs) > 0 {
 			c.pauseManagedCRs(ctx, log, now, grp)
 		}
+	}
+
+	if !anyListInfraErr {
+		c.lastCascades = cachedCascades
+		c.lastMRAuthStorms = authStormProviders
+		c.managedCadence.Record(now, probefw.Result{Pass: len(cachedCascades) == 0 && len(authStormProviders) == 0})
+	}
+	return false, failedProviders
+}
+
+func (c *crossplaneResilienceGuardCheck) emitCachedManagedFindings(
+	degradedProviders map[string]string,
+	massRep *probefw.SweepReport,
+	provRep *probefw.SweepReport,
+	summaryRep *probefw.SweepReport,
+) {
+	if len(c.lastMRAuthStorms) > 0 {
+		authProvNames := make([]string, 0, len(c.lastMRAuthStorms))
+		for p := range c.lastMRAuthStorms {
+			authProvNames = append(authProvNames, p)
+		}
+		slices.Sort(authProvNames)
+		for _, prov := range authProvNames {
+			if degradedProviders[prov] == crossplaneReasonAuthStorm {
+				continue
+			}
+			crossplaneRecordProviderDegraded(degradedProviders, prov, crossplaneReasonAuthStorm)
+			detail := c.lastMRAuthStorms[prov]
+			provRep.Flag(crossplaneProviderDegradedGauge, prov+"/"+crossplaneReasonAuthStorm, []string{prov, crossplaneReasonAuthStorm})
+			summaryRep.Find(fmt.Sprintf("Provider/%s %s (%s)", prov, crossplaneReasonAuthStorm, detail))
+		}
+	}
+	for _, cf := range c.lastCascades {
+		tupleKey := cf.provider + "/" + cf.kind
+		massRep.Flag(crossplaneMassDeleteGauge, tupleKey, []string{cf.provider, cf.kind})
+		summaryRep.Find(fmt.Sprintf("%s/%s mass-delete (%d deleting)", cf.provider, cf.kind, cf.deletingCount))
 	}
 }
 
@@ -679,9 +766,8 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	}
 
 	limit := min(len(grp.unpausedCRs), crossplaneMaxPausePerSweep)
-	budgetHeld := true
 	paused := 0
-	attempted := false
+	grantConsumed := false
 
 	for _, cr := range grp.unpausedCRs[:limit] {
 		ns, name := cr.GetNamespace(), cr.GetName()
@@ -690,7 +776,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 			Obj:           cr,
 			Action:        "crossplane-pause-managed-cr",
 			Now:           now,
-			BudgetGranted: budgetHeld,
+			BudgetGranted: false,
 		}, func(pctx context.Context) error {
 			if ns != "" {
 				_, err := c.Dyn.Resource(grp.gvr).Namespace(ns).Patch(
@@ -702,33 +788,30 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 			return err
 		})
 		if perr != nil {
-			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
-				// PatchObject already refunded budgetHeld when it was true.
-				budgetHeld = false
+			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) || apierrors.IsAlreadyExists(perr) {
 				if apierrors.IsForbidden(perr) {
 					log.V(1).Info("WARN: crossplane auto-pause forbidden (403)", "kind", grp.kind, "name", name)
 					break
 				}
 				continue
 			}
-			attempted = true
-			budgetHeld = false
+			grantConsumed = true
 			metrics.IncError(c.Name)
 			log.Error(perr, "crossplane Managed CR auto-pause failed", "kind", grp.kind, "namespace", ns, "name", name)
 			continue
 		}
 		if !executed {
-			// Suppressed by dry-run or self-heal annotation; PatchObject refunded budgetHeld.
-			budgetHeld = false
-			break
+			if heal.IsDryRunContext(ctx) {
+				break
+			}
+			continue
 		}
-		attempted = true
-		budgetHeld = false
+		grantConsumed = true
 		paused++
 		kube.RecordAnnoPatch(ctx, cr, patch)
 	}
 
-	if budgetHeld && !attempted {
+	if !grantConsumed {
 		heal.RefundGrant(now)
 	}
 	if paused > 0 {
@@ -826,7 +909,7 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 		deleted := c.DeletePodHeal(ctx, log, CheckNameCrossplaneResilienceGuard, targetKey, pod, crossplaneHealCooldown, now)
 		if !deleted {
 			heal.RefundTarget(CheckNameCrossplaneResilienceGuard, targetKey, now)
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(ctx) {
 				return
 			}
 			continue

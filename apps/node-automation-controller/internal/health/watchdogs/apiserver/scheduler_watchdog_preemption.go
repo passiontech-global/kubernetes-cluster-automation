@@ -38,10 +38,11 @@ const (
 	schedulerPreemptionHealCooldown  = 30 * time.Minute
 	schedulerPreemptionBreakerTTL    = 30 * time.Minute
 
-	annoPreemptionSuspendedUntil = "passiontech.dev/preemption-suspended-until"
-	annoPreemptionOrigReplicas   = "passiontech.dev/preemption-orig-replicas"
-	labelPlatformTier            = "platform.passiontech.dev/tier"
-	platformTierSystem           = "system"
+	annoPreemptionSuspendedUntil  = "passiontech.dev/preemption-suspended-until"
+	annoPreemptionOrigReplicas    = "passiontech.dev/preemption-orig-replicas"
+	annoPreemptionTrimmedReplicas = "passiontech.dev/preemption-trimmed-replicas"
+	labelPlatformTier             = "platform.passiontech.dev/tier"
+	platformTierSystem            = "system"
 )
 
 var (
@@ -598,8 +599,9 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	until := now.Add(schedulerPreemptionBreakerTTL).UTC().Format(time.RFC3339)
 	patch, err := kube.MergePatchAnnosWithFields(
 		map[string]any{
-			annoPreemptionOrigReplicas:   strconv.Itoa(int(origReplicas)),
-			annoPreemptionSuspendedUntil: until,
+			annoPreemptionOrigReplicas:    strconv.Itoa(int(origReplicas)),
+			annoPreemptionTrimmedReplicas: strconv.Itoa(int(floorReplicas)),
+			annoPreemptionSuspendedUntil:  until,
 		},
 		map[string]any{"spec": map[string]any{"replicas": floorReplicas}},
 	)
@@ -679,12 +681,10 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:       p.CS,
-				Obj:      job,
-				Action:   "clear-preemption-job-anno",
-				Now:      now,
-				FluxKind: "job",
-				FluxKey:  "job/" + job.Namespace + "/" + job.Name,
+				CS:     p.CS,
+				Obj:    job,
+				Action: "clear-preemption-job-anno",
+				Now:    now,
 			}, func(pctx context.Context) error {
 				_, err := p.CS.BatchV1().Jobs(job.Namespace).Patch(
 					pctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -779,31 +779,35 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		}
 		origStr := kube.EffectiveAnno(ctx, dep, annoPreemptionOrigReplicas)
 		untilStr := kube.EffectiveAnno(ctx, dep, annoPreemptionSuspendedUntil)
-		if origStr == "" && untilStr == "" {
+		trimmedStr := kube.EffectiveAnno(ctx, dep, annoPreemptionTrimmedReplicas)
+		if origStr == "" && untilStr == "" && trimmedStr == "" {
 			continue
 		}
 		key := dep.Namespace + "/Deployment/" + dep.Name
 		targetKey := "Deployment/" + dep.Namespace + "/" + dep.Name
 
 		origReplicas, origOK := parsePositiveInt32(origStr)
+		trimmedReplicas, trimmedOK := parsePositiveInt32(trimmedStr)
 		currentReplicas := ptr.Deref(dep.Spec.Replicas, 1)
 
-		// Manual restore: replicas already back to >= origReplicas -> clear annotations.
-		if origOK && currentReplicas >= origReplicas {
+		// Clear bookkeeping annotations without modifying spec.replicas when:
+		//  - orphaned TTL annotation (!origOK),
+		//  - manual restore (currentReplicas >= origReplicas), or
+		//  - external/HPA scale change diverged from trimmedReplicas (or scaled to 0).
+		if !origOK || currentReplicas >= origReplicas || (trimmedOK && currentReplicas != trimmedReplicas) || currentReplicas == 0 {
 			patch, err := kube.MergePatchAnnos(map[string]any{
-				annoPreemptionOrigReplicas:   nil,
-				annoPreemptionSuspendedUntil: nil,
+				annoPreemptionOrigReplicas:    nil,
+				annoPreemptionTrimmedReplicas: nil,
+				annoPreemptionSuspendedUntil:  nil,
 			})
 			if err != nil {
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-				CS:       p.CS,
-				Obj:      dep,
-				Action:   "clear-preemption-deploy-anno",
-				Now:      now,
-				FluxKind: "deployment",
-				FluxKey:  "deployment/" + dep.Namespace + "/" + dep.Name,
+				CS:     p.CS,
+				Obj:    dep,
+				Action: "clear-preemption-deploy-anno",
+				Now:    now,
 			}, func(pctx context.Context) error {
 				_, err := p.CS.AppsV1().Deployments(dep.Namespace).Patch(
 					pctx, dep.Name, types.MergePatchType, patch, metav1.PatchOptions{},
@@ -820,7 +824,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			continue
 		}
 
-		if activeKeys[key] || !origOK {
+		if activeKeys[key] {
 			continue
 		}
 		until, ok := kube.ParseAnnoTime(untilStr)
@@ -851,8 +855,9 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 
 		patch, err := kube.MergePatchAnnosWithFields(
 			map[string]any{
-				annoPreemptionOrigReplicas:   nil,
-				annoPreemptionSuspendedUntil: nil,
+				annoPreemptionOrigReplicas:    nil,
+				annoPreemptionTrimmedReplicas: nil,
+				annoPreemptionSuspendedUntil:  nil,
 			},
 			map[string]any{"spec": map[string]any{"replicas": origReplicas}},
 		)

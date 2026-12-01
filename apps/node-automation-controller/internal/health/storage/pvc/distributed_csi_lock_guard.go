@@ -166,11 +166,17 @@ func (c *distCSILockGuardCheck) Run(ctx context.Context) probefw.Result {
 	} else {
 		bounceCandidates = c.scanCephRBDLocks(ctx, log, now, pods, events, nodeByName, vas, pvcs, &rep, liveFirstSeen)
 	}
-	c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
-	c.scanCephClusterHealth(ctx, log, now, &rep, liveFirstSeen)
+	lhScanFailed := c.scanLonghornVolumes(ctx, log, now, nodeByName, &rep, liveFirstSeen)
+	cephScanFailed := c.scanCephClusterHealth(ctx, log, now, &rep, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if evErr != nil && !apierrors.IsForbidden(evErr) && strings.HasPrefix(k, "rbd/") {
+			return true
+		}
+		if lhScanFailed && strings.HasPrefix(k, "lh-attach/") {
+			return true
+		}
+		if cephScanFailed && strings.HasPrefix(k, "ceph-warn/") {
 			return true
 		}
 		return liveFirstSeen[k]
@@ -388,20 +394,23 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 	nodeByName map[string]*corev1.Node,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) {
+) bool {
 	if c.Dyn == nil {
-		return
+		return false
 	}
 	vols, err := c.safeAllUnstructured(ctx, kube.GVRLonghornVolume)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return
+		if kube.IsCRDAbsent(err) {
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			return true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "longhorn volume list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "Volume"
 		})
 		rep.InfraErr(fmt.Errorf("list longhorn volumes: %w", err))
-		return
+		return true
 	}
 
 	for i := range vols {
@@ -464,6 +473,7 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 			})
 		}
 	}
+	return false
 }
 
 func (c *distCSILockGuardCheck) healCSIRBDPlugins(

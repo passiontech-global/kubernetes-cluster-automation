@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +190,52 @@ func TestK8sVersionSkewAPIGuardHelmScanHeavyCadenceAndZipBomb(t *testing.T) {
 		"namespace": "apps", "release": "my-chart", "gvk": "flowcontrol.apiserver.k8s.io/v1beta3/FlowSchema",
 	}); m != nil {
 		t.Fatal("expected helm removed API gauge pruned after upgrade")
+	}
+}
+
+func TestK8sVersionSkewAPIGuardServerVersionErrSkipsHelmScan(t *testing.T) {
+	helmRemovedAPIGauge.Reset()
+	k8sVersionSkewGauge.Reset()
+	t.Cleanup(func() {
+		helmRemovedAPIGauge.Reset()
+		k8sVersionSkewGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// Chart uses FlowSchema v1beta3 (removed in 1.32, valid on 1.31 when target=1.32? No, wait:
+	// use policy/v1beta1/PodDisruptionBudget vs networking.k8s.io/v1alpha1/IPAddress:
+	// IPAddress v1alpha1 is removed in 1.35, NOT in 1.32! So on a 1.31 cluster (target 1.32) it's clean!)
+	sec := makeHelmReleaseSecret("apps", "my-chart", 1, "deployed",
+		"apiVersion: networking.k8s.io/v1alpha1\nkind: IPAddress\n")
+	cs := fake.NewSimpleClientset(sec)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
+
+	failVer := true
+	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+		if failVer {
+			return nil, errors.New("apiserver unreachable")
+		}
+		return &version.Info{Major: "1", Minor: "31", GitVersion: "v1.31.0"}, nil
+	}
+
+	// Sweep 1: srvErr != nil and no targetMinorOverride -> skips scanHelmDue (must NOT fall back to 1.35 and cache 30m false positive).
+	probetest.FreezeNow(d, base)
+	res1 := probetest.RunCheck(context.Background(), d, chk)
+	if res1.Infra == nil {
+		t.Fatalf("expected Infra error when serverVersion fails, got %+v", res1)
+	}
+	if m := probetest.FindMetric(t, "node_automation_helm_removed_api", map[string]string{
+		"namespace": "apps", "release": "my-chart", "gvk": "networking.k8s.io/v1alpha1/IPAddress",
+	}); m != nil {
+		t.Fatalf("must NOT emit 1.35 fallback removed API gauge on serverVersion error, got %v", m)
+	}
+
+	// Sweep 2 at +1m: serverVersion recovers as 1.31 (target=1.32) -> Helm scan runs immediately and passes!
+	failVer = false
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	res2 := probetest.RunCheck(context.Background(), d, chk)
+	if !res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected clean Pass when serverVersion recovers to 1.31, got %+v", res2)
 	}
 }

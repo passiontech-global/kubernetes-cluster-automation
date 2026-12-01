@@ -378,3 +378,51 @@ func TestDistributedCSILockGuardCephClusterHealthAndPromQL(t *testing.T) {
 		t.Fatalf("expected sustained HEALTH_WARN gauge=1 at +16m, got %v", g)
 	}
 }
+
+func TestDistributedCSICephWarnFirstSeenPreservedOnCRScanError(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cephWarn := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "ceph.rook.io/v1",
+			"kind":       "CephCluster",
+			"metadata":   map[string]any{"namespace": "rook-ceph", "name": "ceph-warn", "uid": "uid-warn"},
+			"status":     map[string]any{"ceph": map[string]any{"health": "HEALTH_WARN"}},
+		},
+	}
+
+	kinds := testutil.DynListKinds()
+	kinds[distCSIGVRCephCluster] = "CephClusterList"
+	dyn := testutil.NewFakeDyn(kinds, cephWarn)
+	failCeph := false
+	dyn.PrependReactor("list", "cephclusters", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failCeph {
+			return true, nil, errors.New("transient apiserver error")
+		}
+		return false, nil, nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := testProberDyn(cs, dyn)
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	// Sweep 1 at base: seeds ceph-warn/rook-ceph/ceph-warn timer.
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Sweep 2 at +5m: transient list cephclusters failure must NOT wipe ceph-warn/ timer.
+	failCeph = true
+	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Sweep 3 at +16m: list recovers -> timer persisted, immediately flags health_warn.
+	failCeph = false
+	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass {
+		t.Fatalf("expected FAIL with preserved ceph-warn timer at +16m, got %+v", res)
+	}
+	if g := probetest.FindMetric(t, "node_automation_ceph_cluster_degraded",
+		map[string]string{"namespace": "rook-ceph", "cluster": "ceph-warn", "reason": distCSICephReasonHealthWarn}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected ceph-warn gauge=1 at +16m after transient error, got %v", g)
+	}
+}

@@ -25,11 +25,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -248,13 +250,21 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 		t.Fatalf("expected CrossplaneMassDeleteDetected event, got len=%d err=%v", len(evts.Items), err)
 	}
 
-	// Clean up deleting buckets and confirm gauge resets.
+	// Clean up deleting buckets. Within HeavyCadence (10m) cached findings carry forward;
+	// after HeavyScanInterval (31m) Managed CRs re-scan and clear the gauge.
 	for i := range 5 {
 		_ = dyn.Resource(crossplaneTestBucketGVR).Delete(ctx, fmt.Sprintf("del-bucket-%d", i), metav1.DeleteOptions{})
 	}
+	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
+	resCached := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if resCached.Pass {
+		t.Fatalf("expected carried mass-delete finding within HeavyCadence, got %+v", resCached)
+	}
+
+	probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval+time.Minute))
 	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
 	if !res.Pass {
-		t.Fatalf("expected Pass after cascade cleared, got %+v", res)
+		t.Fatalf("expected Pass after cascade cleared and HeavyCadence elapsed, got %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_crossplane_mass_delete_detected", map[string]string{
 		"provider": "provider-aws-s3", "kind": "Bucket",
@@ -426,4 +436,220 @@ func TestCrossplaneProviderDegradedAndPodBounce(t *testing.T) {
 	}); m != nil {
 		t.Fatalf("expected provider_degraded gauge cleared, got %v", m)
 	}
+}
+
+func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("CR 1 returns 404 and CR 2 succeeds keeps budget consumed", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		prov := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		var objs []runtime.Object
+		objs = append(objs, prov)
+		for i := range 5 {
+			objs = append(objs, crossplaneBucketCR(fmt.Sprintf("del-%d", i), "Delete", true, false, now))
+		}
+		cr1 := crossplaneBucketCR("live-1", "Delete", false, false, now)
+		cr2 := crossplaneBucketCR("live-2", "Delete", false, false, now)
+		objs = append(objs, cr1, cr2)
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, objs...)
+		dyn.PrependReactor("patch", "buckets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			pa := action.(ktesting.PatchAction)
+			if pa.GetName() == "live-1" {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: crossplaneTestBucketGVR.Group, Resource: "buckets"}, "live-1")
+			}
+			return false, nil, nil
+		})
+
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
+		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
+		}
+		probetest.FreezeNow(chk.Deps, now)
+
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+
+		got2, _ := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-2", metav1.GetOptions{})
+		if got2.GetAnnotations()[crossplanePausedAnno] != "true" {
+			t.Fatal("expected live-2 to be paused")
+		}
+		// Budget of 1 must remain spent because CR #2 executed a write.
+		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-spent", time.Minute, now)
+		if proceed {
+			t.Fatal("expected fleet budget to remain consumed after CR #2 succeeded")
+		}
+	})
+
+	t.Run("all CRs return 404 refunds budget once", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		prov := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		var objs []runtime.Object
+		objs = append(objs, prov)
+		for i := range 5 {
+			objs = append(objs, crossplaneBucketCR(fmt.Sprintf("del-%d", i), "Delete", true, false, now))
+		}
+		cr1 := crossplaneBucketCR("live-1", "Delete", false, false, now)
+		cr2 := crossplaneBucketCR("live-2", "Delete", false, false, now)
+		objs = append(objs, cr1, cr2)
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, objs...)
+		dyn.PrependReactor("patch", "buckets", func(action ktesting.Action) (bool, runtime.Object, error) {
+			pa := action.(ktesting.PatchAction)
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: crossplaneTestBucketGVR.Group, Resource: "buckets"}, pa.GetName())
+		})
+
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
+		chk.managedGVRsFn = func(context.Context) ([]crossplaneManagedGVR, error) {
+			return []crossplaneManagedGVR{{GVR: crossplaneTestBucketGVR, Kind: "Bucket", Provider: "provider-aws"}}, nil
+		}
+		probetest.FreezeNow(chk.Deps, now)
+
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+
+		// Budget must be refunded once when every CR returned 404.
+		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, now)
+		if !proceed {
+			t.Fatal("expected fleet budget refunded once when all CRs returned 404")
+		}
+	})
+}
+
+func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("non-Crossplane CRD with deletionPolicy is ignored; managed category accepted; RV=0 used", func(t *testing.T) {
+		nonCrossplaneCRD := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apiextensions.k8s.io/v1",
+				"kind":       "CustomResourceDefinition",
+				"metadata":   map[string]any{"name": "widgets.example.com"},
+				"spec": map[string]any{
+					"group": "example.com",
+					"scope": "Namespaced",
+					"names": map[string]any{"plural": "widgets", "kind": "Widget"},
+					"versions": []any{map[string]any{
+						"name": "v1", "served": true, "storage": true,
+						"schema": map[string]any{"openAPIV3Schema": map[string]any{
+							"properties": map[string]any{"spec": map[string]any{
+								"properties": map[string]any{"deletionPolicy": map[string]any{"type": "string"}},
+							}},
+						}},
+					}},
+				},
+			},
+		}
+		if _, ok := crossplaneCRDToManagedGVR(nonCrossplaneCRD, []string{"provider-aws"}); ok {
+			t.Fatal("non-Crossplane CRD without provider label or managed category must not match")
+		}
+
+		managedCatCRD := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apiextensions.k8s.io/v1",
+				"kind":       "CustomResourceDefinition",
+				"metadata":   map[string]any{"name": "buckets.s3.aws.upbound.io"},
+				"spec": map[string]any{
+					"group": "s3.aws.upbound.io",
+					"scope": "Cluster",
+					"names": map[string]any{
+						"plural":     "buckets",
+						"kind":       "Bucket",
+						"categories": []any{"crossplane", "managed"},
+					},
+					"versions": []any{map[string]any{"name": "v1beta1", "served": true, "storage": true}},
+				},
+			},
+		}
+		mg, ok := crossplaneCRDToManagedGVR(managedCatCRD, []string{"provider-aws"})
+		if !ok || mg.Provider != "provider-aws" {
+			t.Fatalf("expected managed-category CRD to match, got ok=%v mg=%+v", ok, mg)
+		}
+
+		prov := crossplaneProviderObj("provider-aws-s3", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, prov, nonCrossplaneCRD, managedCatCRD)
+		var sawBucketList bool
+		dyn.PrependReactor("list", "buckets", func(ktesting.Action) (bool, runtime.Object, error) {
+			sawBucketList = true
+			return false, nil, nil
+		})
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		if !sawBucketList {
+			t.Fatal("expected managed bucket CRD to be listed")
+		}
+		if opts := crossplaneManagedCRListOpts(); opts.ResourceVersion != "0" {
+			t.Fatalf("expected ResourceVersion=0 on managed CR list options, got %q", opts.ResourceVersion)
+		}
+	})
+
+	t.Run("self-heal=false on one provider pod does not block bouncing next eligible pod", func(t *testing.T) {
+		provAuth := crossplaneProviderObj("provider-aws", "Healthy", "False", "CredentialsError", "401 Unauthorized", now.Add(-15*time.Minute))
+		provWedged := crossplaneProviderObj("provider-gcp", "Installed", "False", "InstallPackageError", "stalled", now.Add(-20*time.Minute))
+		w1 := crossplaneNode("worker-1", true)
+		podOptOut := crossplaneProviderPod("provider-aws-optout", "provider-aws", "worker-1", now.Add(-2*time.Hour), true)
+		podOptOut.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+		podEligible := crossplaneProviderPod("provider-gcp-eligible", "provider-gcp", "worker-1", now.Add(-1*time.Hour), true)
+
+		cs := fake.NewSimpleClientset(w1, podOptOut, podEligible)
+		dyn := crossplaneNewDyn(nil, provAuth, provWedged)
+		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("self-heal=false pod must stay untouched: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected next eligible pod to be bounced when earlier pod has self-heal=false, got err=%v", err)
+		}
+	})
+
+	t.Run("firstSeen timers preserved across providerrevision and GVR list failures", func(t *testing.T) {
+		prov := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		rev := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "pkg.crossplane.io/v1",
+				"kind":       "ProviderRevision",
+				"metadata":   map[string]any{"name": "provider-aws-rev1"},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Healthy", "status": "False", "reason": "Err"}},
+				},
+			},
+		}
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(nil, prov, rev)
+		failRev := false
+		dyn.PrependReactor("list", "providerrevisions", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failRev {
+				return true, nil, fmt.Errorf("transient apiserver error")
+			}
+			return false, nil, nil
+		})
+
+		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(chk.Deps, now)
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+
+		// Transient revision list error must NOT wipe providerrev/ firstSeen timer.
+		failRev = true
+		probetest.FreezeNow(chk.Deps, now.Add(5*time.Minute))
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+
+		// Recover after 11m -> timer persisted, immediately flags ProviderRevision.
+		failRev = false
+		probetest.FreezeNow(chk.Deps, now.Add(11*time.Minute))
+		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		if res.Pass || !strings.Contains(res.Why, "ProviderRevision/provider-aws-rev1") {
+			t.Fatalf("expected preserved firstSeen timer to flag ProviderRevision at 11m, got %+v", res)
+		}
+	})
 }

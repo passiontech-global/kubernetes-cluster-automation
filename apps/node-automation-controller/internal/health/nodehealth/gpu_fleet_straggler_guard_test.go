@@ -413,3 +413,81 @@ func TestGPUZombieWorkloadDetectionAndOptInEviction(t *testing.T) {
 		t.Fatalf("expected namespace-annotated controller-owned zombie GPU pod evicted, got err=%v", err)
 	}
 }
+
+func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("unresolved PromQL instance IP is ignored rather than emitted as raw node label", func(t *testing.T) {
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, gpuDCGMRowRemapQuery) {
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"instance": "10.99.88.77:9400"}, Value: 2},
+				}
+			}
+			return nil
+		})
+		cs := fake.NewSimpleClientset(gpuTestNode("gpu-n1", 4, false, base))
+		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+		probetest.FreezeNow(p.Deps, base)
+		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		if !res.Pass {
+			t.Fatalf("expected Pass when instance IP does not match any nodeByName, got %+v", res)
+		}
+		if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
+			"node": "10.99.88.77", "reason": gpuStragglerReasonRowRemapFailure,
+		}); m != nil {
+			t.Fatalf("raw instance IP must NOT be emitted as node label, got %v", m)
+		}
+	})
+
+	t.Run("self-heal=disabled on one zombie pod does not block evicting next eligible zombie pod", func(t *testing.T) {
+		t.Setenv(gpuStragglerZombieEvictEnv, "true")
+
+		podOptOut := gpuTestPod("ml", "zombie-optout-0", "gpu-n1", "StatefulSet", "zombie-optout")
+		podOptOut.Annotations = map[string]string{
+			gpuStragglerReapZombieKey: "true",
+			kube.AnnoSelfHeal:         heal.SelfHealModeDisabled,
+		}
+		podEligible := gpuTestPod("ml", "zombie-eligible-0", "gpu-n2", "StatefulSet", "zombie-eligible")
+		podEligible.Annotations = map[string]string{gpuStragglerReapZombieKey: "true"}
+
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			switch {
+			case strings.Contains(query, gpuDCGMGPUUtilQuery):
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"node": "gpu-n1"}, Value: 0},
+					{Labels: map[string]string{"node": "gpu-n2"}, Value: 0},
+				}
+			case strings.Contains(query, gpuDCGMFBUsedQuery):
+				return []probetest.PromTestSample{
+					{Labels: map[string]string{"node": "gpu-n1"}, Value: 1024},
+					{Labels: map[string]string{"node": "gpu-n2"}, Value: 1024},
+				}
+			default:
+				return nil
+			}
+		})
+
+		cs := fake.NewSimpleClientset(
+			gpuTestNode("gpu-n1", 4, false, base),
+			gpuTestNode("gpu-n2", 4, false, base),
+			podOptOut, podEligible,
+		)
+		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+		probetest.FreezeNow(p.Deps, base)
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p.Deps, base.Add(60*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+		if _, err := cs.CoreV1().Pods("ml").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("self-heal=disabled pod must stay untouched: %v", err)
+		}
+		if _, err := cs.CoreV1().Pods("ml").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected next eligible zombie pod evicted when earlier pod had self-heal=disabled, got err=%v", err)
+		}
+	})
+}

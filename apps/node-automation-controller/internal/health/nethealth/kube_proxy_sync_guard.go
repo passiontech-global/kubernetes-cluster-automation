@@ -171,8 +171,10 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		kubeProxyPods = append(kubeProxyPods, p)
 		podByNSName[p.Namespace+"/"+p.Name] = p
 		podByNSName[p.Name] = p
-		if p.Spec.NodeName != "" && podByNode[p.Spec.NodeName] == nil {
-			podByNode[p.Spec.NodeName] = p
+		if p.Spec.NodeName != "" {
+			if cur := podByNode[p.Spec.NodeName]; cur == nil || kubeProxyPodRank(p) > kubeProxyPodRank(cur) {
+				podByNode[p.Spec.NodeName] = p
+			}
 		}
 		if p.Status.PodIP != "" {
 			podByIP[p.Status.PodIP] = p
@@ -265,6 +267,7 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 				}
 			}
 		}
+		c.syncStreaks.Prune(func(k string) bool { return trackedNodes[k] })
 	}
 
 	// Audit Services for >128-char nftables rule comments (kubernetes#139515).
@@ -279,6 +282,16 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	syncRep.Close(&c.syncEmitted, kubeProxySyncDegradedGauge.DeleteLabelValues)
 	nftRep.Close(&c.nftEmitted, kubeProxyNFTCommentRiskGauge.DeleteLabelValues)
 	return summaryRep.Verdict("kube-proxy sync degraded: ", ", ")
+}
+
+func kubeProxyPodRank(p *corev1.Pod) int {
+	if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning {
+		return 2
+	}
+	if p.DeletionTimestamp == nil {
+		return 1
+	}
+	return 0
 }
 
 func kubeProxyIsPod(p *corev1.Pod) bool {
@@ -504,8 +517,7 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 			heal.RefundTarget(CheckNameKubeProxySyncGuard, targetKey, now)
 			// If dry-run suppressed the mutation, stop this sweep rather than
 			// attempting a second pod.
-			if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) ||
-				heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) {
 				return
 			}
 			continue
