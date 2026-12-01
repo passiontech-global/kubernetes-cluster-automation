@@ -62,6 +62,43 @@ func (c *cyc) k0scontrollerKillModeDropIn() {
 	}
 }
 
+const (
+	networkdCNIUnmanagedPath = "/etc/systemd/network/10-cni-unmanaged.network"
+	networkdCNIUnmanagedBody = `# Managed by node-config-agent - keep CNI interfaces unmanaged by systemd-networkd.
+[Match]
+Name=cilium_* lxc* cali* veth* flannel*
+
+[Link]
+Unmanaged=yes
+`
+	nmCNIUnmanagedPath = "/etc/NetworkManager/conf.d/99-cni-unmanaged.conf"
+	nmCNIUnmanagedBody = `# Managed by node-config-agent - keep CNI interfaces unmanaged by NetworkManager.
+[keyfile]
+unmanaged-devices=interface-name:cilium_*;interface-name:lxc*;interface-name:cali*;interface-name:veth*;interface-name:flannel*
+`
+)
+
+// convergeCNIUnmanaged converges unmanaged-interface drop-ins for
+// systemd-networkd and NetworkManager when either daemon is active or
+// present on the host, preventing reload/reexec from reclaiming CNI
+// interfaces such as cilium_host/cilium_net or pod veths.
+func (c *cyc) convergeCNIUnmanaged() {
+	r := c.r
+	ctx := c.ctx
+	if r.isActive(ctx, "systemd-networkd.service") ||
+		r.fileExists("/etc/systemd/network") ||
+		r.fileExists("/run/systemd/netif") {
+		_ = r.ensureDir("/etc/systemd/network", 0o755)
+		_, _ = r.writeManaged(networkdCNIUnmanagedPath, []byte(networkdCNIUnmanagedBody), 0o644)
+	}
+	if r.isActive(ctx, "NetworkManager.service") ||
+		r.fileExists("/etc/NetworkManager") ||
+		r.fileExists("/run/NetworkManager") {
+		_ = r.ensureDir("/etc/NetworkManager/conf.d", 0o755)
+		_, _ = r.writeManaged(nmCNIUnmanagedPath, []byte(nmCNIUnmanagedBody), 0o644)
+	}
+}
+
 func (c *cyc) groupBase() {
 	r := c.r
 	ctx := c.ctx
@@ -218,6 +255,7 @@ ProcessSizeMax=0
 ManageForeignRoutes=no
 ManageForeignRoutingPolicyRules=no
 `), 0o644)
+	c.convergeCNIUnmanaged()
 	_ = r.ensureDir("/etc/systemd/logind.conf.d", 0o755)
 	// The rendered value is the numeric seconds — the raw var never
 	// enters the file, so nothing can inject comment/section lines.

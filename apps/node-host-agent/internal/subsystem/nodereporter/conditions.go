@@ -145,6 +145,10 @@ var conditionOrder = []string{
 	// existing conditions keep their rendered order.
 	latchdefs.LatchCPUThermalThrottled,
 	latchdefs.LatchNetstackDropPressure,
+	// Wave-10 self-healing wave — appended at the tail so the 73
+	// existing conditions keep their rendered order.
+	latchdefs.LatchCNIInterfaceReclaimed,
+	latchdefs.LatchStorageThinPoolPressure,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

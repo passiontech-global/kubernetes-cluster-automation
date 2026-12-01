@@ -958,3 +958,87 @@ func TestBaseSkipsModprobeAndSysctlWhenKernelFilesExist(t *testing.T) {
 		t.Fatalf("sysctl -n ran despite /proc/sys entries: %v", got)
 	}
 }
+
+func TestGroupBaseCNIUnmanagedConverge(t *testing.T) {
+	t.Run("absent_noop", func(t *testing.T) {
+		r, _, c := baseFixture(t, "")
+		c.groupBase()
+		if hostExists(r, networkdCNIUnmanagedPath) {
+			t.Fatalf("unexpected %s created when systemd-networkd absent", networkdCNIUnmanagedPath)
+		}
+		if hostExists(r, nmCNIUnmanagedPath) {
+			t.Fatalf("unexpected %s created when NetworkManager absent", nmCNIUnmanagedPath)
+		}
+	})
+
+	t.Run("networkd_dir_present", func(t *testing.T) {
+		r, _, c := baseFixture(t, "")
+		if err := os.MkdirAll(filepath.Join(r.cfg.HostRoot, "/etc/systemd/network"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c.groupBase()
+		got := hostRead(t, r, networkdCNIUnmanagedPath)
+		for _, want := range []string{
+			"[Match]\nName=cilium_* lxc* cali* veth* flannel*\n",
+			"[Link]\nUnmanaged=yes\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("10-cni-unmanaged.network missing %q:\n%s", want, got)
+			}
+		}
+		if fi, err := os.Stat(filepath.Join(r.cfg.HostRoot, networkdCNIUnmanagedPath)); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("10-cni-unmanaged.network mode = %v want 0644", fi)
+		}
+		if hostExists(r, nmCNIUnmanagedPath) {
+			t.Fatalf("unexpected %s created when only networkd present", nmCNIUnmanagedPath)
+		}
+		// Idempotent on second converge.
+		c.groupBase()
+		if got2 := hostRead(t, r, networkdCNIUnmanagedPath); got2 != got {
+			t.Fatalf("not idempotent:\n%s\nvs\n%s", got2, got)
+		}
+	})
+
+	t.Run("networkd_and_nm_active_via_systemd", func(t *testing.T) {
+		vars := writeVarsDir(t, "")
+		sr := newScripted(map[string]string{
+			"systemctl is-active systemd-networkd.service": "active\n",
+			"systemctl is-active NetworkManager.service":   "active\n",
+		}, nil)
+		r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+			VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+			Runner: sr}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := loadCyc(t, r, vars, "node-b")
+		c.groupBase()
+
+		gotNetd := hostRead(t, r, networkdCNIUnmanagedPath)
+		if !strings.Contains(gotNetd, "[Match]\nName=cilium_* lxc* cali* veth* flannel*\n\n[Link]\nUnmanaged=yes\n") {
+			t.Fatalf("unexpected networkd drop-in:\n%s", gotNetd)
+		}
+		gotNM := hostRead(t, r, nmCNIUnmanagedPath)
+		if !strings.Contains(gotNM, "[keyfile]\nunmanaged-devices=interface-name:cilium_*;interface-name:lxc*;interface-name:cali*;interface-name:veth*;interface-name:flannel*\n") {
+			t.Fatalf("unexpected NetworkManager drop-in:\n%s", gotNM)
+		}
+		if fi, err := os.Stat(filepath.Join(r.cfg.HostRoot, nmCNIUnmanagedPath)); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("99-cni-unmanaged.conf mode = %v want 0644", fi)
+		}
+	})
+
+	t.Run("nm_dir_present_only", func(t *testing.T) {
+		r, _, c := baseFixture(t, "")
+		if err := os.MkdirAll(filepath.Join(r.cfg.HostRoot, "/etc/NetworkManager"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c.groupBase()
+		if hostExists(r, networkdCNIUnmanagedPath) {
+			t.Fatalf("unexpected %s created when only NetworkManager present", networkdCNIUnmanagedPath)
+		}
+		gotNM := hostRead(t, r, nmCNIUnmanagedPath)
+		if !strings.Contains(gotNM, "unmanaged-devices=interface-name:cilium_*;interface-name:lxc*;interface-name:cali*;interface-name:veth*;interface-name:flannel*\n") {
+			t.Fatalf("unexpected NetworkManager drop-in:\n%s", gotNM)
+		}
+	})
+}

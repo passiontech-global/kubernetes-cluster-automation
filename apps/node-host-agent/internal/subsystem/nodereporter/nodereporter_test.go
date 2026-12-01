@@ -268,6 +268,9 @@ func TestAllConditionDefaults(t *testing.T) {
 		// wave-9 self-healing latch→condition surface.
 		nodecond.CPUThermalThrottled:  {"CPUThermalNormal", "CPU frequency and thermal throttling within normal bounds"},
 		nodecond.NetstackDropPressure: {"NetstackDropsNormal", "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds"},
+		// wave-10 self-healing latch→condition surface.
+		nodecond.CNIInterfaceReclaimed:   {"CNIInterfacesHealthy", "cilium_host/cilium_net carrier and addresses intact"},
+		nodecond.StorageThinPoolPressure: {"StorageThinPoolHealthy", "LVM thin-pools and ZFS pools below pressure thresholds"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

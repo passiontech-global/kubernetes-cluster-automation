@@ -388,6 +388,16 @@ var domainTable = []domainEntry{
 			{descCPUThermalThrottleEvents, "node_host_agent_cpu_thermal_throttle_events_total",
 				"Sum of sysfs thermal_throttle/*_throttle_count across CPUs."},
 		}},
+	{name: "storage-thinpool",
+		emit: (*Collector).collectThinPool,
+		families: []descMeta{
+			{descThinPoolDataPercent, "node_host_agent_storage_thinpool_data_percent",
+				"LVM thin-pool data utilization percentage (0-100)."},
+			{descThinPoolMetadataPercent, "node_host_agent_storage_thinpool_metadata_percent",
+				"LVM thin-pool metadata utilization percentage (0-100)."},
+			{descZFSPoolCapacityPercent, "node_host_agent_zfs_pool_capacity_percent",
+				"ZFS zpool capacity utilization percentage (0-100)."},
+		}},
 }
 
 // descMetaTable maps each desc to its textfile fqName/help — a

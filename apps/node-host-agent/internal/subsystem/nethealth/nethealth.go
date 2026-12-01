@@ -77,6 +77,7 @@ const (
 	checkCT         = "conntrack-guard"
 	checkNebTCP     = nebula.CheckNebTCP
 	checkNLDNoTrack = "nodelocaldns-notrack"
+	checkCNIReclaim = "cni-interface-reclaimed"
 )
 
 // NetHealth runs the network checks on one ticker.
@@ -113,6 +114,10 @@ type NetHealth struct {
 	// and remembered pod IPs (for pods already deleted from apiserver).
 	deadPodDNATStreak map[string]int
 	knownPodIPs       map[string]time.Time
+
+	// W10-6: systemd-networkd MainPID + cilium_net IP presence tracking.
+	networkdPrevPID        uint32
+	ciliumNetHadRoutableIP bool
 
 	// neb is the nebula subpackage's deps bundle (see
 	// nebula_bridge.go) — the nebula checks' counters and prober
@@ -234,6 +239,7 @@ func (n *NetHealth) initChecks() {
 				{Name: checkCT, Run: n.checkConntrack},
 				{Name: checkNebTCP, Run: n.checkNebulaDirectTCP},
 				{Name: checkNLDNoTrack, Run: n.checkNodeLocalDNSNoTrack},
+				{Name: checkCNIReclaim, Run: n.checkCNIInterfaceReclaimed},
 			},
 		},
 	}

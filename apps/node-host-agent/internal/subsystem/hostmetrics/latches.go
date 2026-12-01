@@ -163,6 +163,8 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		// Wave-9 latches — thermal throttling and netstack drop pressure.
 		latchdefs.LatchCPUThermalThrottled,
 		latchdefs.LatchNetstackDropPressure,
+		// Wave-10 latches — storage thin-pool / ZFS capacity pressure.
+		latchdefs.LatchStorageThinPoolPressure,
 	} {
 		p := c.state.Path(name)
 		if fi, err := os.Stat(p); err == nil {

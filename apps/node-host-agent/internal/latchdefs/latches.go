@@ -229,6 +229,10 @@ const (
 	// Wave-9 self-healing latches.
 	LatchCPUThermalThrottled  = "cpu-thermal-throttled"  // #16A hostmetrics sustained CPU thermal throttling / frequency pinning
 	LatchNetstackDropPressure = "netstack-drop-pressure" // #16B hostmetrics sustained netstat ListenDrops/ListenOverflows/TCPSynRetrans surge
+
+	// Wave-10 self-healing latches.
+	LatchCNIInterfaceReclaimed   = "cni-interface-reclaimed"   // W10-6 nethealth systemd-networkd CNI interface reclaim
+	LatchStorageThinPoolPressure = "storage-thinpool-pressure" // W10-11b hostmetrics LVM thin-pool / ZFS zpool capacity pressure
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -414,6 +418,10 @@ var LatchDefs = []LatchDef{
 	// Wave-9 self-healing latches.
 	{Name: LatchCPUThermalThrottled, Owner: "hostmetrics"},
 	{Name: LatchNetstackDropPressure, Owner: "hostmetrics"},
+
+	// Wave-10 self-healing latches.
+	{Name: LatchCNIInterfaceReclaimed, Owner: "nethealth"},
+	{Name: LatchStorageThinPoolPressure, Owner: "hostmetrics"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

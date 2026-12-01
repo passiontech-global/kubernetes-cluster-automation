@@ -507,4 +507,17 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds",
 		ProblemReason:  "NetstackDropPressureDetected",
 	},
+	// --- wave-10 self-healing wave ---
+	LatchCNIInterfaceReclaimed: {
+		Type:           "CNIInterfaceReclaimed",
+		DefaultReason:  "CNIInterfacesHealthy",
+		DefaultMessage: "cilium_host/cilium_net carrier and addresses intact",
+		ProblemReason:  "CNIInterfaceReclaimedDetected",
+	},
+	LatchStorageThinPoolPressure: {
+		Type:           "StorageThinPoolPressure",
+		DefaultReason:  "StorageThinPoolHealthy",
+		DefaultMessage: "LVM thin-pools and ZFS pools below pressure thresholds",
+		ProblemReason:  "StorageThinPoolPressureDetected",
+	},
 }

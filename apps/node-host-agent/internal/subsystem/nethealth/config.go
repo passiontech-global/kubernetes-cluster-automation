@@ -19,6 +19,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -31,6 +32,7 @@ const (
 	defaultConsecNeeded   = 2
 	defaultMinRestart     = 30 * time.Minute
 	defaultHostRoot       = "/"
+	defaultProcRoot       = "/proc"
 	defaultSysClassNet    = "/sys/class/net"
 	defaultCiliumSocket   = "/run/cilium/cilium.sock"
 	defaultNodeLocalDNSIP = "169.254.20.10"
@@ -188,6 +190,13 @@ type Config struct {
 	// nodeLocalDNSIP is the link-local IP bound on the nodelocaldns
 	// interface in iptables mode (default 169.254.20.10).
 	nodeLocalDNSIP string
+	// procRoot is the /proc mount where cilium-agent PIDs are discovered
+	// (default /proc; tests point it at a fixture).
+	procRoot string
+	// killFn signals a verified PID (default syscall.Kill).
+	killFn procfs.KillFn
+	// journalExecFn runs `journalctl <args...>` against the host journal.
+	journalExecFn func(ctx context.Context, args ...string) (string, error)
 }
 
 func (c *Config) applyDefaults() {
@@ -363,6 +372,25 @@ func (c *Config) applyDefaults() {
 	}
 	if c.nodeLocalDNSIP == "" {
 		c.nodeLocalDNSIP = defaultNodeLocalDNSIP
+	}
+	if c.procRoot == "" {
+		c.procRoot = defaultProcRoot
+	}
+	if c.killFn == nil {
+		c.killFn = syscall.Kill
+	}
+	if c.journalExecFn == nil {
+		if c.Systemd != nil {
+			sd := c.Systemd
+			c.journalExecFn = func(ctx context.Context, args ...string) (string, error) {
+				return sd.Exec(ctx, "journalctl", args...)
+			}
+		} else {
+			run := c.runMountCmd
+			c.journalExecFn = func(ctx context.Context, args ...string) (string, error) {
+				return run(ctx, append([]string{"journalctl"}, args...))
+			}
+		}
 	}
 }
 

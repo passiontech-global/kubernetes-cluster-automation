@@ -229,6 +229,9 @@ var logRules = []logRule{
 	// --- wave-9 self-healing latch→event surface ---
 	{nodecond.CPUThermalThrottled, latchdefs.StateEnterRe(latchdefs.LatchCPUThermalThrottled)},
 	{nodecond.NetstackDropPressure, latchdefs.StateEnterRe(latchdefs.LatchNetstackDropPressure)},
+	// --- wave-10 self-healing latch→event surface ---
+	{nodecond.CNIInterfaceReclaimed, latchdefs.StateEnterRe(latchdefs.LatchCNIInterfaceReclaimed)},
+	{nodecond.StorageThinPoolPressure, latchdefs.StateEnterRe(latchdefs.LatchStorageThinPoolPressure)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 }
@@ -268,4 +271,7 @@ var exitLogRules = []logRule{
 	// Wave-9 self-healing recovery events (DefaultReason spellings).
 	{"CPUThermalNormal", latchdefs.StateExitRe(latchdefs.LatchCPUThermalThrottled)},
 	{"NetstackDropsNormal", latchdefs.StateExitRe(latchdefs.LatchNetstackDropPressure)},
+	// Wave-10 self-healing recovery events (DefaultReason spellings).
+	{"CNIInterfacesHealthy", latchdefs.StateExitRe(latchdefs.LatchCNIInterfaceReclaimed)},
+	{"StorageThinPoolHealthy", latchdefs.StateExitRe(latchdefs.LatchStorageThinPoolPressure)},
 }

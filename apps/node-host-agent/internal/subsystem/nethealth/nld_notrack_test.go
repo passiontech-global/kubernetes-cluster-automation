@@ -81,6 +81,7 @@ func TestNLDNoTrackCheckOrderAppendedToGroup2Tail(t *testing.T) {
 		checkCT,
 		checkNebTCP,
 		checkNLDNoTrack,
+		checkCNIReclaim,
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("group 2 check order = %v, want %v", got, want)

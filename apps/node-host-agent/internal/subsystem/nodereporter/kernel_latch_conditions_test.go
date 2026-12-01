@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 73 {
-		t.Fatalf("conditionDefs has %d defs, want 73 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 latch→condition surface)",
+	if len(conditionDefs) != 75 {
+		t.Fatalf("conditionDefs has %d defs, want 75 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -279,7 +279,7 @@ func TestNoRawConditionNameLiterals(t *testing.T) {
 	for _, list := range [][]string{
 		nodecond.HeartbeatSweptNames, nodecond.HangPreCordonNames,
 		nodecond.ClockSkewPreCordonNames, nodecond.DiskPreFailPreCordonNames,
-		nodecond.NetworkMountHungPreCordonNames, nodecond.StormGateNames,
+		nodecond.NetworkMountHungPreCordonNames, nodecond.ThinPoolPreCordonNames, nodecond.StormGateNames,
 		nodecond.PartitionNames,
 	} {
 		for _, n := range list {
@@ -453,6 +453,20 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "NetstackDropsNormal",
 			defaultMsg:    "kernel TCP ListenDrops, ListenOverflows, and SynRetrans rates within normal bounds",
 			problemReason: "NetstackDropPressureDetected",
+		},
+		{
+			latch:         latchdefs.LatchCNIInterfaceReclaimed,
+			condType:      nodecond.CNIInterfaceReclaimed,
+			defaultReason: "CNIInterfacesHealthy",
+			defaultMsg:    "cilium_host/cilium_net carrier and addresses intact",
+			problemReason: "CNIInterfaceReclaimedDetected",
+		},
+		{
+			latch:         latchdefs.LatchStorageThinPoolPressure,
+			condType:      nodecond.StorageThinPoolPressure,
+			defaultReason: "StorageThinPoolHealthy",
+			defaultMsg:    "LVM thin-pools and ZFS pools below pressure thresholds",
+			problemReason: "StorageThinPoolPressureDetected",
 		},
 	}
 

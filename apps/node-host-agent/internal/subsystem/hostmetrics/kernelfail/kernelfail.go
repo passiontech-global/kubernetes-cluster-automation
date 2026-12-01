@@ -224,6 +224,13 @@ type Deps struct {
 	NetstackListenDropsSurge int
 	NetstackSynRetransSurge  int
 
+	// Wave-10 W10-11b: LVM thin-pool & ZFS zpool exhaustion guard.
+	// DevMapperDir defaults to <HostRoot>/dev/mapper, SysBlockDir to
+	// <HostRoot>/sys/block, and ZFSModuleDir to <HostRoot>/sys/module/zfs.
+	DevMapperDir string
+	SysBlockDir  string
+	ZFSModuleDir string
+
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
 	// defaultTickInterval.
@@ -324,6 +331,7 @@ type Runner struct {
 	timesyncHealthyAt time.Time
 	thermal           thermalState
 	netstack          netstackState
+	thinPool          thinPoolState
 }
 
 // defaultTickInterval is the latch ticker cadence the warp detector
@@ -387,6 +395,15 @@ func New(d Deps) *Runner {
 	}
 	if d.SysCPUDir == "" {
 		d.SysCPUDir = filepath.Join(d.HostRoot, "sys", "devices", "system", "cpu")
+	}
+	if d.DevMapperDir == "" {
+		d.DevMapperDir = filepath.Join(d.HostRoot, "/dev/mapper")
+	}
+	if d.SysBlockDir == "" {
+		d.SysBlockDir = filepath.Join(d.HostRoot, "/sys/block")
+	}
+	if d.ZFSModuleDir == "" {
+		d.ZFSModuleDir = filepath.Join(d.HostRoot, "/sys/module/zfs")
 	}
 	if d.CPUThermalThrottleWindow <= 0 {
 		d.CPUThermalThrottleWindow = DefaultCPUThermalThrottleWindow
@@ -527,6 +544,7 @@ func (r *Runner) Refresh(ctx context.Context) {
 	r.updateKernelDrift(ctx)
 	r.updateThermal()
 	r.updateNetstackDropPressure()
+	r.updateStorageThinPoolPressure(ctx)
 }
 
 // Close releases the /dev/kmsg fd the session holds — the

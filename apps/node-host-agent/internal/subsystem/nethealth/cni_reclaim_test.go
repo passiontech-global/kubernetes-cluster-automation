@@ -1,0 +1,233 @@
+// cni_reclaim_test.go — unit tests for W10-6 systemd-networkd CNI interface reclaim guard.
+package nethealth
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/vishvananda/netlink"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+type cniReclaimEnv struct {
+	*env
+	procRoot string
+	kills    []int
+	hostIP   string
+	hostCarr string
+	netCarr  string
+	journal  string
+	jErr     error
+	ciliumUp bool
+}
+
+func newCNIReclaimEnv(t *testing.T) *cniReclaimEnv {
+	t.Helper()
+	e := fixture(t, nil)
+	procRoot := filepath.Join(t.TempDir(), "proc")
+	c := &cniReclaimEnv{
+		env:      e,
+		procRoot: procRoot,
+		hostIP:   "10.244.0.1",
+		hostCarr: "1",
+		netCarr:  "1",
+		ciliumUp: true,
+	}
+	e.n.cfg.procRoot = procRoot
+	c.writeCiliumProc(t, 4242)
+	c.writeIface(t, ciliumHostIface, "1")
+	c.writeIface(t, ciliumNetIface, "1")
+
+	e.n.cfg.killFn = func(pid int, sig syscall.Signal) error {
+		if sig != syscall.SIGKILL {
+			return fmt.Errorf("unexpected signal %v", sig)
+		}
+		c.kills = append(c.kills, pid)
+		return nil
+	}
+	e.n.cfg.linkAddrsFn = func(_ int, name string) ([]netlink.Addr, error) {
+		switch name {
+		case ciliumHostIface:
+			if c.hostIP == "" {
+				return nil, nil
+			}
+			ip := net.ParseIP(c.hostIP)
+			return []netlink.Addr{{IPNet: &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}}}, nil
+		case ciliumNetIface:
+			return nil, nil
+		default:
+			return nil, netlink.LinkNotFoundError{}
+		}
+	}
+	e.n.cfg.journalExecFn = func(_ context.Context, _ ...string) (string, error) {
+		return c.journal, c.jErr
+	}
+	return c
+}
+
+func (c *cniReclaimEnv) writeIface(t *testing.T, iface, carrier string) {
+	t.Helper()
+	dir := filepath.Join(c.n.cfg.sysClassNet, iface)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(dir, "carrier"), carrier+"\n")
+}
+
+func (c *cniReclaimEnv) writeCiliumProc(t *testing.T, pid int) {
+	t.Helper()
+	pdir := filepath.Join(c.procRoot, fmt.Sprintf("%d", pid))
+	if err := os.MkdirAll(pdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.WriteFile(t, filepath.Join(pdir, "comm"), "cilium-agent\n")
+	testutil.WriteFile(t, filepath.Join(pdir, "stat"),
+		fmt.Sprintf("%d (cilium-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0\n", pid))
+}
+
+func TestCNIReclaimGatedWithoutCiliumIfaces(t *testing.T) {
+	e := fixture(t, nil)
+	e.n.checkCNIInterfaceReclaimed(context.Background())
+	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkCNIReclaim, "gated")); got != 1 {
+		t.Fatalf("gated cycles = %v, want 1", got)
+	}
+	if e.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("latch unexpectedly set when cilium interfaces absent")
+	}
+}
+
+func TestCNIReclaimHealthyAndUnrelatedDropNoop(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) || len(c.kills) != 0 {
+		t.Fatalf("unexpected latch/kill on healthy node: exists=%v kills=%v",
+			c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed), c.kills)
+	}
+
+	// Drop cilium_host IP WITHOUT systemd-networkd reload/reexec evidence:
+	// must NOT raise state-cni-interface-reclaimed or kill cilium-agent.
+	c.hostIP = ""
+	c.sd.On("show systemd-networkd.service -p ActiveEnterTimestampMonotonic --value", "0\n")
+	c.journal = "link eth0 configured\n"
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("latch set without systemd-networkd reload/reexec evidence")
+	}
+	if len(c.kills) != 0 {
+		t.Fatalf("unexpected kills=%v without networkd reload evidence", c.kills)
+	}
+}
+
+func TestCNIReclaimReloadSetsLatchKillsCiliumAndClearsOnRecovery(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	// systemd-networkd reloads + cilium_host loses IP -> latch + SIGKILL + cooldown.
+	c.hostIP = ""
+	c.journal = "Reloading\ncilium_host: Lost carrier\n"
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	if !c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("expected state-cni-interface-reclaimed latch after networkd reload + IP drop")
+	}
+	if len(c.kills) != 1 || c.kills[0] != 4242 {
+		t.Fatalf("kills = %v, want [4242]", c.kills)
+	}
+	if got := promtest.ToFloat64(c.n.actions.WithLabelValues(checkCNIReclaim, "sigkill")); got != 1 {
+		t.Fatalf("sigkill actions = %v, want 1", got)
+	}
+	if !strings.Contains(logLines(t, c.env), "STATE-ENTER: "+latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatalf("missing STATE-ENTER in log:\n%s", logLines(t, c.env))
+	}
+
+	// Second cycle inside 30m cooldown while still reclaimed -> latch held, NO second kill.
+	c.now = c.now.Add(5 * time.Minute)
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if !c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("latch dropped prematurely while IP still missing")
+	}
+	if len(c.kills) != 1 {
+		t.Fatalf("expected cooldown to prevent second kill, kills=%v", c.kills)
+	}
+
+	// Advance past MinRestart (30m) while still dropped -> kills again.
+	c.now = c.now.Add(31 * time.Minute)
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if len(c.kills) != 2 {
+		t.Fatalf("expected kill after cooldown expiry, kills=%v", c.kills)
+	}
+
+	// cilium_host regains IP -> latch clears cleanly.
+	c.hostIP = "10.244.0.1"
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("latch remained set after cilium_host IP recovered")
+	}
+	if !strings.Contains(logLines(t, c.env), "STATE-EXIT: "+latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatalf("missing STATE-EXIT in log:\n%s", logLines(t, c.env))
+	}
+}
+
+func TestCNIReclaimMainPIDChangeAndCarrierDropWithMaintenanceHold(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	held := true
+	stamped := 0
+	c.n.cfg.Coord = &nodecoord.Coord{
+		GetNode: func(context.Context) (map[string]string, []string, error) {
+			if held {
+				return nil, []string{nodecond.KuredRebootTaintKey}, nil
+			}
+			return nil, nil, nil
+		},
+		PatchNodeStatus: func(_ context.Context, cond nodecoord.StatusCondition) error {
+			if cond.Type == nodecond.CondLocalRemediation && cond.Status == "True" {
+				stamped++
+			}
+			return nil
+		},
+		Now: func() time.Time { return c.now },
+	}
+
+	// MainPID changes (reexec/restart) + cilium_net carrier drops to 0.
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "205\n")
+	c.writeIface(t, ciliumNetIface, "0")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	if !c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("expected latch on networkd MainPID change + cilium_net carrier=0")
+	}
+	if len(c.kills) != 0 {
+		t.Fatalf("cilium-agent killed under maintenance hold: %v", c.kills)
+	}
+	if _, err := os.Stat(filepath.Join(c.state, ciliumRestartBudget)); err == nil {
+		t.Fatal("cooldown budget spent while held by maintenance")
+	}
+
+	// Lift maintenance hold and advance past Coord CacheTTL -> kill fires and stamps remediation.
+	held = false
+	c.now = c.now.Add(nodecoord.CacheTTL + time.Second)
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if len(c.kills) != 1 || c.kills[0] != 4242 {
+		t.Fatalf("expected kill after maintenance lifted, kills=%v", c.kills)
+	}
+	if stamped != 1 {
+		t.Fatalf("LocalRemediationInProgress stamped %d times, want 1", stamped)
+	}
+}
