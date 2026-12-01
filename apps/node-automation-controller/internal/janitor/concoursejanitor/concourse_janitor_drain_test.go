@@ -146,8 +146,8 @@ func TestConcourseJanitorPruneWaitsForStateSettle(t *testing.T) {
 // pod that churned to a different UID between re-get and delete must
 // conflict rather than be removed unvetted.
 func TestConcourseJanitorDeletePodUIDPrecondition(t *testing.T) {
-	cs := fake.NewSimpleClientset(
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil))
+	pod := cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil)
+	cs := fake.NewSimpleClientset(pod)
 	var gotUID *types.UID
 	cs.PrependReactor("delete", "pods",
 		func(a ktesting.Action) (bool, runtime.Object, error) {
@@ -158,8 +158,9 @@ func TestConcourseJanitorDeletePodUIDPrecondition(t *testing.T) {
 			return false, nil, nil // fall through to the tracker
 		})
 	j := cjTestJanitor(cs, nil, nil)
-	if err := j.deletePod(ctx, "concourse-worker-0", "uid-0"); err != nil {
-		t.Fatal(err)
+	deleted, err := j.deletePod(ctx, pod)
+	if err != nil || !deleted {
+		t.Fatalf("deletePod = (%v, %v), want (true, nil)", deleted, err)
 	}
 	if gotUID == nil || *gotUID != "uid-0" {
 		t.Fatalf("delete missing the UID precondition: %v", gotUID)

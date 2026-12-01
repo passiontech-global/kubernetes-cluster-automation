@@ -96,7 +96,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		return errors.Join(listErrs...)
 	}
 
-	nodes, err := kube.ListNodes(ctx, j.cs)
+	nodes, err := kube.ListNodesCached(ctx, j.nodeReader, j.cs)
 	if err != nil {
 		return errors.Join(append(listErrs, fmt.Errorf("list nodes for orphan run check: %w", err))...)
 	}
@@ -106,6 +106,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 	}
 
 	podsByNS := map[string][]corev1.Pod{}
+	livePodsByNS := map[string][]corev1.Pod{}
 	var pvcsByKey map[string]*corev1.PersistentVolumeClaim
 	var pvsByName map[string]*corev1.PersistentVolume
 	storageLoaded := false
@@ -213,10 +214,15 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 			continue
 		}
 
-		livePods, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize}, kube.Pods(j.cs, c.ns))
-		if err != nil {
-			listErrs = append(listErrs, fmt.Errorf("live list pods in %s: %w", c.ns, err))
-			continue
+		livePods, ok := livePodsByNS[c.ns]
+		if !ok {
+			listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize}, kube.Pods(j.cs, c.ns))
+			if lerr != nil {
+				listErrs = append(listErrs, fmt.Errorf("live list pods in %s: %w", c.ns, lerr))
+				continue
+			}
+			livePodsByNS[c.ns] = listed
+			livePods = listed
 		}
 		liveBacking := matchingRunBackingPods(c.kind, c.name, livePods)
 		if hasPendingPVC(liveBacking) {

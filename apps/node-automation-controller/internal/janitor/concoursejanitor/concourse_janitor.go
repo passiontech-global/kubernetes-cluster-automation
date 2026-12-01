@@ -378,6 +378,9 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 		}
 		if w {
 			wiped++
+			// A wipe takes minutes to drain + waitReady, so refresh the
+			// sibling readiness census before the next worker iteration.
+			workerPodsLoaded = false
 		} else {
 			skipped++
 		}

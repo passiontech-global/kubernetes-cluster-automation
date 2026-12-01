@@ -9,12 +9,14 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -619,32 +621,124 @@ func TestConcourseJanitorSkipsBaselineStampWhileTrashDraining(t *testing.T) {
 	})
 }
 
-func TestConcourseJanitorListsWorkerPodsOncePerSweep(t *testing.T) {
-	var events []string
-	cs := fake.NewSimpleClientset(
-		cjWorkerSTS(3),
-		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
-		cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
-		cjSettledWorkerPod("concourse-worker-2", "uid-2", "node-c", nil),
-		cjLocalUsers())
-	var podLists atomic.Int32
-	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
-		podLists.Add(1)
-		return false, nil, nil
+func TestConcourseJanitorRefreshesWorkerPodsAfterEachWipe(t *testing.T) {
+	t.Run("re-lists worker pods after each completed wipe cycle", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(3),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
+			cjSettledWorkerPod("concourse-worker-2", "uid-2", "node-c", nil),
+			cjLocalUsers())
+		var podLists atomic.Int32
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			podLists.Add(1)
+			return false, nil, nil
+		})
+		cjReplaceOnDelete(cs, &events, true)
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, call int) (int64, int64, int64, error) {
+				if call == 1 {
+					return 160 * gib, 200 * gib, 10 * gib, nil
+				}
+				return 40 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := podLists.Load(); got != 3 {
+			t.Fatalf("worker pod LIST count across 3 wiped workers = %d, want 3", got)
+		}
 	})
-	cjReplaceOnDelete(cs, &events, true)
-	st := &cjFakeStats{events: &events, calls: map[string]int{},
-		fn: func(_ string, call int) (int64, int64, int64, error) {
-			if call == 1 {
-				return 160 * gib, 200 * gib, 10 * gib, nil
+
+	t.Run("sees sibling turn unready after first wipe and skips last ready worker", func(t *testing.T) {
+		var events []string
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(2),
+			cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+			cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
+			cjLocalUsers())
+		cjReplaceOnDelete(cs, &events, true)
+		var deletes atomic.Int32
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			deletes.Add(1)
+			return false, nil, nil
+		})
+		var lists atomic.Int32
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if lists.Add(1) == 2 {
+				// Simulate worker-1 becoming unready right after its wipe finished:
+				// the refreshed snapshot on worker-0's turn must see 0 Ready siblings.
+				if p1, err := cs.Tracker().Get(cjPodsGVR, cjNamespace, "concourse-worker-1"); err == nil {
+					cp := p1.(*corev1.Pod).DeepCopy()
+					cp.Status.Conditions = nil
+					_ = cs.Tracker().Update(cjPodsGVR, cp, cjNamespace)
+				}
 			}
-			return 40 * gib, 200 * gib, 10 * gib, nil
-		}}
-	j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
-	if err := j.run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := podLists.Load(); got != 1 {
-		t.Fatalf("worker pod LIST count across 3 wiped workers = %d, want 1", got)
-	}
+			return false, nil, nil
+		})
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, call int) (int64, int64, int64, error) {
+				if call == 1 {
+					return 160 * gib, 200 * gib, 10 * gib, nil
+				}
+				return 40 * gib, 200 * gib, 10 * gib, nil
+			}}
+		j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+		if err := j.run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if deletes.Load() != 1 {
+			t.Fatalf("expected only worker-1 deleted before refreshed snapshot saw worker-1 unready, got deletes=%d", deletes.Load())
+		}
+	})
+}
+
+func TestConcourseJanitorSelfHealDisabledRespected(t *testing.T) {
+	t.Run("passiontech.dev/self-heal disabled blocks annotateBaseline and deletePod without waiting", func(t *testing.T) {
+		var events []string
+		p := cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil)
+		// Freshly Ready so fresh-worker baseline stamp path triggers too.
+		p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-5 * time.Minute))
+		p.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+
+		cs := fake.NewSimpleClientset(
+			cjWorkerSTS(1),
+			p,
+			cjReadySibling(),
+			cjLocalUsers())
+		var mutations atomic.Int32
+		for _, verb := range []string{"patch", "delete"} {
+			cs.PrependReactor(verb, "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+				mutations.Add(1)
+				return false, nil, nil
+			})
+		}
+		st := &cjFakeStats{events: &events, calls: map[string]int{},
+			fn: func(_ string, _ int) (int64, int64, int64, error) {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}}
+		atc := &cjFakeATC{events: &events, states: map[string]string{}}
+		j := cjTestJanitor(cs, st, atc)
+		if err := j.run(ctx); err != nil {
+			t.Fatalf("j.run with self-heal=disabled: %v", err)
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("expected 0 patch/delete mutations with self-heal=disabled, got %d", mutations.Load())
+		}
+		got := cjPod(t, cs, "concourse-worker-0")
+		if got.UID != "uid-0" {
+			t.Fatalf("worker pod replaced despite self-heal=disabled: %s", got.UID)
+		}
+		if _, ok := got.Annotations[cjBaselineAnno]; ok {
+			t.Fatal("baseline annotation written despite self-heal=disabled")
+		}
+		// Ensure land-worker was skipped too when self-heal=disabled.
+		for _, ev := range events {
+			if strings.HasPrefix(ev, "land:") {
+				t.Fatalf("landWorker called despite self-heal=disabled: %v", events)
+			}
+		}
+	})
 }

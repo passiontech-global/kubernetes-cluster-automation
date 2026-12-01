@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -284,20 +285,32 @@ func (s *deadNodeSweeper) logVolumeAttachments(ctx context.Context, nodeName str
 // skip-flag clear (the fence resolves the hold). A fence without a
 // SNR CR is a judgment call even with the override, so alerting sees
 // every fence the sweeper decided on its own evidence.
-func (s *deadNodeSweeper) fenceNode(ctx context.Context, nodeName string,
-	count int, viaSNR, hasVolumes bool, reason string, vac *volumeAttachmentCache) error {
+func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
+	count int, viaSNR, hasVolumes bool, reason string, vac *volumeAttachmentCache) (bool, error) {
 	log := logf.FromContext(ctx)
+	nodeName := node.Name
 
 	// Signal only: which volumes will the taint force-detach.
 	// Failure here must not veto the taint decision.
 	s.logVolumeAttachments(ctx, nodeName, vac)
 
-	if err := kube.TaintNode(ctx, s.cs, nodeName, kube.TaintNodeOutOfService,
-		outOfServiceTaintValue, corev1.TaintEffectNoExecute); err != nil {
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:     s.cs,
+		Obj:    node,
+		Action: "taint-dead-node-out-of-service",
+		Now:    s.now.Now(),
+	}, func(ctx context.Context) error {
+		return kube.TaintNode(ctx, s.cs, nodeName, kube.TaintNodeOutOfService,
+			outOfServiceTaintValue, corev1.TaintEffectNoExecute)
+	})
+	if err != nil {
 		log.Error(err, "out-of-service taint failed", "node", nodeName,
 			"stuckPods", count)
 		metrics.IncError(s.queue)
-		return err
+		return false, err
+	}
+	if !executed {
+		return false, nil
 	}
 	if !viaSNR {
 		hv := strconv.FormatBool(hasVolumes)
@@ -313,5 +326,5 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, nodeName string,
 		"(pods force-deleted, volumes detached by node controller)",
 		"node", nodeName, "stuckPods", count,
 		"evidence", reason, "viaSNR", viaSNR)
-	return nil
+	return true, nil
 }

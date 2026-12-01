@@ -155,10 +155,14 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		},
 		Delete: func(ctx context.Context, t solverCandidate) error {
 			executed, err := r.deleteSolverResource(ctx, t, now)
-			if err == nil && executed {
-				metrics.ACMESolversCollectedTotal.WithLabelValues(t.kind).Inc()
+			if err != nil {
+				return err
 			}
-			return err
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			metrics.ACMESolversCollectedTotal.WithLabelValues(t.kind).Inc()
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("acme-solver",
 			func(t solverCandidate) string { return t.kind + " " + t.ns + "/" + t.name },

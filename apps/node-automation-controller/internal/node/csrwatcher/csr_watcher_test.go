@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -543,3 +546,58 @@ func TestCSRWatcherApprovalErrorContinues(t *testing.T) {
 
 // Package-wide test context shared by this package's _test files.
 var ctx = context.Background()
+
+func TestCSRWatcherDryRunAndSelfHealDisabled(t *testing.T) {
+	t.Run("NODE_AUTOMATION_DRY_RUN_MODULES suppresses UpdateApproval", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{"csr-watcher": true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		cs := fake.NewSimpleClientset(
+			servingCSR(t, "csr-1", "n1", time.Hour, nil, nil),
+			testutil.Node("n1", corev1.ConditionTrue, nil),
+		)
+		var approvals atomic.Int32
+		cs.PrependReactor("update", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			if ua, ok := a.(clienttesting.UpdateAction); ok && ua.GetSubresource() == "approval" {
+				approvals.Add(1)
+			}
+			return false, nil, nil
+		})
+		w := newCSRWatcher(cs, true)
+		if err := w.run(heal.WithModule(ctx, "csr-watcher")); err != nil {
+			t.Fatalf("dry-run w.run: %v", err)
+		}
+		if approvals.Load() != 0 {
+			t.Fatalf("expected 0 UpdateApproval calls under dry-run, got %d", approvals.Load())
+		}
+		if ok, _ := csrApproved(t, cs, "csr-1"); ok {
+			t.Fatal("csr-1 approved despite dry-run")
+		}
+	})
+
+	t.Run("passiontech.dev/self-heal disabled on CSR suppresses UpdateApproval", func(t *testing.T) {
+		c := servingCSR(t, "csr-disabled", "n1", time.Hour, nil, nil)
+		c.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		cs := fake.NewSimpleClientset(
+			c,
+			testutil.Node("n1", corev1.ConditionTrue, nil),
+		)
+		var approvals atomic.Int32
+		cs.PrependReactor("update", "certificatesigningrequests", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			if ua, ok := a.(clienttesting.UpdateAction); ok && ua.GetSubresource() == "approval" {
+				approvals.Add(1)
+			}
+			return false, nil, nil
+		})
+		w := newCSRWatcher(cs, true)
+		if err := w.run(heal.WithModule(ctx, "csr-watcher")); err != nil {
+			t.Fatalf("self-heal=disabled w.run: %v", err)
+		}
+		if approvals.Load() != 0 {
+			t.Fatalf("expected 0 UpdateApproval calls with self-heal=disabled, got %d", approvals.Load())
+		}
+		if ok, _ := csrApproved(t, cs, "csr-disabled"); ok {
+			t.Fatal("csr-disabled approved despite passiontech.dev/self-heal=disabled")
+		}
+	})
+}

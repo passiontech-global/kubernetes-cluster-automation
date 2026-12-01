@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -202,15 +203,33 @@ func (c *volumeAttachmentCleaner) sweep(ctx context.Context, log logr.Logger,
 		},
 		Delete: func(ctx context.Context, t *vaTarget) error {
 			if t.strip {
-				return c.stripFinalizers(ctx, t.va)
+				executed, err := c.stripFinalizersExec(ctx, t.va)
+				if err != nil {
+					return err
+				}
+				if !executed {
+					return reap.ErrSuppressed
+				}
+				return nil
 			}
 			// UID precondition: VA names are deterministic csi-hash
 			// names — a volume re-attachment between list and delete
 			// recreates the SAME name, so only the object we vetted may
 			// be removed.
-			if err := c.cs.StorageV1().VolumeAttachments().Delete(ctx, t.va.Name,
-				kube.UIDDeleteOptions(t.va.UID, "")); err != nil {
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     c.cs,
+				Obj:    t.va,
+				Action: "delete-orphan-volumeattachment",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return c.cs.StorageV1().VolumeAttachments().Delete(ctx, t.va.Name,
+					kube.UIDDeleteOptions(t.va.UID, ""))
+			})
+			if err != nil {
 				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
 			}
 			metrics.VolumeAttachmentsCleanedTotal.WithLabelValues(t.reason).Inc()
 			c.orphanFirstSeen.Forget(vaFirstSeenKey(t.va))

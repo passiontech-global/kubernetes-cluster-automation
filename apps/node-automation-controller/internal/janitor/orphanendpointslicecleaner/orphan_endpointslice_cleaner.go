@@ -51,6 +51,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -188,6 +189,7 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 	type target struct {
 		ns, name, svcName, key string
 		uid                    types.UID
+		slice                  *discoveryv1.EndpointSlice
 	}
 	var targets []target
 	var podSlices []discoveryv1.EndpointSlice
@@ -223,9 +225,10 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 		if now.Sub(s.CreationTimestamp.Time) < orphanEndpointSliceMinAge {
 			continue // too fresh — the Service may still be landing
 		}
+		cp := *s
 		targets = append(targets, target{
 			ns: s.Namespace, name: s.Name,
-			svcName: svcName, key: key, uid: s.UID,
+			svcName: svcName, key: key, uid: s.UID, slice: &cp,
 		})
 	}
 	slices = nil
@@ -272,9 +275,20 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 			// UID precondition closes the TOCTOU window between the
 			// IsNotFound re-confirm and the delete — a same-named slice
 			// recreated in between is not the object we vetted.
-			if err := c.cs.DiscoveryV1().EndpointSlices(t.ns).
-				Delete(ctx, t.name, kube.UIDDeleteOptions(t.uid, "")); err != nil {
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     c.cs,
+				Obj:    t.slice,
+				Action: "delete-orphan-endpointslice",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return c.cs.DiscoveryV1().EndpointSlices(t.ns).
+					Delete(ctx, t.name, kube.UIDDeleteOptions(t.uid, ""))
+			})
+			if err != nil {
 				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
 			}
 			c.absentStreak.Reset(t.key)
 			delete(absentNow, t.key)
@@ -539,9 +553,20 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		},
 		Delete: func(ctx context.Context, t ghostTarget) error {
 			if t.plan.deleteWhole {
-				if err := c.cs.DiscoveryV1().EndpointSlices(t.ns).
-					Delete(ctx, t.name, kube.UIDDeleteOptions(t.plan.live.UID, "")); err != nil {
+				executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+					CS:     c.cs,
+					Obj:    t.plan.live,
+					Action: "delete-ghost-endpointslice",
+					Now:    now,
+				}, func(ctx context.Context) error {
+					return c.cs.DiscoveryV1().EndpointSlices(t.ns).
+						Delete(ctx, t.name, kube.UIDDeleteOptions(t.plan.live.UID, ""))
+				})
+				if err != nil {
 					return err
+				}
+				if !executed {
+					return reap.ErrSuppressed
 				}
 				for _, k := range t.plan.removedKeys {
 					c.ghostStreak.Reset(k)
@@ -559,9 +584,21 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 			if err != nil {
 				return err
 			}
-			if _, err := c.cs.DiscoveryV1().EndpointSlices(t.ns).Patch(
-				ctx, t.name, types.MergePatchType, payload, metav1.PatchOptions{}); err != nil {
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     c.cs,
+				Obj:    t.plan.live,
+				Action: "strip-ghost-endpointslice-endpoints",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				_, perr := c.cs.DiscoveryV1().EndpointSlices(t.ns).Patch(
+					ctx, t.name, types.MergePatchType, payload, metav1.PatchOptions{})
+				return perr
+			})
+			if err != nil {
 				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
 			}
 			for _, k := range t.plan.removedKeys {
 				c.ghostStreak.Reset(k)

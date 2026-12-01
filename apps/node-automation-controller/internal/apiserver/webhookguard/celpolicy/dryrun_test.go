@@ -123,3 +123,44 @@ func TestCELCircuitBreaker404DoesNotDoubleRefundBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestCELCriticalNS404DoesNotDoubleRefundBudget(t *testing.T) {
+	vap := &admissionv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny-all"},
+		Spec: admissionv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionv1.Fail),
+			MatchConstraints: &admissionv1.MatchResources{
+				ResourceRules: []admissionv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionv1.RuleWithOperations{
+						Rule: admissionv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+					},
+				}},
+			},
+		},
+	}
+	cs := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system"}}, vap)
+	s, g, now := newTestSweeperAndGuard(t, cs)
+	cs.PrependReactor("patch", "*", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingadmissionpolicies"}, "deny-all")
+	})
+
+	t.Setenv("CEL_POLICY_CRITICAL_NS_ENFORCE_ENABLED", "true")
+	heal.ConfigureBudget(2, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	dctx := heal.WithModule(t.Context(), "webhook-guard")
+	snap := makeSnap(dctx, g)
+	ok, unverifiable := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "sibling-grant", 0, *now)
+	if !ok || unverifiable {
+		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
+	}
+
+	census := loadValidatingPolicies(dctx, g)
+	s.sweepCriticalNS(dctx, snap, []*kindCensus{&census})
+
+	ok1, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-1", 0, *now)
+	ok2, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-2", 0, *now)
+	if !ok1 || ok2 {
+		t.Fatalf("budget grants after criticalNS 404: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
+	}
+}

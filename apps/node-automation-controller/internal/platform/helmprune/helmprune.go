@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -265,8 +266,14 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 			if hooks.PreDelete != nil {
 				hooks.PreDelete(cand.s, cand.v, total)
 			}
-			err := cs.CoreV1().Secrets(cand.s.Namespace).Delete(ctx,
-				cand.s.Name, kube.UIDDeleteOptions(cand.s.UID, ""))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     cs,
+				Obj:    cand.s,
+				Action: "prune-helm-release-secret",
+			}, func(ctx context.Context) error {
+				return cs.CoreV1().Secrets(cand.s.Namespace).Delete(ctx,
+					cand.s.Name, kube.UIDDeleteOptions(cand.s.UID, ""))
+			})
 			if apierrors.IsNotFound(err) {
 				// Already gone — another actor won the race; the
 				// prune goal for this slot is met.
@@ -277,6 +284,9 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 					hooks.DeleteFailed(cand.s, err)
 				}
 				return false // try the next-oldest instead of giving up
+			}
+			if !executed {
+				return false
 			}
 			if hooks.Deleted != nil {
 				hooks.Deleted(cand.s, cand.v)

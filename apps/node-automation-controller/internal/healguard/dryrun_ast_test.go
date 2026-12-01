@@ -1,10 +1,9 @@
 // Package healguard holds a source-level AST guard test ensuring all
-// Kubernetes mutating calls (Create, Update, UpdateStatus, Patch,
-// Delete, DeleteCollection, DeleteAllOf, CreateOrUpdate, CreateOrPatch,
-// and kube.TaintNode/UntaintNode/PatchNodeLabels/PodMergePatcher in
-// health checks) in controller domain packages go through the
-// centralized dry-run wrappers in internal/platform/heal or
-// internal/platform/reap.
+// Kubernetes mutating calls (Create, Update, UpdateStatus, UpdateApproval,
+// Patch, Delete, DeleteCollection, DeleteAllOf, CreateOrUpdate,
+// CreateOrPatch, and kube.TaintNode/UntaintNode/PatchNodeLabels/
+// PodMergePatcher) in controller domain packages go through the
+// centralized dry-run wrappers in internal/platform/heal.
 //
 // The package intentionally ships only a _test.go file — nothing here
 // is compiled into the operator binary.
@@ -27,7 +26,6 @@ const (
 	moduleRoot = "../.."
 
 	healImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	reapImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	kubeImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -37,6 +35,7 @@ var scanRoots = []string{
 	"internal/integration",
 	"internal/janitor",
 	"internal/node",
+	"internal/platform/helmprune",
 	"internal/system",
 }
 
@@ -47,24 +46,11 @@ var explicitAllowlist = map[string]string{
 	"internal/health/watchdogs/security/kms_secret_canary_guard.go": "active KMS encryption canary probe",
 }
 
-// kubeHelperAllowlist lists non-health controller-reconciler paths under
-// internal/node/ whose kube.{TaintNode,UntaintNode,PatchNodeLabels} calls
-// operate outside probefw health sweeps under module-specific confirm/breaker
-// gates. Direct client-go mutations (.Patch, .Delete, etc.) in these files
-// remain fully subject to AST guard checks.
-var kubeHelperAllowlist = map[string]string{
-	"internal/node/ciliumtaintreaper/cilium_taint_reaper.go":    "reconciler taint reaper guarded by live Cilium pod UID/health confirm",
-	"internal/node/deadnodesweeper/stateful_holders.go":         "dead-node fence taint guarded by stuck-pod + SNR/override gates",
-	"internal/node/deadnodesweeper/sweep_phases.go":             "dead-node recovery untaint guarded by live NodeReady confirm",
-	"internal/node/kubeletreaper/sweep.go":                      "kubelet reaper taint/untaint guarded by L1 yield + lease + TargetBreaker",
-	"internal/node/nodelabeler/node_labeler.go":                 "node-labeler reconciler syncing worker/labels.txt/compat labels",
-	"internal/node/partitionevictor/partition_evictor_sweep.go": "partition evictor taint/untaint guarded by live node confirm + TargetBreaker",
-}
-
 var mutatingMethods = map[string]bool{
 	"Create":           true,
 	"Update":           true,
 	"UpdateStatus":     true,
+	"UpdateApproval":   true,
 	"Patch":            true,
 	"Delete":           true,
 	"DeleteCollection": true,
@@ -255,11 +241,6 @@ func scanPackage(
 			if !isK8sMethod && !isKubeHelper {
 				return true
 			}
-			if isKubeHelper {
-				if _, ok := kubeHelperAllowlist[pf.relSlash]; ok && !strings.HasPrefix(pf.relSlash, "internal/health/") {
-					return true
-				}
-			}
 
 			fd := enclosingFuncDecl(stack)
 			if isInsideGuardedScope(pf, stack, thinWrappers, localWrappers[fd], guardedVars[fd], guardedFactories, guardedFields) {
@@ -396,24 +377,6 @@ func isCallbackArg(
 				return true
 			}
 		}
-		// Special-case reap.Sweep(..., reap.Options[T]{Delete: <lit>, Confirm: <lit>}).
-		if isReapSweepCall(pf, call) {
-			for _, arg := range call.Args {
-				cl, ok := arg.(*ast.CompositeLit)
-				if !ok {
-					continue
-				}
-				for _, elt := range cl.Elts {
-					kv, ok := elt.(*ast.KeyValueExpr)
-					if !ok || kv.Value != node {
-						continue
-					}
-					if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Delete" || k.Name == "Confirm") {
-						return true
-					}
-				}
-			}
-		}
 		return false
 	}
 
@@ -444,20 +407,8 @@ func wrapperCallbackIndices(
 	return nil
 }
 
-func isReapSweepCall(pf parsedFile, call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Sweep" {
-		return false
-	}
-	pkg, ok := sel.X.(*ast.Ident)
-	if !ok {
-		return false
-	}
-	return pf.imports[pkg.Name] == reapImportPath
-}
-
 // sanctionedCallbackIndices returns the argument indices that hold the
-// guarded callback for sanctioned heal/reap wrappers.
+// guarded callback for sanctioned heal wrappers.
 func sanctionedCallbackIndices(pf parsedFile, call *ast.CallExpr) (map[int]bool, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
@@ -469,18 +420,13 @@ func sanctionedCallbackIndices(pf parsedFile, call *ast.CallExpr) (map[int]bool,
 	}
 	impPath := pf.imports[pkg.Name]
 	fn := sel.Sel.Name
-	switch impPath {
-	case healImportPath:
+	if impPath == healImportPath {
 		switch {
 		case fn == "PatchObject" || fn == "DeleteObject" || fn == "CreateObject":
 			return map[int]bool{2: true}, true
 		case strings.HasPrefix(fn, "StampPersisted"):
 			return map[int]bool{2: true}, true
 		case fn == "ForceDeletePod" || strings.HasPrefix(fn, "DeletePod") || strings.HasPrefix(fn, "EvictPod"):
-			return nil, true
-		}
-	case reapImportPath:
-		if fn == "Sweep" {
 			return nil, true
 		}
 	}
@@ -1030,6 +976,29 @@ func two(ctx context.Context, cs any) {
 		got := scanAllFiles(fset, files)
 		if len(got) != 2 {
 			t.Fatalf("expected 2 violations (unwrapped local wrap + reassigned var), got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("catches UpdateApproval and unwrapped reap.Sweep callbacks", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/node/example/bad.go", `package example
+import (
+	"context"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
+)
+func bad(ctx context.Context, cs any) {
+	cs.UpdateApproval(ctx, "csr-1", nil, nil)
+	reap.Sweep(ctx, nil, []string{"x"}, reap.Options[string]{
+		Delete: func(ctx context.Context, s string) error {
+			return cs.Delete(ctx, s, nil)
+		},
+	})
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (UpdateApproval + unwrapped reap.Sweep Delete), got %d: %v", len(got), got)
 		}
 	})
 }

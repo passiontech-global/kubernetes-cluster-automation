@@ -65,6 +65,11 @@ type Options[T any] struct {
 	OnError func(log logr.Logger, item T, err error)
 }
 
+// ErrSuppressed may be returned by Delete when a dry-run or per-object
+// self-heal guard suppressed the mutation without error. Sweep skips
+// OnError and counts neither deleted nor failed (nor consumes Cap).
+var ErrSuppressed = errors.New("reap: mutation suppressed")
+
 // Sweep runs the shared delete loop over items — the already-vetted
 // target list the caller built during its filter/collect pass. It
 // orders by Less (stable, in place), then per item: cap check,
@@ -128,6 +133,9 @@ func Sweep[T any](ctx context.Context, log logr.Logger, items []T,
 			opts.LogTarget(log, item)
 		}
 		if err := opts.Delete(ctx, item); err != nil {
+			if errors.Is(err, ErrSuppressed) {
+				continue
+			}
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return deleted, failed, false
 			}

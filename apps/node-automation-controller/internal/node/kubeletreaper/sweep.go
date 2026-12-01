@@ -53,11 +53,21 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 			// kube.UntaintNode re-Gets the node inside before patching,
 			// so a stale listed snapshot cannot remove a taint that
 			// is already gone — no separate Get needed here either.
-			if err := kube.UntaintNode(ctx, r.cs, listed.Name, kubeletReaperTaint); err != nil {
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    listed,
+				Action: "untaint-kubelet-reaper-node",
+				Now:    r.now.Now(),
+			}, func(ctx context.Context) error {
+				return kube.UntaintNode(ctx, r.cs, listed.Name, kubeletReaperTaint)
+			})
+			if err != nil {
 				return fmt.Errorf("remove taint %s on node %s: %w",
 					kubeletReaperTaint, listed.Name, err)
 			}
-			log.Info("UNTAINT: kubelet :10250 ok -> taint removed", "node", listed.Name)
+			if executed {
+				log.Info("UNTAINT: kubelet :10250 ok -> taint removed", "node", listed.Name)
+			}
 		} else {
 			log.Info("OK", "node", listed.Name)
 		}
@@ -181,12 +191,22 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		// kubelet restart ends the episode instead of banking
 		// against the next one.
 		now := r.now.Now()
+		var tainted bool
 		allowed, reason, err := heal.WithTargetBreaker(r.queue, name, now, func() (bool, error) {
-			if terr := kube.TaintNode(ctx, r.cs, name, kubeletReaperTaint, "true",
-				corev1.TaintEffectNoSchedule); terr != nil {
+			executed, terr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    node,
+				Action: "taint-kubelet-reaper-node",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return kube.TaintNode(ctx, r.cs, name, kubeletReaperTaint, "true",
+					corev1.TaintEffectNoSchedule)
+			})
+			if terr != nil {
 				return false, fmt.Errorf("taint %s on node %s: %w", kubeletReaperTaint, name, terr)
 			}
-			return true, nil
+			tainted = executed
+			return executed, nil
 		})
 		if !allowed {
 			log.Info("DEFER: heal target circuit open — taint skipped",
@@ -195,6 +215,9 @@ func (r *kubeletReaper) sweep(ctx context.Context, listed *corev1.Node,
 		}
 		if err != nil {
 			return err
+		}
+		if !tainted {
+			return nil
 		}
 		// Delivered — the persistence window's job is done; the next
 		// episode starts from zero.

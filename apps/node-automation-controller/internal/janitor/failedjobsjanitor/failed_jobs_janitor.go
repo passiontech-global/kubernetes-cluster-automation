@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -59,7 +60,8 @@ type failedJobsJanitor struct {
 	// deletes and patches key on, at a fraction of the bytes. Nil in
 	// tests — ListPartialOrFallback's typed fallbacks serve the same
 	// objects identically.
-	meta metadata.Interface
+	meta       metadata.Interface
+	nodeReader kube.CachedNodeReader
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -93,6 +95,7 @@ func Setup(d shared.Deps) error {
 			cs:                     d.CS,
 			dyn:                    d.Dyn,
 			meta:                   d.Meta,
+			nodeReader:             d.CachedClient(),
 			verdict:                d.Maintenance,
 			queue:                  d.Name,
 			now:                    shared.SystemClock,

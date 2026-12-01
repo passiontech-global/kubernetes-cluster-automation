@@ -253,7 +253,10 @@ func (r *certManagerReaper) reapCert(ctx context.Context, cert *unstructured.Uns
 				if derr != nil {
 					return derr
 				}
-				orderDeleted = executed
+				if !executed {
+					return reap.ErrSuppressed
+				}
+				orderDeleted = true
 				return nil
 			},
 			OnError: reap.DeleteErrorHandler("order",

@@ -28,6 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
@@ -117,8 +118,10 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		ns, name, node, reason string
 		uid                    types.UID
 		ageHours               int
+		pod                    *corev1.Pod
 	}
 	var targets []target
+	now := j.now.Now()
 	collectFailed := func(page []corev1.Pod) error {
 		for i := range page {
 			pod := &page[i]
@@ -135,10 +138,11 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 			// the pod object was created — a pod can live for weeks
 			// before eviction, and CreationTimestamp-based aging would
 			// reap a minutes-old eviction the operator has not seen.
-			age := j.now.Now().Sub(evictionTime(pod))
+			age := now.Sub(evictionTime(pod))
 			if age <= evictedPodMaxAge {
 				continue // fresh eviction — keep it inspectable
 			}
+			cp := *pod
 			targets = append(targets, target{
 				ns:       pod.Namespace,
 				name:     pod.Name,
@@ -146,6 +150,7 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 				reason:   pod.Status.Reason,
 				uid:      pod.UID,
 				ageHours: int(age.Hours()),
+				pod:      &cp,
 			})
 		}
 		return nil
@@ -180,8 +185,22 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		Delete: func(ctx context.Context, t target) error {
 			// UID precondition: the listed object is what we vetted —
 			// a same-named pod recreated in between is not ours to reap.
-			return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.pod,
+				Action: "delete-evicted-pod",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),
@@ -224,6 +243,7 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 		ns, name, node, phase, reason string
 		uid                           types.UID
 		ageMinutes                    int
+		pod                           *corev1.Pod
 	}
 	var targets []target
 	keep := map[string]bool{}
@@ -240,6 +260,7 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 			if age < unknownPodMinAge {
 				continue
 			}
+			cp := *pod
 			targets = append(targets, target{
 				ns:         pod.Namespace,
 				name:       pod.Name,
@@ -248,6 +269,7 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 				reason:     pod.Status.Reason,
 				uid:        pod.UID,
 				ageMinutes: int(age.Minutes()),
+				pod:        &cp,
 			})
 		}
 		return nil
@@ -294,8 +316,22 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 				"phase", t.phase, "reason", t.reason, "ageMinutes", t.ageMinutes)
 		},
 		Delete: func(ctx context.Context, t target) error {
-			return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.pod,
+				Action: "delete-unknown-pod",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.cs.CoreV1().Pods(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),

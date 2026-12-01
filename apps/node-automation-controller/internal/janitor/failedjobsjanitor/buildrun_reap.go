@@ -26,6 +26,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -74,6 +75,7 @@ type runTarget struct {
 	ns, name     string
 	uid          types.UID
 	completedFor time.Duration
+	obj          *unstructured.Unstructured
 }
 
 // sweepCompletedRuns walks the runTTLKinds table — a failure on one
@@ -123,6 +125,7 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 					name:         r.GetName(),
 					uid:          r.GetUID(),
 					completedFor: now.Sub(finishedAt),
+					obj:          r.DeepCopy(),
 				})
 			}
 			return nil
@@ -142,9 +145,23 @@ func (j *failedJobsJanitor) sweepCompletedRunKind(ctx context.Context,
 				"completedFor", t.completedFor.Truncate(time.Hour))
 		},
 		Delete: func(ctx context.Context, t runTarget) error {
-			return j.dyn.Resource(gvr).
-				Namespace(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, ""))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.obj,
+				Action: "delete-completed-" + t.kind,
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.dyn.Resource(gvr).
+					Namespace(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, ""))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler(kind,
 			func(t runTarget) string { return t.ns + "/" + t.name },

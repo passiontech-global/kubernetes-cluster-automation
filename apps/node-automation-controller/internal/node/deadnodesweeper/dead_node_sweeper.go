@@ -169,8 +169,9 @@ func (s *deadNodeSweeper) run(ctx context.Context) error {
 			}
 		}
 
-		if err := s.fenceNode(ctx, nodeName, count, viaSNR, hasVolumes, reason, vaCache); err != nil {
-			continue // logged + IncError'd inside
+		fenced, err := s.fenceNode(ctx, n, count, viaSNR, hasVolumes, reason, vaCache)
+		if err != nil || !fenced {
+			continue // error logged + IncError'd inside, or suppressed by dry-run
 		}
 		tainted++
 	}

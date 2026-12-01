@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +20,8 @@ import (
 	metadatafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 )
 
@@ -456,6 +459,51 @@ func TestPruneSupersededHelmSecrets_Base64JSONSizeAndZeroCap(t *testing.T) {
 			if _, err := cs.CoreV1().Secrets("ns1").Get(context.Background(), keep, metav1.GetOptions{}); err != nil {
 				t.Fatalf("secret %s must survive: %v", keep, err)
 			}
+		}
+	})
+}
+
+func TestPruneSupersededHelmSecrets_DryRunAndSelfHealDisabled(t *testing.T) {
+	t.Run("dry-run suppresses secret deletes and skips hooks.Deleted", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{"helmrelease-unlocker": true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		s1 := helmSecret("ns1", "sh.helm.release.v1.rel.v1", "rel", 1, "superseded")
+		s2 := helmSecret("ns1", "sh.helm.release.v1.rel.v2", "rel", 2, "failed")
+		s3 := helmSecret("ns1", "sh.helm.release.v1.rel.v3", "rel", 3, "deployed")
+		cs := fake.NewClientset(s1, s2, s3)
+		var deletes, deletedHook atomic.Int32
+		cs.PrependReactor("delete", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			deletes.Add(1)
+			return false, nil, nil
+		})
+		ctx := heal.WithModule(context.Background(), "helmrelease-unlocker")
+		if _, err := PruneSupersededHelmSecrets(ctx, cs, 0, HelmSecretPruneHooks{
+			Deleted: func(*corev1.Secret, int) { deletedHook.Add(1) },
+		}); err != nil {
+			t.Fatalf("dry-run prune: %v", err)
+		}
+		if deletes.Load() != 0 || deletedHook.Load() != 0 {
+			t.Fatalf("dry-run deleted=%d hook=%d, want (0, 0)", deletes.Load(), deletedHook.Load())
+		}
+	})
+
+	t.Run("passiontech.dev/self-heal disabled on secret suppresses delete", func(t *testing.T) {
+		s1 := helmSecret("ns1", "sh.helm.release.v1.rel.v1", "rel", 1, "superseded")
+		s1.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		s2 := helmSecret("ns1", "sh.helm.release.v1.rel.v2", "rel", 2, "deployed")
+		cs := fake.NewClientset(s1, s2)
+		var deletedHook atomic.Int32
+		if _, err := PruneSupersededHelmSecrets(context.Background(), cs, 0, HelmSecretPruneHooks{
+			Deleted: func(*corev1.Secret, int) { deletedHook.Add(1) },
+		}); err != nil {
+			t.Fatalf("self-heal=disabled prune: %v", err)
+		}
+		if deletedHook.Load() != 0 {
+			t.Fatalf("expected 0 deleted hooks, got %d", deletedHook.Load())
+		}
+		if _, err := cs.CoreV1().Secrets("ns1").Get(context.Background(), s1.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("secret %s with self-heal=disabled was deleted: %v", s1.Name, err)
 		}
 	})
 }

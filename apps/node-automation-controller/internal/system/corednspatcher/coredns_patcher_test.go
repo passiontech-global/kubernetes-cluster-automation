@@ -1278,3 +1278,36 @@ func TestClearExpiredBoostUsesCachedReaderInSteadyState(t *testing.T) {
 		t.Fatalf("steady-state clearExpiredBoost issued %d direct Deployment GETs, want 0", gets)
 	}
 }
+
+func TestCoreDNSPatcherResetsStaleBoostUntilAcrossConfirmDirect(t *testing.T) {
+	now := time.Now()
+	// Stale cached Deployment still carries a 2m boost deadline and drifted replicas;
+	// live Deployment on cs has NO boost annotation (just cleared) and drifted replicas.
+	cachedDep := corednsDeploy("DoNotSchedule", 4)
+	cachedDep.Spec.Replicas = ptr.To(int32(3))
+	cachedDep.Annotations = map[string]string{
+		kube.AnnoCoreDNSBoostUntil: now.Add(2 * time.Minute).UTC().Format(time.RFC3339),
+	}
+	liveDep := corednsDeploy("DoNotSchedule", 4)
+	liveDep.Spec.Replicas = ptr.To(int32(3))
+
+	cs := fake.NewSimpleClientset(liveDep)
+	r := &corednsPatcher{
+		cs:              cs,
+		reader:          stubCoreDNSReader{dep: cachedDep},
+		zoneWhen:        "DoNotSchedule",
+		minDomains:      2,
+		minReplicas:     4,
+		nodesPerReplica: 1,
+		boostReplicas:   2,
+		now:             shared.NewClock(func() time.Time { return now }),
+	}
+	res, err := r.Reconcile(t.Context(), reconcile.Request{})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	// If boostUntil leaked from cachedDep, RequeueAfter would be ~2m instead of the 15m safety net.
+	if res.RequeueAfter < 10*time.Minute {
+		t.Fatalf("RequeueAfter = %s, want >= 10m (stale cached boostUntil leaked across confirmDirect)", res.RequeueAfter)
+	}
+}

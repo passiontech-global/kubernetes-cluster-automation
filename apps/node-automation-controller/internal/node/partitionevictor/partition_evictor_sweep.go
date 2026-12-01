@@ -157,9 +157,20 @@ func (s *partitionSweep) untaintRecovered(ctx context.Context) {
 			s.log.Info("partition condition still True live — untaint skipped", "node", n.Name)
 			continue
 		}
-		if err := kube.UntaintNode(ctx, s.e.cs, n.Name, partitionTaintKey); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     s.e.cs,
+			Obj:    live,
+			Action: "untaint-recovered-partition-node",
+			Now:    s.now,
+		}, func(ctx context.Context) error {
+			return kube.UntaintNode(ctx, s.e.cs, n.Name, partitionTaintKey)
+		})
+		if err != nil {
 			metrics.IncError(s.e.queue)
 			s.log.Error(err, "untaint failed", "node", n.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		s.log.Info("UNTAINT: network partition cleared", "node", n.Name)
@@ -237,11 +248,21 @@ func (s *partitionSweep) taintFlagged(ctx context.Context) {
 		// re-patch churn of a node that will not converge (each
 		// recovery untaint clears the history — see above).
 		// Defer semantics: log, skip this node, never an error.
+		var tainted bool
 		allowed, reason, err := heal.WithTargetBreaker(s.e.queue, name, s.now, func() (bool, error) {
-			if terr := kube.TaintNode(ctx, s.e.cs, name, partitionTaintKey, "true", corev1.TaintEffectNoSchedule); terr != nil {
+			executed, terr := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     s.e.cs,
+				Obj:    live,
+				Action: "taint-partitioned-node",
+				Now:    s.now,
+			}, func(ctx context.Context) error {
+				return kube.TaintNode(ctx, s.e.cs, name, partitionTaintKey, "true", corev1.TaintEffectNoSchedule)
+			})
+			if terr != nil {
 				return false, terr
 			}
-			return true, nil
+			tainted = executed
+			return executed, nil
 		})
 		if !allowed {
 			s.log.Info("DEFER: heal target circuit open — taint skipped",
@@ -252,7 +273,7 @@ func (s *partitionSweep) taintFlagged(ctx context.Context) {
 			s.breakerCharged[name] = false
 			metrics.IncError(s.e.queue)
 			s.log.Error(err, "taint failed", "node", name)
-		} else {
+		} else if tainted {
 			s.breakerCharged[name] = true // grant consumed — evict rides it
 			s.taintedNode[name] = true
 			s.log.Info("TAINT: network partitioned -> NoSchedule", "node", name)

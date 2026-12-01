@@ -17,6 +17,7 @@ package apiserverendpointguard
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 
 	"github.com/go-logr/logr"
@@ -39,12 +40,13 @@ import (
 // decision.
 func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log logr.Logger,
 	epsList []*discoveryv1.EndpointSlice, toRemove, toAdd []string,
-	quarantinedIPs map[string]bool, healthyActive int) error {
+	quarantinedIPs map[string]bool, healthyActive int) (bool, error) {
 
 	copies := deepCopySlices(epsList)
 	dirty := make([]bool, len(copies))
+	nextQuarantined := maps.Clone(quarantinedIPs)
 	for _, ip := range toRemove {
-		quarantinedIPs[ip] = true
+		nextQuarantined[ip] = true
 		log.Info("QUARANTINE: wedged apiserver pulled from kubernetes EndpointSlice",
 			"ip", ip, "remainingHealthy", healthyActive)
 		for i := range copies {
@@ -57,12 +59,12 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 		if i := sliceIdxForIP(copies, ip); i >= 0 && addSliceIP(copies[i], ip) {
 			dirty[i] = true
 		}
-		delete(quarantinedIPs, ip)
+		delete(nextQuarantined, ip)
 		log.Info("RE-ADD: recovered apiserver back in kubernetes EndpointSlice", "ip", ip)
 	}
 	// The primary always carries the annotation — persist it even
 	// when its endpoint set itself was unchanged this cycle.
-	writeQuarantineAnnotation(copies[0], quarantinedIPs)
+	writeQuarantineAnnotation(copies[0], nextQuarantined)
 	mutate := func(target *discoveryv1.EndpointSlice, idx int) {
 		for _, ip := range toRemove {
 			removeSliceIP(target, ip)
@@ -73,15 +75,21 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 			}
 		}
 		if idx == 0 {
-			writeQuarantineAnnotation(target, quarantinedIPs)
+			writeQuarantineAnnotation(target, nextQuarantined)
 		}
 	}
-	for _, err := range g.updateDirtySlices(ctx, copies, dirty, true, mutate) {
+	errs, executed := g.updateDirtySlices(ctx, copies, dirty, true, mutate)
+	for _, err := range errs {
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	if !executed {
+		return false, nil
+	}
+	clear(quarantinedIPs)
+	maps.Copy(quarantinedIPs, nextQuarantined)
+	return true, nil
 }
 
 // applyEndpointsQuarantine is the corev1 Endpoints-SSOT mutation path
@@ -97,25 +105,27 @@ func (g *apiServerEndpointGuard) applySliceQuarantine(ctx context.Context, log l
 func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, log logr.Logger,
 	ep *unstructured.Unstructured, toRemove, toAdd []string,
 	quarantinedIPs map[string]bool, healthyActive int,
-	sliceCopies []*discoveryv1.EndpointSlice, sliceDirty []bool) error {
+	sliceCopies []*discoveryv1.EndpointSlice, sliceDirty []bool) (bool, error) {
 
+	nextQuarantined := maps.Clone(quarantinedIPs)
 	mutated := ep.DeepCopy()
 	for _, ip := range toRemove {
 		removeEndpointIP(mutated, ip)
-		quarantinedIPs[ip] = true
+		nextQuarantined[ip] = true
 		log.Info("QUARANTINE: wedged apiserver pulled from kubernetes endpoints",
 			"ip", ip, "remainingHealthy", healthyActive)
 	}
 	for _, ip := range toAdd {
 		addEndpointIP(mutated, ip)
-		delete(quarantinedIPs, ip)
+		delete(nextQuarantined, ip)
 		log.Info("RE-ADD: recovered apiserver back in kubernetes endpoints", "ip", ip)
 	}
-	writeQuarantineAnnotation(mutated, quarantinedIPs)
+	writeQuarantineAnnotation(mutated, nextQuarantined)
 	// Skip the write when the mutation produced the identical
 	// object — a pure slice-repair cycle (drift retry) would
 	// otherwise churn a no-op Endpoints update every sweep. A
 	// reconciler-wiped annotation still diffs and gets restored.
+	epExecuted := false
 	if !reflect.DeepEqual(mutated.Object, ep.Object) {
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			// Re-GET inside the retry: the endpointslicemirroring
@@ -135,8 +145,8 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 			for _, ip := range toAdd {
 				addEndpointIP(m, ip)
 			}
-			writeQuarantineAnnotation(m, quarantinedIPs)
-			_, err = heal.PatchObject(ctx, heal.MutationOpts{
+			writeQuarantineAnnotation(m, nextQuarantined)
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     g.cs,
 				Obj:    m,
 				Action: "update-apiserver-endpoints",
@@ -145,10 +155,13 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 					Update(ctx, m, metav1.UpdateOptions{})
 				return uerr
 			})
+			if err == nil {
+				epExecuted = executed
+			}
 			return err
 		})
 		if err != nil {
-			return fmt.Errorf("update endpoints/%s: %w", endpointGuardName, err)
+			return false, fmt.Errorf("update endpoints/%s: %w", endpointGuardName, err)
 		}
 	}
 
@@ -162,7 +175,7 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 	// block on drift alone repairs the slice without touching
 	// the Endpoints object at all.
 	mutate := func(target *discoveryv1.EndpointSlice, idx int) {
-		for ip := range quarantinedIPs {
+		for ip := range nextQuarantined {
 			removeSliceIP(target, ip)
 		}
 		for _, ip := range toAdd {
@@ -171,7 +184,8 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 			}
 		}
 	}
-	for i, err := range g.updateDirtySlices(ctx, sliceCopies, sliceDirty, false, mutate) {
+	errs, slicesExecuted := g.updateDirtySlices(ctx, sliceCopies, sliceDirty, false, mutate)
+	for i, err := range errs {
 		if err == nil {
 			continue
 		}
@@ -182,7 +196,12 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 		log.Error(err, "EndpointSlice update failed — retries next cycle",
 			"slice", sliceCopies[i].Name)
 	}
-	return nil
+	if !epExecuted && !slicesExecuted {
+		return false, nil
+	}
+	clear(quarantinedIPs)
+	maps.Copy(quarantinedIPs, nextQuarantined)
+	return true, nil
 }
 
 // updateDirtySlices Updates every dirty slice copy — plus the primary
@@ -200,14 +219,16 @@ func (g *apiServerEndpointGuard) applyEndpointsQuarantine(ctx context.Context, l
 // remaining slices (different error contracts by design).
 func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 	copies []*discoveryv1.EndpointSlice, dirty []bool, updatePrimary bool,
-	mutate func(target *discoveryv1.EndpointSlice, idx int)) []error {
+	mutate func(target *discoveryv1.EndpointSlice, idx int)) ([]error, bool) {
 	errs := make([]error, len(copies))
 	slicesClient := g.cs.DiscoveryV1().EndpointSlices(endpointGuardNS)
+	anyExecuted := false
 	for i, s := range copies {
 		if !dirty[i] && !(updatePrimary && i == 0) {
 			continue
 		}
 		first := true
+		sliceExecuted := false
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			target := s
 			if !first {
@@ -218,11 +239,12 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 				target = fresh.DeepCopy()
 				mutate(target, i)
 				if reflect.DeepEqual(target, fresh) {
+					sliceExecuted = false
 					return nil
 				}
 			}
 			first = false
-			_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 				CS:     g.cs,
 				Obj:    target,
 				Action: "update-apiserver-endpointslice",
@@ -230,14 +252,19 @@ func (g *apiServerEndpointGuard) updateDirtySlices(ctx context.Context,
 				_, uerr := slicesClient.Update(ctx, target, metav1.UpdateOptions{})
 				return uerr
 			})
+			if err == nil {
+				sliceExecuted = executed
+			}
 			return err
 		})
 		if err != nil {
 			errs[i] = fmt.Errorf("update endpointslice/%s: %w", s.Name, err)
 			if updatePrimary {
-				return errs
+				return errs, anyExecuted
 			}
+		} else if sliceExecuted {
+			anyExecuted = true
 		}
 	}
-	return errs
+	return errs, anyExecuted
 }

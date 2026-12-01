@@ -36,7 +36,7 @@ import (
 // module sweeps (~15–30s balances watch-cache reuse against freshness).
 const DefaultSharedCensusTTL = 20 * time.Second
 
-const sharedCensusListTimeout = 2 * time.Minute
+const sharedCensusListTimeout = 30 * time.Second
 
 // SharedCensus caches cluster-wide watch-cache reads (ResourceVersion="0")
 // for Pods, Services, and EndpointSlices over a short TTL and coalesces
@@ -50,6 +50,13 @@ type SharedCensus struct {
 	TTL time.Duration
 	// Now overrides time.Now for deterministic expiry tests. Nil uses time.Now.
 	Now func() time.Time
+	// BaseCtx optionally bounds in-flight singleflight fetches (e.g. manager
+	// shutdown context). Nil defaults to context.Background().
+	BaseCtx context.Context
+
+	initOnce       sync.Once
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 
 	pods     censusSlot[corev1.Pod]
 	services censusSlot[corev1.Service]
@@ -70,6 +77,32 @@ func (c *SharedCensus) ttl() time.Duration {
 		return c.TTL
 	}
 	return DefaultSharedCensusTTL
+}
+
+func (c *SharedCensus) shutdownContext() context.Context {
+	if c == nil {
+		return nil
+	}
+	c.initOnce.Do(func() {
+		parent := c.BaseCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		c.shutdownCtx, c.shutdownCancel = context.WithCancel(parent)
+	})
+	return c.shutdownCtx
+}
+
+// Close cancels any in-flight singleflight list contexts so manager shutdown
+// does not wait for a hung apiserver list. Safe to call on a nil *SharedCensus.
+func (c *SharedCensus) Close() {
+	if c == nil {
+		return
+	}
+	_ = c.shutdownContext()
+	if c.shutdownCancel != nil {
+		c.shutdownCancel()
+	}
 }
 
 func (c *SharedCensus) now() time.Time {
@@ -97,8 +130,17 @@ func (s *censusSlot[T]) invalidate() {
 }
 
 func (s *censusSlot[T]) get(ctx context.Context, ttl time.Duration, nowFn func() time.Time, fetch func(context.Context) ([]T, error)) ([]T, error) {
+	return s.getWithShutdown(ctx, nil, ttl, nowFn, fetch)
+}
+
+func (s *censusSlot[T]) getWithShutdown(ctx, shutdownCtx context.Context, ttl time.Duration, nowFn func() time.Time, fetch func(context.Context) ([]T, error)) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if shutdownCtx != nil {
+		if err := shutdownCtx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	s.mu.Lock()
@@ -112,10 +154,15 @@ func (s *censusSlot[T]) get(ctx context.Context, ttl time.Duration, nowFn func()
 
 	// DoChan decouples individual waiter cancellation from the shared LIST
 	// (preventing one expired caller deadline from failing concurrent waiters)
-	// while still letting each caller observe its own ctx.Done().
+	// while still letting each caller observe its own ctx.Done() and bounding
+	// the shared fetch to shutdownCtx / sharedCensusListTimeout.
 	ch := s.sf.DoChan("list", func() (any, error) {
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedCensusListTimeout)
 		defer cancel()
+		if shutdownCtx != nil {
+			stop := context.AfterFunc(shutdownCtx, cancel)
+			defer stop()
+		}
 		items, err := fetch(fctx)
 		if err != nil {
 			return nil, err
@@ -156,7 +203,7 @@ func (c *SharedCensus) Pods(ctx context.Context, cs kubernetes.Interface) ([]cor
 	if c == nil {
 		return fetch(ctx)
 	}
-	return c.pods.get(ctx, c.ttl(), c.now, fetch)
+	return c.pods.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
 }
 
 // Services returns a cached read-only cluster-wide Service slice (ResourceVersion="0").
@@ -171,7 +218,7 @@ func (c *SharedCensus) Services(ctx context.Context, cs kubernetes.Interface) ([
 	if c == nil {
 		return fetch(ctx)
 	}
-	return c.services.get(ctx, c.ttl(), c.now, fetch)
+	return c.services.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
 }
 
 // EndpointSlices returns a cached read-only cluster-wide EndpointSlice slice
@@ -186,7 +233,7 @@ func (c *SharedCensus) EndpointSlices(ctx context.Context, cs kubernetes.Interfa
 	if c == nil {
 		return fetch(ctx)
 	}
-	return c.slices.get(ctx, c.ttl(), c.now, fetch)
+	return c.slices.getWithShutdown(ctx, c.shutdownContext(), c.ttl(), c.now, fetch)
 }
 
 // InvalidatePods drops any warm Pod cache entry so the next Pods() call re-lists.

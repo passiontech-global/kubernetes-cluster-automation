@@ -16,6 +16,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -77,9 +78,20 @@ func (s *deadNodeSweeper) reconcileRecoveredNodes(ctx context.Context,
 			log.Info("node not Ready live — untaint skipped", "node", n.Name)
 			continue
 		}
-		if err := kube.UntaintNode(ctx, s.cs, n.Name, kube.TaintNodeOutOfService); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     s.cs,
+			Obj:    live,
+			Action: "untaint-recovered-dead-node",
+			Now:    s.now.Now(),
+		}, func(ctx context.Context) error {
+			return kube.UntaintNode(ctx, s.cs, n.Name, kube.TaintNodeOutOfService)
+		})
+		if err != nil {
 			log.Error(err, "untaint failed", "node", n.Name)
 			metrics.IncError(s.queue)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		untainted++

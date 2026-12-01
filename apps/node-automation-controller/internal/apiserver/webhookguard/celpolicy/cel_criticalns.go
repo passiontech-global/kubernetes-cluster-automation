@@ -129,7 +129,6 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 						"kind", p.Kind, "policy", p.Name, "error", err)
 					emitExposed()
 				case kube.IsCRDAbsent(err):
-					heal.RefundGrant(now)
 					log.V(1).Info("WARN: CEL critical-NS exclusion patch target not found (404) — skipping",
 						"kind", p.Kind, "policy", p.Name, "error", err)
 					// Omit emitExposed so critNSEmitted prunes any stale series for the vanished policy.

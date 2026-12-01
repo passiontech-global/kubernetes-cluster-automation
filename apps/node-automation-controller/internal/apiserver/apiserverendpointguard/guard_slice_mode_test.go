@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -19,6 +20,8 @@ import (
 	discoveryv1client "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -472,4 +475,84 @@ func TestKubernetesSlicesUsesStrongRead(t *testing.T) {
 	if len(rec.opts) != 1 || rec.opts[0].ResourceVersion != "" {
 		t.Fatalf("kubernetesSlices ListOptions = %+v, want strong read ResourceVersion=\"\"", rec.opts)
 	}
+}
+
+func TestEndpointGuardDryRunDoesNotCorruptInMemoryState(t *testing.T) {
+	t.Run("EndpointSlice dry-run preserves memQuarantine, quarantineActive, and backend expiry state", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{"apiserver-endpoint-guard": true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		eps := kubeSliceWithQuarantine([]string{"10.0.0.2", "10.0.0.3"}, []string{"10.0.0.9"})
+		cs := fake.NewSimpleClientset(eps)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "33")
+		var updates atomic.Int32
+		cs.PrependReactor("update", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			updates.Add(1)
+			return false, nil, nil
+		})
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.2": {err: errors.New("wedged")},
+			"10.0.0.3": apiHealthyProbe(500),
+			"10.0.0.9": {err: errors.New("still dead")},
+		})
+		g.backends["10.0.0.9"] = &backendProbeState{errStreak: endpointGuardExpireCyc - 1}
+
+		dctx := heal.WithModule(ctx, "apiserver-endpoint-guard")
+		for range endpointGuardErrCycles {
+			if err := g.run(dctx); err != nil {
+				t.Fatalf("dry-run g.run: %v", err)
+			}
+		}
+		if updates.Load() != 0 {
+			t.Fatalf("expected 0 slice updates under dry-run, got %d", updates.Load())
+		}
+		// 10.0.0.2 must NOT enter g.memQuarantine; 10.0.0.9 must remain tracked & un-expired.
+		if g.memQuarantine["10.0.0.2"] {
+			t.Fatal("dry-run corrupted g.memQuarantine with unpersisted 10.0.0.2")
+		}
+		if !g.memQuarantine["10.0.0.9"] || !g.quarantineActive {
+			t.Fatalf("existing quarantine lost under dry-run: mem=%v active=%v", g.memQuarantine, g.quarantineActive)
+		}
+		if g.backends["10.0.0.9"] == nil {
+			t.Fatal("commitExpiredQuarantine ran despite dry-run suppressing SSOT write")
+		}
+	})
+
+	t.Run("Endpoints self-heal audit preserves memQuarantine and quarantineActive", func(t *testing.T) {
+		ep := kubeEndpoints([]string{"10.0.0.1", "10.0.0.2"}, nil, nil)
+		ep.SetAnnotations(map[string]string{kube.AnnoSelfHeal: "audit"})
+		slice := kubeMirrorSlice("kubernetes-89b87", []string{"10.0.0.1", "10.0.0.2"})
+		slice.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
+		cs := fake.NewSimpleClientset(slice)
+		dyn := testutil.NewDynamicClient(ep)
+		fakeServerVersion(cs, "1", "37")
+
+		var writes atomic.Int32
+		cs.PrependReactor("update", "endpointslices", func(ktesting.Action) (bool, runtime.Object, error) {
+			writes.Add(1)
+			return false, nil, nil
+		})
+		dyn.PrependReactor("update", "endpoints", func(ktesting.Action) (bool, runtime.Object, error) {
+			writes.Add(1)
+			return false, nil, nil
+		})
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatalf("audit g.run: %v", err)
+			}
+		}
+		if writes.Load() != 0 {
+			t.Fatalf("expected 0 API writes under self-heal=audit, got %d", writes.Load())
+		}
+		if len(g.memQuarantine) != 0 || g.quarantineActive {
+			t.Fatalf("self-heal=audit corrupted in-memory state: mem=%v active=%v", g.memQuarantine, g.quarantineActive)
+		}
+	})
 }

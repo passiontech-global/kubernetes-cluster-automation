@@ -301,6 +301,7 @@ func (r *corednsPatcher) Reconcile(ctx context.Context, _ reconcile.Request) (ct
 		},
 		NoDriftLog: "probes/resources/topology/replicas already pinned - nothing to do",
 		Drifted: func(d *appsv1.Deployment, wantReplicas int32) bool {
+			boostUntil = time.Time{}
 			boostedReplicas = corednsEffectiveReplicas(wantReplicas,
 				int32(r.boostReplicas), d, now)
 			if until, ok := kube.AnnoTime(d, kube.AnnoCoreDNSBoostUntil); ok &&

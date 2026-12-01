@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -138,11 +139,21 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 		if _, ok := n.Labels[workerRoleLabel]; ok {
 			continue
 		}
-		if err := kube.PatchNodeLabels(ctx, r.cs, n.Name, map[string]string{workerRoleLabel: ""}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    n,
+			Action: "patch-node-worker-label",
+		}, func(ctx context.Context) error {
+			return kube.PatchNodeLabels(ctx, r.cs, n.Name, map[string]string{workerRoleLabel: ""})
+		})
+		if err != nil {
 			// bash exit "$failed" here — the metric must surface a
 			// persistent patch failure even though the sweep continues.
 			metrics.IncError(r.queue)
 			log.Info("WARN: cannot label worker role on node", "node", n.Name, "error", err)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		// Mirror the patch into the in-memory snapshot: the labels.txt
@@ -217,9 +228,19 @@ func (r *nodeLabeler) Reconcile(ctx context.Context, _ reconcile.Request) (ctrl.
 			if cur, ok := node.Labels[key]; ok && cur == val {
 				continue
 			}
-			if err := kube.PatchNodeLabels(ctx, r.cs, name, map[string]string{key: val}); err != nil {
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    node,
+				Action: "patch-node-label",
+			}, func(ctx context.Context) error {
+				return kube.PatchNodeLabels(ctx, r.cs, name, map[string]string{key: val})
+			})
+			if err != nil {
 				metrics.IncError(r.queue)
 				log.Info("WARN: cannot label node", "node", name, "label", label, "error", err)
+				continue
+			}
+			if !executed {
 				continue
 			}
 			// Same in-memory mirror as the worker-role patch: a
@@ -259,9 +280,19 @@ func (r *nodeLabeler) syncCompatLabels(ctx context.Context,
 		if len(compat) == 0 {
 			continue
 		}
-		if err := kube.PatchNodeLabels(ctx, r.cs, n.Name, compat); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     r.cs,
+			Obj:    n,
+			Action: "patch-node-compat-labels",
+		}, func(ctx context.Context) error {
+			return kube.PatchNodeLabels(ctx, r.cs, n.Name, compat)
+		})
+		if err != nil {
 			metrics.IncError(r.queue)
 			log.Info("WARN: cannot sync compat labels", "node", n.Name, "error", err)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		if n.Labels == nil {

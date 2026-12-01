@@ -63,6 +63,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -251,17 +252,29 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 				"pod", t.pod.Namespace+"/"+t.pod.Name, "reason", t.reason)
 		},
 		Delete: func(ctx context.Context, t zombieTarget) error {
-			// The graceful ledger entry is spent whether the delete
-			// lands or not — a failed delete re-arms the shutdown
-			// path next cycle.
-			delete(r.poked, t.key)
 			// UID precondition: the listed object is the zombie we
 			// vetted — a same-named replacement must start its own
 			// graceful cycle, not inherit this delete.
-			if err := r.cs.CoreV1().Pods(t.pod.Namespace).
-				Delete(ctx, t.pod.Name, kube.UIDDeleteOptions(t.pod.UID, "")); err != nil {
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    t.pod,
+				Action: "delete-zombie-sidecar-pod",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return r.cs.CoreV1().Pods(t.pod.Namespace).
+					Delete(ctx, t.pod.Name, kube.UIDDeleteOptions(t.pod.UID, ""))
+			})
+			if err != nil {
+				// The graceful ledger entry is spent whether the delete
+				// lands or fails — a failed delete re-arms the shutdown
+				// path next cycle.
+				delete(r.poked, t.key)
 				return err
 			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			delete(r.poked, t.key)
 			metrics.ZombieSidecarPodsReapedTotal.WithLabelValues(t.pod.Namespace).Inc()
 			return nil
 		},

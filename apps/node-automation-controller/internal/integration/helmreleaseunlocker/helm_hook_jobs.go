@@ -118,7 +118,7 @@ func (u *helmReleaseUnlocker) cleanFailedHookJobs(ctx context.Context, cache *ho
 				return err
 			}
 			if !executed {
-				return nil
+				return reap.ErrSuppressed
 			}
 			if cache != nil {
 				cache.deleted[ns+"/"+j.Name] = true

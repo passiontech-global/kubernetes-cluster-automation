@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -74,7 +75,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 				if j.trashDraining(ctx, s.node, log) {
 					log.Info("SKIP: fresh-worker baseline stamp deferred — .trash-* async deletion still draining",
 						"pod", podName, "node", s.node)
-				} else if err := j.annotateBaseline(ctx, podName, s.usedGiB); err != nil {
+				} else if err := j.annotateBaseline(ctx, pod, s.usedGiB); err != nil {
 					log.Info("WARN: fresh-worker baseline annotate failed",
 						"pod", podName, "error", err)
 				} else {
@@ -134,7 +135,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			"pod", podName, "nodefsOK", s.nodefsOK, "workdirOK", s.workdirOK)
 	}
 
-	if flyOK {
+	if _, dry := heal.DryRunReason(ctx, pod); flyOK && !dry {
 		j.drain(ctx, podName, log)
 	}
 
@@ -148,8 +149,12 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	}
 	oldUID := fresh.UID
 	log.Info("=== delete — init-rm will wipe work-dir ===", "pod", podName)
-	if err := j.deletePod(ctx, podName, oldUID); err != nil {
+	deleted, err := j.deletePod(ctx, fresh)
+	if err != nil {
 		return false, err
+	}
+	if !deleted {
+		return false, nil
 	}
 
 	// Prune while the NEW pod is still inside init-rm — before the
@@ -189,7 +194,7 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 					"preUsedGiB", s.usedGiB, "postUsedGiB", s2.usedGiB)
 				wd = intOr(s2.workdirGiB, s2.workdirOK)
 			} else {
-				if err := j.annotateBaseline(ctx, podName, s2.usedGiB); err != nil {
+				if err := j.annotateBaseline(ctx, np, s2.usedGiB); err != nil {
 					log.Info("WARN: baseline annotate failed", "pod", podName, "error", err)
 				}
 				wd = "0"

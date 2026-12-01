@@ -63,6 +63,7 @@ package ciliumidentityauditor
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -70,7 +71,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
@@ -185,7 +185,7 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	var totalIDs int
 	var profiler securityLabelProfiler
 	idCreated := map[string]time.Time{}
-	idUIDs := map[string]types.UID{}
+	idObjs := map[string]*metav1.PartialObjectMetadata{}
 	err := kube.ListEach(ctx,
 		metav1.ListOptions{Limit: kube.DefaultListPageSize},
 		kube.DynamicPage(a.dyn.Resource(ciliumIdentityGVR)),
@@ -198,7 +198,18 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 					continue
 				}
 				idCreated[id.GetName()] = id.GetCreationTimestamp().Time
-				idUIDs[id.GetName()] = id.GetUID()
+				idObjs[id.GetName()] = &metav1.PartialObjectMetadata{
+					TypeMeta: metav1.TypeMeta{
+						APIVersion: id.GetAPIVersion(),
+						Kind:       id.GetKind(),
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              id.GetName(),
+						UID:               id.GetUID(),
+						CreationTimestamp: id.GetCreationTimestamp(),
+						Annotations:       maps.Clone(id.GetAnnotations()),
+					},
+				}
 			}
 			return nil
 		})
@@ -378,5 +389,5 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 		// behavior (they have been orphaned for days, not seconds).
 		return nil
 	}
-	return a.gcOrphans(ctx, orphans, idCreated, idUIDs, now)
+	return a.gcOrphans(ctx, orphans, idCreated, idObjs, now)
 }

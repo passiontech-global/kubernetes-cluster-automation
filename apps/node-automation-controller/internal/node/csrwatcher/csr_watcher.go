@@ -35,6 +35,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -157,10 +158,22 @@ func (w *csrWatcher) run(ctx context.Context) error {
 				LastUpdateTime:     stamp,
 				LastTransitionTime: stamp,
 			})
-		if _, err := w.cs.CertificatesV1().CertificateSigningRequests().
-			UpdateApproval(ctx, csr.Name, csr, metav1.UpdateOptions{}); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     w.cs,
+			Obj:    csr,
+			Action: "approve-kubelet-serving-csr",
+			Now:    now,
+		}, func(ctx context.Context) error {
+			_, uerr := w.cs.CertificatesV1().CertificateSigningRequests().
+				UpdateApproval(ctx, csr.Name, csr, metav1.UpdateOptions{})
+			return uerr
+		})
+		if err != nil {
 			metrics.IncError(w.queue)
 			log.Error(err, "CSR approval failed", "csr", csr.Name)
+			continue
+		}
+		if !executed {
 			continue
 		}
 		approved++

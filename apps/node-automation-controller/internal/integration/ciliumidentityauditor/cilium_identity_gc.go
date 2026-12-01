@@ -12,10 +12,12 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -27,7 +29,7 @@ import (
 // Ready — capped at ciliumGCMaxDelete per sweep.
 func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 	orphans []string, idCreated map[string]time.Time,
-	idUIDs map[string]types.UID, now time.Time) error {
+	idObjs map[string]*metav1.PartialObjectMetadata, now time.Time) error {
 	log := logf.FromContext(ctx)
 
 	var eligible []string
@@ -106,10 +108,25 @@ func (a *ciliumIdentityAuditor) gcOrphans(ctx context.Context,
 				// and this Delete is not the orphan this sweep vetted
 				// — the apiserver rejects it with a Conflict, reported
 				// through OnError like the NotFound race below.
-				uid := idUIDs[name]
-				if err := a.dyn.Resource(ciliumIdentityGVR).
-					Delete(ctx, name, kube.UIDDeleteOptions(uid, "")); err != nil {
+				obj := idObjs[name]
+				var uid types.UID
+				if obj != nil {
+					uid = obj.UID
+				}
+				executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+					CS:     a.cs,
+					Obj:    obj,
+					Action: "delete-orphan-cilium-identity",
+					Now:    now,
+				}, func(ctx context.Context) error {
+					return a.dyn.Resource(ciliumIdentityGVR).
+						Delete(ctx, name, kube.UIDDeleteOptions(uid, ""))
+				})
+				if err != nil {
 					return err
+				}
+				if !executed {
+					return reap.ErrSuppressed
 				}
 				metrics.CiliumIdentitiesCollectedTotal.Inc()
 				return nil

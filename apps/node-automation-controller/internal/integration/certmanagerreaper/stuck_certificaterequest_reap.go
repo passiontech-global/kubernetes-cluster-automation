@@ -219,7 +219,10 @@ func (r *certManagerReaper) reapStuckCR(ctx context.Context,
 				if derr != nil {
 					return derr
 				}
-				crDeleted = executed
+				if !executed {
+					return reap.ErrSuppressed
+				}
+				crDeleted = true
 				return nil
 			},
 			OnError: reap.DeleteErrorHandler("certificaterequest",

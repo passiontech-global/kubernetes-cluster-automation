@@ -103,6 +103,12 @@ func (c *volumeAttachmentCleaner) stuckTerminatingNodeDead(ctx context.Context,
 // conflict (retried next sweep) rather than a blind overwrite.
 func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 	va *storagev1.VolumeAttachment) error {
+	_, err := c.stripFinalizersExec(ctx, va)
+	return err
+}
+
+func (c *volumeAttachmentCleaner) stripFinalizersExec(ctx context.Context,
+	va *storagev1.VolumeAttachment) (bool, error) {
 	log := logf.FromContext(ctx)
 	// Write-site belt-and-braces: the sweep classifies ONLY a
 	// Terminating VA past the stuck age as a strip target, and the
@@ -113,7 +119,7 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 	if va.DeletionTimestamp == nil {
 		log.Info("SKIP: VA no longer terminating — attacher finalizers stay",
 			"va", va.Name, "node", va.Spec.NodeName)
-		return nil
+		return false, nil
 	}
 	// Nothing to strip: the attacher already drained its finalizer
 	// between the census and the write. Never patch a no-op or count
@@ -121,7 +127,7 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 	if !hasAttacherFinalizer(va) {
 		log.Info("SKIP: VA has no external-attacher finalizer to strip",
 			"va", va.Name, "node", va.Spec.NodeName)
-		return nil
+		return false, nil
 	}
 	kept := make([]string, 0, len(va.Finalizers))
 	for _, f := range va.Finalizers {
@@ -137,7 +143,7 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 		"finalizers", va.Finalizers, "keeping", kept)
 	payload, err := kube.MergePatchFinalizers(va.ResourceVersion, kept)
 	if err != nil {
-		return err
+		return false, err
 	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:     c.cs,
@@ -155,21 +161,21 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 			// The VA was deleted under us — nothing left to strip.
 			log.Info("SKIP: stuck volumeattachment already gone — raced with an external delete",
 				"va", va.Name, "node", va.Spec.NodeName)
-			return nil
+			return false, nil
 		case apierrors.IsConflict(err):
 			// The resourceVersion pin fired — a concurrent attacher
 			// write landed; the strip retries next sweep.
 			log.Info("SKIP: stuck volumeattachment changed since the list — retry next sweep",
 				"va", va.Name, "node", va.Spec.NodeName)
-			return nil
+			return false, nil
 		}
 		metrics.IncError(c.queue)
 		log.Error(err, "stuck volumeattachment finalizer strip failed",
 			"va", va.Name, "node", va.Spec.NodeName)
-		return err
+		return false, err
 	}
 	if !executed {
-		return nil
+		return false, nil
 	}
 	metrics.VolumeAttachmentFinalizersRemovedTotal.
 		WithLabelValues(va.Spec.NodeName).Inc()
@@ -178,7 +184,7 @@ func (c *volumeAttachmentCleaner) stripFinalizers(ctx context.Context,
 	// retire the series once the node is gone (each sweep re-arms it
 	// via the carry-forward while the census still lists the node).
 	c.finalizersRemovedEmitted.Emit(va.Spec.NodeName, va.Spec.NodeName)
-	return nil
+	return true, nil
 }
 
 // sightStuckReadyUnused is the pre-pass collector for the

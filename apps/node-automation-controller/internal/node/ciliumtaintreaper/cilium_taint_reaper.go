@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 )
@@ -234,11 +235,20 @@ func (r *ciliumTaintReaper) Reconcile(ctx context.Context, _ reconcile.Request) 
 			}
 			log.Info("REAP: agent healthy but stale taint -> removing",
 				"node", node.Name, "pod", healthy.Name)
-			if err := kube.UntaintNode(ctx, r.cs, node.Name, kube.TaintCiliumAgentNotReady); err != nil {
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     r.cs,
+				Obj:    node,
+				Action: "untaint-cilium-agent-not-ready",
+			}, func(ctx context.Context) error {
+				return kube.UntaintNode(ctx, r.cs, node.Name, kube.TaintCiliumAgentNotReady)
+			})
+			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("remove taint %s on node %s: %w",
 					kube.TaintCiliumAgentNotReady, node.Name, err)
 			}
-			reaped++
+			if executed {
+				reaped++
+			}
 		} else {
 			pod := onNode[0] // first pod, for diagnostics only
 			log.Info("KEEP: no healthy agent -> taint is doing its job",

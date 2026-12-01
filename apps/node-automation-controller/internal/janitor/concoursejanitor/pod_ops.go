@@ -83,26 +83,27 @@ func (j *concourseWorkdirJanitor) workerReplicas(ctx context.Context) (int32, er
 // until the OLD object is actually gone — `kubectl delete --wait`.
 // "Gone" is uid-scoped: a same-named replacement created before our
 // first poll still confirms the old object's deletion.
-func (j *concourseWorkdirJanitor) deletePod(ctx context.Context, name string, oldUID types.UID) error {
+func (j *concourseWorkdirJanitor) deletePod(ctx context.Context, pod *corev1.Pod) (bool, error) {
 	dctx, cancel := context.WithTimeout(ctx, j.cfg.deleteTimeout)
 	defer cancel()
-	// UID precondition: oldUID was re-fetched right before this call
+	name := pod.Name
+	oldUID := pod.UID
+	// UID precondition: pod was re-fetched right before this call
 	// — if the object already churned to a new UID, the delete must
 	// conflict rather than remove a pod we never vetted.
-	podObj := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: cjNamespace, Name: name, UID: oldUID}}
 	executed, err := heal.DeleteObject(dctx, heal.MutationOpts{
 		CS:     j.cs,
-		Obj:    podObj,
+		Obj:    pod,
 		Action: "delete-concourse-worker-pod",
 	}, func(c context.Context) error {
 		return j.cs.CoreV1().Pods(cjNamespace).Delete(c, name,
 			kube.UIDDeleteOptions(oldUID, ""))
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete pod %s: %w", name, err)
+		return false, fmt.Errorf("delete pod %s: %w", name, err)
 	}
 	if !executed {
-		return nil
+		return false, nil
 	}
 	err = wait.PollUntilContextCancel(dctx, j.cfg.fastPoll, true,
 		func(ctx context.Context) (bool, error) {
@@ -117,9 +118,9 @@ func (j *concourseWorkdirJanitor) deletePod(ctx context.Context, name string, ol
 			return p.UID != oldUID, nil // old object deleted (or still terminating)
 		})
 	if err != nil {
-		return fmt.Errorf("pod %s still present after %s: %w", name, j.cfg.deleteTimeout, err)
+		return false, fmt.Errorf("pod %s still present after %s: %w", name, j.cfg.deleteTimeout, err)
 	}
-	return nil
+	return true, nil
 }
 
 // waitNewPod blocks until a pod with a DIFFERENT uid exists — the old

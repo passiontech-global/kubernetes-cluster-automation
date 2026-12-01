@@ -127,3 +127,77 @@ func TestVeleroRetryBackupConflictDoesNotDoubleRefundBudget(t *testing.T) {
 		t.Fatalf("budget grants after AlreadyExists create failure: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 	}
 }
+
+func TestVeleroCleanWedgedTransferBudgetRefundSemantics(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name     string
+		delErr   error
+		selfHeal string
+		wantFree int // out of max=2 after sibling consumed 1 grant
+	}{
+		{
+			name:     "403 forbidden refunds grant without leaking",
+			delErr:   apierrors.NewForbidden(schema.GroupResource{Group: "velero.io", Resource: "podvolumebackups"}, "pvb-1", nil),
+			wantFree: 1,
+		},
+		{
+			name:     "409 conflict refunds grant without leaking",
+			delErr:   apierrors.NewConflict(schema.GroupResource{Group: "velero.io", Resource: "podvolumebackups"}, "pvb-1", nil),
+			wantFree: 1,
+		},
+		{
+			name:     "404 not found does not double-refund sibling grant",
+			delErr:   apierrors.NewNotFound(schema.GroupResource{Group: "velero.io", Resource: "podvolumebackups"}, "pvb-1"),
+			wantFree: 1,
+		},
+		{
+			name:     "self-heal disabled (!executed) does not double-refund sibling grant",
+			selfHeal: "disabled",
+			wantFree: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heal.ConfigureBudget(2, time.Hour)
+			t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+			pvb := testutil.Unstructured(veleroPVBGVR.GroupVersion().WithKind("PodVolumeBackup"), "apps", "pvb-1", map[string]any{
+				"spec":   map[string]any{"node": "n1"},
+				"status": map[string]any{"phase": "InProgress"},
+			})
+			pvb.SetUID(types.UID("uid-pvb"))
+			if tc.selfHeal != "" {
+				pvb.SetAnnotations(map[string]string{kube.AnnoSelfHeal: tc.selfHeal})
+			}
+			// No agent pod in velero NS -> pvbAgentWedged returns true, podBounced stays false.
+			cs := kfake.NewSimpleClientset()
+			dyn := testutil.NewDynamicClient(pvb)
+			if tc.delErr != nil {
+				dyn.PrependReactor("delete", "podvolumebackups", func(dtesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.delErr
+				})
+			}
+
+			ok, unverifiable := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "sibling-grant", 0, now)
+			if !ok || unverifiable {
+				t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
+			}
+
+			a := &veleroBackupAuditor{
+				cs: cs, dyn: dyn, queue: "velero-backup-auditor", veleroNS: "velero",
+				now: shared.NewClock(func() time.Time { return now }),
+			}
+			acted, bounced := a.cleanWedgedTransfer(t.Context(), veleroPVBGVR, pvb, now.Add(-time.Hour), now, "pvb")
+			if acted || bounced {
+				t.Fatalf("cleanWedgedTransfer = (%v,%v), want (false,false)", acted, bounced)
+			}
+
+			ok1, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-1", 0, now)
+			ok2, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-2", 0, now)
+			if !ok1 || ok2 {
+				t.Fatalf("budget grants after %s: ok1=%v ok2=%v, want ok1=true ok2=false", tc.name, ok1, ok2)
+			}
+		})
+	}
+}

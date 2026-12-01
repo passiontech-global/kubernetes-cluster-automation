@@ -194,6 +194,22 @@ func TestSweepDeleteErrorContinues(t *testing.T) {
 	}
 }
 
+func TestSweepErrSuppressedDoesNotCountDeletedFailedOrCap(t *testing.T) {
+	r := &rec{delErrs: map[string]error{"a": ErrSuppressed, "b": ErrSuppressed}}
+	deleted, failed, capped := Sweep(ctx, logr.Discard(),
+		[]string{"a", "b", "c"}, Options[string]{
+			Cap:       1,
+			LogTarget: r.target(), Delete: r.delete(), OnError: r.onErr(),
+		})
+	if deleted != 1 || failed != 0 || capped {
+		t.Fatalf("Sweep = (%d,%d,%v), want (1,0,false)", deleted, failed, capped)
+	}
+	want := []string{"log:a", "del:a", "log:b", "del:b", "log:c", "del:c"}
+	if !slices.Equal(r.calls, want) {
+		t.Fatalf("calls = %v, want %v", r.calls, want)
+	}
+}
+
 // Nil Confirm/LogTarget/OnError are all legal — a bare cap+delete
 // sweep still tallies correctly.
 func TestSweepNilHooks(t *testing.T) {

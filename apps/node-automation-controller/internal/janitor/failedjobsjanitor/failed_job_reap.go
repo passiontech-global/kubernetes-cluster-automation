@@ -20,6 +20,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -38,6 +39,7 @@ type failedJobTarget struct {
 	uid         types.UID
 	ageHours    int
 	cronJobName string
+	obj         *batchv1.Job
 }
 
 func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
@@ -80,11 +82,13 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 				}
 				if failedAt != nil {
 					if age := now.Sub(failedAt.Time); age > failedJobMaxAge {
+						cp := *job
 						targets = append(targets, failedJobTarget{
 							ns:       job.Namespace,
 							name:     job.Name,
 							uid:      job.UID,
 							ageHours: int(age.Hours()),
+							obj:      &cp,
 						})
 					}
 					continue
@@ -107,12 +111,14 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 				if !eligibleOwner {
 					continue
 				}
+				cp := *job
 				t := failedJobTarget{
 					ns:          job.Namespace,
 					name:        job.Name,
 					uid:         job.UID,
 					ageHours:    int(age.Hours()),
 					cronJobName: cronName,
+					obj:         &cp,
 				}
 				if cronName != "" {
 					succeededCronOwned = append(succeededCronOwned, t)
@@ -138,8 +144,22 @@ func (j *failedJobsJanitor) sweepFailedJobs(ctx context.Context) error {
 			// UID precondition: the listed object is what we vetted — a
 			// same-named Job recreated in between must not inherit the
 			// delete.
-			return j.cs.BatchV1().Jobs(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.obj,
+				Action: "delete-failed-job",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.cs.BatchV1().Jobs(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("job",
 			func(t failedJobTarget) string { return t.ns + "/" + t.name },
@@ -210,8 +230,22 @@ func (j *failedJobsJanitor) sweepSucceededJobs(ctx context.Context, log logr.Log
 				"job", t.ns+"/"+t.name, "completeForHours", t.ageHours)
 		},
 		Delete: func(ctx context.Context, t failedJobTarget) error {
-			return j.cs.BatchV1().Jobs(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.obj,
+				Action: "delete-succeeded-job",
+				Now:    j.now.Now(),
+			}, func(ctx context.Context) error {
+				return j.cs.BatchV1().Jobs(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("succeeded-job",
 			func(t failedJobTarget) string { return t.ns + "/" + t.name },

@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -1608,4 +1609,61 @@ func TestRemediationCRSucceededPrecedenceAndTimedOut(t *testing.T) {
 	if remediationCRSucceeded(timedOutFAR) {
 		t.Fatal("nhc-timed-out FAR CR without Succeeded=True must not read succeeded")
 	}
+}
+
+func TestDeadNodeSweeperDryRunAndSelfHealDisabled(t *testing.T) {
+	t.Run("NODE_AUTOMATION_DRY_RUN_MODULES suppresses fence taint and recovery untaint", func(t *testing.T) {
+		heal.ConfigureDryRun(false, map[string]bool{"dead-node-sweeper": true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		dead := unknownNode("w-dead", 45*time.Minute)
+		recovered := testutil.Node("w-rec", corev1.ConditionTrue, nil, outOfServiceTaint)
+		cs := fake.NewSimpleClientset(
+			dead,
+			recovered,
+			stuckTerminatingPod("apps", "p-dead", "w-dead", 30*time.Minute),
+		)
+		var patches atomic.Int32
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches.Add(1)
+			return false, nil, nil
+		})
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		if err := s.run(heal.WithModule(ctx, "dead-node-sweeper")); err != nil {
+			t.Fatalf("s.run: %v", err)
+		}
+		if patches.Load() != 0 {
+			t.Fatalf("expected 0 node patches under dry-run, got %d", patches.Load())
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w-dead").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("w-dead was tainted despite dry-run")
+		}
+		if !kube.HasTaint(testutil.GetNode(t, cs, "w-rec").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("w-rec was untainted despite dry-run")
+		}
+	})
+
+	t.Run("passiontech.dev/self-heal disabled suppresses fence taint", func(t *testing.T) {
+		dead := unknownNode("w-disabled", 45*time.Minute)
+		dead.Annotations = map[string]string{kube.AnnoSelfHeal: "disabled"}
+		cs := fake.NewSimpleClientset(
+			dead,
+			stuckTerminatingPod("apps", "p-dead", "w-disabled", 30*time.Minute),
+		)
+		var patches atomic.Int32
+		cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches.Add(1)
+			return false, nil, nil
+		})
+		s := deadNodeSweeperFor(cs, deadNodeDynFake(), deadProbe)
+		if err := s.run(heal.WithModule(ctx, "dead-node-sweeper")); err != nil {
+			t.Fatalf("s.run: %v", err)
+		}
+		if patches.Load() != 0 {
+			t.Fatalf("expected 0 node patches with self-heal=disabled, got %d", patches.Load())
+		}
+		if kube.HasTaint(testutil.GetNode(t, cs, "w-disabled").Spec.Taints, kube.TaintNodeOutOfService) {
+			t.Fatal("w-disabled was tainted despite passiontech.dev/self-heal=disabled")
+		}
+	})
 }

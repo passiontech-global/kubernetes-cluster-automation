@@ -223,3 +223,65 @@ func TestSharedCensusSingleflightCoalescesAndInflightInvalidation(t *testing.T) 
 		}
 	})
 }
+
+func TestSharedCensusCloseAndBaseCtxCancelInFlightFetch(t *testing.T) {
+	t.Run("Close cancels in-flight singleflight fetch context", func(t *testing.T) {
+		census := NewSharedCensus(20 * time.Second)
+		entered := make(chan struct{})
+		fetchDone := make(chan error, 1)
+
+		cs := fake.NewSimpleClientset()
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return false, nil, nil
+		})
+
+		go func() {
+			_, err := census.pods.getWithShutdown(t.Context(), census.shutdownContext(), census.ttl(), census.now, func(fctx context.Context) ([]corev1.Pod, error) {
+				close(entered)
+				<-fctx.Done()
+				return nil, fctx.Err()
+			})
+			fetchDone <- err
+		}()
+
+		<-entered
+		census.Close()
+
+		select {
+		case err := <-fetchDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight fetch after Close = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not cancel in-flight singleflight fetch")
+		}
+	})
+
+	t.Run("BaseCtx cancellation cancels in-flight singleflight fetch context", func(t *testing.T) {
+		baseCtx, cancelBase := context.WithCancel(t.Context())
+		census := &SharedCensus{TTL: 20 * time.Second, BaseCtx: baseCtx}
+		entered := make(chan struct{})
+		fetchDone := make(chan error, 1)
+
+		go func() {
+			_, err := census.pods.getWithShutdown(t.Context(), census.shutdownContext(), census.ttl(), census.now, func(fctx context.Context) ([]corev1.Pod, error) {
+				close(entered)
+				<-fctx.Done()
+				return nil, fctx.Err()
+			})
+			fetchDone <- err
+		}()
+
+		<-entered
+		cancelBase()
+
+		select {
+		case err := <-fetchDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight fetch after BaseCtx cancel = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("BaseCtx cancel did not cancel in-flight singleflight fetch")
+		}
+	})
+}

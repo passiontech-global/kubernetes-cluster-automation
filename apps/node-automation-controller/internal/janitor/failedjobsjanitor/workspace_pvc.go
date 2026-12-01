@@ -18,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
 )
@@ -125,19 +126,38 @@ func (j *failedJobsJanitor) runRefDone(ctx context.Context, ns string,
 	return runTerminal(obj), nil
 }
 
+type runRefProbe struct {
+	done bool
+	err  error
+}
+
+type runRefCache map[string]runRefProbe
+
 // runRefsDone reports whether EVERY run ref is gone or terminal — the
 // "nobody will read this workspace again" verdict shared by collect
-// and Confirm. An error is cannot-prove (the caller keeps the claim);
-// a live ref short-circuits the rest so an errored sibling lookup is
-// never paid for a claim that is obviously still owned.
-func (j *failedJobsJanitor) runRefsDone(ctx context.Context, ns string,
+// and Confirm, memoized per phase in cache by (kind, ns, name). An error is
+// cannot-prove (the caller keeps the claim); a live ref short-circuits
+// the rest so an errored sibling lookup is never paid for a claim that
+// is obviously still owned.
+func (j *failedJobsJanitor) runRefsDone(ctx context.Context, cache runRefCache, ns string,
 	refs []workspacePVCRef) (bool, error) {
 	for _, ref := range refs {
-		done, err := j.runRefDone(ctx, ns, ref)
-		if err != nil {
-			return false, err
+		var res runRefProbe
+		key := ref.kind + "\x00" + ns + "\x00" + ref.name
+		if cache != nil {
+			var cached bool
+			res, cached = cache[key]
+			if !cached {
+				res.done, res.err = j.runRefDone(ctx, ns, ref)
+				cache[key] = res
+			}
+		} else {
+			res.done, res.err = j.runRefDone(ctx, ns, ref)
 		}
-		if !done {
+		if res.err != nil {
+			return false, res.err
+		}
+		if !res.done {
 			return false, nil
 		}
 	}
@@ -190,6 +210,7 @@ type orphanWorkspaceTarget struct {
 	uid      types.UID
 	refs     []workspacePVCRef
 	age      time.Duration
+	obj      *metav1.PartialObjectMetadata
 }
 
 // sweepOrphanWorkspacePVCs deletes workspace PVCs whose every run ref
@@ -234,6 +255,7 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 		return pr.err != nil || pr.claims[name]
 	}
 
+	collectRunRefs := runRefCache{}
 	var targets []orphanWorkspaceTarget
 	for i := range pvcs {
 		pvc := &pvcs[i]
@@ -255,16 +277,17 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 		// expensive LIST is paid only for claims whose owners are all
 		// gone/terminal. An errored lookup is left for Confirm to
 		// report (fail closed) rather than silently dropping a claim.
-		refsDone, err := j.runRefsDone(ctx, pvc.Namespace, refs)
+		refsDone, err := j.runRefsDone(ctx, collectRunRefs, pvc.Namespace, refs)
 		if err == nil && !refsDone {
 			continue
 		}
 		if claimed(pvc.Namespace, pvc.Name) {
 			continue
 		}
+		cp := *pvc
 		targets = append(targets, orphanWorkspaceTarget{
 			ns: pvc.Namespace, name: pvc.Name, uid: pvc.UID,
-			refs: refs, age: age,
+			refs: refs, age: age, obj: &cp,
 		})
 	}
 	pvcs = nil
@@ -275,6 +298,7 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 	// N targets in one namespace pay 1 pod LIST instead of N). A nil
 	// map entry records a failed pod LIST (fail closed, metered once).
 	confirmClaims := map[string]map[string]bool{}
+	confirmRunRefs := runRefCache{}
 	deleted, _, capped := reap.Sweep(ctx, log, targets, reap.Options[orphanWorkspaceTarget]{
 		Cap: workspacePVCCap,
 		// Deterministic victims: a capped sweep reaps the same
@@ -298,7 +322,7 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 		// orphaned. Both are still re-checked at confirm time, so
 		// the fail-closed verdict is unchanged.
 		Confirm: func(ctx context.Context, t orphanWorkspaceTarget) (bool, error) {
-			done, err := j.runRefsDone(ctx, t.ns, t.refs)
+			done, err := j.runRefsDone(ctx, confirmRunRefs, t.ns, t.refs)
 			if err != nil {
 				return false, err // cannot prove — keep, report via OnError
 			}
@@ -329,8 +353,22 @@ func (j *failedJobsJanitor) sweepOrphanWorkspacePVCs(ctx context.Context,
 				"owners", t.refs)
 		},
 		Delete: func(ctx context.Context, t orphanWorkspaceTarget) error {
-			return j.cs.CoreV1().PersistentVolumeClaims(t.ns).Delete(ctx, t.name,
-				kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
+				CS:     j.cs,
+				Obj:    t.obj,
+				Action: "delete-orphan-workspace-pvc",
+				Now:    now,
+			}, func(ctx context.Context) error {
+				return j.cs.CoreV1().PersistentVolumeClaims(t.ns).Delete(ctx, t.name,
+					kube.UIDDeleteOptions(t.uid, metav1.DeletePropagationBackground))
+			})
+			if err != nil {
+				return err
+			}
+			if !executed {
+				return reap.ErrSuppressed
+			}
+			return nil
 		},
 		OnError: reap.DeleteErrorHandler("pvc",
 			func(t orphanWorkspaceTarget) string { return t.ns + "/" + t.name },
