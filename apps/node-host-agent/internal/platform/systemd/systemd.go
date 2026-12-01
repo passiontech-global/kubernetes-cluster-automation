@@ -233,6 +233,21 @@ func (c *Client) IsActive(ctx context.Context, unit string) bool {
 	return err == nil && active
 }
 
+// ServiceState returns the unit's ActiveState property ("" on probe
+// failure).
+func (c *Client) ServiceState(ctx context.Context, unit string) string {
+	if c.dbus != nil {
+		state, err := c.dbus.dbusServiceState(ctx, unit)
+		if err == nil {
+			return state
+		}
+		if !c.dbusUnavailable(err) {
+			return ""
+		}
+	}
+	return c.cliServiceState(ctx, unit)
+}
+
 // Enabled mirrors `systemctl is-enabled <unit> >/dev/null` — the
 // runner's WD_TINC_ACTIVE/WD_NEBULA_ACTIVE probes tested the EXIT
 // CODE, not the string: rc=0 covers the whole enabled vocabulary

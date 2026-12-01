@@ -434,8 +434,7 @@ func (r *Runner) maybeFlushNeighbor(ctx context.Context, fam neighFamily,
 		if !spec.on {
 			continue
 		}
-		if _, err := r.deps.RunHostCmd(ctx,
-			"ip", fam.ipFlag, "neigh", "flush", "nud", spec.nud); err != nil {
+		if _, err := r.flushNeighborNUD(ctx, fam, spec.nud); err != nil {
 			logger().Warn("neighbor: ip neigh flush failed",
 				"family", fam.name, "nud", spec.nud, "error", err)
 			continue
@@ -525,8 +524,7 @@ func (r *Runner) bumpNeighborGC(ctx context.Context, fam neighFamily,
 	// Flush FAILED entries — dead slots return to the free pool
 	// now. A failed flush is a Warn, never fatal: the sysctl bump
 	// already landed and still helps.
-	if out, err := r.deps.RunHostCmd(ctx,
-		"ip", fam.ipFlag, "neigh", "flush", "nud", "failed"); err != nil {
+	if out, err := r.flushNeighborNUD(ctx, fam, "failed"); err != nil {
 		logger().Warn("neighbor: ip neigh flush failed",
 			"family", fam.name, "error", err)
 	} else if strings.TrimSpace(out) != "" {
@@ -542,4 +540,11 @@ func (r *Runner) bumpNeighborGC(ctx context.Context, fam neighFamily,
 		logger().Info("neighbor: gc_thresh at ceiling — flush only",
 			"family", fam.name, "entries", entries, "thresh3", thresh3)
 	}
+}
+
+func (r *Runner) flushNeighborNUD(ctx context.Context, fam neighFamily, nud string) (string, error) {
+	if r.deps.NeighFlushFn != nil {
+		return "", r.deps.NeighFlushFn(ctx, fam.name == "ndisc", nud)
+	}
+	return r.deps.RunHostCmd(ctx, "ip", fam.ipFlag, "neigh", "flush", "nud", nud)
 }

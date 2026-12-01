@@ -238,14 +238,8 @@ func (c *cyc) convergeHubMetricsFW() {
 	r, ctx := c.r, c.ctx
 	curChain, err := r.run(ctx, "iptables", "-w", "5", "-S", "HUBMETRICS")
 	chainMatches := err == nil && hubMetricsChainMatches(curChain, plan.rules)
-	hooksMatch := true
-	for _, mport := range plan.ports {
-		if _, cerr := r.run(ctx, "iptables", "-w", "5", "-C", "INPUT",
-			"-p", "tcp", "--dport", mport, "-j", "HUBMETRICS"); cerr != nil {
-			hooksMatch = false
-			break
-		}
-	}
+	inputRules, ierr := r.run(ctx, "iptables", "-w", "5", "-S", "INPUT")
+	hooksMatch := ierr == nil && hubMetricsInputHooksMatch(inputRules, plan.ports)
 	if chainMatches && hooksMatch {
 		return
 	}
@@ -264,7 +258,7 @@ func hubMetricsChainMatches(raw string, want []hubMetricsRule) bool {
 		if line == "" || line == "-N HUBMETRICS" {
 			continue
 		}
-		rule, ok := parseHubMetricsRule(line)
+		rule, ok := parseIPTablesRule(line, "HUBMETRICS")
 		if !ok {
 			return false
 		}
@@ -290,9 +284,25 @@ func hubMetricsChainMatches(raw string, want []hubMetricsRule) bool {
 	return true
 }
 
-func parseHubMetricsRule(line string) (hubMetricsRule, bool) {
+func hubMetricsInputHooksMatch(raw string, ports []string) bool {
+	seen := make(map[string]bool, len(ports))
+	for line := range strings.SplitSeq(raw, "\n") {
+		rule, ok := parseIPTablesRule(strings.TrimSpace(line), "INPUT")
+		if ok && rule.src == "" && rule.target == "HUBMETRICS" {
+			seen[rule.dport] = true
+		}
+	}
+	for _, p := range ports {
+		if !seen[p] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseIPTablesRule(line, chain string) (hubMetricsRule, bool) {
 	fields := strings.Fields(line)
-	if len(fields) < 4 || fields[0] != "-A" || fields[1] != "HUBMETRICS" {
+	if len(fields) < 4 || fields[0] != "-A" || fields[1] != chain {
 		return hubMetricsRule{}, false
 	}
 	var r hubMetricsRule

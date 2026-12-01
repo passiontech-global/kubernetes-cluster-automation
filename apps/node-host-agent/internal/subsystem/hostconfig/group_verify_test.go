@@ -35,4 +35,13 @@ func TestVerifyProbesAreInformational(t *testing.T) {
 	if c.errs != 0 {
 		t.Fatalf("healthy verify counted errors: %d", c.errs)
 	}
+
+	// Direct /proc/sys reads skip forking sysctl -n.
+	beforeSysctl := len(sr.CallsMatching("sysctl -n"))
+	hostWrite(t, r, "/proc/sys/net/ipv4/tcp_congestion_control", "bbr\n")
+	hostWrite(t, r, "/proc/sys/net/core/default_qdisc", "fq\n")
+	c.groupVerify()
+	if got := len(sr.CallsMatching("sysctl -n")); got != beforeSysctl {
+		t.Fatalf("sysctl -n forked despite /proc/sys files: %d -> %d", beforeSysctl, got)
+	}
 }

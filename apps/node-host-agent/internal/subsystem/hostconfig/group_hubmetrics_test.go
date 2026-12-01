@@ -342,7 +342,9 @@ func TestHubMetricsFWNoOpWhenRulesMatch(t *testing.T) {
 			"-A HUBMETRICS -s 10.0.1.30/32 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
 			"-A HUBMETRICS -s 172.29.0.0/24 -p tcp -m tcp --dport 9115 -j ACCEPT\n" +
 			"-A HUBMETRICS -p tcp -m tcp --dport 9115 -j DROP\n",
-		"iptables -w 5 -C INPUT": "",
+		"iptables -w 5 -S INPUT": "-P INPUT ACCEPT\n" +
+			"-A INPUT -p tcp -m tcp --dport 9100 -j HUBMETRICS\n" +
+			"-A INPUT -p tcp -m tcp --dport 9115 -j HUBMETRICS\n",
 	}, nil)
 	r, err := New(Config{NodeName: "node-a", HostRoot: t.TempDir(),
 		VarsDir: vars, NebulaCertsDir: t.TempDir(), Standalone: true, Runner: sr}, nil)
@@ -356,6 +358,18 @@ func TestHubMetricsFWNoOpWhenRulesMatch(t *testing.T) {
 	}
 	if got := sr.CallsMatching("netfilter-persistent"); len(got) > 0 {
 		t.Fatalf("netfilter-persistent save ran without changes: %v", got)
+	}
+	if got := sr.CallsMatching("iptables -w 5 -S INPUT"); len(got) != 1 {
+		t.Fatalf("iptables -w 5 -S INPUT calls = %d, want 1", len(got))
+	}
+	if got := sr.CallsMatching("-C INPUT"); len(got) != 0 {
+		t.Fatalf("legacy per-port -C INPUT probe still ran: %v", got)
+	}
+	if hubMetricsInputHooksMatch("-A INPUT -s 1.2.3.4/32 -p tcp --dport 9100 -j HUBMETRICS\n", []string{"9100"}) {
+		t.Fatal("scoped -s rule must not match global INPUT hook")
+	}
+	if hubMetricsInputHooksMatch("-A INPUT -p tcp --dport 9100 -j HUBMETRICS\n", []string{"9100", "9115"}) {
+		t.Fatal("missing port 9115 must not match")
 	}
 }
 

@@ -63,6 +63,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kmsg"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -263,6 +264,11 @@ type Deps struct {
 	// every host PID-1 namespace (nsenter -t 1 -m -u -i -n -p),
 	// HostRoot-aware so standalone layouts run unwrapped.
 	RunHostCmd func(ctx context.Context, argv ...string) (string, error)
+	// NeighFlushFn evicts neighbor-table entries for one family and
+	// nud state ("failed"/"stale"/"reachable"). Nil in production
+	// defaults to netlinkx.FlushNeighbors with ip neigh flush fallback;
+	// tests injecting RunHostCmd keep the CLI path unless overridden.
+	NeighFlushFn func(ctx context.Context, ipv6 bool, nud string) error
 	// KmsgDevicePaths returns the /dev/kmsg candidates — nil
 	// selects defaultKmsgDevicePaths ("/dev/kmsg" plus the
 	// HostRoot variant).
@@ -336,8 +342,23 @@ func (d Deps) warpDelta(now, prev time.Time) time.Duration {
 
 // New applies the seam defaults and returns the engine.
 func New(d Deps) *Runner {
+	hadRunHostCmd := d.RunHostCmd != nil
 	if d.RunHostCmd == nil {
 		d.RunHostCmd = defaultRunHostCmd(d.HostRoot)
+	}
+	if d.NeighFlushFn == nil && !hadRunHostCmd {
+		runCmd := d.RunHostCmd
+		d.NeighFlushFn = func(ctx context.Context, ipv6 bool, nud string) error {
+			if _, err := netlinkx.FlushNeighbors(1, ipv6, nud); err == nil {
+				return nil
+			}
+			ipFlag := "-4"
+			if ipv6 {
+				ipFlag = "-6"
+			}
+			_, err := runCmd(ctx, "ip", ipFlag, "neigh", "flush", "nud", nud)
+			return err
+		}
 	}
 	if d.KmsgDevicePaths == nil {
 		d.KmsgDevicePaths = defaultKmsgDevicePaths

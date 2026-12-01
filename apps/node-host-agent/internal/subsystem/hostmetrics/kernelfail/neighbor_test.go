@@ -557,3 +557,40 @@ func TestNeighborZeroToNJumpDetectsOverflow(t *testing.T) {
 		t.Fatalf("0 -> 5 table_fulls jump did not trigger bump: v6 gc_thresh3=%s", got)
 	}
 }
+
+func TestNeighborFlushNetlinkSeam(t *testing.T) {
+	f := kfixture(t)
+	nf := seedNeighborFixture(t, f)
+	var flushes []string
+	var hostCmds []string
+	f.r.deps.NeighFlushFn = func(_ context.Context, ipv6 bool, nud string) error {
+		fam := "ipv4"
+		if ipv6 {
+			fam = "ipv6"
+		}
+		flushes = append(flushes, fam+":"+nud)
+		return nil
+	}
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		hostCmds = append(hostCmds, strings.Join(argv, " "))
+		return "", nil
+	}
+	f.r.deps.NeighFlushGuard = true
+	f.r.deps.NeighFlushEvictNudFailed = true
+
+	// Seed high ARP fill (950/1024) to trigger flush guard.
+	var sb strings.Builder
+	sb.WriteString("IP address       HW type     Flags       HW address            Mask     Device\n")
+	for i := range 950 {
+		fmt.Fprintf(&sb, "10.0.%d.%d 0x1 0x2 00:00:00:00:00:01 * eth0\n", i/250, (i%250)+1)
+	}
+	writePrefailFile(t, nf.arp, sb.String())
+
+	f.r.updateNeighborTable(context.Background())
+	if len(flushes) == 0 || flushes[0] != "ipv4:failed" {
+		t.Fatalf("flushes = %v, want ipv4:failed", flushes)
+	}
+	if len(hostCmds) != 0 {
+		t.Fatalf("RunHostCmd unexpectedly called when NeighFlushFn succeeded: %v", hostCmds)
+	}
+}

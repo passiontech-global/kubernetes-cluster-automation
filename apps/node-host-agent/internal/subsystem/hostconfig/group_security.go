@@ -16,7 +16,7 @@ func (c *cyc) groupSecurity() {
 	r, ctx := c.r, c.ctx
 	if c.vb("fail2ban_enabled") {
 		freshInstall := false
-		if out, _ := r.run(ctx, "dpkg-query", "-W", "-f=${db:Status-Status}", "fail2ban"); out != "installed" {
+		if out, _ := r.dpkgQuery(ctx, "-W", "-f=${db:Status-Status}", "fail2ban"); out != "installed" {
 			// runLong: apt install on slow egress outlives the
 			// interactive budget. A failed install aborts the group
 			// (api-lb parity): writing the jail and probing services

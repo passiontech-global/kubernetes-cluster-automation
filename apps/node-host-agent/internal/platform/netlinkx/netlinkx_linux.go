@@ -26,7 +26,9 @@
 package netlinkx
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -225,4 +227,77 @@ func LinkDel(pid int, name string) error {
 		}
 		return h.LinkDel(l)
 	})
+}
+
+// RouteGetVia resolves the gateway IP selected for dst with fwmark in
+// pid's netns — `ip -o route get <dst> mark <mark>` parity without
+// forking. Returns nil gateway when the route is directly connected.
+func RouteGetVia(pid int, dst net.IP, mark uint32) (net.IP, error) {
+	if dst == nil {
+		return nil, errors.New("route get: nil destination")
+	}
+	var via net.IP
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		routes, rerr := h.RouteGetWithOptions(dst, &netlink.RouteGetOptions{Mark: mark})
+		if rerr != nil {
+			return rerr
+		}
+		if len(routes) > 0 && len(routes[0].Gw) > 0 {
+			via = routes[0].Gw
+		}
+		return nil
+	})
+	return via, err
+}
+
+func nudStateBit(nud string) (int, bool) {
+	switch nud {
+	case "failed":
+		return netlink.NUD_FAILED, true
+	case "stale":
+		return netlink.NUD_STALE, true
+	case "reachable":
+		return netlink.NUD_REACHABLE, true
+	default:
+		return 0, false
+	}
+}
+
+// FlushNeighbors deletes neighbor-table entries matching nud ("failed",
+// "stale", "reachable") in pid's netns (`ip -4/-6 neigh flush nud <nud>`
+// parity without forking).
+func FlushNeighbors(pid int, ipv6 bool, nud string) (int, error) {
+	bit, ok := nudStateBit(nud)
+	if !ok {
+		return 0, fmt.Errorf("flush neighbors: unsupported nud state %q", nud)
+	}
+	family := unix.AF_INET
+	if ipv6 {
+		family = unix.AF_INET6
+	}
+	deleted := 0
+	err := withRouteHandle(pid, func(h *netlink.Handle) error {
+		neighs, lerr := h.NeighList(0, family)
+		if lerr != nil {
+			return lerr
+		}
+		var firstErr error
+		for i := range neighs {
+			if neighs[i].State&bit == 0 {
+				continue
+			}
+			if derr := h.NeighDel(&neighs[i]); derr != nil {
+				if errors.Is(derr, unix.ENOENT) {
+					continue
+				}
+				if firstErr == nil {
+					firstErr = derr
+				}
+				continue
+			}
+			deleted++
+		}
+		return firstErr
+	})
+	return deleted, err
 }

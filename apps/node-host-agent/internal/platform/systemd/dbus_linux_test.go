@@ -179,6 +179,12 @@ func TestDBusHelpersAndDisabledPaths(t *testing.T) {
 	if _, err := b.dbusActive(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
 		t.Fatalf("dbusActive = %v", err)
 	}
+	if _, err := b.dbusServiceState(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("dbusServiceState = %v", err)
+	}
+	if err := b.dbusEnable(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("dbusEnable = %v", err)
+	}
 	if _, err := b.dbusExists(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
 		t.Fatalf("dbusExists = %v", err)
 	}

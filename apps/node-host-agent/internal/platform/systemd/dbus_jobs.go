@@ -37,8 +37,12 @@ func (b *dbusBackend) dbusJob(ctx context.Context, unit, method string) error {
 	ch := make(chan string, 1)
 	var jobErr error
 	switch method {
+	case "start":
+		_, jobErr = conn.StartUnitContext(ctx, unit, "replace", ch)
 	case "restart":
 		_, jobErr = conn.RestartUnitContext(ctx, unit, "replace", ch)
+	case "reload":
+		_, jobErr = conn.ReloadUnitContext(ctx, unit, "replace", ch)
 	case "reload-or-restart":
 		_, jobErr = conn.ReloadOrRestartUnitContext(ctx, unit, "replace", ch)
 	case "stop":
@@ -160,6 +164,24 @@ func (b *dbusBackend) dbusDaemonReload(ctx context.Context) error {
 				errDBusUnavailable, err)
 		}
 		return fmt.Errorf("dbus daemon-reload: %w", err)
+	}
+	return nil
+}
+
+// dbusEnable mirrors `systemctl enable <unit>` — Manager.EnableUnitFiles
+// over the private bus (persistent, non-forced).
+func (b *dbusBackend) dbusEnable(ctx context.Context, unit string) error {
+	conn, err := b.systemConn(ctx)
+	if err != nil {
+		return err
+	}
+	if _, _, err := conn.EnableUnitFilesContext(ctx, []string{normalizeUnit(unit)}, false, false); err != nil {
+		if isTransportDead(err) {
+			b.dropConn(conn)
+			return fmt.Errorf("%w: dbus enable %s: %w",
+				errDBusUnavailable, unit, err)
+		}
+		return fmt.Errorf("dbus enable %s: %w", unit, err)
 	}
 	return nil
 }

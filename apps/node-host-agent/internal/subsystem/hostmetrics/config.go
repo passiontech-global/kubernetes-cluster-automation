@@ -263,6 +263,7 @@ type Config struct {
 	aioMaxFile      string
 	maxUserNSFile   string
 	runHostCmd      func(ctx context.Context, argv ...string) (string, error)
+	neighFlushFn    func(ctx context.Context, ipv6 bool, nud string) error
 	kmsgDevicePaths func(hostRoot string) []string
 	// latchExistsFn injects a custom latch existence probe in collectWatchdog for
 	// hermetic ramEpochs testing (nil in production; RAM-only latches use RAMLatches).
@@ -508,8 +509,22 @@ func (c *Config) applyDefaults() {
 	if c.CompactMemoryFile == "" {
 		c.CompactMemoryFile = filepath.Join(c.ProcRoot, "sys", "vm", "compact_memory")
 	}
+	hadRunHostCmd := c.runHostCmd != nil
 	if c.runHostCmd == nil {
 		c.runHostCmd = defaultRunHostCmd(c.HostRoot)
+	}
+	if !hadRunHostCmd && c.neighFlushFn == nil {
+		c.neighFlushFn = func(ctx context.Context, ipv6 bool, nud string) error {
+			if _, err := netlinkx.FlushNeighbors(1, ipv6, nud); err == nil {
+				return nil
+			}
+			ipFlag := "-4"
+			if ipv6 {
+				ipFlag = "-6"
+			}
+			_, err := c.runHostCmd(ctx, "ip", ipFlag, "neigh", "flush", "nud", nud)
+			return err
+		}
 	}
 	if c.kmsgDevicePaths == nil {
 		c.kmsgDevicePaths = defaultKmsgDevicePaths

@@ -53,6 +53,21 @@ func (c *Client) runVerb(ctx context.Context, dbusFn func(context.Context) error
 	return nil
 }
 
+// Start mirrors `systemctl start <unit>`.
+func (c *Client) Start(ctx context.Context, unit string) error {
+	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusJob(dctx, unit, "start") }, "start", unit)
+}
+
+// Enable mirrors `systemctl enable <unit>`.
+func (c *Client) Enable(ctx context.Context, unit string) error {
+	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusEnable(dctx, unit) }, "enable", unit)
+}
+
+// Reload mirrors `systemctl reload <unit>`.
+func (c *Client) Reload(ctx context.Context, unit string) error {
+	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusJob(dctx, unit, "reload") }, "reload", unit)
+}
+
 // Restart mirrors `systemctl restart <unit>`.
 func (c *Client) Restart(ctx context.Context, unit string) error {
 	return c.runVerb(ctx, func(dctx context.Context) error { return c.dbus.dbusJob(dctx, unit, "restart") }, "restart", unit)

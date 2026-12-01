@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
 func TestSystemdVerbsArgv(t *testing.T) {
@@ -175,4 +177,69 @@ func TestEnsureService(t *testing.T) {
 			t.Fatalf("both verbs must run despite failures, cmds = %v", r.cmds)
 		}
 	})
+}
+
+func TestSystemdClientDelegation(t *testing.T) {
+	var seen [][]string
+	client := systemd.New(systemd.Config{
+		HostRoot: "/",
+		RunCmd: func(_ context.Context, argv []string) (string, error) {
+			seen = append(seen, slices.Clone(argv))
+			if len(argv) > 1 && (argv[1] == "is-active" || argv[1] == "show") {
+				return "active\n", nil
+			}
+			return "", nil
+		},
+	})
+	defer client.Close()
+
+	unusedRunner := &stubRunner{}
+	s := Systemd{Client: client, Runner: unusedRunner, Budget: time.Second}
+	ctx := context.Background()
+
+	if err := s.DaemonReload(ctx); err != nil {
+		t.Fatalf("DaemonReload: %v", err)
+	}
+	if active, err := s.Active(ctx, "u.service"); err != nil || !active {
+		t.Fatalf("Active = (%v, %v), want (true, nil)", active, err)
+	}
+	if state := s.ServiceState(ctx, "u.service"); state != "active" {
+		t.Fatalf("ServiceState = %q, want active", state)
+	}
+	if err := s.EnableService(ctx, "u.service"); err != nil {
+		t.Fatalf("EnableService: %v", err)
+	}
+	if err := s.StartService(ctx, "u.service"); err != nil {
+		t.Fatalf("StartService: %v", err)
+	}
+	if err := s.StopService(ctx, "u.service"); err != nil {
+		t.Fatalf("StopService: %v", err)
+	}
+	if err := s.RestartService(ctx, "u.service"); err != nil {
+		t.Fatalf("RestartService: %v", err)
+	}
+	if err := s.ReloadService(ctx, "u.service"); err != nil {
+		t.Fatalf("ReloadService: %v", err)
+	}
+	if len(unusedRunner.cmds) != 0 {
+		t.Fatalf("fallback Runner unexpectedly invoked: %v", unusedRunner.cmds)
+	}
+	want := [][]string{
+		{"systemctl", "daemon-reload"},
+		{"systemctl", "is-active", "u.service"},
+		{"systemctl", "show", "u.service", "-p", "ActiveState", "--value"},
+		{"systemctl", "enable", "u.service"},
+		{"systemctl", "start", "u.service"},
+		{"systemctl", "stop", "u.service"},
+		{"systemctl", "restart", "u.service"},
+		{"systemctl", "reload", "u.service"},
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("seen = %v, want %v", seen, want)
+	}
+	for i := range want {
+		if !slices.Equal(seen[i], want[i]) {
+			t.Fatalf("seen[%d] = %v, want %v", i, seen[i], want[i])
+		}
+	}
 }

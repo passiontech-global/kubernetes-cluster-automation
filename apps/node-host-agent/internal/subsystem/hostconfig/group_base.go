@@ -108,12 +108,19 @@ func (c *cyc) groupBase() {
 		[]byte("# Managed by node-config-agent - BBR for the interdc trunk path\ntcp_bbr\n"), 0o644); ch {
 		changed = true
 	}
-	// One `modprobe -a` fork loads both modules — the loads are
-	// idempotent and both suspects share the merged failure line
-	// (the captured error names the failing module).
-	if _, err := r.run(ctx, "modprobe", "-a", "tcp_bbr", "nf_conntrack"); err != nil {
-		c.err("base: modprobe failed — BBR/conntrack may not apply",
-			"modules", "tcp_bbr,nf_conntrack", "error", err)
+	// Load only modules not already present under /sys/module/*.
+	var missingMods []string
+	for _, mod := range []string{"tcp_bbr", "nf_conntrack"} {
+		if !r.hostModuleLoaded(mod) {
+			missingMods = append(missingMods, mod)
+		}
+	}
+	if len(missingMods) > 0 {
+		args := append([]string{"-a"}, missingMods...)
+		if _, err := r.run(ctx, "modprobe", args...); err != nil {
+			c.err("base: modprobe failed — BBR/conntrack may not apply",
+				"modules", strings.Join(missingMods, ","), "error", err)
+		}
 	}
 	if changed {
 		r.actions.WithLabelValues("sysctl --system").Inc()
@@ -135,7 +142,7 @@ func (c *cyc) groupBase() {
 	// error above, and asserting "" against the live values would
 	// warn forever on nodes that simply don't set it.
 	if pairs := c.sysctlPairs("bbr_sysctls"); len(pairs) > 0 {
-		out, _ := r.run(ctx, "sysctl", "-n", "net.ipv4.tcp_congestion_control", "net.core.default_qdisc")
+		out, _ := r.readCCAndQdisc(ctx)
 		lines := strings.Fields(out)
 		want := []string{c.sysctlVal("bbr_sysctls", 0), c.sysctlVal("bbr_sysctls", 1)}
 		if len(lines) < 2 || lines[0] != want[0] || lines[1] != want[1] {

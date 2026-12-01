@@ -16,10 +16,13 @@ package hostconfig
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +34,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
@@ -123,6 +127,12 @@ type Config struct {
 	// replacement the nodelocaldns guard uses. Nil →
 	// netlinkx.ListenAddrs.
 	ListenAddrsFn func(pid int) (map[string]struct{}, error)
+	// RouteGetViaFn resolves the gateway IP selected for dst with
+	// fwmark in host PID 1's netns — in-process replacement for
+	// `ip -o route get <tgt> mark 0x1000`. Nil on production Runners
+	// defaults to netlinkx.RouteGetVia(1, ...); fake Runners stay on
+	// the CLI seam unless explicitly set.
+	RouteGetViaFn func(dst net.IP, mark uint32) (net.IP, error)
 	// DownloadDir caches fetched archives (nebula/coredns/haproxy deb).
 	DownloadDir string
 	// Standalone marks the on-host systemd deployment (hub/infra/API-LB
@@ -199,6 +209,14 @@ func (c *Config) applyDefaults() {
 	if c.ListenAddrsFn == nil {
 		c.ListenAddrsFn = netlinkx.ListenAddrs
 	}
+	if c.RouteGetViaFn == nil {
+		switch c.Runner.(type) {
+		case NsenterRunner, DirectRunner:
+			c.RouteGetViaFn = func(dst net.IP, mark uint32) (net.IP, error) {
+				return netlinkx.RouteGetVia(1, dst, mark)
+			}
+		}
+	}
 	if c.Clock == nil {
 		c.Clock = timex.NewCell(nil)
 	}
@@ -252,6 +270,20 @@ type Reconciler struct {
 	// single-select Run could never overlap an interval tick with a
 	// watch edge.
 	cycleMu sync.Mutex
+
+	dpkgMu    sync.Mutex
+	dpkgStamp dpkgStatusStamp
+	dpkgCache map[string]dpkgQueryResult
+}
+
+type dpkgStatusStamp struct {
+	mtimeNano int64
+	size      int64
+}
+
+type dpkgQueryResult struct {
+	out string
+	err error
 }
 
 // noteErr attributes a managed-operation failure to the active
@@ -377,8 +409,20 @@ func (r *Reconciler) downloadDir() string {
 func (r *Reconciler) host() converge.Host { return converge.Host{Root: r.cfg.HostRoot} }
 
 // sysd is the systemctl verb seam, same lazy-build reasoning as host.
+// When Runner is a production NsenterRunner/DirectRunner and Config
+// carries a *systemd.Client, verbs route through Client (D-Bus first,
+// CLI fallback); test Runners stay on the Runner seam.
 func (r *Reconciler) sysd() converge.Systemd {
-	return converge.Systemd{Runner: r.cfg.Runner, Budget: r.cfg.CmdTimeout}
+	var client *systemd.Client
+	switch r.cfg.Runner.(type) {
+	case NsenterRunner, DirectRunner:
+		client = r.cfg.Systemd
+	}
+	return converge.Systemd{
+		Client: client,
+		Runner: r.cfg.Runner,
+		Budget: r.cfg.CmdTimeout,
+	}
 }
 
 // run is a runner shorthand — failures are logged at Debug inside
@@ -400,7 +444,87 @@ func (r *Reconciler) runLong(ctx context.Context, name string, args ...string) (
 }
 
 func (r *Reconciler) runBudget(ctx context.Context, budget time.Duration, name string, args ...string) (string, error) {
+	if name == "apt-get" || (name == "env" && slices.Contains(args, "apt-get")) {
+		r.invalidateDpkgCache()
+	}
 	return converge.RunBudget(ctx, r.cfg.Runner, budget, name, args...)
+}
+
+func (r *Reconciler) invalidateDpkgCache() {
+	r.dpkgMu.Lock()
+	r.dpkgCache = nil
+	r.dpkgStamp = dpkgStatusStamp{}
+	r.dpkgMu.Unlock()
+}
+
+// dpkgQuery runs `dpkg-query <args...>` cached by /var/lib/dpkg/status
+// (mtime, size) when the status file exists under HostRoot. Missing status
+// files (test tempdirs) skip caching, and apt-get invocations clear it.
+func (r *Reconciler) dpkgQuery(ctx context.Context, args ...string) (string, error) {
+	fi, serr := os.Stat(r.hp("/var/lib/dpkg/status"))
+	if serr != nil {
+		return r.run(ctx, "dpkg-query", args...)
+	}
+	stamp := dpkgStatusStamp{mtimeNano: fi.ModTime().UnixNano(), size: fi.Size()}
+	key := strings.Join(args, "\x00")
+
+	r.dpkgMu.Lock()
+	if r.dpkgStamp != stamp {
+		r.dpkgCache = nil
+		r.dpkgStamp = stamp
+	} else if res, ok := r.dpkgCache[key]; ok {
+		r.dpkgMu.Unlock()
+		return res.out, res.err
+	}
+	r.dpkgMu.Unlock()
+
+	out, err := r.run(ctx, "dpkg-query", args...)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return out, err
+	}
+	r.dpkgMu.Lock()
+	if r.dpkgStamp == stamp {
+		if r.dpkgCache == nil {
+			r.dpkgCache = map[string]dpkgQueryResult{}
+		}
+		r.dpkgCache[key] = dpkgQueryResult{out: out, err: err}
+	}
+	r.dpkgMu.Unlock()
+	return out, err
+}
+
+func (r *Reconciler) readHostKernelFile(path string) (string, bool) {
+	if b, err := os.ReadFile(r.hp(path)); err == nil {
+		return strings.TrimSpace(string(b)), true
+	}
+	if r.cfg.HostRoot == defaultHostRoot {
+		if b, err := os.ReadFile(path); err == nil {
+			return strings.TrimSpace(string(b)), true
+		}
+	}
+	return "", false
+}
+
+func (r *Reconciler) hostModuleLoaded(mod string) bool {
+	p := "/sys/module/" + mod
+	if _, err := os.Stat(r.hp(p)); err == nil {
+		return true
+	}
+	if r.cfg.HostRoot == defaultHostRoot {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Reconciler) readCCAndQdisc(ctx context.Context) (string, error) {
+	cc, ok1 := r.readHostKernelFile("/proc/sys/net/ipv4/tcp_congestion_control")
+	qd, ok2 := r.readHostKernelFile("/proc/sys/net/core/default_qdisc")
+	if ok1 && ok2 {
+		return cc + "\n" + qd, nil
+	}
+	return r.run(ctx, "sysctl", "-n", "net.ipv4.tcp_congestion_control", "net.core.default_qdisc")
 }
 
 // writeManaged writes content to HostRoot+path atomically when it

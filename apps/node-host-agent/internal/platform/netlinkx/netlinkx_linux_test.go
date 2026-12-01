@@ -4,12 +4,14 @@ package netlinkx
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -188,5 +190,33 @@ func TestParseDiagCensusMultiBatchAndMixedFamilies(t *testing.T) {
 	}
 	if gotEndpoints["192.168.1.2:443"] != 1 {
 		t.Fatalf("v4 192.168.1.2:443 count=%d want 1", gotEndpoints["192.168.1.2:443"])
+	}
+}
+
+func TestRouteGetViaAndFlushNeighbors(t *testing.T) {
+	pid := os.Getpid()
+	if gw, err := RouteGetVia(pid, net.ParseIP("127.0.0.1"), 0); err != nil || gw != nil {
+		t.Fatalf("RouteGetVia(127.0.0.1) = (%v, %v), want (nil, nil)", gw, err)
+	}
+	if _, err := RouteGetVia(pid, nil, 0); err == nil {
+		t.Fatal("RouteGetVia(nil) expected error")
+	}
+	if _, err := FlushNeighbors(pid, false, "bogus"); err == nil {
+		t.Fatal("FlushNeighbors(bogus) expected error")
+	}
+	for state, wantBit := range map[string]int{
+		"failed":    netlink.NUD_FAILED,
+		"stale":     netlink.NUD_STALE,
+		"reachable": netlink.NUD_REACHABLE,
+	} {
+		if got, ok := nudStateBit(state); !ok || got != wantBit {
+			t.Fatalf("nudStateBit(%q) = (%#x, %v), want (%#x, true)", state, got, ok, wantBit)
+		}
+	}
+	// Non-root test runners cannot delete live host ARP entries if a
+	// NUD_FAILED entry currently exists; EPERM proves the netlink
+	// NeighList+NeighDel path ran without forking `ip`.
+	if _, err := FlushNeighbors(pid, false, "failed"); err != nil && !errors.Is(err, unix.EPERM) {
+		t.Fatalf("FlushNeighbors(failed): unexpected err = %v", err)
 	}
 }

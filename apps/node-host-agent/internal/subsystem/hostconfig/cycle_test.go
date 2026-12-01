@@ -120,3 +120,45 @@ func TestTopologyPlainListAndScalars(t *testing.T) {
 		t.Fatalf("topologyPlain(scalar) = %v", v)
 	}
 }
+
+func TestDpkgQueryCacheAndInvalidation(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(map[string]string{
+		"dpkg-query -W -f=${Status} fail2ban": "install ok installed",
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(), VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/var/lib/dpkg/status", "Package: fail2ban\n")
+	c := loadCyc(t, r, vars, "node-b")
+	ctx := context.Background()
+
+	if !c.dpkgInstalled(ctx, "fail2ban") {
+		t.Fatal("first dpkgInstalled = false")
+	}
+	if !c.dpkgInstalled(ctx, "fail2ban") {
+		t.Fatal("cached dpkgInstalled = false")
+	}
+	if got := len(sr.CallsMatching("dpkg-query")); got != 1 {
+		t.Fatalf("dpkg-query calls = %d, want 1 (cached)", got)
+	}
+
+	// apt-get invalidates cache even before /var/lib/dpkg/status changes.
+	_, _ = r.runLong(ctx, "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "x")
+	if !c.dpkgInstalled(ctx, "fail2ban") {
+		t.Fatal("post-apt dpkgInstalled = false")
+	}
+	if got := len(sr.CallsMatching("dpkg-query")); got != 2 {
+		t.Fatalf("post-apt dpkg-query calls = %d, want 2", got)
+	}
+
+	// Status file size/mtime change invalidates cache.
+	hostWrite(t, r, "/var/lib/dpkg/status", "Package: fail2ban\nStatus: install ok installed\n")
+	if !c.dpkgInstalled(ctx, "fail2ban") {
+		t.Fatal("post-status-edit dpkgInstalled = false")
+	}
+	if got := len(sr.CallsMatching("dpkg-query")); got != 3 {
+		t.Fatalf("post-status-edit dpkg-query calls = %d, want 3", got)
+	}
+}

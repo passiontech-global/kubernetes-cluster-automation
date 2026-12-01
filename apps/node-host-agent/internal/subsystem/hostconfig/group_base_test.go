@@ -938,3 +938,23 @@ func TestK0sControllerKillModeDropIn(t *testing.T) {
 		}
 	})
 }
+
+func TestBaseSkipsModprobeAndSysctlWhenKernelFilesExist(t *testing.T) {
+	r, sr, c := baseFixture(t, "")
+	if err := os.MkdirAll(filepath.Join(r.cfg.HostRoot, "sys/module/tcp_bbr"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(r.cfg.HostRoot, "sys/module/nf_conntrack"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/proc/sys/net/ipv4/tcp_congestion_control", "bbr\n")
+	hostWrite(t, r, "/proc/sys/net/core/default_qdisc", "fq\n")
+
+	c.groupBase()
+	if got := sr.CallsMatching("modprobe"); len(got) != 0 {
+		t.Fatalf("modprobe ran despite /sys/module entries: %v", got)
+	}
+	if got := sr.CallsMatching("sysctl -n"); len(got) != 0 {
+		t.Fatalf("sysctl -n ran despite /proc/sys entries: %v", got)
+	}
+}

@@ -75,6 +75,7 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		RunHostCmd: func(ctx context.Context, argv ...string) (string, error) {
 			return c.cfg.runHostCmd(ctx, argv...)
 		},
+		NeighFlushFn: c.cfg.neighFlushFn,
 		KmsgDevicePaths: func(hostRoot string) []string {
 			return c.cfg.kmsgDevicePaths(hostRoot)
 		},

@@ -13,8 +13,7 @@ func (c *cyc) groupVerify() {
 		logger().Warn("hostconfig verify: cp_endpoint does not resolve",
 			"cp_endpoint", c.v("cp_endpoint"), "error", err)
 	}
-	if out, err := c.r.run(c.ctx, "sysctl", "-n",
-		"net.ipv4.tcp_congestion_control", "net.core.default_qdisc"); err == nil {
+	if out, err := c.r.readCCAndQdisc(c.ctx); err == nil {
 		logger().Info("hostconfig verify: cc/qdisc", "sysctl", out)
 	} else {
 		logger().Warn("hostconfig verify: cc/qdisc unreadable", "error", err)

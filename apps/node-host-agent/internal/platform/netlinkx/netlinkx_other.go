@@ -8,6 +8,7 @@ package netlinkx
 
 import (
 	"errors"
+	"net"
 
 	"github.com/vishvananda/netlink"
 )
@@ -47,3 +48,9 @@ func DestroyStuckSynSent(int, uint8, int) (int, error) {
 
 // ListenAddrs refuses off Linux.
 func ListenAddrs(int) (map[string]struct{}, error) { return nil, errNotLinux }
+
+// RouteGetVia refuses off Linux.
+func RouteGetVia(int, net.IP, uint32) (net.IP, error) { return nil, errNotLinux }
+
+// FlushNeighbors refuses off Linux.
+func FlushNeighbors(int, bool, string) (int, error) { return 0, errNotLinux }

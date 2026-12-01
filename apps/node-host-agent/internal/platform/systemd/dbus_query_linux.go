@@ -224,6 +224,19 @@ func (b *dbusBackend) dbusActive(ctx context.Context, unit string) (bool, error)
 	return false, fmt.Errorf("%s: unexpected ActiveState %q", unit, state)
 }
 
+// dbusServiceState returns the unit's ActiveState property via D-Bus
+// ("inactive" on missing unit).
+func (b *dbusBackend) dbusServiceState(ctx context.Context, unit string) (string, error) {
+	v, err := b.unitProp(ctx, unit, "ActiveState")
+	if err != nil {
+		if isNotFoundErr(err) {
+			return "inactive", nil
+		}
+		return "", fmt.Errorf("dbus Get ActiveState %s: %w", unit, err)
+	}
+	return propString(v), nil
+}
+
 // dbusExists mirrors `systemctl show -p LoadState` — the unit_load_
 // state_table vocabulary maps identically to the systemctl path.
 func (b *dbusBackend) dbusExists(ctx context.Context, unit string) (bool, error) {

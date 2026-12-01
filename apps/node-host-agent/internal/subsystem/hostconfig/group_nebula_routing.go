@@ -7,6 +7,7 @@ package hostconfig
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -68,16 +69,13 @@ func (c *cyc) nebulaRouting() {
 			}
 		}
 		for _, tgt := range t.Targets {
-			out, err := r.run(ctx, "ip", "-o", "route", "get", tgt, "mark", "0x1000")
-			if err != nil {
-				logger().Debug("T5b/hub: hairpin probe failed — skipping target",
-					"target", tgt, "error", err)
+			via, ok := c.hairpinVia(tgt)
+			if !ok {
 				continue
 			}
-			m := hairpinViaRe.FindStringSubmatch(out)
-			if m != nil && meshIPs[m[1]] {
+			if meshIPs[via] {
 				logger().Info("T5b/hub: pruning hairpin route via mesh IP",
-					"target", tgt, "via", m[1])
+					"target", tgt, "via", via)
 				if _, err := r.run(ctx, "ip", "route", "del", tgt+"/32", "table", "main"); err != nil {
 					// Best-effort prune — the live ip-rule converge
 					// below still routes the target correctly.
@@ -247,4 +245,33 @@ func nodeIP(c *cyc) string {
 		return string(m[1])
 	}
 	return c.t.Markers[c.t.MeshName]
+}
+
+// hairpinVia resolves the gateway IP for tgt with mark 0x1000 via
+// netlink first (when wired) and falls back to `ip -o route get`.
+func (c *cyc) hairpinVia(tgt string) (string, bool) {
+	if fn := c.r.cfg.RouteGetViaFn; fn != nil {
+		if dst := net.ParseIP(tgt); dst != nil {
+			gw, err := fn(dst, 0x1000)
+			if err == nil {
+				if gw == nil {
+					return "", false
+				}
+				return gw.String(), true
+			}
+			logger().Debug("T5b/hub: netlink route get failed — falling back to ip CLI",
+				"target", tgt, "error", err)
+		}
+	}
+	out, err := c.r.run(c.ctx, "ip", "-o", "route", "get", tgt, "mark", "0x1000")
+	if err != nil {
+		logger().Debug("T5b/hub: hairpin probe failed — skipping target",
+			"target", tgt, "error", err)
+		return "", false
+	}
+	m := hairpinViaRe.FindStringSubmatch(out)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
 }

@@ -5,7 +5,9 @@ package hostconfig
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1271,5 +1273,54 @@ func TestNebulaPref1499OrderingAndRestartRetention(t *testing.T) {
 	idxDel1499 := strings.Index(tincScript, "ip rule del pref 1499")
 	if idxDel1500 < 0 || idxDel1499 < 0 || idxDel1500 >= idxDel1499 {
 		t.Fatalf("tinc rollback must delete pref 1500 (%d) before pref 1499 (%d)", idxDel1500, idxDel1499)
+	}
+}
+
+func TestHairpinNetlinkRouteGetAndFallback(t *testing.T) {
+	vars := writeVarsDir(t, "")
+
+	// 1. Netlink seam returns mesh IP: prunes route without forking `ip -o route get`.
+	sr1 := newScripted(nil, nil)
+	r1, err := New(Config{
+		NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr1,
+		RouteGetViaFn: func(dst net.IP, mark uint32) (net.IP, error) {
+			if mark != 0x1000 || dst.String() != "10.0.2.20" {
+				t.Fatalf("unexpected RouteGetViaFn(%v, %#x)", dst, mark)
+			}
+			return net.ParseIP("10.0.1.30"), nil
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r1, vars, "node-a").nebulaRouting()
+	if got := sr1.CallsMatching("route get"); len(got) != 0 {
+		t.Fatalf("ip -o route get forked despite RouteGetViaFn: %v", got)
+	}
+	if got := sr1.CallsMatching("ip route del 10.0.2.20/32 table main"); len(got) != 1 {
+		t.Fatalf("hairpin route del = %v, want 1", got)
+	}
+
+	// 2. Netlink seam fails: falls back to `ip -o route get`.
+	sr2 := newScripted(map[string]string{
+		"ip -o route get 10.0.2.20 mark 0x1000": "10.0.2.20 via 10.0.1.30 dev eth0\n",
+	}, nil)
+	r2, err := New(Config{
+		NodeName: "node-a", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr2,
+		RouteGetViaFn: func(net.IP, uint32) (net.IP, error) {
+			return nil, errors.New("netlink unavailable")
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-a").nebulaRouting()
+	if got := sr2.CallsMatching("ip -o route get 10.0.2.20 mark 0x1000"); len(got) != 1 {
+		t.Fatalf("fallback ip -o route get = %v, want 1", got)
+	}
+	if got := sr2.CallsMatching("ip route del 10.0.2.20/32 table main"); len(got) != 1 {
+		t.Fatalf("fallback hairpin route del = %v, want 1", got)
 	}
 }

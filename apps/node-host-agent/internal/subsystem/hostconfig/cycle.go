@@ -177,14 +177,14 @@ func (c *cyc) nebDev() string { return c.t.Vars.StrDef("interdc_nebula_dev", "ne
 // doesn't fork apt (and take the dpkg lock) for packages the host
 // already satisfies.
 func (c *cyc) dpkgInstalled(ctx context.Context, pkg string) bool {
-	out, _ := c.r.run(ctx, "dpkg-query", "-W", "-f=${Status}", pkg)
+	out, _ := c.r.dpkgQuery(ctx, "-W", "-f=${Status}", pkg)
 	return strings.Contains(out, "install ok installed")
 }
 
 // dpkgVersionSatisfied reports whether pkg is installed and its version
 // is >= minVer (when minVer != "") via `dpkg --compare-versions`.
 func (c *cyc) dpkgVersionSatisfied(ctx context.Context, pkg, minVer string) bool {
-	out, _ := c.r.run(ctx, "dpkg-query", "-W", "-f=${Status} ${Version}", pkg)
+	out, _ := c.r.dpkgQuery(ctx, "-W", "-f=${Status} ${Version}", pkg)
 	if !strings.Contains(out, "install ok installed") {
 		return false
 	}
@@ -206,7 +206,7 @@ func (c *cyc) dpkgVersionSatisfied(ctx context.Context, pkg, minVer string) bool
 // install of the same group so the statuses read consistently.
 func (c *cyc) dpkgMissing(ctx context.Context, pkgs ...string) []string {
 	args := append([]string{"-W", "-f=${binary:Package}\t${Status}\n"}, pkgs...)
-	out, _ := c.r.run(ctx, "dpkg-query", args...)
+	out, _ := c.r.dpkgQuery(ctx, args...)
 	seen := map[string]bool{}
 	for ln := range strings.SplitSeq(out, "\n") {
 		f := strings.Split(ln, "\t")

@@ -112,6 +112,14 @@ func (c *Client) cliExists(ctx context.Context, unit string) (bool, error) {
 	return parseLoadStateWord(unit, strings.TrimSpace(out)), nil
 }
 
+func (c *Client) cliServiceState(ctx context.Context, unit string) string {
+	out, err := c.systemctl(ctx, "show", unit, "-p", "ActiveState", "--value")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // cliActiveAge is the systemctl show -p
 // ActiveEnterTimestampMonotonic fallback for ActiveAge — the
 // formatted ActiveEnterTimestamp ("Sun 2026-01-04 10:11:12 UTC") is

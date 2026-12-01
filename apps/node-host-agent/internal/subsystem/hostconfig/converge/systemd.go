@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
 )
 
-// Systemd drives systemctl through a Runner under a per-command
-// Budget (see RunBudget — a wedged systemctl must fail, not hang
-// the converge).
+// Systemd drives unit control through Client (D-Bus with CLI fallback
+// when configured) or falls back directly to Runner under a per-command
+// Budget when Client is nil.
 type Systemd struct {
+	Client *systemd.Client
 	Runner Runner
 	Budget time.Duration
 }
@@ -24,7 +27,19 @@ func (s Systemd) run(ctx context.Context, args ...string) (string, error) {
 	return RunBudget(ctx, s.Runner, s.Budget, "systemctl", args...)
 }
 
+func (s Systemd) withBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, has := ctx.Deadline(); !has && s.Budget > 0 {
+		return context.WithTimeout(ctx, s.Budget)
+	}
+	return ctx, func() {}
+}
+
 func (s Systemd) DaemonReload(ctx context.Context) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.DaemonReload(bctx)
+	}
 	_, err := s.run(ctx, "daemon-reload")
 	return err
 }
@@ -40,6 +55,11 @@ func (s Systemd) DaemonReload(ctx context.Context) error {
 // fail closed instead of reading the failure as "down". The old
 // single-word IsActive below keeps folding that failure to false.
 func (s Systemd) Active(ctx context.Context, unit string) (bool, error) {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Active(bctx, unit)
+	}
 	out, err := s.run(ctx, "is-active", unit)
 	switch strings.TrimSpace(out) {
 	case "active":
@@ -68,31 +88,61 @@ func (s Systemd) IsActive(ctx context.Context, unit string) bool {
 // ServiceState returns the unit's ActiveState property ("" on
 // failure — a unit that cannot be queried is treated as unknown).
 func (s Systemd) ServiceState(ctx context.Context, unit string) string {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.ServiceState(bctx, unit)
+	}
 	out, _ := s.run(ctx, "show", unit, "-p", "ActiveState", "--value")
 	return strings.TrimSpace(out)
 }
 
 func (s Systemd) EnableService(ctx context.Context, unit string) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Enable(bctx, unit)
+	}
 	_, err := s.run(ctx, "enable", unit)
 	return err
 }
 
 func (s Systemd) StartService(ctx context.Context, unit string) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Start(bctx, unit)
+	}
 	_, err := s.run(ctx, "start", unit)
 	return err
 }
 
 func (s Systemd) StopService(ctx context.Context, unit string) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Stop(bctx, unit)
+	}
 	_, err := s.run(ctx, "stop", unit)
 	return err
 }
 
 func (s Systemd) RestartService(ctx context.Context, unit string) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Restart(bctx, unit)
+	}
 	_, err := s.run(ctx, "restart", unit)
 	return err
 }
 
 func (s Systemd) ReloadService(ctx context.Context, unit string) error {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.Reload(bctx, unit)
+	}
 	_, err := s.run(ctx, "reload", unit)
 	return err
 }
