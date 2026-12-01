@@ -148,22 +148,24 @@ func TestStringSliceConcatAndForLoopNoRedundantClone(t *testing.T) {
 		"om": om,
 		"l":  &List{[]any{"x", "y"}},
 	}
-	cases := map[string]string{
-		`{{ (s1 + s2) | join(',') }}`:                               "a,b,c",
-		`{{ (s1 + l) | join(',') }}`:                                "a,b,x,y",
-		`{{ (l + s2) | join(',') }}`:                                "x,y,c",
-		`{{ s1 | to_json }}`:                                        `["a","b"]`,
-		`{% for k in om %}{{ k }}{% endfor %}`:                      "k1k2",
-		`{% for x in s1 %}{{ x }}{% endfor %}`:                      "ab",
-		`{% for x in l %}{{ x }}{% set _ = l.pop(0) %}{% endfor %}`: "xy",
+	cases := []struct {
+		tpl, want string
+	}{
+		{`{{ (s1 + s2) | join(',') }}`, "a,b,c"},
+		{`{{ (s1 + l) | join(',') }}`, "a,b,x,y"},
+		{`{{ (l + s2) | join(',') }}`, "x,y,c"},
+		{`{{ s1 | to_json }}`, `["a","b"]`},
+		{`{% for k in om %}{{ k }}{% endfor %}`, "k1k2"},
+		{`{% for x in s1 %}{{ x }}{% endfor %}`, "ab"},
+		{`{% for x in l %}{{ x }}{% set _ = l.pop(0) %}{% endfor %}`, "xy"},
 	}
-	for tpl, want := range cases {
-		got, err := renderBounded(t, tpl, ctx)
+	for _, tc := range cases {
+		got, err := renderBounded(t, tc.tpl, ctx)
 		if err != nil {
-			t.Fatalf("render %q: %v", tpl, err)
+			t.Fatalf("render %q: %v", tc.tpl, err)
 		}
-		if got != want {
-			t.Fatalf("render %q = %q, want %q", tpl, got, want)
+		if got != tc.want {
+			t.Fatalf("render %q = %q, want %q", tc.tpl, got, tc.want)
 		}
 	}
 }

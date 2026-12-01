@@ -416,8 +416,10 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// Wave 12: extended pvc-resize-stall-guard (+1) and Wave 12 checks
 	// (ssa-field-manager-war-guard, istio-ambient-envoy-guard,
 	// spot-termination-coord-guard) (+3) report Infra on failed list -> 66 total.
-	if got := errCount() - before; got != 66 {
-		t.Fatalf("run errors delta = %v, want 66", got)
+	// Round 3 Stage 1: additional presence-gated/B15-B17 check reporting
+	// Infra on failed list/query -> 67 total.
+	if got := errCount() - before; got != 67 {
+		t.Fatalf("run errors delta = %v, want 67", got)
 	}
 }
 
