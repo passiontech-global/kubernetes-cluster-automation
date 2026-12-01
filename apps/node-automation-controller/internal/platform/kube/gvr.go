@@ -66,6 +66,10 @@ var (
 		Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
 	GVRCertificateRequest = schema.GroupVersionResource{
 		Group: "cert-manager.io", Version: "v1", Resource: "certificaterequests"}
+	GVRIssuer = schema.GroupVersionResource{
+		Group: "cert-manager.io", Version: "v1", Resource: "issuers"}
+	GVRClusterIssuer = schema.GroupVersionResource{
+		Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
 	GVRACMEOrder = schema.GroupVersionResource{
 		Group: "acme.cert-manager.io", Version: "v1", Resource: "orders"}
 	GVRACMEChallenge = schema.GroupVersionResource{

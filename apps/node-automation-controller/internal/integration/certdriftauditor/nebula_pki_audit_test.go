@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -66,7 +67,7 @@ func TestAuditNebulaPKI(t *testing.T) {
 			now:   shared.NewClock(func() time.Time { return now }),
 		}
 
-		before := testutil.ToFloat64(nebulaCertRotatorTriggersTotal)
+		before := testutil.ToFloat64(metrics.NebulaCertRotatorTriggersTotal)
 		if err := a.auditNebulaPKI(ctx); err != nil {
 			t.Fatalf("auditNebulaPKI: %v", err)
 		}
@@ -84,8 +85,8 @@ func TestAuditNebulaPKI(t *testing.T) {
 		if !metav1.IsControlledBy(&job, cj) {
 			t.Fatal("manual Job must carry ControllerRef to CronJob")
 		}
-		if after := testutil.ToFloat64(nebulaCertRotatorTriggersTotal); after != before+1 {
-			t.Fatalf("nebulaCertRotatorTriggersTotal = %v, want %v", after, before+1)
+		if after := testutil.ToFloat64(metrics.NebulaCertRotatorTriggersTotal); after != before+1 {
+			t.Fatalf("metrics.NebulaCertRotatorTriggersTotal = %v, want %v", after, before+1)
 		}
 		gotCJ, _ := cs.BatchV1().CronJobs(nebulaPKINamespace).Get(ctx, nebulaRotatorCronJob, metav1.GetOptions{})
 		if gotCJ.Annotations[kube.AnnoLastNebulaRotatorTrigger] == "" {

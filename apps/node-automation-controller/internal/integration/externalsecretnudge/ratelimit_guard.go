@@ -18,13 +18,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -33,22 +32,6 @@ const (
 	esoRateLimitCooldown  = time.Hour
 	esoMinRefreshInterval = time.Minute
 )
-
-var (
-	esoStoreRateLimitedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_eso_store_ratelimited",
-		Help: "1 while a SecretStore or ClusterSecretStore is experiencing 429 rate-limit / throttling pressure.",
-	}, []string{"store_kind", "store"})
-
-	esoShortRefreshIntervalGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_externalsecret_short_refresh_interval",
-		Help: "1 while an ExternalSecret sets a periodic refreshInterval shorter than 1m (thundering-herd risk).",
-	}, []string{"namespace", "name"})
-)
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(esoStoreRateLimitedGauge, esoShortRefreshIntervalGauge)
-}
 
 type esoStoreInfo struct {
 	kind              string
@@ -186,7 +169,7 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 			if dur, err := time.ParseDuration(strings.TrimSpace(rawRI)); err == nil &&
 				dur > 0 && dur < esoMinRefreshInterval {
 				key := ns + "/" + name
-				n.shortRefreshEmitted.Set(esoShortRefreshIntervalGauge, 1, key, ns, name)
+				n.shortRefreshEmitted.Set(metrics.ESOShortRefreshInterval, 1, key, ns, name)
 				log.Info("WARN: ExternalSecret has ultra-short refreshInterval (<1m) — thundering-herd risk",
 					"es", key, "refreshInterval", rawRI)
 				if n.cs != nil {
@@ -258,7 +241,7 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 			}
 		}
 		storeLabel := info.labelStore()
-		n.storeRateLimitEmitted.Set(esoStoreRateLimitedGauge, 1, sk, info.kind, storeLabel)
+		n.storeRateLimitEmitted.Set(metrics.ESOStoreRateLimited, 1, sk, info.kind, storeLabel)
 		log.Info("RATE-LIMIT-GUARD: suppressing force-sync nudges for rate-limited store",
 			"storeKind", info.kind, "store", storeLabel,
 			"es429Count", es429Counts[sk], "storeStatus429", info.statusRateLimited)
@@ -297,7 +280,7 @@ func (n *externalSecretNudge) auditRateLimitsAndShortRefresh(
 		n.storeRateLimitEvents.Stamp(cdKey, now)
 	}
 
-	n.storeRateLimitEmitted.Prune(esoStoreRateLimitedGauge.DeleteLabelValues)
-	n.shortRefreshEmitted.Prune(esoShortRefreshIntervalGauge.DeleteLabelValues)
+	n.storeRateLimitEmitted.Prune(metrics.ESOStoreRateLimited.DeleteLabelValues)
+	n.shortRefreshEmitted.Prune(metrics.ESOShortRefreshInterval.DeleteLabelValues)
 	return rateLimited
 }

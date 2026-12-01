@@ -20,10 +20,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 )
 
 func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
-	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
 
 	ctx := context.Background()
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -122,16 +123,16 @@ func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
 	}
 
 	for _, reason := range []string{reasonReplicasLT2, reasonMissingPreStop, reasonMissingPDB} {
-		if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+		if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
 			"webhook.cert-manager.io", "cert-manager", "Deployment/cm-webhook", reason)); v != 1 {
 			t.Fatalf("expected gauge=1 for cm-webhook %s, got %v", reason, v)
 		}
 	}
-	if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
 		"ds.example.com", "kube-system", "DaemonSet/ds-hook", reasonMissingPreStop)); v != 1 {
 		t.Fatalf("expected gauge=1 for ds-hook missing_prestop, got %v", v)
 	}
-	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 4 {
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 4 {
 		t.Fatalf("expected 4 gauge series (ignored hook excluded), got %d", n)
 	}
 
@@ -162,7 +163,7 @@ func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
 		t.Fatalf("Sweep 3: %v", err)
 	}
-	if v := ptestutil.ToFloat64(webhookPostureRiskGauge.WithLabelValues(
+	if v := ptestutil.ToFloat64(metrics.WebhookPostureRisk.WithLabelValues(
 		"webhook.cert-manager.io", "cert-manager", "Deployment/cm-webhook", reasonMissingSpreadAA)); v != 1 {
 		t.Fatalf("expected missing_spread_or_anti_affinity=1 for replicas=2, got %v", v)
 	}
@@ -199,13 +200,13 @@ func TestPostureAuditFlagsDeploymentAndDaemonSetRisksAndPrunes(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
 		t.Fatalf("Sweep 4: %v", err)
 	}
-	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 0 {
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 0 {
 		t.Fatalf("expected 0 gauge series after hardening, got %d", n)
 	}
 }
 
 func TestPostureAuditCarriesForwardOnListError(t *testing.T) {
-	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
 
 	ctx := context.Background()
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -238,7 +239,7 @@ func TestPostureAuditCarriesForwardOnListError(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
 		t.Fatal(err)
 	}
-	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 3 {
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 3 {
 		t.Fatalf("expected 3 series, got %d", n)
 	}
 
@@ -253,13 +254,13 @@ func TestPostureAuditCarriesForwardOnListError(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err == nil {
 		t.Fatal("expected Sweep to return deployment list error")
 	}
-	if n := ptestutil.CollectAndCount(webhookPostureRiskGauge); n != 3 {
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 3 {
 		t.Fatalf("expected 3 series carried forward on transient list error, got %d", n)
 	}
 }
 
 func TestPostureAuditPrunesStaleWebhookKinds(t *testing.T) {
-	t.Cleanup(func() { webhookPostureRiskGauge.Reset() })
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
 
 	ctx := context.Background()
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)

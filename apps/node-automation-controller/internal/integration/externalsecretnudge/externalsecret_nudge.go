@@ -225,9 +225,9 @@ func (n *externalSecretNudge) resetESOState() {
 	}
 	n.passStores = nil
 	n.storeRateLimitEmitted.Begin()
-	n.storeRateLimitEmitted.Prune(esoStoreRateLimitedGauge.DeleteLabelValues)
+	n.storeRateLimitEmitted.Prune(metrics.ESOStoreRateLimited.DeleteLabelValues)
 	n.shortRefreshEmitted.Begin()
-	n.shortRefreshEmitted.Prune(esoShortRefreshIntervalGauge.DeleteLabelValues)
+	n.shortRefreshEmitted.Prune(metrics.ESOShortRefreshInterval.DeleteLabelValues)
 }
 
 func (n *externalSecretNudge) run(ctx context.Context) error {

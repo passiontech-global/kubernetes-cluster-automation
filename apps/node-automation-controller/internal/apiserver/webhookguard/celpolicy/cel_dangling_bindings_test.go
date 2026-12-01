@@ -23,6 +23,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 )
 
 func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
@@ -47,13 +48,13 @@ func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
 	if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 		t.Fatalf("Sweep 1: %v", err)
 	}
-	if got := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-valid", "vap-live")); got != 0 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-valid", "vap-live")); got != 0 {
 		t.Fatalf("valid binding dangling gauge = %v, want 0", got)
 	}
-	if got := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-dangling", "missing-vap")); got != 1 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-dangling", "missing-vap")); got != 1 {
 		t.Fatalf("dangling VAPB gauge = %v, want 1", got)
 	}
-	if got := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-dangling", "missing-map")); got != 1 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-dangling", "missing-map")); got != 1 {
 		t.Fatalf("dangling MAPB gauge = %v, want 1", got)
 	}
 	evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
@@ -92,10 +93,10 @@ func TestCELPolicyDanglingBindingsDetectionAndEventDedup(t *testing.T) {
 	if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 		t.Fatalf("Sweep 4: %v", err)
 	}
-	if danglingSeriesPresent(celPolicyBindingDangling, KindValidatingPolicy, "vapb-dangling", "missing-vap") {
+	if danglingSeriesPresent(metrics.CELPolicyBindingDangling, KindValidatingPolicy, "vapb-dangling", "missing-vap") {
 		t.Fatalf("expected dangling VAPB gauge series pruned")
 	}
-	if danglingSeriesPresent(celPolicyBindingDangling, KindMutatingPolicy, "mapb-dangling", "missing-map") {
+	if danglingSeriesPresent(metrics.CELPolicyBindingDangling, KindMutatingPolicy, "mapb-dangling", "missing-map") {
 		t.Fatalf("expected dangling MAPB gauge series pruned")
 	}
 }
@@ -133,7 +134,7 @@ func TestCELPolicyDanglingCarryForward403AndPrune404(t *testing.T) {
 	if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 		t.Fatalf("Sweep on 403: %v", err)
 	}
-	if got := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-dangling", "missing-vap")); got != 1 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindValidatingPolicy, "vapb-dangling", "missing-vap")); got != 1 {
 		t.Fatalf("expected 403 to carry forward gauge=1, got %v", got)
 	}
 
@@ -144,7 +145,7 @@ func TestCELPolicyDanglingCarryForward403AndPrune404(t *testing.T) {
 	if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 		t.Fatalf("Sweep on 404: %v", err)
 	}
-	if danglingSeriesPresent(celPolicyBindingDangling, KindValidatingPolicy, "vapb-dangling", "missing-vap") {
+	if danglingSeriesPresent(metrics.CELPolicyBindingDangling, KindValidatingPolicy, "vapb-dangling", "missing-vap") {
 		t.Fatalf("expected 404 absent to prune gauge series")
 	}
 }
@@ -176,10 +177,10 @@ func TestCELPolicyExpressionErrorsPromQLAndTypeChecking(t *testing.T) {
 	if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	if got := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-runtime-err", "promql")); got != 1 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-runtime-err", "promql")); got != 1 {
 		t.Fatalf("promql error gauge = %v, want 1", got)
 	}
-	if got := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-type-warn", "typechecking")); got != 1 {
+	if got := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-type-warn", "typechecking")); got != 1 {
 		t.Fatalf("typechecking warning gauge = %v, want 1", got)
 	}
 	evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
@@ -190,8 +191,8 @@ func TestCELPolicyExpressionErrorsPromQLAndTypeChecking(t *testing.T) {
 
 func TestMutatingAdmissionPolicyFallbackV1Beta1AndV1Alpha1(t *testing.T) {
 	t.Cleanup(func() {
-		celPolicyBindingDangling.Reset()
-		celPolicyExpressionError.Reset()
+		metrics.CELPolicyBindingDangling.Reset()
+		metrics.CELPolicyExpressionError.Reset()
 	})
 
 	t.Run("falls back v1 -> v1beta1 and stamps v1beta1 in Events", func(t *testing.T) {
@@ -259,10 +260,10 @@ func TestMutatingAdmissionPolicyFallbackV1Beta1AndV1Alpha1(t *testing.T) {
 		}
 
 		// Dangling binding + CEL expression error gauges populated.
-		if v := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-beta-dangling", "missing-beta-map")); v != 1 {
+		if v := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-beta-dangling", "missing-beta-map")); v != 1 {
 			t.Fatalf("v1beta1 dangling MAPB gauge = %v, want 1", v)
 		}
-		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-beta", "promql")); v != 1 {
+		if v := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-beta", "promql")); v != 1 {
 			t.Fatalf("v1beta1 expression error gauge = %v, want 1", v)
 		}
 
@@ -323,7 +324,7 @@ func TestMutatingAdmissionPolicyFallbackV1Beta1AndV1Alpha1(t *testing.T) {
 			len(got.Spec.MatchConstraints.NamespaceSelector.MatchExpressions) == 0 {
 			t.Fatalf("expected critical-NS NotIn selector patched on v1alpha1 MAP, got %+v", got.Spec.MatchConstraints)
 		}
-		if v := ptestutil.ToFloat64(celPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-alpha-dangling", "missing-alpha-map")); v != 1 {
+		if v := ptestutil.ToFloat64(metrics.CELPolicyBindingDangling.WithLabelValues(KindMutatingPolicy, "mapb-alpha-dangling", "missing-alpha-map")); v != 1 {
 			t.Fatalf("v1alpha1 dangling MAPB gauge = %v, want 1", v)
 		}
 		evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})

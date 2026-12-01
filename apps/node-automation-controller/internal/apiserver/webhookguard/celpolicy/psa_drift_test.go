@@ -10,10 +10,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 )
 
 func TestPSALabelDriftAuditDetectsViolationsAndPrunes(t *testing.T) {
-	t.Cleanup(func() { psaDriftViolationsGauge.Reset() })
+	t.Cleanup(func() { metrics.PSADriftViolations.Reset() })
 
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 
@@ -94,13 +96,13 @@ func TestPSALabelDriftAuditDetectsViolationsAndPrunes(t *testing.T) {
 		t.Fatalf("Sweep 1: %v", err)
 	}
 
-	if v := ptestutil.ToFloat64(psaDriftViolationsGauge.WithLabelValues("team-base", "baseline")); v != 2 {
+	if v := ptestutil.ToFloat64(metrics.PSADriftViolations.WithLabelValues("team-base", "baseline")); v != 2 {
 		t.Fatalf("team-base violations = %v, want 2", v)
 	}
-	if v := ptestutil.ToFloat64(psaDriftViolationsGauge.WithLabelValues("team-rest", "restricted")); v != 1 {
+	if v := ptestutil.ToFloat64(metrics.PSADriftViolations.WithLabelValues("team-rest", "restricted")); v != 1 {
 		t.Fatalf("team-rest violations = %v, want 1", v)
 	}
-	if n := ptestutil.CollectAndCount(psaDriftViolationsGauge); n != 2 {
+	if n := ptestutil.CollectAndCount(metrics.PSADriftViolations); n != 2 {
 		t.Fatalf("expected 2 PSA gauge series, got %d", n)
 	}
 
@@ -128,7 +130,7 @@ func TestPSALabelDriftAuditDetectsViolationsAndPrunes(t *testing.T) {
 	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
 		t.Fatalf("Sweep 3: %v", err)
 	}
-	if n := ptestutil.CollectAndCount(psaDriftViolationsGauge); n != 0 {
+	if n := ptestutil.CollectAndCount(metrics.PSADriftViolations); n != 0 {
 		t.Fatalf("expected 0 PSA gauge series after remediation, got %d", n)
 	}
 }

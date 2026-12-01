@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -58,7 +59,7 @@ func TestSucceededJobGCEligibilityAndSafety(t *testing.T) {
 		fjjCompleteJob("ns-a", "old-live-cj-owned", 8*24*time.Hour, nil, cjOwner("live-cj")),
 		fjjCompleteJob("ns-a", "old-orphan-cj-owned", 8*24*time.Hour, nil, cjOwner("deleted-cj")),
 	)
-	before := promtestutil.ToFloat64(succeededJobsCollectedTotal)
+	before := promtestutil.ToFloat64(metrics.SucceededJobsCollectedTotal)
 
 	j := &failedJobsJanitor{cs: cs, queue: "failed-jobs-janitor", now: time.Now}
 	if err := j.run(ctx); err != nil {
@@ -76,8 +77,8 @@ func TestSucceededJobGCEligibilityAndSafety(t *testing.T) {
 			t.Fatalf("expected Complete Job %q to be preserved", keep)
 		}
 	}
-	if got := promtestutil.ToFloat64(succeededJobsCollectedTotal) - before; got != 2 {
-		t.Fatalf("succeededJobsCollectedTotal delta = %v, want 2", got)
+	if got := promtestutil.ToFloat64(metrics.SucceededJobsCollectedTotal) - before; got != 2 {
+		t.Fatalf("metrics.SucceededJobsCollectedTotal delta = %v, want 2", got)
 	}
 }
 

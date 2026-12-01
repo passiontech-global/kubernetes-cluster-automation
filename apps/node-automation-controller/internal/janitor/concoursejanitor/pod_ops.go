@@ -31,21 +31,26 @@ func (j *concourseWorkdirJanitor) getPod(ctx context.Context, name string) (*cor
 	return j.cs.CoreV1().Pods(cjNamespace).Get(cctx, name, metav1.GetOptions{})
 }
 
-// readyWorkerSiblings counts the OTHER concourse-worker pods
-// (same StatefulSet name prefix, not terminating) currently Ready —
-// the "keep at least one worker serving" census the wipe loop
-// consults before deleting pod `exclude`. A LIST per call is one
-// apiserver round trip per worker per run; the namespace is
-// dedicated so the list stays small.
-func (j *concourseWorkdirJanitor) readyWorkerSiblings(ctx context.Context, exclude string) (int, error) {
+// listWorkerPods fetches the concourse namespace Pods once for the sweep so
+// readyWorkerSiblings can evaluate each worker without issuing an apiserver
+// LIST on every iteration of the wipe loop.
+func (j *concourseWorkdirJanitor) listWorkerPods(ctx context.Context) ([]corev1.Pod, error) {
 	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
 	pods, err := kube.ListAll(cctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
 		kube.Pods(j.cs, cjNamespace))
 	if err != nil {
-		return 0, fmt.Errorf("list worker pods: %w", err)
+		return nil, fmt.Errorf("list worker pods: %w", err)
 	}
+	return pods, nil
+}
+
+// readyWorkerSiblings counts the OTHER concourse-worker pods
+// (same StatefulSet name prefix, not terminating) currently Ready from
+// the sweep-scoped pod slice — the "keep at least one worker serving"
+// census the wipe loop consults before deleting pod `exclude`.
+func readyWorkerSiblings(pods []corev1.Pod, exclude string) int {
 	prefix := cjStatefulSet + "-"
 	ready := 0
 	for i := range pods {
@@ -58,7 +63,7 @@ func (j *concourseWorkdirJanitor) readyWorkerSiblings(ctx context.Context, exclu
 			ready++
 		}
 	}
-	return ready, nil
+	return ready
 }
 
 func (j *concourseWorkdirJanitor) workerReplicas(ctx context.Context) (int32, error) {

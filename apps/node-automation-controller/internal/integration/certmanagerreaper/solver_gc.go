@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -36,15 +34,6 @@ const (
 	acmeSolverChallengeFinishedAge = time.Hour
 	acmeSolverGCCap                = 20
 )
-
-var acmeSolversCollectedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-	Name: "node_automation_certmanager_acme_solvers_collected_total",
-	Help: "Total orphan cm-acme-http-solver resources UID-deleted by certmanager-reaper.",
-}, []string{"kind"})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(acmeSolversCollectedTotal)
-}
 
 type solverCandidate struct {
 	kind   string
@@ -167,7 +156,7 @@ func (r *certManagerReaper) sweepOrphanACMESolvers(ctx context.Context, now time
 		Delete: func(ctx context.Context, t solverCandidate) error {
 			executed, err := r.deleteSolverResource(ctx, t, now)
 			if err == nil && executed {
-				acmeSolversCollectedTotal.WithLabelValues(t.kind).Inc()
+				metrics.ACMESolversCollectedTotal.WithLabelValues(t.kind).Inc()
 			}
 			return err
 		},

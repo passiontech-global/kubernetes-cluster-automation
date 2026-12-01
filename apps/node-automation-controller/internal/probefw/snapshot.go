@@ -545,11 +545,15 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.csiNodes, &s.volumeAttachments,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,
-		&s.obsTarget, &s.promBackend,
 	}
 	for _, mm := range s.memos {
 		mm.setNow(nowFn)
 	}
+	// obsTarget and promBackend persist across InvalidateSweep: apiserver
+	// mutations do not change which Prometheus backend is in use, so keep
+	// their detection memoized for the whole sweep while still arming nowFn.
+	s.obsTarget.setNow(nowFn)
+	s.promBackend.setNow(nowFn)
 	s.resets = []func(){
 		s.deploymentsIdx.reset, s.statefulSetsIdx.reset,
 		s.daemonSetsIdx.reset, s.replicaSetsIdx.reset,

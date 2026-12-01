@@ -14,14 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -35,15 +33,6 @@ const (
 	nebulaMinExpiryThreshold = 21 * 24 * time.Hour
 	nebulaRotatorCooldown    = 24 * time.Hour
 )
-
-var nebulaCertRotatorTriggersTotal = prometheus.NewCounter(prometheus.CounterOpts{
-	Name: "node_automation_nebula_cert_rotator_triggers_total",
-	Help: "Manual batch/v1 Jobs triggered from node-ops/nebula-cert-rotator when Nebula node cert expiry drops below 21d.",
-})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(nebulaCertRotatorTriggersTotal)
-}
 
 func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 	if a.cs == nil {
@@ -151,7 +140,7 @@ func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 		log.Error(err, "stamp nebula-cert-rotator trigger cooldown failed", "cronjob", ledgerKey)
 	}
 
-	nebulaCertRotatorTriggersTotal.Inc()
+	metrics.NebulaCertRotatorTriggersTotal.Inc()
 	_ = kube.EmitWarningEvent(ctx, a.cs, kube.WarningEvent{
 		Name:      kube.TruncatedEventName("nebula-rotator-trigger."+liveCJ.Name, ledgerKey+"/"+job.Name, now),
 		Namespace: nebulaPKINamespace,

@@ -8,7 +8,6 @@ package unmeshed
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -20,21 +19,13 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
-// unmeshedRSHashRe mirrors kube/disruptionKey's ReplicaSet normalization:
-// a Deployment rollout runs two ReplicaSets at once, so keying the
-// per-workload cooldown on "<rs>-<hash>" would hand each RS its own
-// slot and evict one pod from each mid-rollout — the same 2-replica
-// Deployment drained twice inside one 30m window. Fold both onto
-// "<ns>/Deployment/<deploy>" (wave3.2/rs-cooldown-key). A hand-named
-// RS without a hash-shaped tail keeps its own identity.
-var unmeshedRSHashRe = regexp.MustCompile(`^(.+)-[a-z0-9]{1,12}$`)
-
 // unmeshedWorkloadKey is the per-workload cooldown identity for a pod:
-// ReplicaSet owners normalize to their Deployment, every other
-// controller keeps its Kind/Name, and a bare pod gets "" (no shared
-// workload slot).
+// ReplicaSet owners normalize to their Deployment via
+// kube.DeploymentFromReplicaSetName, every other controller keeps its
+// Kind/Name, and a bare pod gets "" (no shared workload slot).
 func unmeshedWorkloadKey(p *corev1.Pod) string {
 	owner := metav1.GetControllerOf(p)
 	if owner == nil {
@@ -42,8 +33,8 @@ func unmeshedWorkloadKey(p *corev1.Pod) string {
 	}
 	kind, name := owner.Kind, owner.Name
 	if kind == "ReplicaSet" {
-		if m := unmeshedRSHashRe.FindStringSubmatch(name); m != nil {
-			kind, name = "Deployment", m[1]
+		if deploy := kube.DeploymentFromReplicaSetName(name); deploy != "" {
+			kind, name = "Deployment", deploy
 		}
 	}
 	return p.Namespace + "/" + kind + "/" + name

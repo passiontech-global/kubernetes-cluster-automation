@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -614,4 +617,34 @@ func TestConcourseJanitorSkipsBaselineStampWhileTrashDraining(t *testing.T) {
 			t.Fatalf("baseline annotated %q despite unreclaimed zero-downtime wipe", got)
 		}
 	})
+}
+
+func TestConcourseJanitorListsWorkerPodsOncePerSweep(t *testing.T) {
+	var events []string
+	cs := fake.NewSimpleClientset(
+		cjWorkerSTS(3),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+		cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
+		cjSettledWorkerPod("concourse-worker-2", "uid-2", "node-c", nil),
+		cjLocalUsers())
+	var podLists atomic.Int32
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists.Add(1)
+		return false, nil, nil
+	})
+	cjReplaceOnDelete(cs, &events, true)
+	st := &cjFakeStats{events: &events, calls: map[string]int{},
+		fn: func(_ string, call int) (int64, int64, int64, error) {
+			if call == 1 {
+				return 160 * gib, 200 * gib, 10 * gib, nil
+			}
+			return 40 * gib, 200 * gib, 10 * gib, nil
+		}}
+	j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+	if err := j.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := podLists.Load(); got != 1 {
+		t.Fatalf("worker pod LIST count across 3 wiped workers = %d, want 1", got)
+	}
 }

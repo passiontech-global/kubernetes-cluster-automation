@@ -1640,7 +1640,7 @@ func TestCELPolicyCostBudgetStatusAndEventsCircuitBreaker(t *testing.T) {
 			t.Fatalf("dry-run must not trip policy, got %v", *got.Spec.FailurePolicy)
 		}
 
-		// Live sweep trips to Ignore and emits celPolicyExpressionError{source=cost_budget_status}.
+		// Live sweep trips to Ignore and emits metrics.CELPolicyExpressionError{source=cost_budget_status}.
 		heal.ConfigureDryRun(false, nil)
 		if err := s.Sweep(ctx, makeSnap(ctx, g)); err != nil {
 			t.Fatalf("live Sweep: %v", err)
@@ -1649,7 +1649,7 @@ func TestCELPolicyCostBudgetStatusAndEventsCircuitBreaker(t *testing.T) {
 		if *got.Spec.FailurePolicy != admissionv1.Ignore {
 			t.Fatalf("expected Ignore after cost-limit status persisted, got %v", *got.Spec.FailurePolicy)
 		}
-		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-cost-status", "cost_budget_status")); v != 1 {
+		if v := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindValidatingPolicy, "vap-cost-status", "cost_budget_status")); v != 1 {
 			t.Fatalf("expected cost_budget_status expression error gauge=1, got %v", v)
 		}
 	})
@@ -1685,8 +1685,56 @@ func TestCELPolicyCostBudgetStatusAndEventsCircuitBreaker(t *testing.T) {
 		if *got.Spec.FailurePolicy != admissionv1.Fail {
 			t.Fatalf("FluxPatchGate should defer cost-budget trip on repeat conflict, got %v", *got.Spec.FailurePolicy)
 		}
-		if v := ptestutil.ToFloat64(celPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-cost-event", "cost_budget_events")); v != 1 {
+		if v := ptestutil.ToFloat64(metrics.CELPolicyExpressionError.WithLabelValues(KindMutatingPolicy, "map-cost-event", "cost_budget_events")); v != 1 {
 			t.Fatalf("expected cost_budget_events expression error gauge=1, got %v", v)
 		}
 	})
+}
+
+func TestListCELErrorEventsUsesFieldSelectors(t *testing.T) {
+	nowTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	vapEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-vap"},
+		InvolvedObject: corev1.ObjectReference{Kind: "ValidatingAdmissionPolicy", Name: "vap-bad"},
+		Reason:         "EvaluationError",
+		Message:        "CEL evaluation error: runtime cost budget exceeded",
+		LastTimestamp:  metav1.NewTime(nowTime),
+	}
+	mapEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-map"},
+		InvolvedObject: corev1.ObjectReference{Kind: "MutatingAdmissionPolicy", Name: "map-bad"},
+		Reason:         "EvaluationError",
+		Message:        "CEL evaluation error: runtime cost budget exceeded",
+		LastTimestamp:  metav1.NewTime(nowTime),
+	}
+	podEv := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-pod"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "unrelated-pod"},
+		Reason:         "EvaluationError",
+		Message:        "CEL evaluation error: runtime cost budget exceeded",
+		LastTimestamp:  metav1.NewTime(nowTime),
+	}
+	cs := fake.NewSimpleClientset(vapEv, mapEv, podEv)
+	var selectors []string
+	cs.PrependReactor("list", "events", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if la, ok := act.(ktesting.ListAction); ok {
+			selectors = append(selectors, la.GetListRestrictions().Fields.String())
+		}
+		return false, nil, nil
+	})
+	g := &guardstate.Guard{CS: cs}
+	out, hadErr, err := listCELErrorEvents(ctx, g, nowTime.Add(time.Minute))
+	if err != nil || hadErr {
+		t.Fatalf("listCELErrorEvents = (%v, %v, %v)", out, hadErr, err)
+	}
+	wantSelectors := []string{
+		"involvedObject.kind=ValidatingAdmissionPolicy",
+		"involvedObject.kind=MutatingAdmissionPolicy",
+	}
+	if !slices.Equal(selectors, wantSelectors) {
+		t.Fatalf("event FieldSelectors = %v, want %v", selectors, wantSelectors)
+	}
+	if !out[KindValidatingPolicy+"/vap-bad"] || !out[KindMutatingPolicy+"/map-bad"] || len(out) != 2 {
+		t.Fatalf("out = %v, want only VAP/vap-bad and MAP/map-bad", out)
+	}
 }

@@ -327,6 +327,8 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 		"replicas", replicas)
 
 	wiped, skipped := 0, 0
+	var workerPods []corev1.Pod
+	var workerPodsLoaded bool
 	// Descending ordinals — order is irrelevant (Parallel policy) as
 	// long as it is sequential: ≥1 worker always serves builds.
 	for i := replicas - 1; i >= 0; i-- {
@@ -356,11 +358,15 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 		// sibling is already down). An unverifiable census fails
 		// closed like the maintenance mutex — the wipe is
 		// destructive enough that "unknown" means "no".
-		readySibs, rerr := j.readyWorkerSiblings(ctx, pod)
-		if rerr != nil {
-			return rerr
+		if !workerPodsLoaded {
+			var rerr error
+			workerPods, rerr = j.listWorkerPods(ctx)
+			if rerr != nil {
+				return rerr
+			}
+			workerPodsLoaded = true
 		}
-		if readySibs == 0 {
+		if readyWorkerSiblings(workerPods, pod) == 0 {
 			log.Info("SKIP: no other Ready worker — wiping would leave zero serving capacity",
 				"pod", pod)
 			skipped++

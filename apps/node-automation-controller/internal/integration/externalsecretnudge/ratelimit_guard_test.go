@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	kfake "k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -45,8 +46,8 @@ func cssObjAt(name, ready string, now time.Time) *unstructured.Unstructured {
 
 func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 	t.Cleanup(func() {
-		esoStoreRateLimitedGauge.Reset()
-		esoShortRefreshIntervalGauge.Reset()
+		metrics.ESOStoreRateLimited.Reset()
+		metrics.ESOShortRefreshInterval.Reset()
 	})
 
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -100,7 +101,7 @@ func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 	}
 
 	// Vault store must be flagged rate-limited; none of its 5 ESs may be nudged.
-	if v := ptestutil.ToFloat64(esoStoreRateLimitedGauge.WithLabelValues("ClusterSecretStore", "vault")); v != 1 {
+	if v := ptestutil.ToFloat64(metrics.ESOStoreRateLimited.WithLabelValues("ClusterSecretStore", "vault")); v != 1 {
 		t.Fatalf("expected eso_store_ratelimited=1 for vault, got %v", v)
 	}
 	for i := range msgs {
@@ -149,15 +150,15 @@ func TestESORateLimitGuardSuppressesNudgeAndPrunes(t *testing.T) {
 	if err := n.run(ctx); err != nil {
 		t.Fatalf("run 3: %v", err)
 	}
-	if cnt := ptestutil.CollectAndCount(esoStoreRateLimitedGauge); cnt != 0 {
+	if cnt := ptestutil.CollectAndCount(metrics.ESOStoreRateLimited); cnt != 0 {
 		t.Fatalf("expected 0 eso_store_ratelimited series after recovery, got %d", cnt)
 	}
 }
 
 func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 	t.Cleanup(func() {
-		esoStoreRateLimitedGauge.Reset()
-		esoShortRefreshIntervalGauge.Reset()
+		metrics.ESOStoreRateLimited.Reset()
+		metrics.ESOShortRefreshInterval.Reset()
 	})
 
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -203,13 +204,13 @@ func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 		t.Fatalf("run: %v", err)
 	}
 
-	if v := ptestutil.ToFloat64(esoStoreRateLimitedGauge.WithLabelValues("SecretStore", "apps/aws-sm")); v != 1 {
+	if v := ptestutil.ToFloat64(metrics.ESOStoreRateLimited.WithLabelValues("SecretStore", "apps/aws-sm")); v != 1 {
 		t.Fatalf("expected eso_store_ratelimited=1 for SecretStore apps/aws-sm, got %v", v)
 	}
-	if v := ptestutil.ToFloat64(esoShortRefreshIntervalGauge.WithLabelValues("apps", "too-fast")); v != 1 {
+	if v := ptestutil.ToFloat64(metrics.ESOShortRefreshInterval.WithLabelValues("apps", "too-fast")); v != 1 {
 		t.Fatalf("expected short_refresh_interval=1 for apps/too-fast, got %v", v)
 	}
-	if cnt := ptestutil.CollectAndCount(esoShortRefreshIntervalGauge); cnt != 1 {
+	if cnt := ptestutil.CollectAndCount(metrics.ESOShortRefreshInterval); cnt != 1 {
 		t.Fatalf("expected only 1 short_refresh_interval series, got %d", cnt)
 	}
 
@@ -226,7 +227,7 @@ func TestESORateLimitOnStoreStatusAndShortRefreshInterval(t *testing.T) {
 	if err := n.run(ctx); err != nil {
 		t.Fatalf("run 2: %v", err)
 	}
-	if cnt := ptestutil.CollectAndCount(esoShortRefreshIntervalGauge); cnt != 0 {
+	if cnt := ptestutil.CollectAndCount(metrics.ESOShortRefreshInterval); cnt != 0 {
 		t.Fatalf("expected 0 short_refresh_interval series after fix, got %d", cnt)
 	}
 }

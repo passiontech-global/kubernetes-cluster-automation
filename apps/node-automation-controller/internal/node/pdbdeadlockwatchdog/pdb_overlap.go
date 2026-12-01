@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -138,7 +139,7 @@ func (w *pdbDeadlockWatchdog) detectOverlappingPDBs(ctx context.Context,
 			g.samplePods = g.samplePods[:pdbOverlapMaxSamplePods]
 		}
 		pdbsJoined := strings.Join(g.pdbNames, ",")
-		w.overlapEmitted.Set(pdbOverlappingGauge, 1,
+		w.overlapEmitted.Set(metrics.PDBOverlapping, 1,
 			pdbOverlapKey{ns: g.ns, pdbs: pdbsJoined},
 			g.ns, pdbsJoined)
 

@@ -1,6 +1,8 @@
 package probefw
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func TestExtendedSnapshotCensusesAndServicesByNS(t *testing.T) {
@@ -200,4 +204,42 @@ func TestResetConfigMapsAndSecretsUnlockBeforeReset(t *testing.T) {
 	slowSec.mu.Unlock()
 	<-cmResetDone
 	<-secResetDone
+}
+
+func TestInvalidateSweepKeepsPromBackendMemo(t *testing.T) {
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.FormValue("query") == "count(prometheus_build_info)" {
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"1"]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	defer srv.Close()
+
+	d := &Deps{
+		CS:         fake.NewSimpleClientset(),
+		HTTPClient: srv.Client(),
+	}
+	d.Cfg.HTTPContent.URL = srv.URL
+	ctx := WithSweepSnapshot(t.Context(), d)
+
+	if got := d.PromBackend(ctx); got != promq.BackendPrometheus {
+		t.Fatalf("PromBackend() = %v, want BackendPrometheus", got)
+	}
+	if n := probes.Load(); n == 0 {
+		t.Fatal("expected initial PromBackend probe")
+	}
+	beforeInv := probes.Load()
+
+	d.InvalidateSweep(ctx)
+
+	if got := d.PromBackend(ctx); got != promq.BackendPrometheus {
+		t.Fatalf("PromBackend() after InvalidateSweep = %v, want memoized BackendPrometheus", got)
+	}
+	if afterInv := probes.Load(); afterInv != beforeInv {
+		t.Fatalf("InvalidateSweep forced Prometheus backend re-probe: probes %d -> %d", beforeInv, afterInv)
+	}
 }

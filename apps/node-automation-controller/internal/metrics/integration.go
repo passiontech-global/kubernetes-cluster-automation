@@ -270,6 +270,48 @@ var VeleroRestoreStuck = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 while a velero.io Restore is stuck InProgress past 6h.",
 }, []string{"namespace", "restore"})
 
+// ESOStoreRateLimited marks (1) each SecretStore or ClusterSecretStore
+// experiencing 429 rate-limit / throttling pressure (externalsecret-nudge).
+var ESOStoreRateLimited = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_eso_store_ratelimited",
+	Help: "1 while a SecretStore or ClusterSecretStore is experiencing 429 rate-limit / throttling pressure.",
+}, []string{"store_kind", "store"})
+
+// ESOShortRefreshInterval marks (1) each ExternalSecret setting a
+// periodic refreshInterval shorter than 1m (externalsecret-nudge).
+var ESOShortRefreshInterval = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_externalsecret_short_refresh_interval",
+	Help: "1 while an ExternalSecret sets a periodic refreshInterval shorter than 1m (thundering-herd risk).",
+}, []string{"namespace", "name"})
+
+// ACMESolversCollectedTotal counts orphan cm-acme-http-solver
+// resources UID-deleted by certmanager-reaper.
+var ACMESolversCollectedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_certmanager_acme_solvers_collected_total",
+	Help: "Total orphan cm-acme-http-solver resources UID-deleted by certmanager-reaper.",
+}, []string{"kind"})
+
+// NebulaCertRotatorTriggersTotal counts manual batch/v1 Jobs
+// triggered from node-ops/nebula-cert-rotator (cert-drift-auditor).
+var NebulaCertRotatorTriggersTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "node_automation_nebula_cert_rotator_triggers_total",
+	Help: "Manual batch/v1 Jobs triggered from node-ops/nebula-cert-rotator when Nebula node cert expiry drops below 21d.",
+})
+
+// CertManagerIssuerUnhealthy marks (1) each cert-manager Issuer or
+// ClusterIssuer with Ready != True >= 15m (cert-drift-auditor).
+var CertManagerIssuerUnhealthy = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_certmanager_issuer_unhealthy",
+	Help: "1 while a cert-manager Issuer or ClusterIssuer has Ready != True >=15m.",
+}, []string{"kind", "namespace", "name"})
+
+// CertDriftCAInjectorBouncesTotal counts cert-manager-cainjector pod
+// evictions triggered by sustained inject-ca-from CA bundle drift.
+var CertDriftCAInjectorBouncesTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "node_automation_cert_drift_cainjector_bounces_total",
+	Help: "Total cert-manager-cainjector pod evictions triggered by sustained inject-ca-from CA bundle drift.",
+})
+
 // integrationCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -291,6 +333,10 @@ var integrationCollectors = []prometheus.Collector{
 	VeleroPodVolumeRestoreWedged,
 	VeleroWedgedObjectsCleanedTotal, VeleroRepoUnhealthy,
 	VeleroDataMovementWedged, VeleroRestoreStuck,
+	ESOStoreRateLimited, ESOShortRefreshInterval,
+	ACMESolversCollectedTotal,
+	NebulaCertRotatorTriggersTotal, CertManagerIssuerUnhealthy,
+	CertDriftCAInjectorBouncesTotal,
 }
 
 func init() {

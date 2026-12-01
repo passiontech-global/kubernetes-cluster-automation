@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -85,9 +86,9 @@ func TestHealOrphanedRuns(t *testing.T) {
 			now:   shared.NewClock(func() time.Time { return cur }),
 		}
 
-		bPR := testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("pipelinerun", "ci"))
-		bTR := testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("taskrun", "ci"))
-		bBR := testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("buildrun", "ci"))
+		bPR := testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("pipelinerun", "ci"))
+		bTR := testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("taskrun", "ci"))
+		bBR := testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("buildrun", "ci"))
 
 		// First sighting records into FirstSeenLedger; must NOT cancel immediately (<20m window).
 		if err := j.healOrphanedRuns(ctx); err != nil {
@@ -125,10 +126,10 @@ func TestHealOrphanedRuns(t *testing.T) {
 			t.Fatalf("tr-healthy must NOT be cancelled, got %q", s)
 		}
 
-		if testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("pipelinerun", "ci")) != bPR+1 ||
-			testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("taskrun", "ci")) != bTR+1 ||
-			testutil.ToFloat64(orphanedRunsCancelledTotal.WithLabelValues("buildrun", "ci")) != bBR+1 {
-			t.Fatal("expected orphanedRunsCancelledTotal incremented for pipelinerun, taskrun, buildrun")
+		if testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("pipelinerun", "ci")) != bPR+1 ||
+			testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("taskrun", "ci")) != bTR+1 ||
+			testutil.ToFloat64(metrics.OrphanedRunsCancelledTotal.WithLabelValues("buildrun", "ci")) != bBR+1 {
+			t.Fatal("expected metrics.OrphanedRunsCancelledTotal incremented for pipelinerun, taskrun, buildrun")
 		}
 	})
 

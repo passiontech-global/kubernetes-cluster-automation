@@ -578,7 +578,7 @@ func disruptionKey(pod *corev1.Pod) string {
 			continue
 		}
 		if ref.Kind == "ReplicaSet" {
-			if deploy := deploymentFromReplicaSetName(ref.Name); deploy != "" {
+			if deploy := DeploymentFromReplicaSetName(ref.Name); deploy != "" {
 				return pod.Namespace + "/Deployment/" + deploy
 			}
 		}
@@ -595,10 +595,10 @@ func disruptionKey(pod *corev1.Pod) string {
 // budget — never a split).
 var disruptionRSHashRe = regexp.MustCompile(`^(.+)-[a-z0-9]{1,12}$`)
 
-// deploymentFromReplicaSetName strips the pod-template-hash suffix
+// DeploymentFromReplicaSetName strips the pod-template-hash suffix
 // from a ReplicaSet name, returning "" when the name has no
 // hash-shaped tail (a hand-named RS keeps its own identity).
-func deploymentFromReplicaSetName(rsName string) string {
+func DeploymentFromReplicaSetName(rsName string) string {
 	m := disruptionRSHashRe.FindStringSubmatch(rsName)
 	if m == nil {
 		return ""

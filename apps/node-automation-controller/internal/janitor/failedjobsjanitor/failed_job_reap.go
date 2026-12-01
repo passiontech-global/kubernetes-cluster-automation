@@ -13,13 +13,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/prometheus/client_golang/prometheus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -32,15 +30,6 @@ const (
 	succeededJobMaxAge = 7 * 24 * time.Hour
 	succeededJobCap    = 50 // bound hourly Complete-Job TTL GC churn
 )
-
-var succeededJobsCollectedTotal = prometheus.NewCounter(prometheus.CounterOpts{
-	Name: "node_automation_succeeded_jobs_collected_total",
-	Help: "Total Complete Jobs without ttlSecondsAfterFinished older than 7d deleted by failed-jobs-janitor.",
-})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(succeededJobsCollectedTotal)
-}
 
 // failedJobTarget is one vetted Job past retention — everything the
 // delete + log lines need carried forward from the filter pass.
@@ -229,7 +218,7 @@ func (j *failedJobsJanitor) sweepSucceededJobs(ctx context.Context, log logr.Log
 			func() { metrics.IncError(j.queue) }),
 	})
 	if deleted > 0 {
-		succeededJobsCollectedTotal.Add(float64(deleted))
+		metrics.SucceededJobsCollectedTotal.Add(float64(deleted))
 	}
 	if capped {
 		log.Info("SKIP rest: succeeded-job GC cap reached", "cap", succeededJobCap)

@@ -59,23 +59,25 @@ func (r *kubeletReaper) konnectivityDegraded(ctx context.Context) (bool, error) 
 // live in the helper; the retry loop and the taint decision it feeds
 // are this module's policy.
 func (r *kubeletReaper) probe(ctx context.Context, node string) bool {
-	// One timer reused across the inter-probe gaps — a fresh
-	// time.After per attempt leaves each channel allocated until GC.
-	// Armed stopped+drained so Reset never races an earlier fire; each
-	// wait below consumes the pending fire, leaving the channel empty
-	// for the next Reset.
+	// One timer reused across inter-probe gaps — allocated lazily on i > 0
+	// so healthy first-attempt probes allocate nothing.
 	gapDur := kubeletReaperProbeGap
 	if r.probeGap > 0 {
 		gapDur = r.probeGap
 	}
-	gap := time.NewTimer(gapDur)
-	if !gap.Stop() {
-		<-gap.C
-	}
-	defer gap.Stop()
+	var gap *time.Timer
+	defer func() {
+		if gap != nil {
+			gap.Stop()
+		}
+	}()
 	for i := range kubeletReaperProbes {
 		if i > 0 {
-			gap.Reset(gapDur)
+			if gap == nil {
+				gap = time.NewTimer(gapDur)
+			} else {
+				gap.Reset(gapDur)
+			}
 			select {
 			case <-ctx.Done():
 				return false

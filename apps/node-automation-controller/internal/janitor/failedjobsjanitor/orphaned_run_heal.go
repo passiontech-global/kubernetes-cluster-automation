@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -38,15 +36,6 @@ const (
 	orphanedRunCooldown = 2 * time.Hour
 	orphanedRunHealCap  = 20
 )
-
-var orphanedRunsCancelledTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-	Name: "node_automation_orphaned_runs_cancelled_total",
-	Help: "Active Tekton PipelineRuns/TaskRuns and Shipwright BuildRuns cancelled after losing all active backing pods >=20m.",
-}, []string{"kind", "namespace"})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(orphanedRunsCancelledTotal)
-}
 
 type orphanRunCandidate struct {
 	gvr  schema.GroupVersionResource
@@ -287,7 +276,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 		j.orphanHeals.Stamp(ledgerKey, now)
 		j.orphanFirstSeen.Forget(ledgerKey)
 		healed++
-		orphanedRunsCancelledTotal.WithLabelValues(c.kind, c.ns).Inc()
+		metrics.OrphanedRunsCancelledTotal.WithLabelValues(c.kind, c.ns).Inc()
 		_ = kube.EmitWarningEvent(ctx, j.cs, kube.WarningEvent{
 			Name:      kube.TruncatedEventName("orphan-run-cancel."+c.name, ledgerKey, now),
 			Namespace: c.ns,

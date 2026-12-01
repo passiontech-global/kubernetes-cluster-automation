@@ -17,14 +17,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -36,15 +35,6 @@ const (
 	psaMaxSamplePods  = 3
 	psaListScopeLimit = 3
 )
-
-var psaDriftViolationsGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_psa_drift_violations",
-	Help: "Number of currently Running Pods in a PSA-enforced Namespace that violate the namespace enforce level (baseline/restricted).",
-}, []string{"namespace", "level"})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(psaDriftViolationsGauge)
-}
 
 type psaViolationSummary struct {
 	count   int
@@ -68,7 +58,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 		return nil
 	}
 	if len(enforcedNames) == 0 {
-		s.psaDriftEmitted.Prune(psaDriftViolationsGauge.DeleteLabelValues)
+		s.psaDriftEmitted.Prune(metrics.PSADriftViolations.DeleteLabelValues)
 		return nil
 	}
 
@@ -143,7 +133,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 		}
 		ns := enforced[nsName]
 		lvl := ns.Labels[psaEnforceLabel]
-		s.psaDriftEmitted.Set(psaDriftViolationsGauge, float64(sum.count), nsName, nsName, lvl)
+		s.psaDriftEmitted.Set(metrics.PSADriftViolations, float64(sum.count), nsName, nsName, lvl)
 
 		cdKey := "psadrift/" + nsName + "/" + lvl
 		if s.psaEventCooldown.CooledDown(cdKey, psaEventCooldown, now) {
@@ -177,7 +167,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 		log.Info("EVENT: PSALabelDriftDetected", "namespace", nsName, "level", lvl, "violations", sum.count)
 	}
 
-	s.psaDriftEmitted.Prune(psaDriftViolationsGauge.DeleteLabelValues)
+	s.psaDriftEmitted.Prune(metrics.PSADriftViolations.DeleteLabelValues)
 	return listErr
 }
 

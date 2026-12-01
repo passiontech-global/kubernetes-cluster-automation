@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -118,9 +119,9 @@ func TestOrphanACMESolverGC(t *testing.T) {
 		acmeChallengeObj("ns-a", "ch-pending", "uid-pending", "pending", 2*time.Hour),
 	)
 
-	podBefore := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Pod"))
-	svcBefore := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Service"))
-	ingBefore := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Ingress"))
+	podBefore := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Pod"))
+	svcBefore := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Service"))
+	ingBefore := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Ingress"))
 
 	r := &certManagerReaper{cs: cs, dyn: dyn, queue: "certmanager-reaper", challengeCache: map[string]crListResult{}}
 	r.sweepOrphanACMESolvers(context.Background(), now)
@@ -138,13 +139,13 @@ func TestOrphanACMESolverGC(t *testing.T) {
 	if len(ings.Items) != 0 {
 		t.Fatalf("remaining Ingresses = %d, want 0", len(ings.Items))
 	}
-	if got := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Pod")) - podBefore; got != 2 {
+	if got := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Pod")) - podBefore; got != 2 {
 		t.Fatalf("Pod counter delta = %v, want 2", got)
 	}
-	if got := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Service")) - svcBefore; got != 1 {
+	if got := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Service")) - svcBefore; got != 1 {
 		t.Fatalf("Service counter delta = %v, want 1", got)
 	}
-	if got := promtestutil.ToFloat64(acmeSolversCollectedTotal.WithLabelValues("Ingress")) - ingBefore; got != 1 {
+	if got := promtestutil.ToFloat64(metrics.ACMESolversCollectedTotal.WithLabelValues("Ingress")) - ingBefore; got != 1 {
 		t.Fatalf("Ingress counter delta = %v, want 1", got)
 	}
 }

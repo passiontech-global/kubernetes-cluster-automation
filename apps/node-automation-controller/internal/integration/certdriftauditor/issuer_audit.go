@@ -9,35 +9,16 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 const issuerUnhealthyMinAge = 15 * time.Minute
-
-var (
-	issuerGVR = schema.GroupVersionResource{
-		Group: "cert-manager.io", Version: "v1", Resource: "issuers",
-	}
-	clusterIssuerGVR = schema.GroupVersionResource{
-		Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers",
-	}
-
-	certManagerIssuerUnhealthyGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_certmanager_issuer_unhealthy",
-		Help: "1 while a cert-manager Issuer or ClusterIssuer has Ready != True >=15m.",
-	}, []string{"kind", "namespace", "name"})
-)
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(certManagerIssuerUnhealthyGauge)
-}
 
 func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 	if a.dyn == nil {
@@ -53,8 +34,8 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 		gvr  schema.GroupVersionResource
 		kind string
 	}{
-		{issuerGVR, "Issuer"},
-		{clusterIssuerGVR, "ClusterIssuer"},
+		{kube.GVRIssuer, "Issuer"},
+		{kube.GVRClusterIssuer, "ClusterIssuer"},
 	} {
 		items, err := kube.ListAll(ctx,
 			metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
@@ -96,7 +77,7 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 				continue
 			}
 			mk := issuerMetricKey{kind: src.kind, namespace: ns, name: name}
-			a.seenIssuers.Set(certManagerIssuerUnhealthyGauge, 1, mk, src.kind, ns, name)
+			a.seenIssuers.Set(metrics.CertManagerIssuerUnhealthy, 1, mk, src.kind, ns, name)
 			log.Info("cert-manager issuer unhealthy >=15m",
 				"kind", src.kind, "namespace", ns, "name", name,
 				"readyStatus", cond.Status, "reason", cond.Reason)
@@ -105,7 +86,7 @@ func (a *certDriftAuditor) auditIssuers(ctx context.Context) error {
 
 	a.issuerFirstSeen.Prune(func(k string) bool { return keepSeen[k] })
 	if len(errs) == 0 {
-		a.seenIssuers.Prune(certManagerIssuerUnhealthyGauge.DeleteLabelValues)
+		a.seenIssuers.Prune(metrics.CertManagerIssuerUnhealthy.DeleteLabelValues)
 	}
 	return errors.Join(errs...)
 }

@@ -15,32 +15,15 @@ import (
 	"sort"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
 const danglingEventCooldown = time.Hour
-
-var (
-	celPolicyBindingDangling = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_cel_policy_binding_dangling",
-		Help: "1 for each Validating/MutatingAdmissionPolicyBinding whose spec.policyName references a missing policy.",
-	}, []string{"kind", "binding", "policy"})
-
-	celPolicyExpressionError = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_cel_policy_expression_error",
-		Help: "1 for each Validating/MutatingAdmissionPolicy reporting runtime PromQL CEL errors or API TypeChecking expression warnings.",
-	}, []string{"kind", "policy", "source"})
-)
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(celPolicyBindingDangling, celPolicyExpressionError)
-}
 
 func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstate.Snapshot,
 	censuses []*kindCensus, errPolicies, eventErrPolicies map[string]bool, promErrs map[string]error) {
@@ -81,7 +64,7 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 
 		for _, b := range dangling {
 			key := c.kind + "/" + b.Name + "/" + b.PolicyName
-			s.danglingBindingEmitted.Set(celPolicyBindingDangling, 1, key, c.kind, b.Name, b.PolicyName)
+			s.danglingBindingEmitted.Set(metrics.CELPolicyBindingDangling, 1, key, c.kind, b.Name, b.PolicyName)
 			log.Info("WARN: dangling CEL admission policy binding (target policy absent)",
 				"kind", c.kind, "binding", b.Name, "policy", b.PolicyName)
 
@@ -117,33 +100,33 @@ func (s *Sweeper) sweepDanglingAndCELErrors(ctx context.Context, snap *guardstat
 			p := &c.policies[i]
 			if !kindPromErr && errPolicies[p.key()] {
 				seriesKey := p.key() + "/promql"
-				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "promql")
+				s.celExprErrEmitted.Set(metrics.CELPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "promql")
 				s.emitCELExprWarning(ctx, g, p, "promql",
 					fmt.Sprintf("%s %q is reporting runtime CEL evaluation errors in apiserver metrics", policyObjectKind(c.kind), p.Name), now)
 			}
 			if p.TypeCheckingWarnings > 0 {
 				seriesKey := p.key() + "/typechecking"
-				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "typechecking")
+				s.celExprErrEmitted.Set(metrics.CELPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "typechecking")
 				s.emitCELExprWarning(ctx, g, p, "typechecking",
 					fmt.Sprintf("%s %q has %d status.typeChecking expression warning(s)", policyObjectKind(c.kind), p.Name, p.TypeCheckingWarnings), now)
 			}
 			if p.StatusCostBudgetErr {
 				seriesKey := p.key() + "/cost_budget_status"
-				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_status")
+				s.celExprErrEmitted.Set(metrics.CELPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_status")
 				s.emitCELExprWarning(ctx, g, p, "cost_budget_status",
 					fmt.Sprintf("%s %q status reports CEL cost-budget/evaluation error: %s", policyObjectKind(c.kind), p.Name, p.StatusCostDetail), now)
 			}
 			if eventErrPolicies[p.key()] {
 				seriesKey := p.key() + "/cost_budget_events"
-				s.celExprErrEmitted.Set(celPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_events")
+				s.celExprErrEmitted.Set(metrics.CELPolicyExpressionError, 1, seriesKey, c.kind, p.Name, "cost_budget_events")
 				s.emitCELExprWarning(ctx, g, p, "cost_budget_events",
 					fmt.Sprintf("%s %q has recent Kubernetes Events reporting CEL cost-budget/evaluation errors", policyObjectKind(c.kind), p.Name), now)
 			}
 		}
 	}
 
-	s.danglingBindingEmitted.Prune(celPolicyBindingDangling.DeleteLabelValues)
-	s.celExprErrEmitted.Prune(celPolicyExpressionError.DeleteLabelValues)
+	s.danglingBindingEmitted.Prune(metrics.CELPolicyBindingDangling.DeleteLabelValues)
+	s.celExprErrEmitted.Prune(metrics.CELPolicyExpressionError.DeleteLabelValues)
 }
 
 func (s *Sweeper) emitCELExprWarning(ctx context.Context, g *guardstate.Guard,

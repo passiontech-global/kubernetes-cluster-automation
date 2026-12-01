@@ -12,19 +12,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-)
-
-var (
-	issuerGVR = schema.GroupVersionResource{
-		Group: "cert-manager.io", Version: "v1", Resource: "issuers",
-	}
-	clusterIssuerGVR = schema.GroupVersionResource{
-		Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers",
-	}
 )
 
 type issuerBrakeVerdict struct {
@@ -90,9 +80,9 @@ func (r *certManagerReaper) issuerPaused(ctx context.Context, cert *unstructured
 	var obj *unstructured.Unstructured
 	var err error
 	if kind == "ClusterIssuer" {
-		obj, err = r.dyn.Resource(clusterIssuerGVR).Get(ctx, name, metav1.GetOptions{})
+		obj, err = r.dyn.Resource(kube.GVRClusterIssuer).Get(ctx, name, metav1.GetOptions{})
 	} else {
-		obj, err = r.dyn.Resource(issuerGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		obj, err = r.dyn.Resource(kube.GVRIssuer).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	}
 
 	var verdict issuerBrakeVerdict

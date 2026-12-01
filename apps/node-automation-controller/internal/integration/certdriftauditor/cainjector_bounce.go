@@ -10,11 +10,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -29,15 +27,6 @@ const (
 	caInjectorMinDriftSweeps = 2
 	caInjectorBounceCooldown = time.Hour
 )
-
-var caInjectorBouncesTotal = prometheus.NewCounter(prometheus.CounterOpts{
-	Name: "node_automation_cert_drift_cainjector_bounces_total",
-	Help: "Total cert-manager-cainjector pod evictions triggered by sustained inject-ca-from CA bundle drift.",
-})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(caInjectorBouncesTotal)
-}
 
 func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted map[string]bool) {
 	confirmed := 0
@@ -108,7 +97,7 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 		return
 	}
 	if evicted {
-		caInjectorBouncesTotal.Inc()
+		metrics.CertDriftCAInjectorBouncesTotal.Inc()
 		log.Info("ACTION: evicted cert-manager-cainjector pod due to sustained inject-ca-from CA drift",
 			"pod", target.Namespace+"/"+target.Name, "driftedTargets", confirmed)
 	}

@@ -42,7 +42,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,7 +49,6 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -90,22 +88,6 @@ func pdbConfigFromEnv() pdbConfig {
 		unhealthyEvictionPolicyPatch: envx.Gate("PDB_UNHEALTHY_EVICTION_PATCH_ENABLED", true),
 		cordonedUnhealthyRelief:      envx.Gate("PDB_CORDONED_UNHEALTHY_RELIEF_ENABLED", true),
 	}
-}
-
-var (
-	pdbUnhealthyPolicyPatchedTotal = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "node_automation_pdb_unhealthy_policy_patched_total",
-		Help: "PDBs patched to unhealthyPodEvictionPolicy=AlwaysAllow by the cordoned-block relief — pdb-deadlock-watchdog.",
-	})
-
-	pdbOverlappingGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "node_automation_pdb_overlapping",
-		Help: "1 while two or more PodDisruptionBudgets select the same non-terminal Pod in a namespace — pdb-deadlock-watchdog.",
-	}, []string{"namespace", "pdbs"})
-)
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(pdbUnhealthyPolicyPatchedTotal, pdbOverlappingGauge)
 }
 
 type drainBlockedKey struct {
@@ -271,7 +253,7 @@ func (w *pdbDeadlockWatchdog) run(ctx context.Context) error {
 		return ok
 	})
 	w.blockedEmitted.Prune(metrics.PDBDrainBlocked.DeleteLabelValues)
-	w.overlapEmitted.Prune(pdbOverlappingGauge.DeleteLabelValues)
+	w.overlapEmitted.Prune(metrics.PDBOverlapping.DeleteLabelValues)
 	log.Info("sweep done", "flagged", flagged, "tracked", len(seen))
 	return nil
 }

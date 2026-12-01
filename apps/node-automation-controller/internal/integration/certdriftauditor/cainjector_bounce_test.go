@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
@@ -57,7 +58,7 @@ func TestCAInjectorBounceOnSustainedDrift(t *testing.T) {
 	)
 	a := newCertDriftAuditor(cs, dyn, now)
 	a.queue = "cert-drift-auditor"
-	before := promtestutil.ToFloat64(caInjectorBouncesTotal)
+	before := promtestutil.ToFloat64(metrics.CertDriftCAInjectorBouncesTotal)
 	defer heal.RecordTargetHealthy("cert-drift-auditor", caInjectorTargetKey)
 
 	// Sweep 1: streak=1 (< 2 sweeps) -> no bounce.
@@ -75,8 +76,8 @@ func TestCAInjectorBounceOnSustainedDrift(t *testing.T) {
 	if evicted.Load() != 1 {
 		t.Fatalf("evictions after 2 sweeps = %d, want 1", evicted.Load())
 	}
-	if got := promtestutil.ToFloat64(caInjectorBouncesTotal) - before; got != 1 {
-		t.Fatalf("caInjectorBouncesTotal delta = %v, want 1", got)
+	if got := promtestutil.ToFloat64(metrics.CertDriftCAInjectorBouncesTotal) - before; got != 1 {
+		t.Fatalf("metrics.CertDriftCAInjectorBouncesTotal delta = %v, want 1", got)
 	}
 
 	// Sweep 3 inside 1h cooldown -> no additional eviction.

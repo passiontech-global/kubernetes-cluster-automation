@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -32,9 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/apiserver/webhookguard/guardstate"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -47,15 +46,6 @@ const (
 	reasonMissingPDB      = "missing_pdb"
 	reasonMissingSpreadAA = "missing_spread_or_anti_affinity"
 )
-
-var webhookPostureRiskGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_webhook_posture_risk",
-	Help: "1 while a Deployment or DaemonSet backing a fail-closed admission webhook has a rolling-update posture risk.",
-}, []string{"webhook", "namespace", "workload", "reason"})
-
-func init() {
-	ctrlmetrics.Registry.MustRegister(webhookPostureRiskGauge)
-}
 
 type postureKey struct {
 	webhook, namespace, workload, reason string
@@ -127,7 +117,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 	s.pruneWebhookKinds(snap, seenHooks)
 
 	if len(hooks) == 0 {
-		s.emitted.Prune(webhookPostureRiskGauge.DeleteLabelValues)
+		s.emitted.Prune(metrics.WebhookPostureRisk.DeleteLabelValues)
 		return nil
 	}
 
@@ -244,7 +234,7 @@ func (s *Sweeper) Sweep(ctx context.Context, snap *guardstate.Snapshot) error {
 		}
 	}
 
-	pruned := s.emitted.Prune(webhookPostureRiskGauge.DeleteLabelValues)
+	pruned := s.emitted.Prune(metrics.WebhookPostureRisk.DeleteLabelValues)
 	if pruned > 0 {
 		log.V(1).Info("pruned resolved webhook posture risk gauges", "count", pruned)
 	}
@@ -298,7 +288,7 @@ func (s *Sweeper) recordRisks(ctx context.Context, g *guardstate.Guard, now time
 	workload := kind + "/" + name
 	for _, r := range reasons {
 		pk := postureKey{webhook: webhook, namespace: ns, workload: workload, reason: r}
-		s.emitted.Set(webhookPostureRiskGauge, 1, pk, webhook, ns, workload, r)
+		s.emitted.Set(metrics.WebhookPostureRisk, 1, pk, webhook, ns, workload, r)
 	}
 	cdKey := "posture/" + webhook + "/" + ns + "/" + workload
 	if s.eventCooldown.CooledDown(cdKey, postureEventCooldown, now) {

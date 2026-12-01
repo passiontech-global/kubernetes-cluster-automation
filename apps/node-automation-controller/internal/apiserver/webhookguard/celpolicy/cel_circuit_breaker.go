@@ -244,35 +244,63 @@ func listCELErrorEvents(ctx context.Context, g *guardstate.Guard, now time.Time)
 	if g == nil || g.CS == nil {
 		return nil, false, nil
 	}
-	opts := metav1.ListOptions{ResourceVersion: "0", Limit: kube.DefaultListPageSize}
-	events, err := kube.ListAll(ctx, opts, kube.Events(g.CS, metav1.NamespaceAll))
-	if err != nil {
-		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			return nil, false, nil
-		}
-		return nil, true, fmt.Errorf("list events for CEL policy errors: %w", err)
+	selectors := []struct {
+		kind     string
+		selector string
+	}{
+		{KindValidatingPolicy, "involvedObject.kind=ValidatingAdmissionPolicy"},
+		{KindMutatingPolicy, "involvedObject.kind=MutatingAdmissionPolicy"},
 	}
 	out := map[string]bool{}
-	for i := range events {
-		ev := &events[i]
-		if ev.InvolvedObject.Name == "" {
+	hadErr := false
+	var errs []error
+	for _, sel := range selectors {
+		opts := metav1.ListOptions{
+			FieldSelector:   sel.selector,
+			ResourceVersion: "0",
+			Limit:           kube.DefaultListPageSize,
+		}
+		events, err := kube.ListAll(ctx, opts, kube.Events(g.CS, metav1.NamespaceAll))
+		if err != nil {
+			if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
+				continue
+			}
+			hadErr = true
+			errs = append(errs, fmt.Errorf("list events for CEL policy errors (%s): %w", sel.selector, err))
 			continue
 		}
-		var kind string
-		switch ev.InvolvedObject.Kind {
-		case "ValidatingAdmissionPolicy":
-			kind = KindValidatingPolicy
-		case "MutatingAdmissionPolicy":
-			kind = KindMutatingPolicy
-		default:
-			continue
+		for i := range events {
+			ev := &events[i]
+			if ev.InvolvedObject.Name == "" {
+				continue
+			}
+			var kind string
+			switch ev.InvolvedObject.Kind {
+			case "ValidatingAdmissionPolicy":
+				kind = KindValidatingPolicy
+			case "MutatingAdmissionPolicy":
+				kind = KindMutatingPolicy
+			default:
+				continue
+			}
+			// Re-check InvolvedObject.Kind client-side because fake.Clientset
+			// does not evaluate FieldSelector on List.
+			if kind != sel.kind {
+				continue
+			}
+			if d := now.Sub(kube.EventTime(ev)); d < -time.Minute || d > celEventLookback {
+				continue
+			}
+			if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {
+				out[kind+"/"+ev.InvolvedObject.Name] = true
+			}
 		}
-		if d := now.Sub(kube.EventTime(ev)); d < -time.Minute || d > celEventLookback {
-			continue
+	}
+	if len(errs) > 0 {
+		if len(out) == 0 {
+			return nil, true, errors.Join(errs...)
 		}
-		if hasCostBudgetOrEvalError(ev.Reason + " " + ev.Message) {
-			out[kind+"/"+ev.InvolvedObject.Name] = true
-		}
+		return out, hadErr, errors.Join(errs...)
 	}
 	return out, false, nil
 }

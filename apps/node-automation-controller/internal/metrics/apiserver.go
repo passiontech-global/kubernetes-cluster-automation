@@ -177,6 +177,34 @@ var APIServiceUnblockHealsTotal = prometheus.NewCounterVec(prometheus.CounterOpt
 	Help: "APIService heals forced past the skip-namespace gate, by namespace and reason.",
 }, []string{"namespace", "reason"})
 
+// WebhookPostureRisk marks (1) each Deployment or DaemonSet backing a
+// fail-closed admission webhook with a rolling-update posture risk.
+var WebhookPostureRisk = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_webhook_posture_risk",
+	Help: "1 while a Deployment or DaemonSet backing a fail-closed admission webhook has a rolling-update posture risk.",
+}, []string{"webhook", "namespace", "workload", "reason"})
+
+// PSADriftViolations tracks Running Pods in a PSA-enforced Namespace
+// violating the namespace's enforce level (baseline/restricted).
+var PSADriftViolations = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_psa_drift_violations",
+	Help: "Number of currently Running Pods in a PSA-enforced Namespace that violate the namespace enforce level (baseline/restricted).",
+}, []string{"namespace", "level"})
+
+// CELPolicyBindingDangling marks (1) Validating/MutatingAdmissionPolicyBindings
+// whose spec.policyName references a missing policy.
+var CELPolicyBindingDangling = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_cel_policy_binding_dangling",
+	Help: "1 for each Validating/MutatingAdmissionPolicyBinding whose spec.policyName references a missing policy.",
+}, []string{"kind", "binding", "policy"})
+
+// CELPolicyExpressionError marks (1) Validating/MutatingAdmissionPolicies
+// reporting runtime PromQL CEL errors or API TypeChecking warnings.
+var CELPolicyExpressionError = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_cel_policy_expression_error",
+	Help: "1 for each Validating/MutatingAdmissionPolicy reporting runtime PromQL CEL errors or API TypeChecking expression warnings.",
+}, []string{"kind", "policy", "source"})
+
 // apiserverCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -195,6 +223,10 @@ var apiserverCollectors = []prometheus.Collector{
 	CELPolicyCircuitBroken,
 	CELPolicyCriticalNSExposed,
 	CELPolicyActionsTotal,
+	WebhookPostureRisk,
+	PSADriftViolations,
+	CELPolicyBindingDangling,
+	CELPolicyExpressionError,
 }
 
 func init() {

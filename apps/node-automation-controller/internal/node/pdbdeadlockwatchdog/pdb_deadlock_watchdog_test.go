@@ -1201,7 +1201,7 @@ func pdwSelectorPDB(ns, name string, matchLabels map[string]string) *policyv1.Po
 
 func TestPDBOverlappingDetection(t *testing.T) {
 	t.Run("2 overlapping PDBs matching same pod flagged and throttled", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		pdbA := pdwSelectorPDB("apps", "pdb-a", map[string]string{"app": "web"})
 		pdbB := pdwSelectorPDB("apps", "pdb-b", map[string]string{"tier": "frontend"})
 		pod := &corev1.Pod{
@@ -1244,7 +1244,7 @@ func TestPDBOverlappingDetection(t *testing.T) {
 	})
 
 	t.Run("2 disjoint PDBs not flagged", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		pdbA := pdwSelectorPDB("apps", "pdb-a", map[string]string{"app": "web"})
 		pdbB := pdwSelectorPDB("apps", "pdb-b", map[string]string{"app": "api"})
 		podWeb := &corev1.Pod{
@@ -1272,7 +1272,7 @@ func TestPDBOverlappingDetection(t *testing.T) {
 	})
 
 	t.Run("pod matching only 1 of 2 PDBs not flagged", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		pdbA := pdwSelectorPDB("apps", "pdb-a", map[string]string{"app": "web"})
 		pdbB := pdwSelectorPDB("apps", "pdb-b", map[string]string{"app": "web", "tier": "canary"})
 		pod := &corev1.Pod{
@@ -1295,7 +1295,7 @@ func TestPDBOverlappingDetection(t *testing.T) {
 	})
 
 	t.Run("empty selector matching all pods caught", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		pdbEmpty := &policyv1.PodDisruptionBudget{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "pdb-catchall"},
 			Spec: policyv1.PodDisruptionBudgetSpec{
@@ -1327,7 +1327,7 @@ func TestPDBOverlappingDetection(t *testing.T) {
 	})
 
 	t.Run("nil selector, terminated and deleting pods not flagged; matchExpressions and resolution work", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		termNow := metav1.Now()
 
 		pdbNil := &policyv1.PodDisruptionBudget{
@@ -1400,7 +1400,7 @@ func TestPDBOverlappingDetection(t *testing.T) {
 	})
 
 	t.Run("transient pod list error in one namespace preserves its series while pruning resolved healthy namespace", func(t *testing.T) {
-		pdbOverlappingGauge.Reset()
+		metrics.PDBOverlapping.Reset()
 		pdbA1 := pdwSelectorPDB("ns1", "pdb-a", map[string]string{"app": "web"})
 		pdbB1 := pdwSelectorPDB("ns1", "pdb-b", map[string]string{"tier": "fe"})
 		pod1 := &corev1.Pod{

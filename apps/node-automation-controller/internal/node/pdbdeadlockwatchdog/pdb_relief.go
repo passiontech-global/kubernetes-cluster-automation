@@ -212,7 +212,7 @@ func (w *pdbDeadlockWatchdog) patchUnhealthyEvictionPolicy(ctx context.Context,
 		return true
 	}
 	w.heals.Stamp(key, now)
-	pdbUnhealthyPolicyPatchedTotal.Inc()
+	metrics.PDBUnhealthyPolicyPatchedTotal.Inc()
 	log.Info("ACTION: patched PDB unhealthyPodEvictionPolicy=AlwaysAllow",
 		"pdb", pdb.Namespace+"/"+pdb.Name)
 	return true

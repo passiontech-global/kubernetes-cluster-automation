@@ -9,13 +9,14 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
 func makeBrakeDyn(objs ...runtime.Object) *certManagerReaper {
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[issuerGVR] = "IssuerList"
-	kinds[clusterIssuerGVR] = "ClusterIssuerList"
+	kinds[kube.GVRIssuer] = "IssuerList"
+	kinds[kube.GVRClusterIssuer] = "ClusterIssuerList"
 	dyn := testutil.NewFakeDyn(kinds, objs...)
 	return &certManagerReaper{
 		dyn:   dyn,
@@ -56,7 +57,7 @@ func TestCertManagerReaperSafetyBrakeNotReadyIssuerAndACME429(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("notready_clusterissuer_pauses_order_reap", func(t *testing.T) {
-		ci := testutil.Unstructured(clusterIssuerGVR.GroupVersion().WithKind("ClusterIssuer"), "", "letsencrypt-prod", map[string]any{
+		ci := testutil.Unstructured(kube.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "letsencrypt-prod", map[string]any{
 			"status": map[string]any{
 				"conditions": []any{map[string]any{"type": "Ready", "status": "False", "reason": "ErrRegister"}},
 			},
@@ -72,7 +73,7 @@ func TestCertManagerReaperSafetyBrakeNotReadyIssuerAndACME429(t *testing.T) {
 	})
 
 	t.Run("acme_429_ratelimit_on_challenge_pauses_reap_even_with_ready_issuer", func(t *testing.T) {
-		iss := testutil.Unstructured(issuerGVR.GroupVersion().WithKind("Issuer"), "apps", "acme-iss", map[string]any{
+		iss := testutil.Unstructured(kube.GVRIssuer.GroupVersion().WithKind("Issuer"), "apps", "acme-iss", map[string]any{
 			"status": map[string]any{
 				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
 			},
@@ -88,7 +89,7 @@ func TestCertManagerReaperSafetyBrakeNotReadyIssuerAndACME429(t *testing.T) {
 	})
 
 	t.Run("opt_out_brake_allows_reap_when_ready_or_disabled", func(t *testing.T) {
-		ci := testutil.Unstructured(clusterIssuerGVR.GroupVersion().WithKind("ClusterIssuer"), "", "letsencrypt-prod", map[string]any{
+		ci := testutil.Unstructured(kube.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "letsencrypt-prod", map[string]any{
 			"status": map[string]any{
 				"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
 			},

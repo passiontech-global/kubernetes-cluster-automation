@@ -44,18 +44,18 @@ func testCertPEM(t *testing.T, notAfter time.Time) []byte {
 func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 	now := time.Now().UTC()
 	t.Cleanup(func() {
-		certManagerIssuerUnhealthyGauge.DeleteLabelValues("Issuer", "apps", "bad-issuer")
-		certManagerIssuerUnhealthyGauge.DeleteLabelValues("ClusterIssuer", "", "bad-cluster-issuer")
+		metrics.CertManagerIssuerUnhealthy.DeleteLabelValues("Issuer", "apps", "bad-issuer")
+		metrics.CertManagerIssuerUnhealthy.DeleteLabelValues("ClusterIssuer", "", "bad-cluster-issuer")
 		metrics.WebhookCABundleDaysToExpiry.DeleteLabelValues("APIService", "v1beta1.custom.io", "apiservice")
 		metrics.WebhookCABundleMismatch.DeleteLabelValues("APIService", "v1beta1.empty.io", "apiservice")
 	})
 
 	kinds := maps.Clone(testutil.DynListKinds())
-	kinds[issuerGVR] = "IssuerList"
-	kinds[clusterIssuerGVR] = "ClusterIssuerList"
+	kinds[kube.GVRIssuer] = "IssuerList"
+	kinds[kube.GVRClusterIssuer] = "ClusterIssuerList"
 	kinds[kube.GVRCustomResourceDefinition] = "CustomResourceDefinitionList"
 
-	badIssuer := testutil.Unstructured(issuerGVR.GroupVersion().WithKind("Issuer"), "apps", "bad-issuer", map[string]any{
+	badIssuer := testutil.Unstructured(kube.GVRIssuer.GroupVersion().WithKind("Issuer"), "apps", "bad-issuer", map[string]any{
 		"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -65,7 +65,7 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 			}},
 		},
 	})
-	freshClusterIssuer := testutil.Unstructured(clusterIssuerGVR.GroupVersion().WithKind("ClusterIssuer"), "", "bad-cluster-issuer", map[string]any{
+	freshClusterIssuer := testutil.Unstructured(kube.GVRClusterIssuer.GroupVersion().WithKind("ClusterIssuer"), "", "bad-cluster-issuer", map[string]any{
 		"status": map[string]any{
 			"conditions": []any{map[string]any{
 				"type":               "Ready",
@@ -129,7 +129,7 @@ func TestAuditIssuersAndAPIServiceCABundleExpiry(t *testing.T) {
 	_ = unstructured.SetNestedSlice(badIssuer.Object, []any{map[string]any{
 		"type": "Ready", "status": "True",
 	}}, "status", "conditions")
-	_, _ = dyn.Resource(issuerGVR).Namespace("apps").Update(ctx, badIssuer, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(kube.GVRIssuer).Namespace("apps").Update(ctx, badIssuer, metav1.UpdateOptions{})
 	if err := a.auditIssuers(ctx); err != nil {
 		t.Fatalf("auditIssuers 2: %v", err)
 	}

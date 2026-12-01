@@ -213,6 +213,34 @@ var DryRunActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "Self-healing mutations suppressed by dry-run module allowlist or passiontech.dev/self-heal annotation, by module and action.",
 }, []string{"module", "action"})
 
+// PDBUnhealthyPolicyPatchedTotal counts PDBs patched to
+// unhealthyPodEvictionPolicy=AlwaysAllow (pdb-deadlock-watchdog).
+var PDBUnhealthyPolicyPatchedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "node_automation_pdb_unhealthy_policy_patched_total",
+	Help: "PDBs patched to unhealthyPodEvictionPolicy=AlwaysAllow by the cordoned-block relief — pdb-deadlock-watchdog.",
+})
+
+// PDBOverlapping marks (1) pairs/groups of PDBs selecting the same
+// non-terminal Pod in a namespace (pdb-deadlock-watchdog).
+var PDBOverlapping = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_pdb_overlapping",
+	Help: "1 while two or more PodDisruptionBudgets select the same non-terminal Pod in a namespace — pdb-deadlock-watchdog.",
+}, []string{"namespace", "pdbs"})
+
+// OrphanedRunsCancelledTotal counts active Tekton/Shipwright runs
+// cancelled after losing all active backing pods >=20m (failed-jobs-janitor).
+var OrphanedRunsCancelledTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_orphaned_runs_cancelled_total",
+	Help: "Active Tekton PipelineRuns/TaskRuns and Shipwright BuildRuns cancelled after losing all active backing pods >=20m.",
+}, []string{"kind", "namespace"})
+
+// SucceededJobsCollectedTotal counts Complete Jobs without
+// ttlSecondsAfterFinished older than 7d deleted by failed-jobs-janitor.
+var SucceededJobsCollectedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "node_automation_succeeded_jobs_collected_total",
+	Help: "Total Complete Jobs without ttlSecondsAfterFinished older than 7d deleted by failed-jobs-janitor.",
+})
+
 // operationsCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -230,6 +258,8 @@ var operationsCollectors = []prometheus.Collector{
 	DeadNodeUnfencedStatefulSkipped, DeadNodeFencedWithoutSNRTotal,
 	LeaderLeasePreemptionsTotal,
 	DryRunActionsTotal,
+	PDBUnhealthyPolicyPatchedTotal, PDBOverlapping,
+	OrphanedRunsCancelledTotal, SucceededJobsCollectedTotal,
 }
 
 func init() {
