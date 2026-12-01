@@ -1,0 +1,296 @@
+package apiserver
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	flowcontrolv1 "k8s.io/api/flowcontrol/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+)
+
+func TestAPFQuarantineBreakerCleanNoOpWithoutPrometheus(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewAPFQuarantineBreakerCheck(d)
+
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean no-op pass when Prometheus absent, got %+v", res)
+	}
+}
+
+func TestAPFQuarantineBreakerExemptionsAndObservabilityEligibility(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_EXEMPT_NS", "custom-platform")
+	t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "false")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "apiserver_request_total"):
+			return []probetest.PromTestSample{
+				// Core/exempt actors — must NEVER be flagged.
+				{Labels: map[string]string{"user": "system:apiserver"}, Value: 120},
+				{Labels: map[string]string{"user": "system:serviceaccount:kube-system:coredns"}, Value: 100},
+				{Labels: map[string]string{"user": "system:serviceaccount:node-ops:node-automation-controller"}, Value: 80},
+				{Labels: map[string]string{"user": "system:serviceaccount:flux-system:source-controller"}, Value: 75},
+				{Labels: map[string]string{"user": "system:serviceaccount:cilium-system:cilium"}, Value: 90},
+				{Labels: map[string]string{"user": "system:serviceaccount:linkerd-viz:metrics-api"}, Value: 85},
+				{Labels: map[string]string{"user": "system:serviceaccount:cert-manager:cert-manager"}, Value: 60},
+				{Labels: map[string]string{"user": "system:serviceaccount:custom-platform:custom-op"}, Value: 60},
+				// Eligible observability/telemetry DaemonSet + regular workload — MUST be flagged.
+				{Labels: map[string]string{"user": "system:serviceaccount:monitoring:otel-collector"}, Value: 35},
+				{Labels: map[string]string{"user": "system:serviceaccount:observability:promtail"}, Value: 15},
+				{Labels: map[string]string{"user": "system:serviceaccount:apps:chatty-app"}, Value: 30},
+			}
+		case strings.Contains(query, "apiserver_response_sizes_bytes"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"user": "system:serviceaccount:observability:promtail"}, Value: 8 * 1024 * 1024},
+			}
+		default:
+			return nil
+		}
+	})
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	probetest.FreezeNow(d, base)
+
+	chk := NewAPFQuarantineBreakerCheck(d)
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if res.Pass {
+		t.Fatalf("expected storm failure for eligible SAs, got pass")
+	}
+
+	for _, exempt := range [][2]string{
+		{"kube-system", "coredns"},
+		{"node-ops", "node-automation-controller"},
+		{"flux-system", "source-controller"},
+		{"cilium-system", "cilium"},
+		{"linkerd-viz", "metrics-api"},
+		{"cert-manager", "cert-manager"},
+		{"custom-platform", "custom-op"},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_apf_quarantine_storm", map[string]string{
+			"namespace": exempt[0], "service_account": exempt[1],
+		}); m != nil {
+			t.Fatalf("exempt SA %s/%s unexpectedly flagged", exempt[0], exempt[1])
+		}
+	}
+
+	for _, flagged := range [][2]string{
+		{"monitoring", "otel-collector"},
+		{"observability", "promtail"},
+		{"apps", "chatty-app"},
+	} {
+		if got := testutil.ToFloat64(apfQuarantineStormGauge.WithLabelValues(flagged[0], flagged[1])); got != 1 {
+			t.Fatalf("expected storm gauge=1 for %s/%s, got %v", flagged[0], flagged[1], got)
+		}
+	}
+
+	// Heal disabled -> no PLC or FlowSchema created even on 2nd sweep.
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(context.Background(), apfQuarantinePLCName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no PLC when heal disabled, got err=%v", err)
+	}
+
+	evs, err := cs.EventsV1().Events(apfQuarantineEventNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 3 {
+		t.Fatalf("expected 3 Warning events, got %d err=%v", len(evs.Items), err)
+	}
+}
+
+func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "true")
+	heal.ConfigureBudget(10, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	stormActive := true
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if !stormActive {
+			return nil
+		}
+		if strings.Contains(query, "apiserver_flowcontrol_rejected_requests_total") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"namespace": "observability", "service_account": "metrics-scraper"}, Value: 2.5},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewAPFQuarantineBreakerCheck(d)
+
+	// Sweep 1: streak=1 -> no quarantine yet.
+	probetest.FreezeNow(d, base)
+	res1 := probetest.RunCheck(context.Background(), d, chk)
+	if res1.Pass {
+		t.Fatalf("expected failure on storm sweep 1")
+	}
+	fsName := quarantineFlowSchemaName("observability", "metrics-scraper")
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no FlowSchema after 1 sweep, got err=%v", err)
+	}
+
+	// Sweep 2: streak=2 -> creates PLC and FlowSchema with 30m TTL.
+	probetest.FreezeNow(d, base.Add(5*time.Minute))
+	res2 := probetest.RunCheck(context.Background(), d, chk)
+	if res2.Pass {
+		t.Fatalf("expected failure on storm sweep 2")
+	}
+	plc, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(context.Background(), apfQuarantinePLCName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected PLC created: %v", err)
+	}
+	if plc.Spec.Type != flowcontrolv1.PriorityLevelEnablementLimited ||
+		plc.Spec.Limited == nil || *plc.Spec.Limited.NominalConcurrencyShares != 2 {
+		t.Fatalf("unexpected PLC spec: %+v", plc.Spec)
+	}
+	fs, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected quarantine FlowSchema created: %v", err)
+	}
+	wantUntil := base.Add(5*time.Minute + apfQuarantineTTL).UTC().Format(time.RFC3339)
+	if fs.Annotations[apfQuarantineUntilAnno] != wantUntil {
+		t.Fatalf("TTL annotation = %q, want %q", fs.Annotations[apfQuarantineUntilAnno], wantUntil)
+	}
+	if got := testutil.ToFloat64(apfQuarantineActiveGauge.WithLabelValues("observability", "metrics-scraper")); got != 1 {
+		t.Fatalf("expected active gauge=1, got %v", got)
+	}
+
+	// Sweep 3: Prometheus temporarily unreachable -> carry forward gauges without Infra error.
+	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(d, base.Add(8*time.Minute))
+	resCarry := probetest.RunCheck(context.Background(), d, chk)
+	if resCarry.Pass || resCarry.Infra != nil {
+		t.Fatalf("expected carried failure without Infra error on Prom outage, got %+v", resCarry)
+	}
+	if m := probetest.FindMetric(t, "node_automation_apf_quarantine_active", map[string]string{
+		"namespace": "observability", "service_account": "metrics-scraper",
+	}); m == nil {
+		t.Fatal("expected carried active gauge during Prom outage")
+	}
+
+	// Sweep 4: Storm recovers -> FlowSchema automatically deleted and gauges pruned.
+	d.Cfg.HTTPContent.URL = srv.URL
+	stormActive = false
+	probetest.FreezeNow(d, base.Add(12*time.Minute))
+	resClear := probetest.RunCheck(context.Background(), d, chk)
+	if !resClear.Pass {
+		t.Fatalf("expected pass after storm recovery, got %+v", resClear)
+	}
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected quarantine FlowSchema deleted on recovery, got err=%v", err)
+	}
+	if m := probetest.FindMetric(t, "node_automation_apf_quarantine_active", map[string]string{
+		"namespace": "observability", "service_account": "metrics-scraper",
+	}); m != nil {
+		t.Fatalf("expected active gauge pruned on recovery, got %v", m)
+	}
+}
+
+func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
+	apfQuarantineStormGauge.Reset()
+	apfQuarantineActiveGauge.Reset()
+	t.Cleanup(func() {
+		apfQuarantineStormGauge.Reset()
+		apfQuarantineActiveGauge.Reset()
+	})
+
+	t.Setenv("NODE_AUTOMATION_APF_QUARANTINE_HEAL_ENABLED", "true")
+	heal.ConfigureBudget(10, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "apiserver_request_total") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"user": "system:serviceaccount:apps:burst"}, Value: 40},
+			}
+		}
+		return nil
+	})
+
+	fsName := quarantineFlowSchemaName("apps", "burst")
+	expiredFS := desiredQuarantineFlowSchema("apps", "burst", base.Add(-40*time.Minute))
+	expiredFS.UID = "fs-uid-1"
+
+	cs := fake.NewSimpleClientset(expiredFS)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	// Dry-run mode prevents deleting expired FlowSchema or creating new objects.
+	dryCtx := heal.WithForceDryRun(context.Background())
+	probetest.FreezeNow(d, base)
+	chk := NewAPFQuarantineBreakerCheck(d)
+	_ = probetest.RunCheck(dryCtx, d, chk)
+	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("dry-run must not delete expired FlowSchema: %v", err)
+	}
+
+	// Non-dry-run deletes expired FlowSchema (and re-quarantines with fresh TTL while storm persists).
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	_ = probetest.RunCheck(context.Background(), d, chk)
+	gotFS, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected refreshed FlowSchema while storm active: %v", err)
+	}
+	wantRefreshedUntil := base.Add(time.Minute + apfQuarantineTTL).UTC().Format(time.RFC3339)
+	if gotFS.Annotations[apfQuarantineUntilAnno] != wantRefreshedUntil {
+		t.Fatalf("expected expired FlowSchema deleted and re-created with TTL %q, got %q",
+			wantRefreshedUntil, gotFS.Annotations[apfQuarantineUntilAnno])
+	}
+	sawDelete := false
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "delete" && act.GetResource().Resource == "flowschemas" {
+			sawDelete = true
+			break
+		}
+	}
+	if !sawDelete {
+		t.Fatal("expected delete action for expired FlowSchema")
+	}
+
+	// Ensure WarningEvent emitted has valid namespace and reason.
+	evs, err := cs.EventsV1().Events(apfQuarantineEventNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) == 0 || evs.Items[0].Type != corev1.EventTypeWarning {
+		t.Fatalf("expected Warning event, got %+v err=%v", evs.Items, err)
+	}
+}

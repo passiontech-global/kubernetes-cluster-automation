@@ -1,0 +1,166 @@
+package apiserver
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+)
+
+func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	// No Prometheus reachable -> clean no-op pass.
+	res1 := probetest.RunCheck(context.Background(), d, chk)
+	if !res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected clean no-op pass when Prom absent, got %+v", res1)
+	}
+
+	// Prometheus reachable, no etcd series (e.g. Kine cluster) -> clean pass.
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		return nil
+	})
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+
+	res2 := probetest.RunCheck(context.Background(), d, chk)
+	if !res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected pass on empty etcd metrics, got %+v", res2)
+	}
+}
+
+func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
+	etcdClusterIssueGauge.Reset()
+	t.Cleanup(etcdClusterIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	active := true
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if !active {
+			return nil
+		}
+		switch {
+		case strings.Contains(query, "etcd_mvcc_db_total_size_in_bytes"):
+			return []probetest.PromTestSample{
+				// m1: 65% of 8GiB quota + <100MiB? No, 5.2GiB -> also test fragmentation below
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 5.2e9},
+				// m2: 85% of 8GiB quota + 60% fragmented (total 6.8GiB, inUse 2.5GiB)
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 6.8e9},
+				// m3: small DB (50MiB) with 80% fragmentation -> must NOT trigger frag (>100MiB gate)
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 50 * 1024 * 1024},
+			}
+		case strings.Contains(query, "etcd_mvcc_db_total_size_in_use_in_bytes"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 4.5e9},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 2.5e9},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 10 * 1024 * 1024},
+			}
+		case strings.Contains(query, "etcd_server_quota_backend_bytes"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 8e9},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 8e9},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 8e9},
+			}
+		case strings.Contains(query, "etcd_disk_wal_fsync_duration_seconds"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-0"}, Value: 0.145},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 0.015},
+			}
+		case strings.Contains(query, "etcd_server_leader_changes_seen_total"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-1"}, Value: 4},
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-2"}, Value: 1},
+			}
+		case strings.Contains(query, "etcd_server_is_learner"):
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"cluster": "main", "member": "etcd-3"}, Value: 1},
+			}
+		default:
+			return nil
+		}
+	})
+
+	cs := fake.NewSimpleClientset()
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewEtcdClusterHealthGuardCheck(d)
+
+	// Sweep 1: quota warn/crit, frag, wal fsync, leader churn fire immediately; learner needs >=15m.
+	probetest.FreezeNow(d, base)
+	res1 := probetest.RunCheck(context.Background(), d, chk)
+	if res1.Pass {
+		t.Fatal("expected failure on etcd health issues")
+	}
+
+	wantIssues := [][3]string{
+		{"main", "etcd-0", etcdReasonDBQuotaWarn},
+		{"main", "etcd-0", etcdReasonWALFsyncSlow},
+		{"main", "etcd-1", etcdReasonDBQuotaCrit},
+		{"main", "etcd-1", etcdReasonDBFragHigh},
+		{"main", "etcd-1", etcdReasonLeaderChurn},
+	}
+	for _, w := range wantIssues {
+		if got := testutil.ToFloat64(etcdClusterIssueGauge.WithLabelValues(w[0], w[1], w[2])); got != 1 {
+			t.Fatalf("expected gauge=1 for %v, got %v", w, got)
+		}
+	}
+	if m := probetest.FindMetric(t, "node_automation_etcd_cluster_issue", map[string]string{
+		"cluster": "main", "member": "etcd-2", "reason": etcdReasonDBFragHigh,
+	}); m != nil {
+		t.Fatal("etcd-2 under 100MiB must not trigger db_fragmentation_high")
+	}
+	if m := probetest.FindMetric(t, "node_automation_etcd_cluster_issue", map[string]string{
+		"cluster": "main", "member": "etcd-3", "reason": etcdReasonLearnerStuck,
+	}); m != nil {
+		t.Fatal("learner must not trigger before 15m persistence")
+	}
+
+	// Sweep 2 at T+16m -> learner_stuck now fires.
+	probetest.FreezeNow(d, base.Add(16*time.Minute))
+	res2 := probetest.RunCheck(context.Background(), d, chk)
+	if res2.Pass {
+		t.Fatal("expected failure at T+16m")
+	}
+	if got := testutil.ToFloat64(etcdClusterIssueGauge.WithLabelValues("main", "etcd-3", etcdReasonLearnerStuck)); got != 1 {
+		t.Fatalf("expected learner_stuck gauge=1 after 16m, got %v", got)
+	}
+
+	evs, err := cs.EventsV1().Events(etcdEventNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 6 {
+		t.Fatalf("expected 6 EtcdClusterIssue Warning events, got %d err=%v", len(evs.Items), err)
+	}
+
+	// Sweep 3: Prometheus temporarily unavailable -> carry forward without Infra error.
+	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+	probetest.FreezeNow(d, base.Add(18*time.Minute))
+	resCarry := probetest.RunCheck(context.Background(), d, chk)
+	if resCarry.Pass || resCarry.Infra != nil {
+		t.Fatalf("expected carried failure without Infra error on Prom outage, got %+v", resCarry)
+	}
+
+	// Sweep 4: Recovery -> pass + all gauges pruned.
+	d.Cfg.HTTPContent.URL = srv.URL
+	active = false
+	probetest.FreezeNow(d, base.Add(22*time.Minute))
+	resClear := probetest.RunCheck(context.Background(), d, chk)
+	if !resClear.Pass {
+		t.Fatalf("expected pass after recovery, got %+v", resClear)
+	}
+	if m := probetest.FindMetric(t, "node_automation_etcd_cluster_issue", map[string]string{
+		"cluster": "main", "member": "etcd-1", "reason": etcdReasonDBQuotaCrit,
+	}); m != nil {
+		t.Fatal("expected gauge pruned on recovery")
+	}
+}

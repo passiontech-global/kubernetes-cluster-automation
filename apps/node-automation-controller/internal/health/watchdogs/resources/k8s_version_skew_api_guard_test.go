@@ -1,0 +1,193 @@
+package resources
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+)
+
+func makeSkewNode(name, kubelet, runtime, kernel string) *corev1.Node {
+	n := probetest.ReadyWorkerNode(name, "", 0, false)
+	n.Status.NodeInfo = corev1.NodeSystemInfo{
+		KubeletVersion:          kubelet,
+		ContainerRuntimeVersion: runtime,
+		KernelVersion:           kernel,
+	}
+	return n
+}
+
+func makeHelmReleaseSecret(ns, release string, rev int, status, manifest string) *corev1.Secret {
+	relJSON, _ := json.Marshal(map[string]any{
+		"name":      release,
+		"namespace": ns,
+		"version":   rev,
+		"manifest":  manifest,
+	})
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	_, _ = gz.Write(relJSON)
+	_ = gz.Close()
+	encoded := base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "sh.helm.release.v1." + release + ".v" + string(rune('0'+rev)),
+			Labels: map[string]string{
+				"owner":  "helm",
+				"status": status,
+				"name":   release,
+			},
+		},
+		Type: helmReleaseSecretTypeName,
+		Data: map[string][]byte{
+			"release": []byte(encoded),
+		},
+	}
+}
+
+func TestK8sVersionSkewAPIGuardNodeSkewAndFleetDrift(t *testing.T) {
+	k8sVersionSkewGauge.Reset()
+	helmRemovedAPIGauge.Reset()
+	t.Cleanup(func() {
+		k8sVersionSkewGauge.Reset()
+		helmRemovedAPIGauge.Reset()
+	})
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	n1 := makeSkewNode("node-ok-1", "v1.33.1", "containerd://1.7.20", "6.8.0-45-generic")
+	n2 := makeSkewNode("node-ok-2", "v1.31.4", "containerd://1.7.20", "6.8.0-45-generic")
+	nNewer := makeSkewNode("node-newer", "v1.34.0", "containerd://1.7.20", "6.8.0-45-generic")
+	nOld := makeSkewNode("node-old", "v1.30.9", "containerd://1.7.18", "6.6.0-10-generic")
+
+	cs := fake.NewSimpleClientset(n1, n2, nNewer, nOld)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, base)
+
+	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
+	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.2"}, nil
+	}
+
+	res := probetest.RunCheck(context.Background(), d, chk)
+	if res.Pass {
+		t.Fatal("expected failure on version skew and runtime/kernel drift")
+	}
+
+	want := [][2]string{
+		{"node-newer", skewReasonKubeletNewer},
+		{"node-old", skewReasonKubeletTooOld},
+		{"node-old", skewReasonRuntimeDrift},
+		{"node-old", skewReasonKernelDrift},
+	}
+	for _, w := range want {
+		if got := testutil.ToFloat64(k8sVersionSkewGauge.WithLabelValues(w[0], w[1])); got != 1 {
+			t.Fatalf("expected skew gauge=1 for %v, got %v", w, got)
+		}
+	}
+	if m := probetest.FindMetric(t, "node_automation_k8s_version_skew", map[string]string{
+		"node": "node-ok-2", "reason": skewReasonKubeletTooOld,
+	}); m != nil {
+		t.Fatal("kubelet 1.31 with apiserver 1.33 (lag=2) must be allowed")
+	}
+
+	evs, err := cs.EventsV1().Events(k8sSkewEventNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 4 {
+		t.Fatalf("expected 4 K8sVersionSkewDetected events, got %d err=%v", len(evs.Items), err)
+	}
+}
+
+func TestK8sVersionSkewAPIGuardHelmScanHeavyCadenceAndZipBomb(t *testing.T) {
+	k8sVersionSkewGauge.Reset()
+	helmRemovedAPIGauge.Reset()
+	t.Cleanup(func() {
+		k8sVersionSkewGauge.Reset()
+		helmRemovedAPIGauge.Reset()
+	})
+
+	t.Setenv("NODE_AUTOMATION_TARGET_K8S_MINOR", "1.35")
+
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+
+	// Rev 1 (superseded) uses v1beta1 PDB; Rev 2 (deployed) uses flowcontrol/v1beta3 + networking/v1alpha1 IPAddress.
+	secOld := makeHelmReleaseSecret("apps", "my-chart", 1, "superseded", "apiVersion: policy/v1beta1\nkind: PodDisruptionBudget\n")
+	secDeployed := makeHelmReleaseSecret("apps", "my-chart", 2, "deployed",
+		"apiVersion: flowcontrol.apiserver.k8s.io/v1beta3\nkind: FlowSchema\n---\napiVersion: networking.k8s.io/v1alpha1\nkind: IPAddress\n---\napiVersion: apps/v1\nkind: Deployment\n")
+
+	// Zip-bomb style >8MiB decompressed payload must fail safely without panic or OOM.
+	var bombBuf bytes.Buffer
+	gzBomb := gzip.NewWriter(&bombBuf)
+	_, _ = gzBomb.Write([]byte(`{"manifest":"` + strings.Repeat("A", helmReleaseMaxDecompressed+4096) + `"}`))
+	_ = gzBomb.Close()
+	secBomb := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "sh.helm.release.v1.bomb.v1",
+			Labels:    map[string]string{"owner": "helm", "status": "deployed", "name": "bomb"},
+		},
+		Type: helmReleaseSecretTypeName,
+		Data: map[string][]byte{"release": []byte(base64.StdEncoding.EncodeToString(bombBuf.Bytes()))},
+	}
+
+	cs := fake.NewSimpleClientset(secOld, secDeployed, secBomb)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewK8sVersionSkewAPIGuardCheck(d).(*k8sVersionSkewAPIGuardCheck)
+	chk.serverVersionFn = func(context.Context) (*version.Info, error) {
+		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.0"}, nil
+	}
+
+	// Sweep 1: HeavyCadence due -> detects removed APIs in deployed chart (ignores superseded).
+	probetest.FreezeNow(d, base)
+	res1 := probetest.RunCheck(context.Background(), d, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected helm removed API failure without Infra error, got %+v", res1)
+	}
+	if got := testutil.ToFloat64(helmRemovedAPIGauge.WithLabelValues("apps", "my-chart", "flowcontrol.apiserver.k8s.io/v1beta3/FlowSchema")); got != 1 {
+		t.Fatalf("expected FlowSchema removed API gauge=1, got %v", got)
+	}
+	if got := testutil.ToFloat64(helmRemovedAPIGauge.WithLabelValues("apps", "my-chart", "networking.k8s.io/v1alpha1/IPAddress")); got != 1 {
+		t.Fatalf("expected IPAddress removed API gauge=1, got %v", got)
+	}
+	if m := probetest.FindMetric(t, "node_automation_helm_removed_api", map[string]string{
+		"namespace": "apps", "release": "my-chart", "gvk": "policy/v1beta1/PodDisruptionBudget",
+	}); m != nil {
+		t.Fatal("superseded Helm revision must not be flagged")
+	}
+
+	// Update secret to clean manifest, run within 30m HeavyCadence -> cached findings still reported without re-list.
+	cleanSec := makeHelmReleaseSecret("apps", "my-chart", 3, "deployed", "apiVersion: apps/v1\nkind: Deployment\n")
+	_, _ = cs.CoreV1().Secrets("apps").Create(context.Background(), cleanSec, metav1.CreateOptions{})
+	_ = cs.CoreV1().Secrets("apps").Delete(context.Background(), secDeployed.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Secrets("apps").Delete(context.Background(), secBomb.Name, metav1.DeleteOptions{})
+
+	probetest.FreezeNow(d, base.Add(10*time.Minute))
+	resCached := probetest.RunCheck(context.Background(), d, chk)
+	if resCached.Pass {
+		t.Fatal("expected cached helm findings between 30m heavy scans")
+	}
+
+	// Advance past 30m HeavyCadence -> re-scans and clears gauges.
+	probetest.FreezeNow(d, base.Add(31*time.Minute))
+	resClear := probetest.RunCheck(context.Background(), d, chk)
+	if !resClear.Pass {
+		t.Fatalf("expected pass after clean Helm release on next heavy scan, got %+v", resClear)
+	}
+	if m := probetest.FindMetric(t, "node_automation_helm_removed_api", map[string]string{
+		"namespace": "apps", "release": "my-chart", "gvk": "flowcontrol.apiserver.k8s.io/v1beta3/FlowSchema",
+	}); m != nil {
+		t.Fatal("expected helm removed API gauge pruned after upgrade")
+	}
+}
