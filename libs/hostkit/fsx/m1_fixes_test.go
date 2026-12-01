@@ -36,8 +36,8 @@ func TestPromoteModeZeroUsesLstatOnSymlink(t *testing.T) {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		t.Fatalf("expected regular file after Promote, still symlink")
 	}
-	if fi.Mode().Perm() == 0 {
-		t.Fatalf("expected non-zero permission bits after Promote")
+	if got := fi.Mode().Perm(); got != 0o644 {
+		t.Fatalf("mode = %#o, want 0o644 (must not inherit symlink 0o777)", got)
 	}
 }
 

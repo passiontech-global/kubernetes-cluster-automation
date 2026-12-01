@@ -193,7 +193,11 @@ func scalarStrAt(v any, depth int, steps *int) string {
 			if steps != nil && *steps >= walkMaxSteps {
 				break
 			}
-			parts = append(parts, scalarStrAt(rv.Index(i).Interface(), depth+1, steps))
+			s := scalarStrAt(rv.Index(i).Interface(), depth+1, steps)
+			if steps != nil && (*steps > walkMaxSteps || (*steps == walkMaxSteps && s == "")) {
+				break
+			}
+			parts = append(parts, s)
 		}
 		return strings.Join(parts, ",")
 	} else if rv.Kind() == reflect.Map {

@@ -138,11 +138,18 @@ func Promote(f *os.File, path string, opts Opts) error {
 	mode := opts.Mode
 	if mode == 0 {
 		if st, err := os.Lstat(path); err == nil {
-			mode = st.Mode().Perm()
-			if mode == 0 {
-				// A target with NO permission bits (corrupt or
-				// deliberately stripped) must not propagate 0000 —
-				// the staged file would be unreadable after rename.
+			if st.Mode().IsRegular() {
+				mode = st.Mode().Perm()
+				if mode == 0 {
+					// A target with NO permission bits (corrupt or
+					// deliberately stripped) must not propagate 0000 —
+					// the staged file would be unreadable after rename.
+					mode = 0o644
+				}
+			} else {
+				// Non-regular targets (e.g. symlinks, whose Lstat mode
+				// is 0777 on Linux) must not donate their permission bits
+				// to the new regular file — fall back to 0644.
 				mode = 0o644
 			}
 		} else if errors.Is(err, fs.ErrNotExist) {

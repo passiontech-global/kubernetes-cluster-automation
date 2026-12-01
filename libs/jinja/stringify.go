@@ -367,12 +367,11 @@ func writeJSONMap(keys []string, get func(string) any, b *strings.Builder, depth
 			b.WriteByte(',')
 		}
 		// Keys escape like string values — same necessary-bound +
-		// post-write check pair as the string arm above.
+		// bounded-write check pair as the string arm above.
 		if rem := maxStringBytes - b.Len() - 2; len(k) > rem {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
-		writeJSONString(k, b)
-		if b.Len() > maxStringBytes {
+		if !writeJSONStringBounded(k, b, maxStringBytes) {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
 		b.WriteByte(':')

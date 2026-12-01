@@ -19,6 +19,19 @@ func TestWriteJSONStringBoundedStopsEarly(t *testing.T) {
 	}
 }
 
+func TestWriteJSONMapBoundedKeyStopsEarly(t *testing.T) {
+	k := strings.Repeat("\x00", 4<<20)
+	var b strings.Builder
+	steps := 0
+	err := writeJSONMap([]string{k}, func(string) any { return 1 }, &b, 0, &steps)
+	if err == nil {
+		t.Fatal("expected writeJSONMap to fail on >maxStringBytes escaped key")
+	}
+	if b.Len() > maxStringBytes+64 {
+		t.Fatalf("builder grew too far past maxStringBytes: got %d", b.Len())
+	}
+}
+
 func TestPyFormatPrecisionUTF8(t *testing.T) {
 	cases := []struct {
 		tpl  string

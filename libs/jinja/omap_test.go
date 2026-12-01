@@ -292,3 +292,24 @@ func TestOMapBoolDefNumericAndHardening(t *testing.T) {
 		t.Fatalf("0B1010 = %q, want 10", gotBin)
 	}
 }
+
+func TestScalarStrAtNestedSliceBudgetExhaustion(t *testing.T) {
+	nested := [][]int{{1}, {2, 3}}
+	for _, startSteps := range []int{walkMaxSteps - 4, walkMaxSteps - 3, walkMaxSteps - 2, walkMaxSteps - 1} {
+		steps := startSteps
+		got := scalarStrAt(nested, 0, &steps)
+		if strings.HasSuffix(got, ",") {
+			t.Fatalf("startSteps=%d: got %q with trailing comma", startSteps, got)
+		}
+	}
+	// At walkMaxSteps-4, first inner slice completes ("1"), second inner
+	// slice exhausts the budget before any element — must return "1", not "1,".
+	steps := walkMaxSteps - 4
+	if got := scalarStrAt(nested, 0, &steps); got != "1" {
+		t.Fatalf("startSteps=walkMaxSteps-4: got %q, want %q", got, "1")
+	}
+	steps = walkMaxSteps - 2
+	if got := scalarStrAt(nested, 0, &steps); got != "" {
+		t.Fatalf("startSteps=walkMaxSteps-2: got %q, want %q", got, "")
+	}
+}
