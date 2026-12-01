@@ -596,3 +596,67 @@ func TestMultiClusterMeshTrustGuardFirstSeenPreservedAndSelfHealContinue(t *test
 		}
 	})
 }
+
+func TestMultiClusterMeshTrustGuardNonClusterMeshExternalLabelNoOp(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Reproduces nonprod/production: non-ClusterMesh cilium-agent emits
+	// cilium_clustermesh_remote_clusters=0 with VMAgent's external cluster label.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_clustermesh_remote_clusters") {
+			return []probetest.PromTestSample{
+				{
+					Labels: map[string]string{
+						"cluster":   "nonprod",
+						"namespace": "kube-system",
+						"pod":       "cilium-6fr2b",
+						"job":       "cilium-agent",
+					},
+					Value: 0,
+				},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
+	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	probetest.FreezeNow(p.Deps, base)
+	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected Pass on sweep 1 for non-ClusterMesh cluster, got %+v", res1)
+	}
+
+	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if !res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected Pass after 15m on non-ClusterMesh cluster with external cluster label, got %+v", res2)
+	}
+
+	if m := probetest.FindMetric(t, "node_automation_clustermesh_degraded", map[string]string{
+		"cluster": "nonprod",
+		"reason":  mcTrustReasonRemoteDisconnected,
+	}); m != nil {
+		t.Fatalf("unexpected clustermesh_degraded metric for external cluster label: %v", m)
+	}
+	evts, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	if err != nil || len(evts.Items) != 0 {
+		t.Fatalf("expected 0 ClusterMeshDegraded events on non-ClusterMesh cluster, got len=%d err=%v", len(evts.Items), err)
+	}
+
+	// Even when ClusterMesh pods ARE present, a bare agent 0 series carrying
+	// only VMAgent's cluster="<self>" label must not be mistaken for a remote cluster.
+	cmPod := mcTrustPod("kube-system", "clustermesh-apiserver-abc", "worker-1", base.Add(-1*time.Hour), true)
+	csWithCM := fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod)
+	pWithCM := probetest.NewCheckProber(csWithCM, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	pWithCM.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	probetest.FreezeNow(pWithCM.Deps, base)
+	_ = probetest.RunCheck(ctx, pWithCM.Deps, pWithCM.Checks[0])
+	probetest.FreezeNow(pWithCM.Deps, base.Add(15*time.Minute))
+	resCM := probetest.RunCheck(ctx, pWithCM.Deps, pWithCM.Checks[0])
+	if !resCM.Pass {
+		t.Fatalf("bare agent series with external cluster label must not trigger remote disconnect, got %+v", resCM)
+	}
+}

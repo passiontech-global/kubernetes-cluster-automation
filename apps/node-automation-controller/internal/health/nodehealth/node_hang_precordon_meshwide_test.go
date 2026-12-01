@@ -133,3 +133,61 @@ func TestNodeHangFleetWideNodeOverloadedStillCordonsOtherLatch(t *testing.T) {
 		t.Fatal("worker with only fleet-wide NodeOverloaded must not be cordoned")
 	}
 }
+
+// On <=2-worker clusters (e.g. cicd), NodeOverloaded never hard-cordons and
+// auto-uncordons any stale NodeOverloaded precordon so a 2-node cluster cannot
+// ping-pong or strand LocalPV workloads while the second worker oscillates.
+func TestNodeHangSmallFleetNodeOverloadedSkipsCordonAndAutoUncordons(t *testing.T) {
+	w1 := probetest.ReadyWorkerNode("vmi3792546", nodecond.NodeOverloaded, 20*time.Minute, true)
+	w1.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
+
+	cs := fake.NewSimpleClientset(w1, w2)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("small-fleet NodeOverloaded must pass without hard-cordoning: %+v", res)
+	}
+	got1, _ := cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	if got1.Spec.Unschedulable {
+		t.Fatal("vmi3792546 stayed cordoned on <=2-worker fleet under NodeOverloaded")
+	}
+	if _, ok := got1.Annotations[nodeHangPreCordonAnno]; ok {
+		t.Fatal("vmi3792546 kept stale precordon stamp after auto-uncordon")
+	}
+
+	// Subsequent sweep with vmi3507437 still healthy must NOT re-cordon vmi3792546.
+	res = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("subsequent small-fleet NodeOverloaded sweep must pass: %+v", res)
+	}
+	got1, _ = cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	if got1.Spec.Unschedulable {
+		t.Fatal("vmi3792546 was re-cordoned on <=2-worker fleet")
+	}
+}
+
+// On <=2-worker clusters, a real pre-reboot hang latch (e.g. KubeletPLEGUnhealthy)
+// still cordons 1/2 workers via the cordoned==0 ratio-cap exemption.
+func TestNodeHangSmallFleetRealLatchStillCordons(t *testing.T) {
+	now := time.Now()
+	w1 := probetest.ReadyWorkerNode("vmi3792546", nodecond.NodeOverloaded, 20*time.Minute, false)
+	w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(nodecond.KubeletPLEGUnhealthy),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+		LastHeartbeatTime:  metav1.NewTime(now),
+	})
+	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
+
+	cs := fake.NewSimpleClientset(w1, w2)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Pass {
+		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy must fail check")
+	}
+	got1, _ := cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	if !got1.Spec.Unschedulable {
+		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy was not cordoned")
+	}
+}

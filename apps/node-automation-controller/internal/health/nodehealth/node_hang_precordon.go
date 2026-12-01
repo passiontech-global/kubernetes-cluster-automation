@@ -257,11 +257,13 @@ func init() {
 // so an upstream overlay outage cannot cordon healthy workers serving
 // traffic over underlay (2026-11-27 cicd DataHub UDP/45670 incident).
 //
-// When ignoreNodeOverloaded is true (fleet-wide NodeOverloaded, >=2 workers
-// and >=50% of workers affected — e.g. correlated hypervisor CPU steal or
-// both workers of a 2-node cluster saturated), NodeOverloaded is skipped so
-// cordoning a worker cannot starve the remaining overloaded worker(s) or
-// permanently strand local-PV StatefulSets on restart.
+// When ignoreNodeOverloaded is true (small <=2-worker fleet or fleet-wide
+// NodeOverloaded with >=2 workers and >=50% of workers affected — e.g.
+// correlated hypervisor CPU steal or both workers of a 2-node cluster
+// saturated), NodeOverloaded is skipped so cordoning a worker cannot remove
+// >=50% of cluster capacity (exceeding nodeHangMaxCordonedRatio=0.35),
+// cause 2-node cordon/uncordon ping-pong, or strand local-PV StatefulSets
+// on restart. Real pre-reboot hang latches still cordon normally.
 func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded bool) (latch, stale string) {
 	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
 		c := kube.NodeCondition(n, t)
@@ -437,11 +439,16 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		log.Info("mesh-wide NebulaIsolated partition — ignoring NebulaIsolated for node-hang-precordon",
 			"nebulaIsolated", nebulaIsolated, "workers", workers)
 	}
+	smallFleetNodeOverloaded := workers <= 2
 	fleetWideNodeOverloaded := nodeOverloaded >= 2 && nodeOverloaded*2 >= workers
 	if fleetWideNodeOverloaded {
 		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
+	} else if smallFleetNodeOverloaded && nodeOverloaded > 0 {
+		log.Info("small fleet (<=2 workers) — ignoring NodeOverloaded for node-hang-precordon",
+			"nodeOverloaded", nodeOverloaded, "workers", workers)
 	}
+	ignoreNodeOverloaded := smallFleetNodeOverloaded || fleetWideNodeOverloaded
 	var rep probefw.SweepReport
 	var uncordon, staleStamp []string
 	// The full node census backs the counter-series carry-forward —
@@ -461,13 +468,13 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		// cordoned carry the stamp; everything else is left alone.
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, fleetWideNodeOverloaded):
+			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, ignoreNodeOverloaded):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
 			}
 		}
-		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, fleetWideNodeOverloaded)
+		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, ignoreNodeOverloaded)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead

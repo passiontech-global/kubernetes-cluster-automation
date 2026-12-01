@@ -382,3 +382,58 @@ func TestKubeProxySyncGuardStreaksPruneAndPodPreferAndSelfHealContinue(t *testin
 		}
 	})
 }
+
+func TestKubeProxyDualStackIdleIPv6NotStale(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	if !strings.Contains(kubeProxySyncStaleQuery, "max by (") {
+		t.Fatalf("kubeProxySyncStaleQuery must aggregate across ip_family via max by (...), got %q", kubeProxySyncStaleQuery)
+	}
+
+	w1 := probetest.ReadyWorkerNode("w-ds-1", "", 0, false)
+	w2 := probetest.ReadyWorkerNode("w-ds-2", "", 0, false)
+	kp1 := kubeProxyTestPod("kube-proxy-ds1", "w-ds-1", "10.244.1.2", true)
+	kp2 := kubeProxyTestPod("kube-proxy-ds2", "w-ds-2", "10.244.2.2", true)
+
+	// w-ds-1 has active IPv4 (15s) and idle IPv6 (600s) -> must NOT flag sync_stale.
+	// w-ds-2 has BOTH IPv4 (450s) and IPv6 (600s) stale -> MUST flag sync_stale and bounce.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "last_timestamp_seconds") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"node": "w-ds-1", "ip_family": "IPv4"}, Value: 15},
+				{Labels: map[string]string{"node": "w-ds-1", "ip_family": "IPv6"}, Value: 600},
+				{Labels: map[string]string{"node": "w-ds-2", "ip_family": "IPv4"}, Value: 450},
+				{Labels: map[string]string{"node": "w-ds-2", "ip_family": "IPv6"}, Value: 600},
+			}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(w1, w2, kp1, kp2)
+	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	probetest.FreezeNow(p.Deps, now)
+	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res1.Pass {
+		t.Fatalf("expected w-ds-2 stale to fail, got Pass")
+	}
+
+	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res2.Pass {
+		t.Fatalf("expected w-ds-2 stale to fail on sweep 2, got Pass")
+	}
+
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "w-ds-1", "reason": kubeProxyReasonSyncStale,
+	}); m != nil {
+		t.Fatalf("w-ds-1 with active IPv4 and idle IPv6 must NOT emit sync_stale, got %v", m)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("w-ds-1 kube-proxy pod must NOT be bounced when IPv4 is syncing: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("w-ds-2 kube-proxy pod with both families stale must be bounced, got err=%v", err)
+	}
+}

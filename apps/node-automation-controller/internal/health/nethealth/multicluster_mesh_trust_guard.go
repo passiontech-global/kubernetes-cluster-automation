@@ -438,12 +438,22 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 		return false
 	}
 
+	if !hasClusterMesh {
+		// Clean no-op when ClusterMesh is not deployed (no clustermesh-apiserver/
+		// kvstoremesh pods or TLS secrets) — non-ClusterMesh cilium-agents still
+		// emit cilium_clustermesh_remote_clusters=0 with VMAgent's cluster label.
+		c.remoteSyncStreaks.Reset("remote")
+		return false
+	}
+
 	disconnectedClusters := map[string]bool{}
 	for _, s := range samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
 			continue
 		}
-		clusterLabel := s.Label("target_cluster", "remote_cluster", "cluster", "destination_cluster", "source_cluster")
+		// Never fall back to Prometheus/VMAgent's external "cluster" label here:
+		// non-ClusterMesh cilium-agent series carry cluster="<self>" and value 0.
+		clusterLabel := s.Label("target_cluster", "remote_cluster", "destination_cluster", "source_cluster")
 		if !mcTrustSampleIsDisconnected(s, clusterLabel, hasClusterMesh) {
 			continue
 		}
@@ -504,8 +514,9 @@ func mcTrustSampleIsDisconnected(s promq.Sample, clusterLabel string, hasCluster
 	case "connected", "ready", "true", "1":
 		return s.Value <= 0
 	default:
-		if clusterLabel == "" && !hasClusterMesh {
-			// Avoid false positives when a non-ClusterMesh Cilium agent emits bare 0.
+		if clusterLabel == "" {
+			// Avoid false positives when a Cilium agent emits bare 0 without a
+			// target/remote cluster label (e.g. even with VMAgent's cluster label).
 			return false
 		}
 		return s.Value <= 0

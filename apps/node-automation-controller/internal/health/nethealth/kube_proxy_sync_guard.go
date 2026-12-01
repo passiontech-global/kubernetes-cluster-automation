@@ -57,17 +57,21 @@ const (
 	kubeProxyReasonIptablesRestoreFailures = "iptables_restore_failures"
 	kubeProxyReasonNftablesSyncFailures    = "nftables_sync_failures"
 
-	kubeProxySyncStaleQuery           = `time() - kubeproxy_sync_proxy_rules_last_timestamp_seconds > 300`
+	// Aggregate across ip_family (dual-stack kube-proxy exports separate
+	// IPv4/IPv6 series; an idle family's timestamp stays at process start
+	// time while the active family syncs normally).
+	kubeProxySyncStaleQuery           = `time() - max by (node, kubernetes_node, pod, exported_pod, namespace, exported_namespace, instance) (kubeproxy_sync_proxy_rules_last_timestamp_seconds) > 300`
 	kubeProxySyncDurationQuery        = `kubeproxy_sync_proxy_rules_duration_seconds`
 	kubeProxyIptablesRestoreFailQuery = `increase(kubeproxy_sync_proxy_rules_iptables_restore_failures_total[10m]) > 0`
 	kubeProxyNftablesSyncFailQuery    = `increase(kubeproxy_sync_proxy_rules_nftables_sync_failures_total[10m]) > 0`
 
-	kubeProxyDurationThresholdSec = 30.0
-	kubeProxyNFTCommentMaxLen     = 128
-	kubeProxySustainedSweeps      = 2
-	kubeProxyHealCooldown         = 30 * time.Minute
-	kubeProxyEventCooldown        = 30 * time.Minute
-	kubeProxyMaxEvents            = 20
+	kubeProxySyncStaleThresholdSec = 300.0
+	kubeProxyDurationThresholdSec  = 30.0
+	kubeProxyNFTCommentMaxLen      = 128
+	kubeProxySustainedSweeps       = 2
+	kubeProxyHealCooldown          = 30 * time.Minute
+	kubeProxyEventCooldown         = 30 * time.Minute
+	kubeProxyMaxEvents             = 20
 
 	kubeProxyEventSyncDegraded   = "KubeProxySyncDegraded"
 	kubeProxyEventNFTCommentRisk = "KubeProxyNftCommentRisk"
@@ -226,7 +230,11 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 			})
 			continue
 		}
-		for _, s := range querySeries[i] {
+		samples := querySeries[i]
+		if q.reason == kubeProxyReasonSyncStale {
+			samples = kubeProxyFilterDualStackStale(samples, podByNSName, podByIP)
+		}
+		for _, s := range samples {
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= q.minValue {
 				continue
 			}
@@ -305,6 +313,62 @@ func kubeProxyIsPod(p *corev1.Pod) bool {
 		return true
 	}
 	return p.Name == "kube-proxy" || strings.HasPrefix(p.Name, "kube-proxy-")
+}
+
+// kubeProxyFilterDualStackStale collapses per-ip_family staleness samples on
+// dual-stack kube-proxy so an idle IPv6 (or IPv4) series frozen at startup
+// does not trigger sync_stale while another ip_family on the same node is
+// actively syncing (staleness <= kubeProxySyncStaleThresholdSec).
+func kubeProxyFilterDualStackStale(
+	samples []promq.Sample,
+	podByNSName, podByIP map[string]*corev1.Pod,
+) []promq.Sample {
+	hasIPFamily := false
+	for _, s := range samples {
+		if s.Label("ip_family") != "" {
+			hasIPFamily = true
+			break
+		}
+	}
+	if !hasIPFamily {
+		return samples
+	}
+
+	type nodeStale struct {
+		minVal  float64
+		sample  promq.Sample
+		hasGood bool
+	}
+	byNode := make(map[string]nodeStale, len(samples))
+	order := make([]string, 0, len(samples))
+	for _, s := range samples {
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
+			continue
+		}
+		nodeName := kubeProxyResolveNode(s, podByNSName, podByIP)
+		cur, exists := byNode[nodeName]
+		if !exists {
+			order = append(order, nodeName)
+			cur = nodeStale{minVal: s.Value, sample: s}
+		} else if s.Value < cur.minVal {
+			cur.minVal = s.Value
+			cur.sample = s
+		}
+		if s.Value <= kubeProxySyncStaleThresholdSec {
+			cur.hasGood = true
+		}
+		byNode[nodeName] = cur
+	}
+
+	out := make([]promq.Sample, 0, len(order))
+	for _, nodeName := range order {
+		st := byNode[nodeName]
+		if st.hasGood {
+			continue
+		}
+		out = append(out, st.sample)
+	}
+	return out
 }
 
 func kubeProxyResolveNode(s promq.Sample, podByNSName, podByIP map[string]*corev1.Pod) string {
