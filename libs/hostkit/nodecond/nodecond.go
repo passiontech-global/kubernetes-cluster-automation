@@ -137,6 +137,10 @@ const (
 	// Wave-9 self-healing additions.
 	CPUThermalThrottled  = "CPUThermalThrottled"  // sustained CPU thermal throttling or frequency pinning (cpu-thermal-throttled latch)
 	NetstackDropPressure = "NetstackDropPressure" // sustained netstat ListenDrops/ListenOverflows/TCPSynRetrans surge (netstack-drop-pressure latch)
+
+	// Wave-10 self-healing additions.
+	CNIInterfaceReclaimed   = "CNIInterfaceReclaimed"   // systemd-networkd reload/reexec reclaimed cilium_host/cilium_net carrier/IP (cni-interface-reclaimed latch)
+	StorageThinPoolPressure = "StorageThinPoolPressure" // LVM thin-pool data/metadata or ZFS zpool capacity threshold breached (storage-thinpool-pressure latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -192,7 +196,7 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 73
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 75
 // latch-backed conditions plus ReadonlyFilesystem (the NPD mount
 // monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
@@ -254,6 +258,8 @@ var HeartbeatSweptNames = []string{
 	CondCSIStaleGlobalMount,
 	// Wave-9 self-healing additions.
 	CPUThermalThrottled, NetstackDropPressure,
+	// Wave-10 self-healing additions.
+	CNIInterfaceReclaimed, StorageThinPoolPressure,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -351,6 +357,14 @@ var NodeOverloadedPreCordonNames = []string{
 	NodeOverloaded,
 }
 
+// ThinPoolPreCordonNames is the storage thin-pool / ZFS pool exhaustion
+// condition on its own 5-minute fuse — LVM thin-pool or ZFS capacity
+// exhaustion stalls all container/LocalPV I/O, so the node is cordoned
+// after 5m of sustained pressure before workloads wedge on ENOSPC.
+var ThinPoolPreCordonNames = []string{
+	StorageThinPoolPressure,
+}
+
 // StormGateNames are the node-unhealthy conditions the
 // descheduler-storm-gate treats as "rebalancing is actively
 // harmful": while any is True (or a storm taint sits on the node)
@@ -433,6 +447,10 @@ var StormGateNames = []string{
 	// netstat ListenDrops/ListenOverflows/TCPSynRetrans surge) gate
 	// descheduler storms without triggering HangPreCordonNames.
 	CPUThermalThrottled, NetstackDropPressure,
+	// Wave-10 self-healing additions: CNIInterfaceReclaimed gates
+	// descheduler storms while cilium_host/cilium_net recovers;
+	// StorageThinPoolPressure gates storms alongside its 5m precordon fuse.
+	CNIInterfaceReclaimed, StorageThinPoolPressure,
 }
 
 // PartitionNames are the network-partition conditions the

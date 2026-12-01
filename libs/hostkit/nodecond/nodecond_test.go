@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 73 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
+// 75 latch-backed + 6 non-heartbeat-owned (4 kubelet/permanent +
 // ReadonlyFilesystem + the LocalRemediationInProgress coordination
-// condition) = 79. The constant must be enumerated here or it silently
+// condition) = 81. The constant must be enumerated here or it silently
 // escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (73).
+	// Latch-backed (75).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -47,6 +47,8 @@ var allConditionNames = []string{
 	CondCSIStaleGlobalMount,
 	CPUThermalThrottled,
 	NetstackDropPressure,
+	CNIInterfaceReclaimed,
+	StorageThinPoolPressure,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
@@ -86,8 +88,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 79 {
-		t.Fatalf("allConditionNames = %d entries, want 79 (73 latch-backed + 6 non-heartbeat-owned)",
+	if len(allConditionNames) != 81 {
+		t.Fatalf("allConditionNames = %d entries, want 81 (75 latch-backed + 6 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -116,6 +118,7 @@ type conditionClass struct {
 	diskPreFail      bool // DiskPreFailPreCordonNames — the 15m pre-fail disk fuse
 	networkMountHung bool // NetworkMountHungPreCordonNames — the 5m network/FUSE mount hang fuse
 	nodeOverloaded   bool // NodeOverloadedPreCordonNames — the 15m sustained load fuse
+	thinPool         bool // ThinPoolPreCordonNames — the 5m thin-pool/ZFS storage pressure fuse
 }
 
 // conditionClasses is the exhaustive {Partition, StormGate,
@@ -227,6 +230,11 @@ var conditionClasses = map[string]conditionClass{
 	// HangPreCordonNames.
 	CPUThermalThrottled:  {stormGate: true},
 	NetstackDropPressure: {stormGate: true},
+	// Wave-10 self-healing classifications: CNIInterfaceReclaimed gates
+	// storms; StorageThinPoolPressure gates storms and rides its 5m
+	// ThinPoolPreCordonNames fuse.
+	CNIInterfaceReclaimed:   {stormGate: true},
+	StorageThinPoolPressure: {stormGate: true, thinPool: true},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -263,6 +271,7 @@ func TestAllConditionsExplicitlyClassified(t *testing.T) {
 		{"DiskPreFailPreCordonNames", DiskPreFailPreCordonNames, func(c conditionClass) bool { return c.diskPreFail }},
 		{"NetworkMountHungPreCordonNames", NetworkMountHungPreCordonNames, func(c conditionClass) bool { return c.networkMountHung }},
 		{"NodeOverloadedPreCordonNames", NodeOverloadedPreCordonNames, func(c conditionClass) bool { return c.nodeOverloaded }},
+		{"ThinPoolPreCordonNames", ThinPoolPreCordonNames, func(c conditionClass) bool { return c.thinPool }},
 	}
 	for _, l := range lists {
 		inList := make(map[string]bool, len(l.list))
@@ -287,6 +296,7 @@ func TestListsHaveNoDuplicateEntries(t *testing.T) {
 		"DiskPreFailPreCordonNames":      DiskPreFailPreCordonNames,
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
+		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -317,6 +327,7 @@ func TestListEntriesAreDeclaredConstantsOrPinnedForeign(t *testing.T) {
 		"DiskPreFailPreCordonNames":      DiskPreFailPreCordonNames,
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
+		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -349,7 +360,7 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 	if !swept[InodePressure] {
 		t.Error("HeartbeatSweptNames must contain InodePressure (agent inode latch, inode-pressure)")
 	}
-	// Every remaining constant — exactly the 73 latch-backed — in.
+	// Every remaining constant — exactly the 75 latch-backed — in.
 	latchBacked := 0
 	for _, name := range allConditionNames {
 		if name == ReadonlyFilesystem {
@@ -370,8 +381,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 73 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 73", latchBacked)
+	if latchBacked != 75 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 75", latchBacked)
 	}
 }
 
@@ -385,6 +396,7 @@ func TestHangAndClockSkewListsDisjoint(t *testing.T) {
 		{"DiskPreFailPreCordonNames", DiskPreFailPreCordonNames},
 		{"NetworkMountHungPreCordonNames", NetworkMountHungPreCordonNames},
 		{"NodeOverloadedPreCordonNames", NodeOverloadedPreCordonNames},
+		{"ThinPoolPreCordonNames", ThinPoolPreCordonNames},
 	}
 	owner := make(map[string]string)
 	for _, l := range lists {
@@ -422,6 +434,7 @@ func TestLegacyControllerSpellingsAbsent(t *testing.T) {
 		"DiskPreFailPreCordonNames":      DiskPreFailPreCordonNames,
 		"NetworkMountHungPreCordonNames": NetworkMountHungPreCordonNames,
 		"NodeOverloadedPreCordonNames":   NodeOverloadedPreCordonNames,
+		"ThinPoolPreCordonNames":         ThinPoolPreCordonNames,
 		"StormGateNames":                 StormGateNames,
 		"PartitionNames":                 PartitionNames,
 	}
@@ -454,7 +467,7 @@ func TestAllPreCordonConditionsInStormGate(t *testing.T) {
 	for _, name := range StormGateNames {
 		gate[name] = true
 	}
-	for _, list := range [][]string{HangPreCordonNames, ClockSkewPreCordonNames, DiskPreFailPreCordonNames, NetworkMountHungPreCordonNames, NodeOverloadedPreCordonNames} {
+	for _, list := range [][]string{HangPreCordonNames, ClockSkewPreCordonNames, DiskPreFailPreCordonNames, NetworkMountHungPreCordonNames, NodeOverloadedPreCordonNames, ThinPoolPreCordonNames} {
 		for _, name := range list {
 			if !gate[name] {
 				t.Errorf("StormGateNames must contain pre-cordon condition %q", name)
