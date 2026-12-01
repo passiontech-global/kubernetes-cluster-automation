@@ -169,18 +169,28 @@ func TestNetworkMountHungIndefiniteHangBoundedGoroutinesAndRecovery(t *testing.T
 		t.Fatal("cycle 1 must not latch yet")
 	}
 
-	// Cycles 2..6: must immediately treat mount as hung WITHOUT spawning duplicate goroutines.
+	// Cycles 2..6: must immediately treat mount as hung WITHOUT spawning
+	// duplicate goroutines. Widen ProbeTimeout so the two outcomes are
+	// separated by seconds instead of scheduler/filesystem noise: the
+	// wedged probe ignores ctx, so only the in-flight short-circuit can
+	// return early — a cycle that waits out the timer instead costs the
+	// whole timeout. A cycle's own latch/log I/O has been observed to
+	// reach ~164ms on a loaded CI runner, so the threshold sits at half
+	// the widened timeout. Restored before the recovery phase below.
+	const inFlightProbeTimeout = 3 * time.Second
+	chk.ProbeTimeout = inFlightProbeTimeout
 	for i := 2; i <= 6; i++ {
 		start := time.Now()
 		runMountHung(e, ctx)
 		elapsed := time.Since(start)
-		if elapsed > 100*time.Millisecond {
+		if elapsed >= inFlightProbeTimeout/2 {
 			t.Fatalf("cycle %d took %v; expected immediate hung verdict while probe in-flight", i, elapsed)
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("cycle %d spawned duplicate probe goroutine: calls=%d want 1", i, got)
 		}
 	}
+	chk.ProbeTimeout = 20 * time.Millisecond
 	if goroutines := runtime.NumGoroutine(); goroutines > initialGoroutines+2 {
 		t.Fatalf("goroutines grew during repeated hung cycles: initial=%d now=%d", initialGoroutines, goroutines)
 	}
