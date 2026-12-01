@@ -32,7 +32,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -164,10 +166,12 @@ func FirstSeenPersisted(ctx context.Context, log logr.Logger,
 			"key", key, "since", annoT.Format(time.RFC3339))
 	}
 	if patch != nil && (!annoOK || first.Before(annoT)) {
-		if err := stampFirstSeen(ctx, obj, annoKey, m, key, first,
-			patch); err != nil {
-			log.Info("WARN: first-seen annotation stamp failed — in-RAM window only",
-				"key", key, "anno", annoKey, "error", err)
+		if !checkDryRunAt(ctx, nil, obj, "stamp-first-seen", now) {
+			if err := stampFirstSeen(ctx, obj, annoKey, m, key, first,
+				patch); err != nil {
+				log.Info("WARN: first-seen annotation stamp failed — in-RAM window only",
+					"key", key, "anno", annoKey, "error", err)
+			}
 		}
 	}
 	if !tracked && !annoOK {
@@ -209,6 +213,9 @@ func ClearPersistedFirstSeen(ctx context.Context, log logr.Logger,
 	if patch == nil {
 		return nil
 	}
+	if CheckDryRun(ctx, nil, obj, "clear-first-seen") {
+		return nil
+	}
 	data, err := kube.MergePatchAnnos(map[string]any{
 		annoKey: firstSeenValue(m),
 	})
@@ -223,4 +230,24 @@ func ClearPersistedFirstSeen(ctx context.Context, log logr.Logger,
 	}
 	kube.RecordAnnoPatch(ctx, obj, data)
 	return nil
+}
+
+// PodMergePatcher returns a heal.PatchObject-wrapped merge-patch closure
+// for pod first-seen annotation stamps/clears, enforcing dry-run,
+// passiontech.dev/self-heal, and uniform mutation logging.
+func PodMergePatcher(cs kubernetes.Interface, pod *corev1.Pod,
+	module, action string, now time.Time) func(context.Context, []byte) error {
+	raw := kube.PodMergePatcher(cs, pod)
+	return func(ctx context.Context, data []byte) error {
+		ctx = WithModuleIfUnset(ctx, module)
+		_, err := PatchObject(ctx, MutationOpts{
+			CS:     cs,
+			Obj:    pod,
+			Action: action,
+			Now:    now,
+		}, func(pctx context.Context) error {
+			return raw(pctx, data)
+		})
+		return err
+	}
 }

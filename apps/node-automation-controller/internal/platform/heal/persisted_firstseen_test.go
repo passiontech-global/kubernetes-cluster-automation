@@ -10,7 +10,11 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -226,4 +230,92 @@ func TestFirstSeenPersistedNilLedger(t *testing.T) {
 	if m["k"] != old.UTC().Format(time.RFC3339) {
 		t.Fatalf("nil ledger rejuvenated the persisted stamp: %q", m["k"])
 	}
+}
+
+func TestFirstSeenPersistedAndClearDryRunSkipsPatch(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("WithForceDryRun skips patch in FirstSeenPersisted and ClearPersistedFirstSeen", func(t *testing.T) {
+		var signals []DryRunSignal
+		SetDryRunHook(func(s DryRunSignal) { signals = append(signals, s) })
+		t.Cleanup(func() { SetDryRunHook(nil) })
+
+		var fs state.FirstSeenLedger
+		obj := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web"}}
+		dryCtx := WithForceDryRun(WithModule(ctx, "test-mod"))
+		patches := 0
+		patch := func(context.Context, []byte) error {
+			patches++
+			return nil
+		}
+
+		// First sight under dry-run: zero patch, tracks in RAM.
+		if FirstSeenPersisted(dryCtx, logr.Discard(), &fs, obj,
+			testAnnoKey, "k", 10*time.Minute, now, patch) {
+			t.Fatal("first sight must not report elapsed")
+		}
+		// Past minAge under dry-run: returns true via RAM ledger, still zero patches.
+		if !FirstSeenPersisted(dryCtx, logr.Discard(), &fs, obj,
+			testAnnoKey, "k", 10*time.Minute, now.Add(15*time.Minute), patch) {
+			t.Fatal("expected elapsed after minAge via in-RAM ledger under dry-run")
+		}
+		if patches != 0 {
+			t.Fatalf("FirstSeenPersisted dry-run issued %d patch(es), want 0", patches)
+		}
+		if len(signals) != 2 {
+			t.Fatalf("expected 2 dry-run signals from FirstSeenPersisted, got %d", len(signals))
+		}
+
+		// ClearPersistedFirstSeen on a pre-stamped object under dry-run: zero patch, annotation preserved.
+		stamp := now.UTC().Format(time.RFC3339)
+		obj.Annotations = map[string]string{testAnnoKey: `{"k":"` + stamp + `"}`}
+		if err := ClearPersistedFirstSeen(dryCtx, logr.Discard(), &fs, obj,
+			testAnnoKey, "k", patch); err != nil {
+			t.Fatalf("ClearPersistedFirstSeen dry-run err: %v", err)
+		}
+		if patches != 0 {
+			t.Fatalf("ClearPersistedFirstSeen dry-run issued %d patch(es), want 0", patches)
+		}
+		if obj.Annotations[testAnnoKey] == "" {
+			t.Fatal("ClearPersistedFirstSeen dry-run mutated object annotations")
+		}
+		if len(signals) != 3 {
+			t.Fatalf("expected 3 total dry-run signals, got %d", len(signals))
+		}
+	})
+
+	t.Run("self-heal=audit skips patch via PodMergePatcher and FirstSeenPersisted/ClearPersistedFirstSeen", func(t *testing.T) {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "audited",
+			Annotations: map[string]string{
+				kube.AnnoSelfHeal: SelfHealModeAudit,
+				testAnnoKey:       `{"k":"` + now.UTC().Format(time.RFC3339) + `"}`,
+			},
+		}}
+		cs := fake.NewSimpleClientset(pod)
+		patchCalls := 0
+		cs.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			patchCalls++
+			return false, nil, nil
+		})
+
+		var fs state.FirstSeenLedger
+		patch := PodMergePatcher(cs, pod, "test-mod", "stamp-test", now)
+		if FirstSeenPersisted(ctx, logr.Discard(), &fs, pod,
+			testAnnoKey, "other", time.Minute, now, patch) {
+			t.Fatal("first sight must return false")
+		}
+		if err := ClearPersistedFirstSeen(ctx, logr.Discard(), &fs, pod,
+			testAnnoKey, "k", patch); err != nil {
+			t.Fatalf("ClearPersistedFirstSeen audit err: %v", err)
+		}
+		// Even direct call to PodMergePatcher must suppress .Patch under self-heal=audit.
+		if err := patch(ctx, []byte(`{"metadata":{"annotations":{"x":"y"}}}`)); err != nil {
+			t.Fatalf("PodMergePatcher audit err: %v", err)
+		}
+		if patchCalls != 0 {
+			t.Fatalf("expected 0 apiserver .Patch calls under self-heal=audit, got %d", patchCalls)
+		}
+	})
 }

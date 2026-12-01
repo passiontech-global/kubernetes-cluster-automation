@@ -673,3 +673,45 @@ func TestCheckOperatorWorkqueuesGatewayClassHealthyQuiet(t *testing.T) {
 		t.Fatalf("healthy class entered the stuck set: %s", k)
 	}
 }
+
+func TestCheckOperatorWorkqueuesGatewayIndexIsSweepLocal(t *testing.T) {
+	testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, "cilium-operator", opReasonStaleGWStatus)
+	base := time.Now()
+	cs := fake.NewSimpleClientset(
+		shLease("kube-system", "cilium-operator-resource-lock",
+			"cilium-operator-aa_uid", 2*time.Second, base))
+	dyn := testutil.NewDynamicClient(
+		gwClassFixture("cilium", ciliumGatewayController),
+		gwClassFixture("cloudflare-tunnel", foreignGatewayController),
+		routeFixture("apps", "r-shared", 1, []any{map[string]any{"name": "gw-shared"}}),
+	)
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	putGateway(t, p.Dyn, gwFixture("apps", "gw-shared", "cilium", 1))
+	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+
+	// Sweep 1: gw-shared uses class "cilium" -> r-shared tracked under cilium-operator.
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	want := "cilium-operator/httproutes/apps/r-shared/" + opReasonStaleGWStatus
+	if _, ok := chk.opFirstSeen.Seen(want, base); !ok {
+		t.Fatalf("sweep 1 did not track cilium-owned route: %v", probetest.LedgerKeys(&chk.opFirstSeen))
+	}
+
+	// Between sweeps: gw-shared switches to foreign GatewayClass "cloudflare-tunnel".
+	gw, err := dyn.Resource(kube.GVRGateway).Namespace("apps").Get(ctx, "gw-shared", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedField(gw.Object, "cloudflare-tunnel", "spec", "gatewayClassName")
+	if _, err := dyn.Resource(kube.GVRGateway).Namespace("apps").Update(ctx, gw, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sweep 2 (fresh SweepCtx invalidates sweep cache): sweep-local gwByKey must see
+	// the updated Gateway class and drop r-shared from cilium-operator's stuck set.
+	probetest.FreezeNow(p.Deps, base.Add(time.Minute))
+	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	if _, ok := chk.opFirstSeen.Seen(want, base.Add(time.Minute)); ok {
+		t.Fatal("stale cross-sweep gateway index kept foreign-owned route in cilium-operator set")
+	}
+}

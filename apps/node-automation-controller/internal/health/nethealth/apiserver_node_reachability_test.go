@@ -28,6 +28,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -641,5 +642,56 @@ func TestApiserverDarkSkipsPodEvictionWhenFenceDeferred(t *testing.T) {
 	}
 	if _, err := cs.CoreV1().Pods("ns").Get(ctx, "backend-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("webhook backend pod on unfenced node must not be deleted: %v", err)
+	}
+}
+
+func TestApiserverDarkUntaintRespectsDryRunAndSelfHeal(t *testing.T) {
+	base := time.Now()
+	w1 := probetest.ReadyWorkerNode("w1", "", 0, false)
+	w2 := probetest.ReadyWorkerNode("w2", "", 0, false)
+	w2.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeAudit}
+	cs := fake.NewSimpleClientset(w1, w2, anrNodeLease("w1", base), anrNodeLease("w2", base))
+	for _, n := range []string{"w1", "w2"} {
+		if err := kube.TaintNode(ctx, cs, n, kube.TaintApiserverUnreachable,
+			"true", corev1.TaintEffectNoSchedule); err != nil {
+			t.Fatalf("seed taint %s: %v", n, err)
+		}
+	}
+	patchCalls := 0
+	cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		patchCalls++
+		return false, nil, nil
+	})
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, base)
+	check := anrCheck(t, p, nil) // both w1 & w2 probe OK
+
+	// Force dry-run on sweep context: neither w1 nor w2 is untainted.
+	res := check.Run(heal.WithForceDryRun(probetest.SweepCtx(ctx, check.Deps)))
+	if !res.Pass {
+		t.Fatalf("dry-run untaint sweep failed: %+v", res)
+	}
+	if patchCalls != 0 {
+		t.Fatalf("expected 0 node patches under force dry-run, got %d", patchCalls)
+	}
+	for _, n := range []string{"w1", "w2"} {
+		if !kube.HasTaint(mustNode(t, cs, n).Spec.Taints, kube.TaintApiserverUnreachable) {
+			t.Fatalf("%s lost taint under dry-run", n)
+		}
+	}
+
+	// Normal sweep: w1 untaints, w2 (self-heal=audit) keeps taint with 1 total patch.
+	res = check.Run(probetest.SweepCtx(ctx, check.Deps))
+	if !res.Pass {
+		t.Fatalf("audit untaint sweep failed: %+v", res)
+	}
+	if patchCalls != 1 {
+		t.Fatalf("expected 1 node patch (w1 only, w2 audit suppressed), got %d", patchCalls)
+	}
+	if kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints, kube.TaintApiserverUnreachable) {
+		t.Fatal("w1 should have been untainted")
+	}
+	if !kube.HasTaint(mustNode(t, cs, "w2").Spec.Taints, kube.TaintApiserverUnreachable) {
+		t.Fatal("w2 with self-heal=audit must keep taint")
 	}
 }

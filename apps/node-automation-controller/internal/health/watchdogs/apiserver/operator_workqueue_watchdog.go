@@ -23,6 +23,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -58,13 +59,6 @@ type operatorWorkqueueCheck struct {
 	// class set once per stuck object (serial sweep — unguarded).
 	gwClassCtlr map[string]string
 	gwClassAt   time.Time
-
-	// gwSweepByKey indexes the sweep's memoized Gateway census slice
-	// (keyed by slice backing pointer + len) so route parentRef lookups
-	// stay O(1) within a sweep and never serve stale data across sweeps.
-	gwSweepPtr   *unstructured.Unstructured
-	gwSweepLen   int
-	gwSweepByKey map[string]*unstructured.Unstructured
 }
 
 // newOperatorWorkqueueCheck builds the operator-workqueue-watchdog watchdog — the ledgers
@@ -132,6 +126,7 @@ func (p *operatorWorkqueueCheck) Run(ctx context.Context) probefw.Result {
 		return *r
 	}
 	now := p.Now()
+	ctx = withGatewaySweepIndex(ctx)
 	// opHealed keys on operator pod controllers that can be
 	// recreated under fresh names — prune expired stamps each sweep.
 	p.opHealed.PruneExpired(now, operatorHealCooldown)
@@ -273,12 +268,24 @@ func (p *operatorWorkqueueCheck) opCRPatch(gvr schema.GroupVersionResource,
 	o *unstructured.Unstructured) func(context.Context, []byte) error {
 
 	return func(ctx context.Context, data []byte) error {
-		if _, err := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).
-			Patch(ctx, o.GetName(), types.MergePatchType, data,
-				metav1.PatchOptions{}); err != nil {
+		ctx = heal.WithModuleIfUnset(ctx, CheckNameOperatorWorkqueue)
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    o,
+			Action: "stamp-operator-workqueue",
+			Now:    p.Now(),
+		}, func(pctx context.Context) error {
+			_, perr := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).
+				Patch(pctx, o.GetName(), types.MergePatchType, data,
+					metav1.PatchOptions{})
+			return perr
+		})
+		if err != nil {
 			return err
 		}
-		probefw.MergeAnnoPatchLocally(ctx, o, data)
+		if executed {
+			probefw.MergeAnnoPatchLocally(ctx, o, data)
+		}
 		return nil
 	}
 }

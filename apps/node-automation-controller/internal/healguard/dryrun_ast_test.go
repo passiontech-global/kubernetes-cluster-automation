@@ -1,7 +1,9 @@
 // Package healguard holds a source-level AST guard test ensuring all
 // Kubernetes mutating calls (Create, Update, UpdateStatus, Patch,
-// Delete, DeleteCollection) in controller domain packages go through
-// the centralized dry-run wrappers in internal/platform/heal or
+// Delete, DeleteCollection, DeleteAllOf, CreateOrUpdate, CreateOrPatch,
+// and kube.TaintNode/UntaintNode/PatchNodeLabels/PodMergePatcher in
+// health checks) in controller domain packages go through the
+// centralized dry-run wrappers in internal/platform/heal or
 // internal/platform/reap.
 //
 // The package intentionally ships only a _test.go file — nothing here
@@ -13,6 +15,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -20,7 +23,13 @@ import (
 	"testing"
 )
 
-const moduleRoot = "../.."
+const (
+	moduleRoot = "../.."
+
+	healImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	reapImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
+	kubeImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+)
 
 var scanRoots = []string{
 	"internal/apiserver",
@@ -38,6 +47,20 @@ var explicitAllowlist = map[string]string{
 	"internal/health/watchdogs/security/kms_secret_canary_guard.go": "active KMS encryption canary probe",
 }
 
+// kubeHelperAllowlist lists non-health controller-reconciler paths under
+// internal/node/ whose kube.{TaintNode,UntaintNode,PatchNodeLabels} calls
+// operate outside probefw health sweeps under module-specific confirm/breaker
+// gates. Direct client-go mutations (.Patch, .Delete, etc.) in these files
+// remain fully subject to AST guard checks.
+var kubeHelperAllowlist = map[string]string{
+	"internal/node/ciliumtaintreaper/cilium_taint_reaper.go":    "reconciler taint reaper guarded by live Cilium pod UID/health confirm",
+	"internal/node/deadnodesweeper/stateful_holders.go":         "dead-node fence taint guarded by stuck-pod + SNR/override gates",
+	"internal/node/deadnodesweeper/sweep_phases.go":             "dead-node recovery untaint guarded by live NodeReady confirm",
+	"internal/node/kubeletreaper/sweep.go":                      "kubelet reaper taint/untaint guarded by L1 yield + lease + TargetBreaker",
+	"internal/node/nodelabeler/node_labeler.go":                 "node-labeler reconciler syncing worker/labels.txt/compat labels",
+	"internal/node/partitionevictor/partition_evictor_sweep.go": "partition evictor taint/untaint guarded by live node confirm + TargetBreaker",
+}
+
 var mutatingMethods = map[string]bool{
 	"Create":           true,
 	"Update":           true,
@@ -45,6 +68,16 @@ var mutatingMethods = map[string]bool{
 	"Patch":            true,
 	"Delete":           true,
 	"DeleteCollection": true,
+	"DeleteAllOf":      true,
+	"CreateOrUpdate":   true,
+	"CreateOrPatch":    true,
+}
+
+var kubeNodeMutatingHelpers = map[string]bool{
+	"TaintNode":       true,
+	"UntaintNode":     true,
+	"PatchNodeLabels": true,
+	"PodMergePatcher": true,
 }
 
 var nonK8sReceivers = map[string]bool{
@@ -74,6 +107,12 @@ type parsedFile struct {
 	relSlash string
 	pkgDir   string
 	ast      *ast.File
+	imports  map[string]string // local ident -> import path
+}
+
+type pkgAnalysis struct {
+	thinWrappers map[string]map[int]bool // func/method name -> guarded callback param indices
+	factories    map[string]bool         // func/method name returning guarded FuncLit
 }
 
 func TestNoUnguardedK8sMutations(t *testing.T) {
@@ -110,6 +149,7 @@ func TestNoUnguardedK8sMutations(t *testing.T) {
 				relSlash: relSlash,
 				pkgDir:   filepath.ToSlash(filepath.Dir(rel)),
 				ast:      fileAST,
+				imports:  fileImportMap(fileAST),
 			})
 			return nil
 		})
@@ -122,17 +162,7 @@ func TestNoUnguardedK8sMutations(t *testing.T) {
 		t.Fatal("scanned 0 Go files — check scanRoots/moduleRoot")
 	}
 
-	pkgFiles := make(map[string][]parsedFile)
-	for _, pf := range files {
-		pkgFiles[pf.pkgDir] = append(pkgFiles[pf.pkgDir], pf)
-	}
-
-	var violations []string
-	for pkgDir, group := range pkgFiles {
-		_ = pkgDir
-		violations = append(violations, scanPackage(fset, group, files)...)
-	}
-
+	violations := scanAllFiles(fset, files)
 	if len(violations) > 0 {
 		slices.Sort(violations)
 		t.Fatalf("found %d unguarded Kubernetes mutating call(s) bypassing heal/reap dry-run wrappers:\n  %s",
@@ -140,18 +170,68 @@ func TestNoUnguardedK8sMutations(t *testing.T) {
 	}
 }
 
-func scanPackage(fset *token.FileSet, pkgFiles, allFiles []parsedFile) []string {
-	thinWrappers := findThinWrappers(pkgFiles)
-	guardedFactories := findGuardedFactories(pkgFiles, thinWrappers)
-	guardedFields := findGuardedPatchFields(allFiles, thinWrappers)
+func scanAllFiles(fset *token.FileSet, files []parsedFile) []string {
+	pkgFiles := make(map[string][]parsedFile)
+	for _, pf := range files {
+		pkgFiles[pf.pkgDir] = append(pkgFiles[pf.pkgDir], pf)
+	}
 
+	pkgAnalyses := make(map[string]pkgAnalysis, len(pkgFiles))
+	for pkgDir, group := range pkgFiles {
+		tw := findThinWrappers(group)
+		pkgAnalyses[pkgDir] = pkgAnalysis{
+			thinWrappers: tw,
+			factories:    findGuardedFactories(group, tw),
+		}
+	}
+
+	guardedFields := findGuardedPatchFields(files, pkgAnalyses)
+
+	var violations []string
+	for pkgDir, group := range pkgFiles {
+		pa := pkgAnalyses[pkgDir]
+		violations = append(violations, scanPackage(fset, group, pa.thinWrappers, pa.factories, guardedFields)...)
+	}
+	return violations
+}
+
+func fileImportMap(f *ast.File) map[string]string {
+	out := make(map[string]string, len(f.Imports))
+	for _, imp := range f.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		var local string
+		if imp.Name != nil {
+			local = imp.Name.Name
+		} else {
+			local = path.Base(impPath)
+		}
+		if local != "_" && local != "." {
+			out[local] = impPath
+		}
+	}
+	return out
+}
+
+func scanPackage(
+	fset *token.FileSet,
+	pkgFiles []parsedFile,
+	thinWrappers map[string]map[int]bool,
+	guardedFactories map[string]bool,
+	guardedFields map[string]bool,
+) []string {
 	var violations []string
 	for _, pf := range pkgFiles {
 		if _, ok := explicitAllowlist[pf.relSlash]; ok {
 			continue
 		}
-		localWrappers := findLocalThinWrappers(pf.ast, thinWrappers)
-		guardedVars := findGuardedFuncVars(pf.ast, thinWrappers, localWrappers)
+		localWrappers := findLocalThinWrappers(pf)
+		guardedVars := findGuardedFuncVars(pf, thinWrappers, localWrappers)
 
 		var stack []ast.Node
 		ast.Inspect(pf.ast, func(n ast.Node) bool {
@@ -166,22 +246,47 @@ func scanPackage(fset *token.FileSet, pkgFiles, allFiles []parsedFile) []string 
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || !mutatingMethods[sel.Sel.Name] {
+			if !ok {
 				return true
 			}
-			if isNonK8sCall(call, sel) {
+
+			isK8sMethod := mutatingMethods[sel.Sel.Name] && !isNonK8sCall(call, sel)
+			isKubeHelper := isKubeMutatingHelperCall(pf, sel)
+			if !isK8sMethod && !isKubeHelper {
 				return true
 			}
-			if isInsideGuardedScope(stack, thinWrappers, localWrappers, guardedVars, guardedFactories, guardedFields) {
+			if isKubeHelper {
+				if _, ok := kubeHelperAllowlist[pf.relSlash]; ok && !strings.HasPrefix(pf.relSlash, "internal/health/") {
+					return true
+				}
+			}
+
+			fd := enclosingFuncDecl(stack)
+			if isInsideGuardedScope(pf, stack, thinWrappers, localWrappers[fd], guardedVars[fd], guardedFactories, guardedFields) {
 				return true
 			}
 
 			pos := fset.Position(call.Pos())
-			violations = append(violations, pf.relSlash+":"+strconv.Itoa(pos.Line)+" (."+sel.Sel.Name+")")
+			label := "." + sel.Sel.Name
+			if isKubeHelper {
+				label = "kube." + sel.Sel.Name
+			}
+			violations = append(violations, pf.relSlash+":"+strconv.Itoa(pos.Line)+" ("+label+")")
 			return true
 		})
 	}
 	return violations
+}
+
+func isKubeMutatingHelperCall(pf parsedFile, sel *ast.SelectorExpr) bool {
+	if !kubeNodeMutatingHelpers[sel.Sel.Name] {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return pf.imports[id.Name] == kubeImportPath
 }
 
 func isNonK8sCall(call *ast.CallExpr, sel *ast.SelectorExpr) bool {
@@ -215,10 +320,20 @@ func containsSelectorCall(expr ast.Expr, name string) bool {
 	return containsSelectorCall(sel.X, name)
 }
 
+func enclosingFuncDecl(stack []ast.Node) *ast.FuncDecl {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if fd, ok := stack[i].(*ast.FuncDecl); ok {
+			return fd
+		}
+	}
+	return nil
+}
+
 func isInsideGuardedScope(
+	pf parsedFile,
 	stack []ast.Node,
-	thinWrappers map[string]bool,
-	localWrappers map[string]bool,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[string]map[int]bool,
 	guardedVars map[*ast.FuncLit]bool,
 	guardedFactories map[string]bool,
 	guardedFields map[string]bool,
@@ -234,15 +349,16 @@ func isInsideGuardedScope(
 		for j := i - 1; j >= 0; j-- {
 			switch p := stack[j].(type) {
 			case *ast.CallExpr:
-				if isWrapperCall(p, thinWrappers, localWrappers) && exprContainsNode(p, lit) {
+				if isCallbackArg(pf, p, lit, thinWrappers, localWrappers) {
 					return true
 				}
 			case *ast.ReturnStmt:
-				if fnName := enclosingFuncName(stack[:j]); fnName != "" && guardedFactories[fnName] {
+				if fnName := enclosingFuncName(stack[:j]); fnName != "" && guardedFactories[fnName] &&
+					slices.Contains(p.Results, ast.Expr(lit)) {
 					return true
 				}
 			case *ast.KeyValueExpr:
-				if key, ok := p.Key.(*ast.Ident); ok && guardedFields[key.Name] && exprContainsNode(p, lit) {
+				if key, ok := p.Key.(*ast.Ident); ok && guardedFields[key.Name] && p.Value == lit {
 					return true
 				}
 			case *ast.FuncDecl, *ast.FuncLit:
@@ -265,151 +381,332 @@ func enclosingFuncName(stack []ast.Node) string {
 	return ""
 }
 
-func exprContainsNode(root, target ast.Node) bool {
-	found := false
-	ast.Inspect(root, func(n ast.Node) bool {
-		if n == target {
-			found = true
-			return false
+// isCallbackArg reports whether node is passed directly in the callback
+// argument position of a sanctioned wrapper, thin wrapper, or local wrapper.
+func isCallbackArg(
+	pf parsedFile,
+	call *ast.CallExpr,
+	node ast.Expr,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[string]map[int]bool,
+) bool {
+	if sanctionedIdx, ok := sanctionedCallbackIndices(pf, call); ok {
+		for idx := range sanctionedIdx {
+			if idx >= 0 && idx < len(call.Args) && call.Args[idx] == node {
+				return true
+			}
 		}
-		return !found
-	})
-	return found
-}
-
-func isWrapperCall(call *ast.CallExpr, thinWrappers, localWrappers map[string]bool) bool {
-	if isSanctionedWrapperCall(call) {
-		return true
+		// Special-case reap.Sweep(..., reap.Options[T]{Delete: <lit>, Confirm: <lit>}).
+		if isReapSweepCall(pf, call) {
+			for _, arg := range call.Args {
+				cl, ok := arg.(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok || kv.Value != node {
+						continue
+					}
+					if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Delete" || k.Name == "Confirm") {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
-	switch fn := call.Fun.(type) {
-	case *ast.Ident:
-		return thinWrappers[fn.Name] || localWrappers[fn.Name]
-	case *ast.SelectorExpr:
-		return thinWrappers[fn.Sel.Name]
+
+	if indices := wrapperCallbackIndices(call, thinWrappers, localWrappers); len(indices) > 0 {
+		for idx := range indices {
+			if idx >= 0 && idx < len(call.Args) && call.Args[idx] == node {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func isSanctionedWrapperCall(call *ast.CallExpr) bool {
+func wrapperCallbackIndices(
+	call *ast.CallExpr,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[string]map[int]bool,
+) map[int]bool {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		if idx, ok := localWrappers[fn.Name]; ok {
+			return idx
+		}
+		return thinWrappers[fn.Name]
+	case *ast.SelectorExpr:
+		return thinWrappers[fn.Sel.Name]
+	}
+	return nil
+}
+
+func isReapSweepCall(pf parsedFile, call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
+	if !ok || sel.Sel.Name != "Sweep" {
 		return false
 	}
 	pkg, ok := sel.X.(*ast.Ident)
 	if !ok {
 		return false
 	}
-	fn := sel.Sel.Name
-	switch pkg.Name {
-	case "heal":
-		return fn == "PatchObject" ||
-			fn == "DeleteObject" ||
-			fn == "CreateObject" ||
-			fn == "ForceDeletePod" ||
-			fn == "FirstSeenPersisted" ||
-			fn == "ClearPersistedFirstSeen" ||
-			strings.HasPrefix(fn, "DeletePod") ||
-			strings.HasPrefix(fn, "EvictPod") ||
-			strings.HasPrefix(fn, "StampPersisted")
-	case "reap":
-		return fn == "Sweep"
-	default:
-		return false
+	return pf.imports[pkg.Name] == reapImportPath
+}
+
+// sanctionedCallbackIndices returns the argument indices that hold the
+// guarded callback for sanctioned heal/reap wrappers.
+func sanctionedCallbackIndices(pf parsedFile, call *ast.CallExpr) (map[int]bool, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
 	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	impPath := pf.imports[pkg.Name]
+	fn := sel.Sel.Name
+	switch impPath {
+	case healImportPath:
+		switch {
+		case fn == "PatchObject" || fn == "DeleteObject" || fn == "CreateObject":
+			return map[int]bool{2: true}, true
+		case strings.HasPrefix(fn, "StampPersisted"):
+			return map[int]bool{2: true}, true
+		case fn == "ForceDeletePod" || strings.HasPrefix(fn, "DeletePod") || strings.HasPrefix(fn, "EvictPod"):
+			return nil, true
+		}
+	case reapImportPath:
+		if fn == "Sweep" {
+			return nil, true
+		}
+	}
+	return nil, false
 }
 
 // findThinWrappers identifies package-level functions/methods that accept
-// a callback parameter and pass it directly to a sanctioned heal.* call.
-func findThinWrappers(pkgFiles []parsedFile) map[string]bool {
-	out := make(map[string]bool)
+// a callback parameter whose every use in the body passes it directly as the
+// callback argument of a sanctioned heal/reap call.
+func findThinWrappers(pkgFiles []parsedFile) map[string]map[int]bool {
+	out := make(map[string]map[int]bool)
+	conflicted := make(map[string]bool)
 	for _, pf := range pkgFiles {
 		for _, decl := range pf.ast.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Body == nil || fd.Type.Params == nil {
 				continue
 			}
-			paramNames := funcParamNames(fd.Type.Params)
-			if len(paramNames) == 0 {
+			paramIndices := funcParamIndices(fd.Type.Params)
+			if len(paramIndices) == 0 {
 				continue
 			}
-			if bodyPassesParamToSanctioned(fd.Body, paramNames) {
-				out[fd.Name.Name] = true
+			guarded := guardedCallbackParams(pf, fd.Body, paramIndices)
+			name := fd.Name.Name
+			if len(guarded) == 0 {
+				// If another declaration in the same package shares this name
+				// without being a thin wrapper, do not treat the name as guarded.
+				if _, exists := out[name]; exists {
+					delete(out, name)
+					conflicted[name] = true
+				}
+				continue
 			}
+			if conflicted[name] {
+				continue
+			}
+			if prev, exists := out[name]; exists {
+				// Keep only parameter indices guarded in all overloads/methods of this name.
+				merged := intersectIntSets(prev, guarded)
+				if len(merged) == 0 {
+					delete(out, name)
+					conflicted[name] = true
+				} else {
+					out[name] = merged
+				}
+				continue
+			}
+			out[name] = guarded
 		}
 	}
 	return out
 }
 
-// findLocalThinWrappers identifies local closures (e.g. patchViaHeal := func(..., fn ...))
-// that pass a callback parameter directly to a sanctioned heal.* call.
-func findLocalThinWrappers(fileAST *ast.File, thinWrappers map[string]bool) map[string]bool {
-	out := make(map[string]bool)
-	ast.Inspect(fileAST, func(n ast.Node) bool {
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+// findLocalThinWrappers identifies local closures scoped per FuncDecl
+// (e.g. patchViaHeal := func(..., fn ...)) whose callback parameter is only
+// passed as a callback argument to a sanctioned heal/reap call, and whose
+// closure identifier is only invoked (never aliased/escaped).
+func findLocalThinWrappers(pf parsedFile) map[*ast.FuncDecl]map[string]map[int]bool {
+	out := make(map[*ast.FuncDecl]map[string]map[int]bool)
+	for _, decl := range pf.ast.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		assignCount := countAssignmentsInBlock(fd.Body)
+		candidates := make(map[string]map[int]bool)
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+				return true
+			}
+			id, ok := as.Lhs[0].(*ast.Ident)
+			if !ok || assignCount[id.Name] != 1 {
+				return true
+			}
+			lit, ok := as.Rhs[0].(*ast.FuncLit)
+			if !ok || lit.Type.Params == nil {
+				return true
+			}
+			paramIndices := funcParamIndices(lit.Type.Params)
+			if len(paramIndices) == 0 {
+				return true
+			}
+			if guarded := guardedCallbackParams(pf, lit.Body, paramIndices); len(guarded) > 0 &&
+				allIdentRefsAreCalls(fd.Body, id.Name) {
+				candidates[id.Name] = guarded
+			}
 			return true
+		})
+		if len(candidates) > 0 {
+			out[fd] = candidates
 		}
-		id, ok := as.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		lit, ok := as.Rhs[0].(*ast.FuncLit)
-		if !ok || lit.Type.Params == nil {
-			return true
-		}
-		paramNames := funcParamNames(lit.Type.Params)
-		if len(paramNames) == 0 {
-			return true
-		}
-		if bodyPassesParamToSanctioned(lit.Body, paramNames) {
-			out[id.Name] = true
-		}
-		return true
-	})
-	_ = thinWrappers
+	}
 	return out
 }
 
-func funcParamNames(params *ast.FieldList) map[string]bool {
-	names := make(map[string]bool)
+func intersectIntSets(a, b map[int]bool) map[int]bool {
+	out := make(map[int]bool)
+	for k := range a {
+		if b[k] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func funcParamIndices(params *ast.FieldList) map[string]int {
+	indices := make(map[string]int)
+	idx := 0
 	for _, f := range params.List {
-		if _, isFunc := f.Type.(*ast.FuncType); !isFunc {
+		_, isFunc := f.Type.(*ast.FuncType)
+		if len(f.Names) == 0 {
+			idx++
 			continue
 		}
 		for _, n := range f.Names {
-			names[n.Name] = true
+			if isFunc && n.Name != "_" {
+				indices[n.Name] = idx
+			}
+			idx++
 		}
 	}
-	return names
+	return indices
 }
 
-func bodyPassesParamToSanctioned(body *ast.BlockStmt, paramNames map[string]bool) bool {
-	found := false
+func guardedCallbackParams(pf parsedFile, body *ast.BlockStmt, paramIndices map[string]int) map[int]bool {
+	out := make(map[int]bool)
+	for name, idx := range paramIndices {
+		if allIdentRefsAreSanctionedCallbackArgs(pf, body, name) {
+			out[idx] = true
+		}
+	}
+	return out
+}
+
+func allIdentRefsAreSanctionedCallbackArgs(pf parsedFile, body *ast.BlockStmt, paramName string) bool {
+	var stack []ast.Node
+	usedInSanctioned := false
+	unguarded := false
+
 	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || !isSanctionedWrapperCall(call) {
-			return !found
-		}
-		for _, arg := range call.Args {
-			if id, ok := arg.(*ast.Ident); ok && paramNames[id.Name] {
-				found = true
-				return false
-			}
-		}
-		return !found
-	})
-	return found
-}
-
-// findGuardedFuncVars finds local variables assigned a *ast.FuncLit where
-// every reference to the variable is as an argument to a sanctioned wrapper.
-func findGuardedFuncVars(fileAST *ast.File, thinWrappers, localWrappers map[string]bool) map[*ast.FuncLit]bool {
-	out := make(map[*ast.FuncLit]bool)
-	ast.Inspect(fileAST, func(n ast.Node) bool {
-		fd, ok := n.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
+		if n == nil {
+			stack = stack[:len(stack)-1]
 			return true
 		}
+		stack = append(stack, n)
+
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != paramName {
+			return true
+		}
+		if len(stack) >= 2 {
+			if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok {
+				if isCallbackArg(pf, call, id, nil, nil) {
+					usedInSanctioned = true
+					return true
+				}
+			}
+		}
+		unguarded = true
+		return false
+	})
+
+	return usedInSanctioned && !unguarded
+}
+
+func allIdentRefsAreCalls(body *ast.BlockStmt, varName string) bool {
+	var stack []ast.Node
+	okUse := true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != varName {
+			return true
+		}
+		if len(stack) >= 2 {
+			if as, ok := stack[len(stack)-2].(*ast.AssignStmt); ok && slices.Contains(as.Lhs, ast.Expr(id)) {
+				return true
+			}
+			if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok && call.Fun == id {
+				return true
+			}
+		}
+		okUse = false
+		return false
+	})
+	return okUse
+}
+
+func countAssignmentsInBlock(body *ast.BlockStmt) map[string]int {
+	counts := make(map[string]int)
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok {
+				counts[id.Name]++
+			}
+		}
+		return true
+	})
+	return counts
+}
+
+// findGuardedFuncVars finds local variables scoped per FuncDecl assigned once to
+// a *ast.FuncLit where every reference to the variable is as a callback
+// argument to a sanctioned/thin wrapper.
+func findGuardedFuncVars(
+	pf parsedFile,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[*ast.FuncDecl]map[string]map[int]bool,
+) map[*ast.FuncDecl]map[*ast.FuncLit]bool {
+	out := make(map[*ast.FuncDecl]map[*ast.FuncLit]bool)
+	for _, decl := range pf.ast.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		assignCount := countAssignmentsInBlock(fd.Body)
 		assigned := make(map[string]*ast.FuncLit)
 		ast.Inspect(fd.Body, func(inner ast.Node) bool {
 			as, ok := inner.(*ast.AssignStmt)
@@ -417,7 +714,7 @@ func findGuardedFuncVars(fileAST *ast.File, thinWrappers, localWrappers map[stri
 				return true
 			}
 			id, ok := as.Lhs[0].(*ast.Ident)
-			if !ok {
+			if !ok || assignCount[id.Name] != 1 {
 				return true
 			}
 			if lit, ok := as.Rhs[0].(*ast.FuncLit); ok {
@@ -426,16 +723,24 @@ func findGuardedFuncVars(fileAST *ast.File, thinWrappers, localWrappers map[stri
 			return true
 		})
 		for name, lit := range assigned {
-			if allRefsAreWrapperArgs(fd.Body, name, thinWrappers, localWrappers) {
-				out[lit] = true
+			if allRefsAreWrapperArgs(pf, fd.Body, name, thinWrappers, localWrappers[fd]) {
+				if out[fd] == nil {
+					out[fd] = make(map[*ast.FuncLit]bool)
+				}
+				out[fd][lit] = true
 			}
 		}
-		return false
-	})
+	}
 	return out
 }
 
-func allRefsAreWrapperArgs(body *ast.BlockStmt, varName string, thinWrappers, localWrappers map[string]bool) bool {
+func allRefsAreWrapperArgs(
+	pf parsedFile,
+	body *ast.BlockStmt,
+	varName string,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[string]map[int]bool,
+) bool {
 	var stack []ast.Node
 	usedInWrapper := false
 	unguardedUse := false
@@ -457,15 +762,11 @@ func allRefsAreWrapperArgs(body *ast.BlockStmt, varName string, thinWrappers, lo
 				return true
 			}
 		}
-		// Must be an argument to a wrapper call.
+		// Must be in the callback argument position of a wrapper call.
 		if len(stack) >= 2 {
-			if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok && isWrapperCall(call, thinWrappers, localWrappers) {
-				for _, arg := range call.Args {
-					if arg == id {
-						usedInWrapper = true
-						return true
-					}
-				}
+			if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok && isCallbackArg(pf, call, id, thinWrappers, localWrappers) {
+				usedInWrapper = true
+				return true
 			}
 		}
 		unguardedUse = true
@@ -476,8 +777,9 @@ func allRefsAreWrapperArgs(body *ast.BlockStmt, varName string, thinWrappers, lo
 }
 
 // findGuardedFactories finds package helpers that return a *ast.FuncLit and
-// whose every call site in the package is passed directly to a wrapper call.
-func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]bool) map[string]bool {
+// whose every call site in the package is passed directly as a callback
+// argument to a wrapper call.
+func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]map[int]bool) map[string]bool {
 	candidates := make(map[string]bool)
 	for _, pf := range pkgFiles {
 		for _, decl := range pf.ast.Decls {
@@ -498,6 +800,7 @@ func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]bool) m
 		calledInWrapper := false
 		unguardedCall := false
 		for _, pf := range pkgFiles {
+			localWrappers := findLocalThinWrappers(pf)
 			var stack []ast.Node
 			ast.Inspect(pf.ast, func(n ast.Node) bool {
 				if n == nil {
@@ -510,9 +813,12 @@ func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]bool) m
 					return true
 				}
 				if len(stack) >= 2 {
-					if parent, ok := stack[len(stack)-2].(*ast.CallExpr); ok && isWrapperCall(parent, thinWrappers, nil) {
-						calledInWrapper = true
-						return true
+					if parent, ok := stack[len(stack)-2].(*ast.CallExpr); ok {
+						fd := enclosingFuncDecl(stack)
+						if isCallbackArg(pf, parent, call, thinWrappers, localWrappers[fd]) {
+							calledInWrapper = true
+							return true
+						}
 					}
 				}
 				unguardedCall = true
@@ -528,15 +834,20 @@ func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]bool) m
 
 // findGuardedPatchFields finds struct closure fields (like patchFn or
 // WebhookConfigView.Patch) whose every invocation across all scanned files
-// occurs inside a sanctioned heal.* wrapper.
-func findGuardedPatchFields(allFiles []parsedFile, thinWrappers map[string]bool) map[string]bool {
-	fieldNames := []string{"patchFn", "Patch"}
+// occurs directly inside a sanctioned heal.* wrapper callback.
+func findGuardedPatchFields(allFiles []parsedFile, pkgAnalyses map[string]pkgAnalysis) map[string]bool {
+	fieldArgCounts := map[string]int{
+		"patchFn": 2, // patchFn(ctx, payload)
+		"Patch":   3, // WebhookConfigView.Patch(ctx, pt, payload) vs 5-arg client-go Patch
+	}
 	guarded := make(map[string]bool)
 
-	for _, field := range fieldNames {
+	for field, wantArgs := range fieldArgCounts {
 		called := false
 		unguarded := false
 		for _, pf := range allFiles {
+			pa := pkgAnalyses[pf.pkgDir]
+			localWrappers := findLocalThinWrappers(pf)
 			var stack []ast.Node
 			ast.Inspect(pf.ast, func(n ast.Node) bool {
 				if n == nil {
@@ -544,21 +855,29 @@ func findGuardedPatchFields(allFiles []parsedFile, thinWrappers map[string]bool)
 					return true
 				}
 				stack = append(stack, n)
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
+				sel, ok := n.(*ast.SelectorExpr)
 				if !ok || sel.Sel.Name != field {
 					return true
 				}
-				// For "Patch", only match 3-arg WebhookConfigView.Patch(ctx, pt, payload)
-				// calls, not 5-arg client-go Patch(ctx, name, pt, payload, opts).
-				if field == "Patch" && len(call.Args) != 3 {
+				// Must be the Fun of a CallExpr (reject aliasing cfg.Patch or p.patchFn as a value).
+				if len(stack) < 2 {
+					unguarded = true
+					return false
+				}
+				call, isCallFun := stack[len(stack)-2].(*ast.CallExpr)
+				if !isCallFun || call.Fun != sel {
+					if field == "patchFn" {
+						unguarded = true
+						return false
+					}
+					return true
+				}
+				if len(call.Args) != wantArgs {
 					return true
 				}
 				called = true
-				if !hasEnclosingWrapper(stack, thinWrappers) {
+				fd := enclosingFuncDecl(stack)
+				if !hasEnclosingWrapper(pf, stack, pa.thinWrappers, localWrappers[fd]) {
 					unguarded = true
 					return false
 				}
@@ -572,7 +891,12 @@ func findGuardedPatchFields(allFiles []parsedFile, thinWrappers map[string]bool)
 	return guarded
 }
 
-func hasEnclosingWrapper(stack []ast.Node, thinWrappers map[string]bool) bool {
+func hasEnclosingWrapper(
+	pf parsedFile,
+	stack []ast.Node,
+	thinWrappers map[string]map[int]bool,
+	localWrappers map[string]map[int]bool,
+) bool {
 	for i := len(stack) - 1; i >= 0; i-- {
 		lit, ok := stack[i].(*ast.FuncLit)
 		if !ok {
@@ -581,7 +905,7 @@ func hasEnclosingWrapper(stack []ast.Node, thinWrappers map[string]bool) bool {
 		for j := i - 1; j >= 0; j-- {
 			switch p := stack[j].(type) {
 			case *ast.CallExpr:
-				if isWrapperCall(p, thinWrappers, nil) && exprContainsNode(p, lit) {
+				if isCallbackArg(pf, p, lit, thinWrappers, localWrappers) {
 					return true
 				}
 			case *ast.FuncDecl, *ast.FuncLit:
@@ -600,4 +924,112 @@ func callName(call *ast.CallExpr) string {
 		return fn.Sel.Name
 	}
 	return ""
+}
+
+func TestDryrunASTGuardSoundness(t *testing.T) {
+	fset := token.NewFileSet()
+	parseSnippet := func(relSlash, src string) parsedFile {
+		t.Helper()
+		f, err := parser.ParseFile(fset, relSlash, src, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", relSlash, err)
+		}
+		return parsedFile{
+			relSlash: relSlash,
+			pkgDir:   filepath.ToSlash(filepath.Dir(relSlash)),
+			ast:      f,
+			imports:  fileImportMap(f),
+		}
+	}
+
+	t.Run("catches DeleteAllOf, CreateOrUpdate, CreateOrPatch, and health kube helpers", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/health/example/bad.go", `package example
+import (
+	"context"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+)
+func bad(ctx context.Context, c any) {
+	c.DeleteAllOf(ctx, nil)
+	c.CreateOrUpdate(ctx, nil, nil, nil)
+	c.CreateOrPatch(ctx, nil, nil, nil)
+	kube.TaintNode(ctx, nil, "n1", "k", "v", "")
+	kube.UntaintNode(ctx, nil, "n1", "k")
+	kube.PatchNodeLabels(ctx, nil, "n1", nil)
+	kube.PodMergePatcher(nil, nil)
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 7 {
+			t.Fatalf("expected 7 violations, got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("does not exempt nested FuncLit in non-callback arg or fake heal import", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/health/example/nested.go", `package example
+import (
+	"context"
+	h "`+healImportPath+`"
+	fakeheal "example.com/fake/heal"
+)
+func bad(ctx context.Context, cs any) {
+	h.PatchObject(ctx, h.MutationOpts{
+		Obj: func() any { cs.Patch(ctx, "n", nil, nil, nil); return nil }(),
+	}, func(pctx context.Context) error {
+		cs.Patch(pctx, "n", nil, nil, nil)
+		return nil
+	})
+	fakeheal.PatchObject(ctx, nil, func(pctx context.Context) error {
+		cs.Delete(pctx, "n", nil)
+		return nil
+	})
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (nested IIFE + fake heal), got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("local thin wrapper and reassigned func var do not leak", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/health/example/scope.go", `package example
+import (
+	"context"
+	h "`+healImportPath+`"
+)
+func one(ctx context.Context, cs any) {
+	wrap := func(fn func(context.Context) error) {
+		h.PatchObject(ctx, h.MutationOpts{}, fn)
+	}
+	wrap(func(pctx context.Context) error {
+		cs.Patch(pctx, "n", nil, nil, nil)
+		return nil
+	})
+}
+func two(ctx context.Context, cs any) {
+	wrap := func(fn func(context.Context) error) {
+		_ = fn(ctx)
+	}
+	wrap(func(pctx context.Context) error {
+		cs.Patch(pctx, "n", nil, nil, nil)
+		return nil
+	})
+	v := func(pctx context.Context) error {
+		cs.Delete(pctx, "n", nil)
+		return nil
+	}
+	v = func(pctx context.Context) error { return nil }
+	h.PatchObject(ctx, h.MutationOpts{}, v)
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (unwrapped local wrap + reassigned var), got %d: %v", len(got), got)
+		}
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -119,15 +120,35 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 			"node", nodeName, "reason", reason)
 		return false
 	}
-	err := kube.TaintNode(ctx, c.CS, nodeName, csiVolumePressureTaint, "true", corev1.TaintEffectPreferNoSchedule)
+	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
+	var nodeObj metav1.Object = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+	if nodes, nerr := c.AllNodes(ctx); nerr == nil {
+		for i := range nodes {
+			if nodes[i].Name == nodeName {
+				nodeObj = &nodes[i]
+				break
+			}
+		}
+	}
+	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+		CS:            c.CS,
+		Obj:           nodeObj,
+		Action:        "taint-csinode-volume-pressure",
+		Now:           now,
+		BudgetGranted: true,
+		TargetModule:  CheckNamePVCLifecycleGuard,
+		TargetKey:     nodeName,
+	}, func(pctx context.Context) error {
+		return kube.TaintNode(pctx, c.CS, nodeName, csiVolumePressureTaint, "true", corev1.TaintEffectPreferNoSchedule)
+	})
 	switch {
-	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err):
-		heal.RefundTarget(CheckNamePVCLifecycleGuard, nodeName, now)
-		heal.RefundGrant(now)
+	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err):
 		return false
 	case err != nil:
 		metrics.IncError(c.Name)
 		log.Error(err, "taint CSINode volume-pressure node failed", "node", nodeName)
+		return false
+	case !executed:
 		return false
 	default:
 		c.csiHeals.Stamp(ck, now)

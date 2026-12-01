@@ -247,9 +247,18 @@ func (p *linkerdEndpointSyncCheck) linkerdSvcPatch(
 	svc *corev1.Service) func(context.Context, []byte) error {
 
 	return func(ctx context.Context, data []byte) error {
-		_, err := p.CS.CoreV1().Services(svc.Namespace).
-			Patch(ctx, svc.Name, types.MergePatchType, data,
-				metav1.PatchOptions{})
+		ctx = heal.WithModuleIfUnset(ctx, CheckNameLinkerdEndpointSync)
+		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    svc,
+			Action: "stamp-linkerd-endpoint-sync",
+			Now:    p.Now(),
+		}, func(pctx context.Context) error {
+			_, perr := p.CS.CoreV1().Services(svc.Namespace).
+				Patch(pctx, svc.Name, types.MergePatchType, data,
+					metav1.PatchOptions{})
+			return perr
+		})
 		return err
 	}
 }

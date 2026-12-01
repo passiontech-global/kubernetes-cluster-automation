@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -723,6 +724,63 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "bbb-ok", metav1.GetOptions{})
 		if req := pvcReqStorage(gotB); req.Value() <= 10*pvcAutoExpandOneGiB {
 			t.Fatalf("expected bbb-ok expanded after aaa-403 refunded grant, got %s", req.String())
+		}
+	})
+
+	t.Run("409 Conflict on PVC patch exempts IncError and refunds grant and TargetBreaker", func(t *testing.T) {
+		pvcLowFreeSpaceGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+		heal.ConfigureBudget(1, time.Hour)
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		sc := makeExpandableSC("fast-csi", true)
+		pvcA := makeBoundPVC("apps", "aaa-409", "fast-csi", "10Gi", "10Gi", nil)
+		pvcB := makeBoundPVC("apps", "bbb-ok", "fast-csi", "10Gi", "10Gi", nil)
+		cs := fake.NewSimpleClientset(sc, pvcA, pvcB)
+		var returnConflict atomic.Bool
+		returnConflict.Store(true)
+		cs.PrependReactor("patch", "persistentvolumeclaims", func(a ktesting.Action) (bool, runtime.Object, error) {
+			pa, ok := a.(ktesting.PatchAction)
+			if ok && pa.GetName() == "aaa-409" && returnConflict.Load() {
+				return true, nil, &apierrors.StatusError{ErrStatus: metav1.Status{
+					Status: metav1.StatusFailure, Reason: metav1.StatusReasonConflict, Code: http.StatusConflict,
+				}}
+			}
+			return false, nil, nil
+		})
+		srv := mockPromLowFreeServer(t,
+			[3]string{"apps", "aaa-409", "0.05"},
+			[3]string{"apps", "bbb-ok", "0.05"},
+		)
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+
+		probetest.FreezeNow(p.Deps, base)
+		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		beforeErrs := probetest.CounterSnapshot(t, p.Name)
+		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+
+		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "bbb-ok", metav1.GetOptions{})
+		if req := pvcReqStorage(gotB); req.Value() <= 10*pvcAutoExpandOneGiB {
+			t.Fatalf("expected bbb-ok expanded after aaa-409 refunded grant, got %s", req.String())
+		}
+
+		// Re-arm budget and lift 409: aaa-409 must expand immediately (TargetBreaker refunded).
+		returnConflict.Store(false)
+		heal.ConfigureBudget(1, time.Hour)
+		probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
+		_ = runAutoExpandSweep(chk, p.Deps)
+		gotA, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "aaa-409", metav1.GetOptions{})
+		if req := pvcReqStorage(gotA); req.Value() <= 10*pvcAutoExpandOneGiB {
+			t.Fatalf("expected aaa-409 expanded after 409 TargetBreaker refund, got %s", req.String())
 		}
 	})
 }

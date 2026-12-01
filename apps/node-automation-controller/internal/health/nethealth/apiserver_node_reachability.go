@@ -408,6 +408,8 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 // an hour locked the target circuit for 2h with the fence still on.
 func (c *apiserverNodeReachabilityCheck) untaintRecovered(ctx context.Context,
 	rep *probefw.SweepReport, nodes []corev1.Node, dark map[string]bool) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameApiserverNodeReachability)
+	now := c.Now()
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) {
@@ -417,9 +419,21 @@ func (c *apiserverNodeReachabilityCheck) untaintRecovered(ctx context.Context,
 			dark[n.Name] {
 			continue // no fence, or still dark — fence stands
 		}
-		if err := kube.UntaintNode(ctx, c.Deps.CS, n.Name,
-			kube.TaintApiserverUnreachable); err != nil {
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:            c.Deps.CS,
+			Obj:           n,
+			Action:        "untaint-recovered-node",
+			Now:           now,
+			BudgetGranted: false,
+		}, func(pctx context.Context) error {
+			return kube.UntaintNode(pctx, c.Deps.CS, n.Name,
+				kube.TaintApiserverUnreachable)
+		})
+		if err != nil {
 			rep.InfraErr(fmt.Errorf("untaint %s: %w", n.Name, err))
+			continue
+		}
+		if !executed {
 			continue
 		}
 		heal.RecordTargetHealthy(CheckNameApiserverNodeReachability, n.Name)

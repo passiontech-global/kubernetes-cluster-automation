@@ -193,30 +193,50 @@ func ciliumOwnsGatewayClass(_ context.Context, _ *operatorWorkqueueCheck,
 	return ctlr == "" || ctlr == ciliumGatewayController
 }
 
+type gwByKeyCtxKey struct{}
+
+// withGatewaySweepIndex attaches a sweep-local Gateway index slot to ctx so
+// lookupGateway builds and reuses a sweep-local gwByKey map within one Run()
+// without caching pointers across sweeps.
+func withGatewaySweepIndex(ctx context.Context) context.Context {
+	var gwByKey map[string]*unstructured.Unstructured
+	return context.WithValue(ctx, gwByKeyCtxKey{}, &gwByKey)
+}
+
 // lookupGateway resolves one Gateway by namespace/name through the
-// sweep-wide snapshot (Deps.AllUnstructured) indexed into a per-sweep
-// ns/name map instead of scanning the slice linearly per parentRef.
+// sweep-wide snapshot (Deps.AllUnstructured) indexed into a sweep-local
+// gwByKey map instead of scanning the slice linearly per parentRef.
 // ok=false when the Gateway doesn't resolve (absent or read error).
 func lookupGateway(ctx context.Context, p *operatorWorkqueueCheck,
 	ns, name string) (*unstructured.Unstructured, bool) {
 	if p == nil {
 		return nil, false
 	}
+	if slot, _ := ctx.Value(gwByKeyCtxKey{}).(*map[string]*unstructured.Unstructured); slot != nil {
+		if *slot == nil {
+			gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
+			if err != nil {
+				return nil, false
+			}
+			idx := make(map[string]*unstructured.Unstructured, len(gws))
+			for i := range gws {
+				idx[gws[i].GetNamespace()+"/"+gws[i].GetName()] = &gws[i]
+			}
+			*slot = idx
+		}
+		gw, ok := (*slot)[ns+"/"+name]
+		return gw, ok
+	}
 	gws, err := p.AllUnstructured(ctx, kube.GVRGateway)
-	if err != nil || len(gws) == 0 {
+	if err != nil {
 		return nil, false
 	}
-	if p.gwSweepByKey == nil || p.gwSweepLen != len(gws) || p.gwSweepPtr != &gws[0] {
-		idx := make(map[string]*unstructured.Unstructured, len(gws))
-		for i := range gws {
-			idx[gws[i].GetNamespace()+"/"+gws[i].GetName()] = &gws[i]
+	for i := range gws {
+		if gws[i].GetNamespace() == ns && gws[i].GetName() == name {
+			return &gws[i], true
 		}
-		p.gwSweepPtr = &gws[0]
-		p.gwSweepLen = len(gws)
-		p.gwSweepByKey = idx
 	}
-	gw, ok := p.gwSweepByKey[ns+"/"+name]
-	return gw, ok
+	return nil, false
 }
 
 // ciliumOwnsRouteParent is the same filter for the route kinds: it

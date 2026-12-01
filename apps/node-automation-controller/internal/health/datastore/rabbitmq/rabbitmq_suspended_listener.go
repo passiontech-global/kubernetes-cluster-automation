@@ -199,12 +199,12 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		// window; a clear failure is tolerated (Warn only) — the
 		// ledger Forget already landed, the durable half retries
 		// next sweep.
-		patch := kube.PodMergePatcher(p.CS, pod)
 		if !rabbitSuspended(pod) {
 			if err := heal.ClearPersistedFirstSeen(ctx, log,
 				&p.rbSuspendedSince, pod,
 				kube.AnnoFirstSeenRabbitSuspended, key,
-				patch); err != nil {
+				heal.PodMergePatcher(p.CS, pod,
+					CheckNameRabbitMQSuspended, "clear-rabbitmq-suspended-first-seen", now)); err != nil {
 				log.Info("WARN: suspended-listener first-seen clear failed",
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
 			}
@@ -213,7 +213,8 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		live[key] = true
 		if heal.FirstSeenPersisted(ctx, log, &p.rbSuspendedSince, pod,
 			kube.AnnoFirstSeenRabbitSuspended, key,
-			rabbitSuspendedMinAge, now, patch) {
+			rabbitSuspendedMinAge, now, heal.PodMergePatcher(p.CS, pod,
+				CheckNameRabbitMQSuspended, "stamp-rabbitmq-suspended-first-seen", now)) {
 			rep.Find(pod.Namespace + "/" + pod.Name)
 			due = append(due, *pod)
 		}

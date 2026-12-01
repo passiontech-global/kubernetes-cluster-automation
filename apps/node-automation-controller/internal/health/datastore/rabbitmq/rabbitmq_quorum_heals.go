@@ -181,7 +181,8 @@ func (h *rabbitHealPass) healPromFindings(ctx context.Context) {
 		// re-arm the full 10m while the signature still held.
 		if !heal.FirstSeenPersisted(ctx, h.log, &h.p.seen, pod,
 			kube.AnnoFirstSeenRabbitQuorum, sig, rabbitUnreadyMinAge,
-			h.now, kube.PodMergePatcher(h.p.CS, pod)) {
+			h.now, heal.PodMergePatcher(h.p.CS, pod,
+				CheckNameRabbitMQQuorum, "stamp-rabbitmq-quorum-first-seen", h.now)) {
 			continue
 		}
 		// disk_watermark_alarm is deliberately non-healable
@@ -225,7 +226,8 @@ func (h *rabbitHealPass) clearQuiet(ctx context.Context) {
 		}
 		if err := heal.ClearPersistedFirstSeen(ctx, h.log, &h.p.seen, pod,
 			kube.AnnoFirstSeenRabbitQuorum, "prom/"+key,
-			kube.PodMergePatcher(h.p.CS, pod)); err != nil {
+			heal.PodMergePatcher(h.p.CS, pod,
+				CheckNameRabbitMQQuorum, "clear-rabbitmq-quorum-first-seen", h.now)); err != nil {
 			h.log.Info("WARN: rabbitmq quorum first-seen clear failed",
 				"pod", key, "error", err)
 		}

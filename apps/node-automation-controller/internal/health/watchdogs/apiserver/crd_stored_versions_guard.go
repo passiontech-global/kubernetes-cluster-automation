@@ -542,8 +542,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			return err
 		})
 		if serr != nil {
-			if apierrors.IsForbidden(serr) {
-				log.V(1).Info("CRD /status storedVersions patch skipped (403)",
+			if apierrors.IsForbidden(serr) || apierrors.IsNotFound(serr) || apierrors.IsConflict(serr) {
+				log.V(1).Info("CRD /status storedVersions patch skipped",
 					"crd", cand.name, "error", serr)
 				if patchedCount == 0 {
 					heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)

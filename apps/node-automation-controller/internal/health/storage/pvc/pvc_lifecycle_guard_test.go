@@ -560,6 +560,69 @@ func TestPVCLifecycleExtensionsRefundTargetBreakerAndL1Hold(t *testing.T) {
 		}
 	})
 
+	t.Run("maybeTaintCSIPressureNode refunds budget and TargetBreaker on 409 Conflict and skips dry-run", func(t *testing.T) {
+		heal.ConfigureBudget(1, time.Hour)
+		heal.ConfigureTargetBreaker(1, time.Hour)
+		t.Cleanup(func() {
+			heal.ConfigureBudget(0, 0)
+			heal.ConfigureTargetBreaker(0, 0)
+		})
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w-409"}}
+		cs := fake.NewSimpleClientset(node)
+		conflict := true
+		cs.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if conflict {
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, "w-409", errors.New("conflict"))
+			}
+			return false, nil, nil
+		})
+		p := testProber(cs)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+
+		beforeErrs := probetest.CounterSnapshot(t, p.Name)
+		if chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now, "w-409") {
+			t.Fatal("409 Conflict must return false")
+		}
+		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+		if proceed, _ := heal.Gate(sctx, logr.Discard(), nil, cs, chk.Dyn, "probe", now); !proceed {
+			t.Fatal("409 Conflict on TaintNode must refund budget grant")
+		}
+
+		// Re-arm budget and clear conflict: TargetBreaker must have been refunded too.
+		conflict = false
+		heal.ConfigureBudget(1, time.Hour)
+		if !chk.maybeTaintCSIPressureNode(sctx, logr.Discard(), now.Add(time.Minute), "w-409") {
+			t.Fatal("expected taint to succeed after 409 refunded TargetBreaker")
+		}
+
+		// Dry-run / self-heal=audit on another node skips Patch and refunds grant+TargetBreaker.
+		heal.ConfigureBudget(1, time.Hour)
+		auditNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "w-audit",
+			Annotations: map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeAudit},
+		}}
+		csAudit := fake.NewSimpleClientset(auditNode)
+		patchCalls := 0
+		csAudit.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			patchCalls++
+			return false, nil, nil
+		})
+		pAudit := testProber(csAudit)
+		chkAudit := probetest.MustCheck[*pvcLifecycleGuardCheck](t, pAudit)
+		sctxAudit := probetest.SweepCtx(ctx, chkAudit.Deps)
+		if chkAudit.maybeTaintCSIPressureNode(sctxAudit, logr.Discard(), now, "w-audit") {
+			t.Fatal("self-heal=audit must not report tainted")
+		}
+		if patchCalls != 0 {
+			t.Fatalf("expected 0 node patches under self-heal=audit, got %d", patchCalls)
+		}
+		if proceed, _ := heal.Gate(sctxAudit, logr.Discard(), nil, csAudit, chkAudit.Dyn, "probe-audit", now); !proceed {
+			t.Fatal("dry-run suppression must refund budget grant")
+		}
+	})
+
 	t.Run("maybeDeleteOldRWOPod honors L1 hold and deletes via heal.DeletePod without InvalidatePods", func(t *testing.T) {
 		heal.ConfigureBudget(1, time.Hour)
 		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })

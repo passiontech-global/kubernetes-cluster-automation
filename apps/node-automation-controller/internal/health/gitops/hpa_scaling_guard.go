@@ -130,9 +130,18 @@ func (p *hpaScalingGuardCheck) Run(ctx context.Context) probefw.Result {
 			maxKeep[key] = true
 		}
 		annoPatch := func(ctx context.Context, data []byte) error {
-			_, err := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
-				Patch(ctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
-			if err == nil {
+			ctx = heal.WithModuleIfUnset(ctx, CheckNameHPAScalingGuard)
+			executed, err := heal.PatchObject(ctx, heal.MutationOpts{
+				CS:     p.CS,
+				Obj:    hpa,
+				Action: "stamp-hpa-scaling-guard",
+				Now:    now,
+			}, func(pctx context.Context) error {
+				_, perr := p.CS.AutoscalingV2().HorizontalPodAutoscalers(hpa.Namespace).
+					Patch(pctx, hpa.Name, types.MergePatchType, data, metav1.PatchOptions{})
+				return perr
+			})
+			if err == nil && executed {
 				kube.RecordAnnoPatch(ctx, hpa, data)
 			}
 			return err

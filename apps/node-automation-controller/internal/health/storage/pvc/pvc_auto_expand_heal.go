@@ -122,8 +122,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 
 		executed, err := c.patchPVCStorage(ctx, pvc, targetQty, baselineQty, !hasBaseline, now)
 		if err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err) {
 				if apierrors.IsForbidden(err) {
 					log.V(1).Info("WARN: pvc-auto-expand patch forbidden", "pvc", key, "error", err)
 				}
@@ -134,7 +133,6 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 		if !executed {
-			heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
 			continue
 		}
 
@@ -259,8 +257,10 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 			annoPVCAutoExpandBaseline: baselineQty.String(),
 		})
 	}
+	key := pvc.Namespace + "/" + pvc.Name
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {
+		heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
 		heal.RefundGrant(now)
 		return false, fmt.Errorf("marshal pvc expand patch: %w", err)
 	}
@@ -271,6 +271,8 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 		Action:        "expand-pvc-storage",
 		Now:           now,
 		BudgetGranted: true,
+		TargetModule:  CheckNamePVCAutoExpand,
+		TargetKey:     key,
 	}, func(pctx context.Context) error {
 		_, perr := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
 			pctx, pvc.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{},

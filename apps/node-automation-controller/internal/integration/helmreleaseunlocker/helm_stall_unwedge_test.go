@@ -3,6 +3,7 @@ package helmreleaseunlocker
 import (
 	"context"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,16 +192,22 @@ func stallFixture() (*unstructured.Unstructured, []runtime.Object) {
 
 // newStallUnlocker mirrors newUnlocker for the stall signature: the
 // opt-in gate on and the stall.firstSeen ledger pre-aged past the 30m
-// window for key.
+// window for key relative to time.Now().
 func newStallUnlocker(cs *kfake.Clientset, dyn *fake.FakeDynamicClient,
 	stuckFor time.Duration, key string) *helmReleaseUnlocker {
+	return newStallUnlockerAt(cs, dyn, time.Now(), stuckFor, key)
+}
+
+// newStallUnlockerAt seeds stall.firstSeen relative to the provided clock instant.
+func newStallUnlockerAt(cs *kfake.Clientset, dyn *fake.FakeDynamicClient,
+	now time.Time, stuckFor time.Duration, key string) *helmReleaseUnlocker {
 	u := &helmReleaseUnlocker{queue: "helmrelease-unlocker",
 		cs:    cs,
 		dyn:   dyn,
 		stall: stallState{enabled: true},
 	}
 	if key != "" {
-		u.stall.firstSeen.Observe(key, time.Now().Add(-stuckFor))
+		u.stall.firstSeen.Observe(key, now.Add(-stuckFor))
 	}
 	return u
 }
@@ -710,14 +717,19 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 		hr, objs := stallFixture()
 		dyn := newDynFake(hr)
 		cs := kfake.NewSimpleClientset(objs...)
+		var rsPatches atomic.Int32
 		cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+			rsPatches.Add(1)
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "replicasets"}, "connect-old", nil)
 		})
-		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		u := newStallUnlockerAt(cs, dyn, now, time.Hour, "ops/connect")
 		u.now = shared.NewClock(func() time.Time { return now })
 
 		if err := u.run(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if rsPatches.Load() != 1 {
+			t.Fatalf("expected 1 ReplicaSet patch attempt, got %d", rsPatches.Load())
 		}
 		proceed, unver := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-conflict", now)
 		if unver || !proceed {
@@ -737,7 +749,12 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 		}
 		dyn := newDynFake(hr)
 		cs := kfake.NewSimpleClientset(objs...)
-		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		var rsPatches atomic.Int32
+		cs.PrependReactor("patch", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
+			rsPatches.Add(1)
+			return false, nil, nil
+		})
+		u := newStallUnlockerAt(cs, dyn, now, time.Hour, "ops/connect")
 		u.now = shared.NewClock(func() time.Time { return now })
 
 		// Pre-consume 1 of 2 grants so only 1 grant remains for unwedge.
@@ -747,6 +764,23 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 
 		if err := u.run(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if rsPatches.Load() != 0 {
+			t.Fatalf("expected 0 ReplicaSet patches under dry-run suppression, got %d", rsPatches.Load())
+		}
+		evs, err := cs.EventsV1().Events("onepassword").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list dry-run events: %v", err)
+		}
+		sawDryRunEv := false
+		for _, ev := range evs.Items {
+			if ev.Reason == heal.EventReasonDryRun {
+				sawDryRunEv = true
+				break
+			}
+		}
+		if !sawDryRunEv {
+			t.Fatalf("expected %s event on dry-run suppression, got %+v", heal.EventReasonDryRun, evs.Items)
 		}
 		// Exactly 1 grant should remain (unwedge consumed 1 and refunded 1).
 		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "probe-1", now); !proceed {
@@ -763,15 +797,23 @@ func TestHelmStallUnwedgeBudgetRefundContract(t *testing.T) {
 
 		hr, objs := stallFixture()
 		dyn := newDynFake(hr)
+		var hrPatches atomic.Int32
 		dyn.PrependReactor("patch", "helmreleases", func(ktesting.Action) (bool, runtime.Object, error) {
+			hrPatches.Add(1)
 			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "helm.toolkit.fluxcd.io", Resource: "helmreleases"}, "connect", nil)
 		})
 		cs := kfake.NewSimpleClientset(objs...)
-		u := newStallUnlocker(cs, dyn, time.Hour, "ops/connect")
+		u := newStallUnlockerAt(cs, dyn, now, time.Hour, "ops/connect")
 		u.now = shared.NewClock(func() time.Time { return now })
 
 		if err := u.run(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if hrPatches.Load() != 1 {
+			t.Fatalf("expected 1 HR patch attempt, got %d", hrPatches.Load())
+		}
+		if got := rsReplicas(t, cs, "onepassword", "connect-old"); got != 1 {
+			t.Fatalf("expected old RS scaled down to 1 before HR 409 conflict, got %d", got)
 		}
 		if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, dyn, "after-hr-conflict", now); proceed {
 			t.Fatal("expected budget grant to stay spent after RS was already scaled down")

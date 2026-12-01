@@ -116,7 +116,8 @@ func (p *dragonflyReplicaSyncStormCheck) evalLinkSeries(
 		if pod != nil {
 			persisted = heal.FirstSeenPersisted(ctx, log, &p.seen, pod,
 				kube.AnnoFirstSeenDragonflyLinkStorm, sig,
-				dragonflyLinkMinAge, now, kube.PodMergePatcher(p.CS, pod))
+				dragonflyLinkMinAge, now, heal.PodMergePatcher(p.CS, pod,
+					CheckNameDragonflySyncStorm, "stamp-dragonfly-storm-first-seen", now))
 		} else {
 			persisted = probefw.Persisted(&p.seen, sig, now,
 				dragonflyLinkMinAge, log)
@@ -175,7 +176,8 @@ func (p *dragonflyReplicaSyncStormCheck) clearQuietLinkStamps(
 		}
 		if err := heal.ClearPersistedFirstSeen(ctx, log, &p.seen, pod,
 			kube.AnnoFirstSeenDragonflyLinkStorm, "link/"+key,
-			kube.PodMergePatcher(p.CS, pod)); err != nil {
+			heal.PodMergePatcher(p.CS, pod,
+				CheckNameDragonflySyncStorm, "clear-dragonfly-storm-first-seen", p.Now())); err != nil {
 			log.Info("WARN: dragonfly link-storm first-seen clear failed",
 				"pod", key, "error", err)
 		}

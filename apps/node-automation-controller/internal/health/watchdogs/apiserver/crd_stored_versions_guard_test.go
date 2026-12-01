@@ -535,3 +535,91 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 		}
 	})
 }
+
+func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
+	t.Cleanup(crdStoredVerDriftGauge.Reset)
+	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "404 NotFound on /status patch when patchedCount==0",
+			err:  apierrors.NewNotFound(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "foos.example.com"),
+		},
+		{
+			name: "409 Conflict on /status patch when patchedCount==0",
+			err:  apierrors.NewConflict(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "foos.example.com", errors.New("conflict")),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", "true")
+			heal.ConfigureBudget(1, time.Hour)
+			heal.ConfigureTargetBreaker(1, time.Hour)
+			t.Cleanup(func() {
+				heal.ConfigureBudget(0, 0)
+				heal.ConfigureTargetBreaker(0, 0)
+			})
+
+			crd := crdStoredVerTestMakeCRD(
+				"foos.example.com", "example.com", "foos", "Foo",
+				[]any{
+					map[string]any{"name": "v1alpha1", "served": true, "storage": false},
+					map[string]any{"name": "v1", "served": true, "storage": true},
+				},
+				[]any{"v1alpha1", "v1"},
+				nil,
+			)
+			// Already migrated CR -> patchedCount == 0 before /status patch.
+			cr := crdStoredVerTestMakeCR("ns1", "foo-1", map[string]string{
+				crdStoredVerAnnoMigratedVersion: "v1",
+			})
+			kinds := maps.Clone(testutil.DynListKinds())
+			kinds[testutil.CRDGVR] = "CustomResourceDefinitionList"
+			kinds[crdStoredVerTestFooGVR] = "FooList"
+			dyn := testutil.NewFakeDyn(kinds, crd, cr)
+
+			var failStatus atomic.Bool
+			failStatus.Store(true)
+			dyn.PrependReactor("patch", "customresourcedefinitions", func(a ktesting.Action) (bool, runtime.Object, error) {
+				pa, ok := a.(ktesting.PatchAction)
+				if ok && pa.GetSubresource() == "status" && failStatus.Load() {
+					return true, nil, tc.err
+				}
+				return false, nil, nil
+			})
+
+			cs := fake.NewSimpleClientset()
+			p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
+			probetest.FreezeNow(p.Deps, base)
+			chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+
+			beforeErrs := probetest.CounterSnapshot(t, p.Name)
+			_ = probetest.RunCheck(ctx, chk.Deps, chk)
+			probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+
+			if chk.migrateCooldown.CooledDown("foos.example.com", crdStoredVerMigrateCooldown, base) {
+				t.Fatal("expected migrateCooldown NOT stamped when /status returned 404/409 with patchedCount==0")
+			}
+			if ok, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "sibling-key", time.Minute, base); !ok {
+				t.Fatal("expected fleet budget grant refunded on 404/409 /status patch when patchedCount==0")
+			}
+
+			// Re-arm budget and clear error: TargetBreaker must have been refunded and cooldown absent,
+			// so the next sweep immediately converges /status.
+			failStatus.Store(false)
+			heal.ConfigureBudget(1, time.Hour)
+			probetest.FreezeNow(p.Deps, base.Add(time.Minute))
+			_ = probetest.RunCheck(ctx, chk.Deps, chk)
+			gotCRD, err := dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svs, _, _ := unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
+			if len(svs) != 1 || svs[0] != "v1" {
+				t.Fatalf("expected /status storedVersions=[v1] on immediate retry, got %v", svs)
+			}
+		})
+	}
+}
