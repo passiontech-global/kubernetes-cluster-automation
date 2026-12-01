@@ -938,16 +938,21 @@ func TestNewCacheBucketsTurboNpmPnpmCargo(t *testing.T) {
 	turboMid := ccFile(t, filepath.Join(sc, "turbo", "mid.tar.zst"), 100, 3*24*time.Hour)
 	turboNew := ccFile(t, filepath.Join(sc, "turbo", "new.tar.zst"), 100, 1*24*time.Hour)
 
-	fi, err := os.Lstat(turboMid)
+	fiOld, err := os.Lstat(turboOld)
 	if err != nil {
 		t.Fatal(err)
 	}
-	perFile := int64(entryBlocks(fi))
-	szAfterOld := 2 * perFile
+	fiMid, err := os.Lstat(turboMid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turboTotal := int64(diskUsage(context.Background(), filepath.Join(sc, "turbo")))
+	szAfterOld := turboTotal - int64(entryBlocks(fiOld))
+	midSize := int64(entryBlocks(fiMid))
 
 	p := ccPruner(t, func(c *Config) {
-		c.TurboHighMark = perFile // trigger size cap when 2 files remain
-		c.TurboLowMark = szAfterOld - perFile
+		c.TurboHighMark = szAfterOld - 1 // trigger size cap when 2 files remain
+		c.TurboLowMark = szAfterOld - midSize
 	})
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
