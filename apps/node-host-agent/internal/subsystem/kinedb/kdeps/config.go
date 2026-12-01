@@ -204,6 +204,10 @@ type Config struct {
 	// backup verifier's headroom gate stubs it (the real statfs of
 	// a test tmpfs is environment-dependent).
 	StatFSFn func(path string) (float64, error)
+	// UseWire forces the native pgx/v5 wire client even when Run is
+	// custom-injected (used by pgwire unit tests to verify fallback).
+	UseWire    bool
+	useCLIOnly bool
 }
 
 // ApplyDefaults fills every zero knob with the shell-timer default,
@@ -301,6 +305,9 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.Clock == nil {
 		c.Clock = timex.NewCell(nil)
+	}
+	if c.Run != nil && !c.UseWire {
+		c.useCLIOnly = true
 	}
 	if c.Run == nil {
 		c.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {

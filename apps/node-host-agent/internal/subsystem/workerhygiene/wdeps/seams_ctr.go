@@ -6,17 +6,21 @@ package wdeps
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
-// Ctr holds the ONE containerd content seam — the exec every `k0s
-// ctr` mutation (image removal, stale ingest ref GC,
-// watermark-gated content prune) shares through the systemd exec
-// wrapper. The named methods below build each command's argv, so
-// call sites keep their readable names and tests stub exactly one
-// func.
+// Ctr holds the containerd seam: production operations try the native
+// containerd gRPC socket (Client, scoped to k8s.io) first and fall back
+// to the Exec / ExecOut `k0s ctr` CLI seams only when gRPC is
+// unavailable (missing socket, dial failure, Unimplemented). Tests
+// overriding Exec / ExecOut stay on their stubs automatically.
 type Ctr struct {
 	// Exec runs one argv through the systemd exec wrapper — a
 	// full-argv passthrough (argv[0] is the binary name, the
@@ -28,26 +32,76 @@ type Ctr struct {
 	// (lease listing) — the same transport, output returned. nil →
 	// Systemd.Exec default. Seam.
 	ExecOut func(ctx context.Context, argv ...string) (string, error)
+	// Client is the native containerd gRPC client wired from Cfg.CtrSocket
+	// when ApplyDefaults runs (nil-safe).
+	Client *ctrclient.Client
+
+	clock             func() time.Time
+	defaultExecPC     uintptr
+	defaultOutPC      uintptr
+	clientFromDefault bool
+	fallbackWarnOnce  *sync.Once
+}
+
+func (s *Ctr) grpcClient() *ctrclient.Client {
+	if s.Client == nil {
+		return nil
+	}
+	if !s.clientFromDefault {
+		return s.Client
+	}
+	if s.Exec == nil || s.ExecOut == nil {
+		return nil
+	}
+	if reflect.ValueOf(s.Exec).Pointer() != s.defaultExecPC ||
+		reflect.ValueOf(s.ExecOut).Pointer() != s.defaultOutPC {
+		return nil
+	}
+	return s.Client
+}
+
+func (s *Ctr) shouldFallback(err error) bool {
+	if !errors.Is(err, ctrclient.ErrUnavailable) {
+		return false
+	}
+	if s.fallbackWarnOnce != nil {
+		s.fallbackWarnOnce.Do(func() {
+			logx.For("wdeps").Warn("ctr: containerd gRPC unavailable — falling back to k0s ctr CLI",
+				"error", err)
+		})
+	}
+	return true
 }
 
 // RmImage removes one image from the k8s.io containerd namespace —
-// the corrupted-layer remedy (37), `k0s ctr --namespace k8s.io
-// images rm --sync -- <image>` over the Exec seam. Rejects empty or
-// leading-'-' image refs to block flag injection.
+// gRPC Images.Delete first with `k0s ctr --namespace k8s.io images rm --sync -- <image>` fallback.
+// Rejects empty or leading-'-' image refs to block flag injection.
 func (s *Ctr) RmImage(ctx context.Context, image string) error {
 	if image == "" || strings.HasPrefix(image, "-") {
 		return errors.New("wdeps: invalid image ref for ctr images rm")
+	}
+	if c := s.grpcClient(); c != nil {
+		err := c.RmImage(ctx, image)
+		if err == nil || !s.shouldFallback(err) {
+			return err
+		}
 	}
 	return s.Exec(ctx,
 		"k0s", "ctr", "--namespace", "k8s.io", "images", "rm", "--sync", "--", image)
 }
 
-// RmIngest removes one stale ingest ref — `k0s ctr -n k8s.io
-// content ingest rm -- <ref>` over the Exec seam (A3). Rejects empty,
-// leading-'-', or control-newline refs to block flag/arg injection.
+// RmIngest removes one stale ingest ref — gRPC Content.Abort first with
+// `k0s ctr -n k8s.io content ingest rm -- <ref>` fallback (A3).
+// Rejects empty, leading-'-', or control-newline refs to block flag/arg injection.
 func (s *Ctr) RmIngest(ctx context.Context, ref string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
 		return errors.New("wdeps: invalid ingest ref for ctr content ingest rm")
+	}
+	if c := s.grpcClient(); c != nil {
+		err := c.AbortIngest(ctx, ref)
+		if err == nil || !s.shouldFallback(err) {
+			return err
+		}
 	}
 	return s.Exec(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "content", "ingest", "rm", "--", ref)
@@ -72,10 +126,22 @@ type CtrLease struct {
 	HasGCExp bool
 }
 
-// Leases lists the containerd leases — `k0s ctr -n k8s.io leases ls`
-// over the ExecOut seam, ParseCtrLeases'd. The orphan-lease reaper's
-// derived read: stubbing the one exec covers the parser for real.
+// Leases lists the containerd leases — gRPC Leases.List first with
+// `k0s ctr -n k8s.io leases ls` + ParseCtrLeases fallback.
 func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
+	if c := s.grpcClient(); c != nil {
+		raw, err := c.Leases(ctx)
+		if err == nil {
+			out := make([]CtrLease, len(raw))
+			for i, l := range raw {
+				out[i] = CtrLease{ID: l.ID, Created: l.Created, HasGCExp: l.HasGCExp}
+			}
+			return out, nil
+		}
+		if !s.shouldFallback(err) {
+			return nil, err
+		}
+	}
 	out, err := s.ExecOut(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "leases", "ls")
 	if err != nil {
@@ -84,9 +150,15 @@ func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 	return ParseCtrLeases(out), nil
 }
 
-// RmLease removes one lease — `k0s ctr -n k8s.io leases rm -- <id>`
-// over the Exec seam (no output needed).
+// RmLease removes one lease — gRPC Leases.Delete first with
+// `k0s ctr -n k8s.io leases rm -- <id>` fallback.
 func (s *Ctr) RmLease(ctx context.Context, id string) error {
+	if c := s.grpcClient(); c != nil {
+		err := c.RmLease(ctx, id)
+		if err == nil || !s.shouldFallback(err) {
+			return err
+		}
+	}
 	return s.Exec(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", id)
 }
@@ -98,9 +170,22 @@ type CtrSnapshot struct {
 	Kind   string
 }
 
-// Snapshots lists containerd snapshots — `k0s ctr -n k8s.io snapshots ls`
-// over the ExecOut seam, ParseCtrSnapshots'd.
+// Snapshots lists containerd snapshots — gRPC Snapshots.List first with
+// `k0s ctr -n k8s.io snapshots ls` + ParseCtrSnapshots fallback.
 func (s *Ctr) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
+	if c := s.grpcClient(); c != nil {
+		raw, err := c.Snapshots(ctx)
+		if err == nil {
+			out := make([]CtrSnapshot, len(raw))
+			for i, sn := range raw {
+				out[i] = CtrSnapshot{Key: sn.Key, Parent: sn.Parent, Kind: sn.Kind}
+			}
+			return out, nil
+		}
+		if !s.shouldFallback(err) {
+			return nil, err
+		}
+	}
 	out, err := s.ExecOut(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "snapshots", "ls")
 	if err != nil {
@@ -195,8 +280,22 @@ type CtrImage struct {
 	Digest string
 }
 
-// Images lists images in the k8s.io containerd namespace via `k0s ctr -n k8s.io images ls`.
+// Images lists images in the k8s.io containerd namespace — gRPC Images.List
+// first with `k0s ctr -n k8s.io images ls` + ParseCtrImages fallback.
 func (s *Ctr) Images(ctx context.Context) ([]CtrImage, error) {
+	if c := s.grpcClient(); c != nil {
+		raw, err := c.Images(ctx)
+		if err == nil {
+			out := make([]CtrImage, len(raw))
+			for i, im := range raw {
+				out[i] = CtrImage{Ref: im.Name, Type: im.MediaType, Digest: im.Digest}
+			}
+			return out, nil
+		}
+		if !s.shouldFallback(err) {
+			return nil, err
+		}
+	}
 	out, err := s.ExecOut(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "images", "ls")
 	if err != nil {
@@ -226,8 +325,19 @@ func ParseCtrImages(out string) []CtrImage {
 	return imgs
 }
 
-// ContentAges queries `k0s ctr -n k8s.io content ls` and parses AGE per digest.
+// ContentAges queries content age per digest — gRPC Content.List first with
+// `k0s ctr -n k8s.io content ls` + ParseCtrContentAges fallback.
 func (s *Ctr) ContentAges(ctx context.Context) (map[string]time.Duration, error) {
+	if c := s.grpcClient(); c != nil {
+		now := time.Now()
+		if s.clock != nil {
+			now = s.clock()
+		}
+		ages, err := c.ContentAges(ctx, now)
+		if err == nil || !s.shouldFallback(err) {
+			return ages, err
+		}
+	}
 	out, err := s.ExecOut(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "content", "ls")
 	if err != nil {
@@ -313,6 +423,12 @@ func parseHumanAge(s string) (time.Duration, bool) {
 }
 
 func (s *Ctr) applyDefaults(c *Config) {
+	if s.fallbackWarnOnce == nil {
+		s.fallbackWarnOnce = &sync.Once{}
+	}
+	if c.Clock != nil {
+		s.clock = c.Clock.Now
+	}
 	if s.Exec == nil {
 		sd := c.Systemd
 		s.Exec = func(ctx context.Context, argv ...string) error {
@@ -322,6 +438,7 @@ func (s *Ctr) applyDefaults(c *Config) {
 			_, err := sd.Exec(ctx, argv[0], argv[1:]...)
 			return err
 		}
+		s.defaultExecPC = reflect.ValueOf(s.Exec).Pointer()
 	}
 	if s.ExecOut == nil {
 		sd := c.Systemd
@@ -331,6 +448,11 @@ func (s *Ctr) applyDefaults(c *Config) {
 			}
 			return sd.Exec(ctx, argv[0], argv[1:]...)
 		}
+		s.defaultOutPC = reflect.ValueOf(s.ExecOut).Pointer()
+	}
+	if s.Client == nil && c.CtrSocket != "" {
+		s.Client = ctrclient.New(c.CtrSocket)
+		s.clientFromDefault = true
 	}
 }
 

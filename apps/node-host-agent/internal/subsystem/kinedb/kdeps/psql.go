@@ -139,19 +139,23 @@ func (d *Deps) PsqlMaintEnv(pass, appName string) []string {
 	return append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.maintPGOptions())
 }
 
-// PsqlQuery runs one statement with -tAc (unaligned, tuples only) and
-// forwards PGOPTIONS statement_timeout so a timed-out exec does not
-// leave an unbounded backend query running server-side.
+// PsqlQuery runs one statement with -tAc (unaligned, tuples only),
+// using the direct pgx/v5 wire pool over WireAddr when available and
+// falling back to `runtime exec psql` otherwise.
 func (d *Deps) PsqlQuery(ctx context.Context, pg, user, pass, appName, sql string) (string, error) {
+	if out, used, err := d.wireQuery(ctx, user, pass, appName, sql); used {
+		return out, err
+	}
 	return d.ExecEnv(ctx, d.PsqlQueryEnv(pass, appName), d.PsqlMaintArgs(pg, user, false, "-tAc", sql), "")
 }
 
-// PsqlScript runs a multi-statement script in ONE psql session via
-// stdin — required for the session-scoped advisory lock to cover the
-// chunk loop + vacuum. Every caller is maintenance-class work
-// (compact guard, heavy reindex/freeze, lock probes, dead-tuple
-// vacuum), so the session carries the PGOPTIONS timeouts.
+// PsqlScript runs a multi-statement script in ONE psql session —
+// via the direct pgx/v5 wire pool over WireAddr when available and
+// falling back to `runtime exec psql` via stdin otherwise.
 func (d *Deps) PsqlScript(ctx context.Context, pg, user, pass, appName, script string) (string, error) {
+	if out, used, err := d.wireScript(ctx, user, pass, appName, script); used {
+		return out, err
+	}
 	return d.ExecLongEnv(ctx, d.PsqlMaintEnv(pass, appName), d.PsqlMaintArgs(pg, user, true,
 		"-v", "ON_ERROR_STOP=1", "-f", "-"), script)
 }
@@ -258,6 +262,11 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 	beforePoll func(done <-chan struct{})) (release func(), held bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
+	}
+	if beforePoll == nil {
+		if rel, ok, used, werr := d.wireHoldAdvisoryLock(ctx, user, pass, appName); used {
+			return rel, ok, werr
+		}
 	}
 
 	holdApp := fmt.Sprintf("%s-hold-%d-%d", appName, os.Getpid(),

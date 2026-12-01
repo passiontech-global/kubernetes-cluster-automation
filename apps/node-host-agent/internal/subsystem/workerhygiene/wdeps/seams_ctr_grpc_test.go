@@ -1,0 +1,188 @@
+// seams_ctr_grpc_test.go — tests wdeps.Ctr gRPC-first wiring against an
+// in-process unix-socket containerd mock, verifying zero-fork RPC
+// paths, CLI fallback on missing/unimplemented sockets, and non-fallback
+// on method-level errors.
+package wdeps_test
+
+import (
+	"context"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	contentv1 "github.com/containerd/containerd/api/services/content/v1"
+	imagesv1 "github.com/containerd/containerd/api/services/images/v1"
+	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
+	snapshotsv1 "github.com/containerd/containerd/api/services/snapshots/v1"
+	"github.com/containerd/containerd/api/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
+)
+
+type stubCtrImages struct {
+	imagesv1.UnimplementedImagesServer
+	deleteErr error
+	deleted   string
+}
+
+func (s *stubCtrImages) List(context.Context, *imagesv1.ListImagesRequest) (*imagesv1.ListImagesResponse, error) {
+	return &imagesv1.ListImagesResponse{
+		Images: []*imagesv1.Image{{
+			Name:   "registry.local/app:v1",
+			Target: &types.Descriptor{MediaType: "application/vnd.oci.image.manifest.v1+json", Digest: "sha256:aaa"},
+		}},
+	}, nil
+}
+
+func (s *stubCtrImages) Delete(_ context.Context, req *imagesv1.DeleteImageRequest) (*emptypb.Empty, error) {
+	if s.deleteErr != nil {
+		return nil, s.deleteErr
+	}
+	s.deleted = req.GetName()
+	return &emptypb.Empty{}, nil
+}
+
+type stubCtrContent struct {
+	contentv1.UnimplementedContentServer
+	now     time.Time
+	aborted string
+}
+
+func (s *stubCtrContent) Abort(_ context.Context, req *contentv1.AbortRequest) (*emptypb.Empty, error) {
+	s.aborted = req.GetRef()
+	return &emptypb.Empty{}, nil
+}
+
+func (s *stubCtrContent) List(_ *contentv1.ListContentRequest, srv contentv1.Content_ListServer) error {
+	return srv.Send(&contentv1.ListContentResponse{
+		Info: []*contentv1.Info{{
+			Digest:    "sha256:blob9",
+			CreatedAt: timestamppb.New(s.now.Add(-3 * time.Hour)),
+		}},
+	})
+}
+
+type stubCtrLeases struct {
+	leasesv1.UnimplementedLeasesServer
+	now     time.Time
+	deleted string
+}
+
+func (s *stubCtrLeases) List(context.Context, *leasesv1.ListRequest) (*leasesv1.ListResponse, error) {
+	return &leasesv1.ListResponse{
+		Leases: []*leasesv1.Lease{{ID: "l1", CreatedAt: timestamppb.New(s.now.Add(-time.Hour))}},
+	}, nil
+}
+
+func (s *stubCtrLeases) Delete(_ context.Context, req *leasesv1.DeleteRequest) (*emptypb.Empty, error) {
+	s.deleted = req.GetID()
+	return &emptypb.Empty{}, nil
+}
+
+type stubCtrSnapshots struct {
+	snapshotsv1.UnimplementedSnapshotsServer
+}
+
+func (s *stubCtrSnapshots) List(_ *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
+	return srv.Send(&snapshotsv1.ListSnapshotsResponse{
+		Info: []*snapshotsv1.Info{{Name: "snap1", Kind: snapshotsv1.Kind_ACTIVE}},
+	})
+}
+
+func TestCtrGRPCFirstAndCLIFallback(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("grpc_unix_socket_avoids_cli_exec", func(t *testing.T) {
+		sock := filepath.Join(t.TempDir(), "containerd.sock")
+		var lc net.ListenConfig
+		lis, err := lc.Listen(ctx, "unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = lis.Close() }()
+
+		imgs := &stubCtrImages{}
+		cont := &stubCtrContent{now: now}
+		leases := &stubCtrLeases{now: now}
+		snaps := &stubCtrSnapshots{}
+		gs := grpc.NewServer()
+		imagesv1.RegisterImagesServer(gs, imgs)
+		contentv1.RegisterContentServer(gs, cont)
+		leasesv1.RegisterLeasesServer(gs, leases)
+		snapshotsv1.RegisterSnapshotsServer(gs, snaps)
+		go func() { _ = gs.Serve(lis) }()
+		defer gs.Stop()
+
+		f := testutil.NewFakeExec()
+		cfg := wdeps.Config{
+			CtrSocket: sock,
+			Clock:     timex.NewCell(func() time.Time { return now }),
+			Systemd:   systemd.New(systemd.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run}),
+		}
+		cfg.ApplyDefaults()
+		defer func() {
+			if cfg.Seams.Ctr.Client != nil {
+				_ = cfg.Seams.Ctr.Client.Close()
+			}
+		}()
+
+		if gotImgs, err := cfg.Seams.Ctr.Images(ctx); err != nil || len(gotImgs) != 1 || gotImgs[0].Ref != "registry.local/app:v1" {
+			t.Fatalf("Images = (%+v, %v)", gotImgs, err)
+		}
+		if err := cfg.Seams.Ctr.RmImage(ctx, "registry.local/app:v1"); err != nil || imgs.deleted != "registry.local/app:v1" {
+			t.Fatalf("RmImage err=%v deleted=%q", err, imgs.deleted)
+		}
+		if err := cfg.Seams.Ctr.RmIngest(ctx, "ing-1"); err != nil || cont.aborted != "ing-1" {
+			t.Fatalf("RmIngest err=%v aborted=%q", err, cont.aborted)
+		}
+		if ages, err := cfg.Seams.Ctr.ContentAges(ctx); err != nil || ages["sha256:blob9"] != 3*time.Hour {
+			t.Fatalf("ContentAges = (%+v, %v)", ages, err)
+		}
+		if gotLeases, err := cfg.Seams.Ctr.Leases(ctx); err != nil || len(gotLeases) != 1 || gotLeases[0].ID != "l1" {
+			t.Fatalf("Leases = (%+v, %v)", gotLeases, err)
+		}
+		if err := cfg.Seams.Ctr.RmLease(ctx, "l1"); err != nil || leases.deleted != "l1" {
+			t.Fatalf("RmLease err=%v deleted=%q", err, leases.deleted)
+		}
+		if gotSnaps, err := cfg.Seams.Ctr.Snapshots(ctx); err != nil || len(gotSnaps) != 1 || gotSnaps[0].Kind != "Active" {
+			t.Fatalf("Snapshots = (%+v, %v)", gotSnaps, err)
+		}
+		if f.Joined() != "" {
+			t.Fatalf("CLI exec unexpectedly called on healthy gRPC socket: %s", f.Joined())
+		}
+
+		// Method-level error (NotFound) must NOT fall back to CLI.
+		imgs.deleteErr = status.Error(codes.NotFound, "not found")
+		if err := cfg.Seams.Ctr.RmImage(ctx, "missing:v1"); err == nil || f.Joined() != "" {
+			t.Fatalf("method error fell back or succeeded: err=%v exec=%q", err, f.Joined())
+		}
+	})
+
+	t.Run("missing_socket_falls_back_to_cli", func(t *testing.T) {
+		f := testutil.NewFakeExec()
+		f.On("leases ls", "ID CREATED LABELS\nl-cli 2026-12-01 00:00:00 +0000 UTC -\n")
+		cfg := wdeps.Config{
+			CtrSocket: filepath.Join(t.TempDir(), "absent.sock"),
+			Systemd:   systemd.New(systemd.Config{HostRoot: "/", RunCmd: f.Run, RunCmdCombined: f.Run}),
+		}
+		cfg.ApplyDefaults()
+		leases, err := cfg.Seams.Ctr.Leases(ctx)
+		if err != nil || len(leases) != 1 || leases[0].ID != "l-cli" {
+			t.Fatalf("Leases CLI fallback = (%+v, %v)", leases, err)
+		}
+		if !strings.Contains(f.Joined(), "k0s ctr -n k8s.io leases ls") {
+			t.Fatalf("CLI argv missing: %s", f.Joined())
+		}
+	})
+}

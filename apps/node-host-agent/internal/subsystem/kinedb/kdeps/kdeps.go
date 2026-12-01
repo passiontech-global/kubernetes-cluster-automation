@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
@@ -73,6 +75,10 @@ type Deps struct {
 	// "containers down" until expiry).
 	nameMu    sync.Mutex
 	nameCache map[string]nameMemo
+
+	pgMu         sync.Mutex
+	pgPools      map[pgPoolKey]*pgxpool.Pool
+	wireWarnOnce *sync.Once
 }
 
 // nameMemoTTL bounds how long a resolved container name is reused —
@@ -110,10 +116,15 @@ func NewDeps(cfg Config) (*Deps, error) {
 	if err := cfg.ApplyDefaults(); err != nil {
 		return nil, err
 	}
-	d := &Deps{Cfg: cfg, M: NewMetrics()}
+	d := &Deps{Cfg: cfg, M: NewMetrics(), wireWarnOnce: &sync.Once{}}
 	// GuardStateDir is the subsystem-private compact-guard dir, not
 	// the shared WatchdogStateDir, and there is no log file —
 	// the explicit-argument StoreAt form covers it.
 	d.State = subframe.StoreAt(cfg.GuardStateDir, "", cfg.Clock, logger)
 	return d, nil
+}
+
+// Close closes any active pgwire connection pools.
+func (d *Deps) Close() {
+	d.closePGPools()
 }

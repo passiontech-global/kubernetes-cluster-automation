@@ -1,0 +1,271 @@
+// ctrclient_test.go — unix-socket gRPC server tests verifying
+// containerd-namespace metadata, Images/Content/Leases/Snapshots RPCs,
+// and ErrUnavailable classification on missing sockets / Unimplemented.
+package ctrclient
+
+import (
+	"context"
+	"errors"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	contentv1 "github.com/containerd/containerd/api/services/content/v1"
+	imagesv1 "github.com/containerd/containerd/api/services/images/v1"
+	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
+	snapshotsv1 "github.com/containerd/containerd/api/services/snapshots/v1"
+	"github.com/containerd/containerd/api/types"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type fakeCtrServer struct {
+	imagesv1.UnimplementedImagesServer
+	contentv1.UnimplementedContentServer
+	leasesv1.UnimplementedLeasesServer
+	snapshotsv1.UnimplementedSnapshotsServer
+
+	mu         sync.Mutex
+	namespaces []string
+	delImage   string
+	delContent string
+	abortedRef string
+	delLease   string
+	rmSnap     string
+	now        time.Time
+}
+
+func (f *fakeCtrServer) recordNS(ctx context.Context) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get("containerd-namespace")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(vals) > 0 {
+		f.namespaces = append(f.namespaces, vals[0])
+	} else {
+		f.namespaces = append(f.namespaces, "")
+	}
+}
+
+func (f *fakeCtrServer) List(_ context.Context, _ *imagesv1.ListImagesRequest) (*imagesv1.ListImagesResponse, error) {
+	return nil, status.Error(codes.Internal, "ambiguous method")
+}
+
+type fakeImages struct {
+	imagesv1.UnimplementedImagesServer
+	s *fakeCtrServer
+}
+
+func (fi fakeImages) List(ctx context.Context, _ *imagesv1.ListImagesRequest) (*imagesv1.ListImagesResponse, error) {
+	fi.s.recordNS(ctx)
+	return &imagesv1.ListImagesResponse{
+		Images: []*imagesv1.Image{{
+			Name: "docker.io/library/pause:3.9",
+			Target: &types.Descriptor{
+				MediaType: "application/vnd.oci.image.index.v1+json",
+				Digest:    "sha256:1111",
+			},
+		}},
+	}, nil
+}
+
+func (fi fakeImages) Delete(ctx context.Context, req *imagesv1.DeleteImageRequest) (*emptypb.Empty, error) {
+	fi.s.recordNS(ctx)
+	if !req.GetSync() {
+		return nil, status.Error(codes.InvalidArgument, "expected sync=true")
+	}
+	fi.s.mu.Lock()
+	fi.s.delImage = req.GetName()
+	fi.s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+type fakeContent struct {
+	contentv1.UnimplementedContentServer
+	s *fakeCtrServer
+}
+
+func (fc fakeContent) Delete(ctx context.Context, req *contentv1.DeleteContentRequest) (*emptypb.Empty, error) {
+	fc.s.recordNS(ctx)
+	fc.s.mu.Lock()
+	fc.s.delContent = req.GetDigest()
+	fc.s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+func (fc fakeContent) Abort(ctx context.Context, req *contentv1.AbortRequest) (*emptypb.Empty, error) {
+	fc.s.recordNS(ctx)
+	fc.s.mu.Lock()
+	fc.s.abortedRef = req.GetRef()
+	fc.s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+func (fc fakeContent) List(_ *contentv1.ListContentRequest, srv contentv1.Content_ListServer) error {
+	fc.s.recordNS(srv.Context())
+	return srv.Send(&contentv1.ListContentResponse{
+		Info: []*contentv1.Info{{
+			Digest:    "sha256:blob1",
+			CreatedAt: timestamppb.New(fc.s.now.Add(-48 * time.Hour)),
+		}},
+	})
+}
+
+type fakeLeases struct {
+	leasesv1.UnimplementedLeasesServer
+	s *fakeCtrServer
+}
+
+func (fl fakeLeases) List(ctx context.Context, _ *leasesv1.ListRequest) (*leasesv1.ListResponse, error) {
+	fl.s.recordNS(ctx)
+	return &leasesv1.ListResponse{
+		Leases: []*leasesv1.Lease{
+			{
+				ID:        "lease-perm",
+				CreatedAt: timestamppb.New(fl.s.now.Add(-2 * time.Hour)),
+			},
+			{
+				ID:        "lease-tmp",
+				CreatedAt: timestamppb.New(fl.s.now.Add(-time.Minute)),
+				Labels:    map[string]string{"containerd.io/gc.expire": "2026-12-01T00:00:00Z"},
+			},
+		},
+	}, nil
+}
+
+func (fl fakeLeases) Delete(ctx context.Context, req *leasesv1.DeleteRequest) (*emptypb.Empty, error) {
+	fl.s.recordNS(ctx)
+	fl.s.mu.Lock()
+	fl.s.delLease = req.GetID()
+	fl.s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+type fakeSnapshots struct {
+	snapshotsv1.UnimplementedSnapshotsServer
+	s *fakeCtrServer
+}
+
+func (fs fakeSnapshots) List(req *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
+	fs.s.recordNS(srv.Context())
+	if req.GetSnapshotter() != DefaultSnapshotter {
+		return status.Errorf(codes.InvalidArgument, "snapshotter=%q", req.GetSnapshotter())
+	}
+	return srv.Send(&snapshotsv1.ListSnapshotsResponse{
+		Info: []*snapshotsv1.Info{
+			{Name: "sha256:base", Kind: snapshotsv1.Kind_COMMITTED},
+			{Name: "ctr-1", Parent: "sha256:base", Kind: snapshotsv1.Kind_ACTIVE},
+		},
+	})
+}
+
+func (fs fakeSnapshots) Remove(ctx context.Context, req *snapshotsv1.RemoveSnapshotRequest) (*emptypb.Empty, error) {
+	fs.s.recordNS(ctx)
+	fs.s.mu.Lock()
+	fs.s.rmSnap = req.GetSnapshotter() + ":" + req.GetKey()
+	fs.s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+func TestClientUnixSocketRPCs(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "containerd.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = lis.Close() }()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	srvState := &fakeCtrServer{now: now}
+	gs := grpc.NewServer()
+	imagesv1.RegisterImagesServer(gs, fakeImages{s: srvState})
+	contentv1.RegisterContentServer(gs, fakeContent{s: srvState})
+	leasesv1.RegisterLeasesServer(gs, fakeLeases{s: srvState})
+	snapshotsv1.RegisterSnapshotsServer(gs, fakeSnapshots{s: srvState})
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := New(sock)
+	defer func() { _ = c.Close() }()
+	ctx := context.Background()
+
+	imgs, err := c.Images(ctx)
+	if err != nil || len(imgs) != 1 || imgs[0].Digest != "sha256:1111" {
+		t.Fatalf("Images = (%+v, %v)", imgs, err)
+	}
+	if err := c.RmImage(ctx, "pause:3.9"); err != nil {
+		t.Fatalf("RmImage: %v", err)
+	}
+	if err := c.RmContent(ctx, "sha256:blob1"); err != nil {
+		t.Fatalf("RmContent: %v", err)
+	}
+	if err := c.AbortIngest(ctx, "ingest-ref-1"); err != nil {
+		t.Fatalf("AbortIngest: %v", err)
+	}
+	ages, err := c.ContentAges(ctx, now)
+	if err != nil || ages["sha256:blob1"] != 48*time.Hour {
+		t.Fatalf("ContentAges = (%+v, %v)", ages, err)
+	}
+	leases, err := c.Leases(ctx)
+	if err != nil || len(leases) != 2 || leases[0].HasGCExp || !leases[1].HasGCExp {
+		t.Fatalf("Leases = (%+v, %v)", leases, err)
+	}
+	if err := c.RmLease(ctx, "lease-perm"); err != nil {
+		t.Fatalf("RmLease: %v", err)
+	}
+	snaps, err := c.Snapshots(ctx)
+	if err != nil || len(snaps) != 2 || snaps[0].Kind != "Committed" || snaps[1].Kind != "Active" {
+		t.Fatalf("Snapshots = (%+v, %v)", snaps, err)
+	}
+	if err := c.RmSnapshot(ctx, "ctr-1"); err != nil {
+		t.Fatalf("RmSnapshot: %v", err)
+	}
+
+	srvState.mu.Lock()
+	defer srvState.mu.Unlock()
+	if srvState.delImage != "pause:3.9" || srvState.delContent != "sha256:blob1" ||
+		srvState.abortedRef != "ingest-ref-1" || srvState.delLease != "lease-perm" ||
+		srvState.rmSnap != "overlayfs:ctr-1" {
+		t.Fatalf("unexpected server state: %+v", srvState)
+	}
+	for i, ns := range srvState.namespaces {
+		if ns != DefaultNamespace {
+			t.Fatalf("rpc[%d] namespace = %q, want %q", i, ns, DefaultNamespace)
+		}
+	}
+}
+
+func TestClientUnavailableAndUnimplemented(t *testing.T) {
+	ctx := context.Background()
+
+	// Missing unix socket -> ErrUnavailable.
+	missing := New(filepath.Join(t.TempDir(), "missing.sock"))
+	if _, err := missing.Leases(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("missing socket err = %v, want ErrUnavailable", err)
+	}
+
+	// Empty gRPC server (no services registered) -> codes.Unimplemented -> ErrUnavailable.
+	sock := filepath.Join(t.TempDir(), "unimpl.sock")
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = lis.Close() }()
+	gs := grpc.NewServer()
+	go func() { _ = gs.Serve(lis) }()
+	defer gs.Stop()
+
+	c := New(sock)
+	defer func() { _ = c.Close() }()
+	if _, err := c.Images(ctx); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unimplemented Images err = %v, want ErrUnavailable", err)
+	}
+}
