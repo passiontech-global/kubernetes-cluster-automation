@@ -13,6 +13,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -107,6 +108,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		heal.RefundGrant(now)
 		return
 	}
+	w.census.InvalidatePods()
 	log.Info("ACTION: deleted wedged pod to unblock cordoned drain",
 		"pdb", pdb.Namespace+"/"+pdb.Name,
 		"pod", pod.Namespace+"/"+pod.Name)
@@ -124,17 +126,37 @@ func (w *pdbDeadlockWatchdog) failingPodOnCordonedNodeWithPods(ctx context.Conte
 		if err != nil {
 			return nil
 		}
-		var listErr error
-		pods, listErr = kube.ListAll(ctx, metav1.ListOptions{
-			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
-			Limit:         kube.DefaultListPageSize,
-			LabelSelector: sel.String(),
-		}, kube.Pods(w.cs, pdb.Namespace))
-		if listErr != nil {
-			metrics.IncError(w.queue)
-			logf.FromContext(ctx).Error(listErr, "PDB relief pod list failed",
-				"pdb", pdb.Namespace+"/"+pdb.Name)
-			return nil
+		if w.census != nil {
+			allPods, err := w.census.Pods(ctx, w.cs)
+			if err != nil {
+				metrics.IncError(w.queue)
+				logf.FromContext(ctx).Error(err, "PDB relief pod list failed",
+					"pdb", pdb.Namespace+"/"+pdb.Name)
+				return nil
+			}
+			for i := range allPods {
+				p := &allPods[i]
+				if p.Namespace != pdb.Namespace ||
+					p.Status.Phase == corev1.PodSucceeded ||
+					p.Status.Phase == corev1.PodFailed ||
+					!sel.Matches(labels.Set(p.Labels)) {
+					continue
+				}
+				pods = append(pods, *p)
+			}
+		} else {
+			var listErr error
+			pods, listErr = kube.ListAll(ctx, metav1.ListOptions{
+				FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+				Limit:         kube.DefaultListPageSize,
+				LabelSelector: sel.String(),
+			}, kube.Pods(w.cs, pdb.Namespace))
+			if listErr != nil {
+				metrics.IncError(w.queue)
+				logf.FromContext(ctx).Error(listErr, "PDB relief pod list failed",
+					"pdb", pdb.Namespace+"/"+pdb.Name)
+				return nil
+			}
 		}
 	}
 	for i := range pods {

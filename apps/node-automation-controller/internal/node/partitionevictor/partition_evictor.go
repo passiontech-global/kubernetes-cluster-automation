@@ -116,6 +116,9 @@ type partitionEvictor struct {
 	// census; the taint/untaint writes still confirm on the direct
 	// clientset. Nil (test fixtures) falls back to ListNodes.
 	nodeReader kube.CachedNodeReader
+	// census is the shared short-TTL cluster read cache (nil falls back
+	// to per-node filtered Pod LISTs).
+	census *kube.SharedCensus
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -143,6 +146,7 @@ func Setup(d shared.Deps) error {
 			cs:         d.CS,
 			dyn:        d.Dyn,
 			nodeReader: d.CachedClient(),
+			census:     d.Census,
 			queue:      d.Name,
 			now:        shared.SystemClock,
 			namespaces: cfg.namespaces,

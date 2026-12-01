@@ -80,7 +80,11 @@ type Deps struct {
 	Maintenance *maintenance.Verdict
 	// CRDSize is the informer-fed CRD serialized-size side table
 	// (nil in tests falls back to kube.CRDSizeIndex).
-	CRDSize   *kube.CRDSizeTable
+	CRDSize *kube.CRDSizeTable
+	// Census is the shared short-TTL singleflight read cache for Pods,
+	// Services, and EndpointSlices across periodic sweep modules. Nil in
+	// literally-constructed test Deps falls back to direct ListAll reads.
+	Census    *kube.SharedCensus
 	Log       logr.Logger
 	Disabled  bool
 	CheckRegs []CheckReg

@@ -157,45 +157,56 @@ func (g *Guard) readyEndpointCounts(ctx context.Context, snap *Snapshot) (Endpoi
 	// read as "0 ready endpoints for every webhook backend" and
 	// trip the circuit breaker into failurePolicy=Ignore on ALL
 	// admission webhooks.
-	listOpts := metav1.ListOptions{Limit: ListPageSize}
-	if filtered {
-		listOpts.LabelSelector = sel
-		listOpts.ResourceVersion = "0"
-	}
-	err := kube.ListEach(ctx, listOpts,
-		kube.EndpointSlices(g.CS, metav1.NamespaceAll),
-		func(items []discoveryv1.EndpointSlice) error {
-			for _, s := range items {
-				svc := s.Labels[discoveryv1.LabelServiceName]
-				if svc == "" {
-					continue // no owning Service — cannot map to a webhook backend
-				}
-				key := s.Namespace + "/" + svc
-				_, probeSvc := probeSet[key]
-				for _, ep := range s.Endpoints {
-					if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
-						ready.Raw[key]++
-						// A nil NodeName (off-cluster target, not yet
-						// bound) cannot be attributed to a bad node —
-						// benefit of the doubt, count it effective.
-						effective := ep.NodeName == nil || !snap.UnhealthyNodes[*ep.NodeName]
-						if effective {
-							ready.Effective[key]++
-						}
-						// circuit-breaker-bounce — collect probe candidates and backing
-						// pod refs ONLY for effective-ready endpoints on
-						// webhook backends: endpoints stranded on
-						// unhealthy nodes are already discounted, and
-						// probing them would just re-measure the
-						// partition.
-						if probeSvc && effective {
-							collectProbeCandidates(&ready, key, &s, &ep, probePrefs[key])
-						}
+	visitSlices := func(items []discoveryv1.EndpointSlice) error {
+		for _, s := range items {
+			svc := s.Labels[discoveryv1.LabelServiceName]
+			if svc == "" {
+				continue // no owning Service — cannot map to a webhook backend
+			}
+			key := s.Namespace + "/" + svc
+			_, probeSvc := probeSet[key]
+			for _, ep := range s.Endpoints {
+				if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+					ready.Raw[key]++
+					// A nil NodeName (off-cluster target, not yet
+					// bound) cannot be attributed to a bad node —
+					// benefit of the doubt, count it effective.
+					effective := ep.NodeName == nil || !snap.UnhealthyNodes[*ep.NodeName]
+					if effective {
+						ready.Effective[key]++
+					}
+					// circuit-breaker-bounce — collect probe candidates and backing
+					// pod refs ONLY for effective-ready endpoints on
+					// webhook backends: endpoints stranded on
+					// unhealthy nodes are already discounted, and
+					// probing them would just re-measure the
+					// partition.
+					if probeSvc && effective {
+						collectProbeCandidates(&ready, key, &s, &ep, probePrefs[key])
 					}
 				}
 			}
-			return nil
-		})
+		}
+		return nil
+	}
+
+	var err error
+	if g.Census != nil {
+		var items []discoveryv1.EndpointSlice
+		items, err = g.Census.EndpointSlices(ctx, g.CS)
+		if err == nil {
+			_ = visitSlices(items)
+		}
+	} else {
+		listOpts := metav1.ListOptions{Limit: ListPageSize}
+		if filtered {
+			listOpts.LabelSelector = sel
+			listOpts.ResourceVersion = "0"
+		}
+		err = kube.ListEach(ctx, listOpts,
+			kube.EndpointSlices(g.CS, metav1.NamespaceAll),
+			visitSlices)
+	}
 	if err != nil {
 		return EndpointCensus{}, fmt.Errorf("list endpointslices — circuit breaker skipped: %w", err)
 	}

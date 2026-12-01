@@ -69,6 +69,7 @@ type evictedPodJanitor struct {
 	cs         kubernetes.Interface
 	dyn        dynamic.Interface
 	nodeReader kube.CachedNodeReader
+	census     *kube.SharedCensus
 	verdict    *maintenance.Verdict
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
@@ -91,6 +92,7 @@ func Setup(d shared.Deps) error {
 			cs:         d.CS,
 			dyn:        d.Dyn,
 			nodeReader: d.CachedClient(),
+			census:     d.Census,
 			verdict:    d.Maintenance,
 			queue:      d.Name,
 			now:        shared.SystemClock,
@@ -117,42 +119,51 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		ageHours               int
 	}
 	var targets []target
-	err := kube.ListEach(ctx, metav1.ListOptions{
-		FieldSelector:   "status.phase=" + string(corev1.PodFailed),
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	}, kube.Pods(j.cs, metav1.NamespaceAll),
-		func(page []corev1.Pod) error {
-			for i := range page {
-				pod := &page[i]
-				if pod.Status.Phase != corev1.PodFailed {
-					continue
-				}
-				if _, ok := evictedPodReasons[pod.Status.Reason]; !ok {
-					continue
-				}
-				if pod.DeletionTimestamp != nil {
-					continue // already terminating — the API owns it now
-				}
-				// The eviction happened when the containers died, not when
-				// the pod object was created — a pod can live for weeks
-				// before eviction, and CreationTimestamp-based aging would
-				// reap a minutes-old eviction the operator has not seen.
-				age := j.now.Now().Sub(evictionTime(pod))
-				if age <= evictedPodMaxAge {
-					continue // fresh eviction — keep it inspectable
-				}
-				targets = append(targets, target{
-					ns:       pod.Namespace,
-					name:     pod.Name,
-					node:     pod.Spec.NodeName,
-					reason:   pod.Status.Reason,
-					uid:      pod.UID,
-					ageHours: int(age.Hours()),
-				})
+	collectFailed := func(page []corev1.Pod) error {
+		for i := range page {
+			pod := &page[i]
+			if pod.Status.Phase != corev1.PodFailed {
+				continue
 			}
-			return nil
-		})
+			if _, ok := evictedPodReasons[pod.Status.Reason]; !ok {
+				continue
+			}
+			if pod.DeletionTimestamp != nil {
+				continue // already terminating — the API owns it now
+			}
+			// The eviction happened when the containers died, not when
+			// the pod object was created — a pod can live for weeks
+			// before eviction, and CreationTimestamp-based aging would
+			// reap a minutes-old eviction the operator has not seen.
+			age := j.now.Now().Sub(evictionTime(pod))
+			if age <= evictedPodMaxAge {
+				continue // fresh eviction — keep it inspectable
+			}
+			targets = append(targets, target{
+				ns:       pod.Namespace,
+				name:     pod.Name,
+				node:     pod.Spec.NodeName,
+				reason:   pod.Status.Reason,
+				uid:      pod.UID,
+				ageHours: int(age.Hours()),
+			})
+		}
+		return nil
+	}
+	var err error
+	if j.census != nil {
+		var pods []corev1.Pod
+		pods, err = j.census.Pods(ctx, j.cs)
+		if err == nil {
+			_ = collectFailed(pods)
+		}
+	} else {
+		err = kube.ListEach(ctx, metav1.ListOptions{
+			FieldSelector:   "status.phase=" + string(corev1.PodFailed),
+			Limit:           kube.DefaultListPageSize,
+			ResourceVersion: "0",
+		}, kube.Pods(j.cs, metav1.NamespaceAll), collectFailed)
+	}
 	if err != nil {
 		return fmt.Errorf("list failed pods: %w", err) // periodic wrapper IncErrors j.queue
 	}
@@ -175,6 +186,9 @@ func (j *evictedPodJanitor) run(ctx context.Context) error {
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),
 	})
+	if deleted > 0 {
+		j.census.InvalidatePods()
+	}
 	if capped {
 		log.Info("SKIP rest: cap reached", "cap", evictedPodCap)
 	}
@@ -213,36 +227,44 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 	}
 	var targets []target
 	keep := map[string]bool{}
-	err = kube.ListEach(ctx, metav1.ListOptions{
-		FieldSelector:   "status.phase!=Running,status.phase!=Succeeded,status.phase!=Pending",
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	}, kube.Pods(j.cs, metav1.NamespaceAll),
-		func(page []corev1.Pod) error {
-			for i := range page {
-				pod := &page[i]
-				if !isStrandedUnknownPod(pod) || !readyNodes[pod.Spec.NodeName] {
-					continue
-				}
-				sig := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
-				keep[sig] = true
-				first, _ := j.unknownSeen.Observe(sig, now)
-				age := now.Sub(first)
-				if age < unknownPodMinAge {
-					continue
-				}
-				targets = append(targets, target{
-					ns:         pod.Namespace,
-					name:       pod.Name,
-					node:       pod.Spec.NodeName,
-					phase:      string(pod.Status.Phase),
-					reason:     pod.Status.Reason,
-					uid:        pod.UID,
-					ageMinutes: int(age.Minutes()),
-				})
+	collectUnknown := func(page []corev1.Pod) error {
+		for i := range page {
+			pod := &page[i]
+			if !isStrandedUnknownPod(pod) || !readyNodes[pod.Spec.NodeName] {
+				continue
 			}
-			return nil
-		})
+			sig := pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
+			keep[sig] = true
+			first, _ := j.unknownSeen.Observe(sig, now)
+			age := now.Sub(first)
+			if age < unknownPodMinAge {
+				continue
+			}
+			targets = append(targets, target{
+				ns:         pod.Namespace,
+				name:       pod.Name,
+				node:       pod.Spec.NodeName,
+				phase:      string(pod.Status.Phase),
+				reason:     pod.Status.Reason,
+				uid:        pod.UID,
+				ageMinutes: int(age.Minutes()),
+			})
+		}
+		return nil
+	}
+	if j.census != nil {
+		var pods []corev1.Pod
+		pods, err = j.census.Pods(ctx, j.cs)
+		if err == nil {
+			_ = collectUnknown(pods)
+		}
+	} else {
+		err = kube.ListEach(ctx, metav1.ListOptions{
+			FieldSelector:   "status.phase!=Running,status.phase!=Succeeded,status.phase!=Pending",
+			Limit:           kube.DefaultListPageSize,
+			ResourceVersion: "0",
+		}, kube.Pods(j.cs, metav1.NamespaceAll), collectUnknown)
+	}
 	if err != nil {
 		return fmt.Errorf("list unknown pods: %w", err)
 	}
@@ -278,6 +300,9 @@ func (j *evictedPodJanitor) reapUnknownPodsOnReadyNodes(ctx context.Context, log
 		OnError: reap.DeleteErrorHandler("pod", func(t target) string { return t.ns + "/" + t.name },
 			func() { metrics.IncError(j.queue) }),
 	})
+	if deleted > 0 {
+		j.census.InvalidatePods()
+	}
 	if capped {
 		log.Info("SKIP rest unknown-pods: cap reached", "cap", unknownPodCap)
 	}

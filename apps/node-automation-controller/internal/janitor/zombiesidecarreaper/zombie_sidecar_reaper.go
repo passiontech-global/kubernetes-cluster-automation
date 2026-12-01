@@ -88,7 +88,8 @@ const (
 )
 
 type zombieSidecarReaper struct {
-	cs kubernetes.Interface
+	cs     kubernetes.Interface
+	census *kube.SharedCensus
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -122,7 +123,7 @@ type zombieSidecarReaper struct {
 // contract as volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
 	return shared.SetupNoConfig(d, func() error {
-		r := &zombieSidecarReaper{cs: d.CS, dyn: d.Dyn, queue: d.Name,
+		r := &zombieSidecarReaper{cs: d.CS, census: d.Census, dyn: d.Dyn, queue: d.Name,
 			now: shared.SystemClock, shutdownFn: zombieSidecarShutdown,
 			poked: map[string]bool{}}
 		return shared.AddPeriodic(d.Mgr, r.queue, zombieSidecarReaperInterval, r.run)
@@ -171,62 +172,59 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 	// is two sequential 2s-timeout hops). The poked branch makes no
 	// network call and never counts.
 	shutdownAttempts, shutdownSkipped := 0, 0
-	err := kube.ListEach(ctx, metav1.ListOptions{
-		FieldSelector: "status.phase=Running",
-		LabelSelector: batchv1JobNameLabel,
-		Limit:         kube.DefaultListPageSize,
-	}, kube.Pods(r.cs, metav1.NamespaceAll),
-		func(page []corev1.Pod) error {
-			for i := range page {
-				// Copy the pod out of the page buffer — targets
-				// outlive this callback, and a &page[i] pointer
-				// pins the whole ~500-element backing array for
-				// the rest of the sweep.
-				cp := page[i]
-				p := &cp
-				sidecar := r.zombiePod(p, now)
-				if sidecar == "" {
-					continue
-				}
-				key := zombieKey(p)
-				seen[key] = true
-				if r.poked[key] {
-					// Already sent the admin quit call last cycle and the
-					// pod STILL qualifies — the sidecar ignored the
-					// graceful path, so the pod itself goes away (subject
-					// to the Job-completion gate in Confirm).
-					targets = append(targets, zombieTarget{pod: p, key: key,
-						reason: "still stuck after sidecar shutdown"})
-					continue
-				}
-				if shutdownAttempts >= zombieShutdownCapPerCycle {
-					// Past the cap: no dial, no poked stamp — the pod keeps
-					// its graceful cycle for the next sweep, unmodified.
-					shutdownSkipped++
-					continue
-				}
-				shutdownAttempts++
-				// Graceful path: direct pod-IP admin call, then the apiserver
-				// pods/<name>:<port>/proxy fallback when the direct dial is
-				// unreachable (netpol) or the pod has no IP (sidecar-shutdown-fallback). A pod
-				// with no podIP skips straight to the proxy attempt.
-				err := r.shutdownPod(ctx, p, sidecar)
-				if err != nil {
-					// Both shutdown paths failed — graceful is impossible,
-					// so the pod goes to the delete step; the
-					// jobAllowsReap gate inside Confirm decides whether
-					// the Job may spare it (BUG-C1 / backoffLimit).
-					targets = append(targets, zombieTarget{pod: p, key: key,
-						reason: fmt.Sprintf("sidecar shutdown failed: %v", err)})
-					continue
-				}
-				r.poked[key] = true
-				log.Info("SHUTDOWN: asked zombie sidecar to exit",
-					"pod", p.Namespace+"/"+p.Name, "podIP", p.Status.PodIP,
-					"sidecar", sidecar)
+	visitPods := func(page []corev1.Pod) error {
+		for i := range page {
+			if page[i].Labels[batchv1JobNameLabel] == "" {
+				continue
 			}
-			return nil
-		})
+			// Copy the pod out of the page/census buffer — targets
+			// outlive this callback, and a &page[i] pointer pins the
+			// backing array for the rest of the sweep.
+			cp := page[i]
+			p := &cp
+			sidecar := r.zombiePod(p, now)
+			if sidecar == "" {
+				continue
+			}
+			key := zombieKey(p)
+			seen[key] = true
+			if r.poked[key] {
+				targets = append(targets, zombieTarget{pod: p, key: key,
+					reason: "still stuck after sidecar shutdown"})
+				continue
+			}
+			if shutdownAttempts >= zombieShutdownCapPerCycle {
+				shutdownSkipped++
+				continue
+			}
+			shutdownAttempts++
+			err := r.shutdownPod(ctx, p, sidecar)
+			if err != nil {
+				targets = append(targets, zombieTarget{pod: p, key: key,
+					reason: fmt.Sprintf("sidecar shutdown failed: %v", err)})
+				continue
+			}
+			r.poked[key] = true
+			log.Info("SHUTDOWN: asked zombie sidecar to exit",
+				"pod", p.Namespace+"/"+p.Name, "podIP", p.Status.PodIP,
+				"sidecar", sidecar)
+		}
+		return nil
+	}
+	var err error
+	if r.census != nil {
+		var pods []corev1.Pod
+		pods, err = r.census.Pods(ctx, r.cs)
+		if err == nil {
+			_ = visitPods(pods)
+		}
+	} else {
+		err = kube.ListEach(ctx, metav1.ListOptions{
+			FieldSelector: "status.phase=Running",
+			LabelSelector: batchv1JobNameLabel,
+			Limit:         kube.DefaultListPageSize,
+		}, kube.Pods(r.cs, metav1.NamespaceAll), visitPods)
+	}
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
@@ -278,6 +276,9 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		if !seen[k] {
 			delete(r.poked, k)
 		}
+	}
+	if deleted > 0 {
+		r.census.InvalidatePods()
 	}
 	if shutdownSkipped > 0 {
 		log.Info("SKIP: shutdown attempt cap reached — zombies deferred to next cycle",

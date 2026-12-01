@@ -125,6 +125,7 @@ type ciliumIdentityAuditor struct {
 	cs         kubernetes.Interface
 	meta       metadata.Interface
 	nodeReader kube.CachedNodeReader
+	census     *kube.SharedCensus
 	dyn        dynamic.Interface
 	// gcEnabled arms the v2 delete path (CILIUM_IDENTITY_GC_ENABLED
 	// != "false"); false keeps the module detect-only (v1 behavior).
@@ -154,6 +155,7 @@ func Setup(d shared.Deps) error {
 			cs:         d.CS,
 			meta:       d.Meta,
 			nodeReader: d.CachedClient(),
+			census:     d.Census,
 			dyn:        d.Dyn,
 			gcEnabled:  gcEnabled,
 			now:        shared.SystemClock,
@@ -242,20 +244,37 @@ func (a *ciliumIdentityAuditor) run(ctx context.Context) error {
 	// direction anyway (it can only delay a delete, never cause
 	// one). Fake clientsets ignore the field selector — harmless:
 	// fixtures carry no terminal pods with the annotation.
-	podOpts := metav1.ListOptions{
-		FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
-		Limit:         kube.DefaultListPageSize,
-	}
-	pods, err := kube.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
-		corev1.SchemeGroupVersion.WithResource("pods"),
-		metav1.NamespaceAll, podOpts)
-	if err != nil {
-		return fmt.Errorf("list pods: %w", err) // wrapper IncErrors — a returned error must not count itself
-	}
-	for i := range pods {
-		if v := strings.TrimSpace(
-			pods[i].Annotations[ciliumIDAnnotation]); v != "" {
-			used[v] = struct{}{}
+	if a.census != nil {
+		pods, err := a.census.Pods(ctx, a.cs)
+		if err != nil {
+			return fmt.Errorf("list pods: %w", err)
+		}
+		for i := range pods {
+			p := &pods[i]
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if v := strings.TrimSpace(
+				p.Annotations[ciliumIDAnnotation]); v != "" {
+				used[v] = struct{}{}
+			}
+		}
+	} else {
+		podOpts := metav1.ListOptions{
+			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+			Limit:         kube.DefaultListPageSize,
+		}
+		pods, err := kube.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
+			corev1.SchemeGroupVersion.WithResource("pods"),
+			metav1.NamespaceAll, podOpts)
+		if err != nil {
+			return fmt.Errorf("list pods: %w", err) // wrapper IncErrors — a returned error must not count itself
+		}
+		for i := range pods {
+			if v := strings.TrimSpace(
+				pods[i].Annotations[ciliumIDAnnotation]); v != "" {
+				used[v] = struct{}{}
+			}
 		}
 	}
 

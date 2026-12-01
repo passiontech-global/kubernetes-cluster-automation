@@ -61,6 +61,9 @@ type Guard struct {
 	// informer-backed client. A nil reader (literally-built test
 	// fixtures) falls back to the direct clientset read.
 	NodeReader kube.CachedNodeReader
+	// Census is the shared short-TTL read cache across periodic modules
+	// (nil falls back to direct filtered/unfiltered ListAll/ListEach).
+	Census *kube.SharedCensus
 	// PromEndpoint and PromClient feed Prometheus-backed admission
 	// latency/5xx queries; empty PromEndpoint disables the queries.
 	// AutoDetectProm enables live per-sweep promq.AutoDetectTarget

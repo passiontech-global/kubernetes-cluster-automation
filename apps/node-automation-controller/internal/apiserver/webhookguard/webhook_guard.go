@@ -195,7 +195,7 @@ func Setup(d shared.Deps) error {
 			"obsBackendMode", cfg.obsBackendMode)
 		g := &webhookGuard{Guard: guardstate.Guard{
 			CS: d.CS, Dyn: d.Dyn, Queue: d.Name, Now: shared.SystemClock,
-			NodeReader: d.CachedClient(), Verdict: d.Maintenance,
+			NodeReader: d.CachedClient(), Verdict: d.Maintenance, Census: d.Census,
 			PromEndpoint:              cfg.promEndpoint,
 			PromClient:                promq.Client{Timeout: defaultPromQueryTimeout},
 			AutoDetectProm:            cfg.autoDetectProm,

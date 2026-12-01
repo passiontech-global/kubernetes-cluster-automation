@@ -128,56 +128,61 @@ func (a *Auditor) censusUnmeshed(ctx context.Context, snap *guardstate.Snapshot,
 	}
 	unmeshed := 0 // UnmeshedPods tuples re-asserted this sweep
 	var candidates []corev1.Pod
-	// Server-side phase filter (the informer cache is list/watch-
-	// locked to kube-system cilium pods, so this goes through CS like
-	// every other module); the in-code phase check stays because
-	// fake clientsets ignore field selectors. The list is PAGED —
-	// all Running pods cluster-wide is an unbounded read, and each
-	// page is processed then dropped instead of pinning the whole
-	// list for the sweep.
-	listOpts := metav1.ListOptions{
-		FieldSelector: "status.phase=Running",
-		Limit:         guardstate.ListPageSize,
-	}
-	err = kube.ListEach(ctx, listOpts,
-		kube.Pods(g.CS, metav1.NamespaceAll),
-		func(items []corev1.Pod) error {
-			for i := range items {
-				p := &items[i]
-				if p.Status.Phase != corev1.PodRunning {
-					continue // mirrors the FieldSelector for fake clients
-				}
-				// A pod on its way out is not an unmeshed incident: it is
-				// already being replaced, and emitting a tuple for it
-				// would hold a false alert until the Prune reconciles.
-				if p.DeletionTimestamp != nil {
-					continue
-				}
-				// A namespace missing from the census keeps the
-				// zero nsAudit — directive "" and nil labels — so a
-				// pod-level inject=enabled can still classify while
-				// the injector selectors judge the empty label set.
-				nsv := nss[p.Namespace]
-				if !podWantsMesh(p, nsv.directive, nsv.labels, injNS, injObj) {
-					continue
-				}
-				if podHasSidecar(p) {
-					continue
-				}
-				a.unmeshedEmitted.Set(metrics.UnmeshedPods, 1,
-					p.Namespace+"/"+p.Name, p.Namespace, p.Name)
-				unmeshed++
-				log.Info("UNMESHED: pod running without linkerd-proxy sidecar",
-					"pod", p.Namespace+"/"+p.Name)
-				if owner := metav1.GetControllerOf(p); owner != nil &&
-					owner.Kind != "Node" &&
-					p.DeletionTimestamp.IsZero() &&
-					now.Sub(p.CreationTimestamp.Time) >= unmeshedMinPodAge {
-					candidates = append(candidates, *p)
-				}
+	// Read from the process-wide SharedCensus when wired so concurrent
+	// periodic modules reuse one watch-cache Pod list per TTL; fall back
+	// to a phase-filtered ListEach when running without a SharedCensus.
+	visitPods := func(items []corev1.Pod) error {
+		for i := range items {
+			p := &items[i]
+			if p.Status.Phase != corev1.PodRunning {
+				continue // mirrors the FieldSelector for fake/shared-census lists
 			}
-			return nil
-		})
+			// A pod on its way out is not an unmeshed incident: it is
+			// already being replaced, and emitting a tuple for it
+			// would hold a false alert until the Prune reconciles.
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			// A namespace missing from the census keeps the
+			// zero nsAudit — directive "" and nil labels — so a
+			// pod-level inject=enabled can still classify while
+			// the injector selectors judge the empty label set.
+			nsv := nss[p.Namespace]
+			if !podWantsMesh(p, nsv.directive, nsv.labels, injNS, injObj) {
+				continue
+			}
+			if podHasSidecar(p) {
+				continue
+			}
+			a.unmeshedEmitted.Set(metrics.UnmeshedPods, 1,
+				p.Namespace+"/"+p.Name, p.Namespace, p.Name)
+			unmeshed++
+			log.Info("UNMESHED: pod running without linkerd-proxy sidecar",
+				"pod", p.Namespace+"/"+p.Name)
+			if owner := metav1.GetControllerOf(p); owner != nil &&
+				owner.Kind != "Node" &&
+				p.DeletionTimestamp.IsZero() &&
+				now.Sub(p.CreationTimestamp.Time) >= unmeshedMinPodAge {
+				candidates = append(candidates, *p)
+			}
+		}
+		return nil
+	}
+	if g.Census != nil {
+		var items []corev1.Pod
+		items, err = g.Census.Pods(ctx, g.CS)
+		if err == nil {
+			_ = visitPods(items)
+		}
+	} else {
+		listOpts := metav1.ListOptions{
+			FieldSelector: "status.phase=Running",
+			Limit:         guardstate.ListPageSize,
+		}
+		err = kube.ListEach(ctx, listOpts,
+			kube.Pods(g.CS, metav1.NamespaceAll),
+			visitPods)
+	}
 	if err != nil {
 		return 0, nil, fmt.Errorf("list pods — unmeshed audit skipped: %w", err)
 	}

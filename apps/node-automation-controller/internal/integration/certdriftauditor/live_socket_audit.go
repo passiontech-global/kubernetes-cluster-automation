@@ -152,39 +152,47 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	// needs.
 	podsByNSName := map[string]*corev1.Pod{}
 	podsByNS := map[string][]*corev1.Pod{}
-	err = kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
-		kube.Pods(a.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
-			for i := range page {
-				// &page[i] would pin the whole ~500-Pod page (with every
-				// container/env payload) for the rest of the sweep. Keep a
-				// lean copy of just the Pod we retain and drop ManagedFields
-				// — the bulky field this audit never reads — so each page is
-				// collectable as soon as the callback returns.
-				cp := page[i]
-				cp.ManagedFields = nil
-				p := &cp
-				if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning ||
-					!kube.PodReadyCond(p) || !podMountsTLSSecret(p, secrets) {
-					continue
-				}
-				podsByNSName[p.Namespace+"/"+p.Name] = p
-				podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
+	retainTLSPod := func(pSrc *corev1.Pod) {
+		// Copy only qualifying Ready TLS pods and drop ManagedFields on the
+		// local copy without mutating SharedCensus/page elements in place.
+		cp := *pSrc
+		cp.ManagedFields = nil
+		p := &cp
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning ||
+			!kube.PodReadyCond(p) || !podMountsTLSSecret(p, secrets) {
+			return
+		}
+		podsByNSName[p.Namespace+"/"+p.Name] = p
+		podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
+	}
+	if a.census != nil {
+		var pods []corev1.Pod
+		pods, err = a.census.Pods(ctx, a.cs)
+		if err == nil {
+			for i := range pods {
+				retainTLSPod(&pods[i])
 			}
-			return nil
-		})
+		}
+	} else {
+		err = kube.ListEach(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
+			kube.Pods(a.cs, metav1.NamespaceAll), func(page []corev1.Pod) error {
+				for i := range page {
+					retainTLSPod(&page[i])
+				}
+				return nil
+			})
+	}
 	if err != nil {
 		return fmt.Errorf("live socket audit pods: %w", err)
 	}
 
-	slices, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
-		kube.EndpointSlices(a.cs, metav1.NamespaceAll))
+	slices, err := a.census.EndpointSlices(ctx, a.cs)
 	if err != nil {
 		return fmt.Errorf("live socket audit endpointslices: %w", err)
 	}
 	epBySvc := buildReadyEndpointsMap(slices)
 
-	svcs, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"},
-		kube.Services(a.cs, metav1.NamespaceAll))
+	svcs, err := a.census.Services(ctx, a.cs)
 	if err != nil {
 		return fmt.Errorf("live socket audit services: %w", err)
 	}

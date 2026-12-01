@@ -77,7 +77,8 @@ const (
 )
 
 type orphanEndpointSliceCleaner struct {
-	cs kubernetes.Interface
+	cs     kubernetes.Interface
+	census *kube.SharedCensus
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
 	// come from one place.
@@ -113,7 +114,7 @@ type orphanEndpointSliceCleaner struct {
 // entirely — same contract as volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
 	return shared.SetupNoConfig(d, func() error {
-		c := &orphanEndpointSliceCleaner{cs: d.CS, dyn: d.Dyn, meta: d.Meta,
+		c := &orphanEndpointSliceCleaner{cs: d.CS, census: d.Census, dyn: d.Dyn, meta: d.Meta,
 			queue: d.Name, now: shared.SystemClock}
 		return shared.AddPeriodic(d.Mgr, c.queue, orphanEndpointSliceInterval, c.run)
 	})
@@ -128,32 +129,52 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 	// an empty answer is an apiserver/RBAC flap, never a real state.
 	// Metadata-only census: the map keys off namespace/name — no
 	// Service body is ever read.
-	svcs, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
-		corev1.SchemeGroupVersion.WithResource("services"), metav1.NamespaceAll,
-		metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		})
-	if err != nil {
-		return fmt.Errorf("list services (API flap) — abort: %w", err)
-	}
-	if len(svcs) == 0 {
-		return errors.New("empty service list (API flap) — abort")
-	}
-	services := make(map[string]bool, len(svcs))
-	for i := range svcs {
-		services[svcs[i].Namespace+"/"+svcs[i].Name] = true
+	var services map[string]bool
+	if c.census != nil {
+		svcs, err := c.census.Services(ctx, c.cs)
+		if err != nil {
+			return fmt.Errorf("list services (API flap) — abort: %w", err)
+		}
+		if len(svcs) == 0 {
+			return errors.New("empty service list (API flap) — abort")
+		}
+		services = make(map[string]bool, len(svcs))
+		for i := range svcs {
+			services[svcs[i].Namespace+"/"+svcs[i].Name] = true
+		}
+	} else {
+		svcs, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
+			corev1.SchemeGroupVersion.WithResource("services"), metav1.NamespaceAll,
+			metav1.ListOptions{
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			})
+		if err != nil {
+			return fmt.Errorf("list services (API flap) — abort: %w", err)
+		}
+		if len(svcs) == 0 {
+			return errors.New("empty service list (API flap) — abort")
+		}
+		services = make(map[string]bool, len(svcs))
+		for i := range svcs {
+			services[svcs[i].Namespace+"/"+svcs[i].Name] = true
+		}
 	}
 
-	// Server-side label filter; the in-code check stays because
-	// fake clientsets ignore ListOptions selectors. Full typed objects
-	// are needed here (RV="0" watch-cache) so Track 2 can inspect
-	// s.Endpoints[].TargetRef without losing endpoint payloads.
-	slices, err := kube.ListAll(ctx, metav1.ListOptions{
-		LabelSelector:   discoveryv1.LabelServiceName,
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	}, kube.EndpointSlices(c.cs, metav1.NamespaceAll))
+	// Server-side label filter when direct-listing; SharedCensus reuses the
+	// cluster-wide watch-cache EndpointSlice slice across periodic modules
+	// and filters LabelServiceName in-memory below.
+	var slices []discoveryv1.EndpointSlice
+	var err error
+	if c.census != nil {
+		slices, err = c.census.EndpointSlices(ctx, c.cs)
+	} else {
+		slices, err = kube.ListAll(ctx, metav1.ListOptions{
+			LabelSelector:   discoveryv1.LabelServiceName,
+			Limit:           kube.DefaultListPageSize,
+			ResourceVersion: "0",
+		}, kube.EndpointSlices(c.cs, metav1.NamespaceAll))
+	}
 	if err != nil {
 		return fmt.Errorf("list endpointslices: %w", err)
 	}
@@ -272,6 +293,9 @@ func (c *orphanEndpointSliceCleaner) run(ctx context.Context) error {
 
 	// Track 2: ghost Pod UID detection & remediation on live-Service slices.
 	ghostRemediated, err := c.sweepGhostPodEndpoints(ctx, log, now, podSlices)
+	if deleted > 0 || ghostRemediated > 0 {
+		c.census.InvalidateEndpointSlices()
+	}
 	if err != nil {
 		return err
 	}
@@ -318,22 +342,35 @@ func (c *orphanEndpointSliceCleaner) sweepGhostPodEndpoints(ctx context.Context,
 		return 0, nil
 	}
 
-	pods, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
-		corev1.SchemeGroupVersion.WithResource("pods"),
-		metav1.NamespaceAll,
-		metav1.ListOptions{
-			Limit:           kube.DefaultListPageSize,
-			ResourceVersion: "0",
-		})
-	if err != nil {
-		// Fail closed without pruning ghostStreak so transient API flaps
-		// preserve accumulated streaks (Track 1 already completed above).
-		return 0, fmt.Errorf("list pods (API flap): %w", err)
-	}
-
-	podUIDByKey := make(map[string]types.UID, len(pods))
-	for i := range pods {
-		podUIDByKey[pods[i].Namespace+"/"+pods[i].Name] = pods[i].UID
+	var podUIDByKey map[string]types.UID
+	if c.census != nil {
+		pods, err := c.census.Pods(ctx, c.cs)
+		if err != nil {
+			// Fail closed without pruning ghostStreak so transient API flaps
+			// preserve accumulated streaks (Track 1 already completed above).
+			return 0, fmt.Errorf("list pods (API flap): %w", err)
+		}
+		podUIDByKey = make(map[string]types.UID, len(pods))
+		for i := range pods {
+			podUIDByKey[pods[i].Namespace+"/"+pods[i].Name] = pods[i].UID
+		}
+	} else {
+		pods, err := kube.ListPartialOrFallback(ctx, c.meta, c.cs, c.dyn,
+			corev1.SchemeGroupVersion.WithResource("pods"),
+			metav1.NamespaceAll,
+			metav1.ListOptions{
+				Limit:           kube.DefaultListPageSize,
+				ResourceVersion: "0",
+			})
+		if err != nil {
+			// Fail closed without pruning ghostStreak so transient API flaps
+			// preserve accumulated streaks (Track 1 already completed above).
+			return 0, fmt.Errorf("list pods (API flap): %w", err)
+		}
+		podUIDByKey = make(map[string]types.UID, len(pods))
+		for i := range pods {
+			podUIDByKey[pods[i].Namespace+"/"+pods[i].Name] = pods[i].UID
+		}
 	}
 
 	ghostNow := map[string]bool{}

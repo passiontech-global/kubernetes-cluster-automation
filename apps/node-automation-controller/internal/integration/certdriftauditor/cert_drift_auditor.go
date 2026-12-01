@@ -276,6 +276,10 @@ type certDriftAuditor struct {
 	liveRunWebhooksSet bool
 	liveRunCRDRefs     map[string]int32
 	liveRunCRDRefsSet  bool
+
+	// Shared short-TTL cluster census across periodic modules (nil falls
+	// back to direct ListAll/ListEach).
+	census *kube.SharedCensus
 }
 
 func (a *certDriftAuditor) cachedWebhookConfigs() (
@@ -338,6 +342,7 @@ func Setup(d shared.Deps) error {
 			cs:                          cs,
 			dyn:                         dyn,
 			nodeReader:                  d.CachedClient(),
+			census:                      d.Census,
 			queue:                       d.Name,
 			now:                         shared.SystemClock,
 			disableLiveRollout:          !cfg.liveRolloutEnabled,

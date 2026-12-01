@@ -54,9 +54,23 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 		return
 	}
 
-	pods, err := kube.ListAll(ctx,
-		metav1.ListOptions{Limit: kube.DefaultListPageSize},
-		kube.Pods(a.cs, caInjectorNS))
+	var pods []corev1.Pod
+	var err error
+	if a.census != nil {
+		var allPods []corev1.Pod
+		allPods, err = a.census.Pods(ctx, a.cs)
+		if err == nil {
+			for i := range allPods {
+				if allPods[i].Namespace == caInjectorNS {
+					pods = append(pods, allPods[i])
+				}
+			}
+		}
+	} else {
+		pods, err = kube.ListAll(ctx,
+			metav1.ListOptions{Limit: kube.DefaultListPageSize},
+			kube.Pods(a.cs, caInjectorNS))
+	}
 	if err != nil {
 		metrics.IncError(a.queue)
 		log.Error(err, "list cert-manager pods for cainjector bounce failed")
@@ -97,6 +111,7 @@ func (a *certDriftAuditor) maybeBounceCAInjector(ctx context.Context, drifted ma
 		return
 	}
 	if evicted {
+		a.census.InvalidatePods()
 		metrics.CertDriftCAInjectorBouncesTotal.Inc()
 		log.Info("ACTION: evicted cert-manager-cainjector pod due to sustained inject-ca-from CA drift",
 			"pod", target.Namespace+"/"+target.Name, "driftedTargets", confirmed)

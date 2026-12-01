@@ -102,6 +102,7 @@ type pdbDeadlockWatchdog struct {
 	cs                   kubernetes.Interface
 	dyn                  dynamic.Interface
 	nodeReader           kube.CachedNodeReader
+	census               *kube.SharedCensus
 	maintenance          *maintenance.Verdict
 	cfg                  pdbConfig
 	heals                state.CooldownSet
@@ -121,6 +122,7 @@ func Setup(d shared.Deps) error {
 				cs:          d.CS,
 				dyn:         d.Dyn,
 				nodeReader:  d.CachedClient(),
+				census:      d.Census,
 				maintenance: d.Maintenance,
 				cfg:         cfg,
 				now:         shared.SystemClock,
@@ -139,9 +141,13 @@ type nsPodsEntry struct {
 // sweep so blocked-PDB evaluation and overlap detection share at most one
 // LIST per namespace and count at most one error on failure.
 type nsPodsCache struct {
-	cs    kubernetes.Interface
-	queue string
-	byNS  map[string]nsPodsEntry
+	cs            kubernetes.Interface
+	census        *kube.SharedCensus
+	queue         string
+	byNS          map[string]nsPodsEntry
+	clusterLoaded bool
+	clusterPods   []corev1.Pod
+	clusterErr    error
 }
 
 func (c *nsPodsCache) get(ctx context.Context, ns string) ([]corev1.Pod, error) {
@@ -150,12 +156,35 @@ func (c *nsPodsCache) get(ctx context.Context, ns string) ([]corev1.Pod, error) 
 			return e.pods, e.err
 		}
 	}
-	pods, err := kube.ListAll(ctx, metav1.ListOptions{
-		FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
-		Limit:         kube.DefaultListPageSize,
-	}, kube.Pods(c.cs, ns))
-	if err != nil {
-		metrics.IncError(c.queue)
+	var pods []corev1.Pod
+	var err error
+	if c.census != nil {
+		if !c.clusterLoaded {
+			c.clusterPods, c.clusterErr = c.census.Pods(ctx, c.cs)
+			if c.clusterErr != nil {
+				metrics.IncError(c.queue)
+			}
+			c.clusterLoaded = true
+		}
+		if c.clusterErr != nil {
+			err = c.clusterErr
+		} else {
+			for i := range c.clusterPods {
+				p := &c.clusterPods[i]
+				if p.Namespace != ns || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+					continue
+				}
+				pods = append(pods, *p)
+			}
+		}
+	} else {
+		pods, err = kube.ListAll(ctx, metav1.ListOptions{
+			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+			Limit:         kube.DefaultListPageSize,
+		}, kube.Pods(c.cs, ns))
+		if err != nil {
+			metrics.IncError(c.queue)
+		}
 	}
 	if c.byNS == nil {
 		c.byNS = map[string]nsPodsEntry{}
@@ -192,7 +221,7 @@ func (w *pdbDeadlockWatchdog) run(ctx context.Context) error {
 		return fmt.Errorf("list poddisruptionbudgets: %w", err)
 	}
 
-	nsPods := &nsPodsCache{cs: w.cs, queue: w.queue}
+	nsPods := &nsPodsCache{cs: w.cs, census: w.census, queue: w.queue}
 	seen := make(map[string]struct{})
 	flagged := 0
 	for i := range pdbs {

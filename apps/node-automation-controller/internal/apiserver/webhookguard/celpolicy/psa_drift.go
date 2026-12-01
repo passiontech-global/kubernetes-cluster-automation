@@ -91,7 +91,24 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 	}
 
 	var listErr error
-	if len(enforcedNames) <= psaListScopeLimit {
+	switch {
+	case g.Census != nil:
+		pods, err := g.Census.Pods(ctx, g.CS)
+		if err != nil {
+			s.carryPSADriftAll()
+			if !apierrors.IsForbidden(err) {
+				listErr = fmt.Errorf("list running pods for PSA drift audit: %w", err)
+			}
+		} else {
+			for i := range pods {
+				ns := enforced[pods[i].Namespace]
+				if ns == nil {
+					continue
+				}
+				recordPod(&pods[i], ns.Labels[psaEnforceLabel])
+			}
+		}
+	case len(enforcedNames) <= psaListScopeLimit:
 		for _, nsName := range enforcedNames {
 			lvl := enforced[nsName].Labels[psaEnforceLabel]
 			err := kube.ListEach(ctx, opts, kube.Pods(g.CS, nsName), func(items []corev1.Pod) error {
@@ -107,7 +124,7 @@ func (s *Sweeper) sweepPSADrift(ctx context.Context, snap *guardstate.Snapshot) 
 				}
 			}
 		}
-	} else {
+	default:
 		err := kube.ListEach(ctx, opts, kube.Pods(g.CS, metav1.NamespaceAll), func(items []corev1.Pod) error {
 			for i := range items {
 				ns := enforced[items[i].Namespace]

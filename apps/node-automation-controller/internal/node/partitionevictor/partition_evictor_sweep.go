@@ -463,6 +463,9 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		return false, false
 	}
 
+	var sharedPods []corev1.Pod
+	var sharedPodsErr error
+	var sharedPodsLoaded bool
 	for _, name := range names {
 		// Never evict off a node whose NoSchedule fence did not
 		// land this sweep — the taint API error or a closed breaker
@@ -471,11 +474,31 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		if !s.taintedNode[name] {
 			continue
 		}
-		pods, err := kube.ListAll(ctx, metav1.ListOptions{
-			FieldSelector: "spec.nodeName=" + name +
-				",status.phase!=Succeeded,status.phase!=Failed",
-			Limit: kube.DefaultListPageSize,
-		}, kube.Pods(s.e.cs, metav1.NamespaceAll))
+		var pods []corev1.Pod
+		var err error
+		if s.e.census != nil {
+			if !sharedPodsLoaded {
+				sharedPods, sharedPodsErr = s.e.census.Pods(ctx, s.e.cs)
+				sharedPodsLoaded = true
+			}
+			err = sharedPodsErr
+			if err == nil {
+				for i := range sharedPods {
+					p := &sharedPods[i]
+					if p.Spec.NodeName == name &&
+						p.Status.Phase != corev1.PodSucceeded &&
+						p.Status.Phase != corev1.PodFailed {
+						pods = append(pods, *p)
+					}
+				}
+			}
+		} else {
+			pods, err = kube.ListAll(ctx, metav1.ListOptions{
+				FieldSelector: "spec.nodeName=" + name +
+					",status.phase!=Succeeded,status.phase!=Failed",
+				Limit: kube.DefaultListPageSize,
+			}, kube.Pods(s.e.cs, metav1.NamespaceAll))
+		}
 		if err != nil {
 			metrics.IncError(s.e.queue)
 			s.log.Error(err, "list pods failed", "node", name)
@@ -483,11 +506,17 @@ func (s *partitionSweep) evictPods(ctx context.Context) {
 		}
 		stopSweep, abortRun := evictNode(name, pods)
 		if abortRun {
+			if deliveredN > 0 {
+				s.e.census.InvalidatePods()
+			}
 			return
 		}
 		if stopSweep {
 			break
 		}
+	}
+	if deliveredN > 0 {
+		s.e.census.InvalidatePods()
 	}
 	// The sweep grant bought no heal when NOTHING was delivered and
 	// no actuation even errored — every attempt PDB/hold/reservation-

@@ -337,6 +337,7 @@ func run(sigCtx context.Context, args []string) error {
 			NodeReader: kube.CachedNodeReader(mgr.GetClient()),
 		},
 		CRDSize: crdSize,
+		Census:  kube.NewSharedCensus(kube.DefaultSharedCensusTTL),
 		Log:     ctrl.Log}
 	if err := registry.SetupModules(deps, mods); err != nil {
 		return err
