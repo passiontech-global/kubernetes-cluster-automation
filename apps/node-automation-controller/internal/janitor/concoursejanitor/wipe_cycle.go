@@ -71,11 +71,16 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		if _, err := strconv.ParseUint(pod.Annotations[cjBaselineAnno], 10, 64); err != nil {
 			if since, ok := kube.PodReadySince(pod); ok &&
 				j.now.Now().Sub(since) < cjBaselineStampWindow {
-				if err := j.annotateBaseline(ctx, podName, s.usedGiB); err != nil {
+				if j.trashDraining(ctx, s.node, log) {
+					log.Info("SKIP: fresh-worker baseline stamp deferred — .trash-* async deletion still draining",
+						"pod", podName, "node", s.node)
+				} else if err := j.annotateBaseline(ctx, podName, s.usedGiB); err != nil {
 					log.Info("WARN: fresh-worker baseline annotate failed",
 						"pod", podName, "error", err)
 				} else {
-					s.workdirGiB, s.workdirOK = 0, true
+					if !s.fromProm {
+						s.workdirGiB, s.workdirOK = 0, true
+					}
 					log.Info("baseline stamped on fresh worker",
 						"pod", podName, "nodefsUsedGiB", s.usedGiB,
 						"readyFor", j.now.Now().Sub(since).Truncate(time.Minute))
@@ -92,11 +97,14 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 		"workdirGiB", intOr(s.workdirGiB, s.workdirOK),
 		"workdirCapGiB", cjMaxWorkdirGiB)
 
-	// Keep the cache only when we KNOW workdir <= cap AND nodefs has
-	// headroom; over-cap, over-threshold or unreadable stats all wipe
-	// (fail-open).
-	if s.workdirOK && s.workdirGiB <= cjMaxWorkdirGiB &&
-		s.nodefsOK && s.pct < cjMinNodefsPct {
+	// Keep the cache only when we KNOW workdir <= cap AND either nodefs
+	// has headroom (< 75%) OR Concourse reclaimable baggageclaim is too
+	// small (< 25 GiB) to justify wiping when non-Concourse PVCs drove
+	// nodefs up; over-cap, pressure+reclaimable, or unreadable stats all
+	// wipe (fail-open).
+	if s.workdirOK && s.nodefsOK &&
+		s.workdirGiB <= cjMaxWorkdirGiB &&
+		(s.pct < cjMinNodefsPct || s.workdirGiB < cjMinReclaimableGiB) {
 		// concourse-worker-stall — a steady-state (Ready >= 15m) worker can still be
 		// dead: the TSA records it `stalled`, or Garden hit
 		// max-containers / baggageclaim ran out of volume space. Such
@@ -112,7 +120,8 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			log.Info("SKIP: under caps — keep cache",
 				"pod", podName, "workdirGiB", s.workdirGiB,
 				"workdirCapGiB", cjMaxWorkdirGiB,
-				"nodefsPct", s.pct, "nodefsMinPct", cjMinNodefsPct)
+				"nodefsPct", s.pct, "nodefsMinPct", cjMinNodefsPct,
+				"minReclaimableGiB", cjMinReclaimableGiB)
 			return false, nil
 		}
 	}
@@ -167,10 +176,24 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 	} else {
 		s2 := j.readStatsMetered(ctx, np, false) // post-wipe re-read feeds no decision — never metered
 		if s2.nodefsOK {
-			if err := j.annotateBaseline(ctx, podName, s2.usedGiB); err != nil {
-				log.Info("WARN: baseline annotate failed", "pod", podName, "error", err)
+			// Zero-downtime atomic rename returns the worker Ready in ~10-15s,
+			// before node-host-agent's 30s SweepTrash + 30s VM scrape exposes
+			// trash_bytes > 0. Defer baseline stamping both when trash_bytes > 0
+			// AND when a >=25GiB wipe has not yet dropped nodefs by >=5GiB so
+			// the next sweep's fresh-worker stamp records the true post-drain baseline.
+			unreclaimed := s.nodefsOK && s.workdirOK && s.workdirGiB >= cjMinReclaimableGiB &&
+				(s.usedGiB-s2.usedGiB) < cjMinReclaimDropGiB
+			if j.trashDraining(ctx, s2.node, log) || unreclaimed {
+				log.Info("SKIP: post-wipe baseline annotate deferred — .trash-* async deletion still draining",
+					"pod", podName, "node", s2.node,
+					"preUsedGiB", s.usedGiB, "postUsedGiB", s2.usedGiB)
+				wd = intOr(s2.workdirGiB, s2.workdirOK)
+			} else {
+				if err := j.annotateBaseline(ctx, podName, s2.usedGiB); err != nil {
+					log.Info("WARN: baseline annotate failed", "pod", podName, "error", err)
+				}
+				wd = "0"
 			}
-			wd = "0"
 		}
 		log.Info("=== after wipe ===",
 			"pod", podName,
@@ -180,6 +203,21 @@ func (j *concourseWorkdirJanitor) processPod(ctx context.Context, podName string
 			"workdirGiB", wd)
 	}
 	return true, nil
+}
+
+func (j *concourseWorkdirJanitor) trashDraining(ctx context.Context, node string, log logr.Logger) bool {
+	if j.prom == nil || node == "" {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+	defer cancel()
+	trashBytes, ok, err := j.prom.TrashBytes(cctx, node)
+	if err != nil {
+		log.V(1).Info("concourse trash Prometheus query failed — proceeding with baseline check",
+			"node", node, "error", err)
+		return false
+	}
+	return ok && trashBytes > 0
 }
 
 // drain lands the worker at the ATC (stop scheduling new builds) and

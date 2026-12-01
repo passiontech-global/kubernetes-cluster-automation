@@ -134,9 +134,11 @@ const (
 	cjSecretKey    = "local-users"
 	cjBaselineAnno = kube.AnnoConcourseBaselineNodeFSGiB
 
-	cjMaxWorkdirGiB = 100 // work-dir cap — the disk limit Concourse lacks
-	cjMinNodefsPct  = 60  // nodefs above this forces a wipe too
-	cjOSBaselineGiB = 32  // OS + k0s + other pods beyond imageFs (no anno)
+	cjMaxWorkdirGiB     = 100 // work-dir cap — the disk limit Concourse lacks
+	cjMinNodefsPct      = 75  // nodefs pressure threshold (requires >= cjMinReclaimableGiB)
+	cjMinReclaimableGiB = 25  // minimum Concourse baggageclaim GiB to wipe on nodefs pressure
+	cjMinReclaimDropGiB = 5   // minimum post-wipe nodefs drop confirming sync reclaim (vs async .trash-*)
+	cjOSBaselineGiB     = 32  // OS + k0s + other pods beyond imageFs (no anno)
 
 	cjRunTimeout   = 190 * time.Minute // was activeDeadlineSeconds=11400
 	cjDrainTimeout = 30 * time.Minute  // wait for in-flight builds post-land
@@ -221,6 +223,7 @@ type concourseWorkdirJanitor struct {
 	// come from one place.
 	queue string
 	stats nodeStatsReader
+	prom  concourseMetricsReader
 	atc   atcIface
 	// dyn reads the autopilot Plan CR for maintenance-mutex
 	// signal (c) — no typed client exists for it.
@@ -242,11 +245,12 @@ type concourseWorkdirJanitor struct {
 // volumeattachment-cleaner.
 func Setup(d shared.Deps) error {
 	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
-	return shared.SetupNoConfig(d, func() error {
+	return shared.SetupWithConfig(d, newConcoursePromMetrics, func(pm *cjPromMetrics) error {
 		j := &concourseWorkdirJanitor{
 			cs:    cs,
 			queue: d.Name,
 			stats: &kubeletStatsReader{cs: cs},
+			prom:  pm,
 			atc:   newATCClient(cjATCBase, &http.Client{Timeout: cjATCTimeout, Transport: hosthttpx.PooledTransport(16, nil)}),
 			dyn:   dyn,
 			now:   shared.SystemClock,

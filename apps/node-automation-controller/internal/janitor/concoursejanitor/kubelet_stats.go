@@ -37,6 +37,7 @@ type cjStats struct {
 	nodefsOK   bool
 	workdirGiB int64
 	workdirOK  bool
+	fromProm   bool
 }
 
 // readStats turns kubelet stats/summary + the baseline annotation
@@ -98,6 +99,28 @@ func (j *concourseWorkdirJanitor) readStatsMetered(ctx context.Context, pod *cor
 			"WARN: stats/summary counters missing — disk unknown, fail-open",
 			"pod", pod.Name, "node", s.node)
 		return s
+	}
+	// Prefer accurate node-host-agent Concourse baggageclaim metric via
+	// promq when available — excludes shared-cache, .trash-*, and
+	// non-Concourse PVCs (Garage/CNPG/Loki). Fall back to kubelet-stats
+	// nodefsUsed - baseline when Prometheus is unavailable or has no sample.
+	if j.prom != nil {
+		pctx, pcancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+		bcBytes, ok, perr := j.prom.BaggageclaimBytes(pctx, s.node)
+		pcancel()
+		if perr != nil {
+			logf.FromContext(ctx).Info(
+				"WARN: concourse baggageclaim Prometheus query failed — falling back to baseline",
+				"pod", pod.Name, "node", s.node, "error", perr)
+		} else if ok {
+			if bcBytes < 0 {
+				bcBytes = 0
+			}
+			s.workdirGiB = bcBytes / gib
+			s.workdirOK = true
+			s.fromProm = true
+			return s
+		}
 	}
 	// workdir = nodefs_used - baseline. Baseline comes from the
 	// annotation when it is a non-negative integer (bash case-match

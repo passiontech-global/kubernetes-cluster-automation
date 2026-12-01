@@ -99,8 +99,8 @@ func TestConcourseJanitorMaintenanceRecheckedPerWorker(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(2),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
-		cjWorkerPod("concourse-worker-1", "uid-1", "node-b", true, nil),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+		cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
 		cjLocalUsers(),
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}})
 	cjReplaceOnDelete(cs, &events, true)

@@ -20,7 +20,7 @@ func TestConcourseJanitorDrainKeepsPollingOnATCError(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
 		cjReadySibling(),
 		cjLocalUsers())
 	cjReplaceOnDelete(cs, &events, true)
@@ -60,7 +60,7 @@ func TestConcourseJanitorLandFailShortensDrain(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
 		cjReadySibling(),
 		cjLocalUsers())
 	cjReplaceOnDelete(cs, &events, true)
@@ -101,7 +101,7 @@ func TestConcourseJanitorPruneWaitsForStateSettle(t *testing.T) {
 	var events []string
 	cs := fake.NewSimpleClientset(
 		cjWorkerSTS(1),
-		cjWorkerPod("concourse-worker-0", "uid-0", "node-a", true, nil),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
 		cjReadySibling(),
 		cjLocalUsers())
 	cjReplaceOnDelete(cs, &events, true)

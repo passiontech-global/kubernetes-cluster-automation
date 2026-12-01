@@ -99,6 +99,14 @@ func cjWorkerPod(name, uid, node string, ready bool, annos map[string]string) *c
 	return p
 }
 
+// cjSettledWorkerPod is a Ready worker past cjBaselineStampWindow so
+// pre-wipe stats are not treated as a fresh-init baseline.
+func cjSettledWorkerPod(name, uid, node string, annos map[string]string) *corev1.Pod {
+	p := cjWorkerPod(name, uid, node, true, annos)
+	p.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	return p
+}
+
 func cjWorkerSTS(replicas int32) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: cjNamespace, Name: cjStatefulSet},
