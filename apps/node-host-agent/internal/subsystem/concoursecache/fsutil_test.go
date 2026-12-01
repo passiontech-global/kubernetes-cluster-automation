@@ -82,8 +82,8 @@ func TestFilesByAgeCarriesBlocks(t *testing.T) {
 	}
 }
 
-// TestNodeDepsLockBytesFreedUsesBlocks: the stale .lock-*/.tmp-*
-// walk reports bytesFreed in allocated blocks like every other
+// TestNodeDepsLockBytesFreedUsesBlocks: the depth-1 lock/tmp
+// prune reports bytesFreed in allocated blocks like every other
 // bytesFreed site — a sparse lock file contributes its footprint,
 // not its apparent size.
 func TestNodeDepsLockBytesFreedUsesBlocks(t *testing.T) {
@@ -91,7 +91,7 @@ func TestNodeDepsLockBytesFreedUsesBlocks(t *testing.T) {
 	sc := mkSharedCache(t, root, ccPVCName("nd"))
 	nd := filepath.Join(sc, "node-deps")
 
-	lock := ccSparseFile(t, filepath.Join(nd, ".lock-sparse"), 62*time.Minute)
+	lock := ccSparseFile(t, filepath.Join(nd, "sparse.lock"), 62*time.Minute)
 	fi, err := os.Lstat(lock)
 	if err != nil {
 		t.Fatal(err)

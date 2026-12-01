@@ -15,10 +15,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -28,10 +31,17 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
-// btrfsCmdTimeout bounds each btrfs invocation — a wedged btrfs
-// binary or filesystem must not stall the init for the caller's
-// whole ctx budget.
-const btrfsCmdTimeout = 60 * time.Second
+const (
+	// btrfsCmdTimeout bounds each btrfs invocation — a wedged btrfs
+	// binary or filesystem must not stall the init for the caller's
+	// whole ctx budget.
+	btrfsCmdTimeout = 60 * time.Second
+	// emergencyWipeDiskPct switches from O(1) atomic rename (.trash-*)
+	// to synchronous parallel RemoveAll when disk/inode usage is >=80%.
+	emergencyWipeDiskPct = 80
+	// emergencyWipeWorkers bounds synchronous parallel RemoveAll goroutines.
+	emergencyWipeWorkers = 8
+)
 
 // Config carries the init knobs — the zero value IS the production
 // config (same convention as concoursecache.Config).
@@ -57,6 +67,7 @@ type Config struct {
 	listSubvols  func(ctx context.Context, dir string) ([]string, error)
 	deleteSubvol func(ctx context.Context, path string) error
 	chown        func(name string, fd int, uid, gid int) error
+	statfs       func(path string, st *unix.Statfs_t) error
 }
 
 func (c *Config) applyDefaults() {
@@ -93,6 +104,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.chown == nil {
 		c.chown = concourse.DefaultChownFD
+	}
+	if c.statfs == nil {
+		c.statfs = unix.Statfs
 	}
 }
 
@@ -159,13 +173,13 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	// Soft-reset: rm -rf every top-level entry EXCEPT shared-cache
-	// (volumes/, overlays/, ... — all baggageclaim/containerd state),
-	// then inside shared-cache everything not on the keep-list. The
-	// bash `*` glob never matches dotfiles, so `.foo` entries survive
-	// both wipes — keep that (also protects .snapshot-style dirs).
-	if err := wipeExcept(ctx, cfg.WorkDir,
-		map[string]bool{sharedCacheName: true}); err != nil {
+	// Zero-downtime reset of non-persistent top-level workdir entries
+	// (volumes/, overlays/, containerd/, ...): when disk/inode usage is
+	// < 80%, atomically rename entries into <WorkDir>/.trash-<unix-nano>
+	// (<1ms!) so node-host-agent deletes them asynchronously; when >= 80%
+	// (or statfs fails), delete synchronously via bounded 8-worker pool.
+	// Dotfiles (including .trash-*) are skipped in both paths.
+	if err := wipeWorkDir(ctx, cfg); err != nil {
 		return err
 	}
 	// Pre-create <WorkDir>/overlays/work after wiping overlays/: Concourse's
@@ -175,71 +189,52 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 	if err := os.MkdirAll(filepath.Join(cfg.WorkDir, "overlays", "work"), 0o755); err != nil {
 		return fmt.Errorf("mkdir overlays/work: %w", err)
 	}
-	if err := wipeExcept(ctx, sc, persistentSet); err != nil {
+
+	// Preserve shared-cache/pr across wipes and apply the same
+	// PersistentCacheDirs keep-list inside shared-cache/pr/.
+	scKeep := maps.Clone(persistentSet)
+	scKeep["pr"] = true
+	if err := wipeExcept(ctx, sc, scKeep); err != nil {
+		return err
+	}
+	prDir := filepath.Join(sc, "pr")
+	if fi, err := os.Lstat(prDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(prDir); err != nil {
+			return fmt.Errorf("remove symlink %s: %w", prDir, err)
+		}
+	}
+	if err := wipeExcept(ctx, prDir, persistentSet); err != nil {
 		return err
 	}
 
-	// Scaffold: mkdir -p the 20 shared-cache subdirs. mkdir mode is
-	// irrelevant — the chmod below forces it — but pass the final
-	// mode anyway for the dirs mkdir itself creates.
-	for _, d := range ScaffoldCacheDirs {
-		sd := filepath.Join(sc, d)
-		// A symlink planted at a scaffold path must not survive the
-		// mkdir as a redirect: MkdirAll would no-op through it and
-		// the perm pass below would land on the target. rm -rf in
-		// wipeExcept already removed non-dot links, but a dotfile-
-		// style or race-planted link gets the same treatment here.
-		if fi, err := os.Lstat(sd); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			if err := os.Remove(sd); err != nil {
-				return fmt.Errorf("remove scaffold symlink %s: %w", sd, err)
-			}
-		}
-		if err := os.MkdirAll(sd, cfg.Mode); err != nil {
-			return fmt.Errorf("mkdir %s: %w", d, err)
-		}
+	// Scaffold: mkdir -p the shared-cache subdirs (root and pr/ partition).
+	if err := scaffoldPartitionDirs(sc, cfg.Mode, true); err != nil {
+		return err
+	}
+	if err := scaffoldPartitionDirs(prDir, cfg.Mode, false); err != nil {
+		return err
 	}
 
-	// `chown 4294967294:4294967294 $SC $SC/* && chmod 0777 $SC $SC/*`
-	// — TOP LEVEL ONLY, never -R: a recursive walk over 500k+ cache
-	// files is slow at every worker restart and would flatten real
-	// modes (binary 0755 → 0777 breaks exec semantics the other way).
-	// Symlinks are skipped — os.Chown/os.Chmod dereference them, and
-	// the sweeper port already established that a CI-planted
-	// `<entry> -> /etc/...` must not become a privilege gadget.
-	targets := []string{sc}
-	entries, err := os.ReadDir(sc)
-	if err != nil {
-		return fmt.Errorf("read shared-cache: %w", err)
+	// Enforce ownership & perms on top level of shared-cache and shared-cache/pr:
+	// 0777 for general buckets, 0755 for nx so Nx accepts /shared-cache/nx
+	// outside the workspace.
+	if err := enforcePartitionPerms(sc, cfg, true); err != nil {
+		return err
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		p := filepath.Join(sc, e.Name())
-		// Lstat each candidate — DirEntry.Type() is zero on
-		// filesystems reporting DT_UNKNOWN, so a planted symlink
-		// could slip a Type()-based guard and the chown/chmod below
-		// would dereference it (a CI-planted `<entry> -> /etc/...`
-		// privilege gadget).
-		fi, err := os.Lstat(p)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue // raced away between ReadDir and Lstat
-			}
-			return fmt.Errorf("lstat %s: %w", p, err)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		targets = append(targets, p)
+	if err := enforcePartitionPerms(prDir, cfg, false); err != nil {
+		return err
 	}
-	// fd-based enforcement closes the documented swap window (O_NOFOLLOW + fstat
-	// plain dir/file check + Fchown/Fchmod on the held fd).
-	for _, t := range targets {
-		if err := concourse.EnforcePermsFD(t, true, cfg.OwnerUID, cfg.OwnerGID,
-			cfg.Mode, cfg.chown); err != nil {
-			return err
+
+	// Signal in-container ci-tool cache_evict that host concoursecache
+	// owns eviction asynchronously.
+	markerPath := filepath.Join(sc, hostPrunedMarker)
+	if fi, err := os.Lstat(markerPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(markerPath); err != nil {
+			return fmt.Errorf("remove marker symlink %s: %w", markerPath, err)
 		}
+	}
+	if err := fsx.WriteFile(markerPath, []byte("host-pruned\n"), fsx.Opts{Mode: 0o644}); err != nil {
+		return fmt.Errorf("write %s: %w", markerPath, err)
 	}
 
 	// runc wrapper: the script `cp`ed the image's runc to runc.real
@@ -255,6 +250,7 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 	}
 	src := cfg.WrapperSource
 	if src == "" {
+		var err error
 		if src, err = os.Executable(); err != nil {
 			return fmt.Errorf("resolve wrapper source: %w", err)
 		}
@@ -293,6 +289,219 @@ func wipeExcept(ctx context.Context, dir string, keep map[string]bool) error {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// workDirUsedPct returns max(diskUsedPct, inodeUsedPct) for dir via cfg.statfs.
+func workDirUsedPct(cfg Config, dir string) (float64, bool) {
+	var st unix.Statfs_t
+	if err := cfg.statfs(dir, &st); err != nil {
+		return 0, false
+	}
+	var diskPct, inodePct float64
+	if st.Blocks > 0 && st.Bavail <= st.Blocks {
+		diskPct = float64(st.Blocks-st.Bavail) / float64(st.Blocks) * 100
+	}
+	if st.Files > 0 && st.Ffree <= st.Files {
+		inodePct = float64(st.Files-st.Ffree) / float64(st.Files) * 100
+	}
+	return max(diskPct, inodePct), true
+}
+
+func wipeWorkDir(ctx context.Context, cfg Config) error {
+	entries, err := os.ReadDir(cfg.WorkDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var toWipe []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == sharedCacheName {
+			continue
+		}
+		toWipe = append(toWipe, name)
+	}
+	if len(toWipe) == 0 {
+		return nil
+	}
+
+	pct, ok := workDirUsedPct(cfg, cfg.WorkDir)
+	if ok && pct < emergencyWipeDiskPct {
+		return wipeWorkDirAtomic(ctx, cfg.WorkDir, toWipe)
+	}
+	return wipeWorkDirParallel(ctx, cfg.WorkDir, toWipe)
+}
+
+func wipeWorkDirAtomic(ctx context.Context, workDir string, names []string) error {
+	trashDir := filepath.Join(workDir, fmt.Sprintf("%s%d", concourse.TrashDirPrefix, time.Now().UnixNano()))
+	if err := os.Mkdir(trashDir, 0o755); err != nil {
+		if !os.IsExist(err) {
+			return fmt.Errorf("mkdir trash dir: %w", err)
+		}
+		var mkErr error
+		trashDir, mkErr = os.MkdirTemp(workDir, concourse.TrashDirPrefix+"*")
+		if mkErr != nil {
+			return fmt.Errorf("mkdirtemp trash dir: %w", mkErr)
+		}
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		src := filepath.Join(workDir, name)
+		dst := filepath.Join(trashDir, name)
+		if err := os.Rename(src, dst); err != nil {
+			if rerr := parallelRemoveAll(ctx, src); rerr != nil {
+				return rerr
+			}
+		}
+	}
+	return nil
+}
+
+func wipeWorkDirParallel(ctx context.Context, workDir string, names []string) error {
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := parallelRemoveAll(ctx, filepath.Join(workDir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parallelRemoveAll deletes target synchronously using a bounded
+// 8-goroutine pool fanning out across immediate children of large
+// directories (including volumes/live/* and overlays/*), falling back
+// to os.RemoveAll.
+func parallelRemoveAll(ctx context.Context, target string) error {
+	fi, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return os.RemoveAll(target)
+	}
+	children, err := os.ReadDir(target)
+	if err != nil || len(children) == 0 {
+		return os.RemoveAll(target)
+	}
+	var tasks []string
+	for _, c := range children {
+		childPath := filepath.Join(target, c.Name())
+		if c.Name() == "live" && c.IsDir() && c.Type()&os.ModeSymlink == 0 {
+			if liveEntries, lerr := os.ReadDir(childPath); lerr == nil && len(liveEntries) > 0 {
+				for _, le := range liveEntries {
+					tasks = append(tasks, filepath.Join(childPath, le.Name()))
+				}
+				continue
+			}
+		}
+		tasks = append(tasks, childPath)
+	}
+	if len(tasks) > 0 {
+		ch := make(chan string, len(tasks))
+		for _, t := range tasks {
+			ch <- t
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		var firstErr atomic.Value
+		workers := min(emergencyWipeWorkers, len(tasks))
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for p := range ch {
+					if ctx.Err() != nil {
+						return
+					}
+					if rerr := os.RemoveAll(p); rerr != nil {
+						firstErr.CompareAndSwap(nil, rerr)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if v := firstErr.Load(); v != nil {
+			return v.(error)
+		}
+	}
+	return os.RemoveAll(target)
+}
+
+func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool) error {
+	for _, d := range ScaffoldCacheDirs {
+		if !includePR && d == "pr" {
+			continue
+		}
+		sd := filepath.Join(root, d)
+		if fi, err := os.Lstat(sd); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(sd); err != nil {
+				return fmt.Errorf("remove scaffold symlink %s: %w", sd, err)
+			}
+		}
+		mode := defaultMode
+		if d == "nx" {
+			mode = nxCachePerm
+		}
+		if err := os.MkdirAll(sd, mode); err != nil {
+			return fmt.Errorf("mkdir %s: %w", d, err)
+		}
+	}
+	return nil
+}
+
+func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
+	type permTarget struct {
+		path string
+		mode os.FileMode
+	}
+	var targets []permTarget
+	if includeRoot {
+		targets = append(targets, permTarget{path: root, mode: cfg.Mode})
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", root, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		p := filepath.Join(root, e.Name())
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // raced away between ReadDir and Lstat
+			}
+			return fmt.Errorf("lstat %s: %w", p, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		mode := cfg.Mode
+		if e.Name() == "nx" {
+			mode = nxCachePerm
+		}
+		targets = append(targets, permTarget{path: p, mode: mode})
+	}
+	for _, t := range targets {
+		if err := concourse.EnforcePermsFD(t.path, true, cfg.OwnerUID, cfg.OwnerGID,
+			t.mode, cfg.chown); err != nil {
 			return err
 		}
 	}

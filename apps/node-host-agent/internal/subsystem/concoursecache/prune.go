@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
 )
 
 // goBuildIndexLen is the exact record size of a Go build-cache index
@@ -94,6 +95,7 @@ func goBuildReferencedOutputRoot(dirRoot *os.Root, indexRel string) (string, boo
 		if st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return fmt.Errorf("%s: not a regular file", indexRel)
 		}
+		defer pagecache.DropFD(fd)
 		for n < len(buf) {
 			r, rerr := unix.Read(fd, buf[n:])
 			if r > 0 {
@@ -140,6 +142,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 	var ageErr error
 	var sz uint64
 	var graceBytes int64
+	var hasExpiredData bool
 	var candidates []cacheFile
 	var dataFiles []cacheFile // "-d" outputs — deferred until index refs are known
 	var indexFiles []string   // "-a" indexes that survived the age prune
@@ -184,6 +187,9 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 				indexFiles = append(indexFiles, rel)
 				candidates = append(candidates, cf)
 			case 'd':
+				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
+					hasExpiredData = true
+				}
 				// Defer: protection depends on surviving index
 				// entries, known only after the walk + parse.
 				dataFiles = append(dataFiles, cf)
@@ -204,6 +210,27 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		sz += blocks
 		return nil
 	})
+
+	if ctx.Err() != nil {
+		return
+	}
+	// Fast path: when no "-d" output exceeds GoBuildMaxAge AND total
+	// usage is within GoBuildHighMark, no "-d" entry can be age-pruned
+	// or size-trimmed this pass, so skip reading all "-a" index files
+	// (avoids pulling thousands of small files into page cache).
+	if !hasExpiredData && int64(sz) <= cfg.GoBuildHighMark {
+		if ageDeleted > 0 {
+			p.filesDeleted.WithLabelValues(bucket).Add(float64(ageDeleted))
+			p.bytesFreed.Add(float64(ageFreed))
+			log.Info("age prune", "bucket", bucket,
+				"files", ageDeleted, "freedGiB", float64(ageFreed)/(1<<30))
+		}
+		if ageFailed > 0 {
+			log.Warn("age prune removals failed",
+				"bucket", bucket, "files", ageFailed, "error", ageErr)
+		}
+		return
+	}
 
 	// Parse surviving index entries -> the set of "-d" outputs still
 	// referenced. Only "-a" files that survived the inline age prune
@@ -298,15 +325,16 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 }
 
 // pruneAgeBucketRoot is `find -type f -mtime +N -delete` plus the optional
-// `find -mindepth 1 -type d -empty -delete` some buckets carry.
+// `find -mindepth 1 -type d -empty -delete` some buckets carry. Empty
+// directory collapse is skipped when deleteOldFilesRoot removed 0 files.
 func (p *Pruner) pruneAgeBucketRoot(ctx context.Context, scRoot *os.Root, bucket string, maxAge time.Duration, emptyDirs bool, log *slog.Logger) {
 	dirRoot, err := openSubRootNoSymlink(scRoot, bucket)
 	if err != nil {
 		return
 	}
 	defer func() { _ = dirRoot.Close() }()
-	p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, log)
-	if emptyDirs {
+	deleted := p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, log)
+	if emptyDirs && deleted > 0 {
 		p.deleteEmptyDirsRoot(ctx, dirRoot, bucket, log)
 	}
 }
@@ -323,7 +351,7 @@ func (p *Pruner) deleteOldFiles(ctx context.Context, dir, bucket string, maxAge 
 	p.deleteOldFilesRoot(ctx, dirRoot, bucket, maxAge, log)
 }
 
-func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucket string, maxAge time.Duration, log *slog.Logger) {
+func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucket string, maxAge time.Duration, log *slog.Logger) int {
 	now := p.cfg.Clock.Now()
 	var n, failed int
 	var bytes int64
@@ -368,6 +396,7 @@ func (p *Pruner) deleteOldFilesRoot(ctx context.Context, dirRoot *os.Root, bucke
 		log.Warn("age prune removals failed",
 			"bucket", bucket, "files", failed, "error", lastErr)
 	}
+	return n
 }
 
 // deleteEmptyDirs is `find dir -mindepth 1 -type d -empty -delete`:
@@ -467,11 +496,28 @@ func (p *Pruner) capTopLevelDirsRoot(ctx context.Context, scRoot *os.Root, bucke
 		"freedGiB", float64(freed)/(1<<30))
 }
 
+// isNodeDepsStagingDir reports whether a depth-1 directory under
+// node-deps is a crashed ci-tool staging/lock dir rather than a live
+// <cksum> snapshot.
+func isNodeDepsStagingDir(name string) bool {
+	return strings.Contains(name, ".tmp-") ||
+		strings.Contains(name, ".oci-") ||
+		strings.Contains(name, ".old.") ||
+		strings.HasPrefix(name, ".oci-work-")
+}
+
+// isNodeDepsLockFile reports whether a depth-1 regular file under
+// node-deps is a ci-tool lock or staging temp file.
+func isNodeDepsLockFile(name string) bool {
+	return strings.HasSuffix(name, ".lock") || strings.Contains(name, ".tmp-")
+}
+
 // pruneNodeDeps is the node-deps bucket (<cksum> node_modules cache):
-// <cksum> dirs untouched for 7d, stale .lock-*/.tmp-* files older than
-// 60m, crashed *.tmp-* staging dirs older than 60m, then the 6→4GiB
-// cap. Every rm -rf is preceded by chmod -R u+w (bun install makes
-// trees read-only).
+// <cksum> dirs untouched for 7d, stale depth-1 *.lock/*.tmp-* files
+// older than 60m, crashed depth-1 staging dirs (*.tmp-*/.oci-*/.old.*/
+// .oci-work-*) older than 60m, then the 6→4GiB cap (skipped when fewer
+// than 2 snapshot dirs exist). Every rm -rf is preceded by chmod -R u+w
+// (bun install makes trees read-only).
 func (p *Pruner) pruneNodeDeps(ctx context.Context, sc string, cfg Config, log *slog.Logger) {
 	scRoot, err := openDirRootNoSymlink(sc)
 	if err != nil {
@@ -493,75 +539,73 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	defer func() { _ = dirRoot.Close() }()
 	now := p.cfg.Clock.Now()
 
-	// First-level <cksum> dirs older than the dir cap (-mtime +7 on
-	// the dir itself — content mtimes do not count).
-	if entries, err := fs.ReadDir(dirRoot.FS(), "."); err == nil {
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				break
-			}
-			if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil || now.Sub(info.ModTime()) <= cfg.NodeDepsDirMaxAge {
-				continue
-			}
-			if err := removeTreeRoot(dirRoot, e.Name()); err == nil {
-				log.Info("node-deps: aged cksum dir removed", "entry", e.Name())
-			} else {
-				log.Warn("node-deps: cksum dir removal failed",
-					"entry", e.Name(), "error", err)
-			}
-		}
-	} else {
-		log.Warn("node-deps: cannot list dir — aged cksum dirs not pruned",
+	entries, err := fs.ReadDir(dirRoot.FS(), ".")
+	if err != nil {
+		log.Warn("node-deps: cannot list dir — skipped",
 			"bucket", "node-deps", "error", err)
+		return
 	}
 
-	// Stale .lock-*/.tmp-* FILES at any depth (-mmin +60).
-	var nlocks, lockFailed int
+	var nlocks, lockFailed, snapshotDirs int
 	var lockErr error
-	_ = fs.WalkDir(dirRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
 		}
-		if err != nil {
-			log.Debug("node-deps: unreadable entry skipped",
-				"path", rel, "error", err)
-			return nil // unreadable entries are skipped, never fatal
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
 		}
-		if d.IsDir() || !d.Type().IsRegular() {
-			return nil
+		name := e.Name()
+		info, err := e.Info()
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
 		}
-		name := d.Name()
-		if !strings.HasPrefix(name, ".lock-") && !strings.HasPrefix(name, ".tmp-") {
-			return nil
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() || !isNodeDepsLockFile(name) {
+				continue
+			}
+			if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
+				continue
+			}
+			if err := unlinkRootNoFollow(dirRoot, name, 0); err == nil {
+				nlocks++
+				p.filesDeleted.WithLabelValues("node-deps").Inc()
+				p.bytesFreed.Add(float64(entryBlocks(info)))
+			} else {
+				lockFailed++
+				lockErr = err
+			}
+			continue
 		}
-		info, err := d.Info()
-		if err != nil {
-			log.Debug("node-deps: unreadable entry skipped",
-				"path", rel, "error", err)
-			return nil // unreadable entries are skipped, never fatal
+
+		if isNodeDepsStagingDir(name) {
+			if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
+				continue
+			}
+			if err := removeTreeRoot(dirRoot, name); err == nil {
+				log.Info("node-deps: stale staging dir removed", "entry", name)
+			} else {
+				log.Warn("node-deps: staging dir removal failed",
+					"entry", name, "error", err)
+			}
+			continue
 		}
-		if now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
-			return nil
+
+		if strings.HasPrefix(name, ".") {
+			continue
 		}
-		if err := unlinkRootNoFollow(dirRoot, rel, 0); err == nil {
-			nlocks++
-			p.filesDeleted.WithLabelValues("node-deps").Inc()
-			// st.Blocks×512, not Size(): bytesFreed is "what the disk
-			// actually got back" — the same du-style units the caps
-			// and every other bytesFreed site report (a sparse or
-			// tail-packed lock file's Size() can wildly exceed or
-			// fall short of its footprint).
-			p.bytesFreed.Add(float64(entryBlocks(info)))
-		} else {
-			lockFailed++
-			lockErr = err
+		if now.Sub(info.ModTime()) > cfg.NodeDepsDirMaxAge {
+			if err := removeTreeRoot(dirRoot, name); err == nil {
+				log.Info("node-deps: aged cksum dir removed", "entry", name)
+			} else {
+				log.Warn("node-deps: cksum dir removal failed",
+					"entry", name, "error", err)
+			}
+			continue
 		}
-		return nil
-	})
+		snapshotDirs++
+	}
+
 	if nlocks > 0 {
 		log.Info("node-deps: stale lock/tmp files removed", "files", nlocks)
 	}
@@ -570,32 +614,212 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 			"files", lockFailed, "error", lockErr)
 	}
 
-	// Crashed <cksum>.tmp-<nanos> staging DIRS at depth 1 (snapshot
-	// save crash — a dir, never empty, so rm -rf not -delete).
-	if entries, err := fs.ReadDir(dirRoot.FS(), "."); err == nil {
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				break
-			}
-			if !e.IsDir() || e.Type()&fs.ModeSymlink != 0 || !strings.Contains(e.Name(), ".tmp-") {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil || now.Sub(info.ModTime()) <= cfg.NodeDepsLockAge {
-				continue
-			}
-			if err := removeTreeRoot(dirRoot, e.Name()); err == nil {
-				log.Info("node-deps: stale staging dir removed", "entry", e.Name())
-			} else {
-				log.Warn("node-deps: staging dir removal failed",
-					"entry", e.Name(), "error", err)
+	if snapshotDirs >= 2 {
+		p.capTopLevelDirsRoot(ctx, scRoot, "node-deps",
+			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
+	}
+}
+
+// capBucketFilesRoot bounds flat/nested file buckets (e.g. turbo) by
+// removing oldest regular files until total allocated blocks drop to
+// <= low, then collapsing any empty directories.
+func (p *Pruner) capBucketFilesRoot(ctx context.Context, scRoot *os.Root, bucket string, high, low int64, log *slog.Logger) {
+	dirRoot, err := openSubRootNoSymlink(scRoot, bucket)
+	if err != nil {
+		return
+	}
+	defer func() { _ = dirRoot.Close() }()
+	sz := diskUsageRoot(ctx, dirRoot)
+	if ctx.Err() != nil || int64(sz) <= high {
+		return
+	}
+	need := int64(sz) - low
+	var acc, freed int64
+	var deleted, failed int
+	var lastErr error
+	for _, f := range filesByAgeRoot(ctx, dirRoot) {
+		if ctx.Err() != nil || acc >= need {
+			break
+		}
+		acc += f.size
+		if err := unlinkRootNoFollow(dirRoot, f.path, 0); err == nil {
+			deleted++
+			freed += f.size
+			p.filesDeleted.WithLabelValues(bucket).Inc()
+			p.bytesFreed.Add(float64(f.size))
+		} else {
+			failed++
+			lastErr = err
+		}
+	}
+	if deleted > 0 {
+		p.deleteEmptyDirsRoot(ctx, dirRoot, bucket, log)
+	}
+	if failed > 0 {
+		log.Warn(bucket+": trim removals failed", "files", failed, "error", lastErr)
+	}
+	log.Info(bucket+" trimmed",
+		"beforeGiB", float64(sz)/(1<<30),
+		"freedGiB", float64(freed)/(1<<30))
+}
+
+// pruneMiseRoot runs bounded GC on mise when its total size exceeds
+// MiseHighMark (default 10 GiB), removing oldest unused
+// installs/<tool>/<ver> dirs older than MiseMaxAge (default 30d)
+// until freed >= sz - MiseLowMark.
+func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+	miseRoot, err := openSubRootNoSymlink(scRoot, "mise")
+	if err != nil {
+		return
+	}
+	defer func() { _ = miseRoot.Close() }()
+	sz := diskUsageRoot(ctx, miseRoot)
+	if ctx.Err() != nil || int64(sz) <= cfg.MiseHighMark {
+		return
+	}
+	installsRoot, err := openSubRootNoSymlink(miseRoot, "installs")
+	if err != nil {
+		return
+	}
+	defer func() { _ = installsRoot.Close() }()
+
+	now := p.cfg.Clock.Now()
+	type miseCandidate struct {
+		tool    string
+		ver     string
+		size    int64
+		modTime time.Time
+	}
+	var candidates []miseCandidate
+	tools, err := fs.ReadDir(installsRoot.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, te := range tools {
+		if ctx.Err() != nil {
+			return
+		}
+		if !te.IsDir() || te.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		toolRoot, err := openSubRootNoSymlink(installsRoot, te.Name())
+		if err != nil {
+			continue
+		}
+		vers, verr := fs.ReadDir(toolRoot.FS(), ".")
+		if verr == nil {
+			for _, ve := range vers {
+				if ctx.Err() != nil {
+					_ = toolRoot.Close()
+					return
+				}
+				if !ve.IsDir() || ve.Type()&fs.ModeSymlink != 0 {
+					continue
+				}
+				info, ierr := ve.Info()
+				if ierr != nil || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) <= cfg.MiseMaxAge {
+					continue
+				}
+				verRoot, oerr := openSubRootNoSymlink(toolRoot, ve.Name())
+				if oerr != nil {
+					continue
+				}
+				vsz := diskUsageRoot(ctx, verRoot)
+				_ = verRoot.Close()
+				candidates = append(candidates, miseCandidate{
+					tool:    te.Name(),
+					ver:     ve.Name(),
+					size:    int64(vsz),
+					modTime: info.ModTime(),
+				})
 			}
 		}
-	} else {
-		log.Warn("node-deps: cannot list dir — stale staging dirs not pruned",
-			"bucket", "node-deps", "error", err)
+		_ = toolRoot.Close()
 	}
 
-	p.capTopLevelDirsRoot(ctx, scRoot, "node-deps",
-		cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
+	slices.SortFunc(candidates, func(a, b miseCandidate) int {
+		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
+	})
+	need := int64(sz) - cfg.MiseLowMark
+	var freed int64
+	var removed int
+	for _, c := range candidates {
+		if ctx.Err() != nil || freed >= need {
+			break
+		}
+		toolRoot, err := openSubRootNoSymlink(installsRoot, c.tool)
+		if err != nil {
+			continue
+		}
+		rerr := removeTreeRoot(toolRoot, c.ver)
+		_ = toolRoot.Close()
+		if rerr == nil {
+			freed += c.size
+			removed++
+			p.bytesFreed.Add(float64(c.size))
+		} else {
+			log.Warn("mise: version dir removal failed",
+				"tool", c.tool, "version", c.ver, "error", rerr)
+		}
+	}
+	if removed > 0 {
+		log.Info("mise trimmed",
+			"dirs", removed,
+			"beforeGiB", float64(sz)/(1<<30),
+			"freedGiB", float64(freed)/(1<<30))
+	}
+}
+
+// pruneGoModRoot runs bounded GC on go-mod when total usage exceeds
+// GoModHighMark (default 10 GiB), unlinking oldest files (older than
+// ccGoBuildGraceAge so active downloads stay safe) until GoModLowMark
+// is satisfied. Handles read-only GOMODCACHE directories via u+w.
+func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+	goModRoot, err := openSubRootNoSymlink(scRoot, "go-mod")
+	if err != nil {
+		return
+	}
+	defer func() { _ = goModRoot.Close() }()
+	sz := diskUsageRoot(ctx, goModRoot)
+	if ctx.Err() != nil || int64(sz) <= cfg.GoModHighMark {
+		return
+	}
+	now := p.cfg.Clock.Now()
+	need := int64(sz) - cfg.GoModLowMark
+	var acc, freed int64
+	var deleted, failed int
+	var lastErr error
+	for _, f := range filesByAgeRoot(ctx, goModRoot) {
+		if ctx.Err() != nil || acc >= need {
+			break
+		}
+		if now.Sub(f.modTime) < ccGoBuildGraceAge {
+			continue
+		}
+		acc += f.size
+		err := unlinkRootNoFollow(goModRoot, f.path, 0)
+		if err != nil {
+			chmodDirWritableRootFD(goModRoot, path.Dir(f.path))
+			err = unlinkRootNoFollow(goModRoot, f.path, 0)
+		}
+		if err == nil {
+			deleted++
+			freed += f.size
+			p.filesDeleted.WithLabelValues("go-mod").Inc()
+			p.bytesFreed.Add(float64(f.size))
+		} else {
+			failed++
+			lastErr = err
+		}
+	}
+	if deleted > 0 {
+		p.deleteEmptyDirsRoot(ctx, goModRoot, "go-mod", log)
+		log.Info("go-mod trimmed",
+			"files", deleted,
+			"beforeGiB", float64(sz)/(1<<30),
+			"freedGiB", float64(freed)/(1<<30))
+	}
+	if failed > 0 {
+		log.Warn("go-mod trim removals failed", "files", failed, "error", lastErr)
+	}
 }

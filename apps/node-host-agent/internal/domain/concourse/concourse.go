@@ -26,6 +26,21 @@ const (
 	// CachePerm is forced on shared-cache and its first-level entries so
 	// unprivileged jobs can write through the /shared-cache bind mount.
 	CachePerm os.FileMode = 0o777
+
+	// NxCachePerm is forced on shared-cache/nx and shared-cache/pr/nx:
+	// Nx refuses cache directories outside the workspace that are
+	// world-writable (o+w), while owner 4294967294:4294967294 with 0755
+	// lets unprivileged task containers write without o+w.
+	NxCachePerm os.FileMode = 0o755
+
+	// HostPrunedMarker is written by concourseinit inside shared-cache so
+	// in-container ci-tool cache_evict knows host concoursecache owns
+	// eviction asynchronously.
+	HostPrunedMarker = ".host-pruned"
+
+	// TrashDirPrefix prefixes atomic wipe staging dirs created by
+	// worker_init.go and deleted asynchronously by concoursecache.
+	TrashDirPrefix = ".trash-"
 )
 
 // ChownFD applies ownership to an already-opened fd. Nil defaults to DefaultChownFD.

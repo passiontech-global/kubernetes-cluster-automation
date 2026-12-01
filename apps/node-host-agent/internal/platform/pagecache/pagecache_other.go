@@ -8,3 +8,5 @@ import "os"
 // (DaemonSet + standalone systemd), the stub keeps `go test` usable
 // on dev machines.
 func dontNeed(_ *os.File) {}
+
+func dontNeedFD(_ int) {}

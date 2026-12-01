@@ -38,6 +38,8 @@ package concoursecache
 import (
 	"context"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +58,10 @@ var pvcNameRe = kubeutil.PVCNameRe
 // schedule — 15m vs the 30m the prune ran inside the janitor.
 const DefaultInterval = 15 * time.Minute
 
+// DefaultTrashInterval is the fast background cadence for draining
+// .trash-* directories created by zero-downtime worker wipes.
+const DefaultTrashInterval = 30 * time.Second
+
 // prune.sh constants. Size thresholds were KiB (du -sk); here bytes.
 const (
 	ccOwner       = concourse.CacheOwner
@@ -64,8 +70,27 @@ const (
 	ccGoBuildLow  = 8 << 30  //  8388608 KiB
 	ccBuildHigh   = 4 << 30  //  4194304 KiB
 	ccBuildLow    = 2 << 30  //  2097152 KiB
-	ccNodeDepsHi  = 6 << 30  //  6291456 KiB
-	ccNodeDepsLow = 4 << 30  //  4194304 KiB
+	ccTurboHigh   = 4 << 30
+	ccTurboLow    = 2 << 30
+	ccNodeDepsHi  = 6 << 30 //  6291456 KiB
+	ccNodeDepsLow = 4 << 30 //  4194304 KiB
+	ccMiseHigh    = 10 << 30
+	ccMiseLow     = 6 << 30
+	ccMiseMaxAge  = 30 * 24 * time.Hour
+	ccGoModHigh   = 10 << 30
+	ccGoModLow    = 6 << 30
+
+	ccTrashMinAge     = 5 * time.Second
+	ccTrashWorkers    = 2
+	ccTrashYieldEvery = 256
+	ccTrashYieldSleep = 5 * time.Millisecond
+
+	// Heavy full-tree scans (mise/go-mod bounded GC, PVC disk-usage
+	// gauges) run at most once per SlowScanInterval while disk/inode
+	// pressure stays below SlowScanPressurePct, avoiding 500k-inode
+	// walks every 15m that inflate page-cache/dentry slab RAM.
+	ccSlowScanInterval    = time.Hour
+	ccSlowScanPressurePct = 60.0
 
 	// Filesystem-pressure thresholds (used percent) for the H3 early
 	// trigger — see Config.DiskHighPct/DiskCritPct.
@@ -106,15 +131,30 @@ type Config struct {
 	ArtifactMaxAge time.Duration // build+coverage -mtime +1
 	BuildHighMark  int64         // du > 4GiB
 	BuildLowMark   int64         // oldest <key> dirs to <= 2GiB
+	TurboHighMark  int64         // du > 4GiB
+	TurboLowMark   int64         // oldest files to <= 2GiB
 
 	StaleMaxAge time.Duration // affected+ytt -mtime +2
-	GraphMaxAge time.Duration // nx+moon -mtime +7
-	ToolMaxAge  time.Duration // trivy/sonar/… -mtime +14
+	GraphMaxAge time.Duration // nx+moon+turbo -mtime +7
+	ToolMaxAge  time.Duration // trivy/sonar/npm/pnpm/cargo/… -mtime +14
+
+	MiseHighMark int64         // du > 10GiB
+	MiseLowMark  int64         // oldest unused installs/<tool>/<ver> to <= 6GiB
+	MiseMaxAge   time.Duration // unused > 30d
+
+	GoModHighMark int64 // du > 10GiB
+	GoModLowMark  int64 // oldest entries to <= 6GiB
 
 	NodeDepsDirMaxAge time.Duration // <cksum> dirs -mtime +7
-	NodeDepsLockAge   time.Duration // .lock-*/.tmp-*/staging -mmin +60
+	NodeDepsLockAge   time.Duration // *.lock/*.tmp-*/.oci-*/.old.*/.oci-work-* -mmin +60
 	NodeDepsHighMark  int64         // du > 6GiB
 	NodeDepsLowMark   int64         // oldest <cksum> dirs to <= 4GiB
+
+	TrashInterval time.Duration // async .trash-* scan cadence (default 30s)
+	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
+
+	SlowScanInterval    time.Duration // heavy du/mise/go-mod cadence when disk calm (default 60m)
+	SlowScanPressurePct float64       // force heavy scan every sweep at/above this used % (default 60)
 
 	// DiskHighPct/DiskCritPct are used-percent thresholds on the
 	// filesystem holding a shared-cache — the H3 early trigger. The
@@ -168,6 +208,12 @@ func (c *Config) applyDefaults() {
 	if c.BuildLowMark <= 0 {
 		c.BuildLowMark = ccBuildLow
 	}
+	if c.TurboHighMark <= 0 {
+		c.TurboHighMark = ccTurboHigh
+	}
+	if c.TurboLowMark <= 0 {
+		c.TurboLowMark = ccTurboLow
+	}
 	if c.StaleMaxAge <= 0 {
 		c.StaleMaxAge = 72 * time.Hour // -mtime +2
 	}
@@ -176,6 +222,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.ToolMaxAge <= 0 {
 		c.ToolMaxAge = 15 * 24 * time.Hour // -mtime +14
+	}
+	if c.MiseHighMark <= 0 {
+		c.MiseHighMark = ccMiseHigh
+	}
+	if c.MiseLowMark <= 0 {
+		c.MiseLowMark = ccMiseLow
+	}
+	if c.MiseMaxAge <= 0 {
+		c.MiseMaxAge = ccMiseMaxAge
+	}
+	if c.GoModHighMark <= 0 {
+		c.GoModHighMark = ccGoModHigh
+	}
+	if c.GoModLowMark <= 0 {
+		c.GoModLowMark = ccGoModLow
 	}
 	if c.NodeDepsDirMaxAge <= 0 {
 		c.NodeDepsDirMaxAge = 8 * 24 * time.Hour // -mtime +7
@@ -188,6 +249,20 @@ func (c *Config) applyDefaults() {
 	}
 	if c.NodeDepsLowMark <= 0 {
 		c.NodeDepsLowMark = ccNodeDepsLow
+	}
+	if c.TrashInterval <= 0 {
+		c.TrashInterval = DefaultTrashInterval
+	}
+	if c.TrashMinAge == 0 {
+		c.TrashMinAge = ccTrashMinAge
+	} else if c.TrashMinAge < 0 {
+		c.TrashMinAge = 0
+	}
+	if c.SlowScanInterval <= 0 {
+		c.SlowScanInterval = ccSlowScanInterval
+	}
+	if c.SlowScanPressurePct <= 0 {
+		c.SlowScanPressurePct = ccSlowScanPressurePct
 	}
 	if c.DiskHighPct <= 0 {
 		c.DiskHighPct = ccDiskHighPct
@@ -209,9 +284,21 @@ func (c *Config) applyDefaults() {
 type Pruner struct {
 	cfg Config
 
-	cycles       *prometheus.CounterVec // result: ok|abort
-	filesDeleted *prometheus.CounterVec // bucket label
-	bytesFreed   prometheus.Counter
+	cycles            *prometheus.CounterVec // result: ok|abort
+	filesDeleted      *prometheus.CounterVec // bucket label
+	bytesFreed        prometheus.Counter
+	baggageclaimBytes prometheus.Gauge
+	trashBytes        prometheus.Gauge
+	sharedCacheBytes  prometheus.Gauge
+	trashDirsDeleted  prometheus.Counter
+	trashBytesFreed   prometheus.Counter
+
+	trashMu      sync.Mutex
+	trashGaugeMu sync.Mutex
+	trashGen     atomic.Uint64
+
+	slowScanMu   sync.Mutex
+	lastSlowScan time.Time
 }
 
 // New returns a pruner and registers its metrics
@@ -231,8 +318,30 @@ func New(cfg Config, reg prometheus.Registerer) (*Pruner, error) {
 		Name: "node_host_agent_concourse_cache_bytes_freed_total",
 		Help: "Bytes freed by the shared-cache pruner (file sizes/du).",
 	})
+	p.baggageclaimBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_concourse_baggageclaim_bytes",
+		Help: "Bytes in Concourse worker PVC baggageclaim/containerd directories (excludes shared-cache and .trash-*).",
+	})
+	p.trashBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_concourse_trash_bytes",
+		Help: "Bytes in Concourse worker PVC .trash-* directories pending async deletion.",
+	})
+	p.sharedCacheBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "node_host_agent_concourse_shared_cache_bytes",
+		Help: "Total bytes in Concourse worker PVC shared-cache directories.",
+	})
+	p.trashDirsDeleted = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "node_host_agent_concourse_trash_dirs_deleted_total",
+		Help: "Concourse worker .trash-* directories removed asynchronously.",
+	})
+	p.trashBytesFreed = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "node_host_agent_concourse_trash_bytes_freed_total",
+		Help: "Bytes freed by asynchronous Concourse .trash-* cleanup.",
+	})
 	if err := subframe.RegisterAll(reg,
-		p.cycles, p.filesDeleted, p.bytesFreed); err != nil {
+		p.cycles, p.filesDeleted, p.bytesFreed,
+		p.baggageclaimBytes, p.trashBytes, p.sharedCacheBytes,
+		p.trashDirsDeleted, p.trashBytesFreed); err != nil {
 		return nil, err
 	}
 	return p, nil

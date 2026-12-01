@@ -199,7 +199,7 @@ func TestNodeDepsCtxCancel(t *testing.T) {
 	old := filepath.Join(nd, "cksum-old")
 	ccFile(t, filepath.Join(old, "f"), 4, 0)
 	ccDir(t, old, 9*24*time.Hour)
-	lock := ccFile(t, filepath.Join(nd, ".lock-x"), 4, 62*time.Minute)
+	lock := ccFile(t, filepath.Join(nd, "cksum.lock"), 4, 62*time.Minute)
 
 	p := ccPruner(t, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -227,22 +227,15 @@ func TestNodeDepsUnreadableDir(t *testing.T) {
 	ccPresent(t, nd) // nothing removed, nothing panicked
 }
 
-// node-deps: a stale lock file inside a read-only dir fails its
-// remove → lockFailed tally + warn; an aged cksum dir under a
-// read-only parent defeats even removeTree's chmod retry → warn.
+// node-deps: a stale depth-1 lock file, aged cksum dir, and staging
+// dir under a read-only node-deps dir fail their removals → warn only.
 func TestNodeDepsRemoveFailures(t *testing.T) {
 	ccNoPerms(t)
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("ndr"))
 	nd := filepath.Join(sc, "node-deps")
 
-	ro := filepath.Join(nd, "ro")
-	lock := ccFile(t, filepath.Join(ro, ".lock-stuck"), 4, 62*time.Minute)
-	if err := os.Chmod(ro, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chmod(ro, 0o755) }()
-
+	lock := ccFile(t, filepath.Join(nd, "cksum.lock"), 4, 62*time.Minute)
 	aged := filepath.Join(nd, "cksum-aged")
 	ccFile(t, filepath.Join(aged, "f"), 4, 0)
 	ccDir(t, aged, 9*24*time.Hour)

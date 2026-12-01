@@ -145,6 +145,47 @@ func diskUsageRoot(ctx context.Context, root *os.Root) uint64 {
 	return total
 }
 
+// diskUsageSameDevDedupeRoot sums allocated blocks (st_blocks×512)
+// under root while staying on expectedDev (skipping mounted overlayfs
+// or tmpfs submounts inside active Concourse workdirs) and counting
+// each multi-link inode at most once in seenInos.
+func diskUsageSameDevDedupeRoot(ctx context.Context, root *os.Root, expectedDev uint64, seenInos map[uint64]struct{}) uint64 {
+	var total uint64
+	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if err != nil {
+			logger().Debug("du: unreadable entry skipped",
+				"path", rel, "error", err)
+			return nil // unreadable entries are skipped, never fatal
+		}
+		info, err := d.Info()
+		if err != nil {
+			logger().Debug("du: unreadable entry skipped",
+				"path", rel, "error", err)
+			return nil // unreadable entries are skipped, never fatal
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			if expectedDev != 0 && st.Dev != expectedDev {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if !d.IsDir() && st.Nlink > 1 && seenInos != nil {
+				if _, dup := seenInos[st.Ino]; dup {
+					return nil
+				}
+				seenInos[st.Ino] = struct{}{}
+			}
+		}
+		total += entryBlocks(info)
+		return nil
+	})
+	return total
+}
+
 // diskUsageByTopDir is diskUsage plus the per-first-level-component
 // split the size caps need — one tree walk instead of a du per
 // <key>/<cksum> dir. perDir is keyed by the component NAME under

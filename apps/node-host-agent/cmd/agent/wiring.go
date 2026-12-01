@@ -197,13 +197,7 @@ func (w *wiring) descriptors() []Descriptor {
 				if err != nil {
 					return nil, err
 				}
-				return []agent.Subsystem{cycle.Every(
-					"concourse-cache", knobs.Interval,
-					func(ctx context.Context) {
-						if err := pr.Sweep(ctx, knobs.CacheRoot); err != nil {
-							logger().Error("concourse cache sweep failed", "error", err)
-						}
-					})}, nil
+				return []agent.Subsystem{pr.Runner(knobs.CacheRoot, knobs.Interval)}, nil
 			},
 		},
 		// apiprober: apiserver watch-cache wedge guard.

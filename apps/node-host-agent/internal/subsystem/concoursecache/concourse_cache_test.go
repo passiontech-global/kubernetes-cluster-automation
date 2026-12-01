@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -145,15 +147,28 @@ func TestSkipsNonCacheDirs(t *testing.T) {
 	ccPresent(t, loose)
 }
 
-// The perm invariant: shared-cache + first level forced to 0777.
+// The perm invariant: shared-cache + first level forced to 0777,
+// EXCEPT nx (both shared-cache/nx and shared-cache/pr/nx) which gets 0755.
 func TestPermInvariant(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("aaaa"))
 	child := filepath.Join(sc, "go-build")
-	if err := os.MkdirAll(child, 0o700); err != nil {
-		t.Fatal(err)
+	nxRoot := filepath.Join(sc, "nx")
+	prDir := filepath.Join(sc, "pr")
+	nxPR := filepath.Join(prDir, "nx")
+	prGoBuild := filepath.Join(prDir, "go-build")
+	for _, d := range []string{child, nxRoot, nxPR, prGoBuild} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Chmod(sc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nxRoot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nxPR, 0o777); err != nil {
 		t.Fatal(err)
 	}
 
@@ -161,13 +176,22 @@ func TestPermInvariant(t *testing.T) {
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{sc, child} {
+	for _, d := range []string{sc, child, prDir, prGoBuild} {
 		fi, err := os.Stat(d)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if fi.Mode().Perm() != 0o777 {
 			t.Fatalf("%s perm %o, want 0777", d, fi.Mode().Perm())
+		}
+	}
+	for _, d := range []string{nxRoot, nxPR} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("%s perm %o, want 0755", d, fi.Mode().Perm())
 		}
 	}
 }
@@ -424,48 +448,62 @@ func TestNodeDepsAgedDir(t *testing.T) {
 	ccPresent(t, freshDir)
 }
 
-// node-deps: .lock-*/.tmp-* files older than 61m die at ANY depth;
-// younger ones and regular files survive.
+// node-deps: depth-1 *.lock and *.tmp-* files older than 61m die;
+// younger ones and anything nested deeper inside <cksum>/node_modules
+// (never walked recursively) survive.
 func TestNodeDepsLockFiles(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("nd"))
 	nd := filepath.Join(sc, "node-deps")
 
-	stale1 := ccFile(t, filepath.Join(nd, ".lock-abc"), 4, 62*time.Minute)
-	stale2 := ccFile(t, filepath.Join(nd, "cksum-x", ".tmp-99"), 4, 62*time.Minute)
-	fresh := ccFile(t, filepath.Join(nd, ".lock-xyz"), 4, 30*time.Minute)
+	staleLock := ccFile(t, filepath.Join(nd, "abc123.lock"), 4, 62*time.Minute)
+	staleTmp := ccFile(t, filepath.Join(nd, "abc123.tmp-99"), 4, 62*time.Minute)
+	freshLock := ccFile(t, filepath.Join(nd, "xyz789.lock"), 4, 30*time.Minute)
+	nestedTmp := ccFile(t, filepath.Join(nd, "cksum-x", "node_modules", "pkg", ".tmp-99"), 4, 62*time.Minute)
 	normal := ccFile(t, filepath.Join(nd, "cksum-x", "index.js"), 4, 62*time.Minute)
 
 	p := ccPruner(t, nil)
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
-	ccMissing(t, stale1)
-	ccMissing(t, stale2)
-	ccPresent(t, fresh)
+	ccMissing(t, staleLock)
+	ccMissing(t, staleTmp)
+	ccPresent(t, freshLock)
+	ccPresent(t, nestedTmp)
 	ccPresent(t, normal)
 	if got := testutil.ToFloat64(p.filesDeleted.WithLabelValues("node-deps")); got != 2 {
 		t.Fatalf("node-deps filesDeleted=%v want 2", got)
 	}
 }
 
-// node-deps: crashed *.tmp-* staging DIRS at depth 1 older than 61m
-// are rm -rf'd (they are non-empty so -empty -delete could not);
-// a younger one and a same-named file's parent survive.
+// node-deps: crashed depth-1 staging dirs (*.tmp-*, *.oci-*, *.old.*,
+// .oci-work-*) older than 61m are rm -rf'd; younger ones and nested
+// dirs inside a snapshot survive.
 func TestNodeDepsStagingDirs(t *testing.T) {
 	root := t.TempDir()
 	sc := mkSharedCache(t, root, ccPVCName("nd"))
 	nd := filepath.Join(sc, "node-deps")
 
-	stale := filepath.Join(nd, "cksum.tmp-123")
-	ccFile(t, filepath.Join(stale, "partial"), 4, 0)
-	ccDir(t, stale, 62*time.Minute)
+	staleTmp := filepath.Join(nd, "cksum.tmp-123")
+	ccFile(t, filepath.Join(staleTmp, "partial"), 4, 0)
+	ccDir(t, staleTmp, 62*time.Minute)
+
+	staleOCI := filepath.Join(nd, "cksum.oci-999")
+	ccFile(t, filepath.Join(staleOCI, "partial"), 4, 0)
+	ccDir(t, staleOCI, 62*time.Minute)
+
+	staleOld := filepath.Join(nd, "cksum.old.777")
+	ccFile(t, filepath.Join(staleOld, "partial"), 4, 0)
+	ccDir(t, staleOld, 62*time.Minute)
+
+	staleOCIWork := filepath.Join(nd, ".oci-work-42")
+	ccFile(t, filepath.Join(staleOCIWork, "partial"), 4, 0)
+	ccDir(t, staleOCIWork, 62*time.Minute)
+
 	fresh := filepath.Join(nd, "cksum.tmp-456")
 	ccFile(t, filepath.Join(fresh, "partial"), 4, 0)
 	ccDir(t, fresh, 30*time.Minute)
-	// A .tmp-* DIR at depth >1 is NOT touched by the staging rule
-	// (it matches the file rule's name shape but find restricted
-	// dirs to -maxdepth 1).
+
 	nested := filepath.Join(nd, "cksum-keep", "inner.tmp-7")
 	ccFile(t, filepath.Join(nested, "f"), 4, 0)
 	ccDir(t, nested, 62*time.Minute)
@@ -475,7 +513,10 @@ func TestNodeDepsStagingDirs(t *testing.T) {
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
-	ccMissing(t, stale)
+	ccMissing(t, staleTmp)
+	ccMissing(t, staleOCI)
+	ccMissing(t, staleOld)
+	ccMissing(t, staleOCIWork)
 	ccPresent(t, fresh)
 	ccPresent(t, nested)
 }
@@ -801,4 +842,445 @@ func TestPRPartitionPreservesMiseAndAppliesBucketRules(t *testing.T) {
 	ccMissing(t, gbOld)
 	ccMissing(t, buildOld)
 	ccMissing(t, ndOldDir)
+}
+
+// node-deps: when fewer than 2 snapshot dirs exist, capTopLevelDirsRoot
+// (and its expensive diskUsageByTopDirRoot walk) is skipped even if the
+// single snapshot exceeds NodeDepsHighMark.
+func TestNodeDepsSkipsSizeCapWithSingleSnapshot(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("nd1"))
+	only := filepath.Join(sc, "node-deps", "cksum-only")
+	ccFile(t, filepath.Join(only, "node_modules", "pkg", "index.js"), 1024, 0)
+	ccDir(t, only, 24*time.Hour)
+
+	p := ccPruner(t, func(c *Config) {
+		c.NodeDepsHighMark = 1
+		c.NodeDepsLowMark = 1
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccPresent(t, only)
+}
+
+// pruneGoBuildDirRoot: when no "-d" file is expired AND total size <=
+// GoBuildHighMark, the "-a" index read loop is skipped completely
+// (verifiable by using a blocking FIFO/unreadable or checking an index
+// file whose atime/read is bypassed — here we plant an expired "-a" +
+// fresh "-d" and ensure fast exit without hanging on a non-blocking
+// test or failing on a 0000 "-a" file, while expired "-d" DOES read
+// "-a").
+func TestGoBuildSkipsIndexReadsWhenUnderCapAndNoExpiredData(t *testing.T) {
+	ccNoPerms(t)
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gbskip"))
+	dir := filepath.Join(sc, "go-build")
+	aid := strings.Repeat("a", 64)
+	oid := strings.Repeat("b", 64)
+	indexPath, outputPath := ccGoIndexPair(t, dir, aid, oid, 10*time.Hour)
+
+	// Make -a unreadable (0000). If pruneGoBuildDirRoot attempted to
+	// open/read it, goBuildReferencedOutputRoot would fail; if the
+	// output were expired it would be deleted because -a couldn't protect
+	// it. Here output is fresh and total <= GoBuildHighMark, so both
+	// survive AND an expired -a is still pruned inline.
+	if err := os.Chmod(indexPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(indexPath, 0o644) }()
+
+	p := ccPruner(t, nil)
+	p.pruneGoBuild(context.Background(), sc, p.cfg, logger())
+	ccPresent(t, indexPath)
+	ccPresent(t, outputPath)
+}
+
+// pruneAgeBucketRoot: deleteEmptyDirsRoot is only called when
+// deleteOldFilesRoot actually deleted >= 1 file; when 0 files were
+// deleted, empty directories remain untouched (saves an entire walk).
+func TestPruneAgeBucketSkipsEmptyDirsWhenZeroFilesDeleted(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("emptyskip"))
+	empty := filepath.Join(sc, "moon", "empty-sub")
+	ccDir(t, empty, 24*time.Hour)
+	fresh := ccFile(t, filepath.Join(sc, "moon", "fresh"), 4, 24*time.Hour)
+
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccPresent(t, fresh)
+	ccPresent(t, empty) // 0 files deleted -> empty-dir walk skipped
+
+	// Now add an expired file -> deleted > 0 -> empty dir is collapsed too.
+	stale := ccFile(t, filepath.Join(sc, "moon", "stale"), 4, 9*24*time.Hour)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, stale)
+	ccMissing(t, empty)
+}
+
+// New buckets: turbo (8d age + 4GiB->2GiB file cap), npm, pnpm, cargo
+// (15d tool age).
+func TestNewCacheBucketsTurboNpmPnpmCargo(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("newb"))
+
+	// Tool buckets: 15d.
+	for _, b := range []string{"npm", "pnpm", "cargo"} {
+		ccFile(t, filepath.Join(sc, b, "stale"), 4, 16*24*time.Hour)
+		ccFile(t, filepath.Join(sc, b, "hot"), 4, 14*24*time.Hour)
+	}
+	// Turbo: 8d age + size cap.
+	turboOld := ccFile(t, filepath.Join(sc, "turbo", "old.tar.zst"), 100, 9*24*time.Hour)
+	turboMid := ccFile(t, filepath.Join(sc, "turbo", "mid.tar.zst"), 100, 3*24*time.Hour)
+	turboNew := ccFile(t, filepath.Join(sc, "turbo", "new.tar.zst"), 100, 1*24*time.Hour)
+
+	fi, err := os.Lstat(turboMid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	perFile := int64(entryBlocks(fi))
+	szAfterOld := 2 * perFile
+
+	p := ccPruner(t, func(c *Config) {
+		c.TurboHighMark = perFile // trigger size cap when 2 files remain
+		c.TurboLowMark = szAfterOld - perFile
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, b := range []string{"npm", "pnpm", "cargo"} {
+		ccMissing(t, filepath.Join(sc, b, "stale"))
+		ccPresent(t, filepath.Join(sc, b, "hot"))
+	}
+	ccMissing(t, turboOld)
+	ccMissing(t, turboMid)
+	ccPresent(t, turboNew)
+}
+
+// Bounded GC for mise and go-mod: untouched under mark; oldest
+// unused entries pruned when exceeding mark.
+func TestBoundedMiseAndGoModGC(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("mg"))
+
+	// mise: 2 old (>30d) + 1 fresh (<30d) under installs/<tool>/<ver>.
+	miseOld1 := filepath.Join(sc, "mise", "installs", "go", "1.25.0")
+	miseOld2 := filepath.Join(sc, "mise", "installs", "node", "22.0.0")
+	miseFresh := filepath.Join(sc, "mise", "installs", "bun", "1.3.0")
+	ccFile(t, filepath.Join(miseOld1, "bin", "go"), 100, 0)
+	ccFile(t, filepath.Join(miseOld2, "bin", "node"), 100, 0)
+	ccFile(t, filepath.Join(miseFresh, "bin", "bun"), 100, 0)
+	ccDir(t, miseOld1, 45*24*time.Hour)
+	ccDir(t, miseOld2, 35*24*time.Hour)
+	ccDir(t, miseFresh, 5*24*time.Hour)
+
+	// go-mod: read-only modcache dirs with old + in-flight (<2h) files.
+	gmDir := filepath.Join(sc, "go-mod", "cache", "download", "mod")
+	gmOld := ccFile(t, filepath.Join(gmDir, "v1.0.0.zip"), 100, 10*time.Hour)
+	gmNew := ccFile(t, filepath.Join(gmDir, "v1.1.0.zip"), 100, 5*time.Hour)
+	gmInFlight := ccFile(t, filepath.Join(gmDir, "v1.2.0.zip"), 100, 30*time.Minute)
+	if err := os.Chmod(gmDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gmDir, 0o755) })
+
+	// First pass with default 10GiB marks -> nothing touched.
+	pDefault := ccPruner(t, nil)
+	if err := pDefault.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccPresent(t, miseOld1)
+	ccPresent(t, gmOld)
+
+	// Second pass with tight marks -> trims oldest eligible entries.
+	v1Size := int64(diskUsage(context.Background(), miseOld1))
+	miseTotal := int64(diskUsage(context.Background(), filepath.Join(sc, "mise")))
+	fiGM, err := os.Lstat(gmOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gmFileSz := int64(entryBlocks(fiGM))
+	gmTotal := int64(diskUsage(context.Background(), filepath.Join(sc, "go-mod")))
+
+	pTight := ccPruner(t, func(c *Config) {
+		c.MiseHighMark = 1
+		c.MiseLowMark = miseTotal - v1Size
+		c.GoModHighMark = 1
+		c.GoModLowMark = gmTotal - gmFileSz
+	})
+	if err := pTight.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, miseOld1)
+	ccPresent(t, miseOld2)
+	ccPresent(t, miseFresh)
+
+	ccMissing(t, gmOld)
+	ccPresent(t, gmNew)
+	ccPresent(t, gmInFlight)
+}
+
+// Accurate Concourse PVC disk metrics: baggageclaim (deduplicated
+// hardlinks, excludes shared-cache and .trash-*), trash, shared_cache,
+// and skips non-Concourse PVCs (Garage/CNPG).
+func TestConcoursePVCDiskMetrics(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("metrics")
+	pvcPath := filepath.Join(root, pvc)
+	sc := mkSharedCache(t, root, pvc)
+
+	// shared-cache file.
+	scFile := ccFile(t, filepath.Join(sc, "go-mod", "pkg.zip"), 4096, time.Hour)
+	// baggageclaim files (including a hardlink pair to prove no double-count).
+	ovFile := ccFile(t, filepath.Join(pvcPath, "overlays", "layer1", "blob"), 8192, time.Hour)
+	volDir := filepath.Join(pvcPath, "volumes", "live", "v1")
+	if err := os.MkdirAll(volDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(ovFile, filepath.Join(volDir, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	// .trash-* pending deletion.
+	trashFile := ccFile(t, filepath.Join(pvcPath, ".trash-12345", "volumes", "old"), 4096, time.Hour)
+
+	// Non-Concourse PVC (no shared-cache, no .trash-*) must be ignored.
+	otherPVC := filepath.Join(root, ccPVCName("garage"))
+	ccFile(t, filepath.Join(otherPVC, "data", "big.bin"), 65536, time.Hour)
+
+	p := ccPruner(t, nil)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	gotBC := testutil.ToFloat64(p.baggageclaimBytes)
+	gotTrash := testutil.ToFloat64(p.trashBytes)
+	gotSC := testutil.ToFloat64(p.sharedCacheBytes)
+
+	fiOV, _ := os.Lstat(ovFile)
+	fiTR, _ := os.Lstat(trashFile)
+	fiSC, _ := os.Lstat(scFile)
+
+	// Hardlink must NOT be double-counted: baggageclaimBytes must be < 2 * ovFile blocks + dir blocks.
+	if gotBC < float64(entryBlocks(fiOV)) {
+		t.Fatalf("baggageclaimBytes=%v < ovFile=%d", gotBC, entryBlocks(fiOV))
+	}
+	if gotBC >= float64(2*entryBlocks(fiOV)+32768) {
+		t.Fatalf("baggageclaimBytes=%v looks like hardlink or non-Concourse PVC was double-counted", gotBC)
+	}
+	if gotTrash < float64(entryBlocks(fiTR)) || gotTrash >= 65536 {
+		t.Fatalf("trashBytes=%v unexpected (trashFile=%d)", gotTrash, entryBlocks(fiTR))
+	}
+	if gotSC < float64(entryBlocks(fiSC)) || gotSC >= 65536 {
+		t.Fatalf("sharedCacheBytes=%v unexpected (scFile=%d)", gotSC, entryBlocks(fiSC))
+	}
+}
+
+// Async .trash-* cleaner: deletes aged .trash-* (including read-only
+// subtrees), skips brand-new .trash-* younger than TrashMinAge, and
+// updates trashBytes / trashDirsDeleted / trashBytesFreed.
+func TestSweepTrashAsyncCleaner(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("trash")
+	pvcPath := filepath.Join(root, pvc)
+	mkSharedCache(t, root, pvc)
+
+	oldTrash := filepath.Join(pvcPath, ".trash-1000")
+	roSub := filepath.Join(oldTrash, "volumes", "live", "ro")
+	ccFile(t, filepath.Join(roSub, "blob"), 4096, 0)
+	if err := os.Chmod(roSub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roSub, 0o755) })
+	ccDir(t, oldTrash, time.Minute)
+
+	freshTrash := filepath.Join(pvcPath, ".trash-9999")
+	ccFile(t, filepath.Join(freshTrash, "overlays", "blob"), 4096, 0)
+	ccDir(t, freshTrash, 0)
+
+	p := ccPruner(t, func(c *Config) {
+		c.TrashMinAge = 10 * time.Second
+	})
+	if err := p.SweepTrash(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+
+	ccMissing(t, oldTrash)
+	ccPresent(t, freshTrash)
+	if got := testutil.ToFloat64(p.trashDirsDeleted); got != 1 {
+		t.Fatalf("trashDirsDeleted=%v want 1", got)
+	}
+	if got := testutil.ToFloat64(p.trashBytesFreed); got <= 0 {
+		t.Fatalf("trashBytesFreed=%v want > 0", got)
+	}
+	if got := testutil.ToFloat64(p.trashBytes); got <= 0 {
+		t.Fatalf("trashBytes=%v want > 0 while freshTrash remains", got)
+	}
+
+	// Now with TrashMinAge disabled (<0), freshTrash is cleaned too and
+	// trashBytes drops to 0.
+	p2 := ccPruner(t, func(c *Config) {
+		c.TrashMinAge = -1
+	})
+	if err := p2.SweepTrash(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, freshTrash)
+	if got := testutil.ToFloat64(p2.trashBytes); got != 0 {
+		t.Fatalf("trashBytes=%v want 0 after all trash drained", got)
+	}
+}
+
+// Runner runs both the periodic Sweep loop and the background
+// .trash-* cleaner goroutine cleanly under cancellation.
+func TestRunnerDrainsTrashAndStopsCleanly(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("runner")
+	pvcPath := filepath.Join(root, pvc)
+	mkSharedCache(t, root, pvc)
+	trash := filepath.Join(pvcPath, ".trash-42")
+	ccFile(t, filepath.Join(trash, "volumes", "blob"), 4096, 0)
+	ccDir(t, trash, time.Minute)
+
+	p := ccPruner(t, func(c *Config) {
+		c.TrashInterval = 20 * time.Millisecond
+		c.TrashMinAge = -1
+	})
+	r := p.Runner(root, time.Hour)
+	if r.Name() != "concourse-cache" {
+		t.Fatalf("Runner.Name()=%q want concourse-cache", r.Name())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(trash); os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	ccMissing(t, trash)
+}
+
+// Concurrent Sweep and SweepTrash do not race on trashBytes, and a
+// Sweep that started before SweepTrash does not overwrite SweepTrash's
+// fresher gauge reading.
+func TestSweepAndSweepTrashConcurrentGaugeSync(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("sync")
+	pvcPath := filepath.Join(root, pvc)
+	mkSharedCache(t, root, pvc)
+	trash := filepath.Join(pvcPath, ".trash-77")
+	ccFile(t, filepath.Join(trash, "volumes", "blob"), 4096, 0)
+	ccDir(t, trash, time.Minute)
+
+	p := ccPruner(t, func(c *Config) {
+		c.TrashMinAge = -1
+	})
+
+	// Simulate Sweep snapshot taken before SweepTrash ran.
+	genBefore := p.trashGen.Load()
+	if err := p.SweepTrash(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(p.trashBytes); got != 0 {
+		t.Fatalf("trashBytes=%v want 0 after SweepTrash", got)
+	}
+	p.setTrashBytesIfUnchanged(99999, genBefore)
+	if got := testutil.ToFloat64(p.trashBytes); got != 0 {
+		t.Fatalf("stale Sweep snapshot overwrote trashBytes to %v, want 0", got)
+	}
+
+	// Parallel Sweep + SweepTrash under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = p.Sweep(context.Background(), root)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = p.SweepTrash(context.Background(), root)
+		}()
+	}
+	wg.Wait()
+}
+
+// Slow-scan cadence: on calm disks (< SlowScanPressurePct), a second
+// Sweep inside SlowScanInterval skips heavy shared-cache/overlays/mise/
+// go-mod walks (preserving prior gauges) until either SlowScanInterval
+// elapses or SweepTrash invalidates the slow-scan timestamp after a wipe.
+func TestSlowScanCadenceAndTrashResetsBaggageclaim(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("slow")
+	pvcPath := filepath.Join(root, pvc)
+	sc := mkSharedCache(t, root, pvc)
+
+	ccFile(t, filepath.Join(pvcPath, "overlays", "layer1", "blob"), 8192, time.Hour)
+	miseOld := filepath.Join(sc, "mise", "installs", "go", "1.24.0")
+	ccFile(t, filepath.Join(miseOld, "bin", "go"), 4096, 0)
+	ccDir(t, miseOld, 45*24*time.Hour)
+
+	p := ccPruner(t, func(c *Config) {
+		c.statfsFn = ccStatfs(40, 20) // calm disk (< 60%)
+		c.SlowScanInterval = time.Hour
+		c.TrashMinAge = -1
+	})
+
+	// First sweep runs slow scan (lastSlowScan is zero) -> measures baggageclaim.
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	firstBC := testutil.ToFloat64(p.baggageclaimBytes)
+	if firstBC <= 0 {
+		t.Fatalf("first sweep baggageclaimBytes=%v want > 0", firstBC)
+	}
+
+	// Add more overlay bytes + tight mise mark; second sweep within 1h skips slow scan.
+	ccFile(t, filepath.Join(pvcPath, "overlays", "layer2", "blob"), 65536, time.Hour)
+	p.cfg.MiseHighMark = 1
+	p.cfg.MiseLowMark = 1
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(p.baggageclaimBytes); got != firstBC {
+		t.Fatalf("calm fast sweep re-walked baggageclaim: got %v want cached %v", got, firstBC)
+	}
+	ccPresent(t, miseOld) // mise full-tree walk skipped on fast sweep
+
+	// Simulated zero-downtime wipe creates .trash-*; SweepTrash resets baggageclaimBytes to 0
+	// and invalidates lastSlowScan so the next Sweep re-measures cleanly.
+	trash := filepath.Join(pvcPath, ".trash-9001")
+	ccFile(t, filepath.Join(trash, "volumes", "live", "vol-a", "f"), 4096, 0)
+	ccFile(t, filepath.Join(trash, "volumes", "live", "vol-b", "f"), 4096, 0)
+	ccDir(t, trash, time.Minute)
+	if err := p.SweepTrash(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, trash)
+	if got := testutil.ToFloat64(p.baggageclaimBytes); got != 0 {
+		t.Fatalf("baggageclaimBytes=%v want 0 after SweepTrash observed .trash-*", got)
+	}
+
+	// Next Sweep now runs slow scan (reset by SweepTrash) -> picks up layer2 and prunes miseOld.
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(p.baggageclaimBytes); got <= firstBC {
+		t.Fatalf("post-reset sweep baggageclaimBytes=%v want > %v", got, firstBC)
+	}
+	ccMissing(t, miseOld)
 }

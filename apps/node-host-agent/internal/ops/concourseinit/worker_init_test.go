@@ -7,7 +7,20 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func testStatfsPct(diskPct, inodePct uint64) func(string, *unix.Statfs_t) error {
+	return func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 10000
+		st.Bfree = 10000 - diskPct*100
+		st.Bavail = 10000 - diskPct*100
+		st.Files = 10000
+		st.Ffree = 10000 - inodePct*100
+		return nil
+	}
+}
 
 // testConfig returns a Config rooted in t.TempDir() with every seam
 // stubbed: no btrfs, a recording chown, chown skipped by default
@@ -35,6 +48,7 @@ func testConfig(t *testing.T, mutate func(*Config)) Config {
 			return nil, nil
 		},
 		deleteSubvol: func(context.Context, string) error { return nil },
+		statfs:       testStatfsPct(40, 20),
 	}
 	if err := os.MkdirAll(cfg.RuncDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -155,10 +169,10 @@ func TestWorkerInitSelectiveWipe(t *testing.T) {
 	assertPresent(t, filepath.Join(sc, ".hidden"))
 }
 
-// Scaffold invariant: all 23 dirs exist, mode 0777 on shared-cache
-// and every first-level entry; the recording chown sees exactly
-// shared-cache + the 23 dirs at uid/gid 4294967294 (dotfiles and
-// symlinks are skipped — same Lstat guard the sweeper port uses).
+// Scaffold invariant: all 27 dirs exist at root and 26 under pr/,
+// mode 0777 on shared-cache and general buckets, mode 0755 on nx and
+// pr/nx; the recording chown sees shared-cache + its 27 dirs + pr's
+// 26 dirs at uid/gid 4294967294 (dotfiles and symlinks are skipped).
 func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 	var chowned []string
 	cfg := testConfig(t, func(c *Config) {
@@ -179,13 +193,30 @@ func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 
 	want := []string{sc}
 	for _, d := range ScaffoldCacheDirs {
-		want = append(want, filepath.Join(sc, d))
-		fi, err := os.Stat(filepath.Join(sc, d))
+		p := filepath.Join(sc, d)
+		want = append(want, p)
+		fi, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0o777 {
-			t.Fatalf("%s mode %o, want 0777", d, fi.Mode().Perm())
+		wantMode := os.FileMode(0o777)
+		if d == "nx" {
+			wantMode = 0o755
+		}
+		if fi.Mode().Perm() != wantMode {
+			t.Fatalf("%s mode %o, want %o", d, fi.Mode().Perm(), wantMode)
+		}
+		if d == "pr" {
+			continue
+		}
+		prSub := filepath.Join(sc, "pr", d)
+		want = append(want, prSub)
+		pfi, err := os.Stat(prSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pfi.Mode().Perm() != wantMode {
+			t.Fatalf("pr/%s mode %o, want %o", d, pfi.Mode().Perm(), wantMode)
 		}
 	}
 	if fi, err := os.Stat(sc); err != nil {
@@ -490,7 +521,7 @@ func TestApplyDefaults(t *testing.T) {
 	if c.Mode != cachePerm {
 		t.Fatalf("mode default = %o want %o", c.Mode, cachePerm)
 	}
-	if c.isBtrfs == nil || c.listSubvols == nil || c.deleteSubvol == nil || c.chown == nil {
+	if c.isBtrfs == nil || c.listSubvols == nil || c.deleteSubvol == nil || c.chown == nil || c.statfs == nil {
 		t.Fatal("seams not defaulted")
 	}
 	c = Config{OwnerUID: -1}
@@ -696,4 +727,143 @@ func TestCopyFileAtomicFailures(t *testing.T) {
 		}
 		assertMissing(t, dst+".tmp")
 	})
+}
+
+// Normal path (usedPct < 80%): creates <WorkDir>/.trash-<unix-nano>,
+// atomically renames non-persistent top-level workdir entries into it,
+// skips pre-existing .trash-* dirs, and pre-creates overlays/work.
+func TestWorkerInitNormalAtomicRenameWipe(t *testing.T) {
+	cfg := testConfig(t, func(c *Config) {
+		c.statfs = testStatfsPct(55, 20)
+	})
+	sc := seedWorkDir(t, cfg.WorkDir)
+	mustFile(t, filepath.Join(cfg.WorkDir, "containerd", "layer1"), "c")
+	mustFile(t, filepath.Join(cfg.WorkDir, ".trash-999", "old"), "keep-until-host-gc")
+
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range []string{"volumes", "dead-containers", "lost+found", "containerd"} {
+		assertMissing(t, filepath.Join(cfg.WorkDir, d))
+	}
+	assertPresent(t, filepath.Join(cfg.WorkDir, "overlays", "work"))
+	assertPresent(t, filepath.Join(cfg.WorkDir, ".trash-999", "old"))
+	assertPresent(t, sc)
+
+	// Exactly one new .trash-* directory holds the renamed entries.
+	entries, err := os.ReadDir(cfg.WorkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newTrash string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".trash-") && e.Name() != ".trash-999" {
+			newTrash = filepath.Join(cfg.WorkDir, e.Name())
+		}
+	}
+	if newTrash == "" {
+		t.Fatalf("expected new .trash-* dir in %v", entryNames(entries))
+	}
+	for _, d := range []string{"volumes/state", "overlays/state", "containerd/layer1", "dead-containers/state"} {
+		assertPresent(t, filepath.Join(newTrash, d))
+	}
+}
+
+// Emergency path (usedPct >= 80%): deletes non-persistent top-level
+// entries synchronously with bounded parallel workers (volumes/live/*,
+// overlays/*) without creating a .trash-* directory.
+func TestWorkerInitEmergencyParallelWipe(t *testing.T) {
+	cfg := testConfig(t, func(c *Config) {
+		c.statfs = testStatfsPct(82, 20)
+	})
+	sc := seedWorkDir(t, cfg.WorkDir)
+	for i := range 12 {
+		mustFile(t, filepath.Join(cfg.WorkDir, "volumes", "live", string(rune('a'+i)), "data"), "v")
+		mustFile(t, filepath.Join(cfg.WorkDir, "overlays", string(rune('a'+i)), "upper"), "o")
+	}
+
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	assertMissing(t, filepath.Join(cfg.WorkDir, "volumes"))
+	assertMissing(t, filepath.Join(cfg.WorkDir, "overlays", "a"))
+	assertPresent(t, filepath.Join(cfg.WorkDir, "overlays", "work"))
+	assertPresent(t, sc)
+
+	entries, err := os.ReadDir(cfg.WorkDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".trash-") {
+			t.Fatalf("emergency wipe must not create .trash-* dir: found %s", e.Name())
+		}
+	}
+}
+
+// shared-cache/pr applies the same PersistentCacheDirs keep-list
+// (including go-build) instead of wiping pr/ wholesale, enforces 0755
+// on pr/nx, and writes shared-cache/.host-pruned (0644).
+func TestWorkerInitPRPreservationAndHostPrunedMarker(t *testing.T) {
+	cfg := testConfig(t, nil)
+	sc := seedWorkDir(t, cfg.WorkDir)
+	pr := filepath.Join(sc, "pr")
+
+	for _, d := range ScaffoldCacheDirs {
+		if d == "pr" {
+			continue
+		}
+		mustFile(t, filepath.Join(pr, d, "marker"), "pr-x")
+	}
+	mustFile(t, filepath.Join(pr, "junk-dir", "marker"), "junk")
+	mustFile(t, filepath.Join(pr, "loose.txt"), "junk")
+
+	// Pre-plant a symlink at .host-pruned to confirm it is replaced safely.
+	outside := filepath.Join(t.TempDir(), "outside")
+	mustFile(t, outside, "keep")
+	if err := os.Symlink(outside, filepath.Join(sc, hostPrunedMarker)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range PersistentCacheDirs {
+		assertPresent(t, filepath.Join(pr, d, "marker"))
+	}
+	for _, d := range ScaffoldCacheDirs {
+		if d == "pr" || slices.Contains(PersistentCacheDirs, d) {
+			continue
+		}
+		assertPresent(t, filepath.Join(pr, d))
+		assertMissing(t, filepath.Join(pr, d, "marker"))
+	}
+	assertMissing(t, filepath.Join(pr, "junk-dir"))
+	assertMissing(t, filepath.Join(pr, "loose.txt"))
+
+	// nx 0755 on both root and pr/ partition.
+	for _, nxDir := range []string{filepath.Join(sc, "nx"), filepath.Join(pr, "nx")} {
+		fi, err := os.Stat(nxDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("%s mode %o, want 0755", nxDir, fi.Mode().Perm())
+		}
+	}
+
+	// .host-pruned marker is a regular 0644 file; outside target untouched.
+	mfi, err := os.Lstat(filepath.Join(sc, hostPrunedMarker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mfi.Mode()&os.ModeSymlink != 0 || !mfi.Mode().IsRegular() || mfi.Mode().Perm() != 0o644 {
+		t.Fatalf(".host-pruned mode = %v, want regular 0644", mfi.Mode())
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
+		t.Fatalf("symlink target modified: %q %v", data, err)
+	}
 }

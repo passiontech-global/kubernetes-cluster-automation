@@ -38,6 +38,12 @@ func Drop(f *os.File) {
 	dontNeed(f)
 }
 
+// DropFD evicts an open file descriptor's clean page-cache pages
+// (POSIX_FADV_DONTNEED). Best-effort; errors are ignored.
+func DropFD(fd int) {
+	dontNeedFD(fd)
+}
+
 // ReadFile is os.ReadFile that drops the file's pages afterwards —
 // for reads done once per cycle purely to hash/compare/stage, where
 // keeping the bytes cached only inflates the cgroup charge.

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,15 +18,22 @@ import (
 )
 
 // Sweep runs one prune pass over every pvc-*/shared-cache under
-// openebsRoot. The name check is the orphan sweeper's strict
-// pvc-<uuid> belt (pvcNameRe) — a hand-made pvc-* dir or a stray
-// pvc-* file is not a worker volume and gets no chown/chmod/prune.
-// Non-matching dirs, symlinked pvc/shared-cache dirs, and pvc dirs
-// without a shared-cache are skipped (the script's `[ -d "$SC" ] || exit 0`).
+// openebsRoot and updates the Concourse PVC usage gauges
+// (baggageclaim, trash, shared-cache). The name check is the orphan
+// sweeper's strict pvc-<uuid> belt (pvcNameRe) — a hand-made pvc-* dir
+// or a stray pvc-* file is not a worker volume and gets no
+// chown/chmod/prune. Non-matching dirs, symlinked pvc/shared-cache
+// dirs, and non-Concourse PVCs (lacking shared-cache and .trash-*) are
+// skipped.
 func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
+	genBefore := p.trashGen.Load()
+	now := p.cfg.Clock.Now()
 	root, err := openDirRootNoSymlink(openebsRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
+			p.setBaggageclaimBytesIfUnchanged(0, genBefore)
+			p.setTrashBytesIfUnchanged(0, genBefore)
+			p.sharedCacheBytes.Set(0)
 			p.cycles.WithLabelValues("ok").Inc()
 			return nil
 		}
@@ -39,6 +47,9 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		p.cycles.WithLabelValues("abort").Inc()
 		return err
 	}
+	pressure, pressureOK := p.fsPressure(openebsRoot)
+	doSlowScan := p.shouldRunSlowScan(now, pressure, pressureOK)
+	var baggageclaimTotal, trashIndicatorTotal, sharedCacheTotal uint64
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			p.cycles.WithLabelValues("abort").Inc()
@@ -51,61 +62,209 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		if err != nil {
 			continue
 		}
-		scRoot, err := openSubRootNoSymlink(pvcRoot, concourse.SharedCacheName)
+		bc, tr, sc := p.processConcoursePVC(ctx, pvcRoot, filepath.Join(openebsRoot, e.Name()), doSlowScan)
 		_ = pvcRoot.Close()
-		if err != nil {
-			continue
-		}
-		p.pruneSharedCacheRoot(ctx, scRoot,
-			filepath.Join(openebsRoot, e.Name(), concourse.SharedCacheName))
-		_ = scRoot.Close()
+		baggageclaimTotal += bc
+		trashIndicatorTotal += tr
+		sharedCacheTotal += sc
 	}
+	if err := ctx.Err(); err != nil {
+		p.cycles.WithLabelValues("abort").Inc()
+		return err
+	}
+	if doSlowScan {
+		p.setBaggageclaimBytesIfUnchanged(baggageclaimTotal, genBefore)
+		p.sharedCacheBytes.Set(float64(sharedCacheTotal))
+		p.markSlowScan(now)
+	}
+	p.setTrashBytesIfUnchanged(trashIndicatorTotal, genBefore)
 	p.cycles.WithLabelValues("ok").Inc()
 	return nil
 }
 
-func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string) {
+func (p *Pruner) shouldRunSlowScan(now time.Time, pressure float64, pressureOK bool) bool {
+	if pressureOK && pressure >= p.cfg.SlowScanPressurePct {
+		return true
+	}
+	p.slowScanMu.Lock()
+	defer p.slowScanMu.Unlock()
+	return p.lastSlowScan.IsZero() || now.Sub(p.lastSlowScan) >= p.cfg.SlowScanInterval
+}
+
+func (p *Pruner) markSlowScan(now time.Time) {
+	p.slowScanMu.Lock()
+	p.lastSlowScan = now
+	p.slowScanMu.Unlock()
+}
+
+func (p *Pruner) resetSlowScan() {
+	p.slowScanMu.Lock()
+	p.lastSlowScan = time.Time{}
+	p.slowScanMu.Unlock()
+}
+
+func (p *Pruner) setTrashBytesIfUnchanged(bytes uint64, genBefore uint64) {
+	p.trashGaugeMu.Lock()
+	defer p.trashGaugeMu.Unlock()
+	if p.trashGen.Load() == genBefore {
+		p.trashBytes.Set(float64(bytes))
+	}
+}
+
+func (p *Pruner) setBaggageclaimBytesIfUnchanged(bytes uint64, genBefore uint64) {
+	p.trashGaugeMu.Lock()
+	defer p.trashGaugeMu.Unlock()
+	if p.trashGen.Load() == genBefore {
+		p.baggageclaimBytes.Set(float64(bytes))
+	}
+}
+
+// processConcoursePVC prunes shared-cache inside pvcRoot (if present)
+// and returns (baggageclaimBytes, trashIndicatorBytes, sharedCacheBytes)
+// for the PVC. Heavy full-tree disk usage walks (shared-cache and
+// overlays/containerd) only run when doSlowScan is true; .trash-* is
+// counted in O(1) without walking pending-delete trees. PVCs without
+// shared-cache and without .trash-* are non-Concourse volumes (e.g.
+// Garage/CNPG/Loki) and return all zeroes.
+func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcDisplay string, doSlowScan bool) (baggageclaimBytes, trashBytes, sharedCacheBytes uint64) {
+	pvcEntries, err := fs.ReadDir(pvcRoot.FS(), ".")
+	if err != nil {
+		return 0, 0, 0
+	}
+	hasSharedCache := false
+	hasOverlays := false
+	var trashDirs uint64
+	for _, pe := range pvcEntries {
+		name := pe.Name()
+		if !pe.IsDir() || pe.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		if name == concourse.SharedCacheName {
+			hasSharedCache = true
+		} else if name == "overlays" {
+			hasOverlays = true
+		} else if strings.HasPrefix(name, concourse.TrashDirPrefix) {
+			trashDirs++
+		}
+	}
+	if !hasSharedCache && trashDirs == 0 {
+		return 0, 0, 0
+	}
+	trashBytes = trashDirs * 4096
+
+	if hasSharedCache {
+		if scRoot, err := openSubRootNoSymlink(pvcRoot, concourse.SharedCacheName); err == nil {
+			p.pruneSharedCacheRoot(ctx, scRoot, filepath.Join(pvcDisplay, concourse.SharedCacheName), doSlowScan)
+			if doSlowScan {
+				sharedCacheBytes = diskUsageRoot(ctx, scRoot)
+			}
+			_ = scRoot.Close()
+		}
+	}
+
+	if !doSlowScan {
+		return 0, trashBytes, 0
+	}
+
+	var pvcDev uint64
+	if stInfo, err := pvcRoot.Stat("."); err == nil {
+		if st, ok := stInfo.Sys().(*syscall.Stat_t); ok {
+			pvcDev = st.Dev
+		}
+	}
+	seenInos := map[uint64]struct{}{}
+	for _, pe := range pvcEntries {
+		if ctx.Err() != nil {
+			return baggageclaimBytes, trashBytes, sharedCacheBytes
+		}
+		name := pe.Name()
+		if name == concourse.SharedCacheName || strings.HasPrefix(name, ".") || pe.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		// On baggageclaim overlay driver, overlays/ holds the deduplicated
+		// upperdir/diff footprint while volumes/ holds mounted views and
+		// hardlinks over overlays/ — skipping volumes/ avoids walking
+		// millions of mounted container files and inflating dentry slab RAM.
+		if hasOverlays && name == "volumes" {
+			continue
+		}
+		if pe.IsDir() {
+			if subRoot, err := openSubRootNoSymlink(pvcRoot, name); err == nil {
+				baggageclaimBytes += diskUsageSameDevDedupeRoot(ctx, subRoot, pvcDev, seenInos)
+				_ = subRoot.Close()
+			}
+		} else if info, err := pe.Info(); err == nil && info.Mode()&os.ModeSymlink == 0 {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				if pvcDev != 0 && st.Dev != pvcDev {
+					continue
+				}
+				if st.Nlink > 1 {
+					if _, dup := seenInos[st.Ino]; dup {
+						continue
+					}
+					seenInos[st.Ino] = struct{}{}
+				}
+			}
+			baggageclaimBytes += entryBlocks(info)
+		}
+	}
+	return baggageclaimBytes, trashBytes, sharedCacheBytes
+}
+
+func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string, doSlowScan bool) {
 	log := logger().With("subsystem", "concourse-cache", "cacheRoot", scDisplay)
 	p.enforcePermsRoot(scRoot, log)
 	eff := p.escalatedLimits(scDisplay, log)
 
-	p.prunePartitionBucketsRoot(ctx, scRoot, eff, log)
+	p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, log)
 
 	// pr is a full partitioned shared-cache root (<shared>/pr/<bucket>)
 	// mirroring the mainline layout: run the same bucket-aware rules so
 	// pr/mise, pr/go-mod, and pr/ci-tool are never gutted by mtime pruning,
-	// pr/go-build* keeps -a/-d protection, and pr/node-deps prunes whole dirs.
+	// pr/go-build* keeps -a/-d protection, pr/nx gets 0755, and pr/node-deps
+	// prunes whole dirs.
 	if prRoot, err := openSubRootNoSymlink(scRoot, "pr"); err == nil {
 		defer func() { _ = prRoot.Close() }()
-		p.prunePartitionBucketsRoot(ctx, prRoot, eff, log.With("partition", "pr"))
+		prLog := log.With("partition", "pr")
+		p.enforcePermsRoot(prRoot, prLog)
+		p.prunePartitionBucketsRoot(ctx, prRoot, eff, doSlowScan, prLog)
 	}
 }
 
-func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, log *slog.Logger) {
+func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan bool, log *slog.Logger) {
 	// go-build: stale entries + its own size cap.
 	p.pruneGoBuildRoot(ctx, root, eff, log)
 
-	// Artifact bus: 24h files + empty dirs, then the build <key> cap.
+	// Artifact bus: 48h files + empty dirs, then the build <key> cap.
 	for _, b := range []string{"build", "coverage"} {
 		p.pruneAgeBucketRoot(ctx, root, b, eff.ArtifactMaxAge, true, log)
 	}
 	p.capTopLevelDirsRoot(ctx, root, "build",
 		eff.BuildHighMark, eff.BuildLowMark, false, log)
 
-	// affected + ytt: 48h files, no dir cleanup.
+	// affected + ytt: 72h files, no dir cleanup.
 	for _, b := range []string{"affected", "ytt"} {
 		p.pruneAgeBucketRoot(ctx, root, b, eff.StaleMaxAge, false, log)
 	}
-	// nx + moon task-graph caches: 7d files + empty dirs.
-	for _, b := range []string{"nx", "moon"} {
+	// nx + moon + turbo task-graph caches: 8d files + empty dirs;
+	// turbo is additionally size-capped (4GiB -> 2GiB).
+	for _, b := range []string{"nx", "moon", "turbo"} {
 		p.pruneAgeBucketRoot(ctx, root, b, eff.GraphMaxAge, true, log)
 	}
-	// Scanner/tool caches: 14d files + empty dirs.
+	p.capBucketFilesRoot(ctx, root, "turbo",
+		eff.TurboHighMark, eff.TurboLowMark, log)
+
+	// Scanner/tool/package caches: 15d files + empty dirs.
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
-		"uv", "pip", "bin", "py-tools", "bun", "proto", "uv-tools"} {
+		"uv", "pip", "bin", "py-tools", "bun", "proto", "uv-tools",
+		"npm", "pnpm", "cargo"} {
 		p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, log)
 	}
 	p.pruneNodeDepsRoot(ctx, root, eff, log)
+	if doSlowScan {
+		p.pruneMiseRoot(ctx, root, eff, log)
+		p.pruneGoModRoot(ctx, root, eff, log)
+	}
 }
 
 // fsPressure returns the used percent of the filesystem holding
@@ -169,6 +328,7 @@ func (p *Pruner) escalatedLimits(sc string, log *slog.Logger) Config {
 	// trigger and the trim target collapse to the low watermark.
 	eff.GoBuildHighMark = eff.GoBuildLowMark
 	eff.BuildHighMark = eff.BuildLowMark
+	eff.TurboHighMark = eff.TurboLowMark
 	eff.NodeDepsHighMark = eff.NodeDepsLowMark
 	level := "high"
 	if crit {
@@ -216,9 +376,13 @@ func (p *Pruner) enforcePermsRoot(scRoot *os.Root, log *slog.Logger) {
 			"error", err)
 	}
 	for _, t := range targets {
+		mode := p.cfg.Mode
+		if t == "nx" {
+			mode = concourse.NxCachePerm
+		}
 		// fd-based: open O_NOFOLLOW relative to scRoot + Fchown/Fchmod
 		// on the held fd — blocks both escaping and intra-root symlinks.
-		if err := enforceDirPermsRootFD(scRoot, t, p.cfg.OwnerUID, p.cfg.OwnerGID, p.cfg.Mode); err != nil {
+		if err := enforceDirPermsRootFD(scRoot, t, p.cfg.OwnerUID, p.cfg.OwnerGID, mode); err != nil {
 			log.Debug("perm invariant not enforced",
 				"path", t, "error", err)
 		}

@@ -14,5 +14,9 @@ import (
 // that just wrote must fsync BEFORE calling (writeManaged,
 // downloadFile, untarInstall all do).
 func dontNeed(f *os.File) {
-	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	dontNeedFD(int(f.Fd()))
+}
+
+func dontNeedFD(fd int) {
+	_ = unix.Fadvise(fd, 0, 0, unix.FADV_DONTNEED)
 }
