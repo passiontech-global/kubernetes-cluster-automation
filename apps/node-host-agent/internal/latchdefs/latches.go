@@ -233,6 +233,9 @@ const (
 	// Wave-10 self-healing latches.
 	LatchCNIInterfaceReclaimed   = "cni-interface-reclaimed"   // W10-6 nethealth systemd-networkd CNI interface reclaim
 	LatchStorageThinPoolPressure = "storage-thinpool-pressure" // W10-11b hostmetrics LVM thin-pool / ZFS zpool capacity pressure
+
+	// Wave-11 self-healing latches.
+	LatchGPUPCIeDegraded = "gpu-pcie-degraded" // W10-15a hostmetrics NVIDIA/AMD GPU PCIe link width or >=2-gen speed downgrade sustained >=5m
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -422,6 +425,9 @@ var LatchDefs = []LatchDef{
 	// Wave-10 self-healing latches.
 	{Name: LatchCNIInterfaceReclaimed, Owner: "nethealth"},
 	{Name: LatchStorageThinPoolPressure, Owner: "hostmetrics"},
+
+	// Wave-11 self-healing latches.
+	{Name: LatchGPUPCIeDegraded, Owner: "hostmetrics"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 75 {
-		t.Fatalf("conditionDefs has %d defs, want 75 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 latch→condition surface)",
+	if len(conditionDefs) != 76 {
+		t.Fatalf("conditionDefs has %d defs, want 76 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -467,6 +467,13 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "StorageThinPoolHealthy",
 			defaultMsg:    "LVM thin-pools and ZFS pools below pressure thresholds",
 			problemReason: "StorageThinPoolPressureDetected",
+		},
+		{
+			latch:         latchdefs.LatchGPUPCIeDegraded,
+			condType:      nodecond.GPUPCIeDegraded,
+			defaultReason: "GPUPCIeHealthy",
+			defaultMsg:    "GPU PCIe link speed and width at expected capabilities",
+			problemReason: "GPUPCIeDegradedDetected",
 		},
 	}
 

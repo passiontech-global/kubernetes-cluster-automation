@@ -520,4 +520,11 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "LVM thin-pools and ZFS pools below pressure thresholds",
 		ProblemReason:  "StorageThinPoolPressureDetected",
 	},
+	// --- wave-11 self-healing wave ---
+	LatchGPUPCIeDegraded: {
+		Type:           "GPUPCIeDegraded",
+		DefaultReason:  "GPUPCIeHealthy",
+		DefaultMessage: "GPU PCIe link speed and width at expected capabilities",
+		ProblemReason:  "GPUPCIeDegradedDetected",
+	},
 }

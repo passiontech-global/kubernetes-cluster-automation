@@ -271,6 +271,8 @@ func TestAllConditionDefaults(t *testing.T) {
 		// wave-10 self-healing latch→condition surface.
 		nodecond.CNIInterfaceReclaimed:   {"CNIInterfacesHealthy", "cilium_host/cilium_net carrier and addresses intact"},
 		nodecond.StorageThinPoolPressure: {"StorageThinPoolHealthy", "LVM thin-pools and ZFS pools below pressure thresholds"},
+		// wave-11 self-healing latch→condition surface.
+		nodecond.GPUPCIeDegraded: {"GPUPCIeHealthy", "GPU PCIe link speed and width at expected capabilities"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

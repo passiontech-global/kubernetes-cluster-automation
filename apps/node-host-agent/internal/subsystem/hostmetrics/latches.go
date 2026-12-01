@@ -165,6 +165,8 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		latchdefs.LatchNetstackDropPressure,
 		// Wave-10 latches — storage thin-pool / ZFS capacity pressure.
 		latchdefs.LatchStorageThinPoolPressure,
+		// Wave-11 latches — GPU PCIe link downgrade.
+		latchdefs.LatchGPUPCIeDegraded,
 	} {
 		p := c.state.Path(name)
 		if fi, err := os.Stat(p); err == nil {

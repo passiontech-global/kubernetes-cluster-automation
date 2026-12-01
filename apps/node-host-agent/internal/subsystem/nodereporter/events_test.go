@@ -1070,6 +1070,11 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.NetstackDropPressure,
 			defaultReason: "NetstackDropsNormal",
 		},
+		{
+			latch:         latchdefs.LatchGPUPCIeDegraded,
+			condType:      nodecond.GPUPCIeDegraded,
+			defaultReason: "GPUPCIeHealthy",
+		},
 	}
 
 	for _, tc := range cases {
