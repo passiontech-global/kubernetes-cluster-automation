@@ -79,3 +79,57 @@ func TestNodeHangMeshWideNebulaIsolatedStillCordonsOtherLatch(t *testing.T) {
 		t.Fatal("worker with KubeletPLEGUnhealthy was not cordoned")
 	}
 }
+
+// Fleet-wide NodeOverloaded (2/2 workers) ignores NodeOverloaded for cordoning
+// AND auto-uncordons a worker previously precordoned solely for NodeOverloaded.
+func TestNodeHangFleetWideNodeOverloadedUncordonsAndSkipsCordon(t *testing.T) {
+	w1 := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, true)
+	w1.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+	w2 := probetest.ReadyWorkerNode("w2", nodecond.NodeOverloaded, 20*time.Minute, false)
+
+	cs := fake.NewSimpleClientset(w1, w2)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("fleet-wide NodeOverloaded with no other hang latch must pass: %+v", res)
+	}
+	for _, name := range []string{"w1", "w2"} {
+		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		if n.Spec.Unschedulable {
+			t.Fatalf("worker %s stayed unschedulable under fleet-wide NodeOverloaded", name)
+		}
+		if _, ok := n.Annotations[nodeHangPreCordonAnno]; ok {
+			t.Fatalf("worker %s kept stale precordon stamp under fleet-wide NodeOverloaded", name)
+		}
+	}
+}
+
+// Under fleet-wide NodeOverloaded (2/3 workers), a worker ALSO carrying a real
+// local hang latch (e.g. KubeletPLEGUnhealthy) is still cordoned normally.
+func TestNodeHangFleetWideNodeOverloadedStillCordonsOtherLatch(t *testing.T) {
+	w1 := probetest.ReadyWorkerNode("w1", nodecond.NodeOverloaded, 20*time.Minute, false)
+	now := time.Now()
+	w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+		Type:               corev1.NodeConditionType(nodecond.KubeletPLEGUnhealthy),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Minute)),
+		LastHeartbeatTime:  metav1.NewTime(now),
+	})
+	w2 := probetest.ReadyWorkerNode("w2", nodecond.NodeOverloaded, 20*time.Minute, false)
+	w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
+
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if res.Pass {
+		t.Fatal("worker with KubeletPLEGUnhealthy must fail even under fleet-wide NodeOverloaded")
+	}
+	n1, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	if !n1.Spec.Unschedulable {
+		t.Fatal("worker with KubeletPLEGUnhealthy was not cordoned")
+	}
+	n2, _ := cs.CoreV1().Nodes().Get(ctx, "w2", metav1.GetOptions{})
+	if n2.Spec.Unschedulable {
+		t.Fatal("worker with only fleet-wide NodeOverloaded must not be cordoned")
+	}
+}

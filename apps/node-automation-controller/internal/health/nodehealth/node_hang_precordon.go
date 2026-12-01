@@ -246,7 +246,13 @@ func init() {
 // >=2 workers and >=50% of workers affected), NebulaIsolated is skipped
 // so an upstream overlay outage cannot cordon healthy workers serving
 // traffic over underlay (2026-11-27 cicd DataHub UDP/45670 incident).
-func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated bool) (latch, stale string) {
+//
+// When ignoreNodeOverloaded is true (fleet-wide NodeOverloaded, >=2 workers
+// and >=50% of workers affected — e.g. correlated hypervisor CPU steal or
+// both workers of a 2-node cluster saturated), NodeOverloaded is skipped so
+// cordoning a worker cannot starve the remaining overloaded worker(s) or
+// permanently strand local-PV StatefulSets on restart.
+func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded bool) (latch, stale string) {
 	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
 		c := kube.NodeCondition(n, t)
 		if c == nil || c.Status != corev1.ConditionTrue ||
@@ -299,13 +305,15 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated bool) (la
 			}
 		}
 	}
-	for _, t := range nodeOverloadedConds {
-		if c := fused(t, nodeOverloadedCordonAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
-			}
-			if stale == "" {
-				stale = string(t)
+	if !ignoreNodeOverloaded {
+		for _, t := range nodeOverloadedConds {
+			if c := fused(t, nodeOverloadedCordonAge); c != nil {
+				if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
+					return string(t), stale
+				}
+				if stale == "" {
+					stale = string(t)
+				}
 			}
 		}
 	}
@@ -320,7 +328,7 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated bool) (la
 // conservative (a dead reporter can't prove the node recovered;
 // lifting the cordon on stale data would reschedule onto a node
 // that may still be hung).
-func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated bool) bool {
+func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloaded bool) bool {
 	for _, t := range nodeHangConds {
 		if ignoreNebulaIsolated && string(t) == nodecond.NebulaIsolated {
 			continue
@@ -348,10 +356,12 @@ func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated bool) bool {
 			return true
 		}
 	}
-	for _, t := range nodeOverloadedConds {
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
+	if !ignoreNodeOverloaded {
+		for _, t := range nodeOverloadedConds {
+			if c := kube.NodeCondition(n, t); c != nil &&
+				c.Status == corev1.ConditionTrue {
+				return true
+			}
 		}
 	}
 	return false
@@ -380,7 +390,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
-	workers, cordoned, nebulaIsolated := 0, 0, 0
+	workers, cordoned, nebulaIsolated, nodeOverloaded := 0, 0, 0, 0
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) {
@@ -391,11 +401,20 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 			c.Status == corev1.ConditionTrue {
 			nebulaIsolated++
 		}
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			nodeOverloaded++
+		}
 	}
 	meshWideNebulaIsolated := nebulaIsolated >= 2 && nebulaIsolated*2 >= workers
 	if meshWideNebulaIsolated {
 		log.Info("mesh-wide NebulaIsolated partition — ignoring NebulaIsolated for node-hang-precordon",
 			"nebulaIsolated", nebulaIsolated, "workers", workers)
+	}
+	fleetWideNodeOverloaded := nodeOverloaded >= 2 && nodeOverloaded*2 >= workers
+	if fleetWideNodeOverloaded {
+		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
+			"nodeOverloaded", nodeOverloaded, "workers", workers)
 	}
 	var rep probefw.SweepReport
 	var uncordon, staleStamp []string
@@ -416,13 +435,13 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		// cordoned carry the stamp; everything else is left alone.
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated):
+			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, fleetWideNodeOverloaded):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
 			}
 		}
-		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated)
+		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, fleetWideNodeOverloaded)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead
