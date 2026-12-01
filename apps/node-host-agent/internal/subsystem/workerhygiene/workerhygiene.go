@@ -230,6 +230,11 @@ func (h *Hygiene) Feeder() *kubelet.Feeder { return h.feeder }
 // parallel — the controllerhygiene runFeeder pattern (shell had a
 // dedicated systemd unit looping every ~15s).
 func (h *Hygiene) Run(ctx context.Context) {
+	defer func() {
+		if h.Cfg.Seams.Ctr.Client != nil {
+			_ = h.Cfg.Seams.Ctr.Client.Close()
+		}
+	}()
 	// The tick self-gates on Feeder.Active() each round, so a
 	// node dropped from systemd_watchdog_hosts (unit file pruned) or
 	// a WD_SIG_KUBELET_WATCHDOG=off conf rewrite idles without an

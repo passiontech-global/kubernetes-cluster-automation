@@ -231,3 +231,63 @@ func TestCNIReclaimMainPIDChangeAndCarrierDropWithMaintenanceHold(t *testing.T) 
 		t.Fatalf("LocalRemediationInProgress stamped %d times, want 1", stamped)
 	}
 }
+
+func TestCNIReclaimCarrierEINVALFallsBackToOperstateDown(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	// Administratively down (!IFF_UP) cilium_net returns EINVAL on carrier read;
+	// operstate="down" must still be detected alongside networkd reload evidence.
+	testutil.WriteFile(t, filepath.Join(c.n.cfg.sysClassNet, ciliumNetIface, "operstate"), "down\n")
+	c.n.cfg.readFileFn = func(path string) ([]byte, error) {
+		if path == filepath.Join(c.n.cfg.sysClassNet, ciliumNetIface, "carrier") {
+			return nil, &os.PathError{Op: "read", Path: path, Err: syscall.EINVAL}
+		}
+		return os.ReadFile(path)
+	}
+	c.journal = "Reloading\ncilium_net: unmanaged\n"
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	if !c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("expected state-cni-interface-reclaimed latch when carrier returns EINVAL and operstate=down")
+	}
+	if len(c.kills) != 1 || c.kills[0] != 4242 {
+		t.Fatalf("kills = %v, want [4242]", c.kills)
+	}
+	if !strings.Contains(logLines(t, c.env), "cilium_net operstate=down") {
+		t.Fatalf("missing cilium_net operstate=down in log:\n%s", logLines(t, c.env))
+	}
+}
+
+func TestCNIReclaimColdBootUptimeUnder10mDoesNotLatchOrKill(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	// Cold boot: uptime = 120s (< 10m networkdReloadWindow), cilium_host has no IP yet,
+	// networkd ActiveAge is small and journal has boot-time enumeration lines.
+	testutil.WriteFile(t, c.uptime, "120.00 200.00\n")
+	c.hostIP = ""
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.sd.On("show systemd-networkd.service -p ActiveEnterTimestampMonotonic --value", "1000000\n")
+	c.journal = "Enumeration completed\nStarted network configuration\n"
+
+	// Cycle must gate checkCNIReclaim under uptime_gate and never latch or kill.
+	c.n.Cycle(context.Background())
+	if got := promtest.ToFloat64(c.n.cycles.WithLabelValues(checkCNIReclaim, "uptime_gate")); got != 1 {
+		t.Fatalf("uptime_gate cycles = %v, want 1", got)
+	}
+	if c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("cold boot Cycle unexpectedly set state-cni-interface-reclaimed")
+	}
+	if len(c.kills) != 0 {
+		t.Fatalf("cold boot Cycle unexpectedly killed cilium-agent: %v", c.kills)
+	}
+
+	// Direct invocation during cold boot (< 10m) must also suppress reload classification.
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+	if c.n.state.Exists(latchdefs.LatchCNIInterfaceReclaimed) {
+		t.Fatal("cold boot direct check unexpectedly set state-cni-interface-reclaimed")
+	}
+	if len(c.kills) != 0 {
+		t.Fatalf("cold boot direct check unexpectedly killed cilium-agent: %v", c.kills)
+	}
+}

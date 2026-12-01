@@ -24,12 +24,13 @@ import (
 )
 
 const (
-	networkdUnit         = "systemd-networkd.service"
-	networkdReloadWindow = 10 * time.Minute
-	ciliumRestartBudget  = "last-cilium-restart"
-	ciliumAgentComm      = "cilium-agent"
-	ciliumHostIface      = "cilium_host"
-	ciliumNetIface       = "cilium_net"
+	networkdUnit           = "systemd-networkd.service"
+	networkdReloadWindow   = 10 * time.Minute
+	networkdBootStartGrace = 2 * time.Minute
+	ciliumRestartBudget    = "last-cilium-restart"
+	ciliumAgentComm        = "cilium-agent"
+	ciliumHostIface        = "cilium_host"
+	ciliumNetIface         = "cilium_net"
 )
 
 func (n *NetHealth) checkCNIInterfaceReclaimed(ctx context.Context) {
@@ -67,7 +68,7 @@ func (n *NetHealth) checkCNIInterfaceReclaimed(ctx context.Context) {
 
 	var drops []string
 	if hostExists {
-		reason, abort := inspectCNILink(sysClassNet, ciliumHostIface, linkAddrsFn, true, nil)
+		reason, abort := inspectCNILink(sysClassNet, ciliumHostIface, linkAddrsFn, n.cfg.readFileFn, true, nil)
 		if abort != nil {
 			n.state.SuspectLog("cni-reclaim-netlink",
 				fmt.Sprintf("cni-interface-reclaimed: %s probe failed: %v", ciliumHostIface, abort),
@@ -80,7 +81,7 @@ func (n *NetHealth) checkCNIInterfaceReclaimed(ctx context.Context) {
 		}
 	}
 	if netExists {
-		reason, abort := inspectCNILink(sysClassNet, ciliumNetIface, linkAddrsFn, false, &n.ciliumNetHadRoutableIP)
+		reason, abort := inspectCNILink(sysClassNet, ciliumNetIface, linkAddrsFn, n.cfg.readFileFn, false, &n.ciliumNetHadRoutableIP)
 		if abort != nil {
 			n.state.SuspectLog("cni-reclaim-netlink",
 				fmt.Sprintf("cni-interface-reclaimed: %s probe failed: %v", ciliumNetIface, abort),
@@ -173,6 +174,10 @@ func (n *NetHealth) recoverCiliumAgent(evidence string) {
 }
 
 func (n *NetHealth) detectNetworkdReload(ctx context.Context) bool {
+	up, upErr := procfs.UptimeSeconds(n.cfg.UptimeFile)
+	if upErr == nil && up <= networkdReloadWindow.Seconds() {
+		return false
+	}
 	if n.cfg.Systemd != nil {
 		if pid, err := n.cfg.Systemd.MainPID(ctx, networkdUnit); err == nil && pid > 0 {
 			prev := n.networkdPrevPID
@@ -182,11 +187,24 @@ func (n *NetHealth) detectNetworkdReload(ctx context.Context) bool {
 			}
 		}
 		if age, err := n.cfg.Systemd.ActiveAge(ctx, networkdUnit); err == nil && age >= 0 && age <= networkdReloadWindow {
-			return true
+			if upErr != nil {
+				return true
+			}
+			upDur := time.Duration(up * float64(time.Second))
+			if upDur-age > networkdBootStartGrace {
+				return true
+			}
 		}
 	}
 	if n.cfg.journalExecFn != nil {
-		since := n.cfg.Clock.Now().Add(-networkdReloadWindow).Format("2006-01-02 15:04:05")
+		lookback := networkdReloadWindow
+		if upErr == nil {
+			upDur := time.Duration(up * float64(time.Second))
+			if upDur > networkdBootStartGrace && upDur-networkdBootStartGrace < lookback {
+				lookback = upDur - networkdBootStartGrace
+			}
+		}
+		since := n.cfg.Clock.Now().Add(-lookback).Format("2006-01-02 15:04:05")
 		out, err := n.cfg.journalExecFn(ctx, "-u", networkdUnit, "--since", since, "--no-pager", "-o", "cat")
 		if err == nil && hasNetworkdReloadEvidence(out) {
 			return true
@@ -236,19 +254,26 @@ func statIfaceExists(path string) (bool, error) {
 func inspectCNILink(
 	sysClassNet, iface string,
 	linkAddrsFn func(int, string) ([]netlink.Addr, error),
+	readFileFn func(string) ([]byte, error),
 	requireRoutableIP bool,
 	prevHadIP *bool,
 ) (string, error) {
+	if readFileFn == nil {
+		readFileFn = os.ReadFile
+	}
 	var issues []string
 	carrierPath := filepath.Join(sysClassNet, iface, "carrier")
-	if b, err := os.ReadFile(carrierPath); err == nil {
+	if b, err := readFileFn(carrierPath); err == nil {
 		val := strings.TrimSpace(string(b))
 		if val != "1" {
 			issues = append(issues, fmt.Sprintf("%s carrier=%s", iface, val))
 		}
-	} else if os.IsNotExist(err) {
+	} else {
+		// Linux sysfs returns EINVAL (not ENOENT) when reading carrier on an
+		// administratively DOWN (!IFF_UP) link, so fall back to operstate on
+		// any carrier read error.
 		opPath := filepath.Join(sysClassNet, iface, "operstate")
-		if ob, oerr := os.ReadFile(opPath); oerr == nil {
+		if ob, oerr := readFileFn(opPath); oerr == nil {
 			op := strings.TrimSpace(string(ob))
 			if op == "down" {
 				issues = append(issues, fmt.Sprintf("%s operstate=%s", iface, op))

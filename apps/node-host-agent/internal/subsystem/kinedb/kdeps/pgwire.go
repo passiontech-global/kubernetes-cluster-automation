@@ -1,9 +1,21 @@
 // pgwire.go — pure-Go pgx/v5 PostgreSQL wire client for kinedb:
-// routes PsqlQuery, PsqlScript, HoldAdvisoryLock, and
-// ReapOrphanedMaintSessions directly over Config.WireAddr with a
-// bounded connection pool (max 4 conns, per-loop application_name,
-// statement_timeout/lock_timeout) and falls back to `runtime exec
-// psql` when WireAddr is empty/unreachable or when tests use Run stubs.
+//
+// WireAddr (`127.0.0.1:6432`) connects to PgBouncer in `pool_mode =
+// transaction`, so pgwire over WireAddr is STRICTLY read/unlocked-only:
+//   - Session-level `SET statement_timeout` / `SET lock_timeout` in
+//     AfterConnect would poison pooled backends for other clients (like
+//     kine) and is forbidden; instead, transaction-safe queries and
+//     unlocked scripts wrap statements in `BEGIN; SET LOCAL ...; ...; COMMIT;`
+//     while non-tx statements (`VACUUM`, `REINDEX`, `ROLLBACK PREPARED`)
+//     run outside tx blocks under context timeouts.
+//   - Session-level advisory locks (`WrapAdvisoryLockScript` /
+//     `HoldAdvisoryLock`) are broken over PgBouncer transaction pooling
+//     because PgBouncer resets/detaches server backends between
+//     autocommit statements (`DISCARD ALL` / `pg_advisory_unlock_all`).
+//     Locked scripts and `HoldAdvisoryLock` therefore skip WireAddr and
+//     fall back directly to `exec psql` inside `kine-postgres` (direct
+//     `127.0.0.1:5432`), unless an explicit `DirectWireAddr` (direct
+//     PostgreSQL, never PgBouncer) is configured.
 package kdeps
 
 import (
@@ -16,6 +28,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,15 +41,43 @@ const (
 )
 
 type pgPoolKey struct {
-	addr    string
-	user    string
-	pass    string
-	appName string
-	isMaint bool
+	addr     string
+	user     string
+	pass     string
+	appName  string
+	isMaint  bool
+	isDirect bool
 }
 
 func (d *Deps) wireEnabled() bool {
 	return d != nil && !d.Cfg.useCLIOnly && d.Cfg.WireAddr != ""
+}
+
+func (d *Deps) directWireEnabled() bool {
+	return d != nil && !d.Cfg.useCLIOnly && d.Cfg.DirectWireAddr != ""
+}
+
+// wireAttemptTimeout caps the pgwire attempt below budget when CLI fallback
+// (d.Cfg.Run) is available, so a stalled/saturated PgBouncer leaves remaining
+// budget for the `exec psql` fallback.
+func (d *Deps) wireAttemptTimeout(budget time.Duration) time.Duration {
+	if budget <= 0 || d.Cfg.Run == nil {
+		return budget
+	}
+	if half := budget / 2; half > 0 {
+		return half
+	}
+	return budget
+}
+
+// wireShouldFallback reports whether err should trigger `exec psql` fallback.
+// Only server SQL errors (PgError) and parent ctx cancellation/expiration
+// suppress fallback; local attempt timeouts (cctx) and transport errors fall back.
+func wireShouldFallback(ctx context.Context, err error) bool {
+	if isWireQueryServerErr(err) || ctx.Err() != nil {
+		return false
+	}
+	return true
 }
 
 func (d *Deps) closePGPools() {
@@ -78,8 +119,8 @@ func (d *Deps) maintTimeoutsMS() (stmtMS, lockMS int64) {
 	return stmt.Milliseconds(), lock.Milliseconds()
 }
 
-func (d *Deps) buildConnConfig(user, pass, appName string) (*pgx.ConnConfig, error) {
-	host, portStr, err := net.SplitHostPort(d.Cfg.WireAddr)
+func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfig, error) {
+	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -107,13 +148,14 @@ func (d *Deps) buildConnConfig(user, pass, appName string) (*pgx.ConnConfig, err
 	return cfg, nil
 }
 
-func (d *Deps) pgPool(user, pass, appName string, isMaint bool) (*pgxpool.Pool, error) {
+func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Pool, error) {
 	key := pgPoolKey{
-		addr:    d.Cfg.WireAddr,
-		user:    user,
-		pass:    pass,
-		appName: appName,
-		isMaint: isMaint,
+		addr:     addr,
+		user:     user,
+		pass:     pass,
+		appName:  appName,
+		isMaint:  isMaint,
+		isDirect: isDirect,
 	}
 	d.pgMu.Lock()
 	if p, ok := d.pgPools[key]; ok {
@@ -122,7 +164,7 @@ func (d *Deps) pgPool(user, pass, appName string, isMaint bool) (*pgxpool.Pool, 
 	}
 	d.pgMu.Unlock()
 
-	connCfg, err := d.buildConnConfig(user, pass, appName)
+	connCfg, err := d.buildConnConfig(addr, user, pass, appName)
 	if err != nil {
 		return nil, err
 	}
@@ -133,16 +175,20 @@ func (d *Deps) pgPool(user, pass, appName string, isMaint bool) (*pgxpool.Pool, 
 	poolCfg.ConnConfig = connCfg
 	poolCfg.MaxConns = pgWireMaxConns
 	poolCfg.MinConns = 0
-	poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		var sql string
-		if isMaint {
-			stmtMS, lockMS := d.maintTimeoutsMS()
-			sql = fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
-		} else {
-			sql = fmt.Sprintf("SET statement_timeout = '%d';", d.queryTimeoutMS())
+	// Never run session-level SET in AfterConnect on PgBouncer transaction-mode
+	// pools (isDirect=false): it poisons pooled backends for other clients.
+	if isDirect {
+		poolCfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			var sql string
+			if isMaint {
+				stmtMS, lockMS := d.maintTimeoutsMS()
+				sql = fmt.Sprintf("SET statement_timeout = '%d'; SET lock_timeout = '%d';", stmtMS, lockMS)
+			} else {
+				sql = fmt.Sprintf("SET statement_timeout = '%d';", d.queryTimeoutMS())
+			}
+			_, aerr := conn.PgConn().Exec(ctx, sql).ReadAll()
+			return aerr
 		}
-		_, aerr := conn.PgConn().Exec(ctx, sql).ReadAll()
-		return aerr
 	}
 
 	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
@@ -194,20 +240,44 @@ func formatPGResults(results []*pgconn.Result) string {
 	return sb.String()
 }
 
+func rollbackOrCloseTx(ctx, cctx context.Context, conn *pgxpool.Conn, tx pgx.Tx) {
+	if cctx.Err() != nil {
+		// Connection may have an in-flight/stalled query on the wire; close it
+		// immediately instead of blocking on ROLLBACK so fallback runs without delay.
+		_ = conn.Conn().Close(context.Background())
+		return
+	}
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), pgWireDialTimeout)
+	defer rcancel()
+	_ = tx.Rollback(rctx)
+}
+
+func (d *Deps) wireHandleErr(ctx context.Context, err error) (string, bool, error) {
+	if wireShouldFallback(ctx, err) {
+		d.warnWireFallback(err)
+		return "", false, nil
+	}
+	if ctx.Err() != nil && !isWireQueryServerErr(err) {
+		return "", true, ctx.Err()
+	}
+	return "", true, err
+}
+
 // wireQuery runs one SQL query (or semicolon-separated read batch) over
 // the pgwire pool. Returns (out, true, err) when pgwire answered or
 // returned a server SQL error; returns ("", false, nil) when WireAddr is
-// unavailable and the caller should fall back to `runtime exec psql`.
+// unavailable or timed out locally and the caller should fall back to
+// `runtime exec psql`.
 func (d *Deps) wireQuery(ctx context.Context, user, pass, appName, sql string) (string, bool, error) {
 	if !d.wireEnabled() {
 		return "", false, nil
 	}
-	pool, err := d.pgPool(user, pass, appName, false)
+	pool, err := d.pgPool(d.Cfg.WireAddr, user, pass, appName, false, false)
 	if err != nil {
 		d.warnWireFallback(err)
 		return "", false, nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, d.Cfg.CmdTimeout)
+	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer cancel()
 
 	conn, err := pool.Acquire(cctx)
@@ -220,40 +290,77 @@ func (d *Deps) wireQuery(ctx context.Context, user, pass, appName, sql string) (
 	}
 	defer conn.Release()
 
-	results, err := conn.Conn().PgConn().Exec(cctx, sql).ReadAll()
-	if err != nil {
-		if isWireQueryServerErr(err) || ctx.Err() != nil || cctx.Err() != nil {
-			return "", true, err
+	if hasNonTxSQL(sql) {
+		results, qerr := conn.Conn().PgConn().Exec(cctx, sql).ReadAll()
+		if qerr != nil {
+			return d.wireHandleErr(ctx, qerr)
 		}
-		d.warnWireFallback(err)
-		return "", false, nil
+		return formatPGResults(results), true, nil
+	}
+
+	tx, err := conn.Begin(cctx)
+	if err != nil {
+		return d.wireHandleErr(ctx, err)
+	}
+	setSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%d'", d.queryTimeoutMS())
+	if _, serr := tx.Conn().PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
+		rollbackOrCloseTx(ctx, cctx, conn, tx)
+		return d.wireHandleErr(ctx, serr)
+	}
+	results, qerr := tx.Conn().PgConn().Exec(cctx, sql).ReadAll()
+	if qerr != nil {
+		rollbackOrCloseTx(ctx, cctx, conn, tx)
+		return d.wireHandleErr(ctx, qerr)
+	}
+	if cerr := tx.Commit(cctx); cerr != nil {
+		rollbackOrCloseTx(ctx, cctx, conn, tx)
+		return d.wireHandleErr(ctx, cerr)
 	}
 	return formatPGResults(results), true, nil
 }
 
-// wireScript executes a multi-statement maintenance/compaction script (or
-// WrapAdvisoryLockScript) on a single acquired session connection.
+// wireScript executes a multi-statement maintenance/compaction script.
+// Advisory-locked scripts (`hasLock`) NEVER route over PgBouncer WireAddr
+// because transaction pooling detaches/resets backends between statements;
+// they fall back to `exec psql` unless DirectWireAddr is explicitly configured.
 func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script string) (string, bool, error) {
-	if !d.wireEnabled() {
-		return "", false, nil
-	}
 	lockID, body, hasLock := parseAdvisoryLockScript(script)
-	if !hasLock {
-		if hasPsqlMetaCommand(script) {
+	if hasLock {
+		if !d.directWireEnabled() {
 			return "", false, nil
 		}
-		body = script
+		if hasPsqlMetaCommand(body) {
+			return "", false, nil
+		}
+		return d.wireDirectLockedScript(ctx, user, pass, appName, lockID, body)
 	}
-	if hasPsqlMetaCommand(body) {
+
+	if !d.wireEnabled() || hasPsqlMetaCommand(script) {
+		return "", false, nil
+	}
+	stmts := splitSQLStatements(script)
+	hasNonTx := false
+	hasSet := false
+	for _, stmt := range stmts {
+		if isNonTxStmt(stmt) {
+			hasNonTx = true
+		}
+		if isSessionSetStmt(stmt) {
+			hasSet = true
+		}
+	}
+	// Never mix non-tx statements (VACUUM/REINDEX) with session SET over
+	// PgBouncer transaction pooling — fall back to `exec psql`.
+	if hasNonTx && hasSet {
 		return "", false, nil
 	}
 
-	pool, err := d.pgPool(user, pass, appName, true)
+	pool, err := d.pgPool(d.Cfg.WireAddr, user, pass, appName, true, false)
 	if err != nil {
 		d.warnWireFallback(err)
 		return "", false, nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, d.Cfg.LongCmdTimeout)
+	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
 	defer cancel()
 
 	conn, err := pool.Acquire(cctx)
@@ -266,32 +373,114 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 	}
 	defer conn.Release()
 
-	if hasLock {
-		lres, lerr := conn.Conn().PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
-		if lerr != nil {
-			if isWireQueryServerErr(lerr) || ctx.Err() != nil || cctx.Err() != nil {
-				return "", true, lerr
+	if hasNonTx {
+		var out strings.Builder
+		for i, stmt := range stmts {
+			if err := cctx.Err(); err != nil {
+				if i == 0 && ctx.Err() == nil {
+					d.warnWireFallback(err)
+					return "", false, nil
+				}
+				return out.String(), true, err
 			}
-			d.warnWireFallback(lerr)
-			return "", false, nil
+			results, serr := conn.Conn().PgConn().Exec(cctx, stmt).ReadAll()
+			if serr != nil {
+				if i == 0 {
+					return d.wireHandleErr(ctx, serr)
+				}
+				return out.String(), true, serr
+			}
+			out.WriteString(formatPGResults(results))
 		}
-		if !pgResultBoolTrue(lres) {
-			return LockBusyMarker + "\n", true, nil
-		}
-		defer func() {
-			uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
-			defer ucancel()
-			_, _ = conn.Conn().PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
-		}()
+		return out.String(), true, nil
+	}
+
+	tx, err := conn.Begin(cctx)
+	if err != nil {
+		return d.wireHandleErr(ctx, err)
+	}
+	stmtMS, lockMS := d.maintTimeoutsMS()
+	setSQL := fmt.Sprintf("SET LOCAL statement_timeout = '%d'; SET LOCAL lock_timeout = '%d';", stmtMS, lockMS)
+	if _, serr := tx.Conn().PgConn().Exec(cctx, setSQL).ReadAll(); serr != nil {
+		rollbackOrCloseTx(ctx, cctx, conn, tx)
+		return d.wireHandleErr(ctx, serr)
 	}
 
 	var out strings.Builder
-	for _, stmt := range splitSQLStatements(body) {
+	for _, stmt := range stmts {
 		if err := cctx.Err(); err != nil {
+			rollbackOrCloseTx(ctx, cctx, conn, tx)
+			return d.wireHandleErr(ctx, err)
+		}
+		stmt = rewriteSetToLocal(stmt)
+		results, serr := tx.Conn().PgConn().Exec(cctx, stmt).ReadAll()
+		if serr != nil {
+			rollbackOrCloseTx(ctx, cctx, conn, tx)
+			return d.wireHandleErr(ctx, serr)
+		}
+		out.WriteString(formatPGResults(results))
+	}
+	if cerr := tx.Commit(cctx); cerr != nil {
+		rollbackOrCloseTx(ctx, cctx, conn, tx)
+		return d.wireHandleErr(ctx, cerr)
+	}
+	return out.String(), true, nil
+}
+
+func (d *Deps) wireDirectLockedScript(ctx context.Context, user, pass, appName string, lockID int64, body string) (string, bool, error) {
+	pool, err := d.pgPool(d.Cfg.DirectWireAddr, user, pass, appName, true, true)
+	if err != nil {
+		d.warnWireFallback(err)
+		return "", false, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.LongCmdTimeout))
+	defer cancel()
+
+	conn, err := pool.Acquire(cctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
+		d.warnWireFallback(err)
+		return "", false, nil
+	}
+	defer conn.Release()
+
+	lres, lerr := conn.Conn().PgConn().Exec(cctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", lockID)).ReadAll()
+	if lerr != nil {
+		if wireShouldFallback(ctx, lerr) {
+			d.warnWireFallback(lerr)
+			return "", false, nil
+		}
+		if ctx.Err() != nil && !isWireQueryServerErr(lerr) {
+			return "", true, ctx.Err()
+		}
+		return "", true, lerr
+	}
+	if !pgResultBoolTrue(lres) {
+		return LockBusyMarker + "\n", true, nil
+	}
+	defer func() {
+		uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
+		defer ucancel()
+		_, _ = conn.Conn().PgConn().Exec(uctx, fmt.Sprintf("SELECT pg_advisory_unlock(%d)", lockID)).ReadAll()
+	}()
+
+	var out strings.Builder
+	for i, stmt := range splitSQLStatements(body) {
+		if err := cctx.Err(); err != nil {
+			if i == 0 && ctx.Err() == nil {
+				d.warnWireFallback(err)
+				return "", false, nil
+			}
 			return out.String(), true, err
 		}
 		results, serr := conn.Conn().PgConn().Exec(cctx, stmt).ReadAll()
 		if serr != nil {
+			if i == 0 && wireShouldFallback(ctx, serr) {
+				d.warnWireFallback(serr)
+				return "", false, nil
+			}
 			return out.String(), true, serr
 		}
 		out.WriteString(formatPGResults(results))
@@ -299,19 +488,21 @@ func (d *Deps) wireScript(ctx context.Context, user, pass, appName, script strin
 	return out.String(), true, nil
 }
 
-// wireHoldAdvisoryLock holds Cfg.AdvisoryLockID on a dedicated pgx.Conn
-// until release() runs (no pg_sleep child session needed).
+// wireHoldAdvisoryLock holds Cfg.AdvisoryLockID on a dedicated direct pgx.Conn
+// until release() runs. Only runs when DirectWireAddr is explicitly configured;
+// PgBouncer transaction pooling (WireAddr) cannot hold session advisory locks,
+// so production falls back directly to `exec psql` inside `kine-postgres`.
 func (d *Deps) wireHoldAdvisoryLock(ctx context.Context, user, pass, appName string) (func(), bool, bool, error) {
-	if !d.wireEnabled() {
+	if !d.directWireEnabled() {
 		return nil, false, false, nil
 	}
 	holdApp := fmt.Sprintf("%s-hold-%d-%d", appName, os.Getpid(), holdNonce.Add(1))
-	connCfg, err := d.buildConnConfig(user, pass, holdApp)
+	connCfg, err := d.buildConnConfig(d.Cfg.DirectWireAddr, user, pass, holdApp)
 	if err != nil {
 		d.warnWireFallback(err)
 		return nil, false, false, nil
 	}
-	dctx, dcancel := context.WithTimeout(ctx, d.Cfg.CmdTimeout)
+	dctx, dcancel := context.WithTimeout(ctx, d.wireAttemptTimeout(d.Cfg.CmdTimeout))
 	defer dcancel()
 	conn, err := pgx.ConnectConfig(dctx, connCfg)
 	if err != nil {
@@ -325,11 +516,14 @@ func (d *Deps) wireHoldAdvisoryLock(ctx context.Context, user, pass, appName str
 	res, err := conn.PgConn().Exec(dctx, fmt.Sprintf("SELECT pg_try_advisory_lock(%d)", d.Cfg.AdvisoryLockID)).ReadAll()
 	if err != nil {
 		_ = conn.Close(context.Background())
-		if isWireQueryServerErr(err) || ctx.Err() != nil || dctx.Err() != nil {
-			return nil, false, true, err
+		if wireShouldFallback(ctx, err) {
+			d.warnWireFallback(err)
+			return nil, false, false, nil
 		}
-		d.warnWireFallback(err)
-		return nil, false, false, nil
+		if ctx.Err() != nil && !isWireQueryServerErr(err) {
+			return nil, false, true, ctx.Err()
+		}
+		return nil, false, true, err
 	}
 	if !pgResultBoolTrue(res) {
 		_ = conn.Close(context.Background())
@@ -347,6 +541,124 @@ func (d *Deps) wireHoldAdvisoryLock(ctx context.Context, user, pass, appName str
 		_ = conn.Close(tctx)
 	}
 	return releaseFn, true, true, nil
+}
+
+func hasNonTxSQL(sql string) bool {
+	for _, stmt := range splitSQLStatements(sql) {
+		if isNonTxStmt(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripLeadingSQLComments strips leading whitespace, `-- ...` line comments,
+// and `/* ... */` block comments from stmt.
+func stripLeadingSQLComments(stmt string) string {
+	s := stmt
+	for {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		switch {
+		case strings.HasPrefix(s, "--"):
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = s[nl+1:]
+			} else {
+				return ""
+			}
+		case strings.HasPrefix(s, "/*"):
+			depth := 1
+			i := 2
+			for i < len(s) && depth > 0 {
+				if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			s = s[i:]
+		default:
+			return s
+		}
+	}
+}
+
+func sqlLeadingWords(stmt string, n int) []string {
+	s := stripLeadingSQLComments(stmt)
+	words := make([]string, 0, n)
+	for len(words) < n && s != "" {
+		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		if s == "" {
+			break
+		}
+		end := strings.IndexFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || r == ';' || r == '('
+		})
+		if end < 0 {
+			words = append(words, strings.ToUpper(s))
+			break
+		}
+		if end == 0 {
+			break
+		}
+		words = append(words, strings.ToUpper(s[:end]))
+		s = s[end:]
+	}
+	return words
+}
+
+func isNonTxStmt(stmt string) bool {
+	w := sqlLeadingWords(stmt, 4)
+	if len(w) == 0 {
+		return false
+	}
+	switch w[0] {
+	case "VACUUM", "REINDEX", "CLUSTER", "DISCARD",
+		"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT":
+		return true
+	case "CREATE", "DROP":
+		if len(w) >= 2 && w[1] == "DATABASE" {
+			return true
+		}
+		if len(w) >= 3 && w[1] == "INDEX" && w[2] == "CONCURRENTLY" {
+			return true
+		}
+		if len(w) >= 4 && w[1] == "UNIQUE" && w[2] == "INDEX" && w[3] == "CONCURRENTLY" {
+			return true
+		}
+	case "ALTER":
+		if len(w) >= 2 && w[1] == "SYSTEM" {
+			return true
+		}
+	}
+	return false
+}
+
+func isSessionSetStmt(stmt string) bool {
+	w := sqlLeadingWords(stmt, 2)
+	if len(w) == 0 || w[0] != "SET" {
+		return false
+	}
+	return len(w) < 2 || w[1] != "LOCAL"
+}
+
+func rewriteSetToLocal(stmt string) string {
+	s := stripLeadingSQLComments(stmt)
+	w := sqlLeadingWords(s, 2)
+	if len(w) == 0 || w[0] != "SET" {
+		return stmt
+	}
+	if len(w) >= 2 && (w[1] == "LOCAL" || w[1] == "TRANSACTION" || w[1] == "CONSTRAINTS" || w[1] == "ROLE") {
+		return stmt
+	}
+	rest := strings.TrimLeftFunc(s[3:], unicode.IsSpace)
+	if len(w) >= 2 && w[1] == "SESSION" {
+		rest = strings.TrimLeftFunc(rest[len("SESSION"):], unicode.IsSpace)
+	}
+	return "SET LOCAL " + rest
 }
 
 func pgResultBoolTrue(results []*pgconn.Result) bool {

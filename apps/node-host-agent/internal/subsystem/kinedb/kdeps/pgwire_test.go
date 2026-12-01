@@ -23,10 +23,12 @@ type fakePGReply struct {
 	rows   [][]string // nil element => SQL NULL
 	tag    string
 	errMsg string
+	delay  time.Duration
 }
 
 type fakePGServer struct {
 	lis     net.Listener
+	stopCh  chan struct{}
 	mu      sync.Mutex
 	appName []string
 	queries []string
@@ -41,7 +43,7 @@ func startFakePG(t *testing.T, handler func(app, sql string) fakePGReply) *fakeP
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &fakePGServer{lis: lis, handler: handler}
+	s := &fakePGServer{lis: lis, stopCh: make(chan struct{}), handler: handler}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -58,6 +60,7 @@ func startFakePG(t *testing.T, handler func(app, sql string) fakePGReply) *fakeP
 		}
 	}()
 	t.Cleanup(func() {
+		close(s.stopCh)
 		_ = lis.Close()
 		s.wg.Wait()
 	})
@@ -89,6 +92,10 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 			_, _ = c.Write([]byte{'N'})
 			continue
 		}
+		if code == 80877102 {
+			// CancelRequest -> server closes connection without response.
+			return
+		}
 		params := strings.Split(strings.TrimRight(string(payload[4:]), "\x00"), "\x00")
 		for i := 0; i+1 < len(params); i += 2 {
 			if params[i] == "application_name" {
@@ -110,6 +117,7 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 		return
 	}
 
+	txStatus := byte('I')
 	for {
 		msgType, err := r.ReadByte()
 		if err != nil {
@@ -139,10 +147,30 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 		s.mu.Unlock()
 
 		var resp []byte
-		if strings.HasPrefix(sql, "SET ") {
+		upper := strings.ToUpper(strings.TrimSpace(sql))
+		switch {
+		case upper == "BEGIN" || strings.HasPrefix(upper, "BEGIN;"):
+			txStatus = 'T'
+			resp = appendPGMsg(resp, 'C', append([]byte("BEGIN"), 0))
+		case upper == "COMMIT":
+			txStatus = 'I'
+			resp = appendPGMsg(resp, 'C', append([]byte("COMMIT"), 0))
+		case upper == "ROLLBACK":
+			txStatus = 'I'
+			resp = appendPGMsg(resp, 'C', append([]byte("ROLLBACK"), 0))
+		case strings.HasPrefix(upper, "SET "):
 			resp = appendPGMsg(resp, 'C', append([]byte("SET"), 0))
-		} else {
+		default:
 			rep := s.handler(appName, sql)
+			if rep.delay > 0 {
+				t := time.NewTimer(rep.delay)
+				select {
+				case <-s.stopCh:
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
 			if rep.errMsg != "" {
 				var eb []byte
 				eb = append(eb, 'S')
@@ -153,6 +181,9 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 				eb = append(eb, rep.errMsg...)
 				eb = append(eb, 0, 0)
 				resp = appendPGMsg(resp, 'E', eb)
+				if txStatus == 'T' {
+					txStatus = 'E'
+				}
 			} else {
 				if len(rep.cols) > 0 {
 					resp = appendRowDesc(resp, rep.cols)
@@ -167,7 +198,7 @@ func (s *fakePGServer) serveConn(c net.Conn) {
 				resp = appendPGMsg(resp, 'C', append([]byte(tag), 0))
 			}
 		}
-		resp = appendPGMsg(resp, 'Z', []byte{'I'})
+		resp = appendPGMsg(resp, 'Z', []byte{txStatus})
 		if _, err := c.Write(resp); err != nil {
 			return
 		}
@@ -242,21 +273,13 @@ func wireDepsFixture(t *testing.T, addr string, fr *testutil.FakeExec) *Deps {
 func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("query_script_hold_and_server_error", func(t *testing.T) {
-		locked := true
+	t.Run("pgbouncer_wire_query_and_unlocked_script_use_set_local_never_session_set", func(t *testing.T) {
 		srv := startFakePG(t, func(_, sql string) fakePGReply {
 			switch {
 			case strings.Contains(sql, "SELECT 1, 2"):
 				return fakePGReply{cols: []string{"a", "b"}, rows: [][]string{{"100", "200"}}}
-			case strings.Contains(sql, "pg_try_advisory_lock"):
-				if locked {
-					return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"t"}}}
-				}
-				return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"f"}}}
-			case strings.Contains(sql, "pg_advisory_unlock"):
-				return fakePGReply{cols: []string{"pg_advisory_unlock"}, rows: [][]string{{"t"}}}
-			case strings.Contains(sql, "SELECT 'deleted='"):
-				return fakePGReply{cols: []string{"deleted"}, rows: [][]string{{"deleted=42"}}}
+			case strings.Contains(sql, "SELECT 'ok'"):
+				return fakePGReply{cols: []string{"ok"}, rows: [][]string{{"ok"}}}
 			case strings.Contains(sql, "pg_terminate_backend"):
 				return fakePGReply{cols: []string{"pg_terminate_backend"}, rows: [][]string{{"t"}, {"t"}}}
 			case strings.Contains(sql, "BAD SQL"):
@@ -277,28 +300,22 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("CLI Run called despite wire server: %v", fr.Cmds())
 		}
 
-		// WrapAdvisoryLockScript acquired -> executes statements and collects rows.
-		script := WrapAdvisoryLockScript(d.Cfg.AdvisoryLockID, "kcg_locked",
-			"CREATE TEMP TABLE t(n int);\nDO $$ BEGIN NULL; END $$;\nSELECT 'deleted=' || 42;\nVACUUM kine;\n")
-		sout, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, script)
-		if serr != nil || sout != "deleted=42\n" {
-			t.Fatalf("PsqlScript(acquired) = (%q, %v)", sout, serr)
+		// Unlocked script with SET lock_timeout rewrites to SET LOCAL inside tx.
+		unlocked := "SET lock_timeout = '5s';\nDO $$ BEGIN NULL; END $$;\nSELECT 'ok';\n"
+		sout, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, unlocked)
+		if serr != nil || sout != "ok\n" {
+			t.Fatalf("PsqlScript(unlocked) = (%q, %v)", sout, serr)
 		}
 
-		// Busy lock returns LockBusyMarker without executing body statements.
-		locked = false
-		sout, serr = d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, script)
-		if serr != nil || !strings.Contains(sout, LockBusyMarker) {
-			t.Fatalf("PsqlScript(busy) = (%q, %v)", sout, serr)
+		// Non-tx query (ROLLBACK PREPARED) runs outside BEGIN/COMMIT.
+		if _, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "ROLLBACK PREPARED 'gid1'"); err != nil {
+			t.Fatalf("PsqlQuery(ROLLBACK PREPARED) = %v", err)
 		}
 
-		// HoldAdvisoryLock dedicated session.
-		locked = true
-		rel, held, herr := d.HoldAdvisoryLock(ctx, "pg", "postgres", "pw", AppNameMaint, time.Second)
-		if herr != nil || !held || rel == nil {
-			t.Fatalf("HoldAdvisoryLock = (held=%v, err=%v)", held, herr)
+		// Non-tx unlocked script (VACUUM) runs outside BEGIN/COMMIT.
+		if _, err := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine;"); err != nil {
+			t.Fatalf("PsqlScript(VACUUM) = %v", err)
 		}
-		rel()
 
 		// ReapOrphanedMaintSessions routes through PsqlQuery over wire.
 		reaped, rerr := d.ReapOrphanedMaintSessions(ctx, "pg", "postgres", "pw", AppNameMaint)
@@ -313,11 +330,133 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		if !slices.Contains(srv.appName, AppNameProbe) || !slices.Contains(srv.appName, AppNameCompact) {
+		if !slices.Contains(srv.appName, AppNameProbe) || !slices.Contains(srv.appName, AppNameMaint) {
 			t.Fatalf("recorded application_names = %v", srv.appName)
+		}
+		for _, q := range srv.queries {
+			up := strings.ToUpper(strings.TrimSpace(q))
+			if strings.HasPrefix(up, "SET ") && !strings.HasPrefix(up, "SET LOCAL ") {
+				t.Fatalf("session-level SET sent to PgBouncer transaction pool: %q", q)
+			}
+		}
+		if !slices.Contains(srv.queries, "SET LOCAL lock_timeout = '5s'") {
+			t.Fatalf("expected SET LOCAL lock_timeout rewrite in queries: %v", srv.queries)
 		}
 		if !slices.Contains(srv.queries, "VACUUM kine") {
 			t.Fatalf("VACUUM statement missing from queries: %v", srv.queries)
+		}
+		if !slices.Contains(srv.queries, "ROLLBACK PREPARED 'gid1'") {
+			t.Fatalf("ROLLBACK PREPARED missing from queries: %v", srv.queries)
+		}
+	})
+
+	t.Run("advisory_locks_skip_pgbouncer_wire_and_fallback_to_exec_psql", func(t *testing.T) {
+		srv := startFakePG(t, func(_, sql string) fakePGReply {
+			switch {
+			case strings.Contains(sql, "pg_locks"):
+				return fakePGReply{cols: []string{"count"}, rows: [][]string{{"1"}}}
+			case strings.Contains(sql, "pg_terminate_backend"):
+				return fakePGReply{cols: []string{"pg_terminate_backend"}, rows: [][]string{{"t"}}}
+			default:
+				t.Errorf("PgBouncer WireAddr unexpectedly received advisory-locked query: %q", sql)
+				return fakePGReply{errMsg: "unexpected wire query"}
+			}
+		})
+
+		fr := testutil.NewFakeExec(
+			testutil.ExecRule{Substr: "ON_ERROR_STOP", Out: "deleted=42\n"},
+			testutil.ExecRule{Substr: "pg_sleep(86400)", Out: ""},
+		)
+		d := wireDepsFixture(t, srv.lis.Addr().String(), fr)
+
+		script := WrapAdvisoryLockScript(d.Cfg.AdvisoryLockID, "kcg_locked",
+			"SELECT 'deleted=' || 42;\nVACUUM kine;\n")
+		sout, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, script)
+		if serr != nil || sout != "deleted=42\n" {
+			t.Fatalf("PsqlScript(locked fallback) = (%q, %v)", sout, serr)
+		}
+
+		rel, held, herr := d.HoldAdvisoryLock(ctx, "pg", "postgres", "pw", AppNameMaint, time.Second)
+		if herr != nil || !held || rel == nil {
+			t.Fatalf("HoldAdvisoryLock(fallback) = (held=%v, err=%v)", held, herr)
+		}
+		rel()
+
+		srv.mu.Lock()
+		for _, q := range srv.queries {
+			if strings.Contains(q, "pg_try_advisory_lock") || strings.Contains(q, "pg_sleep") || strings.Contains(q, "deleted=") {
+				t.Fatalf("PgBouncer WireAddr received advisory-locked query: %q", q)
+			}
+		}
+		srv.mu.Unlock()
+		if !fr.Ran("ON_ERROR_STOP") || !fr.Ran("-d postgres -f -") {
+			t.Fatalf("expected exec psql fallback for advisory locks, got: %s", fr.Joined())
+		}
+	})
+
+	t.Run("explicit_direct_wire_addr_supports_advisory_locks", func(t *testing.T) {
+		locked := true
+		pgbSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			t.Errorf("PgBouncer WireAddr unexpectedly called for advisory lock: %q", sql)
+			return fakePGReply{errMsg: "unexpected"}
+		})
+		directSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			switch {
+			case strings.Contains(sql, "pg_try_advisory_lock"):
+				if locked {
+					return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"t"}}}
+				}
+				return fakePGReply{cols: []string{"pg_try_advisory_lock"}, rows: [][]string{{"f"}}}
+			case strings.Contains(sql, "pg_advisory_unlock"):
+				return fakePGReply{cols: []string{"pg_advisory_unlock"}, rows: [][]string{{"t"}}}
+			case strings.Contains(sql, "SELECT 'deleted='"):
+				return fakePGReply{cols: []string{"deleted"}, rows: [][]string{{"deleted=42"}}}
+			default:
+				return fakePGReply{tag: "OK"}
+			}
+		})
+
+		fr := testutil.NewFakeExec()
+		cfg := Config{
+			GuardStateDir:  t.TempDir(),
+			TextfileDir:    t.TempDir(),
+			WireAddr:       pgbSrv.lis.Addr().String(),
+			DirectWireAddr: directSrv.lis.Addr().String(),
+			UseWire:        true,
+			Run:            fr.RunStdin,
+			CmdTimeout:     2 * time.Second,
+		}
+		if err := cfg.ApplyDefaults(); err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDeps(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+
+		script := WrapAdvisoryLockScript(d.Cfg.AdvisoryLockID, "kcg_locked",
+			"CREATE TEMP TABLE t(n int);\nDO $$ BEGIN NULL; END $$;\nSELECT 'deleted=' || 42;\nVACUUM kine;\n")
+		sout, serr := d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, script)
+		if serr != nil || sout != "deleted=42\n" {
+			t.Fatalf("PsqlScript(direct acquired) = (%q, %v)", sout, serr)
+		}
+
+		locked = false
+		sout, serr = d.PsqlScript(ctx, "pg", "postgres", "pw", AppNameCompact, script)
+		if serr != nil || !strings.Contains(sout, LockBusyMarker) {
+			t.Fatalf("PsqlScript(direct busy) = (%q, %v)", sout, serr)
+		}
+
+		locked = true
+		rel, held, herr := d.HoldAdvisoryLock(ctx, "pg", "postgres", "pw", AppNameMaint, time.Second)
+		if herr != nil || !held || rel == nil {
+			t.Fatalf("HoldAdvisoryLock(direct) = (held=%v, err=%v)", held, herr)
+		}
+		rel()
+
+		if fr.Count() != 0 {
+			t.Fatalf("unexpected CLI Run calls on direct wire path: %v", fr.Cmds())
 		}
 	})
 
@@ -340,6 +479,68 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		}
 		if fr.Count() != 1 {
 			t.Fatalf("expected 1 CLI fallback call, got %d", fr.Count())
+		}
+	})
+
+	t.Run("saturated_pgbouncer_timeout_falls_back_within_budget", func(t *testing.T) {
+		srv := startFakePG(t, func(_, sql string) fakePGReply {
+			if strings.Contains(sql, "SELECT 1") || strings.Contains(sql, "DO $$") {
+				return fakePGReply{delay: 500 * time.Millisecond, tag: "SELECT 1"}
+			}
+			return fakePGReply{tag: "OK"}
+		})
+
+		fr := testutil.NewFakeExec(
+			testutil.ExecRule{Substr: "SELECT 1", Out: "1\n"},
+			testutil.ExecRule{Substr: "ON_ERROR_STOP", Out: "ok\n"},
+		)
+		cfg := Config{
+			GuardStateDir:  t.TempDir(),
+			TextfileDir:    t.TempDir(),
+			WireAddr:       srv.lis.Addr().String(),
+			UseWire:        true,
+			Run:            fr.RunStdin,
+			CmdTimeout:     250 * time.Millisecond,
+			LongCmdTimeout: 250 * time.Millisecond,
+		}
+		if err := cfg.ApplyDefaults(); err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDeps(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+
+		// Even with a parent deadline equal to CmdTimeout, wireQuery caps its
+		// own attempt below CmdTimeout so fallback exec psql still has budget.
+		qctx, qcancel := context.WithTimeout(ctx, cfg.CmdTimeout)
+		defer qcancel()
+		out, qerr := d.PsqlQuery(qctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
+		if qerr != nil || out != "1\n" {
+			t.Fatalf("stalled PsqlQuery fallback = (%q, %v), want ('1\\n', nil)", out, qerr)
+		}
+		if !fr.Ran("SELECT 1") {
+			t.Fatalf("expected exec psql fallback for stalled PsqlQuery, got: %v", fr.Cmds())
+		}
+
+		// Unlocked PsqlScript also falls back when cctx expires on stalled PgBouncer.
+		sctx, scancel := context.WithTimeout(ctx, cfg.LongCmdTimeout)
+		defer scancel()
+		sout, serr := d.PsqlScript(sctx, "pg", "postgres", "pw", AppNameMaint, "DO $$ BEGIN NULL; END $$;")
+		if serr != nil || sout != "ok\n" {
+			t.Fatalf("stalled PsqlScript fallback = (%q, %v), want ('ok\\n', nil)", sout, serr)
+		}
+		if !fr.Ran("ON_ERROR_STOP") {
+			t.Fatalf("expected exec psql fallback for stalled PsqlScript, got: %v", fr.Cmds())
+		}
+
+		// Parent ctx cancellation still suppresses fallback.
+		fr.ClearLog()
+		cctx, ccancel := context.WithCancel(ctx)
+		ccancel()
+		if _, err := d.PsqlQuery(cctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1"); err == nil || fr.Count() != 0 {
+			t.Fatalf("cancelled parent ctx fell back or succeeded: err=%v calls=%v", err, fr.Cmds())
 		}
 	})
 }

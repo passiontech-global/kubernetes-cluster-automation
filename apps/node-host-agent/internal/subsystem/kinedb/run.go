@@ -14,6 +14,7 @@ import (
 // Run starts the three loops (probe, compact guard, maintenance) and
 // blocks until ctx is cancelled.
 func (k *KineDB) Run(ctx context.Context) {
+	defer k.Close()
 	// countPanic is the metric half of the old safeCycle — the
 	// recover half moved into cycle.EverySafe, so a panicking round
 	// counts cycles{loop,"panic"} and skips to the next interval

@@ -1,10 +1,16 @@
 package kinedb
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -338,4 +344,136 @@ func TestDetectEmptyVarsDir(t *testing.T) {
 	if Detect(t.TempDir(), "") {
 		t.Fatal("empty varsDir must not detect")
 	}
+}
+
+func TestRunClosesPGPoolsAndAllowsCleanRestart(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeConns, totalAccepted atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			activeConns.Add(1)
+			totalAccepted.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer activeConns.Add(-1)
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, err := io.ReadFull(r, lb[:]); err != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:]))
+					if n < 8 || n > 65536 {
+						return
+					}
+					payload := make([]byte, n-4)
+					if _, err := io.ReadFull(r, payload); err != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(payload[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				var hello []byte
+				hello = append(hello, 'R', 0, 0, 0, 8, 0, 0, 0, 0)
+				hello = append(hello, 'Z', 0, 0, 0, 5, 'I')
+				if _, err := conn.Write(hello); err != nil {
+					return
+				}
+				for {
+					typ, err := r.ReadByte()
+					if err != nil {
+						return
+					}
+					var lb [4]byte
+					if _, err := io.ReadFull(r, lb[:]); err != nil {
+						return
+					}
+					sz := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if sz < 0 || sz > 1<<20 {
+						return
+					}
+					body := make([]byte, sz)
+					if _, err := io.ReadFull(r, body); err != nil {
+						return
+					}
+					if typ == 'X' {
+						return
+					}
+					var resp []byte
+					resp = append(resp, 'C', 0, 0, 0, 7, 'O', 'K', 0)
+					resp = append(resp, 'Z', 0, 0, 0, 5, 'I')
+					if _, err := conn.Write(resp); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, _, _ := kdepstest.Config(t, kdepstest.ProbeOKRules)
+	cfg.WireAddr = lis.Addr().String()
+	cfg.UseWire = true
+	cfg.ProbeInterval = 5 * time.Millisecond
+	cfg.GuardInterval = time.Hour
+	cfg.MaintInterval = time.Hour
+	k, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runOnce := func() {
+		before := totalAccepted.Load()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			k.Run(ctx)
+			close(done)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && totalAccepted.Load() == before {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if totalAccepted.Load() == before {
+			cancel()
+			<-done
+			t.Fatal("expected pgwire connection during Run")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run did not return after cancel")
+		}
+		// Wait briefly for server goroutine to observe TCP close.
+		closeDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(closeDeadline) && activeConns.Load() != 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := activeConns.Load(); got != 0 {
+			t.Fatalf("active pgwire conns = %d after Run exit, want 0 (pool leaked)", got)
+		}
+	}
+
+	runOnce()
+	runOnce()
 }

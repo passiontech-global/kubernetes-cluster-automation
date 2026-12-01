@@ -90,12 +90,11 @@ func (p *Pruner) runTrashLoop(ctx context.Context, openebsRoot string) {
 func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	p.trashMu.Lock()
 	defer p.trashMu.Unlock()
-	p.trashGen.Add(1)
 
 	root, err := openDirRootNoSymlink(openebsRoot)
 	if err != nil {
 		if os.IsNotExist(err) {
-			p.setTrashBytesFromCleaner(0)
+			p.setTrashBytesFromCleaner(0, false)
 			return nil
 		}
 		return err
@@ -147,14 +146,14 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	}
 
 	if len(pending) == 0 {
-		p.setTrashBytesFromCleaner(0)
+		p.setTrashBytesFromCleaner(0, false)
 		return nil
 	}
 
 	// Publish trash_bytes > 0 immediately before draining and clear stale
 	// pre-wipe baggageclaim_bytes so concoursejanitor neither stamps an
 	// inflated baseline nor sees a stale pre-wipe gauge for up to 15m.
-	p.setTrashBytesFromCleaner(uint64(len(pending)) * 4096)
+	p.setTrashBytesFromCleaner(uint64(len(pending))*4096, true)
 	p.resetBaggageclaimOnTrash()
 
 	log := logger().With("subsystem", "concourse-cache")
@@ -207,14 +206,16 @@ func (p *Pruner) SweepTrash(ctx context.Context, openebsRoot string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.setTrashBytesFromCleaner(remainingDirs * 4096)
+	p.setTrashBytesFromCleaner(remainingDirs*4096, true)
 	return nil
 }
 
-func (p *Pruner) setTrashBytesFromCleaner(bytes uint64) {
+func (p *Pruner) setTrashBytesFromCleaner(bytes uint64, bumpGen bool) {
 	p.trashGaugeMu.Lock()
 	defer p.trashGaugeMu.Unlock()
-	p.trashGen.Add(1)
+	if bumpGen {
+		p.trashGen.Add(1)
+	}
 	p.trashBytes.Set(float64(bytes))
 }
 

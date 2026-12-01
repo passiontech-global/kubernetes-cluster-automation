@@ -130,10 +130,15 @@ type Config struct {
 	Runtime            string // podman|docker; "" → auto-detect
 	PGContainer        string // postgres container name
 	PGBouncerContainer string // pgbouncer container name
-	WireAddr           string // host:port for the wire probe (127.0.0.1:6432)
-	PoolerPort         string // in-container pooler port for psql (5432)
-	Table              string // kine table name
-	WaitMax            int64  // cl_waiting threshold for the pools check
+	WireAddr           string // PgBouncer transaction-pool host:port (127.0.0.1:6432); read/unlocked-only for pgwire
+	// DirectWireAddr is an optional direct-to-PostgreSQL wire endpoint
+	// (session-safe, bypassing PgBouncer transaction pooling). Left empty
+	// by default so advisory-locked scripts and HoldAdvisoryLock fall back
+	// directly to `exec psql` inside kine-postgres (127.0.0.1:5432).
+	DirectWireAddr string
+	PoolerPort     string // in-container pooler port for psql (5432)
+	Table          string // kine table name
+	WaitMax        int64  // cl_waiting threshold for the pools check
 
 	// Compact guard.
 	RetainedMax       int64 // retained revs → fire

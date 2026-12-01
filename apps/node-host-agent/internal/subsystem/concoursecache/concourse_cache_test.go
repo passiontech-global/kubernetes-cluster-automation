@@ -1289,3 +1289,34 @@ func TestSlowScanCadenceAndTrashResetsBaggageclaim(t *testing.T) {
 	}
 	ccMissing(t, miseOld)
 }
+
+func TestEmptySweepTrashDoesNotInvalidateInFlightScanTrashGen(t *testing.T) {
+	root := t.TempDir()
+	pvc := ccPVCName("notrash")
+	mkSharedCache(t, root, pvc)
+
+	p := ccPruner(t, nil)
+	genBefore := p.trashGen.Load()
+
+	// Empty SweepTrash (no .trash-* dirs) must NOT bump trashGen.
+	if err := p.SweepTrash(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.trashGen.Load(); got != genBefore {
+		t.Fatalf("trashGen bumped on empty SweepTrash: got %d want %d", got, genBefore)
+	}
+
+	// Missing openebsRoot must also NOT bump trashGen.
+	if err := p.SweepTrash(context.Background(), filepath.Join(root, "missing")); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.trashGen.Load(); got != genBefore {
+		t.Fatalf("trashGen bumped on missing root SweepTrash: got %d want %d", got, genBefore)
+	}
+
+	// An in-flight slow scan that started at genBefore must still publish baggageclaimBytes.
+	p.setBaggageclaimBytesIfUnchanged(123456, genBefore)
+	if got := testutil.ToFloat64(p.baggageclaimBytes); got != 123456 {
+		t.Fatalf("baggageclaimBytes=%v want 123456 after empty SweepTrash", got)
+	}
+}

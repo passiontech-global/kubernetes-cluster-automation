@@ -49,7 +49,7 @@ func TestThinPoolLVMBreachClearAndRateLimit(t *testing.T) {
 	// Seed a thin-pool device in /dev/mapper.
 	testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "dev", "mapper", "vg0-thinpool-tpool"), "")
 
-	lvsOut := "  vg0 root\n  vg0 thinpool 84.90 79.90\n"
+	lvsOut := "  vg0 root -wi-ao----\n  vg0 thinpool twi-aotz-- 84.90 79.90\n"
 	var cmds [][]string
 	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
 		cmds = append(cmds, slices.Clone(argv))
@@ -61,7 +61,7 @@ func TestThinPoolLVMBreachClearAndRateLimit(t *testing.T) {
 	if len(cmds) != 1 {
 		t.Fatalf("cmds = %d, want 1", len(cmds))
 	}
-	wantArgv := []string{"lvs", "--noheadings", "--units", "b", "-o", "vg_name,lv_name,data_percent,metadata_percent"}
+	wantArgv := []string{"lvs", "--noheadings", "--units", "b", "--select", "lv_attr=~^t", "-o", "vg_name,lv_name,lv_attr,data_percent,metadata_percent"}
 	if !slices.Equal(cmds[0], wantArgv) {
 		t.Fatalf("lvs argv = %v, want %v", cmds[0], wantArgv)
 	}
@@ -74,7 +74,7 @@ func TestThinPoolLVMBreachClearAndRateLimit(t *testing.T) {
 	}
 
 	// Rate-limited within 2m window: 30s, 60s, 90s ticks do NOT invoke lvs.
-	lvsOut = "  vg0 thinpool 90.00 50.00\n"
+	lvsOut = "  vg0 thinpool twi-aotz-- 90.00 50.00\n"
 	for _, dt := range []time.Duration{30 * time.Second, 30 * time.Second, 30 * time.Second} {
 		now = now.Add(dt)
 		f.r.updateStorageThinPoolPressure(context.Background())
@@ -102,7 +102,7 @@ func TestThinPoolLVMBreachClearAndRateLimit(t *testing.T) {
 
 	// Metadata breach (>= 80%) keeps latch held even when data < 85%.
 	now = now.Add(2 * time.Minute)
-	lvsOut = "  vg0 thinpool 40.00 80.00\n"
+	lvsOut = "  vg0 thinpool twi-aotz-- 40.00 80.00\n"
 	f.r.updateStorageThinPoolPressure(context.Background())
 	if !f.deps.Store.Exists(latchdefs.LatchStorageThinPoolPressure) {
 		t.Fatal("latch cleared despite metadata_percent=80.00")
@@ -110,7 +110,7 @@ func TestThinPoolLVMBreachClearAndRateLimit(t *testing.T) {
 
 	// Recovery below both thresholds clears latch with STATE-EXIT.
 	now = now.Add(2 * time.Minute)
-	lvsOut = "  vg0 thinpool 50.00 30.00\n"
+	lvsOut = "  vg0 thinpool twi-aotz-- 50.00 30.00\n"
 	f.r.updateStorageThinPoolPressure(context.Background())
 	if f.deps.Store.Exists(latchdefs.LatchStorageThinPoolPressure) {
 		t.Fatal("latch remained set after recovery")
@@ -133,7 +133,7 @@ func TestThinPoolZFSDetectionViaSysModuleAndSysBlockLVM(t *testing.T) {
 	}
 
 	zpoolOut := "tank\t85\nrpool\t42\n"
-	lvsOut := "  vg1 pool0 60.0 20.0\n"
+	lvsOut := "  vg1 pool0 twi-aotz-- 60.0 20.0\n"
 	var cmds [][]string
 	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
 		cmds = append(cmds, slices.Clone(argv))
@@ -188,5 +188,56 @@ func TestThinPoolZFSDetectionViaSysModuleAndSysBlockLVM(t *testing.T) {
 	f.r.updateStorageThinPoolPressure(context.Background())
 	if f.deps.Store.Exists(latchdefs.LatchStorageThinPoolPressure) {
 		t.Fatal("latch remained set after zpool dropped to 84%")
+	}
+}
+
+func TestThinPoolIgnoresThinVolumesAndSnapshots(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.r.deps.Clock.Set(func() time.Time { return now })
+
+	testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "dev", "mapper", "vg0-thinpool-tpool"), "")
+	f.r.deps.RunHostCmd = func(_ context.Context, _ ...string) (string, error) {
+		// OpenEBS thin volumes (Vwi-aotz-- with blank metadata_percent) and
+		// snapshots (swi-a-s--- / Vwi-a-s---) must be ignored even at >= 95%,
+		// while true thin-pools (twi-aotz--) are parsed.
+		return strings.Join([]string{
+			"  vg0 pvc-1111 Vwi-aotz-- 99.00",
+			"  vg0 snap-2222 Vwi-a-s--- 98.00 90.00",
+			"  vg0 snap-3333 swi-a-s--- 95.00",
+			"  vg0 pool-no-meta twi-aotz-- 92.00 -",
+			"  vg0 thinpool twi-aotz-- 42.50 15.25",
+		}, "\n") + "\n", nil
+	}
+
+	f.r.updateStorageThinPoolPressure(context.Background())
+	if f.deps.Store.Exists(latchdefs.LatchStorageThinPoolPressure) {
+		t.Fatal("thin volume/snapshot misclassified as breaching thin-pool")
+	}
+	snap := f.r.LatestThinPool()
+	if !snap.Sampled || len(snap.LVMPools) != 1 {
+		t.Fatalf("LVMPools = %+v, want exactly 1 true thin-pool", snap.LVMPools)
+	}
+	p := snap.LVMPools[0]
+	if p.VG != "vg0" || p.LV != "thinpool" || p.DataPercent != 42.50 || p.MetadataPercent != 15.25 {
+		t.Fatalf("parsed thin-pool = %+v, want vg0/thinpool 42.50/15.25", p)
+	}
+}
+
+func TestThinPoolNilStoreDoesNotPanicOnBreach(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.r.deps.Clock.Set(func() time.Time { return now })
+	f.r.deps.Store = nil
+
+	testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "dev", "mapper", "vg0-thinpool-tpool"), "")
+	f.r.deps.RunHostCmd = func(_ context.Context, _ ...string) (string, error) {
+		return "  vg0 thinpool twi-aotz-- 95.00 88.00\n", nil
+	}
+
+	f.r.updateStorageThinPoolPressure(context.Background())
+	snap := f.r.LatestThinPool()
+	if !snap.Sampled || len(snap.LVMPools) != 1 || snap.LVMPools[0].DataPercent != 95.00 {
+		t.Fatalf("unexpected snapshot with nil Store: %+v", snap)
 	}
 }

@@ -217,10 +217,11 @@ func (n *NetHealth) runCycle(ctx context.Context) {
 
 // initChecks builds the ordered dispatch table Cycle drives — the
 // workerhygiene initChecks pattern. Order + grouping are
-// load-bearing: the uptime gate covers ONLY the two DNS modules
-// (20/21 carried WD_REQUIRES: uptime); the rest ran regardless,
-// like the shell runner. Each entry's Name is the check* constant —
-// the prometheus `check` label AND the WD_SIG_<NAME> key.
+// load-bearing: the uptime gate covers the two DNS modules
+// (20/21 carried WD_REQUIRES: uptime) and the post-boot grace on
+// CNIInterfaceReclaimed; the rest run regardless, like the shell runner.
+// Each entry's Name is the check* constant — the prometheus `check` label
+// AND the WD_SIG_<NAME> key.
 func (n *NetHealth) initChecks() {
 	n.groups = []subframe.Group{
 		{
@@ -239,6 +240,11 @@ func (n *NetHealth) initChecks() {
 				{Name: checkCT, Run: n.checkConntrack},
 				{Name: checkNebTCP, Run: n.checkNebulaDirectTCP},
 				{Name: checkNLDNoTrack, Run: n.checkNodeLocalDNSNoTrack},
+			},
+		},
+		{
+			GateOK: n.cniReclaimUptimeOK,
+			Entries: []subframe.Entry{
 				{Name: checkCNIReclaim, Run: n.checkCNIInterfaceReclaimed},
 			},
 		},
@@ -251,6 +257,14 @@ func (n *NetHealth) initChecks() {
 func (n *NetHealth) uptimeOK() bool {
 	up, err := procfs.UptimeSeconds(n.cfg.UptimeFile)
 	return err != nil || up >= minUptimeSeconds
+}
+
+// cniReclaimUptimeOK gates CNIInterfaceReclaimed past both minUptimeSeconds
+// and networkdReloadWindow so cold-boot networkd startup and cilium-agent
+// initialization never false-trigger a CNI reclaim SIGKILL.
+func (n *NetHealth) cniReclaimUptimeOK() bool {
+	up, err := procfs.UptimeSeconds(n.cfg.UptimeFile)
+	return err != nil || (up >= minUptimeSeconds && up > networkdReloadWindow.Seconds())
 }
 
 // Cycle runs one round of all checks through the declared dispatch

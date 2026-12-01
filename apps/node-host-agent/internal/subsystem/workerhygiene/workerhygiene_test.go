@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	leasesv1 "github.com/containerd/containerd/api/services/leases/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +31,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
@@ -974,4 +978,96 @@ func TestCycleCiliumSysClassNetChmod0000AndENOENTRecovery(t *testing.T) {
 	if e.H.State.Exists(latchdefs.LatchCiliumWGPeerWipe) {
 		t.Fatal("LatchCiliumWGPeerWipe should exit on ENOENT")
 	}
+}
+
+type fakeLeasesServer struct {
+	leasesv1.UnimplementedLeasesServer
+}
+
+func (fakeLeasesServer) List(context.Context, *leasesv1.ListRequest) (*leasesv1.ListResponse, error) {
+	return &leasesv1.ListResponse{}, nil
+}
+
+type trackingListener struct {
+	net.Listener
+	active *atomic.Int64
+}
+
+type trackingConn struct {
+	net.Conn
+	active *atomic.Int64
+	once   sync.Once
+}
+
+func (c *trackingConn) Close() error {
+	c.once.Do(func() { c.active.Add(-1) })
+	return c.Conn.Close()
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.active.Add(1)
+	return &trackingConn{Conn: c, active: l.active}, nil
+}
+
+func TestRunClosesCtrClientAndAllowsCleanRestart(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "containerd.sock")
+	var lc net.ListenConfig
+	rawLis, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeConns atomic.Int64
+	lis := &trackingListener{Listener: rawLis, active: &activeConns}
+	srv := grpc.NewServer()
+	leasesv1.RegisterLeasesServer(srv, fakeLeasesServer{})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	f := wdepstest.New(t)
+	f.Cfg.Interval = time.Hour
+	f.Cfg.Seams.Ctr.Client = ctrclient.New(sock)
+	h, err := New(f.Cfg, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Bind(h.Deps)
+
+	runAndVerify := func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			h.Run(ctx)
+			close(done)
+		}()
+		if _, lerr := h.Cfg.Seams.Ctr.Leases(context.Background()); lerr != nil {
+			cancel()
+			<-done
+			t.Fatalf("Ctr.Leases failed: %v", lerr)
+		}
+		if activeConns.Load() == 0 {
+			cancel()
+			<-done
+			t.Fatal("expected active gRPC connection to fake containerd socket")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after cancel")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && activeConns.Load() != 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := activeConns.Load(); got != 0 {
+			t.Fatalf("active gRPC conns = %d after Run exit, want 0 (client leaked)", got)
+		}
+	}
+
+	runAndVerify()
+	runAndVerify()
 }

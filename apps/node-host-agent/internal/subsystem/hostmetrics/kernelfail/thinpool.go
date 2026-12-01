@@ -1,7 +1,7 @@
 // thinpool.go — W10-11b: LVM thin-pool and ZFS zpool capacity exhaustion guard.
 //
 // Polls at most once every 2m (rate-limited across hostmetrics' 30s ticks):
-//   - LVM thin pools via `lvs --noheadings --units b -o vg_name,lv_name,data_percent,metadata_percent`,
+//   - LVM thin pools via `lvs --noheadings --units b --select 'lv_attr=~^t' -o vg_name,lv_name,lv_attr,data_percent,metadata_percent`,
 //     ONLY when a thin-pool device (-tpool/_tdata/_tmeta) exists under /dev/mapper
 //     or /sys/block/dm-*/dm/name (clean no-op otherwise).
 //     Breach: data_percent >= 85% or metadata_percent >= 80%.
@@ -118,7 +118,8 @@ func (r *Runner) updateStorageThinPoolPressure(ctx context.Context) {
 	if hasLVM {
 		out, err := r.deps.RunHostCmd(ctx,
 			"lvs", "--noheadings", "--units", "b",
-			"-o", "vg_name,lv_name,data_percent,metadata_percent")
+			"--select", "lv_attr=~^t",
+			"-o", "vg_name,lv_name,lv_attr,data_percent,metadata_percent")
 		if err != nil {
 			lvmInconclusive = true
 			logger().Debug("hostmetrics: lvs thin-pool probe failed", "error", err)
@@ -158,10 +159,15 @@ func (r *Runner) updateStorageThinPoolPressure(ctx context.Context) {
 		ZFSPools: zfsPools,
 	})
 
-	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchStorageThinPoolPressure
-	latchPath := r.statePath(latchName)
 	if len(breaches) > 0 {
-		r.ensureStateLatch(latchPath, latchName, strings.Join(breaches, ", "))
+		if r.deps.Store != nil {
+			latchName := latchdefs.LatchFilePrefix + latchdefs.LatchStorageThinPoolPressure
+			latchPath := r.statePath(latchName)
+			if r.deps.Store.Dir != "" {
+				latchPath = r.deps.Store.Path(latchdefs.LatchStorageThinPoolPressure)
+			}
+			r.ensureStateLatch(latchPath, latchName, strings.Join(breaches, ", "))
+		}
 		return
 	}
 	if !lvmInconclusive && !zfsInconclusive {
@@ -217,18 +223,19 @@ func parseLVSThinPools(out string) []LVMThinPoolStat {
 	var pools []LVMThinPoolStat
 	for line := range strings.SplitSeq(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 3 {
+		if len(f) < 5 {
 			continue
 		}
-		dataPct, ok := parsePercentField(f[2])
+		if !strings.HasPrefix(f[2], "t") {
+			continue
+		}
+		dataPct, ok := parsePercentField(f[3])
 		if !ok {
 			continue
 		}
-		metaPct := 0.0
-		if len(f) >= 4 {
-			if m, mok := parsePercentField(f[3]); mok {
-				metaPct = m
-			}
+		metaPct, mok := parsePercentField(f[4])
+		if !mok {
+			continue
 		}
 		pools = append(pools, LVMThinPoolStat{
 			VG:              f[0],

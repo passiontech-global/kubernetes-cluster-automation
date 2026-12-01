@@ -38,7 +38,7 @@ func TestCollectThinPoolMetrics(t *testing.T) {
 		}
 		cfg.runHostCmd = func(_ context.Context, argv ...string) (string, error) {
 			if len(argv) > 0 && argv[0] == "lvs" {
-				return "  vg0 tp 72.50 19.25\n", nil
+				return "  vg0 tp twi-aotz-- 72.50 19.25\n", nil
 			}
 			if len(argv) > 0 && argv[0] == "zpool" {
 				return "tank\t68\n", nil

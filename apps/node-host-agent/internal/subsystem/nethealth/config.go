@@ -197,6 +197,8 @@ type Config struct {
 	killFn procfs.KillFn
 	// journalExecFn runs `journalctl <args...>` against the host journal.
 	journalExecFn func(ctx context.Context, args ...string) (string, error)
+	// readFileFn overrides os.ReadFile in sysfs probes (tests simulate EINVAL).
+	readFileFn func(string) ([]byte, error)
 }
 
 func (c *Config) applyDefaults() {
