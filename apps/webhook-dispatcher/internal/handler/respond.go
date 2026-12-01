@@ -96,6 +96,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.MarshalWrite(w, v)
 }
 
+var zeroMatchedBody = []byte(`{"resources_matched":0}`)
+
+func writeZeroMatchedAccepted(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write(zeroMatchedBody)
+}
+
 // skippedBodies pre-renders the skip responses — the reasons are
 // internal literals, so the JSON body is built once instead of
 // paying a map+MarshalWrite alloc per filtered delivery. The fallback

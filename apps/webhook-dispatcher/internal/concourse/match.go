@@ -306,7 +306,7 @@ func (c *Client) fetchIndex(ctx context.Context,
 func (c *Client) fetchIndexWithState(ctx context.Context,
 	prev []Resource, prevUpdated map[pipelineKey]int64,
 	prevFetchedAt time.Time, forced bool) ([]Resource, map[pipelineKey]int64, error) {
-	start := time.Now()
+	start := c.clock()
 	var pipelines []struct {
 		Name         string         `json:"name"`
 		Archived     bool           `json:"archived"`
@@ -530,7 +530,7 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 		"concourse_url", c.safeBaseURL(), "team", c.Team,
 		"pipelines", len(pipelines), "pipelines_fetched", len(toFetch),
 		"resources", len(index),
-		"duration", time.Since(start).Round(time.Millisecond))
+		"duration", c.clock().Sub(start).Round(time.Millisecond))
 	return index, updatedMap, nil
 }
 

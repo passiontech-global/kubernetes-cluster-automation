@@ -413,7 +413,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"remote_addr", r.RemoteAddr,
 			"delivery", delivery, "event", event,
 			"action", p.Action, "ref_type", p.RefType)
-		writeJSON(w, http.StatusAccepted, summary{})
+		writeZeroMatchedAccepted(w)
 		return
 	}
 
@@ -499,7 +499,7 @@ func (h *Handler) verifyUnhandled(w http.ResponseWriter, r *http.Request,
 	logger().Info("webhook delivery ignored: unhandled event",
 		"remote_addr", r.RemoteAddr,
 		"delivery", delivery, "event", event)
-	writeJSON(w, http.StatusAccepted, summary{})
+	writeZeroMatchedAccepted(w)
 }
 
 // readAndVerifyHandled bounds pre-auth buffering, verifies the HMAC
