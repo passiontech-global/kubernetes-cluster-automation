@@ -27,6 +27,8 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -650,6 +652,47 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		} {
 			if got := getCounts[goneKey]; got != 1 {
 				t.Fatalf("snapshot error fallback for %s triggered %d live Gets, want 1", goneKey, got)
+			}
+		}
+	})
+
+	t.Run("suppressed targets do not burn delete cap", func(t *testing.T) {
+		var objs []runtime.Object
+		// 30 oldest targets have self-heal=disabled; 3 newer eligible targets must still be deleted.
+		for i := range 33 {
+			age := time.Duration(60-i) * time.Hour
+			rs := makeZeroRS("apps", fmt.Sprintf("sup-rs-%02d", i),
+				types.UID(fmt.Sprintf("uid-sup-%02d", i)), "gone", "gone-uid", now.Add(-age), 0, 0)
+			if i < 30 {
+				rs.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+			}
+			objs = append(objs, rs)
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		p := testProberDyn(cs, sprawlDyn())
+		probetest.FreezeNow(p.Deps, now)
+		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+
+		// Dry-run sweep must not burn cap or delete any objects.
+		_ = ch.Run(heal.WithForceDryRun(probetest.SweepCtx(ctx, p.Deps)))
+		remDR, _ := cs.AppsV1().ReplicaSets("apps").List(ctx, metav1.ListOptions{})
+		if len(remDR.Items) != 33 {
+			t.Fatalf("dry-run deleted %d items, want 0", 33-len(remDR.Items))
+		}
+
+		// Live sweep: 30 suppressed targets return ErrSuppressed without consuming cap, deleting the 3 eligible targets.
+		ch.historyCadence.Reset()
+		_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		rem, err := cs.AppsV1().ReplicaSets("apps").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list rs: %v", err)
+		}
+		if len(rem.Items) != 30 {
+			t.Fatalf("remaining replicasets = %d, want 30 (only suppressed targets)", len(rem.Items))
+		}
+		for _, rs := range rem.Items {
+			if rs.Annotations[kube.AnnoSelfHeal] != heal.SelfHealModeDisabled {
+				t.Fatalf("eligible replicaset %s was starved by suppressed targets", rs.Name)
 			}
 		}
 	})

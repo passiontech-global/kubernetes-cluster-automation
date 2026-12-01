@@ -197,11 +197,15 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 						return fmt.Errorf("unknown sprawl history target kind %q", t.kind)
 					}
 				})
-				if derr == nil && executed {
-					deletedByKind[t.kind]++
-					sprawlHistoryDeletedTotal.WithLabelValues(t.kind).Inc()
+				if derr != nil {
+					return derr
 				}
-				return derr
+				if !executed {
+					return reap.ErrSuppressed
+				}
+				deletedByKind[t.kind]++
+				sprawlHistoryDeletedTotal.WithLabelValues(t.kind).Inc()
+				return nil
 			},
 			OnError: func(log logr.Logger, t historyGCTarget, err error) {
 				switch {

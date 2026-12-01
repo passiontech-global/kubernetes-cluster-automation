@@ -217,6 +217,7 @@ func pickCSIResizerLeaderPod(
 ) *corev1.Pod {
 	podByKey := make(map[types.NamespacedName]*corev1.Pod)
 	var resizerPods []*corev1.Pod
+	driverKeys := make(map[string]bool)
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) || pod.Status.Phase != corev1.PodRunning {
@@ -225,8 +226,10 @@ func pickCSIResizerLeaderPod(
 		podByKey[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}] = pod
 		if isCSIResizerPod(pod) {
 			resizerPods = append(resizerPods, pod)
+			driverKeys[kube.PodControllerKey(pod)] = true
 		}
 	}
+	requireProvMatch := len(provisioners) > 0 && len(driverKeys) > 1
 
 	type candidate struct {
 		pod       *corev1.Pod
@@ -254,12 +257,16 @@ func pickCSIResizerLeaderPod(
 			if seenPod[pod.UID] {
 				continue
 			}
+			provScore := provisionerMatchScore(provisioners, lease.Name, pod.Name, pod.Namespace)
+			if requireProvMatch && provScore == 0 {
+				continue
+			}
 			seenPod[pod.UID] = true
 			score := 100
 			if resizerLease {
 				score += 20
 			}
-			score += provisionerMatchScore(provisioners, lease.Name, pod.Name, pod.Namespace)
+			score += provScore
 			cands = append(cands, candidate{pod: pod, leaseName: lease.Name, fromLease: true, score: score})
 		}
 	}
@@ -269,9 +276,12 @@ func pickCSIResizerLeaderPod(
 			if seenPod[pod.UID] {
 				continue
 			}
+			provScore := provisionerMatchScore(provisioners, "", pod.Name, pod.Namespace)
+			if requireProvMatch && provScore == 0 {
+				continue
+			}
 			seenPod[pod.UID] = true
-			score := provisionerMatchScore(provisioners, "", pod.Name, pod.Namespace)
-			cands = append(cands, candidate{pod: pod, score: score})
+			cands = append(cands, candidate{pod: pod, score: provScore})
 		}
 	}
 	if len(cands) == 0 {

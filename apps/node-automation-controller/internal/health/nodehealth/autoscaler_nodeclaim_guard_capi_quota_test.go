@@ -1,14 +1,17 @@
 package nodehealth
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
@@ -288,4 +291,88 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 			t.Fatalf("expected QuotaExceeded failure when Karpenter NodePool exists, got %+v", res)
 		}
 	})
+}
+
+func TestAutoscalerNodeClaimGuard_PreservesFirstSeenOnTransientErrorAnd403(t *testing.T) {
+	t.Cleanup(func() {
+		capiPausedForgottenGauge.Reset()
+		nodeClaimStuckGauge.Reset()
+	})
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	cl := makeCAPIPausedObj("cluster.x-k8s.io/v1beta1", "Cluster", "capi-clusters", "prod-eu", "cl-1", "true")
+	casCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: nodeClaimCASConfigMapNS, Name: nodeClaimCASConfigMapName},
+		Data:       map[string]string{"status": "Health: Unhealthy\nFailedToScaleDown: nodegroup-a"},
+	}
+
+	kinds := testutil.DynListKinds()
+	for _, target := range nodeClaimCAPIPausedTargets {
+		kinds[target.gvr] = target.kind + "List"
+	}
+	dyn := testutil.NewFakeDyn(kinds, cl)
+	cs := fake.NewSimpleClientset(casCM)
+
+	var clusterErr error
+	var cmErr error
+	dyn.PrependReactor("list", "clusters", func(ktesting.Action) (bool, runtime.Object, error) {
+		if clusterErr != nil {
+			return true, nil, clusterErr
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("get", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		if ga.GetNamespace() == nodeClaimCASConfigMapNS && ga.GetName() == nodeClaimCASConfigMapName && cmErr != nil {
+			return true, nil, cmErr
+		}
+		return false, nil, nil
+	})
+
+	p := testProberDyn(cs, dyn)
+	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+
+	// Sweep 1 (T0): arms capi-paused/Cluster/capi-clusters/prod-eu and cas/FailedToScaleDown.
+	probetest.FreezeNow(p.Deps, base)
+	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		t.Fatalf("sweep 1 must arm cleanly, got %+v", res)
+	}
+
+	// Sweep 2 (+10m): transient errors -> firstSeen timestamps must NOT be wiped.
+	clusterErr = fmt.Errorf("apiserver timeout")
+	cmErr = fmt.Errorf("apiserver timeout")
+	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	// Sweep 3 (+20m): 403 Forbidden -> firstSeen timestamps must STILL be preserved.
+	clusterErr = apierrors.NewForbidden(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "", fmt.Errorf("rbac"))
+	cmErr = apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, nodeClaimCASConfigMapName, fmt.Errorf("rbac"))
+	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+	res403 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res403.Infra != nil {
+		t.Fatalf("403 must not emit Infra error, got %v", res403.Infra)
+	}
+
+	// Sweep 4 (+61m): errors clear -> cas/FailedToScaleDown (>=1h from T0!) fires immediately.
+	clusterErr = nil
+	cmErr = nil
+	probetest.FreezeNow(p.Deps, base.Add(61*time.Minute))
+	resCAS := probetest.RunCheck(ctx, p.Deps, chk)
+	if resCAS.Pass || !strings.Contains(resCAS.Why, "FailedToScaleDown") {
+		t.Fatalf("expected cas/FailedToScaleDown clock preserved from T0, got %+v", resCAS)
+	}
+
+	// Sweep 5 (+24h01m): Cluster paused >=24h from T0 fires, AND 403 on Sweep 6 carries the gauge!
+	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+time.Minute))
+	resCAPI := probetest.RunCheck(ctx, p.Deps, chk)
+	if resCAPI.Pass || !strings.Contains(resCAPI.Why, "CAPI Cluster") {
+		t.Fatalf("expected capi-paused/Cluster clock preserved from T0, got %+v", resCAPI)
+	}
+	clusterErr = apierrors.NewForbidden(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "", fmt.Errorf("rbac"))
+	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+5*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	if g := probetest.FindMetric(t, "node_automation_capi_paused_forgotten",
+		map[string]string{"kind": "Cluster", "namespace": "capi-clusters", "name": "prod-eu"}); g == nil || g.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected CarryLedgerTo on 403 to preserve paused gauge=1, got %v", g)
+	}
 }

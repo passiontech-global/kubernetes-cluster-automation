@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -365,4 +366,116 @@ func TestSSAWarGuardSelfHealAuditAndMaintenanceHold(t *testing.T) {
 		t.Fatalf("maintenance hold must suppress Flux pause patch")
 	}
 	_ = probefw.Result{}
+}
+
+func TestSSAWarGuardNoFalsePositiveOnNormalHPAOrTiedTimestamps(t *testing.T) {
+	ssaWarGauge.Reset()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Normal Flux deploy (gen=1) followed by single HPA scale (gen=2, genDelta=1)
+	// with large cluster-global RV jump (10 -> 500) must NOT trigger ping-pong.
+	depHPA := ssaWarMakeDeployment("apps", "hpa-app", "10", 1,
+		map[string]string{ssaWarLabelKustomize: "apps"}, nil,
+		ssaWarMF("kustomize-controller", "", base.Add(-2*time.Minute), `{"f:spec":{"f:template":{}}}`),
+	)
+	// 2. Two managers sharing identical 1s Time in managedFields with repeated .status RV bumps
+	// must preserve prevLatest and never oscillate A -> B -> A.
+	tiedTime := base.Add(-1 * time.Minute)
+	depTied := ssaWarMakeDeployment("apps", "tied-app", "10", 1,
+		map[string]string{ssaWarLabelHelm: "apps"}, nil,
+		ssaWarMF("helm-controller", "", tiedTime, `{"f:spec":{"f:template":{}}}`),
+		ssaWarMF("hpa-controller", "", tiedTime, `{"f:spec":{"f:replicas":{}}}`),
+		ssaWarMF("kube-controller-manager", "status", base, ""),
+	)
+
+	cs := fake.NewSimpleClientset(depHPA, depTied)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+
+	// Sweep 1: baseline.
+	probetest.FreezeNow(d, base)
+	if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+		t.Fatalf("sweep 1 expected pass, got %+v", res)
+	}
+
+	// Sweep 2: single HPA scale on hpa-app (genDelta=1, rvDelta=490) + status-only RV bump on tied-app.
+	curHPA, _ := cs.AppsV1().Deployments("apps").Get(ctx, "hpa-app", metav1.GetOptions{})
+	curHPA.ResourceVersion = "500"
+	curHPA.Generation = 2
+	curHPA.ManagedFields = append(curHPA.ManagedFields, ssaWarMF("hpa-controller", "", base.Add(time.Minute), `{"f:spec":{"f:replicas":{}}}`))
+	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, curHPA, metav1.UpdateOptions{})
+
+	for i := 1; i <= 3; i++ {
+		at := base.Add(time.Duration(i*5) * time.Minute)
+		curTied, _ := cs.AppsV1().Deployments("apps").Get(ctx, "tied-app", metav1.GetOptions{})
+		curTied.ResourceVersion = fmt.Sprintf("%d", 100*i)
+		curTied.ManagedFields[2].Time = &metav1.Time{Time: at}
+		_, _ = cs.AppsV1().Deployments("apps").Update(ctx, curTied, metav1.UpdateOptions{})
+
+		probetest.FreezeNow(d, at)
+		if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+			t.Fatalf("sweep %d expected Pass (no false war on single HPA scale or tied timestamps), got %+v", i+1, res)
+		}
+		if tr := chk.tracks[ssaWarObjKey("Deployment", "apps", "tied-app")]; tr != nil && tr.switches != 0 {
+			t.Fatalf("tied-app switches = %d, want 0", tr.switches)
+		}
+	}
+}
+
+func TestSSAWarGuardClearExpiredPausesBypassesTargetBreakerAndNodeDrain(t *testing.T) {
+	ssaWarGauge.Reset()
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	heal.ConfigureTargetBreaker(1, 3*time.Hour)
+	heal.ConfigureBudget(1, 3*time.Hour)
+	t.Cleanup(func() {
+		heal.ConfigureTargetBreaker(0, 0)
+		heal.ConfigureBudget(0, 0)
+	})
+
+	// Exhaust TargetBreaker for apps/Deployment/paused-app (simulate prior maybeApplyPause).
+	targetKey := "apps/Deployment/paused-app"
+	if allowed, _ := heal.TryAcquireTarget(CheckNameSSAFieldManagerWarGuard, targetKey, base); !allowed {
+		t.Fatal("expected initial target breaker acquire to succeed")
+	}
+	if allowed, _ := heal.TryAcquireTarget(CheckNameSSAFieldManagerWarGuard, targetKey, base); allowed {
+		t.Fatal("expected target breaker to now be open")
+	}
+
+	depPaused := ssaWarMakeDeployment("apps", "paused-app", "10", 1,
+		map[string]string{ssaWarLabelKustomize: "apps"},
+		map[string]string{
+			ssaWarAnnoKustomize:  "disabled",
+			ssaWarAnnoPausedBy:   CheckNameSSAFieldManagerWarGuard,
+			ssaWarAnnoPauseUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		ssaWarMF("kustomize-controller", "", base.Add(-40*time.Minute), ""),
+	)
+	// Node-scoped drain hold (Unschedulable=true) must NOT block HealAllowedUpgradeOnly pause removal.
+	drainingNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+	}
+
+	cs := fake.NewSimpleClientset(depPaused, drainingNode)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+
+	probetest.FreezeNow(d, base)
+	sctx := probetest.SweepCtx(ctx, d)
+	res := chk.Run(sctx)
+	probetest.VerifySweep(sctx)
+	if !res.Pass {
+		t.Fatalf("expected Pass, got %+v", res)
+	}
+
+	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "paused-app", metav1.GetOptions{})
+	if got.Annotations[ssaWarAnnoKustomize] != "" || got.Annotations[ssaWarAnnoPausedBy] != "" || got.Annotations[ssaWarAnnoPauseUntil] != "" {
+		t.Fatalf("expected expired pause cleared despite open TargetBreaker and node drain, got %+v", got.Annotations)
+	}
+	// Fleet pod-kill budget(1) must remain unconsumed by TTL pause clear.
+	dBudget := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if proceed, _ := dBudget.HealAllowed(ctx, logr.Discard(), nil, "other-check/k", 0, base); !proceed {
+		t.Fatal("clearExpiredPauses must not consume fleet pod-kill budget")
+	}
 }

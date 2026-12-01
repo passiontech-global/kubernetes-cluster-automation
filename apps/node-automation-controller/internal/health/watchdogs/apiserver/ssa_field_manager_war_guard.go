@@ -4,7 +4,7 @@
 // AllDeployments + AllStatefulSets from the shared sweep snapshot).
 //
 // Flags objects where >=2 distinct non-status managedFields managers alternate
-// recent Time updates across sweeps with high generation/resourceVersion churn,
+// advancing Time updates across sweeps with high generation churn or >=2 switches,
 // or where len(managedFields) >= 8 with overlapping field paths across managers.
 // Emits node_automation_ssa_field_manager_war{namespace,kind,name,managers} and
 // deduped Warning Events (SSAFieldManagerWar).
@@ -285,18 +285,21 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 		return ssaWarFinding{}, false
 	}
 
-	rvChanged, rvDelta := ssaWarRVDelta(prev.rv, curRV)
+	rvDelta := ssaWarRVDelta(prev.rv, curRV)
 	genDelta := curGen - prev.gen
-	changed := rvChanged || genDelta > 0
-	highChurn := rvDelta >= ssaWarHighChurnDelta || genDelta >= ssaWarHighChurnDelta
+	timeAdvanced := !latestTime.IsZero() && (prev.latestTime.IsZero() || latestTime.After(prev.latestTime))
+	nonStatusChanged := genDelta > 0 || timeAdvanced
+	highChurn := genDelta >= ssaWarHighChurnDelta
 
-	if !changed {
+	if !nonStatusChanged {
 		prev.switches = 0
 		prev.flaggedLastSweep = false
+		prev.rv = curRV
+		prev.gen = curGen
 		prev.latestManager = latestMgr
 		prev.latestTime = latestTime
 	} else {
-		if latestMgr != "" && prev.latestManager != "" && latestMgr != prev.latestManager {
+		if timeAdvanced && latestMgr != "" && prev.latestManager != "" && latestMgr != prev.latestManager {
 			prev.switches++
 		}
 		if prev.recentManagers == nil {
@@ -317,7 +320,7 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 		prev.latestTime = latestTime
 	}
 
-	pingPong := changed && len(recentMgrs) >= 2 &&
+	pingPong := nonStatusChanged && len(recentMgrs) >= 2 &&
 		((prev.switches >= 1 && highChurn) || prev.switches >= 2 || (prev.flaggedLastSweep && highChurn))
 	sprawl := len(overlapMgrs) >= 2
 
@@ -365,16 +368,16 @@ func ssaWarObjKey(kind, ns, name string) string {
 	return kind + "/" + ns + "/" + name
 }
 
-func ssaWarRVDelta(prevRV, curRV string) (changed bool, delta int64) {
+func ssaWarRVDelta(prevRV, curRV string) int64 {
 	if prevRV == curRV {
-		return false, 0
+		return 0
 	}
 	p, perr := strconv.ParseInt(prevRV, 10, 64)
 	c, cerr := strconv.ParseInt(curRV, 10, 64)
 	if perr == nil && cerr == nil && c >= p {
-		return true, c - p
+		return c - p
 	}
-	return true, 1
+	return 1
 }
 
 func ssaWarInspectManagers(entries []metav1.ManagedFieldsEntry, now time.Time, prevLatest string) (string, time.Time, []string) {
@@ -400,13 +403,9 @@ func ssaWarInspectManagers(entries []metav1.ManagedFieldsEntry, now time.Time, p
 	slices.Sort(tied)
 	tied = slices.Compact(tied)
 	latest := ""
-	for _, m := range tied {
-		if prevLatest != "" && m != prevLatest {
-			latest = m
-			break
-		}
-	}
-	if latest == "" && len(tied) > 0 {
+	if prevLatest != "" && slices.Contains(tied, prevLatest) {
+		latest = prevLatest
+	} else if len(tied) > 0 {
 		latest = tied[0]
 	}
 	recent := make([]string, 0, len(recentSet))

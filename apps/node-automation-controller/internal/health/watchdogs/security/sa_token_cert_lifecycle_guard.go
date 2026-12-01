@@ -10,9 +10,10 @@
 // cooldown-deduped Warning Events (PodCertificateRequestStuck, SAToken401Trap).
 //
 // Opt-in remediation (NODE_AUTOMATION_SA_TOKEN_BOUNCE_ENABLED, default false, or
-// pod annotation passiontech.dev/auto-bounce-on-401: "true"): bounces 1 oldest
-// eligible non-system, non-DB-quorum Running pod using an affected SA via
-// c.DeletePodHeal (full dry-run, budget, cooldown, TargetBreaker, maintenance).
+// pod annotation passiontech.dev/auto-bounce-on-401: "true"): evicts 1 oldest
+// eligible controller-owned (non-Job, non-system, non-DB-quorum) Running pod
+// using an affected SA via heal.EvictPodNotFound (PDB-respecting, full
+// dry-run, budget, cooldown, TargetBreaker, maintenance).
 package security
 
 import (
@@ -28,12 +29,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -415,6 +418,10 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 		if probefw.IsProtectedSystemNamespace(p.Namespace) || probefw.IsDBQuorumWorkload(p.Labels) {
 			continue
 		}
+		ctrl := metav1.GetControllerOf(p)
+		if ctrl == nil || ctrl.Kind == "Job" {
+			continue
+		}
 		saName := cmp.Or(p.Spec.ServiceAccountName, "default")
 		if !affectedSet[types.NamespacedName{Namespace: p.Namespace, Name: saName}] {
 			continue
@@ -450,22 +457,50 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 	for _, pod := range candidates {
 		targetKey := kube.PodControllerKey(pod)
 		selfHealKey := probefw.SelfHealKey(CheckNameSATokenCertLifecycleGuard, targetKey)
-		if c.Heals.CooledDown(selfHealKey, saTokenCertBounceCooldown, now) {
+		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, selfHealKey, saTokenCertBounceCooldown, now)
+		if unverifiable {
+			metrics.IncError(c.Name)
+			return
+		}
+		if !proceed {
 			continue
 		}
 		if allowed, reason := heal.TryAcquireTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now); !allowed {
+			heal.RefundGrant(now)
 			log.Info("DEFER: sa-token-401 pod bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
 		}
-		deleted := c.DeletePodHeal(ctx, log, CheckNameSATokenCertLifecycleGuard, targetKey, pod, saTokenCertBounceCooldown, now)
-		if !deleted {
+		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, selfHealKey, pod, now)
+		switch {
+		case err != nil:
+			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				kube.ReleaseWorkloadDisruption(ctx, pod)
+				heal.RefundTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now)
+				heal.RefundGrant(now)
+				log.V(1).Info("DEFER: sa-token-401 pod eviction refused by apiserver",
+					"pod", pod.Namespace+"/"+pod.Name, "error", err)
+				continue
+			}
+			metrics.IncError(c.Name)
+			log.Error(err, "sa-token-401 pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
+		case refused:
 			heal.RefundTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now)
+			heal.RefundGrant(now)
+			if notFound {
+				log.V(1).Info("DEFER: sa-token-401 pod vanished before eviction", "pod", pod.Namespace+"/"+pod.Name)
+			} else {
+				log.Info("DEFER: sa-token-401 pod eviction refused (dry-run/PDB/hold/quorum)",
+					"pod", pod.Namespace+"/"+pod.Name)
+			}
 			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
 				return
 			}
-			continue
+		case evicted:
+			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameSATokenCertLifecycleGuard).Inc()
+			log.Info("EVICT: bounced pod after sustained SA 401 trap",
+				"pod", pod.Namespace+"/"+pod.Name, "sa", pod.Namespace+"/"+cmp.Or(pod.Spec.ServiceAccountName, "default"))
+			return
 		}
-		return
 	}
 }

@@ -1,6 +1,7 @@
 package nethealth
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,13 +55,14 @@ func istioAmbientTestPod(ns, name, node string, labels map[string]string, ready 
 	}
 }
 
-func istioAmbientCNIPod(name, node string) *corev1.Pod {
+func istioAmbientCNIPod(name, node string, createdAt time.Time) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "istio-system",
-			Name:      name,
-			UID:       types.UID("uid-" + name),
-			Labels:    map[string]string{"k8s-app": "istio-cni-node"},
+			Namespace:         "istio-system",
+			Name:              name,
+			UID:               types.UID("uid-" + name),
+			CreationTimestamp: metav1.NewTime(createdAt),
+			Labels:            map[string]string{"k8s-app": "istio-cni-node"},
 			OwnerReferences: []metav1.OwnerReference{{
 				Kind: "DaemonSet", Name: "istio-cni-node", Controller: ptr.To(true),
 			}},
@@ -116,13 +118,13 @@ func TestIstioAmbientProbeDropAutoHealCapCooldownAndRecovery(t *testing.T) {
 	}
 	nsPlain := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "plain"}}
 
-	cni1 := istioAmbientCNIPod("istio-cni-node-1", "node-1")
-	cni2 := istioAmbientCNIPod("istio-cni-node-2", "node-2")
-	cni3 := istioAmbientCNIPod("istio-cni-node-3", "node-3")
+	cni1 := istioAmbientCNIPod("istio-cni-node-1", "node-1", base.Add(-2*time.Minute))
+	cni2 := istioAmbientCNIPod("istio-cni-node-2", "node-2", base.Add(-2*time.Minute))
+	cni3 := istioAmbientCNIPod("istio-cni-node-3", "node-3", base.Add(-2*time.Minute))
 
-	// node-1: 2 affected ambient pods (unready + recent restart).
+	// node-1: 2 affected ambient pods (unready + unready after recent restart).
 	p1a := istioAmbientTestPod("shop", "api-1", "node-1", nil, false, nil)
-	p1b := istioAmbientTestPod("shop", "api-2", "node-1", nil, true, &recentRestart)
+	p1b := istioAmbientTestPod("shop", "api-2", "node-1", nil, false, &recentRestart)
 	// node-2: 2 affected ambient pods (label enrollment in plain ns).
 	p2a := istioAmbientTestPod("plain", "pay-1", "node-2", map[string]string{istioAmbientLabelDataplaneMode: istioAmbientValAmbient}, false, nil)
 	p2b := istioAmbientTestPod("plain", "pay-2", "node-2", map[string]string{istioAmbientLabelDataplaneMode: istioAmbientValAmbient}, false, nil)
@@ -173,7 +175,7 @@ func TestIstioAmbientProbeDropAutoHealCapCooldownAndRecovery(t *testing.T) {
 	}
 
 	// Recreate cni1 within 30m cooldown -> cooldown protects node-1, cap allows node-2 bounce.
-	cni1New := istioAmbientCNIPod("istio-cni-node-1-new", "node-1")
+	cni1New := istioAmbientCNIPod("istio-cni-node-1-new", "node-1", base.Add(11*time.Minute))
 	_, _ = cs.CoreV1().Pods("istio-system").Create(ctx, cni1New, metav1.CreateOptions{})
 	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
 	_ = probetest.RunCheck(ctx, p.Deps, chk)
@@ -224,7 +226,7 @@ func TestIstioAmbientDryRunMaintenanceAndTargetBreaker(t *testing.T) {
 			Labels: map[string]string{istioAmbientLabelDataplaneMode: istioAmbientValAmbient},
 		},
 	}
-	cni1 := istioAmbientCNIPod("istio-cni-node-1", "node-1")
+	cni1 := istioAmbientCNIPod("istio-cni-node-1", "node-1", base.Add(-2*time.Minute))
 	cni1.Annotations = map[string]string{"passiontech.dev/self-heal": "disabled"}
 	p1 := istioAmbientTestPod("shop", "p1", "node-1", nil, false, nil)
 	p2 := istioAmbientTestPod("shop", "p2", "node-1", nil, false, nil)
@@ -286,7 +288,7 @@ func TestIstioAmbientDryRunMaintenanceAndTargetBreaker(t *testing.T) {
 	}
 
 	// Recreate after 30m cooldown -> TargetBreaker(1, 3h) must block the second bounce!
-	cni1Second := istioAmbientCNIPod("istio-cni-node-1-second", "node-1")
+	cni1Second := istioAmbientCNIPod("istio-cni-node-1-second", "node-1", base.Add(59*time.Minute))
 	_, _ = cs.CoreV1().Pods("istio-system").Create(ctx, cni1Second, metav1.CreateOptions{})
 	probetest.FreezeNow(p.Deps, base.Add(60*time.Minute))
 	_ = probetest.RunCheck(ctx, p.Deps, chk)
@@ -385,5 +387,86 @@ func TestIstioAmbientEnvoyXDSRejectsPromQL(t *testing.T) {
 		"component": "envoy-gateway", "namespace": "envoy-gateway-system", "target": "envoy-gateway-0", "reason": istioAmbientReasonXDSReject,
 	}); ok {
 		t.Fatal("expected xDS gauge pruned after recovery")
+	}
+}
+
+func TestIstioAmbientExcludesCrashLoopRecoveredAndOldCNIAndInf(t *testing.T) {
+	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { istioAmbientIssueGauge.Reset() })
+
+	nsAmb := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "shop",
+			Labels: map[string]string{istioAmbientLabelDataplaneMode: istioAmbientValAmbient},
+		},
+	}
+
+	// node-1: recently restarted istio-cni-node, but pods are CrashLoopBackOff,
+	// ImagePullBackOff, CreateContainerConfigError, or already recovered Ready=True.
+	cniRecent := istioAmbientCNIPod("istio-cni-node-recent", "node-1", base.Add(-3*time.Minute))
+	pCrash := istioAmbientTestPod("shop", "crash-1", "node-1", nil, false, nil)
+	pCrash.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}
+	pImg := istioAmbientTestPod("shop", "img-1", "node-1", nil, false, nil)
+	pImg.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}
+	pCfg := istioAmbientTestPod("shop", "cfg-1", "node-1", nil, false, nil)
+	pCfg.Status.ContainerStatuses[0].State.Waiting = &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}
+	recentRestart := base.Add(-2 * time.Minute)
+	pRecovered := istioAmbientTestPod("shop", "rec-1", "node-1", nil, true, &recentRestart)
+
+	// node-2: old stable istio-cni-node (created 24h ago, 0 restarts) with 2 unready pods -> must NOT be bounced.
+	cniOld := istioAmbientCNIPod("istio-cni-node-old", "node-2", base.Add(-24*time.Hour))
+	pOldUnready1 := istioAmbientTestPod("shop", "app-1", "node-2", nil, false, nil)
+	pOldUnready2 := istioAmbientTestPod("shop", "app-2", "node-2", nil, false, nil)
+
+	// xDS PromQL returns +Inf, -Inf, NaN -> all ignored.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "envoy_cluster_manager_cds_update_rejected") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"namespace": "envoy-gateway-system", "pod": "envoy-gateway-0"}, Value: math.Inf(1)},
+				{Labels: map[string]string{"namespace": "envoy-gateway-system", "pod": "envoy-gateway-1"}, Value: math.Inf(-1)},
+				{Labels: map[string]string{"namespace": "envoy-gateway-system", "pod": "envoy-gateway-2"}, Value: math.NaN()},
+			}
+		}
+		return nil
+	})
+	egw := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "envoy-gateway-system", Name: "envoy-gateway-0", UID: "uid-egw-inf",
+			Labels: map[string]string{"app.kubernetes.io/name": "envoy-gateway"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	cs := fake.NewSimpleClientset(nsAmb, cniRecent, pCrash, pImg, pCfg, pRecovered, cniOld, pOldUnready1, pOldUnready2, egw)
+	p := probetest.NewCheckProber(cs, nil, NewIstioAmbientEnvoyGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/health"
+	chk := probetest.MustCheck[*istioAmbientEnvoyGuardCheck](t, p)
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p.Deps, base.Add(6*time.Minute))
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+
+	// node-1 must have zero affected pods (no gauge).
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_istio_envoy_issue", map[string]string{
+		"component": "istio-cni-node", "namespace": "istio-system", "target": "node-1", "reason": istioAmbientReasonProbeDrop,
+	}); ok {
+		t.Fatal("CrashLoopBackOff/ImagePullBackOff/CreateContainerConfigError/Ready=True pods must be excluded from affectedByNode")
+	}
+	// +Inf/-Inf/NaN samples must not emit xDS issue gauge.
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_istio_envoy_issue", map[string]string{
+		"component": "envoy-gateway", "namespace": "envoy-gateway-system", "target": "envoy-gateway-0", "reason": istioAmbientReasonXDSReject,
+	}); ok {
+		t.Fatal("Inf/NaN PromQL samples must be ignored")
+	}
+	// Old healthy istio-cni-node on node-2 must NOT be bounced.
+	if res.Pass {
+		t.Fatal("expected node-2 unready pods to still report issue")
+	}
+	if _, err := cs.CoreV1().Pods("istio-system").Get(ctx, "istio-cni-node-old", metav1.GetOptions{}); err != nil {
+		t.Fatalf("old healthy istio-cni-node must NOT be bounced, got err=%v", err)
+	}
+	if _, err := cs.CoreV1().Pods("istio-system").Get(ctx, "istio-cni-node-recent", metav1.GetOptions{}); err != nil {
+		t.Fatalf("istio-cni-node-recent must NOT be bounced for CrashLoop/recovered pods, got err=%v", err)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -211,5 +212,40 @@ func TestOrphanScrapeAuditFailOpenOnAbsentAndForbidden(t *testing.T) {
 	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
 	if res.Infra != nil || !res.Pass {
 		t.Fatalf("404/403 on scrape CRDs must fail open and pass, got %+v", res)
+	}
+}
+
+func TestOrphanScrapeAuditSuppressedTargetsDoNotBurnCap(t *testing.T) {
+	t.Setenv("ORPHAN_SCRAPE_CRD_GC_ENABLED", "true")
+
+	var objs []runtime.Object
+	for i := 1; i <= 7; i++ {
+		name := fmt.Sprintf("sup-sm-%d", i)
+		age := time.Duration(20-i) * 24 * time.Hour
+		var annos map[string]string
+		if i <= 5 {
+			annos = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+		}
+		objs = append(objs, scrapeCR(kube.GVRServiceMonitor, "ServiceMonitor", "apps", name, age, nil, annos, nil))
+		testutil.CleanupMetric(t, orphanScrapeCRDCountGauge, "servicemonitor", "apps", name)
+	}
+
+	dyn := sprawlDyn(objs...).(*dynamicfake.FakeDynamicClient)
+	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("sup-sm-%d", i)
+		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(ctx, name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("suppressed %s must survive: %v", name, err)
+		}
+	}
+	for i := 6; i <= 7; i++ {
+		name := fmt.Sprintf("sup-sm-%d", i)
+		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("eligible %s must not be starved by suppressed targets, err=%v", name, err)
+		}
 	}
 }

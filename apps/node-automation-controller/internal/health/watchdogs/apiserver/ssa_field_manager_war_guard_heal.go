@@ -167,17 +167,12 @@ func (c *ssaWarCheck) clearExpiredPauses(
 
 		targetKey := w.ns + "/" + w.kind + "/" + w.name
 		healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "clear/"+targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil, healKey, 0, now)
+		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, healKey, now)
 		if unverifiable {
 			metrics.IncError(c.Name)
 			return
 		}
 		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameSSAFieldManagerWarGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: ssa war pause clear target circuit open", "workload", targetKey, "reason", reason)
 			continue
 		}
 
@@ -193,20 +188,15 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		}
 		payload, err := kube.MergePatchAnnos(annos)
 		if err != nil {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameSSAFieldManagerWarGuard, targetKey, now)
 			metrics.IncError(c.Name)
 			continue
 		}
 
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-			CS:            c.CS,
-			Obj:           w.obj,
-			Action:        "ssa-war-flux-pause-clear",
-			Now:           now,
-			BudgetGranted: true,
-			TargetModule:  CheckNameSSAFieldManagerWarGuard,
-			TargetKey:     targetKey,
+			CS:     c.CS,
+			Obj:    w.obj,
+			Action: "ssa-war-flux-pause-clear",
+			Now:    now,
 		}, func(pctx context.Context) error {
 			return probefw.PatchTypedWorkload(pctx, c.CS, w.kind, w.ns, w.name, types.MergePatchType, payload, nil)
 		})
@@ -220,7 +210,6 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		if executed {
 			kube.RecordAnnoPatch(ctx, w.obj, payload)
 			c.invalidateWorkloadKind(ctx, w.kind)
-			heal.RecordTargetHealthy(CheckNameSSAFieldManagerWarGuard, targetKey)
 			log.Info("ACTION: cleared expired SSA field-manager war Flux pause", "workload", targetKey)
 		}
 	}

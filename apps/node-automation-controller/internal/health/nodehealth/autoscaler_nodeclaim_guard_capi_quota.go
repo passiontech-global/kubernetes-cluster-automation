@@ -93,15 +93,23 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 	rep *probefw.SweepReport,
 	pausedRep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) bool {
+) (bool, map[string]bool) {
 	if c.Dyn == nil {
-		return false
+		return false, nil
 	}
 	hasObjects := false
+	failedKinds := map[string]bool{}
 	for _, target := range nodeClaimCAPIPausedTargets {
 		objs, err := c.safeAllUnstructured(ctx, target.gvr)
 		if err != nil {
-			if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+			if kube.IsCRDAbsent(err) {
+				continue
+			}
+			failedKinds[target.kind] = true
+			if apierrors.IsForbidden(err) {
+				pausedRep.CarryLedgerTo(&c.emittedCAPIPaused, target.kind+" list forbidden (403)", rep, func(_ string, lv []string) bool {
+					return len(lv) > 0 && lv[0] == target.kind
+				})
 				continue
 			}
 			pausedRep.CarryLedgerTo(&c.emittedCAPIPaused, target.kind+" list error", rep, func(_ string, lv []string) bool {
@@ -151,7 +159,7 @@ func (c *nodeClaimGuardCheck) scanCAPIPausedForgotten(
 			})
 		}
 	}
-	return hasObjects
+	return hasObjects, failedKinds
 }
 
 func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(

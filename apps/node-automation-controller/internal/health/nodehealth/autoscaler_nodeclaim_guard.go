@@ -126,19 +126,46 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	liveFirstSeen := map[string]bool{}
 	var gcCandidates []nodeClaimGCCandidate
 	hasAutoscalerObjects := false
+	ncOK := false
+	machinesOK := false
+	var capiPausedFailedKinds map[string]bool
 
 	if c.Dyn != nil {
 		var claims []unstructured.Unstructured
-		gcCandidates, claims = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
-		hasMachines := c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
+		gcCandidates, claims, ncOK = c.scanNodeClaims(ctx, log, now, &rep, liveFirstSeen)
+		var hasMachines bool
+		hasMachines, machinesOK = c.scanCAPIMachines(ctx, log, now, &rep, liveFirstSeen)
 		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
-		hasCAPIObjs := c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
+		var hasCAPIObjs bool
+		hasCAPIObjs, capiPausedFailedKinds = c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
 		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs
 	}
 	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
-	c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
+	casOK := c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
+	c.firstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		if !ncOK && strings.HasPrefix(k, "nc/") {
+			return true
+		}
+		if !machinesOK && strings.HasPrefix(k, "machine/") {
+			return true
+		}
+		if c.Dyn == nil && strings.HasPrefix(k, "capi-paused/") {
+			return true
+		}
+		for kind := range capiPausedFailedKinds {
+			if strings.HasPrefix(k, "capi-paused/"+kind+"/") {
+				return true
+			}
+		}
+		if !casOK && strings.HasPrefix(k, "cas/") {
+			return true
+		}
+		return false
+	})
 
 	if c.gcEnabled && len(gcCandidates) > 0 {
 		c.gcOrphanNodeClaims(ctx, log, now, gcCandidates)
@@ -171,17 +198,23 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) ([]nodeClaimGCCandidate, []unstructured.Unstructured) {
+) ([]nodeClaimGCCandidate, []unstructured.Unstructured, bool) {
 	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.safeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return nil, nil
+		if kube.IsCRDAbsent(err) {
+			return nil, nil, true
+		}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "nodeclaim list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "NodeClaim"
+			})
+			return nil, nil, false
 		}
 		rep.CarryLedgerWhere(&c.emitted, "nodeclaim list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "NodeClaim"
 		})
 		rep.InfraErr(fmt.Errorf("list nodeclaims: %w", err))
-		return nil, nil
+		return nil, nil, false
 	}
 
 	var gcCandidates []nodeClaimGCCandidate
@@ -220,7 +253,7 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 			fmt.Sprintf("Karpenter NodeClaim %s non-Ready >=%s", name, nodeClaimNotReadyMinAge))
 		gcCandidates = append(gcCandidates, nodeClaimGCCandidate{obj: nc, gvr: gvr})
 	}
-	return gcCandidates, claims
+	return gcCandidates, claims, true
 }
 
 func (c *nodeClaimGuardCheck) scanCAPIMachines(
@@ -229,17 +262,23 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) bool {
+) (bool, bool) {
 	machines, err := c.safeAllUnstructured(ctx, kube.GVRCAPIMachine)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return false
+		if kube.IsCRDAbsent(err) {
+			return false, true
+		}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "machine list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "Machine"
+			})
+			return false, false
 		}
 		rep.CarryLedgerWhere(&c.emitted, "machine list error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "Machine"
 		})
 		rep.InfraErr(fmt.Errorf("list capi machines: %w", err))
-		return false
+		return false, false
 	}
 
 	for i := range machines {
@@ -281,7 +320,7 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 		c.emitWarning(ctx, log, now, kube.GVRCAPIMachine.GroupVersion().String(), "Machine", ns, name, m.GetUID(),
 			fmt.Sprintf("CAPI Machine %s/%s non-Ready >=%s (phase=%s)", ns, name, nodeClaimNotReadyMinAge, phase))
 	}
-	return len(machines) > 0
+	return len(machines) > 0, true
 }
 
 func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(
@@ -290,35 +329,42 @@ func (c *nodeClaimGuardCheck) scanClusterAutoscalerStatus(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) {
+) bool {
 	cm, err := c.GetConfigMap(ctx, nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName)
 	if err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-			return
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedgerWhere(&c.emitted, "cluster-autoscaler-status forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 0 && lv[0] == "ConfigMap"
+			})
+			return false
 		}
 		rep.CarryLedgerWhere(&c.emitted, "cluster-autoscaler-status get error", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "ConfigMap"
 		})
 		rep.InfraErr(fmt.Errorf("get %s/%s configmap: %w", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, err))
-		return
+		return false
 	}
 	if cm == nil {
-		return
+		return true
 	}
 	statusText := cm.Data["status"]
 	if !strings.Contains(statusText, "FailedToScaleDown") {
-		return
+		return true
 	}
 	fsKey := "cas/FailedToScaleDown"
 	liveFirstSeen[fsKey] = true
 	if !probefw.Persisted(&c.firstSeen, fsKey, now, nodeClaimScaleDownMinAge, log) {
-		return
+		return true
 	}
 	rep.Emit(nodeClaimStuckGauge, "ConfigMap/"+nodeClaimCASConfigMapNS+"/"+nodeClaimCASConfigMapName+"/"+nodeClaimReasonScaleDownFail,
 		[]string{"ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, nodeClaimReasonScaleDownFail},
 		fmt.Sprintf("cluster-autoscaler FailedToScaleDown >=%s", nodeClaimScaleDownMinAge))
 	c.emitWarning(ctx, log, now, "v1", "ConfigMap", nodeClaimCASConfigMapNS, nodeClaimCASConfigMapName, cm.UID,
 		fmt.Sprintf("ClusterAutoscaler FailedToScaleDown sustained >=%s", nodeClaimScaleDownMinAge))
+	return true
 }
 
 func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(

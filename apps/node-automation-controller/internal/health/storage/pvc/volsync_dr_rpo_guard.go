@@ -341,10 +341,14 @@ func volsyncRPOThreshold(schedule string) time.Duration {
 }
 
 func volsyncScheduleInterval(schedule string) time.Duration {
-	s := strings.TrimSpace(schedule)
-	if s == "" {
+	fields := strings.Fields(strings.TrimSpace(schedule))
+	for len(fields) > 0 && (strings.HasPrefix(fields[0], "CRON_TZ=") || strings.HasPrefix(fields[0], "TZ=")) {
+		fields = fields[1:]
+	}
+	if len(fields) == 0 {
 		return volsyncDefaultInterval
 	}
+	s := strings.Join(fields, " ")
 	switch strings.ToLower(s) {
 	case "@hourly":
 		return time.Hour
@@ -352,6 +356,10 @@ func volsyncScheduleInterval(schedule string) time.Duration {
 		return 24 * time.Hour
 	case "@weekly":
 		return 7 * 24 * time.Hour
+	case "@monthly":
+		return 31 * 24 * time.Hour
+	case "@yearly", "@annually":
+		return 365 * 24 * time.Hour
 	}
 	if strings.HasPrefix(strings.ToLower(s), "@every ") {
 		if d, err := time.ParseDuration(strings.TrimSpace(s[len("@every "):])); err == nil && d > 0 {
@@ -359,49 +367,85 @@ func volsyncScheduleInterval(schedule string) time.Duration {
 		}
 	}
 
-	fields := strings.Fields(s)
 	if len(fields) != 5 {
 		return volsyncDefaultInterval
 	}
 	minF, hourF, domF, monF, dowF := fields[0], fields[1], fields[2], fields[3], fields[4]
 
-	if strings.HasPrefix(minF, "*/") {
-		if n, err := strconv.Atoi(strings.TrimPrefix(minF, "*/")); err == nil && n > 0 {
-			return time.Duration(n) * time.Minute
+	if monF != "*" {
+		if strings.HasPrefix(monF, "*/") {
+			if m, err := strconv.Atoi(strings.TrimPrefix(monF, "*/")); err == nil && m > 0 {
+				return time.Duration(m) * 31 * 24 * time.Hour
+			}
 		}
-	}
-	if minF == "*" && hourF == "*" {
-		return time.Minute
-	}
-	if hourF == "*" && strings.Contains(minF, ",") {
-		parts := strings.Split(minF, ",")
-		if len(parts) > 1 && 60/len(parts) > 0 {
-			return time.Duration(60/len(parts)) * time.Minute
+		if strings.Contains(monF, ",") {
+			parts := strings.Split(monF, ",")
+			if len(parts) > 1 && 365/len(parts) > 0 {
+				return time.Duration(365/len(parts)) * 24 * time.Hour
+			}
 		}
+		return 365 * 24 * time.Hour
 	}
+
+	if domF != "*" {
+		if strings.HasPrefix(domF, "*/") {
+			if d, err := strconv.Atoi(strings.TrimPrefix(domF, "*/")); err == nil && d > 0 {
+				return time.Duration(d) * 24 * time.Hour
+			}
+		}
+		if strings.Contains(domF, ",") {
+			parts := strings.Split(domF, ",")
+			if len(parts) > 1 && 31/len(parts) > 0 {
+				return time.Duration(31/len(parts)) * 24 * time.Hour
+			}
+		}
+		return 31 * 24 * time.Hour
+	}
+
+	if dowF != "*" {
+		return 7 * 24 * time.Hour
+	}
+
+	if hourF == "*" {
+		if strings.HasPrefix(minF, "*/") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(minF, "*/")); err == nil && n > 0 {
+				return time.Duration(n) * time.Minute
+			}
+		}
+		if minF == "*" {
+			return time.Minute
+		}
+		if strings.Contains(minF, ",") {
+			parts := strings.Split(minF, ",")
+			if len(parts) > 1 && 60/len(parts) > 0 {
+				return time.Duration(60/len(parts)) * time.Minute
+			}
+		}
+		if _, err := strconv.Atoi(minF); err == nil {
+			return time.Hour
+		}
+		return volsyncDefaultInterval
+	}
+
 	if strings.HasPrefix(hourF, "*/") {
 		if h, err := strconv.Atoi(strings.TrimPrefix(hourF, "*/")); err == nil && h > 0 {
 			return time.Duration(h) * time.Hour
 		}
 	}
-	if hourF == "*" {
-		if _, err := strconv.Atoi(minF); err == nil {
-			return time.Hour
+	if strings.Contains(hourF, ",") {
+		parts := strings.Split(hourF, ",")
+		if len(parts) > 1 && 24/len(parts) > 0 {
+			return time.Duration(24/len(parts)) * time.Hour
 		}
 	}
-	if domF == "*" && monF == "*" && dowF == "*" {
-		if _, err := strconv.Atoi(hourF); err == nil {
-			return 24 * time.Hour
-		}
-		if strings.Contains(hourF, ",") {
-			parts := strings.Split(hourF, ",")
-			if len(parts) > 1 && 24/len(parts) > 0 {
-				return time.Duration(24/len(parts)) * time.Hour
-			}
-		}
+	if _, err := strconv.Atoi(hourF); err == nil {
+		return 24 * time.Hour
 	}
-	if dowF != "*" && domF == "*" && monF == "*" {
-		return 7 * 24 * time.Hour
+	if strings.HasPrefix(minF, "*/") || minF == "*" || strings.Contains(minF, ",") {
+		return 24 * time.Hour
+	}
+	if _, err := strconv.Atoi(minF); err == nil {
+		return 24 * time.Hour
 	}
 	return volsyncDefaultInterval
 }

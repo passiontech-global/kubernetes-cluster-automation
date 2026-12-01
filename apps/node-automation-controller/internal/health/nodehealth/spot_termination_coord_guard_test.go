@@ -42,7 +42,13 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 
 	t.Run("healthy cloud nodes without termination signals no-op with zero writes", func(t *testing.T) {
 		awsN := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "aws-1"}, Spec: corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-123"}}
-		gceN := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gce-1"}, Spec: corev1.NodeSpec{ProviderID: "gce://proj/zone/inst"}}
+		gceN := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "gce-1",
+				Labels: map[string]string{"cloud.google.com/gke-preemptible": "true"},
+			},
+			Spec: corev1.NodeSpec{ProviderID: "gce://proj/zone/inst"},
+		}
 		azN := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "az-1"}, Spec: corev1.NodeSpec{ProviderID: "azure:///subscriptions/sub/vm"}}
 
 		cs := fake.NewSimpleClientset(awsN, gceN, azN)
@@ -57,6 +63,9 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 			if a.GetVerb() != "list" {
 				t.Fatalf("expected zero write actions without termination signals, got %v", a)
 			}
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_spot_termination_active", map[string]string{"node": "gce-1"}); ok {
+			t.Fatal("healthy gke-preemptible node must not emit spot termination gauge")
 		}
 	})
 }

@@ -62,7 +62,7 @@ const (
 	istioAmbientEventXDSReject = "EnvoyXDSUpdateRejected"
 
 	istioAmbientProbeDropMinAge = 5 * time.Minute
-	istioAmbientRestartLookback = 30 * time.Minute
+	istioAmbientCNIRecentWindow = 1 * time.Hour
 	istioAmbientMinAffectedPods = 2
 	istioAmbientHealCooldown    = 30 * time.Minute
 	istioAmbientHealCap         = 1
@@ -204,7 +204,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 		if !istioAmbientPodEnrolled(p, ambientNS) || istioAmbientIsInfraPod(p) {
 			continue
 		}
-		if istioAmbientPodHasProbeOrRestartIssue(p, now) {
+		if istioAmbientPodHasProbeIssue(p) {
 			affectedByNode[p.Spec.NodeName]++
 		}
 	}
@@ -256,6 +256,9 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 		cniPod := cniPodByNode[nodeName]
 		if cniPod == nil || cniPod.DeletionTimestamp != nil ||
 			cniPod.Status.Phase != corev1.PodRunning || kube.IsPodDeleted(ctx, cniPod.UID) {
+			continue
+		}
+		if !istioAmbientCNIRecentlyStartedOrRestarted(cniPod, now) {
 			continue
 		}
 		healKey := probefw.SelfHealKey(CheckNameIstioAmbientEnvoyGuard, nodeName)
@@ -327,7 +330,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 			continue
 		}
 		for _, s := range samples {
-			if math.IsNaN(s.Value) || s.Value <= 0 {
+			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 				continue
 			}
 			ns := s.Label("namespace", "exported_namespace")
@@ -443,7 +446,22 @@ func istioAmbientPodEnrolled(p *corev1.Pod, ambientNS map[string]bool) bool {
 	return ambientNS[p.Namespace]
 }
 
-func istioAmbientPodHasProbeOrRestartIssue(p *corev1.Pod, now time.Time) bool {
+func istioAmbientPodHasProbeIssue(p *corev1.Pod) bool {
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			return false
+		}
+	}
+	for _, cs := range p.Status.InitContainerStatuses {
+		if cs.State.Waiting != nil && istioAmbientIsAppOrImageWaitingReason(cs.State.Waiting.Reason) {
+			return false
+		}
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.State.Waiting != nil && istioAmbientIsAppOrImageWaitingReason(cs.State.Waiting.Reason) {
+			return false
+		}
+	}
 	for _, cond := range p.Status.Conditions {
 		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionFalse {
 			return true
@@ -453,14 +471,43 @@ func istioAmbientPodHasProbeOrRestartIssue(p *corev1.Pod, now time.Time) bool {
 		if cs.Started != nil && *cs.Started && !cs.Ready {
 			return true
 		}
-		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+	}
+	return false
+}
+
+func istioAmbientIsAppOrImageWaitingReason(reason string) bool {
+	switch reason {
+	case "CrashLoopBackOff",
+		"ImagePullBackOff",
+		"ErrImagePull",
+		"CreateContainerConfigError",
+		"CreateContainerError",
+		"InvalidImageName",
+		"RunContainerError":
+		return true
+	default:
+		return false
+	}
+}
+
+func istioAmbientCNIRecentlyStartedOrRestarted(p *corev1.Pod, now time.Time) bool {
+	inWindow := func(t time.Time) bool {
+		if t.IsZero() {
+			return false
+		}
+		d := now.Sub(t)
+		return d >= -time.Minute && d <= istioAmbientCNIRecentWindow
+	}
+	if inWindow(p.CreationTimestamp.Time) {
+		return true
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.State.Running != nil && inWindow(cs.State.Running.StartedAt.Time) {
 			return true
 		}
-		if cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil {
-			fin := cs.LastTerminationState.Terminated.FinishedAt.Time
-			if !fin.IsZero() && now.Sub(fin) >= -time.Minute && now.Sub(fin) <= istioAmbientRestartLookback {
-				return true
-			}
+		if cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
+			inWindow(cs.LastTerminationState.Terminated.FinishedAt.Time) {
+			return true
 		}
 	}
 	return false

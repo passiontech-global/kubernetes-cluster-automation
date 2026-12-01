@@ -55,15 +55,29 @@ func TestVolSyncScheduleIntervalAndThreshold(t *testing.T) {
 		sched string
 		want  time.Duration
 	}{
-		{"*/5 * * * *", 30 * time.Minute},  // 2*5m=10m -> min 30m
-		{"*/20 * * * *", 40 * time.Minute}, // 2*20m
-		{"0 */4 * * *", 8 * time.Hour},     // 2*4h
-		{"0 2 * * *", 48 * time.Hour},      // 2*24h
-		{"15 * * * *", 2 * time.Hour},      // 2*1h
-		{"", 2 * time.Hour},                // fallback 1h -> 2h
-		{"invalid-cron", 2 * time.Hour},    // fallback 1h -> 2h
-		{"@hourly", 2 * time.Hour},         // 2*1h
-		{"@daily", 48 * time.Hour},         // 2*24h
+		{"*/5 * * * *", 30 * time.Minute},                      // 2*5m=10m -> min 30m
+		{"*/20 * * * *", 40 * time.Minute},                     // 2*20m
+		{"0 */4 * * *", 8 * time.Hour},                         // 2*4h
+		{"0 2 * * *", 48 * time.Hour},                          // 2*24h
+		{"15 * * * *", 2 * time.Hour},                          // 2*1h
+		{"", 2 * time.Hour},                                    // fallback 1h -> 2h
+		{"invalid-cron", 2 * time.Hour},                        // fallback 1h -> 2h
+		{"@hourly", 2 * time.Hour},                             // 2*1h
+		{"@daily", 48 * time.Hour},                             // 2*24h
+		{"@monthly", 2 * 31 * 24 * time.Hour},                  // 2*31d
+		{"@yearly", 2 * 365 * 24 * time.Hour},                  // 2*365d
+		{"@annually", 2 * 365 * 24 * time.Hour},                // 2*365d
+		{"CRON_TZ=UTC 0 2 * * *", 48 * time.Hour},              // stripped CRON_TZ -> 2*24h
+		{"TZ=America/New_York */20 * * * *", 40 * time.Minute}, // stripped TZ -> 2*20m
+		{"CRON_TZ=UTC @monthly", 2 * 31 * 24 * time.Hour},      // stripped CRON_TZ + macro
+		{"*/15 2 * * *", 48 * time.Hour},                       // constrained hour -> daily, not 15m
+		{"*/15 9-17 * * *", 48 * time.Hour},                    // constrained hour range -> daily, not 15m
+		{"*/15 * 1 * *", 2 * 31 * 24 * time.Hour},              // constrained DOM -> monthly, not 15m
+		{"*/15 * * * 1", 2 * 7 * 24 * time.Hour},               // constrained DOW -> weekly, not 15m
+		{"0 2 1 * *", 2 * 31 * 24 * time.Hour},                 // non-* DOM -> monthly
+		{"0 2 */5 * *", 2 * 5 * 24 * time.Hour},                // */5 DOM -> 2*5d
+		{"0 2 1 1 *", 2 * 365 * 24 * time.Hour},                // non-* month -> yearly
+		{"0 2 1 */3 *", 2 * 3 * 31 * 24 * time.Hour},           // */3 month -> 2*3*31d
 	}
 	for _, tc := range cases {
 		if got := volsyncRPOThreshold(tc.sched); got != tc.want {

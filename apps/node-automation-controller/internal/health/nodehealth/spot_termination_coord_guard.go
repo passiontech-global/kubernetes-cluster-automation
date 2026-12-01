@@ -6,8 +6,8 @@
 //   - Inspects AllNodes for cloud nodes (spec.providerID starting with
 //     aws://, gce://, azure://) or spot/preemptible termination signals
 //     (taints/labels/conditions: aws-node-termination-handler/spot-itn,
-//     node.kubernetes.io/spot-termination, cloud.google.com/gke-preemptible,
-//     SpotTerminationPending, NodeTerminationPending).
+//     node.kubernetes.io/spot-termination, SpotTerminationPending,
+//     NodeTerminationPending).
 //   - If NO node has active spot termination signals, returns Pass=true
 //     immediately with ZERO API writes.
 //
@@ -58,7 +58,6 @@ const (
 var spotTermSignalKeys = []string{
 	"aws-node-termination-handler/spot-itn",
 	"node.kubernetes.io/spot-termination",
-	"cloud.google.com/gke-preemptible",
 	"SpotTerminationPending",
 	"NodeTerminationPending",
 }

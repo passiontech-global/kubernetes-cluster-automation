@@ -306,4 +306,35 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 		// Also verify 403 error refunds TargetBreaker cleanly.
 		_ = apierrors.NewForbidden(corev1.Resource("pods"), "x", nil)
 	})
+
+	t.Run("multiple CSI drivers require provisioner match instead of bouncing unrelated driver", func(t *testing.T) {
+		pvcModifyVolumeStuckGauge.Reset()
+		pvc := makeVACPVC("apps", "custom-0", "custom-sc", "fast", corev1.PersistentVolumeClaimModifyVolumeInProgress)
+		sc := &storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: "custom-sc"},
+			Provisioner: "custom.csi.vendor.io",
+		}
+		cephPod := makeCSIResizerPod("ceph-csi", "csi-rbdplugin-0", "csi-resizer", "csi-rbdplugin-rs", nil)
+		nfsPod := makeCSIResizerPod("nfs-csi", "csi-nfs-controller-0", "csi-resizer", "csi-nfs-controller-rs", nil)
+		cephLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ceph-csi", Name: "external-resizer-rbd-csi-ceph-com"},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr.To("csi-rbdplugin-0_99999")},
+		}
+
+		cs := fake.NewSimpleClientset(pvc, sc, cephPod, nfsPod, cephLease)
+		deleted := capturePodDeletes(cs, nil)
+		p := testProberDyn(cs, probetest.OpDyn())
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
+
+		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
+		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		if res.Pass {
+			t.Fatal("expected stall issue still reported")
+		}
+		if len(*deleted) != 0 {
+			t.Fatalf("unrelated CSI driver resizer pods must NOT be bounced, deleted=%v", *deleted)
+		}
+	})
 }

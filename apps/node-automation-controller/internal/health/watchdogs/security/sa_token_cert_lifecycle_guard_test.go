@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -221,7 +223,17 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 		return nil
 	})
 
-	mkPod := func(ns, name, sa string, createdAt time.Time, labels, annos map[string]string) *corev1.Pod {
+	mkPod := func(ns, name, sa, ownerKind, ownerName string, createdAt time.Time, labels, annos map[string]string) *corev1.Pod {
+		var owners []metav1.OwnerReference
+		if ownerKind != "" {
+			owners = []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       ownerKind,
+				Name:       ownerName,
+				UID:        types.UID("owner-" + ns + "-" + ownerName),
+				Controller: ptr.To(true),
+			}}
+		}
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:         ns,
@@ -230,20 +242,32 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 				CreationTimestamp: metav1.NewTime(createdAt),
 				Labels:            labels,
 				Annotations:       annos,
+				OwnerReferences:   owners,
 			},
 			Spec:   corev1.PodSpec{ServiceAccountName: sa},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 	}
 
-	// Oldest pod opted out; DB quorum pod excluded; system ns excluded; eligible old & new pods.
-	podOptOut := mkPod("apps", "api-optout", "api-sa", base.Add(-40*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "false"})
-	podDB := mkPod("apps", "api-db", "api-sa", base.Add(-35*time.Minute), map[string]string{"app.kubernetes.io/name": "dragonfly"}, nil)
-	podSys := mkPod("kube-system", "sys-pod", "sys-sa", base.Add(-50*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
-	podOldest := mkPod("apps", "api-old", "api-sa", base.Add(-30*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
-	podNewer := mkPod("apps", "api-new", "api-sa", base.Add(-10*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
+	// Standalone and Job pods must be excluded; oldest pod opted out; DB quorum pod excluded; system ns excluded; eligible old & new pods.
+	podStandalone := mkPod("apps", "api-standalone", "api-sa", "", "", base.Add(-45*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
+	podJob := mkPod("apps", "api-job", "api-sa", "Job", "batch-job", base.Add(-42*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
+	podOptOut := mkPod("apps", "api-optout", "api-sa", "ReplicaSet", "api-optout-rs", base.Add(-40*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "false"})
+	podDB := mkPod("apps", "api-db", "api-sa", "StatefulSet", "api-db", base.Add(-35*time.Minute), map[string]string{"app.kubernetes.io/name": "dragonfly"}, nil)
+	podSys := mkPod("kube-system", "sys-pod", "sys-sa", "DaemonSet", "sys-ds", base.Add(-50*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
+	podOldest := mkPod("apps", "api-old", "api-sa", "ReplicaSet", "api-old-rs", base.Add(-30*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
+	podNewer := mkPod("apps", "api-new", "api-sa", "ReplicaSet", "api-new-rs", base.Add(-10*time.Minute), nil, map[string]string{saTokenCertAnnoAutoBounce: "true"})
 
-	cs := fake.NewSimpleClientset(podOptOut, podDB, podSys, podOldest, podNewer)
+	cs := fake.NewSimpleClientset(podStandalone, podJob, podOptOut, podDB, podSys, podOldest, podNewer)
+	var evictedPods []string
+	cs.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		ev := action.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+		evictedPods = append(evictedPods, ev.Namespace+"/"+ev.Name)
+		return true, ev, nil
+	})
 	dyn := testutil.NewFakeDyn(saTokenCertListKinds())
 	d := probetest.NewDeps(cs, dyn)
 	d.Cfg.HTTPContent.URL = srv.URL
@@ -258,7 +282,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 		t.Fatalf("sweep 1 before 15m expected pass, got %+v", res)
 	}
 
-	// Sweep 2 (>=16m) under dry-run -> flags 401 trap + suppresses bounce.
+	// Sweep 2 (>=16m) under dry-run -> flags 401 trap + suppresses eviction.
 	t2 := base.Add(16 * time.Minute)
 	probetest.FreezeNow(d, t2)
 	var drSignals []heal.DryRunSignal
@@ -271,22 +295,27 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 	if res2.Pass {
 		t.Fatalf("sweep 2 expected failure >=15m")
 	}
-	if len(drSignals) != 1 || drSignals[0].Action != "delete-pod" {
-		t.Fatalf("expected 1 delete-pod dry-run signal, got %+v", drSignals)
+	if len(drSignals) != 1 || drSignals[0].Action != "evict-pod" {
+		t.Fatalf("expected 1 evict-pod dry-run signal, got %+v", drSignals)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "api-old", metav1.GetOptions{}); err != nil {
-		t.Fatalf("dry-run must not delete api-old: %v", err)
+	if len(evictedPods) != 0 {
+		t.Fatalf("dry-run must not evict pods, got %v", evictedPods)
 	}
 
-	// Sweep 3 live -> bounces ONLY 1 oldest eligible pod (api-old), leaves api-new, api-optout, api-db, sys-pod untouched.
+	// Sweep 3 live -> evicts ONLY 1 oldest eligible controller-owned pod (api-old), leaving standalone, Job, api-new, api-optout, api-db, sys-pod untouched.
 	t3 := base.Add(17 * time.Minute)
 	probetest.FreezeNow(d, t3)
 	res3 := probetest.RunCheck(ctx, d, chk)
 	if res3.Pass {
 		t.Fatalf("sweep 3 expected failure")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "api-old", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected api-old to be bounced, err=%v", err)
+	if len(evictedPods) != 1 || evictedPods[0] != "apps/api-old" {
+		t.Fatalf("evictedPods = %v, want [apps/api-old]", evictedPods)
+	}
+	for _, act := range cs.Actions() {
+		if act.GetVerb() == "delete" && act.GetResource().Resource == "pods" {
+			t.Fatalf("must use Eviction API rather than raw Pod Delete, got %v", act)
+		}
 	}
 	for _, kept := range []struct{ ns, name string }{
 		{"apps", "api-new"},
@@ -329,13 +358,25 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "plain-pod", UID: "p-plain",
 			CreationTimestamp: metav1.NewTime(base.Add(-20 * time.Minute)),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "plain-rs", UID: "rs-plain", Controller: ptr.To(true),
+			}},
 		},
 		Spec:   corev1.PodSpec{ServiceAccountName: "plain-sa"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 
-	// Case 1: default off without annotation -> does NOT delete.
+	// Case 1: default off without annotation -> does NOT evict.
 	csOff := fake.NewSimpleClientset(pod.DeepCopy())
+	var evOff []string
+	csOff.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "eviction" {
+			ev := action.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+			evOff = append(evOff, ev.Namespace+"/"+ev.Name)
+			return true, ev, nil
+		}
+		return false, nil, nil
+	})
 	dOff := probetest.NewDeps(csOff, testutil.NewFakeDyn(saTokenCertListKinds()))
 	dOff.Cfg.HTTPContent.URL = srv.URL
 	dOff.HTTPClient = srv.Client()
@@ -344,22 +385,53 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 	_ = probetest.RunCheck(ctx, dOff, chkOff)
 	probetest.FreezeNow(dOff, base.Add(16*time.Minute))
 	_ = probetest.RunCheck(ctx, dOff, chkOff)
-	if _, err := csOff.CoreV1().Pods("apps").Get(ctx, "plain-pod", metav1.GetOptions{}); err != nil {
-		t.Fatalf("default bounce=false must not delete plain-pod: %v", err)
+	if len(evOff) != 0 {
+		t.Fatalf("default bounce=false must not evict plain-pod: %v", evOff)
 	}
 
-	// Case 2: env enabled -> deletes plain-pod.
+	// Case 2: env enabled -> evicts plain-pod, and refunds budget/TargetBreaker on 429 PDB refusal.
 	t.Setenv(saTokenCertBounceEnv, "true")
+	heal.ConfigureBudget(1, 3*time.Hour)
+	heal.ConfigureTargetBreaker(1, 3*time.Hour)
+	t.Cleanup(func() {
+		heal.ConfigureBudget(0, 0)
+		heal.ConfigureTargetBreaker(0, 0)
+	})
+
 	csOn := fake.NewSimpleClientset(pod.DeepCopy())
+	var pdbRefuse bool
+	pdbRefuse = true
+	var evOn []string
+	csOn.PrependReactor("create", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "eviction" {
+			return false, nil, nil
+		}
+		if pdbRefuse {
+			return true, nil, apierrors.NewTooManyRequests("pdb active", 1)
+		}
+		ev := action.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+		evOn = append(evOn, ev.Namespace+"/"+ev.Name)
+		return true, ev, nil
+	})
 	dOn := probetest.NewDeps(csOn, testutil.NewFakeDyn(saTokenCertListKinds()))
 	dOn.Cfg.HTTPContent.URL = srv.URL
 	dOn.HTTPClient = srv.Client()
 	chkOn := NewSATokenCertLifecycleGuardCheck(dOn)
 	probetest.FreezeNow(dOn, base)
 	_ = probetest.RunCheck(ctx, dOn, chkOn)
+
+	// Sweep 2: 429 PDB refusal -> refunds budget and TargetBreaker.
 	probetest.FreezeNow(dOn, base.Add(16*time.Minute))
 	_ = probetest.RunCheck(ctx, dOn, chkOn)
-	if _, err := csOn.CoreV1().Pods("apps").Get(ctx, "plain-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("env bounce=true should delete plain-pod, err=%v", err)
+	if len(evOn) != 0 {
+		t.Fatalf("expected 0 evictions on PDB 429, got %v", evOn)
+	}
+
+	// Sweep 3: PDB clears -> refunded budget & TargetBreaker allow eviction.
+	pdbRefuse = false
+	probetest.FreezeNow(dOn, base.Add(17*time.Minute))
+	_ = probetest.RunCheck(ctx, dOn, chkOn)
+	if len(evOn) != 1 || evOn[0] != "apps/plain-pod" {
+		t.Fatalf("env bounce=true should evict plain-pod after PDB clears, got %v", evOn)
 	}
 }

@@ -172,7 +172,7 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 			},
 			Delete: func(dctx context.Context, t orphanScrapeTarget) error {
 				dctx = heal.WithModuleIfUnset(dctx, CheckNameAPIObjectSprawlReportGC)
-				_, err := heal.DeleteObject(dctx, heal.MutationOpts{
+				executed, err := heal.DeleteObject(dctx, heal.MutationOpts{
 					CS:     p.CS,
 					Obj:    t.obj,
 					Action: "gc-orphan-scrape-" + t.kind,
@@ -181,7 +181,13 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 					return p.Dyn.Resource(t.gvr).Namespace(t.ns).Delete(octx,
 						t.name, kube.UIDDeleteOptions(t.uid, ""))
 				})
-				return err
+				if err != nil {
+					return err
+				}
+				if !executed {
+					return reap.ErrSuppressed
+				}
+				return nil
 			},
 			OnError: func(log logr.Logger, t orphanScrapeTarget, err error) {
 				switch {

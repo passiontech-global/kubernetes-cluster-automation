@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	moduleRoot = "../.."
+	moduleRoot         = "../.."
+	moduleImportPrefix = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/"
 
-	healImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
-	kubeImportPath = "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	healImportPath = moduleImportPrefix + "internal/platform/heal"
+	kubeImportPath = moduleImportPrefix + "internal/platform/kube"
 )
 
 var scanRoots = []string{
@@ -169,12 +170,12 @@ func scanAllFiles(fset *token.FileSet, files []parsedFile) []string {
 		}
 	}
 
-	guardedFields := findGuardedPatchFields(files, pkgAnalyses)
+	guardedFieldsByPkg := findGuardedPatchFields(files, pkgAnalyses)
 
 	var violations []string
 	for pkgDir, group := range pkgFiles {
 		pa := pkgAnalyses[pkgDir]
-		violations = append(violations, scanPackage(fset, group, pa.thinWrappers, pa.factories, guardedFields)...)
+		violations = append(violations, scanPackage(fset, group, pa.thinWrappers, pa.factories, guardedFieldsByPkg[pkgDir])...)
 	}
 	return violations
 }
@@ -776,60 +777,144 @@ func findGuardedFactories(pkgFiles []parsedFile, thinWrappers map[string]map[int
 	return guarded
 }
 
-// findGuardedPatchFields finds struct closure fields (like patchFn or
-// WebhookConfigView.Patch) whose every invocation across all scanned files
-// occurs directly inside a sanctioned heal.* wrapper callback.
-func findGuardedPatchFields(allFiles []parsedFile, pkgAnalyses map[string]pkgAnalysis) map[string]bool {
-	fieldArgCounts := map[string]int{
-		"patchFn": 2, // patchFn(ctx, payload)
-		"Patch":   3, // WebhookConfigView.Patch(ctx, pt, payload) vs 5-arg client-go Patch
-	}
-	guarded := make(map[string]bool)
+type patchFieldShape struct {
+	counts      map[int]bool
+	hasVariadic bool
+	variadicMin int
+}
 
-	for field, wantArgs := range fieldArgCounts {
-		called := false
-		unguarded := false
-		for _, pf := range allFiles {
-			pa := pkgAnalyses[pf.pkgDir]
-			localWrappers := findLocalThinWrappers(pf)
-			var stack []ast.Node
-			ast.Inspect(pf.ast, func(n ast.Node) bool {
-				if n == nil {
-					stack = stack[:len(stack)-1]
-					return true
+func funcLitArgShape(lit *ast.FuncLit) (count int, variadic bool) {
+	if lit == nil || lit.Type == nil || lit.Type.Params == nil {
+		return 0, false
+	}
+	fields := lit.Type.Params.List
+	for i, f := range fields {
+		n := len(f.Names)
+		if n == 0 {
+			n = 1
+		}
+		if i == len(fields)-1 {
+			if _, ok := f.Type.(*ast.Ellipsis); ok {
+				variadic = true
+				continue
+			}
+		}
+		count += n
+	}
+	return count, variadic
+}
+
+func fileImportsPkgDir(pf parsedFile, targetPkgDir string) bool {
+	want := moduleImportPrefix + targetPkgDir
+	for _, impPath := range pf.imports {
+		if impPath == want {
+			return true
+		}
+	}
+	return false
+}
+
+// findGuardedPatchFields finds struct closure fields (like patchFn or
+// WebhookConfigView.Patch) scoped per defining package whose every matching
+// invocation across the defining package (and its importers for exported
+// fields) occurs directly inside a sanctioned heal.* wrapper callback.
+func findGuardedPatchFields(allFiles []parsedFile, pkgAnalyses map[string]pkgAnalysis) map[string]map[string]bool {
+	trackFields := map[string]bool{
+		"patchFn": true,
+		"Patch":   true,
+	}
+
+	shapesByPkg := make(map[string]map[string]*patchFieldShape)
+	for _, pf := range allFiles {
+		ast.Inspect(pf.ast, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok || !trackFields[key.Name] {
+				return true
+			}
+			lit, ok := kv.Value.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			if shapesByPkg[pf.pkgDir] == nil {
+				shapesByPkg[pf.pkgDir] = make(map[string]*patchFieldShape)
+			}
+			sh := shapesByPkg[pf.pkgDir][key.Name]
+			if sh == nil {
+				sh = &patchFieldShape{counts: make(map[int]bool)}
+				shapesByPkg[pf.pkgDir][key.Name] = sh
+			}
+			cnt, variadic := funcLitArgShape(lit)
+			if variadic {
+				if !sh.hasVariadic || cnt < sh.variadicMin {
+					sh.variadicMin = cnt
 				}
-				stack = append(stack, n)
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != field {
-					return true
+				sh.hasVariadic = true
+			} else {
+				sh.counts[cnt] = true
+			}
+			return true
+		})
+	}
+
+	guarded := make(map[string]map[string]bool)
+	for defPkgDir, fieldShapes := range shapesByPkg {
+		for field, sh := range fieldShapes {
+			exported := ast.IsExported(field)
+			called := false
+			unguarded := false
+			for _, pf := range allFiles {
+				if pf.pkgDir != defPkgDir && (!exported || !fileImportsPkgDir(pf, defPkgDir)) {
+					continue
 				}
-				// Must be the Fun of a CallExpr (reject aliasing cfg.Patch or p.patchFn as a value).
-				if len(stack) < 2 {
-					unguarded = true
-					return false
-				}
-				call, isCallFun := stack[len(stack)-2].(*ast.CallExpr)
-				if !isCallFun || call.Fun != sel {
-					if field == "patchFn" {
+				pa := pkgAnalyses[pf.pkgDir]
+				localWrappers := findLocalThinWrappers(pf)
+				var stack []ast.Node
+				ast.Inspect(pf.ast, func(n ast.Node) bool {
+					if n == nil {
+						stack = stack[:len(stack)-1]
+						return true
+					}
+					stack = append(stack, n)
+					sel, ok := n.(*ast.SelectorExpr)
+					if !ok || sel.Sel.Name != field {
+						return true
+					}
+					// Must be the Fun of a CallExpr (reject aliasing cfg.Patch or p.patchFn as a value).
+					if len(stack) < 2 {
+						unguarded = true
+						return false
+					}
+					call, isCallFun := stack[len(stack)-2].(*ast.CallExpr)
+					if !isCallFun || call.Fun != sel {
+						unguarded = true
+						return false
+					}
+					matchesShape := sh.counts[len(call.Args)] || (sh.hasVariadic && len(call.Args) >= sh.variadicMin)
+					if !matchesShape {
+						return true
+					}
+					called = true
+					fd := enclosingFuncDecl(stack)
+					if !hasEnclosingWrapper(pf, stack, pa.thinWrappers, localWrappers[fd]) {
 						unguarded = true
 						return false
 					}
 					return true
+				})
+				if unguarded {
+					break
 				}
-				if len(call.Args) != wantArgs {
-					return true
+			}
+			if called && !unguarded {
+				if guarded[defPkgDir] == nil {
+					guarded[defPkgDir] = make(map[string]bool)
 				}
-				called = true
-				fd := enclosingFuncDecl(stack)
-				if !hasEnclosingWrapper(pf, stack, pa.thinWrappers, localWrappers[fd]) {
-					unguarded = true
-					return false
-				}
-				return true
-			})
-		}
-		if called && !unguarded {
-			guarded[field] = true
+				guarded[defPkgDir][field] = true
+			}
 		}
 	}
 	return guarded
@@ -997,6 +1082,53 @@ func bad(ctx context.Context, cs any) {
 		got := scanAllFiles(fset, files)
 		if len(got) != 2 {
 			t.Fatalf("expected 2 violations (UpdateApproval + unwrapped reap.Sweep Delete), got %d: %v", len(got), got)
+		}
+	})
+
+	t.Run("does not leak guarded Patch field across packages or non-3-arg signatures", func(t *testing.T) {
+		files := []parsedFile{
+			parseSnippet("internal/apiserver/webhookguard/guardstate/webhooks.go", `package guardstate
+import (
+	"context"
+	h "`+healImportPath+`"
+)
+type View struct{ Patch func(context.Context, int, []byte) error }
+func makeView(cs any) View {
+	return View{
+		Patch: func(ctx context.Context, pt int, b []byte) error {
+			return cs.Patch(ctx, "wh", pt, b, nil)
+		},
+	}
+}
+func callWrapped(ctx context.Context, v View) {
+	h.PatchObject(ctx, h.MutationOpts{}, func(pctx context.Context) error {
+		return v.Patch(pctx, 1, nil)
+	})
+}
+`),
+			parseSnippet("internal/health/example/unguarded_patch_field.go", `package example
+import "context"
+type evil struct{ Patch func(context.Context) error }
+type evil3 struct{ Patch func(context.Context, int, []byte) error }
+func bad(ctx context.Context, cs any) {
+	e := evil{
+		Patch: func(pctx context.Context) error {
+			return cs.Delete(pctx, "p", nil)
+		},
+	}
+	_ = e.Patch(ctx)
+	e3 := evil3{
+		Patch: func(pctx context.Context, _ int, _ []byte) error {
+			return cs.Delete(pctx, "p2", nil)
+		},
+	}
+	_ = e3
+}
+`),
+		}
+		got := scanAllFiles(fset, files)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 violations (1-arg unguarded Patch + uncalled cross-pkg 3-arg Patch), got %d: %v", len(got), got)
 		}
 	})
 }
