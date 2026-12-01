@@ -191,7 +191,10 @@ func newClusterHealthProber(d shared.Deps, cfg probefw.Config) (*clusterHealthPr
 // not silently.
 func Setup(d shared.Deps) error {
 	return shared.SetupWithConfig(d, setupConfigFromEnv, func(cfg setupConfig) error {
-		cfg.probes.StaggerHeavy = true
+		// Distribute initial HeavyCadence firing on production-scale intervals
+		// (>=5m); short intervals (<5m, e.g. 1s in fast local/E2E runs) run
+		// every heavy scan immediately on sweep #1.
+		cfg.probes.StaggerHeavy = cfg.interval >= 5*time.Minute
 		p, err := newClusterHealthProber(d, cfg.probes)
 		if err != nil {
 			return err
