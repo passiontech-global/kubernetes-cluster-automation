@@ -205,4 +205,8 @@ var healthRows = []shared.Module{
 	{Name: "kube-proxy-sync-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KUBE_PROXY_SYNC_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameKubeProxySyncGuard, New: nethealth.NewKubeProxySyncGuardCheck}},
 	{Name: "etcd-cluster-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_ETCD_CLUSTER_HEALTH_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: apiserver.CheckNameEtcdClusterHealthGuard, New: apiserver.NewEtcdClusterHealthGuardCheck}},
 	{Name: "mounted-secret-reload-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_MOUNTED_SECRET_RELOAD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: resources.CheckNameMountedSecretReloadGuard, New: resources.NewMountedSecretReloadGuardCheck}},
+	// Wave 11 standalone checks — appended at end of healthRows.
+	{Name: "multicluster-mesh-trust-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_MULTICLUSTER_MESH_TRUST_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameMultiClusterMeshTrustGuard, New: nethealth.NewMultiClusterMeshTrustGuardCheck}},
+	{Name: "crossplane-resilience-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CROSSPLANE_RESILIENCE_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gitops.CheckNameCrossplaneResilienceGuard, New: gitops.NewCrossplaneResilienceGuardCheck}},
+	{Name: "gpu-fleet-straggler-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_GPU_STRAGGLER_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameGPUFleetStragglerGuard, New: nodehealth.NewGPUFleetStragglerGuardCheck}},
 }

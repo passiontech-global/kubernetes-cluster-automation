@@ -82,7 +82,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 121-check roster in sweep order, which is what
+// the full 124-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -222,6 +222,10 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: nethealth.CheckNameKubeProxySyncGuard, New: nethealth.NewKubeProxySyncGuardCheck},
 		{Name: apiserver.CheckNameEtcdClusterHealthGuard, New: apiserver.NewEtcdClusterHealthGuardCheck},
 		{Name: resources.CheckNameMountedSecretReloadGuard, New: resources.NewMountedSecretReloadGuardCheck},
+		// Wave 11 standalone checks — appended at end of healthRows.
+		{Name: nethealth.CheckNameMultiClusterMeshTrustGuard, New: nethealth.NewMultiClusterMeshTrustGuardCheck},
+		{Name: gitops.CheckNameCrossplaneResilienceGuard, New: gitops.NewCrossplaneResilienceGuardCheck},
+		{Name: nodehealth.CheckNameGPUFleetStragglerGuard, New: nodehealth.NewGPUFleetStragglerGuardCheck},
 	}
 }
 
@@ -395,8 +399,11 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// Wave 10: native-sidecar-health-guard and mounted-secret-reload-guard
 	// reach AllPods on empty fakes (+1 each), while the other 5 Wave 10
 	// checks skip/return cleanly (+0) -> fifty-eight total.
-	if got := errCount() - before; got != 58 {
-		t.Fatalf("run errors delta = %v, want 58", got)
+	// Wave 11: multicluster-mesh-trust-guard and crossplane-resilience-guard
+	// reach AllPods on empty fakes (+1 each), while gpu-fleet-straggler-guard
+	// skips/returns cleanly on empty nodes (+0) -> sixty total.
+	if got := errCount() - before; got != 60 {
+		t.Fatalf("run errors delta = %v, want 60", got)
 	}
 }
 

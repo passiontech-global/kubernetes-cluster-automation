@@ -24,6 +24,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func gpuTestNode(name string, gpuCount int64, pcieDegraded bool, heartbeat time.Time) *corev1.Node {
@@ -45,7 +46,7 @@ func gpuTestNode(name string, gpuCount int64, pcieDegraded bool, heartbeat time.
 	}
 	if pcieDegraded {
 		n.Status.Conditions = append(n.Status.Conditions, corev1.NodeCondition{
-			Type:               corev1.NodeConditionType(gpuPCIeDegradedCondition),
+			Type:               corev1.NodeConditionType(nodecond.GPUPCIeDegraded),
 			Status:             corev1.ConditionTrue,
 			Reason:             "PCIeLinkDowngrade",
 			Message:            "x16 downgraded to x4",

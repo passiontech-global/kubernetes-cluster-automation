@@ -204,6 +204,10 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"kube-proxy-sync-guard", "health"},
 	{"etcd-cluster-health-guard", "health"},
 	{"mounted-secret-reload-guard", "health"},
+	// Wave 11 standalone checks — appended at end.
+	{"multicluster-mesh-trust-guard", "health"},
+	{"crossplane-resilience-guard", "health"},
+	{"gpu-fleet-straggler-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -517,6 +521,13 @@ var goldenMetricFamilies = []string{
 	"node_automation_karpenter_nodepool_limit_saturated",
 	"node_automation_karpenter_consolidation_thrash",
 	"node_automation_ceph_cluster_degraded",
+	// Wave 11 standalone check metrics.
+	"node_automation_clustermesh_degraded",
+	"node_automation_mesh_trust_bundle_unhealthy",
+	"node_automation_crossplane_mass_delete_detected",
+	"node_automation_crossplane_provider_degraded",
+	"node_automation_gpu_straggler_node",
+	"node_automation_gpu_zombie_workload",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

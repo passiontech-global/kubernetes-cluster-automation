@@ -57,7 +57,7 @@ func TestSetupFeatureFlagVariants(t *testing.T) {
 	}
 }
 
-func TestSetupRunTimeoutCovers121CheckWorstCase(t *testing.T) {
+func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	t.Setenv("CLUSTER_HEALTH_PROBES_INTERVAL", "")
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
 	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
@@ -74,7 +74,7 @@ func TestSetupRunTimeoutCovers121CheckWorstCase(t *testing.T) {
 	testutil.ExpectPeriodic(t, m, "cluster-health-probes", 5*time.Minute)
 	p := m.Added[0].(*shared.Periodic)
 	if p.RunTimeout != 33*time.Minute {
-		t.Fatalf("121-check RunTimeout = %v, want 33m (16 waves * 2m + 1m)", p.RunTimeout)
+		t.Fatalf("124-check RunTimeout = %v, want 33m (16 waves * 2m + 1m)", p.RunTimeout)
 	}
 
 	mEmpty := testutil.NewStubManager()

@@ -206,6 +206,10 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"kube-proxy-sync-guard",
 		"etcd-cluster-health-guard",
 		"mounted-secret-reload-guard",
+		// Wave 11 standalone checks — appended at end of healthRows.
+		"multicluster-mesh-trust-guard",
+		"crossplane-resilience-guard",
+		"gpu-fleet-straggler-guard",
 	}
 	var got []string
 	for _, m := range Modules {

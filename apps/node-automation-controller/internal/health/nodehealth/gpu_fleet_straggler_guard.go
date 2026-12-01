@@ -52,6 +52,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
@@ -61,10 +62,6 @@ const (
 
 	gpuStragglerTaintEnv       = "NODE_AUTOMATION_GPU_STRAGGLER_TAINT_ENABLED"
 	gpuStragglerZombieEvictEnv = "NODE_AUTOMATION_GPU_ZOMBIE_EVICT_ENABLED"
-
-	// Matches nodecond.GPUPCIeDegraded; kept local until wiring pass swaps to
-	// nodecond.GPUPCIeDegraded.
-	gpuPCIeDegradedCondition = "GPUPCIeDegraded"
 
 	gpuStragglerTaintKey      = "passiontech.dev/gpu-straggler"
 	gpuStragglerTaintValue    = "true"
@@ -256,14 +253,14 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	// 1) NodeCondition GPUPCIeDegraded=True (fresh heartbeat).
 	for i := range nodes {
 		n := &nodes[i]
-		cond := kube.NodeCondition(n, corev1.NodeConditionType(gpuPCIeDegradedCondition))
+		cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.GPUPCIeDegraded))
 		if cond == nil || cond.Status != corev1.ConditionTrue {
 			continue
 		}
 		if !kube.CondHeartbeatLive(cond, gpuStragglerCondHeartbeatMaxAge, now) {
 			continue
 		}
-		detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, gpuPCIeDegradedCondition, cmp.Or(cond.Reason, cond.Message, "degraded"))
+		detail := fmt.Sprintf("node %s %s=True (%s)", n.Name, nodecond.GPUPCIeDegraded, cmp.Or(cond.Reason, cond.Message, "degraded"))
 		addStraggler(n.Name, gpuStragglerReasonPCIeDegraded, detail)
 	}
 
@@ -378,7 +375,7 @@ func gpuStragglerIsGPUNode(n *corev1.Node) bool {
 	if q, ok := n.Status.Capacity[gpuResourceAMD]; ok && q.Value() > 0 {
 		return true
 	}
-	if cond := kube.NodeCondition(n, corev1.NodeConditionType(gpuPCIeDegradedCondition)); cond != nil {
+	if cond := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.GPUPCIeDegraded)); cond != nil {
 		return true
 	}
 	return false
