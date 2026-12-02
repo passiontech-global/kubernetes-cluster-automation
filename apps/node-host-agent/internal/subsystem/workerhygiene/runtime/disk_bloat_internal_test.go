@@ -692,6 +692,162 @@ func TestDiskBloatWarnBandPreEviction(t *testing.T) {
 			t.Fatalf("partial scanErr baseline caused false delta eviction: %v", got)
 		}
 	})
+
+	t.Run("truncated_emptydir_walk_preserves_latch_and_discards_baseline", func(t *testing.T) {
+		c, d, f, cs := setup(t)
+		vol := filepath.Join(d.Cfg.PodsDir, wdepstest.UIDA,
+			"volumes", "kubernetes.io~empty-dir", "v")
+		wdepstest.WriteFile(t, filepath.Join(vol, "data"), "x")
+		logDir := filepath.Join(d.Cfg.Disk.PodLogsDir, "app_trunc_"+wdepstest.UIDA)
+		wdepstest.WriteFile(t, filepath.Join(logDir, "0.log"), "x")
+		pod := mkPod("app", "trunc-emptydir", wdepstest.UIDA, false)
+
+		// Case 1: Existing LatchDiskBloat must NOT be cleared when emptyDir WalkBudgeted
+		// truncates and returns 0 bytes (hits == 0).
+		d.State.Enter(latchdefs.LatchDiskBloat, "prior")
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{pod},
+			WalkOnce: func(root string) (int64, bool) {
+				if root == vol {
+					return 0, true
+				}
+				return 0, false
+			},
+		})
+		if !d.State.Exists(latchdefs.LatchDiskBloat) {
+			t.Fatal("truncated emptyDir WalkBudgeted prematurely cleared LatchDiskBloat")
+		}
+
+		// Case 2: When hits > 0 (e.g. from pod-logs) and emptyDir WalkBudgeted is truncated,
+		// partial podTotals must NOT poison prevPodBytes to fabricate a >=256 MiB spike.
+		f.Now = f.Now.Add(2 * time.Minute)
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{pod},
+			WalkOnce: func(root string) (int64, bool) {
+				switch root {
+				case logDir:
+					return 110 << 20, false
+				case vol:
+					return 0, true
+				default:
+					return 0, false
+				}
+			},
+		})
+		if c.prevPodBytes != nil {
+			t.Fatalf("expected prevPodBytes cleared on truncated emptyDir walk, got %v", c.prevPodBytes)
+		}
+
+		f.Now = f.Now.Add(2 * time.Minute)
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{pod},
+			WalkOnce: func(root string) (int64, bool) {
+				switch root {
+				case logDir:
+					return 110 << 20, false
+				case vol:
+					return 300 << 20, false
+				default:
+					return 0, false
+				}
+			},
+		})
+		if got := wdepstest.EvictActions(cs); len(got) != 0 {
+			t.Fatalf("truncated emptyDir baseline poisoned prevPodBytes and caused false eviction: %v", got)
+		}
+	})
+
+	t.Run("truncated_snapshot_walk_preserves_latch_and_discards_baseline", func(t *testing.T) {
+		c, d, f, cs := setup(t)
+		snapFS := filepath.Join(d.Cfg.Disk.WLayerSnapshotsDir, "42", "fs")
+		wdepstest.WriteFile(t, filepath.Join(snapFS, "layer.bin"), "x")
+		logDir := filepath.Join(d.Cfg.Disk.PodLogsDir, "app_truncsnap_"+wdepstest.UIDA)
+		wdepstest.WriteFile(t, filepath.Join(logDir, "0.log"), "x")
+		pod := mkPod("app", "trunc-snap", wdepstest.UIDA, false)
+
+		mountOnce := func() ([]byte, error) {
+			line := "10 1 0:50 / " + d.Cfg.CtrTaskRoot + "/t-42/rootfs rw - overlay overlay rw,upperdir=" +
+				d.Cfg.Disk.WLayerSnapshotsDir + "/42/fs\n"
+			return []byte(line), nil
+		}
+		tasksOnce := func() (map[string][]wdeps.CtrTask, bool) {
+			return map[string][]wdeps.CtrTask{
+				wdepstest.UIDA: {{ID: "t-42", UID: wdepstest.UIDA}},
+			}, true
+		}
+
+		// Case 1: Existing LatchDiskBloat must NOT be cleared when snapshot WalkBudgeted
+		// truncates and returns 0 bytes (hits == 0).
+		d.State.Enter(latchdefs.LatchDiskBloat, "prior")
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			Pods:          []corev1.Pod{pod},
+			MountinfoOnce: mountOnce,
+			TasksOnce:     tasksOnce,
+			WalkOnce: func(root string) (int64, bool) {
+				if root == snapFS {
+					return 0, true
+				}
+				return 0, false
+			},
+		})
+		if !d.State.Exists(latchdefs.LatchDiskBloat) {
+			t.Fatal("truncated snapshot WalkBudgeted prematurely cleared LatchDiskBloat")
+		}
+
+		// Case 2: Partial baseline with truncated snapshot walk must be discarded so next
+		// clean scan cannot fabricate a >=256 MiB growth spike.
+		f.Now = f.Now.Add(2 * time.Minute)
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			Pods:          []corev1.Pod{pod},
+			MountinfoOnce: mountOnce,
+			TasksOnce:     tasksOnce,
+			WalkOnce: func(root string) (int64, bool) {
+				switch root {
+				case logDir:
+					return 110 << 20, false
+				case snapFS:
+					return 0, true
+				default:
+					return 0, false
+				}
+			},
+		})
+		if c.prevPodBytes != nil {
+			t.Fatalf("expected prevPodBytes cleared on truncated snapshot walk, got %v", c.prevPodBytes)
+		}
+
+		f.Now = f.Now.Add(2 * time.Minute)
+		c.Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive:  true,
+			APIOK:         true,
+			Pods:          []corev1.Pod{pod},
+			MountinfoOnce: mountOnce,
+			TasksOnce:     tasksOnce,
+			WalkOnce: func(root string) (int64, bool) {
+				switch root {
+				case logDir:
+					return 110 << 20, false
+				case snapFS:
+					return 350 << 20, false
+				default:
+					return 0, false
+				}
+			},
+		})
+		if got := wdepstest.EvictActions(cs); len(got) != 0 {
+			t.Fatalf("truncated snapshot baseline poisoned prevPodBytes and caused false eviction: %v", got)
+		}
+	})
 }
 
 func TestSnapshotPodUIDConsultsTasksOnceBeforeDisk(t *testing.T) {

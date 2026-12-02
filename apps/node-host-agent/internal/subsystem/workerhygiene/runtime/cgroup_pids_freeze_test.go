@@ -389,3 +389,72 @@ func TestPodCgroupPidsPressureGaugeBoundedToTenAndEnvDefaultsFalse(t *testing.T)
 		t.Fatalf("PodCgroupPidsPressureRatio series count = %d, want bounded 10", got)
 	}
 }
+
+func TestCgroupAncestorFrozenDoesNotThawOrSpendCooldown(t *testing.T) {
+	uid := "44444444-2222-3333-4444-555555555551"
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "anc-frozen", UID: types.UID(uid)},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+	e := fixture(t, node, &pod)
+	cgRoot := filepath.Join(t.TempDir(), "cgroup")
+	setupCgroupV2Root(t, cgRoot)
+	e.H.Cfg.Runtime.CgroupRoot = cgRoot
+	e.H.Cfg.Runtime.CgroupThawEnabled = true
+
+	podSlice := makePodSliceDir(t, cgRoot, uid)
+	// Ancestor slice frozen: cgroup.events reports frozen 1, but pod's own cgroup.freeze is "0".
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.events"), "populated 1\nfrozen 1\n")
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.freeze"), "0\n")
+
+	chk := e.H.Check(wdeps.CheckCgroupPidsFreeze)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{pod}}
+
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	if !e.H.State.Exists(latchdefs.LatchCgroupFrozenWedge) {
+		t.Fatal("expected LatchCgroupFrozenWedge when cgroup.events reports frozen 1")
+	}
+	if got := promtestutil.ToFloat64(e.H.CgroupFrozenWedgedPods); got != 1 {
+		t.Fatalf("CgroupFrozenWedgedPods = %v, want 1", got)
+	}
+	rawFreeze, err := os.ReadFile(filepath.Join(podSlice, "cgroup.freeze"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawFreeze) != "0\n" {
+		t.Fatalf("ancestor-frozen pod cgroup.freeze was unexpectedly modified: %q", string(rawFreeze))
+	}
+	cooldownFile := filepath.Join(e.H.Cfg.WatchdogStateDir, "last-cgroup-thaw-"+uid)
+	if _, err := os.Stat(cooldownFile); !os.IsNotExist(err) {
+		t.Fatalf("expected last-cgroup-thaw-%s NOT to be spent on ancestor-frozen pod, stat err=%v", uid, err)
+	}
+	if logs := e.LogLines(t); strings.Contains(logs, "ACTION: cgroup-pids-freeze thawed") {
+		t.Fatalf("unexpected ACTION: thawed log for ancestor-frozen pod:\n%s", logs)
+	}
+	if got := promtestutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCgroupPidsFreeze, "thaw")); got != 0 {
+		t.Fatalf("thaw action metric = %v, want 0 for ancestor-frozen pod", got)
+	}
+
+	// Once self cgroup.freeze is "1", cooldown wasn't burned so thaw runs immediately.
+	wdepstest.WriteFile(t, filepath.Join(podSlice, "cgroup.freeze"), "1\n")
+	chk.Run(context.Background(), ce)
+	rawFreeze, err = os.ReadFile(filepath.Join(podSlice, "cgroup.freeze"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawFreeze) != "0" {
+		t.Fatalf("expected self-frozen pod to be thawed to \"0\", got %q", string(rawFreeze))
+	}
+	if _, err := os.Stat(cooldownFile); err != nil {
+		t.Fatalf("expected last-cgroup-thaw-%s cooldown file after self-thaw: %v", uid, err)
+	}
+	if logs := e.LogLines(t); !strings.Contains(logs, "ACTION: cgroup-pids-freeze thawed") {
+		t.Fatalf("missing ACTION: thawed log after self-thaw:\n%s", logs)
+	}
+	if got := promtestutil.ToFloat64(e.H.Actions.WithLabelValues(wdeps.CheckCgroupPidsFreeze, "thaw")); got != 1 {
+		t.Fatalf("thaw action metric = %v, want 1 after self-thaw", got)
+	}
+}

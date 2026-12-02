@@ -123,6 +123,10 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 			{transport: "tcp", badState: "connecting"},
 			{transport: "rdma", badState: "resetting"},
 			{transport: "tcp", badState: "deleting"},
+			{transport: "tcp", badState: "deleting (no io)"},
+			{transport: "rdma", badState: "Deleting (no IO)"},
+			{transport: "tcp", badState: "dead"},
+			{transport: "rdma", badState: "DEAD"},
 		} {
 			t.Run(tc.transport+"_"+tc.badState, func(t *testing.T) {
 				f := kfixture(t)
@@ -155,6 +159,56 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 					t.Fatal("expected latch clear after 2 live ticks")
 				}
 			})
+		}
+	})
+
+	t.Run("nvme_ctrl_loss_tmo_expiry_connecting_to_dead_stays_latched", func(t *testing.T) {
+		f := kfixture(t)
+		now := time.Unix(1700000000, 0)
+		f.r.deps.Clock.Set(func() time.Time { return now })
+		nvmeDir := t.TempDir()
+		f.r.deps.SysNVMeDir = nvmeDir
+
+		ctrlDir := filepath.Join(nvmeDir, "nvme2")
+		if err := os.MkdirAll(ctrlDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "transport"), []byte("tcp\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "state"), []byte("connecting\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f.r.updateStorageFabric()
+		now = now.Add(5 * time.Minute)
+		f.r.updateStorageFabric()
+		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+			t.Fatal("expected LatchStorageFabricDegraded after 5m in connecting")
+		}
+
+		// ctrl_loss_tmo expires -> controller transitions to "dead": must stay latched.
+		if err := os.WriteFile(filepath.Join(ctrlDir, "state"), []byte("dead\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			now = now.Add(30 * time.Second)
+			f.r.updateStorageFabric()
+			if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+				t.Fatalf("tick %d: LatchStorageFabricDegraded cleared on dead NVMe-oF controller", i)
+			}
+		}
+
+		// "deleting (no io)" must also keep the latch held.
+		if err := os.WriteFile(filepath.Join(ctrlDir, "state"), []byte("deleting (no io)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			now = now.Add(30 * time.Second)
+			f.r.updateStorageFabric()
+			if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+				t.Fatalf("tick %d: LatchStorageFabricDegraded cleared on deleting (no io) NVMe-oF controller", i)
+			}
 		}
 	})
 }

@@ -136,7 +136,6 @@ func podLogDirUID(base string) string {
 // All dir sizings go through Deps.WalkBudgeted: the per-cycle
 // WalkOnce cache (memoize each path once per cycle) plus the
 // MaxBloatScanEntries entry budget live there now.
-
 func (c *DiskBloatCheck) scanBloat(e *wdeps.CycleEnv, pods []corev1.Pod) (hits []bloatHit,
 	podTotals map[string]int64, podByUID map[string]*corev1.Pod) {
 	hits, podTotals, podByUID, _ = c.scanBloatChecked(e, pods)
@@ -170,7 +169,10 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 				vst.Type == int64(unix.TMPFS_MAGIC) {
 				continue // medium=Memory emptyDir — can't fill the disk
 			}
-			size, _ := c.d.WalkBudgeted(e, vol)
+			size, trunc := c.d.WalkBudgeted(e, vol)
+			if trunc {
+				scanErr = true
+			}
 			podTotals[uid] += size
 			if size > threshold {
 				podHitRecorded[uid] = true
@@ -201,7 +203,10 @@ func (c *DiskBloatCheck) scanBloatChecked(e *wdeps.CycleEnv, pods []corev1.Pod) 
 	}
 	for _, snap := range snaps {
 		id := filepath.Base(snap)
-		size, _ := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+		size, trunc := c.d.WalkBudgeted(e, filepath.Join(snap, "fs"))
+		if trunc {
+			scanErr = true
+		}
 		if size <= 0 {
 			continue
 		}

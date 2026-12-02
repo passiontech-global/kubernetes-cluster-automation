@@ -47,9 +47,10 @@ const (
 )
 
 type frozenPodHit struct {
-	pod       *corev1.Pod
-	freezeDir string
-	target    string
+	pod        *corev1.Pod
+	freezeDir  string
+	target     string
+	selfFrozen bool
 }
 
 type pidsOffender struct {
@@ -180,7 +181,7 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 	consecNeeded int,
 	seen map[string]bool,
 ) (*frozenPodHit, bool) {
-	frozen, readErr := readCgroupFrozen(podDir)
+	frozen, selfFrozen, readErr := readCgroupFrozen(podDir)
 	if readErr {
 		seen[podDir] = true
 		return nil, true
@@ -188,7 +189,12 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 	if frozen {
 		seen[podDir] = true
 		if c.freezeStreaks.Hit(podDir) >= consecNeeded {
-			return &frozenPodHit{pod: pod, freezeDir: podDir, target: "pod"}, false
+			return &frozenPodHit{
+				pod:        pod,
+				freezeDir:  podDir,
+				target:     "pod",
+				selfFrozen: selfFrozen,
+			}, false
 		}
 		return nil, false
 	}
@@ -198,7 +204,7 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 	var confirmed *frozenPodHit
 	inconclusive := false
 	for _, sc := range scopes {
-		scFrozen, scErr := readCgroupFrozen(sc)
+		scFrozen, scSelfFrozen, scErr := readCgroupFrozen(sc)
 		if scErr {
 			seen[sc] = true
 			inconclusive = true
@@ -208,9 +214,10 @@ func (c *CgroupPidsFreezeCheck) evalPodFreeze(
 		if scFrozen {
 			if c.freezeStreaks.Hit(sc) >= consecNeeded && confirmed == nil {
 				confirmed = &frozenPodHit{
-					pod:       pod,
-					freezeDir: sc,
-					target:    resolveScopeContainerName(pod, sc),
+					pod:        pod,
+					freezeDir:  sc,
+					target:     resolveScopeContainerName(pod, sc),
+					selfFrozen: scSelfFrozen,
 				}
 			}
 		} else {
@@ -301,18 +308,27 @@ func (c *CgroupPidsFreezeCheck) applyFreezeVerdict(ctx context.Context, hits []f
 	if !c.d.Cfg.Runtime.CgroupThawEnabled {
 		return
 	}
+	var thawHits []frozenPodHit
+	for _, h := range hits {
+		if h.selfFrozen {
+			thawHits = append(thawHits, h)
+		}
+	}
+	if len(thawHits) == 0 {
+		return
+	}
 	// Check HoldLocalAction BEFORE spending per-pod cooldown budgets.
 	if c.d.HoldLocalAction(ctx) {
 		c.d.State.AppendLog("cleanup: cgroup-pids-freeze thaw held — cluster maintenance in progress")
 		return
 	}
-	for _, h := range hits {
+	for _, h := range thawHits {
 		key := cgroupThawCooldownPrefix + string(h.pod.UID)
 		if !c.d.State.RateTrySpend(key, cgroupThawCooldown) {
 			continue
 		}
 		freezeFile := filepath.Join(h.freezeDir, "cgroup.freeze")
-		if err := os.WriteFile(freezeFile, []byte("0"), 0o644); err != nil {
+		if err := writeCgroupFreezeZero(freezeFile); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: %s thaw %s/%s (%s) failed: %v",
 				wdeps.CheckCgroupPidsFreeze, h.pod.Namespace, h.pod.Name, freezeFile, err))
@@ -446,22 +462,33 @@ func allScopeDirsChecked(podDir string) ([]string, error) {
 	return out, nil
 }
 
-func readCgroupFrozen(dir string) (frozen, readErr bool) {
-	v, hasEv, err := readCgroupEventsKeyChecked(filepath.Join(dir, "cgroup.events"), "frozen")
-	if err {
-		return false, true
+func writeCgroupFreezeZero(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
 	}
-	if hasEv && v == 1 {
-		return true, false
+	_, werr := f.WriteString("0")
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
+}
+
+func readCgroupFrozen(dir string) (frozen, selfFrozen, readErr bool) {
+	v, hasEv, evErr := readCgroupEventsKeyChecked(filepath.Join(dir, "cgroup.events"), "frozen")
+	if evErr {
+		return false, false, true
 	}
 	data, ferr := os.ReadFile(filepath.Join(dir, "cgroup.freeze"))
 	if ferr != nil {
-		if os.IsNotExist(ferr) {
-			return false, false
+		if !os.IsNotExist(ferr) && !hasEv {
+			return false, false, true
 		}
-		return false, !hasEv
+		return hasEv && v == 1, false, false
 	}
-	return strings.TrimSpace(string(data)) == "1", false
+	selfFrozen = strings.TrimSpace(string(data)) == "1"
+	frozen = (hasEv && v == 1) || selfFrozen
+	return frozen, selfFrozen, false
 }
 
 func readCgroupEventsKeyChecked(path, key string) (val int64, found, readErr bool) {

@@ -133,7 +133,7 @@ func scanNVMeOFControllers(dir string) (count int, issues []string) {
 		count++
 		state := strings.ToLower(readTrimmedSysfs(filepath.Join(dir, name, "state")))
 		switch state {
-		case "connecting", "resetting", "deleting":
+		case "connecting", "resetting", "deleting", "deleting (no io)", "dead":
 			issues = append(issues, fmt.Sprintf("nvme:%s(%s)=%s", name, transport, state))
 		}
 	}
