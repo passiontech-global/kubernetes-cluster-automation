@@ -144,10 +144,12 @@ func (s *censusSlot[T]) getWithShutdown(ctx, shutdownCtx context.Context, ttl ti
 	}
 
 	s.mu.Lock()
-	if s.items != nil && nowFn().Sub(s.fetchedAt) < ttl {
-		items := s.items
-		s.mu.Unlock()
-		return items, nil
+	if s.items != nil {
+		if age := nowFn().Sub(s.fetchedAt); age >= 0 && age < ttl {
+			items := s.items
+			s.mu.Unlock()
+			return items, nil
+		}
 	}
 	startGen := s.gen
 	s.mu.Unlock()

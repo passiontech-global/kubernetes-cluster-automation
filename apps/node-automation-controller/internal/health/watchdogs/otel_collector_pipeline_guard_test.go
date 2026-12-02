@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -502,4 +503,45 @@ func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) 
 			t.Fatalf("expected opt-out in ns-a to continue and evict ns-b pod, got %v", evictedNS)
 		}
 	})
+}
+
+func TestOTelColTextHasAuthErrorBoundarySafe(t *testing.T) {
+	for _, falsePos := range []string{
+		"export batch took 401 ms",
+		"export took 401ms",
+		"listening on port 4030",
+		"span id=4012 dropped",
+		"dropped 403 spans due to queue",
+		"metrics 401 records exported",
+	} {
+		if otelColTextHasAuthError(falsePos) {
+			t.Fatalf("otelColTextHasAuthError(%q) = true, want false (non-auth numeric token)", falsePos)
+		}
+	}
+	for _, truePos := range []string{
+		"export failed: HTTP 401",
+		"server returned status code 403",
+		"error: 401 Unauthorized",
+		"otlp export status=403",
+		"rpc error: code = PermissionDenied",
+		"http status 401 from backend",
+	} {
+		if !otelColTextHasAuthError(truePos) {
+			t.Fatalf("otelColTextHasAuthError(%q) = false, want true", truePos)
+		}
+	}
+}
+
+func TestOTelColResolveSampleTargetDeterministicNSFallback(t *testing.T) {
+	podByNSName := map[string]*corev1.Pod{
+		"z-ns/pod-z": otelColMakePod("z-ns", "pod-z", "otel-z", "rs-z", corev1.ConditionTrue),
+		"a-ns/pod-a": otelColMakePod("a-ns", "pod-a", "otel-a", "rs-a", corev1.ConditionTrue),
+		"m-ns/pod-m": otelColMakePod("m-ns", "pod-m", "otel-m", "rs-m", corev1.ConditionTrue),
+	}
+	for range 20 {
+		ns, _, _ := otelColResolveSampleTarget(promq.Sample{}, podByNSName, nil, nil, nil)
+		if ns != "a-ns" {
+			t.Fatalf("fallback namespace = %q, want deterministic lexicographically first a-ns", ns)
+		}
+	}
 }

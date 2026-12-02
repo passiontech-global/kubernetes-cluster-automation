@@ -17,8 +17,12 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -411,5 +415,31 @@ func TestCoreDNSFwdSatPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_forward_saturation",
 		map[string]string{"namespace": "kube-system", "name": "coredns"}); !ok || v != 1 {
 		t.Fatalf("expected carried saturation gauge=1, got %v (ok=%v)", v, ok)
+	}
+}
+
+func TestCoreDNSFwdSat403RefundsBudgetAndSkipsIncError(t *testing.T) {
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	d := fwdSatDeps(t, 5.0, corednsDep(2))
+	d.CS.(*fake.Clientset).PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "deployments"}, "coredns", errors.New("forbidden"))
+	})
+	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	boostNow := base.Add(coreDNSFwdSatMinAge + time.Minute)
+
+	probetest.FreezeNow(d, base)
+	ch.Run(probetest.SweepCtx(ctx, d))
+	before := testutil.QueueErrorCount(t, d.Name)
+	probetest.FreezeNow(d, boostNow)
+	ch.Run(probetest.SweepCtx(ctx, d))
+
+	if delta := testutil.QueueErrorCount(t, d.Name) - before; delta != 0 {
+		t.Fatalf("403 Forbidden IncError delta = %v, want 0", delta)
+	}
+	if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, d.CS, d.Dyn, "probe-after-403", boostNow); !proceed {
+		t.Fatal("403 Forbidden on boost patch must refund fleet budget grant")
 	}
 }

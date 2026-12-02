@@ -1,6 +1,7 @@
 package rollout
 
 import (
+	json "encoding/json/v2"
 	"strings"
 	"testing"
 	"time"
@@ -364,5 +365,72 @@ func TestTopologySpreadPersistsKnownZoneWhenKarpenterDeletesDeadAZBefore10m(t *t
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("expected Deployment relaxed to ScheduleAnyway, got %s",
 			gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
+	}
+}
+
+// Even if NODE_AUTOMATION_TOPOLOGY_ZONE_RELAX_ENABLED is flipped to false after
+// a workload was already relaxed, restoreRelaxedWorkloads still restores
+// DoNotSchedule once all zones are persistently healthy.
+func TestTopologySpreadRestoresEvenWhenRelaxDisabled(t *testing.T) {
+	topologyZoneDeadlockGauge.Reset()
+	t.Cleanup(topologyZoneDeadlockGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_TOPOLOGY_ZONE_RELAX_ENABLED", "false")
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	nA := zoneWorkerNode("worker-a", "az-a", true, false)
+	nB := zoneWorkerNode("worker-b", "az-b", true, false)
+
+	_, rec, ok := relaxZoneConstraintsPatch([]corev1.TopologySpreadConstraint{{
+		MaxSkew:           1,
+		TopologyKey:       corev1.LabelTopologyZone,
+		WhenUnsatisfiable: corev1.DoNotSchedule,
+		MinDomains:        ptr.To(int32(2)),
+	}}, []string{"az-b"})
+	if !ok {
+		t.Fatal("failed to build relax record")
+	}
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "apps",
+			Name:        "api",
+			UID:         "dep-uid",
+			Annotations: map[string]string{kube.AnnoTopologyRelaxedBy: string(recBytes)},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{
+						MaxSkew:           1,
+						TopologyKey:       corev1.LabelTopologyZone,
+						WhenUnsatisfiable: corev1.ScheduleAnyway,
+					}},
+				},
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(nA, nB, dep)
+	p := testProber(cs)
+	p.Now = func() time.Time { return now }
+	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+
+	// Sweep 1 starts the 10m healthy restore timer; sweep 2 past 10m restores.
+	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	now = now.Add(11 * time.Minute)
+	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if !res.Pass {
+		t.Fatalf("expected Pass after restore, got %+v", res)
+	}
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
+		t.Fatalf("expected DoNotSchedule restored even with relaxEnabled=false, got %s",
+			gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
+	}
+	if _, ok := gotDep.Annotations[kube.AnnoTopologyRelaxedBy]; ok {
+		t.Fatal("expected AnnoTopologyRelaxedBy removed after restore")
 	}
 }

@@ -49,6 +49,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -348,6 +349,12 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	}
 	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
 	if err != nil {
+		if apierrors.IsForbidden(err) {
+			heal.RefundGrant(now)
+			log.V(1).Info("statefulset unstick pod delete forbidden (403) — deferred",
+				"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(err, "statefulset unstick pod delete failed",
 			"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)

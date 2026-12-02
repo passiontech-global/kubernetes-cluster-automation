@@ -23,6 +23,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -409,6 +410,37 @@ func TestEndpointGuardEndpointModeCache(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("detection errors must not be cached, calls = %d", calls)
+	}
+}
+
+func TestEndpointGuardEndpointModeTTLRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	minor := 32
+	calls := 0
+	g := &apiServerEndpointGuard{
+		now: shared.NewClock(func() time.Time { return now }),
+		serverMinorFn: func() (int, error) {
+			calls++
+			return minor, nil
+		},
+	}
+
+	use, err := g.endpointMode()
+	if err != nil || use {
+		t.Fatalf("initial v1.32 endpointMode = (%v, %v), want (false, nil)", use, err)
+	}
+	// Cluster upgrades in-place to 1.33 inside 15m TTL -> still cached false.
+	minor = 33
+	now = now.Add(10 * time.Minute)
+	use, err = g.endpointMode()
+	if err != nil || use || calls != 1 {
+		t.Fatalf("within 15m TTL: got (%v, %v, calls=%d), want (false, nil, 1)", use, err, calls)
+	}
+	// Past 15m TTL -> refreshes and detects EndpointSlice mode.
+	now = now.Add(6 * time.Minute)
+	use, err = g.endpointMode()
+	if err != nil || !use || calls != 2 {
+		t.Fatalf("after 15m TTL: got (%v, %v, calls=%d), want (true, nil, 2)", use, err, calls)
 	}
 }
 

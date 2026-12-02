@@ -479,3 +479,33 @@ func TestSSAWarGuardClearExpiredPausesBypassesTargetBreakerAndNodeDrain(t *testi
 		t.Fatal("clearExpiredPauses must not consume fleet pod-kill budget")
 	}
 }
+
+func TestSSAWarGuardResetsRecentManagersOnIdleCycle(t *testing.T) {
+	ssaWarGauge.Reset()
+	t.Cleanup(ssaWarGauge.Reset)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	dep := ssaWarMakeDeployment("apps", "web", "10", 1, nil, nil,
+		ssaWarMF("mgr-old", "", base.Add(-2*time.Minute), ""),
+	)
+	cs := fake.NewSimpleClientset(dep)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
+
+	// Sweep 1: baseline records mgr-old in prev.recentManagers.
+	probetest.FreezeNow(d, base)
+	_ = probetest.RunCheck(ctx, d, chk)
+
+	// Sweep 2: no non-status changes -> idle reset must clear prev.recentManagers.
+	t2 := base.Add(5 * time.Minute)
+	probetest.FreezeNow(d, t2)
+	_ = probetest.RunCheck(ctx, d, chk)
+
+	tr := chk.tracks[ssaWarObjKey("Deployment", "apps", "web")]
+	if tr == nil {
+		t.Fatal("expected track entry to remain")
+	}
+	if len(tr.recentManagers) != 0 {
+		t.Fatalf("expected recentManagers cleared on idle reset, got %v", tr.recentManagers)
+	}
+}

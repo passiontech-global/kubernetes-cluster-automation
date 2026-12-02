@@ -277,8 +277,9 @@ func isFailedBackupPhase(phase string) bool {
 //     is currently phase=Available.
 //  2. No Backup for this Schedule is currently InProgress / New /
 //     WaitingForPluginOperations.
-//  3. The Schedule has not already retried this exact Backup
-//     (AnnoLastVeleroBackupRetry != latestBackup.Name).
+//  3. The latest Backup is not itself already a retry
+//     (LabelVeleroRetryOf == "") and the Schedule has not already retried
+//     this exact Backup (AnnoLastVeleroBackupRetry != latestBackup.Name).
 //  4. Per-Schedule retry cooldown (>= RetryCooldown, default 2h) has elapsed.
 //  5. Maintenance mutex + heal budget pass via heal.AllowedV.
 func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
@@ -287,6 +288,12 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 
 	phase, _ := kube.NestedString(latestBackup.Object, "status", "phase")
 	if !isFailedBackupPhase(phase) {
+		return
+	}
+	if retryOf := latestBackup.GetLabels()[kube.LabelVeleroRetryOf]; retryOf != "" {
+		log.V(1).Info("skip velero backup retry: failed backup is already a retry",
+			"schedule", ns+"/"+schedule, "failedBackup", latestBackup.GetName(),
+			"retryOf", retryOf)
 		return
 	}
 	schedKey := ns + "/" + schedule

@@ -96,6 +96,9 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 ) {
 	pvcs, err := c.AllPVCs(ctx)
 	if err != nil {
+		if !apierrors.IsForbidden(err) {
+			summaryRep.InfraErr(fmt.Errorf("orphan sts pvc list: %w", err))
+		}
 		orphanRep.CarryLedgerTo(&c.orphanSTSEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}

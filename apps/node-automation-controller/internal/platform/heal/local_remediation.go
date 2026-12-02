@@ -90,7 +90,7 @@ func localRemediationHold(ctx context.Context, cs kubernetes.Interface,
 	}
 	// Signal 2 — the agent's stamped remediation window on the node.
 	if t, ok := kube.ParseAnnoTime(
-		node.Annotations[nodecond.AnnoLocalRemediationUntil]); ok &&
+		kube.EffectiveAnnos(ctx, node)[nodecond.AnnoLocalRemediationUntil]); ok &&
 		t.After(now) {
 		return true, nil
 	}

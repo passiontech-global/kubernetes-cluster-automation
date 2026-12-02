@@ -299,3 +299,29 @@ func TestVeleroSetupParsesRetryEnvKnobs(t *testing.T) {
 		t.Fatalf("registered %d runnables, want 1", len(mgr.Added))
 	}
 }
+
+// A failed Backup that itself carries passiontech.dev/retry-of must NEVER
+// trigger a cascading second retry even past cooldown.
+func TestVeleroAutoRetryNeverCascadesOnRetryBackup(t *testing.T) {
+	base := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	sched := veleroScheduleWithTemplate("velero", "daily", false, "", nil)
+	sched.SetAnnotations(map[string]string{
+		kube.AnnoLastVeleroBackupRetry: "daily-orig-failed",
+	})
+	retryFailed := veleroBackup("velero", "daily-retry-1795773600", "daily", "Failed", time.Hour, 0, 0, 1, 0)
+	lbls := retryFailed.GetLabels()
+	lbls[kube.LabelVeleroRetryOf] = "daily-orig-failed"
+	retryFailed.SetLabels(lbls)
+	bsl := veleroBSL("velero", "default", "Available")
+
+	a := newVeleroAuditor(newDynFake(sched, retryFailed, bsl), base.Add(4*time.Hour))
+	a.retryEnabled = true
+	a.retryCooldown = 2 * time.Hour
+
+	if err := a.run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := len(listBackups(t, a, "velero")); got != 1 {
+		t.Fatalf("failed retry backup must not cascade into another retry, backups = %d", got)
+	}
+}

@@ -230,3 +230,24 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 		t.Fatalf("expected active gauge carried on AllDaemonSets error, got %v", m)
 	}
 }
+
+func TestCriticalDSCompatLabelCandidatesSortedOrder(t *testing.T) {
+	for range 15 {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		heal.ConfigureBudget(1, time.Hour)
+		dsA := starvedDS("node-ops", "a-first", 1, map[string]string{"beta.kubernetes.io/os": "linux"})
+		dsZ := starvedDS("node-ops", "z-second", 1, map[string]string{"beta.kubernetes.io/arch": "amd64"})
+		cs := fake.NewSimpleClientset(dsZ, dsA, gaNode("node-a"))
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, now)
+		ch := &criticalDaemonSetStarvationCheck{Deps: d}
+
+		_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+		heal.ConfigureBudget(0, 0)
+
+		gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "node-a", metav1.GetOptions{})
+		if gotNode.Labels["beta.kubernetes.io/os"] != "linux" || gotNode.Labels["beta.kubernetes.io/arch"] != "" {
+			t.Fatalf("expected deterministic sorted candidate a-first healed under budget=1, got labels=%v", gotNode.Labels)
+		}
+	}
+}

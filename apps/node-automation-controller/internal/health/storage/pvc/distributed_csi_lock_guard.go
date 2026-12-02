@@ -501,6 +501,12 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 
 		deleted, derr := heal.DeletePod(ctx, c.CS, &c.Heals, healKey, pluginPod, now)
 		if derr != nil {
+			if apierrors.IsForbidden(derr) {
+				heal.RefundGrant(now)
+				log.V(1).Info("csi-rbdplugin pod delete forbidden (403) — deferred",
+					"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
+				continue
+			}
 			c.IncError(ctx)
 			log.Error(derr, "csi-rbdplugin pod delete failed",
 				"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)

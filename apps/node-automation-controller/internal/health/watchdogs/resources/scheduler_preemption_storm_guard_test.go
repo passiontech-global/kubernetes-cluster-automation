@@ -61,10 +61,11 @@ func schedPreemptEvent(ns, evName, victimName, preemptorRef string, ts time.Time
 			Namespace: ns,
 			Name:      evName,
 		},
-		Reason:        "Preempted",
-		Message:       "Preempted by pod " + preemptorRef + " on node worker-1",
-		LastTimestamp: metav1.NewTime(ts),
-		Count:         count,
+		Reason:         "Preempted",
+		Message:        "Preempted by pod " + preemptorRef + " on node worker-1",
+		FirstTimestamp: metav1.NewTime(ts),
+		LastTimestamp:  metav1.NewTime(ts),
+		Count:          count,
 		InvolvedObject: corev1.ObjectReference{
 			Kind:      "Pod",
 			Namespace: ns,
@@ -290,6 +291,89 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		got, _ = cs.BatchV1().Jobs("batch").Get(ctx, "optout-job", metav1.GetOptions{})
 		if got.Spec.Suspend != nil && *got.Spec.Suspend {
 			t.Fatal("self-heal=disabled annotation must suppress Job pause")
+		}
+	})
+}
+
+func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *testing.T) {
+	base := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+
+	t.Run("old FirstTimestamp clamps ev.Count to 1", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		vPod := schedPreemptOwnedPod("apps", "victim-0", "StatefulSet", "victim-sts", "sts-1", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("apps", "burst-job-0", "Job", "burst-job", "job-1", corev1.PodPending, nil)
+		// Event started 24h ago with cumulative Count=10 and repeated once 1m ago -> only 1 inside window.
+		ev := schedPreemptEvent("apps", "ev-cumulative", "victim-0", "apps/burst-job-0", base.Add(-1*time.Minute), 10)
+		ev.FirstTimestamp = metav1.NewTime(base.Add(-24 * time.Hour))
+
+		cs := fake.NewSimpleClientset(vPod, pPod, ev)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		if !res.Pass {
+			t.Fatalf("cumulative event from 24h ago should only count 1 in window (<3), got %+v", res)
+		}
+	})
+
+	t.Run("Series events gate Series.Count on EventTime window", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		vPod := schedPreemptOwnedPod("apps", "victim-0", "StatefulSet", "victim-sts", "sts-1", corev1.PodRunning, nil)
+		pPodOld := schedPreemptOwnedPod("apps", "old-job-0", "Job", "old-job", "job-old", corev1.PodPending, nil)
+		pPodNew := schedPreemptOwnedPod("apps", "new-job-0", "Job", "new-job", "job-new", corev1.PodPending, nil)
+
+		evOldSeries := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-series-old"},
+			Reason:         "Preempted",
+			Message:        "Preempted by pod apps/old-job-0 on node worker-1",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "victim-0"},
+			EventTime:      metav1.NewMicroTime(base.Add(-24 * time.Hour)),
+			Series:         &corev1.EventSeries{Count: 10, LastObservedTime: metav1.NewMicroTime(base.Add(-time.Minute))},
+		}
+		evNewSeries := &corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-series-new"},
+			Reason:         "Preempted",
+			Message:        "Preempted by pod apps/new-job-0 on node worker-1",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "victim-0"},
+			EventTime:      metav1.NewMicroTime(base.Add(-5 * time.Minute)),
+			Series:         &corev1.EventSeries{Count: 3, LastObservedTime: metav1.NewMicroTime(base.Add(-time.Minute))},
+		}
+
+		cs := fake.NewSimpleClientset(vPod, pPodOld, pPodNew, evOldSeries, evNewSeries)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		if res.Pass {
+			t.Fatal("expected Fail for recent Series burst")
+		}
+		if _, ok := schedPreemptGaugeVal(t, "apps", "old-job", schedPreemptReasonPingPong); ok {
+			t.Fatal("old EventTime Series must only count 1 and not trigger ping_pong")
+		}
+		if v, ok := schedPreemptGaugeVal(t, "apps", "new-job", schedPreemptReasonPingPong); !ok || v != 1 {
+			t.Fatalf("recent EventTime Series must trigger ping_pong, got (%v, %v)", v, ok)
+		}
+	})
+
+	t.Run("ReplicaSet owner normalizes to Deployment name in metric label", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		vPod := schedPreemptOwnedPod("apps", "victim-0", "StatefulSet", "victim-sts", "sts-1", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("apps", "api-gw-7f9b8c-xyz", "ReplicaSet", "api-gw-7f9b8c", "rs-1", corev1.PodPending, nil)
+		ev := schedPreemptEvent("apps", "ev-rs", "victim-0", "apps/api-gw-7f9b8c-xyz", base.Add(-2*time.Minute), 3)
+
+		cs := fake.NewSimpleClientset(vPod, pPod, ev)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		if res.Pass {
+			t.Fatal("expected Fail on ReplicaSet-owned preemptor storm")
+		}
+		if v, ok := schedPreemptGaugeVal(t, "apps", "api-gw", schedPreemptReasonPingPong); !ok || v != 1 {
+			t.Fatalf("expected normalized Deployment label workload=api-gw, got (%v, %v)", v, ok)
+		}
+		if _, ok := schedPreemptGaugeVal(t, "apps", "api-gw-7f9b8c", schedPreemptReasonPingPong); ok {
+			t.Fatal("raw ReplicaSet name with pod-template-hash must not appear in metric label")
 		}
 	})
 }

@@ -34,6 +34,8 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -277,7 +279,8 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCriticalDSStarvation)
 	overlay := map[string]map[string]string{}
-	for key, depKeys := range candidates {
+	for _, key := range slices.Sorted(maps.Keys(candidates)) {
+		depKeys := candidates[key]
 		// Pre-compute WHICH nodes actually miss a needed label —
 		// spending the HealAllowed grant before this check burned
 		// a budget token on DaemonSets whose deprecated keys every

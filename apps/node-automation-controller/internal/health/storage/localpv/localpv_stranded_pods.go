@@ -385,9 +385,6 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 			continue // mirrors the FieldSelector for fake clients
 		}
 		age := now.Sub(pod.CreationTimestamp.Time)
-		if age < localPVStrandedMinAge {
-			continue
-		}
 		for _, vol := range pod.Spec.Volumes {
 			claim := vol.PersistentVolumeClaim
 			if claim == nil {
@@ -398,7 +395,8 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 				continue
 			}
 			// Branch A — bound local PV on an unavailable node.
-			if pvc.Status.Phase == corev1.ClaimBound &&
+			if age >= localPVStrandedMinAge &&
+				pvc.Status.Phase == corev1.ClaimBound &&
 				pvc.Spec.VolumeName != "" {
 				if pv := snap.pvsByName[pvc.Spec.VolumeName]; pv != nil {
 					for _, node := range localPVNodeNames(pv) {
@@ -445,12 +443,16 @@ func scanStrandedPods(snap *localPVSnapshot, now time.Time,
 			// is the provisioner's own scheduling decision, so a
 			// claim past the window WITHOUT it was never selected —
 			// a fresh or queued claim, not wedge evidence.
+			pvcCreated := pvc.CreationTimestamp.Time
+			if pvcCreated.IsZero() {
+				pvcCreated = pod.CreationTimestamp.Time
+			}
 			if pvc.Status.Phase == corev1.ClaimPending &&
 				snap.hasSchedulableWorker &&
 				pvc.Spec.StorageClassName != nil &&
 				*pvc.Spec.StorageClassName == openebsHostpathSC &&
 				pvc.Annotations[kube.AnnoVolumeSelectedNode] != "" &&
-				age >= pvcStalledMinAge {
+				now.Sub(pvcCreated) >= pvcStalledMinAge {
 				key := pod.Namespace + "/" + pvc.Name + "/" + openebsHostpathSC
 				stalledRep.Flag(pvcProvisioningStalledGauge, key,
 					[]string{pod.Namespace, pvc.Name, openebsHostpathSC})

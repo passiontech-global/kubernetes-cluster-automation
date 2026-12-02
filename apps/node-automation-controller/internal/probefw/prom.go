@@ -119,11 +119,15 @@ func (d *Deps) PromBackend(ctx context.Context) promq.BackendKind {
 		}
 		c := d.Prom
 		c.HTTP = d.HTTPClient
-		lctx, cancel := context.WithTimeout(ctx, snapshotListTimeout)
+		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		kind, err := promq.DetectBackend(lctx, &c, endpoint)
 		if err != nil {
-			if ctx.Err() == nil {
+			base := s.ctx
+			if base == nil {
+				base = ctx
+			}
+			if base.Err() == nil {
 				s.promNoteResult(err)
 			}
 			return promq.BackendUnknown, err
@@ -177,23 +181,19 @@ func (d *Deps) PromQuery(ctx context.Context, query string) ([]promq.Sample, err
 		if s.promCircuitOpen() {
 			return nil, errPromCircuitOpen
 		}
-		// The query runs under the CALLING check's ctx bounded by
-		// snapshotListTimeout — the PerCheck deadline is honored
-		// (a check whose budget is nearly spent fails fast rather
-		// than blocking the pool), and because failures are never
-		// memoized an expiring check ctx cannot poison a later
-		// identical query the way the old shared-ctx design could.
-		lctx, cancel := context.WithTimeout(ctx, snapshotListTimeout)
+		// Run the shared flight on the sweep ctx (bounded by
+		// snapshotListTimeout), never the first caller's PerCheck ctx:
+		// a nearly-expired caller unblocks on its own ctx.Done() inside
+		// getLive without aborting the HTTP query for concurrent waiters.
+		lctx, cancel := s.listCtx(ctx)
 		defer cancel()
 		samples, queryErr := c.InstantQuery(lctx, endpoint, query)
-		// Only feed the circuit when the CALLER's ctx is still
-		// alive: a check whose own cctx deadline expired makes
-		// lctx fail with a local timeout that promq wraps as
-		// TransportError — counting those would let ONE slow
-		// check's budget trip promOpen and blind the other ~54
-		// checks for the rest of the sweep. With ctx alive, a
-		// transport error is genuine endpoint evidence.
-		if ctx.Err() == nil {
+		// Only feed the circuit when the flight's base ctx is still alive.
+		base := s.ctx
+		if base == nil {
+			base = ctx
+		}
+		if base.Err() == nil {
 			s.promNoteResult(queryErr)
 		}
 		return samples, queryErr

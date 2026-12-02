@@ -7,9 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
@@ -150,5 +153,31 @@ func TestKMSSecretMigratorRespectsDryRunAndMaintenance(t *testing.T) {
 	chkErr := probetest.MustCheck[*kmsSecretMigratorCheck](t, pErr)
 	if r := probetest.RunCheck(ctx, pErr.Deps, chkErr); r.Infra == nil || !strings.Contains(r.Infra.Error(), "etcd down") {
 		t.Fatalf("expected Infra error on secret list failure, got %+v", r)
+	}
+}
+
+func TestKMSSecretMigratorConflictRefundsBudgetAndSkipsIncError(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v3")
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "sec-conflict"},
+	})
+	cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, "sec-conflict", errors.New("conflict"))
+	})
+	p := testProber(cs)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*kmsSecretMigratorCheck](t, p)
+
+	beforeErrs := probetest.CounterSnapshot(t, p.Name)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, now); !proceed {
+		t.Fatal("409 Conflict on secret patch must refund fleet budget grant")
 	}
 }

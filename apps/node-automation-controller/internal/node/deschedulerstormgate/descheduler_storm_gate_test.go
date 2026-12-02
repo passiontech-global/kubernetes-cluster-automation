@@ -16,6 +16,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -390,5 +391,24 @@ func TestStormGateAnnotateErrorOnSteadyReplicas(t *testing.T) {
 	r := &deschedulerStormGate{cs: cs, dyn: stormGateDynFake()}
 	if _, err := r.Reconcile(ctx, reconcile.Request{}); err == nil {
 		t.Fatal("expected error when the elif annotation patch fails")
+	}
+}
+
+func TestStormSignalChangesOrderInsensitiveTaints(t *testing.T) {
+	oldN := testutil.Node("n1", corev1.ConditionTrue, nil,
+		corev1.Taint{Key: "a", Effect: corev1.TaintEffectNoSchedule},
+		corev1.Taint{Key: "b", Effect: corev1.TaintEffectNoExecute})
+	reorderedN := testutil.Node("n1", corev1.ConditionTrue, nil,
+		corev1.Taint{Key: "b", Effect: corev1.TaintEffectNoExecute},
+		corev1.Taint{Key: "a", Effect: corev1.TaintEffectNoSchedule})
+	if stormSignalChanges.Update(event.UpdateEvent{ObjectOld: oldN, ObjectNew: reorderedN}) {
+		t.Fatal("taint slice reordering must not trigger stormSignalChanges")
+	}
+	addedN := testutil.Node("n1", corev1.ConditionTrue, nil,
+		corev1.Taint{Key: "b", Effect: corev1.TaintEffectNoExecute},
+		corev1.Taint{Key: "a", Effect: corev1.TaintEffectNoSchedule},
+		corev1.Taint{Key: "c", Effect: corev1.TaintEffectNoSchedule})
+	if !stormSignalChanges.Update(event.UpdateEvent{ObjectOld: oldN, ObjectNew: addedN}) {
+		t.Fatal("adding a new taint key must trigger stormSignalChanges")
 	}
 }

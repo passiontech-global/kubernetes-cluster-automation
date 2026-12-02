@@ -313,6 +313,11 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 	if opts.RecordAnnoPatch && opts.Obj != nil {
 		kube.RecordAnnoPatch(ctx, opts.Obj, opts.Payload)
 	}
+	// Always stamp the in-RAM cooldown ledger once the workload patch itself
+	// succeeded, even if the persisted annotation stamp fails below.
+	if opts.Heals != nil && opts.HealKey != "" {
+		opts.Heals.Stamp(opts.HealKey, now)
+	}
 	if opts.StampAnno != "" {
 		if serr := heal.StampPersisted(ctx, opts.Obj,
 			func(ctx context.Context, data []byte) error {
@@ -328,8 +333,6 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 			log.Error(serr, "workload cooldown stamp failed",
 				"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
 		}
-	} else if opts.Heals != nil && opts.HealKey != "" {
-		opts.Heals.Stamp(opts.HealKey, now)
 	}
 	return true, true, nil
 }

@@ -538,3 +538,37 @@ func TestKubeProxySyncGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		t.Fatal("expected carried kube_proxy_sync_degraded gauge on circuit-open")
 	}
 }
+
+func TestKubeProxySyncGuardDeletePodHealOnNodeIgnoresOtherNodeCordon(t *testing.T) {
+	kubeProxySyncDegradedGauge.Reset()
+	kubeProxyNFTCommentRiskGauge.Reset()
+	t.Cleanup(func() {
+		kubeProxySyncDegradedGauge.Reset()
+		kubeProxyNFTCommentRiskGauge.Reset()
+	})
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	w1 := probetest.ReadyWorkerNode("worker-1", "", 0, false)
+	cordonedOther := probetest.ReadyWorkerNode("worker-2", "", 0, true) // cordoned elsewhere
+	kp1 := kubeProxyTestPod("kube-proxy-w1", "worker-1", "10.244.1.2", true)
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "last_timestamp_seconds") {
+			return []probetest.PromTestSample{{Labels: map[string]string{"node": "worker-1"}, Value: 400}}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset(w1, cordonedOther, kp1)
+	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+
+	probetest.FreezeNow(p.Deps, now)
+	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("cordon on worker-2 must NOT block DeletePodHealOnNode on worker-1, got err=%v", err)
+	}
+}

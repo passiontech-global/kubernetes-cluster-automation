@@ -165,6 +165,42 @@ func TestPatchWorkloadAndStamp(t *testing.T) {
 	}
 }
 
+func TestPatchWorkloadAndStampInRAMCooldownOnStampFailure(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web"}}
+	cs := fake.NewSimpleClientset(dep)
+	cs.PrependReactor("patch", "deployments", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.(ktesting.PatchAction).GetPatchType() == types.MergePatchType {
+			return true, nil, errors.New("stamp patch failed")
+		}
+		return false, nil, nil
+	})
+	d := NewDeps("test", cs, nil, nil, Config{})
+	ctx := WithSweepSnapshot(t.Context(), d)
+
+	var heals state.CooldownSet
+	patched, attempted, err := d.PatchWorkloadAndStamp(ctx, logr.Discard(), WorkloadPatchOpts{
+		Kind:        "Deployment",
+		Namespace:   "apps",
+		Name:        "web",
+		Obj:         dep,
+		Action:      "restart-template",
+		PatchType:   types.StrategicMergePatchType,
+		Payload:     kube.RestartTemplatePatch(now),
+		Now:         now,
+		WorkloadKey: "apps/Deployment/web",
+		Heals:       &heals,
+		HealKey:     "Deployment/apps/web",
+		StampAnno:   kube.AnnoLastSubPathReload,
+	})
+	if err != nil || !patched || !attempted {
+		t.Fatalf("PatchWorkloadAndStamp = (%v,%v,%v), want (true,true,nil)", patched, attempted, err)
+	}
+	if !heals.CooledDown("Deployment/apps/web", time.Hour, now) {
+		t.Fatal("in-RAM cooldown must be stamped even when StampPersisted fails")
+	}
+}
+
 func TestHeavyCadenceStagger(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 

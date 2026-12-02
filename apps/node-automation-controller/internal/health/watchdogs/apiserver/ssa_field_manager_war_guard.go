@@ -294,6 +294,7 @@ func (c *ssaWarCheck) evaluateWorkload(now time.Time, w ssaWarWorkload) (ssaWarF
 	if !nonStatusChanged {
 		prev.switches = 0
 		prev.flaggedLastSweep = false
+		prev.recentManagers = nil
 		prev.rv = curRV
 		prev.gen = curGen
 		prev.latestManager = latestMgr

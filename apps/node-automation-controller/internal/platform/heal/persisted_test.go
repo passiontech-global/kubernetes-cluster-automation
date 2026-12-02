@@ -112,3 +112,25 @@ func TestStampPersistedNilLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPersistedCooledDownClockSkewAndRollback(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	makeObj := func(stamp time.Time) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				"passiontech.dev/last-heal": stamp.UTC().Format(time.RFC3339),
+			},
+		}}
+	}
+
+	// Small skew within persistedFutureSkew (1m): stays cooled.
+	if !PersistedCooledDown(ctx, nil, makeObj(now.Add(30*time.Second)),
+		"passiontech.dev/last-heal", "k", time.Hour, now) {
+		t.Fatal("expected small clock skew (+30s) to stay cooled down")
+	}
+	// Large backward clock rollback / future-dated stamp (>1m ahead): must NOT pin cooldown forever.
+	if PersistedCooledDown(ctx, nil, makeObj(now.Add(10*time.Minute)),
+		"passiontech.dev/last-heal", "k", time.Hour, now) {
+		t.Fatal("expected large future/rollback annotation (+10m) not to block cooldown")
+	}
+}

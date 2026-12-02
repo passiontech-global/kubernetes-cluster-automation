@@ -212,9 +212,61 @@ func otelColTextHasAuthError(text string) bool {
 		"status code 401", "status code 403",
 		"http 401", "http 403",
 		"code = unauthenticated", "code = permissiondenied",
-		"unauthorized", "401 ", " 401", "403 ", " 403", "forbidden",
+		"unauthorized", "forbidden",
 	} {
 		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return otelColHasHTTPStatus(lower, "401") || otelColHasHTTPStatus(lower, "403")
+}
+
+func otelColHasHTTPStatus(low, code string) bool {
+	for idx := 0; idx < len(low); {
+		pos := strings.Index(low[idx:], code)
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		end := abs + len(code)
+		prevOK := abs == 0 || !otelColIsCodeBoundaryChar(low[abs-1])
+		nextOK := end == len(low) || !otelColIsCodeBoundaryChar(low[end])
+		if prevOK && nextOK && otelColHasHTTPContext(low, abs, end) {
+			return true
+		}
+		idx = end
+	}
+	return false
+}
+
+func otelColIsCodeBoundaryChar(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.'
+}
+
+func otelColHasHTTPContext(low string, start, end int) bool {
+	after := strings.TrimLeft(low[end:], " :=")
+	for _, noun := range []string{"span", "metric", "log", "record", "item", "batch", "byte", "port", "ms", "sec", "us", "ns"} {
+		if strings.HasPrefix(after, noun) {
+			return false
+		}
+	}
+	prefixStart := max(0, start-32)
+	prefix := low[prefixStart:start]
+	for _, cue := range []string{
+		"http", "status", "code", "returned", "response", "replied", "responded",
+		"export", "otlp", "err:", "err=", "error:", "error=",
+	} {
+		if strings.Contains(prefix, cue) {
+			return true
+		}
+	}
+	suffixEnd := min(len(low), end+32)
+	suffix := low[end:suffixEnd]
+	for _, cue := range []string{
+		"unauthorized", "forbidden", "unauthenticated", "permission",
+		"access denied", "auth",
+	} {
+		if strings.Contains(suffix, cue) {
 			return true
 		}
 	}

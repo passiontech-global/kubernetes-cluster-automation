@@ -206,11 +206,13 @@ type apiServerEndpointGuard struct {
 	// endpoint-API gate — test seam (fake Discovery cannot make
 	// ServerVersion fail). nil → serverMinor(g.cs).
 	serverMinorFn func() (int, error)
-	// sliceMode caches the detected endpoint API choice: nil =
-	// undetected, true = EndpointSlice SSOT (>=v1.33), false = corev1
-	// Endpoints. Cached after the first successful detection only, so
-	// a discovery flap retries next cycle.
-	sliceMode *bool
+	// sliceMode caches the detected endpoint API choice for endpointModeRefreshTTL
+	// (15m): nil = undetected, true = EndpointSlice SSOT (>=v1.33), false = corev1
+	// Endpoints. Refreshes periodically so in-place 1.32 -> 1.33+ upgrades take
+	// effect without restarting the controller; discovery errors retry next cycle.
+	sliceMode   *bool
+	sliceModeAt time.Time
+	now         shared.Clock
 	// memQuarantine mirrors the persisted quarantine set in memory:
 	// if the endpoints reconciler ever rebuilds the object wholesale
 	// and drops our annotation mid-incident, the guard keeps tracking

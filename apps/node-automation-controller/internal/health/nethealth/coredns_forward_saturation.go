@@ -34,6 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -294,8 +295,10 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		return err
 	})
 	if perr != nil {
-		p.IncError(ctx)
-		log.Error(perr, "coredns boost patch failed")
+		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
+			p.IncError(ctx)
+			log.Error(perr, "coredns boost patch failed")
+		}
 		return
 	}
 	if !executed {

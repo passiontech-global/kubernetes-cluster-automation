@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -556,4 +557,61 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 			t.Fatalf("expected 0 Ceph PromQL queries when no Ceph present, got %d", promHits.Load())
 		}
 	})
+}
+
+func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	newNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w-new"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg-0", UID: "pg-uid"},
+		Spec:       corev1.PodSpec{NodeName: "w-new"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "postgres",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	pluginPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "rook-ceph", Name: "csi-rbdplugin-xyz", UID: "plug-uid"},
+		Spec:       corev1.PodSpec{NodeName: "w-new"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "db", Name: "ev-rbd"},
+		Type:           corev1.EventTypeWarning,
+		Reason:         "FailedMount",
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "db", Name: "pg-0"},
+		Message:        "rbd: image csi-vol-1 is locked by other client w-old",
+		LastTimestamp:  metav1.NewTime(base.Add(-time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(newNode, pod, pluginPod, ev)
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pluginPod.Name, errors.New("forbidden"))
+	})
+
+	p := testProber(cs)
+	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	t2 := base.Add(16 * time.Minute)
+	probetest.FreezeNow(p.Deps, t2)
+	beforeErrs := probetest.CounterSnapshot(t, p.Name)
+	_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
+	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, t2); !proceed {
+		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
+	}
 }

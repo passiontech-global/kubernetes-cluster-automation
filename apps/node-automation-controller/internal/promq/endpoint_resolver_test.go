@@ -131,8 +131,8 @@ func TestEndpointResolverCancelledCtxDoesNotPoisonNegativeCache(t *testing.T) {
 	if !ok || ep != DefaultPrometheusTarget().QueryURL {
 		t.Fatalf("Resolve after cancelled ctx = (%q, %v), want Prometheus", ep, ok)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("expected 2 DetectFn calls (cancelled ctx not cached), got %d", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 DetectFn call (cancelled ctx skipped DetectFn and was not cached), got %d", calls.Load())
 	}
 }
 
@@ -236,5 +236,38 @@ func TestEndpointResolverSingleflightColdStartAndExpiredNegCache(t *testing.T) {
 		if !oks[i] || eps[i] != wantEP {
 			t.Fatalf("caller %d = (%q, %v), want (%q, true)", i, eps[i], oks[i], wantEP)
 		}
+	}
+}
+
+func TestEndpointResolverNegativeCacheClockRollback(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var healthy atomic.Bool
+	var calls atomic.Int32
+	r := &EndpointResolver{
+		AutoDetect:  true,
+		Mode:        ObsBackendAuto,
+		NegativeTTL: 2 * time.Minute,
+		Now:         func() time.Time { return now },
+		DetectFn: func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool) {
+			calls.Add(1)
+			if healthy.Load() {
+				return DefaultPrometheusTarget(), true
+			}
+			return DefaultPrometheusTarget(), false
+		},
+	}
+
+	if ep, ok := r.Resolve(context.Background(), nil); ok || ep != "" {
+		t.Fatalf("initial Resolve = (%q, %v), want ('', false)", ep, ok)
+	}
+	// Clock rolls backward by 1 hour: negUntil must not stay pinned for 1h+2m.
+	healthy.Store(true)
+	now = now.Add(-time.Hour)
+	ep, ok := r.Resolve(context.Background(), nil)
+	if !ok || ep != DefaultPrometheusTarget().QueryURL {
+		t.Fatalf("Resolve after clock rollback = (%q, %v), want re-probe success", ep, ok)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 DetectFn calls across rollback, got %d", calls.Load())
 	}
 }

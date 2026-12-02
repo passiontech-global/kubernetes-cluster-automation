@@ -8,6 +8,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,11 +107,19 @@ func (r *kubeletReaper) probe(ctx context.Context, node string) bool {
 }
 
 // truncateLog caps a string spliced into a log value — a proxy
-// response can be an arbitrarily large error page.
+// response can be an arbitrarily large error page. Truncates on a UTF-8
+// rune boundary so multi-byte characters are never split.
 func truncateLog(s string, max int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > max {
-		return s[:max] + "…"
+	if max <= 0 {
+		return ""
 	}
-	return s
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

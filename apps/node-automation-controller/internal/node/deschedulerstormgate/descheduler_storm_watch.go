@@ -7,7 +7,6 @@ package deschedulerstormgate
 
 import (
 	"maps"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -33,8 +32,17 @@ var stormSignalChanges = shared.NodeUpdatePredicate(true, func(oldN, newN *corev
 	return oldN.Spec.Unschedulable != newN.Spec.Unschedulable ||
 		oldN.Annotations[kube.AnnoPreCordonedBy] != newN.Annotations[kube.AnnoPreCordonedBy] ||
 		!maps.Equal(condStatusMap(oldN), condStatusMap(newN)) ||
-		!slices.Equal(taintKeys(oldN), taintKeys(newN))
+		!maps.Equal(taintKeySet(oldN), taintKeySet(newN))
 })
+
+// taintKeySet compares taint key membership independent of slice order.
+func taintKeySet(n *corev1.Node) map[string]bool {
+	m := make(map[string]bool, len(n.Spec.Taints))
+	for _, t := range n.Spec.Taints {
+		m[t.Key] = true
+	}
+	return m
+}
 
 // condStatusMap is the jqFilter projection: condition type -> status,
 // dropping churny fields (lastHeartbeatTime, reason, message).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -76,4 +77,21 @@ func TestKonnectivityDegraded(t *testing.T) {
 			t.Fatal("expected list error, got nil")
 		}
 	})
+}
+
+func TestTruncateLogUTF8Safe(t *testing.T) {
+	// "abc" (3 bytes) + "é" (2 bytes) + "z" (1 byte) = 6 bytes.
+	got := truncateLog("  abcéz  ", 4)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateLog produced invalid UTF-8: %q", got)
+	}
+	if got != "abc…" {
+		t.Fatalf("truncateLog(\"abcéz\", 4) = %q, want \"abc…\"", got)
+	}
+	if got := truncateLog("éabc", 1); !utf8.ValidString(got) || got != "…" {
+		t.Fatalf("truncateLog(\"éabc\", 1) = %q, want \"…\"", got)
+	}
+	if got := truncateLog("ok", 10); got != "ok" {
+		t.Fatalf("truncateLog(\"ok\", 10) = %q, want \"ok\"", got)
+	}
 }

@@ -35,15 +35,23 @@ import (
 // mirroring AllowedV's nil-ledger contract. Callers log the
 // specific defer reason in their own wording — this helper only
 // answers the verdict.
+const persistedFutureSkew = time.Minute
+
 func PersistedCooledDown(ctx context.Context,
 	ledger *state.CooldownSet, obj metav1.Object,
 	annoKey, ledgerKey string, cooldown time.Duration,
 	now time.Time) bool {
+	if cooldown <= 0 {
+		return false
+	}
 	if ledger != nil && ledger.CooledDown(ledgerKey, cooldown, now) {
 		return true
 	}
-	if t, ok := kube.AnnoTimeCtx(ctx, obj, annoKey); ok && now.Sub(t) < cooldown {
-		return true
+	if t, ok := kube.AnnoTimeCtx(ctx, obj, annoKey); ok {
+		delta := now.Sub(t)
+		if delta >= -persistedFutureSkew && delta < cooldown {
+			return true
+		}
 	}
 	return false
 }

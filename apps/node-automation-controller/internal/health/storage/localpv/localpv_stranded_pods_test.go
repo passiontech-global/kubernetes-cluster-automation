@@ -511,3 +511,34 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 		t.Fatalf("bounce did not resume after the persisted stamp expired, err=%v", err)
 	}
 }
+
+func TestPVCStalledUsesPVCCreationTimestamp(t *testing.T) {
+	t.Cleanup(func() {
+		pvcProvisioningStalledGauge.DeleteLabelValues("apps", "old-pvc", "openebs-hostpath")
+		pvcProvisioningStalledGauge.DeleteLabelValues("apps", "new-pvc", "openebs-hostpath")
+	})
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	worker := testutil.Node("w1", corev1.ConditionTrue, nil)
+
+	// Case 1: young Pod (1m) + old Pending PVC (20m) -> MUST flag stalled provisioning.
+	oldPVC := stalledHostpathPVC("apps", "old-pvc")
+	oldPVC.CreationTimestamp = metav1.NewTime(base.Add(-20 * time.Minute))
+	cs1 := fake.NewSimpleClientset(worker,
+		pendingPodForPVC("apps", "web-new", "old-pvc", 1*time.Minute, base), oldPVC)
+	p1 := testProberDyn(cs1, probetest.OpDyn())
+	p1.Now = func() time.Time { return base }
+	if res := probetest.MustCheck[*localPVStrandedCheck](t, p1).Run(probetest.SweepCtx(ctx, p1.Deps)); res.Pass {
+		t.Fatal("expected stalled provisioning FAIL for 20m-old PVC even with 1m-old Pod")
+	}
+
+	// Case 2: old Pod (20m) + fresh Pending PVC (2m) -> must NOT flag stalled provisioning.
+	freshPVC := stalledHostpathPVC("apps", "new-pvc")
+	freshPVC.CreationTimestamp = metav1.NewTime(base.Add(-2 * time.Minute))
+	cs2 := fake.NewSimpleClientset(worker,
+		pendingPodForPVC("apps", "web-old", "new-pvc", 20*time.Minute, base), freshPVC)
+	p2 := testProberDyn(cs2, probetest.OpDyn())
+	p2.Now = func() time.Time { return base }
+	if res := probetest.MustCheck[*localPVStrandedCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); !res.Pass {
+		t.Fatalf("fresh 2m PVC must not trigger stalled provisioning even with 20m Pod, got %+v", res)
+	}
+}

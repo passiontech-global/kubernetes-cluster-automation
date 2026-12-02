@@ -36,6 +36,9 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 ) {
 	pvcs, err := c.AllPVCs(ctx)
 	if err != nil {
+		if !apierrors.IsForbidden(err) {
+			summaryRep.InfraErr(fmt.Errorf("rwo deadlock pvc list: %w", err))
+		}
 		rwoRep.CarryLedgerTo(&c.rwoEmitted, "pvc list skipped", summaryRep, nil)
 		return
 	}

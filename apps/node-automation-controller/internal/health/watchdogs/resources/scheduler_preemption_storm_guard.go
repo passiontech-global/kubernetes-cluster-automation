@@ -35,15 +35,12 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -134,9 +131,7 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		podByKey[p.Namespace+"/"+p.Name] = p
 		if p.GenerateName != "" {
 			if ref := metav1.GetControllerOf(p); ref != nil {
-				ownerByGenPrefix[p.Namespace+"/"+p.GenerateName] = schedPreemptOwner{
-					ns: p.Namespace, kind: ref.Kind, name: ref.Name,
-				}
+				ownerByGenPrefix[p.Namespace+"/"+p.GenerateName] = schedPreemptOwnerFromRef(p.Namespace, ref)
 			}
 		}
 	}
@@ -162,7 +157,7 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		if ts.IsZero() || now.Sub(ts) > schedPreemptWindow {
 			continue
 		}
-		count := max(int(ev.Count), 1)
+		count := schedPreemptEventCount(ev, now)
 
 		vNS := ev.InvolvedObject.Namespace
 		vName := ev.InvolvedObject.Name
@@ -190,7 +185,18 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 	findingsMap := map[string]schedPreemptFinding{}
 	batchPauseTargets := map[string]schedPreemptOwner{}
 
-	for pk, cnt := range pairCounts {
+	pairKeys := make([]pairKey, 0, len(pairCounts))
+	for pk := range pairCounts {
+		pairKeys = append(pairKeys, pk)
+	}
+	slices.SortFunc(pairKeys, func(a, b pairKey) int {
+		if d := cmp.Compare(a.preemptor, b.preemptor); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.victim, b.victim)
+	})
+	for _, pk := range pairKeys {
+		cnt := pairCounts[pk]
 		if cnt < schedPreemptPingPongMinCount {
 			continue
 		}
@@ -288,215 +294,44 @@ func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, log logr.Logge
 		})
 }
 
-func (c *schedPreemptGuardCheck) reconcileBatchPauses(
-	ctx context.Context, log logr.Logger, pauseTargets map[string]schedPreemptOwner, now time.Time,
-) {
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
-	jobs, jobsErr := c.AllJobs(ctx)
-	cronJobs, cjErr := c.AllCronJobs(ctx)
-	if jobsErr == nil {
-		dirty := false
-		for i := range jobs {
-			j := &jobs[i]
-			if c.resumeBatchObject(ctx, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now) {
-				dirty = true
-			}
-		}
-		if dirty {
-			c.InvalidateJobs(ctx)
-		}
-	}
-	if cjErr == nil {
-		dirty := false
-		for i := range cronJobs {
-			cj := &cronJobs[i]
-			if c.resumeBatchObject(ctx, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now) {
-				dirty = true
-			}
-		}
-		if dirty {
-			c.InvalidateCronJobs(ctx)
-		}
-	}
-	if len(pauseTargets) == 0 {
-		return
-	}
-
-	jobByKey := make(map[string]*batchv1.Job, len(jobs))
-	for i := range jobs {
-		jobByKey[jobs[i].Namespace+"/"+jobs[i].Name] = &jobs[i]
-	}
-	cjByKey := make(map[string]*batchv1.CronJob, len(cronJobs))
-	for i := range cronJobs {
-		cjByKey[cronJobs[i].Namespace+"/"+cronJobs[i].Name] = &cronJobs[i]
-	}
-	keys := make([]string, 0, len(pauseTargets))
-	for k := range pauseTargets {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-
-	jobsDirty, cjDirty := false, false
-	suspendJob := func(j *batchv1.Job) {
-		if j != nil && j.DeletionTimestamp == nil && (j.Spec.Suspend == nil || !*j.Spec.Suspend) &&
-			c.suspendBatchObject(ctx, log, j, "Job", j.Namespace, j.Name, "suspend-preemption-storm-job", now) {
-			jobsDirty = true
-		}
-	}
-	suspendCJ := func(cj *batchv1.CronJob) {
-		if cj != nil && cj.DeletionTimestamp == nil && (cj.Spec.Suspend == nil || !*cj.Spec.Suspend) &&
-			c.suspendBatchObject(ctx, log, cj, "CronJob", cj.Namespace, cj.Name, "suspend-preemption-storm-cronjob", now) {
-			cjDirty = true
-		}
-	}
-	for _, k := range keys {
-		tgt := pauseTargets[k]
-		if probefw.IsProtectedSystemNamespace(tgt.ns) || probefw.IsCoreSystemNamespace(tgt.ns) {
-			continue
-		}
-		switch tgt.kind {
-		case "Job":
-			if j := jobByKey[tgt.ns+"/"+tgt.name]; j != nil {
-				suspendJob(j)
-				if ctrl := metav1.GetControllerOf(j); ctrl != nil && ctrl.Kind == "CronJob" {
-					suspendCJ(cjByKey[j.Namespace+"/"+ctrl.Name])
-				}
-			}
-		case "CronJob":
-			suspendCJ(cjByKey[tgt.ns+"/"+tgt.name])
-		}
-	}
-	if jobsDirty {
-		c.InvalidateJobs(ctx)
-	}
-	if cjDirty {
-		c.InvalidateCronJobs(ctx)
-	}
-}
-
-func (c *schedPreemptGuardCheck) resumeBatchObject(
-	ctx context.Context, log logr.Logger, obj metav1.Object, suspend *bool,
-	kind, ns, name, action string, now time.Time,
-) bool {
-	if suspend == nil || !*suspend {
-		return false
-	}
-	until, ok := kube.AnnoTimeCtx(ctx, obj, schedPreemptAnnoPauseUntil)
-	if !ok || now.Before(until) {
-		return false
-	}
-	patchBytes, err := schedPreemptSuspendPatch(false, "")
-	if err != nil {
-		return false
-	}
-	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now,
-	}, func(pctx context.Context) error {
-		if kind == "CronJob" {
-			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-			return err
-		}
-		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-		return err
-	})
-	if perr != nil {
-		if !schedPreemptAbsorbPatchErr(perr) {
-			c.IncError(ctx)
-			log.Error(perr, "failed to auto-resume batch workload after preemption pause TTL", "kind", kind, "target", ns+"/"+name)
-		}
-		return false
-	}
-	if !executed {
-		return false
-	}
-	probefw.MergeAnnoPatchLocally(ctx, obj, patchBytes)
-	log.Info("ACTION: auto-resumed batch workload after preemption pause TTL expired", "kind", kind, "target", ns+"/"+name)
-	return true
-}
-
-func (c *schedPreemptGuardCheck) suspendBatchObject(
-	ctx context.Context, log logr.Logger, obj metav1.Object,
-	kind, ns, name, action string, now time.Time,
-) bool {
-	healKey := probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, kind+"/"+ns+"/"+name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedPreemptHealCooldown, now)
-	if unverifiable {
-		c.IncError(ctx)
-		return false
-	}
-	if !proceed {
-		return false
-	}
-	targetKey := ns + "." + kind + "." + name
-	if allowed, reason := heal.TryAcquireTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
-		log.Info("DEFER: scheduler-preemption-storm-guard target circuit open",
-			"kind", kind, "target", ns+"/"+name, "reason", reason)
-		return false
-	}
-
-	untilStamp := now.Add(schedPreemptPauseTTL).UTC().Format(time.RFC3339)
-	patchBytes, err := schedPreemptSuspendPatch(true, untilStamp)
-	if err != nil {
-		heal.RefundTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now)
-		heal.RefundGrant(now)
-		return false
-	}
-	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now,
-		BudgetGranted: true, TargetModule: CheckNameSchedulerPreemptionStormGuard, TargetKey: targetKey,
-	}, func(pctx context.Context) error {
-		if kind == "CronJob" {
-			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-			return err
-		}
-		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-		return err
-	})
-	if perr != nil {
-		if !schedPreemptAbsorbPatchErr(perr) {
-			c.IncError(ctx)
-			log.Error(perr, "failed to suspend preemption-storm batch workload", "kind", kind, "target", ns+"/"+name)
-		}
-		return false
-	}
-	if !executed {
-		return false
-	}
-	c.Heals.Stamp(healKey, now)
-	probefw.MergeAnnoPatchLocally(ctx, obj, patchBytes)
-	log.Info("ACTION: suspended batch preemptor during preemption storm",
-		"kind", kind, "target", ns+"/"+name, "pauseUntil", untilStamp)
-	return true
-}
-
-func schedPreemptSuspendPatch(suspend bool, untilStamp string) ([]byte, error) {
-	var annoVal any
-	if untilStamp != "" {
-		annoVal = untilStamp
-	}
-	payload, err := kube.MergePatchAnnos(map[string]any{
-		schedPreemptAnnoPauseUntil: annoVal,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return append([]byte(fmt.Sprintf(`{"spec":{"suspend":%t},`, suspend)), payload[1:]...), nil
-}
-
-func schedPreemptAbsorbPatchErr(err error) bool {
-	return apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err)
-}
-
 func schedPreemptEventTime(ev *corev1.Event) time.Time {
 	best := ev.LastTimestamp.Time
 	if ev.EventTime.Time.After(best) {
 		best = ev.EventTime.Time
 	}
+	if ev.Series != nil && ev.Series.LastObservedTime.Time.After(best) {
+		best = ev.Series.LastObservedTime.Time
+	}
 	if ev.CreationTimestamp.Time.After(best) {
 		best = ev.CreationTimestamp.Time
 	}
 	return best
+}
+
+func schedPreemptEventCount(ev *corev1.Event, now time.Time) int {
+	if ev.Count > 1 {
+		if !ev.FirstTimestamp.IsZero() {
+			fd := now.Sub(ev.FirstTimestamp.Time)
+			if fd >= 0 && fd <= schedPreemptWindow {
+				return int(ev.Count)
+			}
+		}
+		return 1
+	}
+	if ev.Series != nil && ev.Series.Count > 1 {
+		start := ev.EventTime.Time
+		if start.IsZero() {
+			start = ev.CreationTimestamp.Time
+		}
+		if !start.IsZero() {
+			sd := now.Sub(start)
+			if sd >= 0 && sd <= schedPreemptWindow {
+				return int(ev.Series.Count)
+			}
+		}
+		return 1
+	}
+	return 1
 }
 
 func schedPreemptExtractPreemptor(ev *corev1.Event) (ns, name string) {
@@ -552,9 +387,18 @@ func schedPreemptResolvePodKey(
 	return schedPreemptOwner{ns: ns, kind: "Pod", name: schedPreemptInferPrefix(name)}
 }
 
+func schedPreemptOwnerFromRef(ns string, ref *metav1.OwnerReference) schedPreemptOwner {
+	if ref.Kind == "ReplicaSet" {
+		if dep := kube.DeploymentFromReplicaSetName(ref.Name); dep != "" {
+			return schedPreemptOwner{ns: ns, kind: "Deployment", name: dep}
+		}
+	}
+	return schedPreemptOwner{ns: ns, kind: ref.Kind, name: ref.Name}
+}
+
 func schedPreemptResolvePod(p *corev1.Pod, _ map[string]schedPreemptOwner) schedPreemptOwner {
 	if ref := metav1.GetControllerOf(p); ref != nil && ref.Name != "" {
-		return schedPreemptOwner{ns: p.Namespace, kind: ref.Kind, name: ref.Name}
+		return schedPreemptOwnerFromRef(p.Namespace, ref)
 	}
 	return schedPreemptOwner{ns: p.Namespace, kind: "Pod", name: p.Name}
 }

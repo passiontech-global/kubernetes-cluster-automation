@@ -35,6 +35,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -428,6 +429,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	patched := 0
+	attempted := false
 	for _, w := range untainted {
 		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     c.CS,
@@ -439,17 +441,23 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 				corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
-			c.IncError(ctx)
-			log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
+			if !apierrors.IsForbidden(err) && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				attempted = true
+				c.IncError(ctx)
+				log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
+			}
 			continue
 		}
 		if !executed {
 			continue
 		}
+		attempted = true
 		patched++
 	}
-	if patched == 0 {
+	if !attempted {
 		heal.RefundGrant(now)
+	}
+	if patched == 0 {
 		return false
 	}
 	c.Heals.Stamp(healKey, now)

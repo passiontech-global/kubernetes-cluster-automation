@@ -110,6 +110,28 @@ func TestLocalRemediationHold(t *testing.T) {
 		}
 	})
 
+	t.Run("node_until_anno_reads_sweep_overlay", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "node-n1"},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns"},
+			Spec:       corev1.PodSpec{NodeName: "n1"},
+		}
+		sctx := kube.WithSweepOverlay(ctx)
+		patch, err := kube.MergePatchAnnos(map[string]any{
+			nodecond.AnnoLocalRemediationUntil: now.Add(2 * time.Minute).Format(time.RFC3339),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kube.RecordAnnoPatch(sctx, node, patch)
+		hold, err := localRemediationHold(sctx, fake.NewClientset(node), pod, now)
+		if err != nil || !hold {
+			t.Fatalf("overlay node_until_anno: got (%v, %v), want (true, nil)", hold, err)
+		}
+	})
+
 	t.Run("node_condition_fresh_vs_stale", func(t *testing.T) {
 		freshNode := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: "n-fresh"},

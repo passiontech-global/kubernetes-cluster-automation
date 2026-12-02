@@ -95,7 +95,7 @@ func (w *cfTunnelProxyWatchdog) auditControllerSyncErrors(ctx context.Context) {
 		}
 		return
 	}
-	if _, stamped := w.syncErrLast.Last(w.namespace); stamped && readOK && !readFailed &&
+	if _, stamped := w.syncErrLast.Last(w.namespace); stamped && (readOK || len(pods) == 0) && !readFailed &&
 		!w.syncErrLast.CooledDown(w.namespace, cfTunnelSyncErrClearAfter, now) {
 		metrics.CFTunnelGatewaySyncError.WithLabelValues(w.namespace).Set(0)
 		w.syncErrLast.Forget(w.namespace)

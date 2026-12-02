@@ -25,6 +25,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -436,8 +437,8 @@ func otelColResolveSampleTarget(
 		ns = crs[0].GetNamespace()
 	}
 	if ns == "" {
-		for _, p := range podByNSName {
-			ns = p.Namespace
+		for _, k := range slices.Sorted(maps.Keys(podByNSName)) {
+			ns = podByNSName[k].Namespace
 			break
 		}
 	}

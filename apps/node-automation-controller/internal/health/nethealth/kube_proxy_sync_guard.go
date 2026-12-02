@@ -573,7 +573,7 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 			continue
 		}
 
-		deleted := c.DeletePodHeal(ctx, log, CheckNameKubeProxySyncGuard, targetKey, pod, kubeProxyHealCooldown, now)
+		deleted := c.DeletePodHealOnNode(ctx, log, CheckNameKubeProxySyncGuard, targetKey, pod, kubeProxyHealCooldown, now)
 		if !deleted {
 			heal.RefundTarget(CheckNameKubeProxySyncGuard, targetKey, now)
 			// If dry-run suppressed the mutation, stop this sweep rather than

@@ -2,6 +2,7 @@
 package calicocontrollerspatcher
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -217,5 +218,15 @@ func TestOnlyCalicoControllersDeploymentPredicate(t *testing.T) {
 	}
 	if onlyCalicoControllersDeployment.Create(event.CreateEvent{Object: otherNS}) {
 		t.Fatal("predicate accepted default/calico-kube-controllers")
+	}
+}
+
+func TestCalicoSweepRequestsSingleKeyCollapse(t *testing.T) {
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: calicoControllersNamespace, Name: calicoControllersName}}
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: calicoControllersNamespace, Name: calicoNodeName}}
+	reqsDep := calicoSweepRequests(context.Background(), dep)
+	reqsDS := calicoSweepRequests(context.Background(), ds)
+	if len(reqsDep) != 1 || len(reqsDS) != 1 || reqsDep[0] != reqsDS[0] {
+		t.Fatalf("expected Deployment and DaemonSet watches to collapse to one fixed request, got dep=%v ds=%v", reqsDep, reqsDS)
 	}
 }

@@ -150,3 +150,36 @@ func TestGatewaySyncHealer(t *testing.T) {
 
 	_ = http.StatusOK
 }
+
+func TestAuditControllerSyncErrorsClearsWhenScaledToZero(t *testing.T) {
+	metrics.CFTunnelGatewaySyncError.DeleteLabelValues("cloudflare-tunnel-system")
+	t.Cleanup(func() {
+		metrics.CFTunnelGatewaySyncError.DeleteLabelValues("cloudflare-tunnel-system")
+	})
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	cs := fake.NewSimpleClientset() // 0 gateway controller pods
+	w := &cfTunnelProxyWatchdog{
+		cs:        cs,
+		dyn:       natestutil.NewDynamicClient(),
+		queue:     "cf-tunnel-proxy-watchdog",
+		namespace: "cloudflare-tunnel-system",
+		now:       shared.NewClock(func() time.Time { return now }),
+	}
+	// Seed active sync error state from an earlier errored sweep.
+	w.syncErrLast.Stamp(w.namespace, now.Add(-cfTunnelSyncErrClearAfter-time.Minute))
+	w.syncErrStreak.Hit(w.namespace)
+	metrics.CFTunnelGatewaySyncError.WithLabelValues(w.namespace).Set(1)
+
+	w.auditControllerSyncErrors(t.Context())
+
+	if got := testutil.ToFloat64(metrics.CFTunnelGatewaySyncError.WithLabelValues(w.namespace)); got != 0 {
+		t.Fatalf("CFTunnelGatewaySyncError = %v, want 0 when pods==0 past clear window", got)
+	}
+	if _, stamped := w.syncErrLast.Last(w.namespace); stamped {
+		t.Fatal("expected syncErrLast forgotten when pods==0 past clear window")
+	}
+	if w.syncErrStreak.Count(w.namespace) != 0 {
+		t.Fatalf("expected syncErrStreak reset to 0, got %d", w.syncErrStreak.Count(w.namespace))
+	}
+}

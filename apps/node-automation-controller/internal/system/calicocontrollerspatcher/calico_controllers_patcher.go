@@ -64,6 +64,11 @@ var onlyCalicoControllersDeployment = pinnedworkload.OnlyNamespacedName(
 var onlyCalicoNodeDaemonSet = pinnedworkload.OnlyNamespacedName(
 	calicoControllersNamespace, calicoNodeName)
 
+// calicoSweepRequests collapses both watched resources onto a single fixed
+// workqueue key so Deployment and DaemonSet events share one ~15m requeue timer
+// instead of running duplicate cluster reconciles.
+var calicoSweepRequests = shared.SweepRequests("calico-controllers-patcher-sweep")
+
 type calicoControllersPatcher struct {
 	cs     kubernetes.Interface
 	reader kube.CachedObjectReader
@@ -81,8 +86,11 @@ func Setup(d shared.Deps) error {
 		}
 		return ctrl.NewControllerManagedBy(d.Mgr).
 			Named(d.Name).
-			For(&appsv1.Deployment{}, builder.WithPredicates(onlyCalicoControllersDeployment)).
-			Watches(&appsv1.DaemonSet{}, &handler.EnqueueRequestForObject{},
+			Watches(&appsv1.Deployment{},
+				handler.EnqueueRequestsFromMapFunc(calicoSweepRequests),
+				builder.WithPredicates(onlyCalicoControllersDeployment)).
+			Watches(&appsv1.DaemonSet{},
+				handler.EnqueueRequestsFromMapFunc(calicoSweepRequests),
 				builder.WithPredicates(onlyCalicoNodeDaemonSet)).
 			Complete(shared.CountReconcile(d.Name, r.Reconcile))
 	})

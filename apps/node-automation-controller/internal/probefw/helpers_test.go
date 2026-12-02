@@ -851,3 +851,77 @@ func TestDepsIncErrorSkipsCanceledAllowsDeadlineExceeded(t *testing.T) {
 		t.Fatalf("DeadlineExceeded ctx IncError delta = %v, want 1", got)
 	}
 }
+
+func TestPromQueryDecouplesFlightFromFirstCallerCtx(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var reqCtxErr atomic.Value
+	var reqCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reqCount.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		if r.Context().Err() != nil {
+			reqCtxErr.Store(r.Context().Err())
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"pod":"p1"},"value":[1700000000,"1"]}]}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	d := NewDeps("test", nil, nil, nil, Config{
+		HTTPContent: HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true},
+	})
+	d.HTTPClient = srv.Client()
+
+	sweepCtx := WithSweepSnapshot(t.Context(), d)
+	ctx1, cancel1 := context.WithCancel(sweepCtx)
+	ctx2 := context.Background()
+	ctx2 = WithSweepSnapshot(ctx2, d)
+	_ = ctx2 // both callers share sweepCtx below
+	ctx2, cancel2 := context.WithTimeout(sweepCtx, 5*time.Second)
+	defer cancel2()
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := d.PromQuery(ctx1, "up")
+		errCh1 <- err
+	}()
+	<-started
+
+	type res2 struct {
+		samples []promq.Sample
+		err     error
+	}
+	resCh2 := make(chan res2, 1)
+	go func() {
+		s, err := d.PromQuery(ctx2, "up")
+		resCh2 <- res2{s, err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Cancel caller 1's PerCheck ctx while the shared flight is blocked on HTTP.
+	cancel1()
+	select {
+	case err := <-errCh1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("caller 1 did not unblock on its own ctx cancellation")
+	}
+
+	close(release)
+	r2 := <-resCh2
+	if r2.err != nil || len(r2.samples) != 1 || r2.samples[0].Metric["pod"] != "p1" {
+		t.Fatalf("caller 2 = (%+v, %v), want 1 sample", r2.samples, r2.err)
+	}
+	if v := reqCtxErr.Load(); v != nil {
+		t.Fatalf("HTTP request ctx was cancelled by caller 1: %v", v)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 1 coalesced HTTP request, got %d", reqCount.Load())
+	}
+}

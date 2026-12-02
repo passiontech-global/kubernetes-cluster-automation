@@ -4,16 +4,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -341,5 +345,30 @@ func TestStatefulSetRolloutUnstickSelfHealKeyAndNoPodReList(t *testing.T) {
 		if podsInSweep[i].Name == "web-0" {
 			t.Fatal("deleted pod still visible in same sweep after MarkPodDeleted")
 		}
+	}
+}
+
+func TestStatefulSetRolloutUnstick403RefundsBudgetAndSkipsIncError(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	heal.ConfigureBudget(1, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	sts := rollingSTS("apps", "web")
+	wedged := stsPod("apps", "web", "web-0", "rev-old", "CrashLoopBackOff", false)
+	wedged.UID = "uid-web-0"
+	cs, chk := stsUnstickFixture(t, now, sts, wedged)
+	cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "web-0", nil)
+	})
+
+	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	t2 := now.Add(16 * time.Minute)
+	probetest.FreezeNow(chk.Deps, t2)
+	beforeErrs := probetest.CounterSnapshot(t, chk.Deps.Name)
+	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+
+	probetest.AssertCounterDelta(t, chk.Deps.Name, beforeErrs, 0)
+	if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "verify-refund", t2); !proceed {
+		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
 	}
 }

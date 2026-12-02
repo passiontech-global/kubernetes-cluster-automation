@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -195,14 +196,20 @@ func sliceIdxForIP(list []*discoveryv1.EndpointSlice, ip string) int {
 // Endpoint API version gate — see the header note.
 // ---------------------------------------------------------------------------
 
+const endpointModeRefreshTTL = 15 * time.Minute
+
 // endpointMode reports whether this cluster's SSOT is the EndpointSlice
-// (true, >=v1.33) or corev1 Endpoints (false). Detection is cached
-// after the first success; a discovery error returns (false, err) and
-// retries next cycle — the caller logs it and keeps the Endpoints
-// path, which stays valid on every supported version.
+// (true, >=v1.33) or corev1 Endpoints (false). Detection is cached for
+// endpointModeRefreshTTL (15m) so in-place minor upgrades take effect without
+// a restart; a discovery error returns (false, err) and retries next cycle —
+// the caller logs it and keeps the Endpoints path, which stays valid on every
+// supported version.
 func (g *apiServerEndpointGuard) endpointMode() (bool, error) {
+	now := g.now.Now()
 	if g.sliceMode != nil {
-		return *g.sliceMode, nil
+		if age := now.Sub(g.sliceModeAt); age >= 0 && age < endpointModeRefreshTTL {
+			return *g.sliceMode, nil
+		}
 	}
 	fn := g.serverMinorFn
 	if fn == nil {
@@ -213,9 +220,13 @@ func (g *apiServerEndpointGuard) endpointMode() (bool, error) {
 		return false, err
 	}
 	use := minor >= endpointSliceSinceMinor
+	changed := g.sliceMode == nil || *g.sliceMode != use
 	g.sliceMode = &use
-	g.log.Info("endpoint SSOT detected — quarantine edits target this object",
-		"serverMinor", minor, "endpointSliceSSOT", use)
+	g.sliceModeAt = now
+	if changed {
+		g.log.Info("endpoint SSOT detected — quarantine edits target this object",
+			"serverMinor", minor, "endpointSliceSSOT", use)
+	}
 	return use, nil
 }
 

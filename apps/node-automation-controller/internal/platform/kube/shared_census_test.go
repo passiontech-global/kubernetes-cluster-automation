@@ -328,3 +328,28 @@ func TestListPodsOrCensus(t *testing.T) {
 		t.Fatalf("expected 1 additional list call via SharedCensus, total=%d", listCalls.Load())
 	}
 }
+
+func TestSharedCensusClockRollbackRefreshes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var listCalls atomic.Int32
+	cs := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "p1"}})
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		listCalls.Add(1)
+		return false, nil, nil
+	})
+	census := &SharedCensus{
+		TTL: 20 * time.Second,
+		Now: func() time.Time { return now },
+	}
+	if _, err := census.Pods(t.Context(), cs); err != nil {
+		t.Fatal(err)
+	}
+	// Clock steps backward -> must NOT treat cached items as fresh.
+	now = now.Add(-5 * time.Minute)
+	if _, err := census.Pods(t.Context(), cs); err != nil {
+		t.Fatal(err)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("expected re-list after clock rollback, calls = %d, want 2", got)
+	}
+}

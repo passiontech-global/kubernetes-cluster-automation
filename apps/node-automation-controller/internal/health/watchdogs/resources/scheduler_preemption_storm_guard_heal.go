@@ -1,0 +1,220 @@
+// scheduler_preemption_storm_guard_heal.go — opt-in batch Job/CronJob suspend
+// breaker with TTL auto-resume for scheduler-preemption-storm-guard.
+package resources
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/go-logr/logr"
+	batchv1 "k8s.io/api/batch/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+)
+
+func (c *schedPreemptGuardCheck) reconcileBatchPauses(
+	ctx context.Context, log logr.Logger, pauseTargets map[string]schedPreemptOwner, now time.Time,
+) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameSchedulerPreemptionStormGuard)
+	jobs, jobsErr := c.AllJobs(ctx)
+	cronJobs, cjErr := c.AllCronJobs(ctx)
+	if jobsErr == nil {
+		dirty := false
+		for i := range jobs {
+			j := &jobs[i]
+			if c.resumeBatchObject(ctx, log, j, j.Spec.Suspend, "Job", j.Namespace, j.Name, "resume-preemption-storm-job", now) {
+				dirty = true
+			}
+		}
+		if dirty {
+			c.InvalidateJobs(ctx)
+		}
+	}
+	if cjErr == nil {
+		dirty := false
+		for i := range cronJobs {
+			cj := &cronJobs[i]
+			if c.resumeBatchObject(ctx, log, cj, cj.Spec.Suspend, "CronJob", cj.Namespace, cj.Name, "resume-preemption-storm-cronjob", now) {
+				dirty = true
+			}
+		}
+		if dirty {
+			c.InvalidateCronJobs(ctx)
+		}
+	}
+	if len(pauseTargets) == 0 {
+		return
+	}
+
+	jobByKey := make(map[string]*batchv1.Job, len(jobs))
+	for i := range jobs {
+		jobByKey[jobs[i].Namespace+"/"+jobs[i].Name] = &jobs[i]
+	}
+	cjByKey := make(map[string]*batchv1.CronJob, len(cronJobs))
+	for i := range cronJobs {
+		cjByKey[cronJobs[i].Namespace+"/"+cronJobs[i].Name] = &cronJobs[i]
+	}
+	keys := make([]string, 0, len(pauseTargets))
+	for k := range pauseTargets {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	jobsDirty, cjDirty := false, false
+	suspendJob := func(j *batchv1.Job) {
+		if j != nil && j.DeletionTimestamp == nil && (j.Spec.Suspend == nil || !*j.Spec.Suspend) &&
+			c.suspendBatchObject(ctx, log, j, "Job", j.Namespace, j.Name, "suspend-preemption-storm-job", now) {
+			jobsDirty = true
+		}
+	}
+	suspendCJ := func(cj *batchv1.CronJob) {
+		if cj != nil && cj.DeletionTimestamp == nil && (cj.Spec.Suspend == nil || !*cj.Spec.Suspend) &&
+			c.suspendBatchObject(ctx, log, cj, "CronJob", cj.Namespace, cj.Name, "suspend-preemption-storm-cronjob", now) {
+			cjDirty = true
+		}
+	}
+	for _, k := range keys {
+		tgt := pauseTargets[k]
+		if probefw.IsProtectedSystemNamespace(tgt.ns) || probefw.IsCoreSystemNamespace(tgt.ns) {
+			continue
+		}
+		switch tgt.kind {
+		case "Job":
+			if j := jobByKey[tgt.ns+"/"+tgt.name]; j != nil {
+				suspendJob(j)
+				if ctrl := metav1.GetControllerOf(j); ctrl != nil && ctrl.Kind == "CronJob" {
+					suspendCJ(cjByKey[j.Namespace+"/"+ctrl.Name])
+				}
+			}
+		case "CronJob":
+			suspendCJ(cjByKey[tgt.ns+"/"+tgt.name])
+		}
+	}
+	if jobsDirty {
+		c.InvalidateJobs(ctx)
+	}
+	if cjDirty {
+		c.InvalidateCronJobs(ctx)
+	}
+}
+
+func (c *schedPreemptGuardCheck) resumeBatchObject(
+	ctx context.Context, log logr.Logger, obj metav1.Object, suspend *bool,
+	kind, ns, name, action string, now time.Time,
+) bool {
+	if suspend == nil || !*suspend {
+		return false
+	}
+	until, ok := kube.AnnoTimeCtx(ctx, obj, schedPreemptAnnoPauseUntil)
+	if !ok || now.Before(until) {
+		return false
+	}
+	patchBytes, err := schedPreemptSuspendPatch(false, "")
+	if err != nil {
+		return false
+	}
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS: c.CS, Obj: obj, Action: action, Now: now,
+	}, func(pctx context.Context) error {
+		if kind == "CronJob" {
+			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+			return err
+		}
+		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
+		if !schedPreemptAbsorbPatchErr(perr) {
+			c.IncError(ctx)
+			log.Error(perr, "failed to auto-resume batch workload after preemption pause TTL", "kind", kind, "target", ns+"/"+name)
+		}
+		return false
+	}
+	if !executed {
+		return false
+	}
+	probefw.MergeAnnoPatchLocally(ctx, obj, patchBytes)
+	log.Info("ACTION: auto-resumed batch workload after preemption pause TTL expired", "kind", kind, "target", ns+"/"+name)
+	return true
+}
+
+func (c *schedPreemptGuardCheck) suspendBatchObject(
+	ctx context.Context, log logr.Logger, obj metav1.Object,
+	kind, ns, name, action string, now time.Time,
+) bool {
+	healKey := probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, kind+"/"+ns+"/"+name)
+	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedPreemptHealCooldown, now)
+	if unverifiable {
+		c.IncError(ctx)
+		return false
+	}
+	if !proceed {
+		return false
+	}
+	targetKey := ns + "." + kind + "." + name
+	if allowed, reason := heal.TryAcquireTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
+		heal.RefundGrant(now)
+		log.Info("DEFER: scheduler-preemption-storm-guard target circuit open",
+			"kind", kind, "target", ns+"/"+name, "reason", reason)
+		return false
+	}
+
+	untilStamp := now.Add(schedPreemptPauseTTL).UTC().Format(time.RFC3339)
+	patchBytes, err := schedPreemptSuspendPatch(true, untilStamp)
+	if err != nil {
+		heal.RefundTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now)
+		heal.RefundGrant(now)
+		return false
+	}
+	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+		CS: c.CS, Obj: obj, Action: action, Now: now,
+		BudgetGranted: true, TargetModule: CheckNameSchedulerPreemptionStormGuard, TargetKey: targetKey,
+	}, func(pctx context.Context) error {
+		if kind == "CronJob" {
+			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+			return err
+		}
+		_, err := c.CS.BatchV1().Jobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		return err
+	})
+	if perr != nil {
+		if !schedPreemptAbsorbPatchErr(perr) {
+			c.IncError(ctx)
+			log.Error(perr, "failed to suspend preemption-storm batch workload", "kind", kind, "target", ns+"/"+name)
+		}
+		return false
+	}
+	if !executed {
+		return false
+	}
+	c.Heals.Stamp(healKey, now)
+	probefw.MergeAnnoPatchLocally(ctx, obj, patchBytes)
+	log.Info("ACTION: suspended batch preemptor during preemption storm",
+		"kind", kind, "target", ns+"/"+name, "pauseUntil", untilStamp)
+	return true
+}
+
+func schedPreemptSuspendPatch(suspend bool, untilStamp string) ([]byte, error) {
+	var annoVal any
+	if untilStamp != "" {
+		annoVal = untilStamp
+	}
+	payload, err := kube.MergePatchAnnos(map[string]any{
+		schedPreemptAnnoPauseUntil: annoVal,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(fmt.Sprintf(`{"spec":{"suspend":%t},`, suspend)), payload[1:]...), nil
+}
+
+func schedPreemptAbsorbPatchErr(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err)
+}

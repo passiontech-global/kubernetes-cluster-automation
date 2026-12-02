@@ -339,7 +339,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			return err
 		})
 		if perr != nil {
-			if !apierrors.IsNotFound(perr) && !apierrors.IsForbidden(perr) {
+			if !apierrors.IsNotFound(perr) && !apierrors.IsForbidden(perr) && !apierrors.IsConflict(perr) {
 				attempted++
 				c.IncError(ctx)
 				log.Error(perr, "kms secret re-encrypt patch failed",

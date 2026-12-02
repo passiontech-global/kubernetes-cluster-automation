@@ -287,7 +287,9 @@ func (c *topologySpreadZoneDeadlockCheck) Run(ctx context.Context) probefw.Resul
 		}
 	}
 
-	if allZonesHealthyPersisted && c.relaxEnabled {
+	// Always auto-restore previously relaxed workloads once all zones are
+	// persistently healthy, even if relaxEnabled was subsequently flipped off.
+	if allZonesHealthyPersisted {
 		c.restoreRelaxedWorkloads(ctx, log, &rep, deploys, stss, healthyZoneCount, now)
 	}
 

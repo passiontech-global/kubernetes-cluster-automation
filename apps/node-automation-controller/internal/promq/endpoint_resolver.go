@@ -117,20 +117,20 @@ func (r *EndpointResolver) Resolve(ctx context.Context, httpClient *http.Client)
 		detect = AutoDetectTarget
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return "", false
+	}
+
 	r.mu.Lock()
 	if ttl > 0 {
-		if until, negCached := r.negUntil[key]; negCached && nowFn().Before(until) {
-			r.mu.Unlock()
-			return "", false
+		if until, negCached := r.negUntil[key]; negCached {
+			rem := until.Sub(nowFn())
+			if rem > 0 && rem <= ttl {
+				r.mu.Unlock()
+				return "", false
+			}
+			delete(r.negUntil, key)
 		}
-	}
-	if ctx != nil && ctx.Err() != nil {
-		r.mu.Unlock()
-		target, detected := detect(ctx, httpClient, mode)
-		if detected && target.QueryURL != "" {
-			return target.QueryURL, true
-		}
-		return "", false
 	}
 	f := r.flights[key]
 	if f == nil {

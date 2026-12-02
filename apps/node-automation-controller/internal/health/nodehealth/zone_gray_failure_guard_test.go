@@ -429,4 +429,33 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 			t.Fatal("expected fleet budget refunded when patched == 0 (all patches returned 403)")
 		}
 	})
+
+	t.Run("real 500 API error does not refund fleet grant and increments error", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+		base := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		a1Cond := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		cs500 := fake.NewSimpleClientset(a1Cond, b1, c1)
+		cs500.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd timeout"))
+		})
+		p500 := probetest.NewCheckProber(cs500, nil, NewZoneGrayFailureGuardCheck)
+		probetest.FreezeNow(p500.Deps, base)
+		chk500 := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p500)
+
+		_ = probetest.RunCheck(ctx, chk500.Deps, chk500)
+		t2 := base.Add(11 * time.Minute)
+		probetest.FreezeNow(p500.Deps, t2)
+		beforeErrs := probetest.CounterSnapshot(t, p500.Name)
+		_ = probetest.RunCheck(ctx, chk500.Deps, chk500)
+
+		probetest.AssertCounterDelta(t, p500.Name, beforeErrs, 1)
+		if proceed, _ := chk500.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-spent", time.Minute, t2); proceed {
+			t.Fatal("real 500 API error must NOT refund fleet budget grant")
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package pvc
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -353,5 +355,31 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "api-old-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected api-old-2 deleted after api-old-1 403 refunded grant and disruption slot, got err=%v", err)
+	}
+}
+
+func TestPVCRWOAndOrphanSTSListErrorRecordsInfraErr(t *testing.T) {
+	// Non-403 PVC list error must set summaryRep InfraErr.
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pvc list timeout")
+	})
+	p := testProber(cs)
+	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Infra == nil {
+		t.Fatal("expected non-403 PVC list error to record InfraErr on Result")
+	}
+
+	// 403 Forbidden on PVC list must NOT set InfraErr.
+	cs403 := fake.NewSimpleClientset()
+	cs403.PrependReactor("list", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, "", errors.New("forbidden"))
+	})
+	p403 := testProber(cs403)
+	chk403 := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p403)
+	res403 := probetest.RunCheck(ctx, p403.Deps, chk403)
+	if res403.Infra != nil {
+		t.Fatalf("403 PVC list must not set InfraErr, got %v", res403.Infra)
 	}
 }
