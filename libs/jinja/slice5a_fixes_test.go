@@ -6,6 +6,7 @@
 package jinja
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -248,7 +249,8 @@ func TestUnaryPlusCacheConcurrent(t *testing.T) {
 				}
 				want := "-" + string(rune('1'+id)) + "|" + string(rune('1'+id))
 				if out != want {
-					errs <- err
+					errs <- fmt.Errorf("got %q, want %q", out, want)
+					return
 				}
 			}
 		}(int64(g))
