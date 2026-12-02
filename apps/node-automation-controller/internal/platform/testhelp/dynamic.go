@@ -220,6 +220,12 @@ var dynCRDGVKs = []schema.GroupVersionKind{
 
 	// VerticalPodAutoscaler (autoscaler-quota-posture-guard).
 	{Group: "autoscaling.k8s.io", Version: "v1", Kind: "VerticalPodAutoscaler"},
+
+	// CAPI control-plane & StorageVersionMigration (Wave 14A.2).
+	{Group: "cluster.x-k8s.io", Version: "v1beta1", Kind: "MachineHealthCheck"},
+	{Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Kind: "KubeadmControlPlane"},
+	{Group: "storagemigration.k8s.io", Version: "v1beta1", Kind: "StorageVersionMigration"},
+	{Group: "storagemigration.k8s.io", Version: "v1alpha1", Kind: "StorageVersionMigration"},
 }
 
 // buildDynScheme assembles the scheme NewDynamicClient and DynScheme
@@ -308,6 +314,7 @@ func DynScheme() *runtime.Scheme {
 var dynListKindOverrides = map[schema.GroupVersionResource]string{
 	{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}: "GatewayList",
 	{Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims"}:     "ResourceClaimList",
+	{Group: "resource.k8s.io", Version: "v1", Resource: "resourceslices"}:     "ResourceSliceList",
 }
 
 // NewDynamicClient returns a dynamic fake that can List every CRD

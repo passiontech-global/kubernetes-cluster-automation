@@ -61,18 +61,23 @@ func init() {
 type crdStoredVerCheck struct {
 	*probefw.Deps
 
-	migrateEnabled bool
+	migrateEnabled  bool
+	svmRetryEnabled bool
 
-	emitted         state.GaugeLedger[string]
-	eventCooldown   state.CooldownSet
-	migrateCooldown state.CooldownSet
+	emitted          state.GaugeLedger[string]
+	svmEmitted       state.GaugeLedger[string]
+	eventCooldown    state.CooldownSet
+	migrateCooldown  state.CooldownSet
+	svmRetryCooldown state.CooldownSet
+	svmRVStreak      map[string]svmRVProgress
 }
 
 // NewCRDStoredVersionsGuardCheck constructs the crd-stored-versions-guard check.
 func NewCRDStoredVersionsGuardCheck(d *probefw.Deps) probefw.Check {
 	return &crdStoredVerCheck{
-		Deps:           d,
-		migrateEnabled: envx.Gate("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", false),
+		Deps:            d,
+		migrateEnabled:  envx.Gate("NODE_AUTOMATION_CRD_STORED_VERSIONS_MIGRATE_ENABLED", false),
+		svmRetryEnabled: envx.Gate("NODE_AUTOMATION_SVM_RETRY_ENABLED", false),
 	}
 }
 
@@ -108,56 +113,55 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, crdStoredVerEventCooldown)
 	c.migrateCooldown.PruneExpired(now, crdStoredVerMigrateCooldown)
+	c.svmRetryCooldown.PruneExpired(now, svmRetryCooldown)
 
-	var rep probefw.SweepReport
+	var rep, svmRep, summaryRep probefw.SweepReport
 	if c.Dyn == nil {
 		return probefw.Result{Infra: fmt.Errorf("no dynamic client — %s unverifiable", CheckNameCRDStoredVersionsGuard)}
 	}
 
 	crds, err := c.collectCRDStoredVerSummaries(ctx, log)
-	if err != nil {
-		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
-			log.V(1).Info("CustomResourceDefinition list skipped", "error", err)
-			return rep.Result(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues,
-				"crd storedVersions drift: ", ", ")
+	switch {
+	case err == nil:
+		var candidates []crdStoredVerFinding
+		for i := range crds {
+			summary := &crds[i]
+			finding, drifted := crdStoredVerInspect(summary)
+			if !drifted {
+				continue
+			}
+			for _, reason := range finding.reasons {
+				tupleKey := finding.name + "/" + reason
+				rep.Flag(crdStoredVerDriftGauge, tupleKey, []string{finding.name, reason})
+			}
+			summaryRep.Find(fmt.Sprintf("%s(%s; stored=%s)",
+				finding.name, strings.Join(finding.reasons, "+"), strings.Join(finding.stored, ",")))
+
+			c.crdStoredVerEmitEvent(ctx, log, now, &summary.meta, finding)
+
+			if finding.canMigrate && c.crdStoredVerShouldMigrate(ctx, &summary.meta) {
+				candidates = append(candidates, finding)
+			}
 		}
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
+
+		if len(candidates) > 0 {
+			slices.SortFunc(candidates, func(a, b crdStoredVerFinding) int {
+				return cmp.Compare(a.name, b.name)
+			})
+			c.crdStoredVerRunMigration(ctx, log, now, candidates)
 		}
-		rep.Close(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues)
-		return probefw.Result{Infra: fmt.Errorf("list crds: %w", err)}
+	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
+		log.V(1).Info("CustomResourceDefinition list skipped", "error", err)
+	default:
+		rep.CarryLedgerTo(&c.emitted, "crd list error", &summaryRep, nil)
+		summaryRep.InfraErr(fmt.Errorf("list crds: %w", err))
 	}
 
-	var candidates []crdStoredVerFinding
-	for i := range crds {
-		summary := &crds[i]
-		finding, drifted := crdStoredVerInspect(summary)
-		if !drifted {
-			continue
-		}
-		for _, reason := range finding.reasons {
-			tupleKey := finding.name + "/" + reason
-			rep.Flag(crdStoredVerDriftGauge, tupleKey, []string{finding.name, reason})
-		}
-		rep.Find(fmt.Sprintf("%s(%s; stored=%s)",
-			finding.name, strings.Join(finding.reasons, "+"), strings.Join(finding.stored, ",")))
+	c.auditStorageVersionMigrations(ctx, log, now, &svmRep, &summaryRep)
 
-		c.crdStoredVerEmitEvent(ctx, log, now, &summary.meta, finding)
-
-		if finding.canMigrate && c.crdStoredVerShouldMigrate(ctx, &summary.meta) {
-			candidates = append(candidates, finding)
-		}
-	}
-
-	if len(candidates) > 0 {
-		slices.SortFunc(candidates, func(a, b crdStoredVerFinding) int {
-			return cmp.Compare(a.name, b.name)
-		})
-		c.crdStoredVerRunMigration(ctx, log, now, candidates)
-	}
-
-	return rep.Result(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues,
-		"crd storedVersions drift: ", ", ")
+	rep.Close(&c.emitted, crdStoredVerDriftGauge.DeleteLabelValues)
+	svmRep.Close(&c.svmEmitted, svmStalledGauge.DeleteLabelValues)
+	return summaryRep.Verdict("crd storedVersions drift: ", ", ")
 }
 
 func (c *crdStoredVerCheck) collectCRDStoredVerSummaries(

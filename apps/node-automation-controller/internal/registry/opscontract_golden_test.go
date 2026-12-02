@@ -565,6 +565,12 @@ var goldenMetricFamilies = []string{
 	"node_automation_pvc_populator_missing",
 	"node_automation_csi_storage_capacity_issue",
 	"node_automation_karpenter_nodeclass_drift",
+	// Wave 14A.2 sibling extension metrics.
+	"node_automation_dra_resourceslice_stale",
+	"node_automation_capi_control_degraded",
+	"node_automation_storage_version_migration_stalled",
+	"node_automation_pv_zone_affinity_stranded",
+	"node_automation_job_tracking_wedge",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

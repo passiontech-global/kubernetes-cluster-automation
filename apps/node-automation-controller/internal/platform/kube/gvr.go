@@ -376,6 +376,8 @@ var (
 	// ---------------------------------------------------------------
 	GVRResourceClaim = schema.GroupVersionResource{
 		Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims"}
+	GVRResourceSlice = schema.GroupVersionResource{
+		Group: "resource.k8s.io", Version: "v1", Resource: "resourceslices"}
 
 	// ---------------------------------------------------------------
 	// VictoriaMetrics & Prometheus Operator scrape CRDs
@@ -401,6 +403,20 @@ var (
 		GVRKarpenterNodeClaim, GVRKarpenterNodeClaimV1Beta1}
 	GVRCAPIMachine = schema.GroupVersionResource{
 		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "machines"}
+	GVRCAPIMachineHealthCheck = schema.GroupVersionResource{
+		Group: "cluster.x-k8s.io", Version: "v1beta1", Resource: "machinehealthchecks"}
+	GVRKubeadmControlPlane = schema.GroupVersionResource{
+		Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Resource: "kubeadmcontrolplanes"}
+
+	// ---------------------------------------------------------------
+	// Kubernetes native StorageVersionMigration (crd-stored-versions-guard).
+	// ---------------------------------------------------------------
+	GVRStorageVersionMigrationV1Beta1 = schema.GroupVersionResource{
+		Group: "storagemigration.k8s.io", Version: "v1beta1", Resource: "storageversionmigrations"}
+	GVRStorageVersionMigrationV1Alpha1 = schema.GroupVersionResource{
+		Group: "storagemigration.k8s.io", Version: "v1alpha1", Resource: "storageversionmigrations"}
+	StorageVersionMigrationGVRs = []schema.GroupVersionResource{
+		GVRStorageVersionMigrationV1Beta1, GVRStorageVersionMigrationV1Alpha1}
 
 	// ---------------------------------------------------------------
 	// Flux Image Automation (flux-image-automation-guard).

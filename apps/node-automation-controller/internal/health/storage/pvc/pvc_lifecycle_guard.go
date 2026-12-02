@@ -98,6 +98,11 @@ var (
 		Name: "node_automation_csi_storage_capacity_issue",
 		Help: "1 while a storage.k8s.io/v1 CSIStorageCapacity has capacity == 0 or is orphaned for deleted nodes.",
 	}, []string{"namespace", "name", "reason"})
+
+	pvZoneAffinityStrandedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_pv_zone_affinity_stranded",
+		Help: "1 while a Pending Pod is stranded >=10m by a PV spec.nodeAffinity zone constraint (zone_zero_nodes, zone_all_cordoned, or node_taint_mismatch).",
+	}, []string{"namespace", "pod", "pv", "zone", "reason"})
 )
 
 func init() {
@@ -111,6 +116,7 @@ func init() {
 		orphanSTSPVCGauge,
 		pvcPopulatorMissingGauge,
 		csiStorageCapacityGauge,
+		pvZoneAffinityStrandedGauge,
 	)
 }
 
@@ -128,15 +134,16 @@ type pvcLifecycleGuardCheck struct {
 	orphanSTSSeen state.FirstSeenLedger
 	populatorSeen state.FirstSeenLedger
 
-	pendingEmitted   state.GaugeLedger[string]
-	fsgroupEmitted   state.GaugeLedger[string]
-	pvEmitted        state.GaugeLedger[string]
-	scDefaultEmitted state.GaugeLedger[string]
-	rwoEmitted       state.GaugeLedger[string]
-	csiEmitted       state.GaugeLedger[string]
-	orphanSTSEmitted state.GaugeLedger[string]
-	populatorEmitted state.GaugeLedger[string]
-	capacityEmitted  state.GaugeLedger[string]
+	pendingEmitted      state.GaugeLedger[string]
+	fsgroupEmitted      state.GaugeLedger[string]
+	pvEmitted           state.GaugeLedger[string]
+	scDefaultEmitted    state.GaugeLedger[string]
+	rwoEmitted          state.GaugeLedger[string]
+	csiEmitted          state.GaugeLedger[string]
+	orphanSTSEmitted    state.GaugeLedger[string]
+	populatorEmitted    state.GaugeLedger[string]
+	capacityEmitted     state.GaugeLedger[string]
+	zoneAffinityEmitted state.GaugeLedger[string]
 
 	rwoHeals       state.CooldownSet
 	csiHeals       state.CooldownSet
@@ -164,7 +171,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.csiHeals.PruneExpired(now, csiTaintCooldown)
 	c.orphanSTSHeals.PruneExpired(now, orphanSTSPVCCooldown)
 
-	var pendingRep, fsgroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, populatorRep, capacityRep, summaryRep probefw.SweepReport
+	var pendingRep, fsgroupRep, pvRep, scDefaultRep, rwoRep, csiRep, orphanSTSRep, populatorRep, capacityRep, zoneAffinityRep, summaryRep probefw.SweepReport
 
 	c.scanPVCsAndFSGroup(ctx, log, now, &pendingRep, &fsgroupRep, &summaryRep)
 	c.scanReleasedPVs(ctx, log, now, &pvRep, &summaryRep)
@@ -174,6 +181,7 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.scanOrphanStatefulSetPVCs(ctx, log, now, &orphanSTSRep, &summaryRep)
 	c.scanVolumePopulators(ctx, log, now, &populatorRep, &summaryRep)
 	c.scanCSIStorageCapacities(ctx, log, now, &capacityRep, &summaryRep)
+	c.scanPVZoneAffinityStranding(ctx, log, now, &zoneAffinityRep, &summaryRep)
 
 	pendingRep.Close(&c.pendingEmitted, pvcPendingDeadlockGauge.DeleteLabelValues)
 	fsgroupRep.Close(&c.fsgroupEmitted, podFSGroupStallGauge.DeleteLabelValues)
@@ -184,5 +192,6 @@ func (c *pvcLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	orphanSTSRep.Close(&c.orphanSTSEmitted, orphanSTSPVCGauge.DeleteLabelValues)
 	populatorRep.Close(&c.populatorEmitted, pvcPopulatorMissingGauge.DeleteLabelValues)
 	capacityRep.Close(&c.capacityEmitted, csiStorageCapacityGauge.DeleteLabelValues)
+	zoneAffinityRep.Close(&c.zoneAffinityEmitted, pvZoneAffinityStrandedGauge.DeleteLabelValues)
 	return summaryRep.Verdict("pvc lifecycle guard: ", ", ")
 }

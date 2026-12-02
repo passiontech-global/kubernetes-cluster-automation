@@ -81,6 +81,7 @@ func init() {
 		nodeClaimConsolidationThrashGauge,
 		capiPausedForgottenGauge,
 		cloudNetworkQuotaExhaustedGauge,
+		capiControlDegradedGauge,
 		nodeClaimNodeClassDriftGauge)
 }
 
@@ -90,14 +91,15 @@ type nodeClaimGuardCheck struct {
 	gcEnabled         bool
 	antiThrashEnabled bool
 
-	firstSeen         state.FirstSeenLedger
-	emitted           state.GaugeLedger[string]
-	emittedPoolSat    state.GaugeLedger[string]
-	emittedThrash     state.GaugeLedger[string]
-	emittedCAPIPaused state.GaugeLedger[string]
-	emittedCloudQuota state.GaugeLedger[string]
-	emittedNodeClass  state.GaugeLedger[string]
-	eventCooldown     state.CooldownSet
+	firstSeen          state.FirstSeenLedger
+	emitted            state.GaugeLedger[string]
+	emittedPoolSat     state.GaugeLedger[string]
+	emittedThrash      state.GaugeLedger[string]
+	emittedCAPIPaused  state.GaugeLedger[string]
+	emittedCAPIControl state.GaugeLedger[string]
+	emittedCloudQuota  state.GaugeLedger[string]
+	emittedNodeClass   state.GaugeLedger[string]
+	eventCooldown      state.CooldownSet
 }
 
 // NewAutoscalerNodeClaimGuard constructs the autoscaler-nodeclaim-guard check,
@@ -123,6 +125,7 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 	var capiPausedRep probefw.SweepReport
+	var capiControlRep probefw.SweepReport
 	var cloudQuotaRep probefw.SweepReport
 	var nodeClassRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
@@ -131,6 +134,7 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	ncOK := false
 	machinesOK := false
 	var capiPausedFailedKinds map[string]bool
+	var capiControlFailedKinds map[string]bool
 	var nodeClassFailedKinds map[string]bool
 
 	if c.Dyn != nil {
@@ -141,9 +145,11 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
 		var hasCAPIObjs bool
 		hasCAPIObjs, capiPausedFailedKinds = c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
+		var hasCAPIControlObjs bool
+		hasCAPIControlObjs, capiControlFailedKinds = c.scanCAPIControlHealth(ctx, log, now, &rep, &capiControlRep, liveFirstSeen)
 		var hasNodeClassObjs bool
 		hasNodeClassObjs, nodeClassFailedKinds = c.scanKarpenterNodeClassAndDrift(ctx, log, now, claims, ncOK, &rep, &nodeClassRep, liveFirstSeen)
-		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs || hasNodeClassObjs
+		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs || hasCAPIControlObjs || hasNodeClassObjs
 	}
 	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
 	casOK := c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
@@ -158,11 +164,16 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		if !machinesOK && strings.HasPrefix(k, "machine/") {
 			return true
 		}
-		if c.Dyn == nil && (strings.HasPrefix(k, "capi-paused/") || strings.HasPrefix(k, "nodeclass/") || strings.HasPrefix(k, "nodepool/")) {
+		if c.Dyn == nil && (strings.HasPrefix(k, "capi-paused/") || strings.HasPrefix(k, "capi-ctrl/") || strings.HasPrefix(k, "nodeclass/") || strings.HasPrefix(k, "nodepool/")) {
 			return true
 		}
 		for kind := range capiPausedFailedKinds {
 			if strings.HasPrefix(k, "capi-paused/"+kind+"/") {
+				return true
+			}
+		}
+		for kind := range capiControlFailedKinds {
+			if strings.HasPrefix(k, "capi-ctrl/"+kind+"/") {
 				return true
 			}
 		}
@@ -185,6 +196,7 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	capiPausedRep.Close(&c.emittedCAPIPaused, capiPausedForgottenGauge.DeleteLabelValues)
+	capiControlRep.Close(&c.emittedCAPIControl, capiControlDegradedGauge.DeleteLabelValues)
 	cloudQuotaRep.Close(&c.emittedCloudQuota, cloudNetworkQuotaExhaustedGauge.DeleteLabelValues)
 	nodeClassRep.Close(&c.emittedNodeClass, nodeClaimNodeClassDriftGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, nodeClaimStuckGauge.DeleteLabelValues,

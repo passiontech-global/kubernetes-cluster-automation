@@ -76,19 +76,25 @@ func init() {
 type podTerminatingSigkillGuardCheck struct {
 	*probefw.Deps
 
-	cleanupEnabled bool
+	cleanupEnabled          bool
+	jobTrackingStripEnabled bool
 
-	termEmitted    state.GaugeLedger[string]
-	sigkillEmitted state.GaugeLedger[string]
-	eventCooldown  state.CooldownSet
+	termEmitted          state.GaugeLedger[string]
+	sigkillEmitted       state.GaugeLedger[string]
+	jobTrackingEmitted   state.GaugeLedger[string]
+	jobTrackingFirstSeen state.FirstSeenLedger
+	jobTrackingStreak    state.StreakLedger
+	eventCooldown        state.CooldownSet
 }
 
 // NewPodTerminatingSigkillGuard constructs the pod-terminating-sigkill-guard check,
-// resolving NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED once at construction.
+// resolving NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED and
+// NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED once at construction.
 func NewPodTerminatingSigkillGuard(d *probefw.Deps) probefw.Check {
 	return &podTerminatingSigkillGuardCheck{
-		Deps:           d,
-		cleanupEnabled: envx.Gate("NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED", false),
+		Deps:                    d,
+		cleanupEnabled:          envx.Gate("NODE_AUTOMATION_READY_TERMINATING_CLEANUP_ENABLED", false),
+		jobTrackingStripEnabled: envx.Gate("NODE_AUTOMATION_JOB_TRACKING_STRIP_ENABLED", true),
 	}
 }
 
@@ -124,7 +130,7 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
 	}
 
-	var termRep, sigkillRep, summaryRep probefw.SweepReport
+	var termRep, sigkillRep, jobTrackingRep, summaryRep probefw.SweepReport
 
 	vas, vaErr := c.AllVolumeAttachments(ctx)
 	vaVerified := vaErr == nil || kube.IsCRDAbsent(vaErr)
@@ -258,8 +264,11 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 		c.maybeForceDeleteStuckTerminatingPods(ctx, log, now, termFindings)
 	}
 
+	c.scanJobTrackingAndIndexedDeadlocks(ctx, log, now, pods, &jobTrackingRep, &summaryRep)
+
 	termRep.Close(&c.termEmitted, podTerminatingStuckGauge.DeleteLabelValues)
 	sigkillRep.Close(&c.sigkillEmitted, podNonOOMSigkillGauge.DeleteLabelValues)
+	jobTrackingRep.Close(&c.jobTrackingEmitted, jobTrackingWedgeGauge.DeleteLabelValues)
 	return summaryRep.Verdict("pod terminating/sigkill issues: ", ", ")
 }
 

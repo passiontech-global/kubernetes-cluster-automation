@@ -28,6 +28,7 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -78,12 +79,17 @@ func init() {
 type draClaimWedgeGuardCheck struct {
 	*probefw.Deps
 
-	minAge           time.Duration
-	remediateEnabled bool
+	minAge                time.Duration
+	remediateEnabled      bool
+	sliceRemediateEnabled bool
 
-	firstSeen     state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	firstSeen      state.FirstSeenLedger
+	emitted        state.GaugeLedger[string]
+	sliceFirstSeen state.FirstSeenLedger
+	sliceStreak    state.StreakLedger
+	sliceEmitted   state.GaugeLedger[string]
+	sliceHeals     state.CooldownSet
+	eventCooldown  state.CooldownSet
 }
 
 // NewDRAClaimWedgeGuardCheck constructs the dra-claim-wedge-guard check,
@@ -94,9 +100,10 @@ func NewDRAClaimWedgeGuardCheck(d *probefw.Deps) probefw.Check {
 		minAge = draClaimDefaultMinAge
 	}
 	return &draClaimWedgeGuardCheck{
-		Deps:             d,
-		minAge:           minAge,
-		remediateEnabled: envx.Gate("NODE_AUTOMATION_DRA_CLAIM_REMEDIATE_ENABLED", true),
+		Deps:                  d,
+		minAge:                minAge,
+		remediateEnabled:      envx.Gate("NODE_AUTOMATION_DRA_CLAIM_REMEDIATE_ENABLED", true),
+		sliceRemediateEnabled: envx.Gate("NODE_AUTOMATION_DRA_SLICE_REMEDIATE_ENABLED", true),
 	}
 }
 
@@ -113,31 +120,43 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		return *r
 	}
 
-	var rep probefw.SweepReport
+	var rep, sliceRep probefw.SweepReport
 	rawClaims, err := c.AllUnstructured(ctx, kube.GVRResourceClaim)
 	switch {
 	case kube.IsCRDAbsent(err):
 		c.firstSeen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
-			"dra resourceclaims wedged: ", ", ")
 	case apierrors.IsForbidden(err):
 		log.V(1).Info("ResourceClaim list skipped (403)", "error", err)
 		rep.CarryLedger(&c.emitted, "resourceclaim list forbidden (403)")
-		return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
-			"dra resourceclaims wedged: ", ", ")
 	case err != nil:
+		sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list resourceclaims: %w", err)}
-	}
-
-	if len(rawClaims) == 0 {
+	case len(rawClaims) == 0:
 		c.firstSeen.Prune(func(string) bool { return false })
-		return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
-			"dra resourceclaims wedged: ", ", ")
+	default:
+		if claimsErr := c.auditWedgedResourceClaims(ctx, log, now, minAge, rawClaims, &rep); claimsErr != nil {
+			sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
+			return probefw.Result{Infra: claimsErr}
+		}
 	}
 
+	c.scanDRAResourceSlices(ctx, log, now, minAge, &sliceRep, &rep)
+	sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
+	return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
+		"dra resourceclaims wedged: ", ", ")
+}
+
+func (c *draClaimWedgeGuardCheck) auditWedgedResourceClaims(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	minAge time.Duration,
+	rawClaims []unstructured.Unstructured,
+	rep *probefw.SweepReport,
+) error {
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+		return fmt.Errorf("list pods: %w", err)
 	}
 	nodes, nodesErr := c.AllNodes(ctx)
 	nodesKnown := nodesErr == nil
@@ -250,8 +269,7 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-	return rep.Result(&c.emitted, draClaimWedgedGauge.DeleteLabelValues,
-		"dra resourceclaims wedged: ", ", ")
+	return nil
 }
 
 func (c *draClaimWedgeGuardCheck) claimPersisted(
