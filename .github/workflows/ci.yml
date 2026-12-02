@@ -97,7 +97,7 @@ jobs:
                 nac=true ;;
               apps/webhook-dispatcher/*)
                 wd=true ;;
-              libs/hostkit/envx/*|libs/hostkit/httpx/*|libs/hostkit/logx/*|libs/hostkit/go.mod|libs/hostkit/go.sum|mise.toml)
+              libs/hostkit/concourseauth/*|libs/hostkit/envx/*|libs/hostkit/httpx/*|libs/hostkit/logx/*|libs/hostkit/go.mod|libs/hostkit/go.sum|mise.toml)
                 nac=true; wd=true ;;
             esac
           done <<< "$changed"
@@ -135,11 +135,43 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "$BASE_REF"
           changed=$(git diff --name-only FETCH_HEAD...HEAD)
-          if ! grep -Eq '(^|/)(go\.(mod|sum)|.*\.go)$|^mise\.toml$' <<< "$changed"; then
-            echo "No Go or dependency files changed; skipping govulncheck."
+          scan_hk=false scan_jinja=false scan_whd=false scan_nac=false scan_nha=false
+          while IFS= read -r p; do
+            case "$p" in
+              "" ) continue ;;
+              mise.toml)
+                scan_hk=true; scan_jinja=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
+              libs/hostkit/concourseauth/*.go)
+                scan_hk=true; scan_whd=true; scan_nac=true ;;
+              libs/hostkit/fsx/*.go)
+                scan_hk=true; scan_nha=true ;;
+              libs/hostkit/ledger/*.go|libs/hostkit/nodecond/*.go|libs/hostkit/timex/*.go)
+                scan_hk=true; scan_nac=true; scan_nha=true ;;
+              libs/hostkit/envdoc/*.go|libs/hostkit/releaseglob/*.go)
+                scan_hk=true ;;
+              libs/hostkit/go.mod|libs/hostkit/go.sum|libs/hostkit/*.go|libs/hostkit/*/*.go)
+                scan_hk=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
+              libs/jinja/go.mod|libs/jinja/go.sum|libs/jinja/*.go)
+                scan_jinja=true; scan_nha=true ;;
+              apps/webhook-dispatcher/*.go|apps/webhook-dispatcher/*/*.go|apps/webhook-dispatcher/*/*/*.go|apps/webhook-dispatcher/go.mod|apps/webhook-dispatcher/go.sum)
+                scan_whd=true ;;
+              apps/node-automation-controller/*.go|apps/node-automation-controller/*/*.go|apps/node-automation-controller/*/*/*.go|apps/node-automation-controller/*/*/*/*.go|apps/node-automation-controller/*/*/*/*/*.go|apps/node-automation-controller/*/*/*/*/*/*.go|apps/node-automation-controller/go.mod|apps/node-automation-controller/go.sum)
+                scan_nac=true ;;
+              apps/node-host-agent/*.go|apps/node-host-agent/*/*.go|apps/node-host-agent/*/*/*.go|apps/node-host-agent/*/*/*/*.go|apps/node-host-agent/*/*/*/*/*.go|apps/node-host-agent/*/*/*/*/*/*.go|apps/node-host-agent/go.mod|apps/node-host-agent/go.sum)
+                scan_nha=true ;;
+            esac
+          done <<< "$changed"
+          modules=()
+          $scan_hk && modules+=(libs/hostkit)
+          $scan_jinja && modules+=(libs/jinja)
+          $scan_whd && modules+=(apps/webhook-dispatcher)
+          $scan_nac && modules+=(apps/node-automation-controller)
+          $scan_nha && modules+=(apps/node-host-agent)
+          if [ ${#modules[@]} -eq 0 ]; then
+            echo "No affected Go modules changed; skipping govulncheck."
             exit 0
           fi
-          for m in libs/hostkit libs/jinja apps/webhook-dispatcher apps/node-automation-controller apps/node-host-agent; do
+          for m in "${modules[@]}"; do
             echo "::group::govulncheck $m"
             (cd "$m" && govulncheck ./...)
             echo "::endgroup::"
@@ -255,6 +287,7 @@ jobs:
               elif ($p | startswith("libs/hostkit/envx/")) or ($p | startswith("libs/hostkit/httpx/")) or $p == "libs/hostkit/go.mod" or $p == "libs/hostkit/go.sum" then
                 ["node-host-agent","node-automation-controller","webhook-dispatcher"]
               elif ($p | startswith("libs/hostkit/logx/")) then ["node-host-agent","node-automation-controller","webhook-dispatcher"]
+              elif ($p | startswith("libs/hostkit/concourseauth/")) then ["node-automation-controller","webhook-dispatcher"]
               elif ($p | startswith("libs/hostkit/nodecond/")) or ($p | startswith("libs/hostkit/timex/")) then ["node-host-agent","node-automation-controller"]
               elif ($p | startswith("libs/hostkit/fsx/")) then ["node-host-agent"]
               elif ($p | startswith("libs/hostkit/ledger/")) then ["node-host-agent","node-automation-controller"]

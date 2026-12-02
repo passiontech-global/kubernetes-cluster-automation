@@ -13,10 +13,11 @@ on:
     paths:
       - "apps/webhook-dispatcher/**"
       # Only the hostkit subpackages this app actually imports
-      # (envx/httpx/logx) — see the controller workflow for
-      # why the blanket libs/hostkit/** glob is avoided.
+      # (concourseauth/envx/httpx/logx) — see the controller workflow
+      # for why the blanket libs/hostkit/** glob is avoided.
       # envdoc is test-only tooling (excluded by go list -deps ./cmd/...).
       # Enforced by internal/releaseglob (go list -deps vs this list).
+      - "libs/hostkit/concourseauth/**"
       - "libs/hostkit/envx/**"
       - "libs/hostkit/httpx/**"
       - "libs/hostkit/logx/**"
@@ -55,6 +56,6 @@ jobs:
     uses: ./.github/workflows/release-app.yml
     with:
       app: webhook-dispatcher
-      lib_paths: "libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/logx/** libs/hostkit/go.mod libs/hostkit/go.sum"
+      lib_paths: "libs/hostkit/concourseauth/** libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/logx/** libs/hostkit/go.mod libs/hostkit/go.sum"
       version: ${{ inputs.version || '' }}
       prerelease: ${{ inputs.prerelease || false }}

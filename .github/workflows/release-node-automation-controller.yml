@@ -13,11 +13,13 @@ on:
     paths:
       - "apps/node-automation-controller/**"
       # Only the hostkit subpackages this app actually imports
-      # (envx/httpx/ledger/nodecond/timex + transitive logx) — a blanket
-      # libs/hostkit/** would fire releases on fsx-side changes the
-      # controller never consumes, producing empty releases.
-      # envdoc is test-only tooling (excluded by go list -deps ./cmd/...).
-      # Enforced by internal/releaseglob (go list -deps vs this list).
+      # (concourseauth/envx/httpx/ledger/nodecond/timex + transitive
+      # logx) — a blanket libs/hostkit/** would fire releases on
+      # fsx-side changes the controller never consumes, producing empty
+      # releases. envdoc is test-only tooling (excluded by go list
+      # -deps ./cmd/...). Enforced by internal/releaseglob (go list
+      # -deps vs this list).
+      - "libs/hostkit/concourseauth/**"
       - "libs/hostkit/envx/**"
       - "libs/hostkit/httpx/**"
       - "libs/hostkit/ledger/**"
@@ -59,9 +61,9 @@ jobs:
     uses: ./.github/workflows/release-app.yml
     with:
       app: node-automation-controller
-      # All seven hostkit subpackages the controller consumes, direct
+      # All eight hostkit subpackages the controller consumes, direct
       # or transitive (envx/nodecond/timex pull logx where they log).
-      lib_paths: "libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/nodecond/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"
+      lib_paths: "libs/hostkit/concourseauth/** libs/hostkit/envx/** libs/hostkit/httpx/** libs/hostkit/ledger/** libs/hostkit/logx/** libs/hostkit/nodecond/** libs/hostkit/timex/** libs/hostkit/go.mod libs/hostkit/go.sum"
       version: ${{ inputs.version || '' }}
       prerelease: ${{ inputs.prerelease || false }}
       legacy_v_tags: true
