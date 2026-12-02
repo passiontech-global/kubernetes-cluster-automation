@@ -11,10 +11,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
@@ -37,35 +37,26 @@ type cjPromMetrics struct {
 	ok             bool
 	autoDetect     bool
 	obsBackendMode promq.ObsBackendMode
+	resolver       *promq.EndpointResolver
+	mu             sync.Mutex
 }
 
 // newConcoursePromMetrics resolves the Prometheus/VictoriaMetrics
 // endpoint once at Setup (honoring HEALTH_PROMETHEUS_QUERY_URL,
-// HEALTH_HTTP_CONTENT_URL, and NODE_AUTOMATION_OBS_BACKEND).
+// HEALTH_HTTP_CONTENT_URL, and NODE_AUTOMATION_OBS_BACKEND) via
+// promq.EndpointResolver (B6: absent backend never falls back to default).
 func newConcoursePromMetrics() *cjPromMetrics {
-	mode := promq.EnvObsBackendMode()
-	promExplicit := envx.IsSet("HEALTH_PROMETHEUS_QUERY_URL")
-	httpExplicit := envx.IsSet("HEALTH_HTTP_CONTENT_URL")
-	if !promExplicit && !httpExplicit {
-		return &cjPromMetrics{
-			endpoint:       promq.DefaultTargetForMode(mode).QueryURL,
-			client:         promq.Client{Timeout: cjPromQueryTimeout},
-			ok:             true,
-			autoDetect:     true,
-			obsBackendMode: mode,
-		}
-	}
-	endpoint, err := promq.ResolveEndpoint(
-		envx.Getenv("HEALTH_PROMETHEUS_QUERY_URL", ""),
-		envx.Getenv("HEALTH_HTTP_CONTENT_URL", cjPromFallbackURL))
-	if err != nil {
+	resolver := promq.NewEndpointResolverFromEnv(cjPromFallbackURL)
+	if !resolver.AutoDetect && resolver.ExplicitEndpoint == "" {
 		return &cjPromMetrics{}
 	}
 	return &cjPromMetrics{
-		endpoint:       endpoint,
+		endpoint:       resolver.ExplicitEndpoint,
 		client:         promq.Client{Timeout: cjPromQueryTimeout},
 		ok:             true,
-		obsBackendMode: mode,
+		autoDetect:     resolver.AutoDetect,
+		obsBackendMode: resolver.Mode,
+		resolver:       resolver,
 	}
 }
 
@@ -83,9 +74,20 @@ func (m *cjPromMetrics) queryNodeGaugeMax(ctx context.Context, metric, node stri
 	}
 	endpoint := m.endpoint
 	if m.autoDetect {
-		if target, detected := promq.AutoDetectTarget(ctx, m.client.HTTP, m.obsBackendMode); detected || target.QueryURL != "" {
-			endpoint = target.QueryURL
+		m.mu.Lock()
+		if m.resolver == nil {
+			m.resolver = &promq.EndpointResolver{
+				AutoDetect: true,
+				Mode:       m.obsBackendMode,
+			}
 		}
+		r := m.resolver
+		m.mu.Unlock()
+		ep, detected := r.Resolve(ctx, m.client.HTTP)
+		if !detected || ep == "" {
+			return 0, false, nil
+		}
+		endpoint = ep
 	}
 	if endpoint == "" {
 		return 0, false, nil

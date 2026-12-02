@@ -1,25 +1,26 @@
 // Minimal Concourse ATC HTTP client (Concourse 8.3.2) — net/http
-// only, replaces the fly binary the bash janitor downloaded from
-// /api/v1/cli on every run. Only the calls the janitor needs are
-// implemented: OAuth2 password-grant login, workers list, land, prune.
+// + hostkit/concourseauth, replacing the fly binary the bash janitor
+// downloaded from /api/v1/cli on every run. Only the calls the janitor
+// needs are implemented: dual-mode OAuth2/Basic login, workers list,
+// land, prune.
 package concoursejanitor
 
 import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
-	maxATCTokenBytes = 64 << 10 // 64 KiB OAuth2 token response cap
+	maxATCTokenBytes = 64 << 10 // 64 KiB OAuth2 token response cap (kept for test contract)
 	maxATCAPIBytes   = 4 << 20  // 4 MiB ATC API response cap
 )
 
@@ -39,68 +40,34 @@ func decodeBoundedJSON(r io.Reader, maxBytes int64, out any) error {
 
 // atcClient is the production atcIface.
 type atcClient struct {
-	base  string
-	hc    *http.Client
-	token string // "Bearer <token>", set by login
-	// user/pass memoize the last SUCCESSFUL login's credentials so
-	// doJSON can re-authenticate once when a 401 says the Dex token
-	// expired mid-run (a 190m run outlives the ~1h token TTL). Calls
-	// are strictly sequential within one run — no locking.
-	user, pass string
+	base string
+	hc   *http.Client
+	auth *concourseauth.TokenSource
 }
 
 func newATCClient(base string, hc *http.Client) *atcClient {
 	return &atcClient{base: strings.TrimRight(base, "/"), hc: hc}
 }
 
-// login performs the OAuth2 password grant against skymarshal's
-// dex-backed token issuer — the same flow `fly login -u -p` uses on
-// Concourse ≥3.15 (fly/commands/login.go passwordGrant): the public
-// client credentials fly:Zmx5 travel as HTTP Basic auth while the form
-// carries grant_type=password and the user's own basic-auth
-// credentials. Response is the standard RFC 6749 shape
-// {"access_token","token_type"}.
-//
-// NOTE: the old `/api/v1/teams/:team/auth/token` GET+Basic endpoint is
-// a Concourse ≤3.14 relic and does not exist on 8.x — do not "fix" the
-// URL back to it. Any failure here is a real error; the caller
-// degrades to flyOK=false (land/drain/prune skipped, pod delete still
-// runs — same fail-open semantics as the bash janitor).
+// login configures a concourseauth.TokenSource and primes the initial
+// credential (trying /sky/issuer/token, falling back to /sky/token, and
+// latching Basic auth only when both token endpoints return 404/405).
+// Any failure here is a real error; the caller degrades to flyOK=false.
 func (c *atcClient) login(ctx context.Context, user, pass string) error {
-	form := url.Values{
-		"grant_type": {"password"},
-		"scope":      {"openid profile email federated:id groups"},
-		"username":   {user},
-		"password":   {pass},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.base+"/sky/issuer/token", strings.NewReader(form.Encode()))
+	ts := concourseauth.NewTokenSource(concourseauth.Config{
+		BaseURL:    c.base,
+		User:       user,
+		Password:   pass,
+		HTTPClient: c.hc,
+	})
+	probeReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/v1/workers", nil)
 	if err != nil {
 		return err
 	}
-	// fly's hardcoded public client_id/client_secret — identical for
-	// every fly binary in the world (fly/commands/login.go).
-	req.SetBasicAuth("fly", "Zmx5")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
-	if err != nil {
+	if _, err := ts.Authorize(ctx, probeReq); err != nil {
 		return err
 	}
-	defer httpx.DrainAndClose(resp.Body, 64<<10)
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("atc token: status %s", resp.Status)
-	}
-	var tok struct {
-		AccessToken string `json:"access_token"`
-	}
-	if err := decodeBoundedJSON(resp.Body, maxATCTokenBytes, &tok); err != nil {
-		return fmt.Errorf("atc token decode: %w", err)
-	}
-	if tok.AccessToken == "" {
-		return errors.New("atc token response has no access_token")
-	}
-	c.token = "Bearer " + tok.AccessToken
-	c.user, c.pass = user, pass
+	c.auth = ts
 	return nil
 }
 
@@ -128,12 +95,8 @@ func (c *atcClient) workerState(ctx context.Context, name string) (string, error
 }
 
 // landWorker PUTs /api/v1/workers/<name>/land — ATC stops scheduling
-// new builds onto the worker. Concourse ≥8 requires a JSON body
-// carrying the worker's team: workerserver/land.go decodes an
-// atc.Worker and 400s on a decode failure or team mismatch, so the
-// pre-8.x empty-body shape always fails — fly reads the team from
-// ListWorkers, and so does this. Worker routes are still NOT
-// team-scoped in the URL itself (atc/routes.go).
+// new builds onto the worker. Concourse >=8 requires a JSON body
+// carrying the worker's team.
 func (c *atcClient) landWorker(ctx context.Context, name string) error {
 	var workers []workerRef
 	if err := c.doJSON(ctx, http.MethodGet, c.base+"/api/v1/workers", &workers); err != nil {
@@ -163,14 +126,8 @@ func (c *atcClient) pruneWorker(ctx context.Context, name string) error {
 		fmt.Sprintf("%s/api/v1/workers/%s/prune", c.base, url.PathEscape(name)), nil)
 }
 
-// doJSON runs an authenticated request; a non-2xx status is an error
-// carrying the status line. A 401 means the token issued at login
-// expired mid-run — the whole-run bound (cjRunTimeout) outlives the
-// Dex token TTL, and every later call would 401: drain would then
-// read the land confirmation as a land FAILURE and delete the worker
-// pod undrained. doJSON therefore re-logins with the stored
-// credentials and retries the request EXACTLY once — no loop; a
-// second 401 (or a failed re-login) surfaces as the error it is.
+// doJSON runs an authenticated request; a 401 invalidates the failed
+// bearer token (or recovers Basic -> Auto) and retries once.
 func (c *atcClient) doJSON(ctx context.Context, method, endpoint string, out any) error {
 	return c.doJSONBody(ctx, method, endpoint, nil, out)
 }
@@ -178,53 +135,60 @@ func (c *atcClient) doJSON(ctx context.Context, method, endpoint string, out any
 // doJSONBody is doJSON with a request body (land's team payload);
 // a non-nil body is sent as application/json.
 func (c *atcClient) doJSONBody(ctx context.Context, method, endpoint string, body []byte, out any) error {
-	status, err := c.atcDo(ctx, method, endpoint, body, out)
-	if err == nil || status != http.StatusUnauthorized {
+	status, usedToken, authErr, err := c.atcDo(ctx, method, endpoint, body, out)
+	if err == nil && authErr == nil {
+		return nil
+	}
+	if authErr != nil {
+		return authErr
+	}
+	if status != http.StatusUnauthorized || c.auth == nil {
 		return err
 	}
-	if err := c.relogin(ctx); err != nil {
-		return fmt.Errorf("atc re-login after 401 on %s %s: %w", method, endpoint, err)
+	if usedToken != "" {
+		c.auth.InvalidateToken(usedToken)
+	} else if !c.auth.RecoverBasicOn401() {
+		return err
 	}
-	_, err = c.atcDo(ctx, method, endpoint, body, out)
-	return err
-}
-
-// relogin re-authenticates with the credentials of the last
-// successful login — a no-op-friendly passthrough to login when they
-// were never stored (the request then fails like the expired token
-// did).
-func (c *atcClient) relogin(ctx context.Context) error {
-	return c.login(ctx, c.user, c.pass)
+	_, _, retryAuthErr, retryErr := c.atcDo(ctx, method, endpoint, body, out)
+	if retryAuthErr != nil {
+		return fmt.Errorf("atc re-login after 401 on %s %s: %w", method, endpoint, retryAuthErr)
+	}
+	return retryErr
 }
 
 // atcDo issues ONE authenticated request; status is the HTTP status
-// code (0 on transport error) and err the transport/status/decode
-// error — a non-2xx status is an error carrying the status line.
-func (c *atcClient) atcDo(ctx context.Context, method, endpoint string, body []byte, out any) (int, error) {
+// code (0 on transport/auth error), usedToken is the bearer token used
+// (if any), authErr separates token-minting failures from request errors.
+func (c *atcClient) atcDo(ctx context.Context, method, endpoint string, body []byte, out any) (int, string, error, error) {
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, rdr)
 	if err != nil {
-		return 0, err
+		return 0, "", nil, err
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", c.token)
+	var usedToken string
+	if c.auth != nil {
+		usedToken, err = c.auth.Authorize(ctx, req)
+		if err != nil {
+			return 0, "", err, err
+		}
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.hc.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
-		return 0, err
+		return 0, usedToken, nil, err
 	}
 	defer httpx.DrainAndClose(resp.Body, 64<<10)
 	if resp.StatusCode/100 != 2 {
-		return resp.StatusCode, fmt.Errorf("atc %s %s: status %s", method, endpoint, resp.Status)
+		return resp.StatusCode, usedToken, nil, fmt.Errorf("atc %s %s: status %s", method, endpoint, resp.Status)
 	}
 	if out == nil {
-		return resp.StatusCode, nil
+		return resp.StatusCode, usedToken, nil, nil
 	}
-	return resp.StatusCode, decodeBoundedJSON(resp.Body, maxATCAPIBytes, out)
+	return resp.StatusCode, usedToken, nil, decodeBoundedJSON(resp.Body, maxATCAPIBytes, out)
 }

@@ -227,9 +227,10 @@ type concourseWorkdirJanitor struct {
 	atc   atcIface
 	// dyn reads the autopilot Plan CR for maintenance-mutex
 	// signal (c) — no typed client exists for it.
-	dyn dynamic.Interface
+	dyn         dynamic.Interface
+	maintenance *maintenance.Verdict
 	// now is the clock seam — tests pin it so the mid-init-rm guard
-	// is deterministic. nil → time.Now.
+	// is deterministic. nil -> time.Now.
 	now shared.Clock
 	cfg cjConfig
 	// workerLogTail fetches the tail of the pod's concourse-worker
@@ -247,13 +248,14 @@ func Setup(d shared.Deps) error {
 	mgr, cs, dyn := d.Mgr, d.CS, d.Dyn
 	return shared.SetupWithConfig(d, newConcoursePromMetrics, func(pm *cjPromMetrics) error {
 		j := &concourseWorkdirJanitor{
-			cs:    cs,
-			queue: d.Name,
-			stats: &kubeletStatsReader{cs: cs},
-			prom:  pm,
-			atc:   newATCClient(cjATCBase, &http.Client{Timeout: cjATCTimeout, Transport: hosthttpx.PooledTransport(16, nil)}),
-			dyn:   dyn,
-			now:   shared.SystemClock,
+			cs:          cs,
+			queue:       d.Name,
+			stats:       &kubeletStatsReader{cs: cs},
+			prom:        pm,
+			atc:         newATCClient(cjATCBase, &http.Client{Timeout: cjATCTimeout, Transport: hosthttpx.PooledTransport(16, nil)}),
+			dyn:         dyn,
+			maintenance: d.Maintenance,
+			now:         shared.SystemClock,
 
 			cfg: cjConfig{
 				runTimeout:     cjRunTimeout,
@@ -272,6 +274,16 @@ func Setup(d shared.Deps) error {
 	})
 }
 
+func (j *concourseWorkdirJanitor) maintenanceActive(ctx context.Context) (bool, string, error) {
+	mctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
+	defer cancel()
+	nowFn := j.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return j.maintenance.Active(mctx, j.cs, j.dyn, nowFn())
+}
+
 func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	log := logf.FromContext(ctx)
 
@@ -279,18 +291,9 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	// deliberate maintenance is in flight (cordon/drain, kured
 	// reboot lock, autopilot upgrade). An unverifiable check errors
 	// the run: the wipe is destructive enough that "unknown" must
-	// mean "no".
-	//
-	// The mutex runs BEFORE the whole-run timeout installs, so the
-	// check gets its own bound — an apiserver hang must not pin the
-	// periodic sweep forever. One overall reqTimeout covers all
-	// three signal reads inside maintenance.MaintenanceActive (the old
-	// in-package copy wrapped each call separately; an aggregate
-	// bound is strictly tighter and avoids growing a
-	// per-call-timeout variant of the shared API).
-	mctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
-	held, why, err := maintenance.MaintenanceActive(mctx, j.cs, j.dyn)
-	cancel()
+	// mean "no". Uses d.Maintenance (*maintenance.Verdict memoized TTL
+	// + informer NodeReader cache).
+	held, why, err := j.maintenanceActive(ctx)
 	if err != nil {
 		return err
 	}
@@ -301,7 +304,7 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 	}
 
 	// Whole-run bound — replaces the CronJob's activeDeadlineSeconds.
-	ctx, cancel = context.WithTimeout(ctx, j.cfg.runTimeout)
+	ctx, cancel := context.WithTimeout(ctx, j.cfg.runTimeout)
 	defer cancel()
 
 	// ATC login is fail-open: on any failure land/drain/prune are
@@ -339,9 +342,7 @@ func (j *concourseWorkdirJanitor) run(ctx context.Context) error {
 		// operator works fights them exactly like the pre-cycle check
 		// prevents for the first worker. Same fail-closed contract: an
 		// unverifiable check errors the run, "unknown" means "no".
-		mctx, mcancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
-		held, why, merr := maintenance.MaintenanceActive(mctx, j.cs, j.dyn)
-		mcancel()
+		held, why, merr := j.maintenanceActive(ctx)
 		if merr != nil {
 			return merr
 		}

@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	hosthttpx "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 // StreamPodMetrics GETs http://ip:port/metrics through client and streams
@@ -51,43 +53,22 @@ func StreamPodMetrics(ctx context.Context, client *http.Client,
 	if err != nil {
 		return err
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) //nolint:bodyclose // closed via hosthttpx.DrainAndClose
 	if err != nil {
 		return err
 	}
-	defer func() {
-		// Drain before Close (bounded): a body bigger than maxBytes
-		// leaves the tail unread, which makes the connection
-		// unreusable and silently kills keep-alive on client.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-	}()
+	// Drain before Close (bounded): a body bigger than maxBytes
+	// leaves the tail unread, which makes the connection
+	// unreusable and silently kills keep-alive on client.
+	defer hosthttpx.DrainAndClose(resp.Body, 64<<10)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("pod metrics endpoint returned %s", resp.Status)
 	}
-	cr := &cappedReader{r: io.LimitReader(resp.Body, maxBytes+1), max: maxBytes}
-	if err := fn(cr); err != nil {
+	br := hosthttpx.NewBoundedReader(resp.Body, maxBytes)
+	if err := fn(br); err != nil {
 		return err
 	}
-	if cr.n > maxBytes {
-		return fmt.Errorf("pod metrics endpoint body exceeds %d bytes (truncated)", maxBytes)
-	}
-	return nil
-}
-
-type cappedReader struct {
-	r   io.Reader
-	n   int64
-	max int64
-}
-
-func (c *cappedReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	if c.n > c.max {
-		return n, fmt.Errorf("pod metrics endpoint body exceeds %d bytes (truncated)", c.max)
-	}
-	return n, err
+	return br.Err()
 }
 
 // FetchPodMetrics GETs the prometheus text exposition at

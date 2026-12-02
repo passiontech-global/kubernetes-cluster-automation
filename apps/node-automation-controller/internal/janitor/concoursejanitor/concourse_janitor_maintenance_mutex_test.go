@@ -2,13 +2,16 @@ package concoursejanitor
 
 import (
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -133,5 +136,36 @@ func TestConcourseJanitorMaintenanceRecheckedPerWorker(t *testing.T) {
 		if e == "stats:node-a" || e == "delete:concourse-worker-0" {
 			t.Fatalf("worker-0 processed after maintenance went active: %v", events)
 		}
+	}
+}
+
+func TestConcourseJanitorUsesMemoizedVerdictWithinTTL(t *testing.T) {
+	var events []string
+	var nodeListCalls int
+	cs := fake.NewSimpleClientset(
+		cjWorkerSTS(2),
+		cjSettledWorkerPod("concourse-worker-0", "uid-0", "node-a", nil),
+		cjSettledWorkerPod("concourse-worker-1", "uid-1", "node-b", nil),
+		cjLocalUsers(),
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}})
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		nodeListCalls++
+		return false, nil, nil
+	})
+	st := &cjFakeStats{events: &events, calls: map[string]int{},
+		fn: func(string, int) (int64, int64, int64, error) {
+			return 10 * gib, 200 * gib, 10 * gib, nil // clean -> no wipe
+		}}
+	j := cjTestJanitor(cs, st, &cjFakeATC{events: &events, states: map[string]string{}})
+	j.maintenance = &maintenance.Verdict{}
+	now := time.Unix(1_700_000_000, 0)
+	j.now = func() time.Time { return now }
+
+	if err := j.run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-loop + 2 workers = 3 maintenance checks, all within Verdict TTL -> 1 node list.
+	if nodeListCalls != 1 {
+		t.Fatalf("nodeListCalls = %d, want 1 (memoized Verdict across workers within TTL)", nodeListCalls)
 	}
 }

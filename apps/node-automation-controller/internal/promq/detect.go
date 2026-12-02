@@ -14,7 +14,6 @@ package promq
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 // BackendKind identifies the metrics backend answering PromQL queries.
@@ -370,13 +370,12 @@ func probeHealthTarget(ctx context.Context, httpClient *http.Client, target ObsT
 	if err != nil {
 		return false
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := httpClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return false
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes))
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainOnClose))
-	_ = resp.Body.Close()
+	body, _, readErr := httpx.ReadBounded(resp.Body, maxProbeBodyBytes)
+	httpx.DrainAndClose(resp.Body, drainOnClose)
 
 	if readErr != nil || resp.StatusCode != http.StatusOK {
 		return false

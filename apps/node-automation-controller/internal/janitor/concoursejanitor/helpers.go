@@ -16,12 +16,14 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 )
 
 // atcCredentials reads the break-glass local user from the
 // concourse-web/local-users Secret (ES-managed): first line is
-// "user:password", split on the FIRST colon (the password itself may
-// contain colons).
+// "user:password" (or comma-separated list), parsed via shared
+// concourseauth.ParseLocalUsers so colon-containing passwords and
+// multi-entry lines behave identically across Concourse clients.
 func (j *concourseWorkdirJanitor) atcCredentials(ctx context.Context) (string, string, error) {
 	cctx, cancel := context.WithTimeout(ctx, j.cfg.reqTimeout)
 	defer cancel()
@@ -34,10 +36,10 @@ func (j *concourseWorkdirJanitor) atcCredentials(ctx context.Context) (string, s
 	// every login and silently degrade the whole module to
 	// delete-only mode.
 	line = strings.TrimRight(line, "\r\n")
-	user, pass, ok := strings.Cut(line, ":")
-	if !ok || user == "" {
-		return "", "", fmt.Errorf("secret %s key %s has no \"user:password\" first line",
-			cjSecretName, cjSecretKey)
+	user, pass, _, err := concourseauth.ParseLocalUsers(line)
+	if err != nil {
+		return "", "", fmt.Errorf("secret %s key %s has no \"user:password\" first line: %w",
+			cjSecretName, cjSecretKey, err)
 	}
 	return user, pass, nil
 }

@@ -14,7 +14,6 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -22,6 +21,8 @@ import (
 	"strings"
 
 	"k8s.io/client-go/rest"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
 const (
@@ -176,21 +177,6 @@ func probeTransportFromConfig(cfg *rest.Config) (http.RoundTripper, error) {
 	return rest.TransportFor(&c)
 }
 
-type cappedProbeReader struct {
-	r   io.Reader
-	n   int64
-	max int64
-}
-
-func (c *cappedProbeReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	if c.n > c.max {
-		return n, fmt.Errorf("probe response body exceeds %d bytes", c.max)
-	}
-	return n, err
-}
-
 // fetchJSON is the ONE owner of the raw-backend GET skeleton: build
 // the request, send it over the shared probe client, drain the body
 // (bounded) before close (an unread body makes the connection
@@ -206,28 +192,19 @@ func fetchJSON(ctx context.Context, client *http.Client, ip, path, accept string
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, endpointGuardMaxDrainBytes))
-		_ = resp.Body.Close()
-	}()
+	defer httpx.DrainAndClose(resp.Body, endpointGuardMaxDrainBytes)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	cr := &cappedProbeReader{
-		r:   io.LimitReader(resp.Body, endpointGuardMaxBodyBytes+1),
-		max: endpointGuardMaxBodyBytes,
-	}
-	if err := json.UnmarshalRead(cr, out); err != nil {
+	br := httpx.NewBoundedReader(resp.Body, endpointGuardMaxBodyBytes)
+	if err := json.UnmarshalRead(br, out); err != nil {
 		return err
 	}
-	if cr.n > endpointGuardMaxBodyBytes {
-		return fmt.Errorf("probe response body exceeds %d bytes", endpointGuardMaxBodyBytes)
-	}
-	return nil
+	return br.Err()
 }
 
 // fetchListRV GETs a core-API list path on one backend and returns the

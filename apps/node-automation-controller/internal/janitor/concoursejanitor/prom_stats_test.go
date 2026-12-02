@@ -3,6 +3,7 @@
 package concoursejanitor
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +76,36 @@ func TestCJPromMetricsQuery(t *testing.T) {
 		pm := newConcoursePromMetrics()
 		if !pm.ok || pm.autoDetect || pm.endpoint != "http://prom-test:9090/api/v1/query" {
 			t.Fatalf("unexpected prom seam: %+v", pm)
+		}
+	})
+
+	t.Run("autoDetect skips cleanly when no backend detected (B6)", func(t *testing.T) {
+		var hits int
+		pm := &cjPromMetrics{
+			ok:         true,
+			autoDetect: true,
+			client: promq.Client{
+				HTTP: &http.Client{},
+			},
+			resolver: &promq.EndpointResolver{
+				AutoDetect: true,
+				DetectFn: func(_ context.Context, _ *http.Client, _ promq.ObsBackendMode) (promq.ObsTarget, bool) {
+					hits++
+					return promq.DefaultPrometheusTarget(), false
+				},
+			},
+		}
+		v, ok, err := pm.BaggageclaimBytes(ctx, "worker-1")
+		if err != nil || ok || v != 0 {
+			t.Fatalf("BaggageclaimBytes = (%d, %v, %v), want (0, false, nil)", v, ok, err)
+		}
+		if hits != 1 {
+			t.Fatalf("detect hits = %d, want 1", hits)
+		}
+		// Second call within negative-cache TTL reuses cached miss without re-probing.
+		v, ok, err = pm.TrashBytes(ctx, "worker-1")
+		if err != nil || ok || v != 0 || hits != 1 {
+			t.Fatalf("TrashBytes = (%d, %v, %v, hits=%d), want (0, false, nil, hits=1)", v, ok, err, hits)
 		}
 	})
 }

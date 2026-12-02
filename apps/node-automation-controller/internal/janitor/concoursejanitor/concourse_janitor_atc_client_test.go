@@ -2,6 +2,8 @@ package concoursejanitor
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,10 +16,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
-// local-users parsing: first line, split on FIRST colon, CRLF trimmed.
-// Every malformed shape fails closed → flyOK=false (delete-only mode).
+// local-users parsing: first line (or comma-separated list), split on
+// FIRST colon, CRLF trimmed, via shared concourseauth.ParseLocalUsers.
+// Every malformed shape fails closed -> flyOK=false (delete-only mode).
 func TestConcourseJanitorATCCredentials(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -29,10 +35,11 @@ func TestConcourseJanitorATCCredentials(t *testing.T) {
 		{"normal", map[string][]byte{cjSecretKey: []byte("admin:s3cr3t\nbackup:x\n")}, "admin", "s3cr3t", false},
 		{"crlf", map[string][]byte{cjSecretKey: []byte("admin:s3cr3t\r\nbackup:x\r\n")}, "admin", "s3cr3t", false},
 		{"colon in pass", map[string][]byte{cjSecretKey: []byte("admin:p:a:s:s\n")}, "admin", "p:a:s:s", false},
+		{"comma separated multi-user", map[string][]byte{cjSecretKey: []byte("admin:s3cr3t,backup:x\n")}, "admin", "s3cr3t", false},
 		{"missing key", map[string][]byte{"other": []byte("x")}, "", "", true},
 		{"no colon", map[string][]byte{cjSecretKey: []byte("justauser\n")}, "", "", true},
 		{"empty user", map[string][]byte{cjSecretKey: []byte(":pw\n")}, "", "", true},
-		{"empty pass ok", map[string][]byte{cjSecretKey: []byte("admin:\n")}, "admin", "", false},
+		{"empty pass rejected", map[string][]byte{cjSecretKey: []byte("admin:\n")}, "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset(&corev1.Secret{
@@ -338,8 +345,13 @@ func TestATCClientTokenReadCap(t *testing.T) {
 		if err := c.login(ctx, "admin", "pw"); err != nil {
 			t.Fatalf("exact limit login failed: %v", err)
 		}
-		if c.token != "Bearer tok-cap" {
-			t.Fatalf("token = %q, want Bearer tok-cap", c.token)
+		if c.auth == nil || c.auth.Mode() != concourseauth.ModeBearer {
+			t.Fatalf("auth mode = %v, want ModeBearer", c.auth.Mode())
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/x", nil)
+		tok, err := c.auth.Authorize(ctx, req)
+		if err != nil || tok != "tok-cap" || req.Header.Get("Authorization") != "Bearer tok-cap" {
+			t.Fatalf("Authorize = (%q, %q, %v), want tok-cap", tok, req.Header.Get("Authorization"), err)
 		}
 	})
 
@@ -362,11 +374,72 @@ func TestATCClientTokenReadCap(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected oversized token response to be rejected")
 			}
-			if !strings.Contains(err.Error(), "limit") {
-				t.Fatalf("expected size-limit error, got %v", err)
+			if !errors.Is(err, httpx.ErrBodyTooLarge) {
+				t.Fatalf("expected ErrBodyTooLarge, got %v", err)
 			}
 		})
 	}
+}
+
+func TestATCClientLegacySkyTokenAndBasicFallback(t *testing.T) {
+	t.Run("falls back to /sky/token on 404", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sky/issuer/token":
+				w.WriteHeader(http.StatusNotFound)
+			case "/sky/token":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"legacy-tok","expires_in":3600}`))
+			case "/api/v1/workers":
+				if r.Header.Get("Authorization") != "Bearer legacy-tok" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`[{"name":"w1","state":"running","team":"main"}]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		c := newATCClient(srv.URL, srv.Client())
+		if err := c.login(ctx, "admin", "pw"); err != nil {
+			t.Fatalf("login failed: %v", err)
+		}
+		st, err := c.workerState(ctx, "w1")
+		if err != nil || st != "running" {
+			t.Fatalf("workerState = (%q, %v), want (running, nil)", st, err)
+		}
+	})
+
+	t.Run("latches basic auth when both token endpoints 404", func(t *testing.T) {
+		wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:pw"))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sky/issuer/token", "/sky/token":
+				w.WriteHeader(http.StatusNotFound)
+			case "/api/v1/workers":
+				if r.Header.Get("Authorization") != wantAuth {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`[{"name":"w1","state":"landed","team":"main"}]`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		c := newATCClient(srv.URL, srv.Client())
+		if err := c.login(ctx, "admin", "pw"); err != nil {
+			t.Fatalf("login failed: %v", err)
+		}
+		if c.auth.Mode() != concourseauth.ModeBasic {
+			t.Fatalf("mode = %v, want ModeBasic", c.auth.Mode())
+		}
+		st, err := c.workerState(ctx, "w1")
+		if err != nil || st != "landed" {
+			t.Fatalf("workerState = (%q, %v), want (landed, nil)", st, err)
+		}
+	})
 }
 
 // ATC API JSON responses are bounded to maxATCAPIBytes (4 MiB): an
