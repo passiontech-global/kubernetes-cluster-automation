@@ -7,6 +7,7 @@ package security
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -68,8 +69,10 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 
 	var podsByNS map[string][]*corev1.Pod
 	var npsByNS map[string][]admissionIngressNP
-	var cnpsByNS map[string][]*unstructured.Unstructured
-	var ccnps []unstructured.Unstructured
+	var cnpsByNS map[string][]admissionIngressNP
+	var genericCCNPs []admissionIngressNP
+	var nsScopedCCNPEPs []map[string]any
+	var nsCCNPCache map[string][]admissionIngressNP
 	var policySourceBlocked bool
 
 	if needNetPol {
@@ -105,13 +108,21 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 
 		var cnps []unstructured.Unstructured
 		cnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, kube.GVRCiliumNetworkPolicy, "CiliumNetworkPolicy", policySourceBlocked)
-		cnpsByNS = map[string][]*unstructured.Unstructured{}
+		cnpsByNS = map[string][]admissionIngressNP{}
 		for i := range cnps {
 			u := &cnps[i]
-			cnpsByNS[u.GetNamespace()] = append(cnpsByNS[u.GetNamespace()], u)
+			ns := u.GetNamespace()
+			if compiled := compileCiliumPoliciesForNS(u, ns, false); len(compiled) > 0 {
+				cnpsByNS[ns] = append(cnpsByNS[ns], compiled...)
+			}
 		}
 
+		var ccnps []unstructured.Unstructured
 		ccnps, policySourceBlocked = c.listCiliumPolicies(ctx, log, summaryRep, kube.GVRCiliumClusterwideNetworkPolicy, "CiliumClusterwideNetworkPolicy", policySourceBlocked)
+		genericCCNPs, nsScopedCCNPEPs = precompileClusterwideCiliumPolicies(ccnps)
+		if len(nsScopedCCNPEPs) > 0 {
+			nsCCNPCache = map[string][]admissionIngressNP{}
+		}
 	}
 
 	for _, svc := range resolved {
@@ -139,7 +150,16 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		if len(svc.Spec.Selector) == 0 {
 			continue
 		}
-		if isWebhookServiceIsolated(svc, podsByNS[svc.Namespace], npsByNS[svc.Namespace], cnpsByNS[svc.Namespace], ccnps) {
+		var nsCCNPs []admissionIngressNP
+		if nsCCNPCache != nil {
+			var cached bool
+			nsCCNPs, cached = nsCCNPCache[svc.Namespace]
+			if !cached {
+				nsCCNPs = compileCiliumEndpointSelectors(nsScopedCCNPEPs, svc.Namespace)
+				nsCCNPCache[svc.Namespace] = nsCCNPs
+			}
+		}
+		if isWebhookServiceIsolated(svc, podsByNS[svc.Namespace], npsByNS[svc.Namespace], cnpsByNS[svc.Namespace], genericCCNPs, nsCCNPs) {
 			continue
 		}
 		reason := "webhook_no_networkpolicy"
@@ -233,52 +253,25 @@ func (c *admissionSecurityGuardCheck) collectCRDWebhookTargets(
 	log logr.Logger,
 	add func(ns, name string),
 ) error {
-	if c.NodeReader != nil && kube.CRDInformerEnabled() {
-		var list apiextensionsv1.CustomResourceDefinitionList
-		if err := c.NodeReader.List(ctx, &list); err == nil {
-			for i := range list.Items {
-				conv := list.Items[i].Spec.Conversion
-				if conv != nil && conv.Strategy == apiextensionsv1.WebhookConverter &&
-					conv.Webhook != nil && conv.Webhook.ClientConfig != nil &&
-					conv.Webhook.ClientConfig.Service != nil {
-					s := conv.Webhook.ClientConfig.Service
-					add(s.Namespace, s.Name)
-				}
-			}
-			return nil
-		} else {
-			log.V(1).Info("CRD informer cache read failed — falling back to paged dynamic list", "error", err)
-		}
-	}
-	if c.Dyn == nil {
+	if c.Dyn == nil && (c.NodeReader == nil || !kube.CRDInformerEnabled()) {
 		return nil
 	}
-	err := kube.ListEach(ctx,
-		metav1.ListOptions{
-			Limit:           admissionSecCRDPageSize,
-			ResourceVersion: "0",
-		},
-		kube.DynamicPage(c.Dyn.Resource(kube.GVRCustomResourceDefinition)),
-		func(page []unstructured.Unstructured) error {
-			for i := range page {
-				strategy, _ := kube.NestedString(page[i].Object, "spec", "conversion", "strategy")
-				if strategy != "Webhook" {
-					continue
-				}
-				ns, _ := kube.NestedString(page[i].Object,
-					"spec", "conversion", "webhook", "clientConfig", "service", "namespace")
-				name, _ := kube.NestedString(page[i].Object,
-					"spec", "conversion", "webhook", "clientConfig", "service", "name")
-				add(ns, name)
-			}
-			return nil
-		})
+	crds, err := c.AllCRDs(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 			log.V(1).Info("CustomResourceDefinition list skipped", "error", err)
 			return nil
 		}
 		return err
+	}
+	for i := range crds {
+		conv := crds[i].Spec.Conversion
+		if conv != nil && conv.Strategy == apiextensionsv1.WebhookConverter &&
+			conv.Webhook != nil && conv.Webhook.ClientConfig != nil &&
+			conv.Webhook.ClientConfig.Service != nil {
+			s := conv.Webhook.ClientConfig.Service
+			add(s.Namespace, s.Name)
+		}
 	}
 	return nil
 }
@@ -309,19 +302,11 @@ func (c *admissionSecurityGuardCheck) listCiliumPolicies(
 	kind string,
 	blocked bool,
 ) ([]unstructured.Unstructured, bool) {
-	if c.Dyn == nil {
-		return nil, blocked
-	}
-	items, err := c.AllUnstructured(ctx, gvr)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return nil, blocked
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info(kind+" list skipped (403)", "error", err)
-			return nil, true
-		}
-		summaryRep.InfraErr(err)
+	items, _, errBlocked := c.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
+		Kind:       kind,
+		SummaryRep: summaryRep,
+	})
+	if errBlocked {
 		return nil, true
 	}
 	return items, blocked
@@ -331,8 +316,9 @@ func isWebhookServiceIsolated(
 	svc *corev1.Service,
 	nsPods []*corev1.Pod,
 	nsNPs []admissionIngressNP,
-	nsCNPs []*unstructured.Unstructured,
-	ccnps []unstructured.Unstructured,
+	nsCNPs []admissionIngressNP,
+	genericCCNPs []admissionIngressNP,
+	nsCCNPs []admissionIngressNP,
 ) bool {
 	svcSel := labels.SelectorFromSet(svc.Spec.Selector)
 	var matchingPods []*corev1.Pod
@@ -342,21 +328,11 @@ func isWebhookServiceIsolated(
 		}
 	}
 
-	for _, np := range nsNPs {
-		if compiledSelectorCoversTarget(np.sel, svc.Spec.Selector, matchingPods) {
-			return true
-		}
-	}
-
-	for _, cnp := range nsCNPs {
-		if cnpCoversService(cnp, svc.Namespace, svc.Spec.Selector, matchingPods, false) {
-			return true
-		}
-	}
-
-	for i := range ccnps {
-		if cnpCoversService(&ccnps[i], svc.Namespace, svc.Spec.Selector, matchingPods, true) {
-			return true
+	for _, group := range [][]admissionIngressNP{nsNPs, nsCNPs, genericCCNPs, nsCCNPs} {
+		for _, np := range group {
+			if compiledSelectorCoversTarget(np.sel, svc.Spec.Selector, matchingPods) {
+				return true
+			}
 		}
 	}
 
@@ -375,28 +351,14 @@ func compiledSelectorCoversTarget(sel labels.Selector, svcSelector map[string]st
 	return sel.Matches(labels.Set(svcSelector))
 }
 
-func cnpCoversService(
-	u *unstructured.Unstructured,
-	svcNS string,
-	svcSelector map[string]string,
-	matchingPods []*corev1.Pod,
-	clusterwide bool,
-) bool {
-	if !clusterwide && u.GetNamespace() != svcNS {
-		return false
-	}
+func compileCiliumPoliciesForNS(u *unstructured.Unstructured, ns string, clusterwide bool) []admissionIngressNP {
+	var out []admissionIngressNP
 	for _, sp := range kube.ExtractCiliumSpecs(u) {
-		if !kube.CiliumSpecHasAnyField(sp, "ingress", "ingressDeny") {
+		epRaw, ok := extractIngressCiliumEndpointSelector(sp, clusterwide)
+		if !ok {
 			continue
 		}
-		if clusterwide && sp["nodeSelector"] != nil && sp["endpointSelector"] == nil {
-			continue
-		}
-		epRaw, hasEP := sp["endpointSelector"].(map[string]any)
-		if !hasEP {
-			continue
-		}
-		ls, ok := kube.CiliumEndpointSelectorToK8s(epRaw, svcNS)
+		ls, ok := kube.CiliumEndpointSelectorToK8s(epRaw, ns)
 		if !ok {
 			continue
 		}
@@ -404,8 +366,79 @@ func cnpCoversService(
 		if err != nil {
 			continue
 		}
-		if compiledSelectorCoversTarget(sel, svcSelector, matchingPods) {
-			return true
+		out = append(out, admissionIngressNP{sel: sel})
+	}
+	return out
+}
+
+func precompileClusterwideCiliumPolicies(ccnps []unstructured.Unstructured) (generic []admissionIngressNP, nsScoped []map[string]any) {
+	for i := range ccnps {
+		for _, sp := range kube.ExtractCiliumSpecs(&ccnps[i]) {
+			epRaw, ok := extractIngressCiliumEndpointSelector(sp, true)
+			if !ok {
+				continue
+			}
+			if ciliumEPReferencesNamespace(epRaw) {
+				nsScoped = append(nsScoped, epRaw)
+				continue
+			}
+			ls, ok := kube.CiliumEndpointSelectorToK8s(epRaw, "")
+			if !ok {
+				continue
+			}
+			sel, err := metav1.LabelSelectorAsSelector(ls)
+			if err != nil {
+				continue
+			}
+			generic = append(generic, admissionIngressNP{sel: sel})
+		}
+	}
+	return generic, nsScoped
+}
+
+func compileCiliumEndpointSelectors(eps []map[string]any, ns string) []admissionIngressNP {
+	var out []admissionIngressNP
+	for _, epRaw := range eps {
+		ls, ok := kube.CiliumEndpointSelectorToK8s(epRaw, ns)
+		if !ok {
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(ls)
+		if err != nil {
+			continue
+		}
+		out = append(out, admissionIngressNP{sel: sel})
+	}
+	return out
+}
+
+func extractIngressCiliumEndpointSelector(sp map[string]any, clusterwide bool) (map[string]any, bool) {
+	if !kube.CiliumSpecHasAnyField(sp, "ingress", "ingressDeny") {
+		return nil, false
+	}
+	if clusterwide && sp["nodeSelector"] != nil && sp["endpointSelector"] == nil {
+		return nil, false
+	}
+	epRaw, hasEP := sp["endpointSelector"].(map[string]any)
+	return epRaw, hasEP
+}
+
+func ciliumEPReferencesNamespace(raw map[string]any) bool {
+	if mlRaw, ok := raw["matchLabels"].(map[string]any); ok {
+		for k := range mlRaw {
+			if strings.TrimPrefix(k, "k8s:") == "io.kubernetes.pod.namespace" {
+				return true
+			}
+		}
+	}
+	if exprsRaw, ok := raw["matchExpressions"].([]any); ok {
+		for _, item := range exprsRaw {
+			if m, ok := item.(map[string]any); ok {
+				key, _ := m["key"].(string)
+				if strings.TrimPrefix(key, "k8s:") == "io.kubernetes.pod.namespace" {
+					return true
+				}
+			}
 		}
 	}
 	return false

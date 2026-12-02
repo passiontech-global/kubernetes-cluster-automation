@@ -170,3 +170,45 @@ func JobHasCondition(j *batchv1.Job, condType batchv1.JobConditionType) bool {
 func JobTerminal(j *batchv1.Job) bool {
 	return JobHasCondition(j, batchv1.JobComplete) || JobHasCondition(j, batchv1.JobFailed)
 }
+
+// NormalizeOwnerWorkload resolves an owner reference's (Kind, Name) pair,
+// normalizing ReplicaSet owners with a pod-template-hash suffix to their
+// owning ("Deployment", <deployment-name>).
+func NormalizeOwnerWorkload(kind, name string) (normKind, normName string) {
+	if kind == "ReplicaSet" {
+		if dep := DeploymentFromReplicaSetName(name); dep != "" {
+			return "Deployment", dep
+		}
+	}
+	return kind, name
+}
+
+// PodStartupSince returns when pod entered its initialization/startup phase
+// (PodInitialized=False LastTransitionTime if set, else StartTime or
+// CreationTimestamp, clamped forward to PodScheduled=True if scheduling happened
+// later).
+func PodStartupSince(pod *corev1.Pod) time.Time {
+	var since time.Time
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionFalse {
+			if !cond.LastTransitionTime.IsZero() {
+				since = cond.LastTransitionTime.Time
+			}
+			break
+		}
+	}
+	if since.IsZero() {
+		if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+			since = pod.Status.StartTime.Time
+		} else {
+			since = pod.CreationTimestamp.Time
+		}
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue &&
+			!cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.Time.After(since) {
+			since = cond.LastTransitionTime.Time
+		}
+	}
+	return since
+}

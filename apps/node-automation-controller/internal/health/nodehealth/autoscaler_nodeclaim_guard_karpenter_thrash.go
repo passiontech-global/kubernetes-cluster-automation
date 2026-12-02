@@ -122,7 +122,6 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			}
 			if patchedPods > 0 {
 				c.Heals.Stamp(healKey, now)
-				c.InvalidatePods(ctx)
 				log.Info("ACTION: stamped karpenter.sh/do-not-disrupt on live Pods of thrashing Deployment",
 					"deployment", dep.Namespace+"/"+dep.Name, "pods", patchedPods, "until", until)
 			} else if !anyNon403Err {
@@ -190,7 +189,6 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			if executed {
 				c.Heals.Stamp(healKey, now)
 				kube.RecordAnnoPatch(ctx, np, patch)
-				c.InvalidateUnstructuredGVR(ctx, nodeClaimGVRNodePool)
 				log.Info("ACTION: stamped karpenter.sh/do-not-disrupt on thrashing NodePool",
 					"nodepool", np.GetName(), "until", until)
 			}
@@ -210,7 +208,6 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameAutoscalerNodeClaimGuard)
 
-	dirtyPods := false
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp != nil {
@@ -275,16 +272,11 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		}
 		if executed {
 			kube.RecordAnnoPatch(ctx, p, patch)
-			dirtyPods = true
 			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
 			log.Info("ACTION: removed pod karpenter.sh/do-not-disrupt after 30m calm", "pod", p.Namespace+"/"+p.Name)
 		}
 	}
-	if dirtyPods {
-		c.InvalidatePods(ctx)
-	}
 
-	dirtyDeps := false
 	for i := range deps {
 		dep := &deps[i]
 		if dep.DeletionTimestamp != nil {
@@ -348,16 +340,11 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		}
 		if executed {
 			kube.RecordAnnoPatch(ctx, dep, patch)
-			dirtyDeps = true
 			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
 			log.Info("ACTION: cleared legacy Deployment anti-thrash annotation without rolling pods", "deployment", dep.Namespace+"/"+dep.Name)
 		}
 	}
-	if dirtyDeps {
-		c.InvalidateDeployments(ctx)
-	}
 
-	dirtyPools := false
 	for i := range pools {
 		np := &pools[i]
 		if np.GetDeletionTimestamp() != nil {
@@ -423,12 +410,8 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		}
 		if executed {
 			kube.RecordAnnoPatch(ctx, np, patch)
-			dirtyPools = true
 			heal.RecordTargetHealthy(CheckNameAutoscalerNodeClaimGuard, targetKey)
 			log.Info("ACTION: removed karpenter.sh/do-not-disrupt after 30m calm", "nodepool", np.GetName())
 		}
-	}
-	if dirtyPools {
-		c.InvalidateUnstructuredGVR(ctx, nodeClaimGVRNodePool)
 	}
 }

@@ -141,13 +141,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		return probefw.Result{Pass: true}
 	}
 
-	secrets, err := kube.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
-		corev1.SchemeGroupVersion.WithResource("secrets"),
-		metav1.NamespaceAll,
-		metav1.ListOptions{
-			Limit:           probefw.HealthListPageSize,
-			ResourceVersion: "0",
-		})
+	secrets, err := c.AllSecretMeta(ctx)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("kms-secret-migrator skipped (403 Secrets list)", "error", err)

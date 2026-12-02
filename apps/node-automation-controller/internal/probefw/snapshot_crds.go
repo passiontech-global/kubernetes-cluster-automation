@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/go-logr/logr"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 // AllUnstructured is the per-GVR twin for CR instances: one paged
@@ -120,4 +124,106 @@ func (d *Deps) SafeAllUnstructured(ctx context.Context,
 		}
 	}()
 	return d.AllUnstructured(ctx, gvr)
+}
+
+// AllCRDs returns all CustomResourceDefinitions memoized once per sweep.
+// Prefers d.NodeReader when kube.CRDInformerEnabled() is true, falling back
+// to paged dynamic LISTs of kube.GVRCustomResourceDefinition on informer error
+// or when the CRD informer is disabled.
+func (d *Deps) AllCRDs(ctx context.Context) ([]apiextensionsv1.CustomResourceDefinition, error) {
+	s := sweepSnap(ctx)
+	return s.crds.get(ctx, func(bool) ([]apiextensionsv1.CustomResourceDefinition, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		if d.NodeReader != nil && kube.CRDInformerEnabled() {
+			var list apiextensionsv1.CustomResourceDefinitionList
+			if err := d.NodeReader.List(lctx, &list); err == nil {
+				return list.Items, nil
+			}
+		}
+		if d.Dyn == nil {
+			return nil, fmt.Errorf("no dynamic client — %s census unverifiable",
+				kube.GVRCustomResourceDefinition.Resource)
+		}
+		items, err := safeListUnstructuredGVR(lctx, d, kube.GVRCustomResourceDefinition)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]apiextensionsv1.CustomResourceDefinition, 0, len(items))
+		for i := range items {
+			var crd apiextensionsv1.CustomResourceDefinition
+			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(items[i].Object, &crd); convErr != nil {
+				return nil, fmt.Errorf("decode crd %s: %w", items[i].GetName(), convErr)
+			}
+			out = append(out, crd)
+		}
+		return out, nil
+	})
+}
+
+func safeListUnstructuredGVR(ctx context.Context, d *Deps,
+	gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprint(r)
+			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
+				items = nil
+				err = apierrors.NewNotFound(schema.GroupResource{
+					Group:    gvr.Group,
+					Resource: gvr.Resource,
+				}, "")
+				return
+			}
+			panic(r)
+		}
+	}()
+	return kube.ListAll(ctx, snapshotListOpts(), kube.DynamicPage(d.Dyn.Resource(gvr)))
+}
+
+// OptionalCRDOpts configures Deps.ListOptionalCRD.
+type OptionalCRDOpts struct {
+	Kind       string
+	Rep        *SweepReport
+	SummaryRep *SweepReport // defaults to Rep when nil
+	Ledger     *state.GaugeLedger[string]
+}
+
+// ListOptionalCRD lists an optional CRD via SafeAllUnstructured, uniformly
+// handling CRD-absent (clean skip), 403 Forbidden (log + carry ledger without
+// InfraErr), and transient API errors (CarryLedger + InfraErr).
+// Returns (items, available, blocked).
+func (d *Deps) ListOptionalCRD(ctx context.Context, log logr.Logger,
+	gvr schema.GroupVersionResource, opts OptionalCRDOpts) (items []unstructured.Unstructured, available, blocked bool) {
+	if d.Dyn == nil {
+		return nil, false, false
+	}
+	kind := opts.Kind
+	if kind == "" {
+		kind = gvr.Resource
+	}
+	summaryRep := opts.SummaryRep
+	if summaryRep == nil {
+		summaryRep = opts.Rep
+	}
+	raw, err := d.SafeAllUnstructured(ctx, gvr)
+	if err == nil {
+		return raw, true, false
+	}
+	if kube.IsCRDAbsent(err) {
+		return nil, false, false
+	}
+	if apierrors.IsForbidden(err) {
+		log.V(1).Info(kind+" list skipped (403)", "error", err)
+		if opts.Rep != nil && opts.Ledger != nil {
+			opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list forbidden (403)", summaryRep, nil)
+		}
+		return nil, false, true
+	}
+	if opts.Rep != nil && opts.Ledger != nil {
+		opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list error", summaryRep, nil)
+	}
+	if summaryRep != nil {
+		summaryRep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))
+	}
+	return nil, false, true
 }

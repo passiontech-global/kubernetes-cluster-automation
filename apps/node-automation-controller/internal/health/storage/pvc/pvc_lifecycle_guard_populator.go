@@ -239,7 +239,10 @@ func (c *pvcLifecycleGuardCheck) scanCSIStorageCapacities(
 	capRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	capacities, err := kube.ListAll(ctx, metav1.ListOptions{Limit: kube.DefaultListPageSize},
+	capacities, err := kube.ListAll(ctx, metav1.ListOptions{
+		Limit:           kube.DefaultListPageSize,
+		ResourceVersion: "0",
+	},
 		func(pctx context.Context, opts metav1.ListOptions) ([]storagev1.CSIStorageCapacity, string, error) {
 			page, err := c.CS.StorageV1().CSIStorageCapacities(metav1.NamespaceAll).List(pctx, opts)
 			if err != nil {

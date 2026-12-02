@@ -122,18 +122,7 @@ func findCAInjectorPod(pods []corev1.Pod) *corev1.Pod {
 	if p := heal.OldestRunningPod(pods, caInjectorPodPrefix); p != nil {
 		return p
 	}
-	var oldest *corev1.Pod
-	for i := range pods {
-		p := &pods[i]
-		if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
-			continue
-		}
-		if p.Labels["app.kubernetes.io/component"] != "cainjector" {
-			continue
-		}
-		if oldest == nil || p.CreationTimestamp.Before(&oldest.CreationTimestamp) {
-			oldest = p
-		}
-	}
-	return oldest
+	return heal.OldestRunningPodFunc(pods, func(p *corev1.Pod) bool {
+		return p.Labels["app.kubernetes.io/component"] == "cainjector"
+	})
 }

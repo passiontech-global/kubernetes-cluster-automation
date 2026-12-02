@@ -384,3 +384,18 @@ func (d *Deps) GetSecret(ctx context.Context, ns, name string) (*corev1.Secret, 
 		return d.CS.CoreV1().Secrets(ns).Get(lctx, name, metav1.GetOptions{})
 	})
 }
+
+// AllSecretMeta returns metadata-only Secret headers across all namespaces,
+// memoized once per sweep so checks that inspect Secret metadata share one
+// PartialObjectMetadata LIST without retaining Secret Data payloads in RAM.
+func (d *Deps) AllSecretMeta(ctx context.Context) ([]metav1.PartialObjectMetadata, error) {
+	s := sweepSnap(ctx)
+	return s.secretMeta.get(ctx, func(bool) ([]metav1.PartialObjectMetadata, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListPartialOrFallback(lctx, d.Meta, d.CS, nil,
+			corev1.SchemeGroupVersion.WithResource("secrets"),
+			metav1.NamespaceAll,
+			snapshotListOpts())
+	})
+}

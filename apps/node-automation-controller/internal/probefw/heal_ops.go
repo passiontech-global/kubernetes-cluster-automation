@@ -25,12 +25,10 @@ package probefw
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -250,58 +248,53 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 	if now.IsZero() {
 		now = d.Now()
 	}
-	if opts.WorkloadKey != "" && !kube.TryReserveWorkloadKey(ctx, opts.WorkloadKey) {
-		if opts.BudgetGranted {
-			heal.RefundGrant(now)
-		}
-		log.Info("SKIP: workload patch — workload already disrupted this sweep",
-			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
-		return false, false, nil
-	}
-	if opts.FluxGateKey != "" && !heal.FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
-		if opts.WorkloadKey != "" {
-			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
-		}
-		if opts.BudgetGranted {
-			heal.RefundGrant(now)
-		}
-		log.Info("SKIP: workload patch — Flux Heal-Revert Loop",
-			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
-		return false, false, nil
-	}
-	action := opts.Action
-	if action == "" {
-		action = "patch-workload"
-	}
 	patchType := opts.PatchType
 	if patchType == "" {
 		patchType = types.StrategicMergePatchType
 	}
-	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS:            d.CS,
-		Obj:           opts.Obj,
-		Action:        action,
-		Now:           now,
-		BudgetGranted: opts.BudgetGranted,
-	}, func(ctx context.Context) error {
-		return patchTypedWorkload(ctx, d.CS, opts.Kind, opts.Namespace, opts.Name, patchType, opts.Payload)
+	res := heal.WorkloadPatchAndStamp(ctx, heal.WorkloadPatchOpts{
+		CS:              d.CS,
+		Obj:             opts.Obj,
+		Kind:            opts.Kind,
+		Action:          opts.Action,
+		Now:             now,
+		WorkloadKey:     opts.WorkloadKey,
+		FluxGateKey:     opts.FluxGateKey,
+		BudgetGranted:   opts.BudgetGranted,
+		RecordAnnoPatch: opts.RecordAnnoPatch,
+		RecordPayload:   opts.Payload,
+		Heals:           opts.Heals,
+		HealKey:         opts.HealKey,
+		StampAnno:       opts.StampAnno,
+		PatchFn: func(pctx context.Context) error {
+			return patchTypedWorkload(pctx, d.CS, opts.Kind, opts.Namespace, opts.Name, patchType, opts.Payload)
+		},
+		StampFn: func(sctx context.Context, data []byte) error {
+			if err := patchTypedWorkload(sctx, d.CS, opts.Kind, opts.Namespace, opts.Name, types.MergePatchType, data); err != nil {
+				return err
+			}
+			if opts.Obj != nil {
+				kube.RecordAnnoPatch(sctx, opts.Obj, data)
+			}
+			return nil
+		},
 	})
-	if perr != nil {
-		if opts.WorkloadKey != "" {
-			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
-		}
-		if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
-			return false, false, perr
-		}
-		return false, true, perr
-	}
-	if !executed {
-		if opts.WorkloadKey != "" {
-			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
-		}
+	switch res.SkipReason {
+	case "workload_key":
+		log.Info("SKIP: workload patch — workload already disrupted this sweep",
+			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
+		return false, false, nil
+	case "flux_gate":
+		log.Info("SKIP: workload patch — Flux Heal-Revert Loop",
+			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
 		return false, false, nil
 	}
-
+	if res.Err != nil {
+		return false, res.Attempted, res.Err
+	}
+	if !res.Patched {
+		return false, false, nil
+	}
 	switch opts.Kind {
 	case "Deployment":
 		d.InvalidateDeployments(ctx)
@@ -310,29 +303,10 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 	case "DaemonSet":
 		d.InvalidateDaemonSets(ctx)
 	}
-	if opts.RecordAnnoPatch && opts.Obj != nil {
-		kube.RecordAnnoPatch(ctx, opts.Obj, opts.Payload)
-	}
-	// Always stamp the in-RAM cooldown ledger once the workload patch itself
-	// succeeded, even if the persisted annotation stamp fails below.
-	if opts.Heals != nil && opts.HealKey != "" {
-		opts.Heals.Stamp(opts.HealKey, now)
-	}
-	if opts.StampAnno != "" {
-		if serr := heal.StampPersisted(ctx, opts.Obj,
-			func(ctx context.Context, data []byte) error {
-				if err := patchTypedWorkload(ctx, d.CS, opts.Kind, opts.Namespace, opts.Name, types.MergePatchType, data); err != nil {
-					return err
-				}
-				if opts.Obj != nil {
-					kube.RecordAnnoPatch(ctx, opts.Obj, data)
-				}
-				return nil
-			}, opts.StampAnno, opts.Heals, opts.HealKey, now); serr != nil {
-			d.IncError(ctx)
-			log.Error(serr, "workload cooldown stamp failed",
-				"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
-		}
+	if res.StampErr != nil {
+		d.IncError(ctx)
+		log.Error(res.StampErr, "workload cooldown stamp failed",
+			"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
 	}
 	return true, true, nil
 }

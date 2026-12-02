@@ -25,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
@@ -153,15 +156,15 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 	podsByNSName := map[string]*corev1.Pod{}
 	podsByNS := map[string][]*corev1.Pod{}
 	retainTLSPod := func(pSrc *corev1.Pod) {
+		if pSrc.DeletionTimestamp != nil || pSrc.Status.Phase != corev1.PodRunning ||
+			!kube.PodReadyCond(pSrc) || !podMountsTLSSecret(pSrc, secrets) {
+			return
+		}
 		// Copy only qualifying Ready TLS pods and drop ManagedFields on the
 		// local copy without mutating SharedCensus/page elements in place.
 		cp := *pSrc
 		cp.ManagedFields = nil
 		p := &cp
-		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning ||
-			!kube.PodReadyCond(p) || !podMountsTLSSecret(p, secrets) {
-			return
-		}
 		podsByNSName[p.Namespace+"/"+p.Name] = p
 		podsByNS[p.Namespace] = append(podsByNS[p.Namespace], p)
 	}
@@ -279,47 +282,136 @@ func (a *certDriftAuditor) auditLiveSockets(ctx context.Context) error {
 }
 
 func (a *certDriftAuditor) collectTLSSecretMeta(ctx context.Context) (map[secretMetricKey]tlsSecretMeta, error) {
+	log := logf.FromContext(ctx)
 	out := map[secretMetricKey]tlsSecretMeta{}
-	err := kube.ListEach(ctx, metav1.ListOptions{
+	present := map[secretMetricKey]bool{}
+	opts := metav1.ListOptions{
 		FieldSelector:   "type=kubernetes.io/tls",
 		Limit:           kube.DefaultListPageSize,
 		ResourceVersion: "0",
-	}, kube.Secrets(a.cs, metav1.NamespaceAll), func(items []corev1.Secret) error {
-		for i := range items {
-			s := &items[i]
-			if s.Type != corev1.SecretTypeTLS {
-				continue
-			}
-			block, _ := pem.Decode(s.Data["tls.crt"])
-			if block == nil {
-				continue
-			}
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil || cert.SerialNumber == nil {
-				continue
-			}
-			dnsName := ""
-			if len(cert.DNSNames) > 0 {
-				dnsName = cert.DNSNames[0]
-			}
-			out[secretMetricKey{s.Namespace, s.Name}] = tlsSecretMeta{
-				name:         s.Name,
-				serialHex:    cert.SerialNumber.Text(16),
-				notAfter:     cert.NotAfter,
-				creationTime: s.CreationTimestamp.Time,
-				dnsName:      dnsName,
-				dnsNames:     append([]string(nil), cert.DNSNames...),
-				ipNames:      certIPStrings(cert.IPAddresses),
-				commonName:   cert.Subject.CommonName,
+	}
+
+	var err error
+	if a.meta != nil {
+		// Metadata-first path: avoid pulling Secret bodies across the wire and
+		// re-parsing tls.crt whenever (UID, ResourceVersion) is unchanged.
+		var items []metav1.PartialObjectMetadata
+		items, err = kube.ListPartialOrFallback(ctx, a.meta, a.cs, a.dyn,
+			corev1.SchemeGroupVersion.WithResource("secrets"),
+			metav1.NamespaceAll, opts)
+		if err == nil {
+			for i := range items {
+				m := &items[i]
+				key := secretMetricKey{m.Namespace, m.Name}
+				if cached, ok := a.lookupTLSSecretCache(key, m.UID, m.ResourceVersion); ok {
+					present[key] = true
+					out[key] = cached
+					continue
+				}
+				s, getErr := a.cs.CoreV1().Secrets(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
+				if getErr != nil {
+					if !apierrors.IsNotFound(getErr) && !apierrors.IsForbidden(getErr) {
+						log.Error(getErr, "tls secret get failed", "secret", m.Namespace+"/"+m.Name)
+					}
+					continue
+				}
+				if s.Type != corev1.SecretTypeTLS {
+					continue
+				}
+				present[key] = true
+				if meta, ok := a.extractTLSSecretMeta(log, s); ok {
+					out[key] = meta
+				}
 			}
 		}
-		return nil
-	})
+	} else {
+		err = kube.ListEach(ctx, opts, kube.Secrets(a.cs, metav1.NamespaceAll), func(items []corev1.Secret) error {
+			for i := range items {
+				s := &items[i]
+				if s.Type != corev1.SecretTypeTLS {
+					continue
+				}
+				key := secretMetricKey{s.Namespace, s.Name}
+				present[key] = true
+				if meta, ok := a.extractTLSSecretMeta(log, s); ok {
+					out[key] = meta
+				}
+			}
+			return nil
+		})
+	}
 	if err == nil {
+		a.pruneTLSSecretMetaCache(present)
 		a.liveRunSecretMeta = out
 		a.liveRunSecretSet = true
 	}
 	return out, err
+}
+
+func (a *certDriftAuditor) lookupTLSSecretCache(key secretMetricKey, uid types.UID, rv string) (tlsSecretMeta, bool) {
+	if uid == "" || rv == "" || a.tlsMetaCache == nil {
+		return tlsSecretMeta{}, false
+	}
+	entry, ok := a.tlsMetaCache[key]
+	if !ok || entry.uid != uid || entry.rv != rv {
+		return tlsSecretMeta{}, false
+	}
+	return entry.meta, true
+}
+
+func (a *certDriftAuditor) extractTLSSecretMeta(log logr.Logger, s *corev1.Secret) (tlsSecretMeta, bool) {
+	key := secretMetricKey{s.Namespace, s.Name}
+	if cached, ok := a.lookupTLSSecretCache(key, s.UID, s.ResourceVersion); ok {
+		return cached, true
+	}
+	block, _ := pem.Decode(s.Data["tls.crt"])
+	if block == nil {
+		log.Info("skip: tls secret carries no decodable tls.crt PEM",
+			"secret", s.Namespace+"/"+s.Name)
+		return tlsSecretMeta{}, false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		log.Error(err, "tls.crt parse failed",
+			"secret", s.Namespace+"/"+s.Name)
+		return tlsSecretMeta{}, false
+	}
+	if cert.SerialNumber == nil {
+		return tlsSecretMeta{}, false
+	}
+	dnsName := ""
+	if len(cert.DNSNames) > 0 {
+		dnsName = cert.DNSNames[0]
+	}
+	meta := tlsSecretMeta{
+		name:         s.Name,
+		serialHex:    cert.SerialNumber.Text(16),
+		notAfter:     cert.NotAfter,
+		creationTime: s.CreationTimestamp.Time,
+		dnsName:      dnsName,
+		dnsNames:     append([]string(nil), cert.DNSNames...),
+		ipNames:      certIPStrings(cert.IPAddresses),
+		commonName:   cert.Subject.CommonName,
+	}
+	if s.UID != "" && s.ResourceVersion != "" {
+		if a.tlsMetaCache == nil {
+			a.tlsMetaCache = map[secretMetricKey]tlsSecretCacheEntry{}
+		}
+		a.tlsMetaCache[key] = tlsSecretCacheEntry{
+			uid:  s.UID,
+			rv:   s.ResourceVersion,
+			meta: meta,
+		}
+	}
+	return meta, true
+}
+
+func (a *certDriftAuditor) pruneTLSSecretMetaCache(present map[secretMetricKey]bool) {
+	for k := range a.tlsMetaCache {
+		if !present[k] {
+			delete(a.tlsMetaCache, k)
+		}
+	}
 }
 
 // cachedTLSSecretMeta returns the TLS-Secret census Check B built this

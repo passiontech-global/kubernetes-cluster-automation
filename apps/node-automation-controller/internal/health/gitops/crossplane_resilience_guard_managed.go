@@ -12,9 +12,11 @@ import (
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -25,28 +27,22 @@ func (c *crossplaneResilienceGuardCheck) discoverManagedGVRs(ctx context.Context
 	if c.managedGVRsFn != nil {
 		return c.managedGVRsFn(ctx)
 	}
-	var out []crossplaneManagedGVR
-	err := c.safeListEach(ctx, kube.GVRCustomResourceDefinition, metav1.ListOptions{
-		Limit:           probefw.HealthListPageSize,
-		ResourceVersion: "0",
-	}, func(page []unstructured.Unstructured) error {
-		for i := range page {
-			crd := &page[i]
-			if crd.GetDeletionTimestamp() != nil {
-				continue
-			}
-			mg, ok := crossplaneCRDToManagedGVR(crd, providerNames)
-			if ok {
-				out = append(out, mg)
-			}
-		}
-		return nil
-	})
+	crds, err := c.AllCRDs(ctx)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	var out []crossplaneManagedGVR
+	for i := range crds {
+		crd := &crds[i]
+		if crd.DeletionTimestamp != nil {
+			continue
+		}
+		if mg, ok := crossplaneTypedCRDToManagedGVR(crd, providerNames); ok {
+			out = append(out, mg)
+		}
 	}
 	slices.SortFunc(out, func(a, b crossplaneManagedGVR) int {
 		if x := cmp.Compare(a.GVR.Group, b.GVR.Group); x != 0 {
@@ -66,37 +62,41 @@ func (c *crossplaneResilienceGuardCheck) discoverManagedGVRs(ctx context.Context
 }
 
 func crossplaneCRDToManagedGVR(crd *unstructured.Unstructured, providerNames []string) (crossplaneManagedGVR, bool) {
-	group, _ := kube.NestedString(crd.Object, "spec", "group")
-	plural, _ := kube.NestedString(crd.Object, "spec", "names", "plural")
-	kind, _ := kube.NestedString(crd.Object, "spec", "names", "kind")
+	var typed apiextensionsv1.CustomResourceDefinition
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(crd.Object, &typed); err != nil {
+		return crossplaneManagedGVR{}, false
+	}
+	return crossplaneTypedCRDToManagedGVR(&typed, providerNames)
+}
+
+func crossplaneTypedCRDToManagedGVR(crd *apiextensionsv1.CustomResourceDefinition, providerNames []string) (crossplaneManagedGVR, bool) {
+	group := crd.Spec.Group
+	plural := crd.Spec.Names.Plural
+	kind := crd.Spec.Names.Kind
 	if group == "" || plural == "" || kind == "" {
 		return crossplaneManagedGVR{}, false
 	}
 
-	labels := crd.GetLabels()
-	provider := labels[crossplaneProviderLabel]
+	provider := crd.Labels[crossplaneProviderLabel]
 	hasProviderLabel := provider != ""
 	hasManagedCategory := false
-	if cats, ok := kube.NestedStringSlice(crd.Object, "spec", "names", "categories"); ok {
-		for _, cat := range cats {
-			if strings.EqualFold(cat, "managed") {
-				hasManagedCategory = true
-				break
-			}
+	for _, cat := range crd.Spec.Names.Categories {
+		if strings.EqualFold(cat, "managed") {
+			hasManagedCategory = true
+			break
 		}
 	}
 	if !hasProviderLabel && !hasManagedCategory {
 		return crossplaneManagedGVR{}, false
 	}
 
-	version := crossplaneServedManagedVersion(crd)
+	version := crossplaneServedTypedManagedVersion(crd)
 	if version == "" {
 		return crossplaneManagedGVR{}, false
 	}
 	if provider == "" {
 		provider = crossplaneGuessProviderFromGroup(group, providerNames)
 	}
-	scope, _ := kube.NestedString(crd.Object, "spec", "scope")
 	return crossplaneManagedGVR{
 		GVR: schema.GroupVersionResource{
 			Group:    group,
@@ -105,35 +105,21 @@ func crossplaneCRDToManagedGVR(crd *unstructured.Unstructured, providerNames []s
 		},
 		Kind:       kind,
 		Provider:   provider,
-		Namespaced: strings.EqualFold(scope, "Namespaced"),
+		Namespaced: crd.Spec.Scope == apiextensionsv1.NamespaceScoped,
 	}, true
 }
 
-func crossplaneServedManagedVersion(crd *unstructured.Unstructured) string {
-	rawVersions, ok := kube.NestedSlice(crd.Object, "spec", "versions")
-	if !ok {
-		return ""
-	}
+func crossplaneServedTypedManagedVersion(crd *apiextensionsv1.CustomResourceDefinition) string {
 	fallbackVer := ""
-	for _, rv := range rawVersions {
-		vm, ok := rv.(map[string]any)
-		if !ok {
+	for _, v := range crd.Spec.Versions {
+		if v.Name == "" || !v.Served {
 			continue
 		}
-		name, _ := kube.NestedString(vm, "name")
-		if name == "" {
-			continue
-		}
-		served, hasServed := kube.NestedBool(vm, "served")
-		if hasServed && !served {
-			continue
-		}
-		storage, _ := kube.NestedBool(vm, "storage")
-		if storage {
-			return name
+		if v.Storage {
+			return v.Name
 		}
 		if fallbackVer == "" {
-			fallbackVer = name
+			fallbackVer = v.Name
 		}
 	}
 	return fallbackVer

@@ -1649,3 +1649,90 @@ func TestBuildReadyEndpointsMapDeterministicDualStack(t *testing.T) {
 		t.Fatalf("multi-address endpoint did not prefer IPv4: %+v", m1["apps/svc-multi"])
 	}
 }
+
+func TestCollectTLSSecretMetaUIDRVCache(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	_, pemA := genSelfSignedCert(t, 1001, now.Add(90*24*time.Hour), "svc-a.apps.svc")
+	_, pemB := genSelfSignedCert(t, 2002, now.Add(90*24*time.Hour), "svc-a.apps.svc")
+
+	sec := makeTLSSecret("apps", "sec-a", pemA, now.Add(-time.Hour))
+	sec.UID = "uid-sec-a"
+	sec.ResourceVersion = "1"
+	opaque := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "apps",
+			Name:            "opaque-sec",
+			UID:             "uid-opaque",
+			ResourceVersion: "1",
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"k": []byte("v")},
+	}
+
+	cs := fake.NewSimpleClientset(sec, opaque)
+	var getCalls int
+	cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		return false, nil, nil
+	})
+	meta := testutil.NewMetaClient(
+		testutil.MetaObj("v1", "Secret", sec.ObjectMeta),
+		testutil.MetaObj("v1", "Secret", opaque.ObjectMeta),
+	)
+	a := &certDriftAuditor{cs: cs, meta: meta, queue: "cert-drift-auditor"}
+
+	// 1. Cold cache: metadata list + 1 GET per unseen secret; caches serial 1001 ("3e9").
+	got1, err := a.collectTLSSecretMeta(ctx)
+	if err != nil {
+		t.Fatalf("collect 1: %v", err)
+	}
+	if len(got1) != 1 || got1[secretMetricKey{"apps", "sec-a"}].serialHex != "3e9" {
+		t.Fatalf("collect 1 = %+v", got1)
+	}
+	if getCalls != 2 {
+		t.Fatalf("cold getCalls = %d, want 2 (1 TLS + 1 opaque)", getCalls)
+	}
+
+	// 2. Unchanged (UID, RV): 0 GETs and returns cached metadata even if backing Secret bytes mutate without RV bump.
+	getCalls = 0
+	sec.Data["tls.crt"] = []byte("not-a-pem")
+	_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), sec, "apps")
+	got2, err := a.collectTLSSecretMeta(ctx)
+	if err != nil {
+		t.Fatalf("collect 2: %v", err)
+	}
+	if getCalls != 1 {
+		// opaque-sec is non-TLS so not stored in tlsMetaCache, hence 1 GET for opaque + 0 GETs for cached sec-a!
+		t.Fatalf("warm getCalls = %d, want 1 (0 GETs for cached TLS secret)", getCalls)
+	}
+	if got2[secretMetricKey{"apps", "sec-a"}].serialHex != "3e9" {
+		t.Fatalf("collect 2 serialHex = %q, want 3e9", got2[secretMetricKey{"apps", "sec-a"}].serialHex)
+	}
+
+	// 3. Bump ResourceVersion: invalidates cache, fetches and parses new serial 2002 ("7d2").
+	sec.Data["tls.crt"] = pemB
+	sec.ResourceVersion = "2"
+	_ = cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), sec, "apps")
+	meta2 := testutil.NewMetaClient(
+		testutil.MetaObj("v1", "Secret", sec.ObjectMeta),
+		testutil.MetaObj("v1", "Secret", opaque.ObjectMeta),
+	)
+	a.meta = meta2
+	got3, err := a.collectTLSSecretMeta(ctx)
+	if err != nil {
+		t.Fatalf("collect 3: %v", err)
+	}
+	if got3[secretMetricKey{"apps", "sec-a"}].serialHex != "7d2" {
+		t.Fatalf("collect 3 serialHex = %q, want 7d2", got3[secretMetricKey{"apps", "sec-a"}].serialHex)
+	}
+
+	// 4. Deleting the secret prunes its entry from tlsMetaCache.
+	a.meta = testutil.NewMetaClient()
+	if _, err := a.collectTLSSecretMeta(ctx); err != nil {
+		t.Fatalf("collect 4: %v", err)
+	}
+	if len(a.tlsMetaCache) != 0 {
+		t.Fatalf("tlsMetaCache len = %d after delete, want 0", len(a.tlsMetaCache))
+	}
+}

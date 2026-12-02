@@ -264,27 +264,5 @@ func initWedgeAnyRegularRunning(pod *corev1.Pod) bool {
 }
 
 func initWedgePodSince(pod *corev1.Pod) time.Time {
-	var since time.Time
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionFalse {
-			if !cond.LastTransitionTime.IsZero() {
-				since = cond.LastTransitionTime.Time
-			}
-			break
-		}
-	}
-	if since.IsZero() {
-		if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
-			since = pod.Status.StartTime.Time
-		} else {
-			since = pod.CreationTimestamp.Time
-		}
-	}
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue &&
-			!cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.Time.After(since) {
-			since = cond.LastTransitionTime.Time
-		}
-	}
-	return since
+	return kube.PodStartupSince(pod)
 }

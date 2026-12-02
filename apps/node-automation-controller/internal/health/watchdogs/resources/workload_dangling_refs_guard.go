@@ -422,16 +422,24 @@ func (c *workloadDanglingRefsGuardCheck) loadNamespacedMetaSet(ctx context.Conte
 	if !needed {
 		return nil, true, nil
 	}
-	// Pass nil for fallbackDyn: configmaps and secrets are always covered by
-	// typedMetaListers on c.CS, so a 403 from c.CS must surface rather than
-	// falling through to an un-reactored dynamic client in tests.
-	items, err := kube.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
-		corev1.SchemeGroupVersion.WithResource(resource),
-		metav1.NamespaceAll,
-		metav1.ListOptions{
-			Limit:           probefw.HealthListPageSize,
-			ResourceVersion: "0",
-		})
+	var (
+		items []metav1.PartialObjectMetadata
+		err   error
+	)
+	if resource == "secrets" {
+		items, err = c.AllSecretMeta(ctx)
+	} else {
+		// Pass nil for fallbackDyn: configmaps and secrets are always covered by
+		// typedMetaListers on c.CS, so a 403 from c.CS must surface rather than
+		// falling through to an un-reactored dynamic client in tests.
+		items, err = kube.ListPartialOrFallback(ctx, c.Meta, c.CS, nil,
+			corev1.SchemeGroupVersion.WithResource(resource),
+			metav1.NamespaceAll,
+			metav1.ListOptions{
+				Limit:           probefw.HealthListPageSize,
+				ResourceVersion: "0",
+			})
+	}
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			log.V(1).Info("metadata list skipped (403)", "resource", resource, "error", err)

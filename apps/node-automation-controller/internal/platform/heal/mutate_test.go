@@ -14,6 +14,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 func resetMutationTestState(t *testing.T) {
@@ -230,5 +233,118 @@ func TestRunMutationRefundsBudgetAndTargetBreaker(t *testing.T) {
 			t.Fatalf("PatchObject = (%v, %v), want (true, nil)", executed, err)
 		}
 		assertNeitherRefunded(t)
+	})
+}
+
+func TestWorkloadPatchAndStamp(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mod := "workload-patch-test"
+	targetKey := "apps/Deployment/web"
+
+	setupGates := func(t *testing.T) {
+		t.Helper()
+		resetMutationTestState(t)
+		ConfigureDryRun(false, nil)
+		ConfigureBudget(1, time.Minute)
+		ConfigureTargetBreaker(1, time.Hour)
+		ConfigureFluxConflictLoop(2, 10*time.Minute)
+	}
+
+	t.Run("patches, records anno locally, stamps RAM and persisted", func(t *testing.T) {
+		setupGates(t)
+		var heals state.CooldownSet
+		dep := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "u1"}}
+		sctx := kube.WithSweepOverlay(t.Context())
+		if !budgetGate(now) {
+			t.Fatal("budgetGate")
+		}
+		res := WorkloadPatchAndStamp(sctx, WorkloadPatchOpts{
+			CS:              fake.NewSimpleClientset(),
+			Obj:             dep,
+			Kind:            "Deployment",
+			WorkloadKey:     "apps/Deployment/web",
+			FluxGateKey:     "flux/web",
+			BudgetGranted:   true,
+			Now:             now,
+			PatchFn:         func(context.Context) error { return nil },
+			RecordAnnoPatch: true,
+			RecordPayload:   []byte(`{"metadata":{"annotations":{"custom/a":"1"}}}`),
+			Heals:           &heals,
+			HealKey:         "web",
+			StampAnno:       "passiontech.dev/last-heal",
+			StampFn:         func(context.Context, []byte) error { return nil },
+		})
+		if !res.Patched || !res.Attempted || res.Err != nil || res.StampErr != nil {
+			t.Fatalf("unexpected res = %+v", res)
+		}
+		if !heals.CooledDown("web", time.Minute, now) {
+			t.Fatal("expected in-RAM cooldown stamped")
+		}
+		if got := kube.EffectiveAnno(sctx, dep, "custom/a"); got != "1" {
+			t.Fatalf("EffectiveAnno(custom/a) = %q, want 1", got)
+		}
+		if got := kube.EffectiveAnno(sctx, dep, "passiontech.dev/last-heal"); got == "" {
+			t.Fatal("expected persisted stamp recorded in sweep overlay")
+		}
+	})
+
+	t.Run("stamp error still stamps RAM ledger and reports Patched=true", func(t *testing.T) {
+		setupGates(t)
+		var heals state.CooldownSet
+		dep := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web2", UID: "u2"}}
+		stampBoom := errors.New("stamp failed")
+		res := WorkloadPatchAndStamp(t.Context(), WorkloadPatchOpts{
+			CS:        fake.NewSimpleClientset(),
+			Obj:       dep,
+			Kind:      "Deployment",
+			Now:       now,
+			PatchFn:   func(context.Context) error { return nil },
+			Heals:     &heals,
+			HealKey:   "web2",
+			StampAnno: "passiontech.dev/last-heal",
+			StampFn:   func(context.Context, []byte) error { return stampBoom },
+		})
+		if !res.Patched || !res.Attempted || res.Err != nil || !errors.Is(res.StampErr, stampBoom) {
+			t.Fatalf("unexpected res = %+v", res)
+		}
+		if !heals.CooledDown("web2", time.Minute, now) {
+			t.Fatal("in-RAM cooldown must be stamped even when StampFn fails")
+		}
+	})
+
+	t.Run("workload key contention skips patch and refunds grants", func(t *testing.T) {
+		setupGates(t)
+		dep := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web3", UID: "u3"}}
+		sctx := kube.WithSweepOverlay(t.Context())
+		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/web3") {
+			t.Fatal("pre-reserve failed")
+		}
+		if !budgetGate(now) {
+			t.Fatal("budgetGate")
+		}
+		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
+			t.Fatalf("TryAcquireTarget: %s", reason)
+		}
+		called := false
+		res := WorkloadPatchAndStamp(sctx, WorkloadPatchOpts{
+			CS:            fake.NewSimpleClientset(),
+			Obj:           dep,
+			Kind:          "Deployment",
+			WorkloadKey:   "apps/Deployment/web3",
+			BudgetGranted: true,
+			TargetModule:  mod,
+			TargetKey:     targetKey,
+			Now:           now,
+			PatchFn:       func(context.Context) error { called = true; return nil },
+		})
+		if called || res.Patched || res.Attempted || res.SkipReason != "workload_key" {
+			t.Fatalf("unexpected res = %+v (called=%v)", res, called)
+		}
+		if !budgetGate(now) {
+			t.Fatal("expected budget grant refunded")
+		}
+		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
+			t.Fatalf("expected target breaker refunded: %s", reason)
+		}
 	})
 }

@@ -428,22 +428,8 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 }
 
 func oldestRunningPodMatching(pods []corev1.Pod, ns, prefix string) *corev1.Pod {
-	var oldest *corev1.Pod
 	wantPrefix := prefix + "-"
-	for i := range pods {
-		pod := &pods[i]
-		if ns != "" && pod.Namespace != ns {
-			continue
-		}
-		if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
-			continue
-		}
-		if !strings.HasPrefix(pod.Name, wantPrefix) {
-			continue
-		}
-		if oldest == nil || pod.CreationTimestamp.Before(&oldest.CreationTimestamp) {
-			oldest = pod
-		}
-	}
-	return oldest
+	return heal.OldestRunningPodFunc(pods, func(pod *corev1.Pod) bool {
+		return (ns == "" || pod.Namespace == ns) && strings.HasPrefix(pod.Name, wantPrefix)
+	})
 }

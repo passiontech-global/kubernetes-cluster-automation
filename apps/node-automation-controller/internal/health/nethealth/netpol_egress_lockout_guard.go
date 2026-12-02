@@ -358,19 +358,13 @@ func (c *netpolLockoutCheck) netpolLockoutListCiliumPolicies(
 	gvr schema.GroupVersionResource,
 	kind string,
 ) (cnps []unstructured.Unstructured, blocked bool, infraErr error) {
-	if c.Dyn == nil {
-		return nil, false, nil
-	}
-	items, err := c.AllUnstructured(ctx, gvr)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return nil, false, nil
-		}
-		if apierrors.IsForbidden(err) {
-			log.V(1).Info(kind+" list skipped (403)", "error", err)
-			return nil, true, nil
-		}
-		return nil, true, fmt.Errorf("list %s: %w", gvr.Resource, err)
+	var rep probefw.SweepReport
+	items, _, errBlocked := c.ListOptionalCRD(ctx, log, gvr, probefw.OptionalCRDOpts{
+		Kind: kind,
+		Rep:  &rep,
+	})
+	if errBlocked {
+		return nil, true, rep.Err()
 	}
 	return items, false, nil
 }

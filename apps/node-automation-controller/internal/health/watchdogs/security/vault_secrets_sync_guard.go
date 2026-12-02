@@ -548,7 +548,6 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		if executed {
 			c.nudgeCooldown.Stamp(healKey, now)
 			probefw.MergeAnnoPatchLocally(ctx, u, patchBytes)
-			c.InvalidateUnstructuredGVR(ctx, cr.gvr)
 			log.Info("PATCH: stamped sync-nudge annotation on wedged Vault CR", "target", targetKey)
 		}
 	}

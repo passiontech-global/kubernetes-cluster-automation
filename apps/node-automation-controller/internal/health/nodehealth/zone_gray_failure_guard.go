@@ -307,12 +307,8 @@ type zoneGrayNodePods struct {
 
 func zoneGrayPodWorkloadKey(pod *corev1.Pod) string {
 	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		if ctrl.Kind == "ReplicaSet" {
-			if depName := kube.DeploymentFromReplicaSetName(ctrl.Name); depName != "" {
-				return pod.Namespace + "/Deployment/" + depName
-			}
-		}
-		return pod.Namespace + "/" + ctrl.Kind + "/" + ctrl.Name
+		kind, name := kube.NormalizeOwnerWorkload(ctrl.Kind, ctrl.Name)
+		return pod.Namespace + "/" + kind + "/" + name
 	}
 	return pod.Namespace + "/Pod/" + pod.Name
 }

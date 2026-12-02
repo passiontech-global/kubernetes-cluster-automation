@@ -388,12 +388,8 @@ func schedPreemptResolvePodKey(
 }
 
 func schedPreemptOwnerFromRef(ns string, ref *metav1.OwnerReference) schedPreemptOwner {
-	if ref.Kind == "ReplicaSet" {
-		if dep := kube.DeploymentFromReplicaSetName(ref.Name); dep != "" {
-			return schedPreemptOwner{ns: ns, kind: "Deployment", name: dep}
-		}
-	}
-	return schedPreemptOwner{ns: ns, kind: ref.Kind, name: ref.Name}
+	kind, name := kube.NormalizeOwnerWorkload(ref.Kind, ref.Name)
+	return schedPreemptOwner{ns: ns, kind: kind, name: name}
 }
 
 func schedPreemptResolvePod(p *corev1.Pod, _ map[string]schedPreemptOwner) schedPreemptOwner {

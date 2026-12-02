@@ -225,6 +225,7 @@ func (d *Deps) InvalidateJobs(ctx context.Context) {
 func (d *Deps) InvalidateUnstructured(ctx context.Context) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.resetUnstructs()
+		s.crds.reset()
 	}
 }
 
@@ -233,6 +234,9 @@ func (d *Deps) InvalidateUnstructured(ctx context.Context) {
 func (d *Deps) InvalidateUnstructuredGVR(ctx context.Context, gvr schema.GroupVersionResource) {
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		s.resetUnstructGVR(gvr)
+		if gvr == kube.GVRCustomResourceDefinition {
+			s.crds.reset()
+		}
 	}
 }
 

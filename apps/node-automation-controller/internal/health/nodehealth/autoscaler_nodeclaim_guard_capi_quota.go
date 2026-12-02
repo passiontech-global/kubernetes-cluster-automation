@@ -13,7 +13,6 @@ package nodehealth
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -23,7 +22,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -36,7 +34,6 @@ const (
 	nodeClaimCAPIPausedEventReason  = "CAPIPausedForgotten"
 	nodeClaimCloudQuotaEventReason  = "CloudNetworkQuotaExhausted"
 	nodeClaimCloudQuotaEventWindow  = 30 * time.Minute
-	nodeClaimCloudQuotaMaxPages     = 10
 	nodeClaimCloudQuotaMaxEvents    = 10
 	nodeClaimCloudQuotaMaxBatchEmit = 10
 )
@@ -72,8 +69,6 @@ var (
 	}
 
 	nodeClaimCloudProviderPrefixes = []string{"aws://", "gce://", "azure://"}
-
-	errNodeClaimQuotaScanCap = errors.New("cloud quota event scan page cap reached")
 
 	capiPausedForgottenGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_capi_paused_forgotten",
@@ -200,63 +195,49 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 		note      string
 	}
 	hits := make(map[string]quotaHit)
-	pages := 0
-	err := kube.ListEach(ctx,
-		metav1.ListOptions{
-			Limit:           probefw.HealthListPageSize,
-			ResourceVersion: "0",
-			FieldSelector:   "type=" + corev1.EventTypeWarning,
-		},
-		kube.Events(c.CS, metav1.NamespaceAll),
-		func(items []corev1.Event) error {
-			pages++
-			for i := range items {
-				ev := &items[i]
-				if ev.Type != "" && ev.Type != corev1.EventTypeWarning {
-					continue
-				}
-				d := now.Sub(kube.EventTime(ev))
-				if d < 0 || d > nodeClaimCloudQuotaEventWindow {
-					continue
-				}
-				reason := matchCloudQuotaToken(ev.Reason, ev.Message)
-				if reason == "" {
-					continue
-				}
-				ns := cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace, "default")
-				kind := cmp.Or(ev.InvolvedObject.Kind, "Event")
-				name := cmp.Or(ev.InvolvedObject.Name, ev.Name)
-				key := ns + "/" + kind + "/" + name + "/" + reason
-				if _, seen := hits[key]; !seen {
-					reg := ev.InvolvedObject
-					if reg.Name == "" {
-						reg = corev1.ObjectReference{
-							APIVersion: "v1",
-							Kind:       "Namespace",
-							Name:       ns,
-						}
-					}
-					hits[key] = quotaHit{
-						ns:        ns,
-						kind:      kind,
-						name:      name,
-						reason:    reason,
-						regarding: reg,
-						note:      cmp.Or(ev.Message, ev.Reason),
-					}
-				}
-			}
-			if pages >= nodeClaimCloudQuotaMaxPages {
-				return errNodeClaimQuotaScanCap
-			}
-			return nil
-		})
-	if err != nil && !errors.Is(err, errNodeClaimQuotaScanCap) {
+	events, err := c.AllEvents(ctx)
+	if err != nil {
 		if !apierrors.IsForbidden(err) {
 			quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "warning events list error", rep, nil)
 			rep.InfraErr(fmt.Errorf("list warning events: %w", err))
 		}
 		return
+	}
+	for i := range events {
+		ev := &events[i]
+		if ev.Type != "" && ev.Type != corev1.EventTypeWarning {
+			continue
+		}
+		d := now.Sub(kube.EventTime(ev))
+		if d < 0 || d > nodeClaimCloudQuotaEventWindow {
+			continue
+		}
+		reason := matchCloudQuotaToken(ev.Reason, ev.Message)
+		if reason == "" {
+			continue
+		}
+		ns := cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace, "default")
+		kind := cmp.Or(ev.InvolvedObject.Kind, "Event")
+		name := cmp.Or(ev.InvolvedObject.Name, ev.Name)
+		key := ns + "/" + kind + "/" + name + "/" + reason
+		if _, seen := hits[key]; !seen {
+			reg := ev.InvolvedObject
+			if reg.Name == "" {
+				reg = corev1.ObjectReference{
+					APIVersion: "v1",
+					Kind:       "Namespace",
+					Name:       ns,
+				}
+			}
+			hits[key] = quotaHit{
+				ns:        ns,
+				kind:      kind,
+				name:      name,
+				reason:    reason,
+				regarding: reg,
+				note:      cmp.Or(ev.Message, ev.Reason),
+			}
+		}
 	}
 
 	if len(hits) == 0 {

@@ -61,7 +61,8 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 				if s.Type != corev1.SecretTypeTLS {
 					continue
 				}
-				presentTLS[secretMetricKey{s.Namespace, s.Name}] = true
+				key := secretMetricKey{s.Namespace, s.Name}
+				presentTLS[key] = true
 				if src := strings.TrimSpace(s.Annotations[replicatedFromAnno]); src != "" {
 					replicated = append(replicated, replicatedSecretRef{
 						namespace: s.Namespace, name: s.Name,
@@ -76,45 +77,21 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 						targets:   targets,
 					})
 				}
-				block, _ := pem.Decode(s.Data["tls.crt"])
-				if block == nil {
-					log.Info("skip: tls secret carries no decodable tls.crt PEM",
-						"secret", s.Namespace+"/"+s.Name)
-					continue
-				}
-				cert, err := x509.ParseCertificate(block.Bytes)
-				if err != nil {
-					log.Error(err, "tls.crt parse failed",
-						"secret", s.Namespace+"/"+s.Name)
+				meta, ok := a.extractTLSSecretMeta(log, s)
+				if !ok {
 					continue
 				}
 				// Reuse this same paged read for the live-socket audit:
 				// it needs serial/SAN/creation metadata, which is free
 				// here but would otherwise cost a second cluster-wide
 				// TLS-Secret list at the end of every sweep.
-				if cert.SerialNumber != nil {
-					if a.liveRunSecretMeta == nil {
-						a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
-					}
-					var dnsName string
-					if len(cert.DNSNames) > 0 {
-						dnsName = cert.DNSNames[0]
-					}
-					a.liveRunSecretMeta[secretMetricKey{s.Namespace, s.Name}] = tlsSecretMeta{
-						name:         s.Name,
-						serialHex:    cert.SerialNumber.Text(16),
-						notAfter:     cert.NotAfter,
-						creationTime: s.CreationTimestamp.Time,
-						dnsName:      dnsName,
-						dnsNames:     append([]string(nil), cert.DNSNames...),
-						ipNames:      certIPStrings(cert.IPAddresses),
-						commonName:   cert.Subject.CommonName,
-					}
+				if a.liveRunSecretMeta == nil {
+					a.liveRunSecretMeta = map[secretMetricKey]tlsSecretMeta{}
 				}
-				key := secretMetricKey{s.Namespace, s.Name}
+				a.liveRunSecretMeta[key] = meta
 				// Days, not seconds — the alert budget this feeds ("fires
 				// <30d, pages <7d") thinks in days; negatives mean expired.
-				untilExpiry := cert.NotAfter.Sub(a.now.Now())
+				untilExpiry := meta.notAfter.Sub(a.now.Now())
 				// Cardinality gate: only Secrets inside the alert window
 				// (or already expired) emit — every far-future cert would
 				// otherwise open one series per TLS Secret cluster-wide.
@@ -134,6 +111,7 @@ func (a *certDriftAuditor) auditTLSSecrets(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list tls secrets: %w", err)
 	}
+	a.pruneTLSSecretMetaCache(presentTLS)
 	// The census is complete (possibly empty) — publish it for the
 	// live-socket duty even when no cert parsed.
 	a.liveRunSecretSet = true

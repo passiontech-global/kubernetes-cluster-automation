@@ -23,10 +23,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -47,7 +45,6 @@ const (
 	crdStoredVerEventCooldown       = 6 * time.Hour
 	crdStoredVerMaxCRDsPerSweep     = 1
 	crdStoredVerMaxCRsPerSweep      = 50
-	crdStoredVerPageSize            = 25
 	crdStoredVerReasonMulti         = "multi_stored_versions"
 	crdStoredVerReasonUnserved      = "unserved_stored_version"
 )
@@ -165,109 +162,43 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 
 func (c *crdStoredVerCheck) collectCRDStoredVerSummaries(
 	ctx context.Context,
-	log logr.Logger,
+	_ logr.Logger,
 ) ([]crdStoredVerSummary, error) {
-	if c.NodeReader != nil && kube.CRDInformerEnabled() {
-		var list apiextensionsv1.CustomResourceDefinitionList
-		if err := c.NodeReader.List(ctx, &list); err == nil {
-			out := make([]crdStoredVerSummary, 0, len(list.Items))
-			for i := range list.Items {
-				crd := &list.Items[i]
-				if crd.DeletionTimestamp != nil {
-					continue
-				}
-				versions := make([]crdStoredVerSpecVersion, 0, len(crd.Spec.Versions))
-				for _, v := range crd.Spec.Versions {
-					versions = append(versions, crdStoredVerSpecVersion{
-						name:    v.Name,
-						served:  v.Served,
-						storage: v.Storage,
-					})
-				}
-				out = append(out, crdStoredVerSummary{
-					meta: metav1.PartialObjectMetadata{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "apiextensions.k8s.io/v1",
-							Kind:       "CustomResourceDefinition",
-						},
-						ObjectMeta: crd.ObjectMeta,
-					},
-					group:          crd.Spec.Group,
-					plural:         crd.Spec.Names.Plural,
-					kind:           crd.Spec.Names.Kind,
-					versions:       versions,
-					storedVersions: slices.Clone(crd.Status.StoredVersions),
-				})
-			}
-			return out, nil
-		} else {
-			log.V(1).Info("CRD informer cache read failed — falling back to paged dynamic list", "error", err)
-		}
-	}
-
-	var out []crdStoredVerSummary
-	err := kube.ListEach(ctx,
-		metav1.ListOptions{
-			Limit:           crdStoredVerPageSize,
-			ResourceVersion: "0",
-		},
-		kube.DynamicPage(c.Dyn.Resource(kube.GVRCustomResourceDefinition)),
-		func(page []unstructured.Unstructured) error {
-			for i := range page {
-				crd := &page[i]
-				if crd.GetDeletionTimestamp() != nil {
-					continue
-				}
-				stored, _ := kube.NestedStringSlice(crd.Object, "status", "storedVersions")
-				if len(stored) == 0 {
-					continue
-				}
-				rawVersions, _ := kube.NestedSlice(crd.Object, "spec", "versions")
-				versions := make([]crdStoredVerSpecVersion, 0, len(rawVersions))
-				for _, rawVer := range rawVersions {
-					vm, ok := rawVer.(map[string]any)
-					if !ok {
-						continue
-					}
-					vName, _ := kube.NestedString(vm, "name")
-					if vName == "" {
-						continue
-					}
-					isServed, _ := kube.NestedBool(vm, "served")
-					isStorage, _ := kube.NestedBool(vm, "storage")
-					versions = append(versions, crdStoredVerSpecVersion{
-						name:    vName,
-						served:  isServed,
-						storage: isStorage,
-					})
-				}
-				group, _ := kube.NestedString(crd.Object, "spec", "group")
-				plural, _ := kube.NestedString(crd.Object, "spec", "names", "plural")
-				kind, _ := kube.NestedString(crd.Object, "spec", "names", "kind")
-				out = append(out, crdStoredVerSummary{
-					meta: metav1.PartialObjectMetadata{
-						TypeMeta: metav1.TypeMeta{
-							APIVersion: "apiextensions.k8s.io/v1",
-							Kind:       "CustomResourceDefinition",
-						},
-						ObjectMeta: metav1.ObjectMeta{
-							Name:              crd.GetName(),
-							UID:               crd.GetUID(),
-							Annotations:       crd.GetAnnotations(),
-							DeletionTimestamp: crd.GetDeletionTimestamp(),
-						},
-					},
-					group:          group,
-					plural:         plural,
-					kind:           kind,
-					versions:       versions,
-					storedVersions: stored,
-				})
-			}
-			return nil
-		})
+	crds, err := c.AllCRDs(ctx)
 	if err != nil {
 		return nil, err
+	}
+	out := make([]crdStoredVerSummary, 0, len(crds))
+	for i := range crds {
+		crd := &crds[i]
+		if crd.DeletionTimestamp != nil || len(crd.Status.StoredVersions) == 0 {
+			continue
+		}
+		versions := make([]crdStoredVerSpecVersion, 0, len(crd.Spec.Versions))
+		for _, v := range crd.Spec.Versions {
+			if v.Name == "" {
+				continue
+			}
+			versions = append(versions, crdStoredVerSpecVersion{
+				name:    v.Name,
+				served:  v.Served,
+				storage: v.Storage,
+			})
+		}
+		out = append(out, crdStoredVerSummary{
+			meta: metav1.PartialObjectMetadata{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: "apiextensions.k8s.io/v1",
+					Kind:       "CustomResourceDefinition",
+				},
+				ObjectMeta: crd.ObjectMeta,
+			},
+			group:          crd.Spec.Group,
+			plural:         crd.Spec.Names.Plural,
+			kind:           crd.Spec.Names.Kind,
+			versions:       versions,
+			storedVersions: slices.Clone(crd.Status.StoredVersions),
+		})
 	}
 	return out, nil
 }

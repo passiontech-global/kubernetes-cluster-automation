@@ -243,3 +243,44 @@ func TestIsNativeSidecarContainer(t *testing.T) {
 		t.Fatal("RestartPolicy=Always must count as native sidecar")
 	}
 }
+
+func TestNormalizeOwnerWorkload(t *testing.T) {
+	for _, tc := range []struct {
+		kind, name         string
+		wantKind, wantName string
+	}{
+		{"ReplicaSet", "web-7d9f8c6b5", "Deployment", "web"},
+		{"ReplicaSet", "hand-named-rs-", "ReplicaSet", "hand-named-rs-"},
+		{"StatefulSet", "db", "StatefulSet", "db"},
+		{"DaemonSet", "agent", "DaemonSet", "agent"},
+	} {
+		k, n := NormalizeOwnerWorkload(tc.kind, tc.name)
+		if k != tc.wantKind || n != tc.wantName {
+			t.Fatalf("NormalizeOwnerWorkload(%q,%q) = (%q,%q), want (%q,%q)",
+				tc.kind, tc.name, k, n, tc.wantKind, tc.wantName)
+		}
+	}
+}
+
+func TestPodStartupSince(t *testing.T) {
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(base.Add(-20 * time.Minute))},
+		Status: corev1.PodStatus{
+			StartTime: &metav1.Time{Time: base.Add(-15 * time.Minute)},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodInitialized, Status: corev1.ConditionFalse, LastTransitionTime: metav1.NewTime(base.Add(-10 * time.Minute))},
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(base.Add(-5 * time.Minute))},
+			},
+		},
+	}
+	if got := PodStartupSince(p); !got.Equal(base.Add(-5 * time.Minute)) {
+		t.Fatalf("PodStartupSince (clamped to PodScheduled) = %v, want %v", got, base.Add(-5*time.Minute))
+	}
+	p2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(base.Add(-30 * time.Minute))},
+	}
+	if got := PodStartupSince(p2); !got.Equal(base.Add(-30 * time.Minute)) {
+		t.Fatalf("PodStartupSince fallback = %v, want CreationTimestamp", got)
+	}
+}

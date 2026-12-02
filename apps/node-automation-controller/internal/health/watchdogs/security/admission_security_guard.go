@@ -46,7 +46,6 @@ const (
 
 	admissionSecEventReason       = "AdmissionSecurityExposure"
 	admissionSecEventCooldown     = 6 * time.Hour
-	admissionSecCRDPageSize       = 25
 	admissionSecAnnoAllowSysPrio  = "passiontech.dev/allow-system-priority-class"
 	admissionSecLabelPlatformTier = "platform.passiontech.dev/tier"
 	admissionSecTierSystem        = "system"

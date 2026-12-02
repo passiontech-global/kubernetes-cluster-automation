@@ -3,6 +3,7 @@ package heal
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -905,4 +906,28 @@ func TestEvictPodReleasesDisruptionOnAPIRefusalsAndPreservesDeferred(t *testing.
 			t.Fatal("deferred EvictPod released prior reservation")
 		}
 	})
+}
+
+func TestOldestRunningPodFunc(t *testing.T) {
+	now := time.Now()
+	pTerm := pod("ns1", "app-term", "u1", corev1.PodRunning, now.Add(-40*time.Minute))
+	delAt := metav1.NewTime(now)
+	pTerm.DeletionTimestamp = &delAt
+	pPend := pod("ns1", "app-pend", "u2", corev1.PodPending, now.Add(-30*time.Minute))
+	pOther := pod("ns1", "other-1", "u3", corev1.PodRunning, now.Add(-25*time.Minute))
+	pOlder := pod("ns1", "app-old", "u4", corev1.PodRunning, now.Add(-20*time.Minute))
+	pNewer := pod("ns1", "app-new", "u5", corev1.PodRunning, now.Add(-10*time.Minute))
+
+	pods := []corev1.Pod{*pTerm, *pPend, *pOther, *pNewer, *pOlder}
+	got := OldestRunningPodFunc(pods, func(p *corev1.Pod) bool {
+		return strings.HasPrefix(p.Name, "app-")
+	})
+	if got == nil || got.Name != "app-old" {
+		t.Fatalf("OldestRunningPodFunc = %v, want app-old", got)
+	}
+	if none := OldestRunningPodFunc(pods, func(p *corev1.Pod) bool {
+		return p.Namespace == "missing"
+	}); none != nil {
+		t.Fatalf("expected nil when nothing matches, got %v", none.Name)
+	}
 }

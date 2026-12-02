@@ -1,12 +1,14 @@
 package probefw
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -15,12 +17,20 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
@@ -242,4 +252,155 @@ func TestInvalidateSweepKeepsPromBackendMemo(t *testing.T) {
 	if afterInv := probes.Load(); afterInv != beforeInv {
 		t.Fatalf("InvalidateSweep forced Prometheus backend re-probe: probes %d -> %d", beforeInv, afterInv)
 	}
+}
+
+func TestSnapshotAllSecretMetaAndAllCRDs(t *testing.T) {
+	t.Run("AllSecretMeta memoizes metadata list across sweep", func(t *testing.T) {
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "s1", UID: "u1"},
+			Data:       map[string][]byte{"k": []byte("secret-bytes")},
+		}
+		cs := fake.NewSimpleClientset(sec)
+		meta := testhelp.NewMetaClient(testhelp.MetaObj("v1", "Secret", sec.ObjectMeta))
+		var metaLists atomic.Int32
+		meta.(interface {
+			PrependReactor(string, string, ktesting.ReactionFunc)
+		}).PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			metaLists.Add(1)
+			return false, nil, nil
+		})
+		d := &Deps{CS: cs, Meta: meta}
+		ctx := WithSweepSnapshot(t.Context(), d)
+
+		got1, err := d.AllSecretMeta(ctx)
+		if err != nil || len(got1) != 1 || got1[0].Name != "s1" {
+			t.Fatalf("AllSecretMeta 1 = (%v, %v)", got1, err)
+		}
+		got2, err := d.AllSecretMeta(ctx)
+		if err != nil || len(got2) != 1 {
+			t.Fatalf("AllSecretMeta 2 = (%v, %v)", got2, err)
+		}
+		if metaLists.Load() != 1 {
+			t.Fatalf("meta secret lists = %d, want 1", metaLists.Load())
+		}
+	})
+
+	t.Run("AllCRDs prefers NodeReader when enabled and falls back to Dyn with memoization", func(t *testing.T) {
+		kube.SetCRDInformerEnabled(true)
+		t.Cleanup(func() { kube.SetCRDInformerEnabled(false) })
+
+		scheme := runtime.NewScheme()
+		_ = apiextensionsv1.AddToScheme(scheme)
+		typedCRD := &apiextensionsv1.CustomResourceDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "widgets.example.com"},
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Group: "example.com",
+				Names: apiextensionsv1.CustomResourceDefinitionNames{Plural: "widgets", Kind: "Widget"},
+			},
+		}
+		reader := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(typedCRD).Build()
+		dyn := testhelp.NewDynamicClientWithCRDs()
+		var dynLists atomic.Int32
+		dyn.PrependReactor("list", "customresourcedefinitions", func(ktesting.Action) (bool, runtime.Object, error) {
+			dynLists.Add(1)
+			return false, nil, nil
+		})
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn, NodeReader: reader}
+		ctx := WithSweepSnapshot(t.Context(), d)
+
+		crds, err := d.AllCRDs(ctx)
+		if err != nil || len(crds) != 1 || crds[0].Name != "widgets.example.com" {
+			t.Fatalf("AllCRDs via NodeReader = (%v, %v)", crds, err)
+		}
+		if dynLists.Load() != 0 {
+			t.Fatalf("expected 0 dyn lists when NodeReader succeeded, got %d", dynLists.Load())
+		}
+
+		// Disable informer and invalidate CRD GVR -> dynamic fallback lists once per sweep.
+		kube.SetCRDInformerEnabled(false)
+		d.InvalidateUnstructuredGVR(ctx, kube.GVRCustomResourceDefinition)
+		crds2, err := d.AllCRDs(ctx)
+		if err != nil || len(crds2) != 0 {
+			t.Fatalf("AllCRDs dynamic fallback = (%v, %v)", crds2, err)
+		}
+		if _, err := d.AllCRDs(ctx); err != nil {
+			t.Fatalf("AllCRDs memoized 2: %v", err)
+		}
+		if dynLists.Load() != 1 {
+			t.Fatalf("expected 1 memoized dyn CRD list, got %d", dynLists.Load())
+		}
+	})
+}
+
+func TestListOptionalCRD(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumnetworkpolicies"}
+	item := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cilium.io/v2",
+			"kind":       "CiliumNetworkPolicy",
+			"metadata":   map[string]any{"namespace": "app", "name": "p1"},
+		},
+	}
+
+	t.Run("CRD absent returns available=false, blocked=false", func(t *testing.T) {
+		absentGVR := schema.GroupVersionResource{Group: "unregistered.example.com", Version: "v1", Resource: "missingcrds"}
+		dyn := testhelp.NewDynamicClient()
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+		var rep SweepReport
+		items, avail, blocked := d.ListOptionalCRD(t.Context(), logr.Discard(), absentGVR, OptionalCRDOpts{Kind: "MissingCRD", Rep: &rep})
+		if len(items) != 0 || avail || blocked || rep.Err() != nil {
+			t.Fatalf("got (%d,%v,%v,%v)", len(items), avail, blocked, rep.Err())
+		}
+	})
+
+	t.Run("403 Forbidden carries ledger without InfraErr", func(t *testing.T) {
+		dyn := testhelp.NewDynamicClient(item)
+		dyn.PrependReactor("list", "ciliumnetworkpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "", errors.New("denied"))
+		})
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{"k1": {"k1"}}, nil)
+		var rep, sum SweepReport
+		_, avail, blocked := d.ListOptionalCRD(t.Context(), logr.Discard(), gvr, OptionalCRDOpts{
+			Kind:       "CiliumNetworkPolicy",
+			Rep:        &rep,
+			SummaryRep: &sum,
+			Ledger:     &ledger,
+		})
+		if avail || !blocked || sum.Err() != nil {
+			t.Fatalf("403 got (%v,%v,%v)", avail, blocked, sum.Err())
+		}
+		if len(sum.findings) != 1 {
+			t.Fatalf("expected carried ledger finding on 403, got %v", sum.findings)
+		}
+	})
+
+	t.Run("transient error records InfraErr and carries ledger", func(t *testing.T) {
+		dyn := testhelp.NewDynamicClient(item)
+		dyn.PrependReactor("list", "ciliumnetworkpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("boom"))
+		})
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{"k1": {"k1"}}, nil)
+		var rep SweepReport
+		_, avail, blocked := d.ListOptionalCRD(t.Context(), logr.Discard(), gvr, OptionalCRDOpts{
+			Kind:   "CiliumNetworkPolicy",
+			Rep:    &rep,
+			Ledger: &ledger,
+		})
+		if avail || !blocked || rep.Err() == nil || len(rep.findings) != 1 {
+			t.Fatalf("err got avail=%v blocked=%v err=%v findings=%v", avail, blocked, rep.Err(), rep.findings)
+		}
+	})
+
+	t.Run("present CRD returns items", func(t *testing.T) {
+		dyn := testhelp.NewDynamicClient(item)
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+		items, avail, blocked := d.ListOptionalCRD(t.Context(), logr.Discard(), gvr, OptionalCRDOpts{Kind: "CiliumNetworkPolicy"})
+		if !avail || blocked || len(items) != 1 {
+			t.Fatalf("present got (%d,%v,%v)", len(items), avail, blocked)
+		}
+	})
 }

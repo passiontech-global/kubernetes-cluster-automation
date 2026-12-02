@@ -69,6 +69,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -172,6 +173,8 @@ type sweepSnapshot struct {
 	runtimeClasses      memo[[]nodev1.RuntimeClass]
 	csiNodes            memo[[]storagev1.CSINode]
 	volumeAttachments   memo[[]storagev1.VolumeAttachment]
+	secretMeta          memo[[]metav1.PartialObjectMetadata]
+	crds                memo[[]apiextensionsv1.CustomResourceDefinition]
 
 	// Derived joins — memoized like the censuses: the derived error
 	// is the census's own, and each drops WITH its census (a join
@@ -329,6 +332,7 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.hpas, &s.controllerRevisions, &s.limitRanges,
 		&s.priorityClasses, &s.runtimeClasses,
 		&s.csiNodes, &s.volumeAttachments,
+		&s.secretMeta, &s.crds,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,
 	}

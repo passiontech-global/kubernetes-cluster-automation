@@ -1691,7 +1691,7 @@ func TestCELPolicyCostBudgetStatusAndEventsCircuitBreaker(t *testing.T) {
 	})
 }
 
-func TestListCELErrorEventsUsesFieldSelectors(t *testing.T) {
+func TestListCELErrorEventsSinglePass(t *testing.T) {
 	nowTime := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 	vapEv := &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: "default", Name: "ev-vap"},
@@ -1715,10 +1715,13 @@ func TestListCELErrorEventsUsesFieldSelectors(t *testing.T) {
 		LastTimestamp:  metav1.NewTime(nowTime),
 	}
 	cs := fake.NewSimpleClientset(vapEv, mapEv, podEv)
-	var selectors []string
+	var listCalls int
 	cs.PrependReactor("list", "events", func(act ktesting.Action) (bool, runtime.Object, error) {
 		if la, ok := act.(ktesting.ListAction); ok {
-			selectors = append(selectors, la.GetListRestrictions().Fields.String())
+			listCalls++
+			if fs := la.GetListRestrictions().Fields.String(); fs != "" {
+				t.Fatalf("expected single cluster-wide list without FieldSelector, got %q", fs)
+			}
 		}
 		return false, nil, nil
 	})
@@ -1727,12 +1730,8 @@ func TestListCELErrorEventsUsesFieldSelectors(t *testing.T) {
 	if err != nil || hadErr {
 		t.Fatalf("listCELErrorEvents = (%v, %v, %v)", out, hadErr, err)
 	}
-	wantSelectors := []string{
-		"involvedObject.kind=ValidatingAdmissionPolicy",
-		"involvedObject.kind=MutatingAdmissionPolicy",
-	}
-	if !slices.Equal(selectors, wantSelectors) {
-		t.Fatalf("event FieldSelectors = %v, want %v", selectors, wantSelectors)
+	if listCalls != 1 {
+		t.Fatalf("event listCalls = %d, want 1", listCalls)
 	}
 	if !out[KindValidatingPolicy+"/vap-bad"] || !out[KindMutatingPolicy+"/map-bad"] || len(out) != 2 {
 		t.Fatalf("out = %v, want only VAP/vap-bad and MAP/map-bad", out)

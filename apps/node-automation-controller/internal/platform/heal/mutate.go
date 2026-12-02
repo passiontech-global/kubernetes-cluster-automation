@@ -6,11 +6,15 @@ package heal
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 // MutationOpts configures dry-run suppression, optional Flux ownership
@@ -107,4 +111,111 @@ func isNonExecutedAPIError(err error) bool {
 		apierrors.IsConflict(err) ||
 		apierrors.IsAlreadyExists(err) ||
 		apierrors.IsForbidden(err)
+}
+
+// WorkloadPatchOpts configures WorkloadPatchAndStamp for guarded workload
+// patching: sweep disruption reservation, Flux conflict gating, dry-run and
+// self-heal suppression, mutation, RAM cooldown stamping, and optional
+// persisted annotation stamping.
+type WorkloadPatchOpts struct {
+	CS              kubernetes.Interface
+	Obj             metav1.Object
+	Kind            string // used for FluxPatchGate ("Deployment" -> "deployment", etc.)
+	Action          string // defaults to "patch-workload"
+	Now             time.Time
+	WorkloadKey     string
+	FluxGateKey     string
+	BudgetGranted   bool
+	TargetModule    string
+	TargetKey       string
+	PatchFn         func(ctx context.Context) error
+	RecordAnnoPatch bool
+	RecordPayload   []byte
+	Heals           *state.CooldownSet
+	HealKey         string
+	StampAnno       string
+	StampFn         func(ctx context.Context, data []byte) error
+}
+
+// WorkloadPatchResult summarizes the outcome of WorkloadPatchAndStamp.
+type WorkloadPatchResult struct {
+	Patched    bool
+	Attempted  bool
+	SkipReason string // "workload_key", "flux_gate", or "dry_run" when cleanly skipped
+	StampErr   error  // non-nil when PatchFn succeeded but StampPersisted failed
+	Err        error
+}
+
+// WorkloadPatchAndStamp unifies WorkloadKey reservation, FluxPatchGate,
+// PatchObject (dry-run/self-heal/budget-refund), RecordAnnoPatch, unconditional
+// in-RAM CooldownSet stamping after patch success, and optional StampPersisted.
+func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) WorkloadPatchResult {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if opts.WorkloadKey != "" && !kube.TryReserveWorkloadKey(ctx, opts.WorkloadKey) {
+		refundMutationGrants(MutationOpts{
+			BudgetGranted: opts.BudgetGranted,
+			TargetModule:  opts.TargetModule,
+			TargetKey:     opts.TargetKey,
+		}, now)
+		return WorkloadPatchResult{SkipReason: "workload_key"}
+	}
+	if opts.FluxGateKey != "" && !FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		refundMutationGrants(MutationOpts{
+			BudgetGranted: opts.BudgetGranted,
+			TargetModule:  opts.TargetModule,
+			TargetKey:     opts.TargetKey,
+		}, now)
+		return WorkloadPatchResult{SkipReason: "flux_gate"}
+	}
+	action := opts.Action
+	if action == "" {
+		action = "patch-workload"
+	}
+	executed, perr := PatchObject(ctx, MutationOpts{
+		CS:            opts.CS,
+		Obj:           opts.Obj,
+		Action:        action,
+		Now:           now,
+		BudgetGranted: opts.BudgetGranted,
+		TargetModule:  opts.TargetModule,
+		TargetKey:     opts.TargetKey,
+	}, opts.PatchFn)
+	if perr != nil {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		if isNonExecutedAPIError(perr) {
+			return WorkloadPatchResult{Err: perr}
+		}
+		return WorkloadPatchResult{Attempted: true, Err: perr}
+	}
+	if !executed {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		return WorkloadPatchResult{SkipReason: "dry_run"}
+	}
+	if opts.RecordAnnoPatch && opts.Obj != nil && len(opts.RecordPayload) > 0 {
+		kube.RecordAnnoPatch(ctx, opts.Obj, opts.RecordPayload)
+	}
+	// Always stamp the in-RAM cooldown ledger once the workload patch itself
+	// succeeded, even if the persisted annotation stamp fails below.
+	if opts.Heals != nil && opts.HealKey != "" {
+		opts.Heals.Stamp(opts.HealKey, now)
+	}
+	var stampErr error
+	if opts.StampAnno != "" && opts.StampFn != nil {
+		stampErr = StampPersisted(ctx, opts.Obj, opts.StampFn, opts.StampAnno, opts.Heals, opts.HealKey, now)
+	}
+	return WorkloadPatchResult{
+		Patched:   true,
+		Attempted: true,
+		StampErr:  stampErr,
+	}
 }

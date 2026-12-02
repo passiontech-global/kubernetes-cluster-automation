@@ -61,8 +61,10 @@ import (
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -174,9 +176,16 @@ type webhookEntry struct {
 	fail bool
 }
 
+type tlsSecretCacheEntry struct {
+	uid  types.UID
+	rv   string
+	meta tlsSecretMeta
+}
+
 type certDriftAuditor struct {
 	cs         kubernetes.Interface
 	dyn        dynamic.Interface
+	meta       metadata.Interface
 	nodeReader kube.CachedNodeReader
 	// queue is the module's ops name — stamped from Deps.Name (the
 	// registry row) so the periodic's name and every IncError label
@@ -280,6 +289,12 @@ type certDriftAuditor struct {
 	// Shared short-TTL cluster census across periodic modules (nil falls
 	// back to direct ListAll/ListEach).
 	census *kube.SharedCensus
+
+	// tlsMetaCache memoizes parsed TLS Secret X.509 metadata keyed by
+	// namespace/name + (UID, ResourceVersion) so unchanged Secrets skip
+	// re-reading data (via ListPartialOrFallback when Meta is set) and skip
+	// re-parsing PEM/X.509 certificates every 15m sweep.
+	tlsMetaCache map[secretMetricKey]tlsSecretCacheEntry
 }
 
 func (a *certDriftAuditor) cachedWebhookConfigs() (
@@ -341,6 +356,7 @@ func Setup(d shared.Deps) error {
 			verdict:                     d.Maintenance,
 			cs:                          cs,
 			dyn:                         dyn,
+			meta:                        d.Meta,
 			nodeReader:                  d.CachedClient(),
 			census:                      d.Census,
 			queue:                       d.Name,

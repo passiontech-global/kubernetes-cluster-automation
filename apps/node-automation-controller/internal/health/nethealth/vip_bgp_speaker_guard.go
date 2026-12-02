@@ -41,7 +41,6 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -77,13 +76,6 @@ const (
 )
 
 var (
-	vipBGPMetalLBBGPPeerGVR = schema.GroupVersionResource{
-		Group: "metallb.io", Version: "v1beta1", Resource: "bgppeers",
-	}
-	vipBGPMetalLBL2AdvGVR = schema.GroupVersionResource{
-		Group: "metallb.io", Version: "v1beta1", Resource: "l2advertisements",
-	}
-
 	vipBGPSpeakerDegradedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "node_automation_vip_speaker_degraded",
 		Help: "1 while a kube-vip or metallb-speaker instance has an unhealthy leader lease, unready pod, down BGP session, or k8s update errors.",
@@ -262,11 +254,6 @@ func (c *vipBGPSpeakerGuardCheck) inspectMetalLB(
 	livePods map[string]bool,
 	wedgedPods map[string]*corev1.Pod,
 ) {
-	if c.Dyn != nil {
-		_, _ = c.SafeAllUnstructured(ctx, vipBGPMetalLBBGPPeerGVR)
-		_, _ = c.SafeAllUnstructured(ctx, vipBGPMetalLBL2AdvGVR)
-	}
-
 	podByName := make(map[string]*corev1.Pod, len(speakerPods))
 	podByNode := make(map[string]*corev1.Pod, len(speakerPods))
 	for _, p := range speakerPods {

@@ -202,12 +202,8 @@ func disruptionKey(pod *corev1.Pod) string {
 		if ref.Controller == nil || !*ref.Controller {
 			continue
 		}
-		if ref.Kind == "ReplicaSet" {
-			if deploy := DeploymentFromReplicaSetName(ref.Name); deploy != "" {
-				return pod.Namespace + "/Deployment/" + deploy
-			}
-		}
-		return pod.Namespace + "/" + ref.Kind + "/" + ref.Name
+		kind, name := NormalizeOwnerWorkload(ref.Kind, ref.Name)
+		return pod.Namespace + "/" + kind + "/" + name
 	}
 	return pod.Namespace + "/Pod/" + pod.Name
 }

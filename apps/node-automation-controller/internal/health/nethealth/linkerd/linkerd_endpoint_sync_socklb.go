@@ -13,7 +13,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -71,8 +70,7 @@ func (p *linkerdEndpointSyncCheck) auditCiliumLinkerdSockLB(
 		ciliumLinkerdSockLBConflictGauge.Set(0)
 		return
 	}
-	cm, err := p.CS.CoreV1().ConfigMaps(ciliumConfigNS).
-		Get(ctx, ciliumConfigName, metav1.GetOptions{})
+	cm, err := p.GetConfigMap(ctx, ciliumConfigNS, ciliumConfigName)
 	switch {
 	case apierrors.IsNotFound(err):
 		ciliumLinkerdSockLBConflictGauge.Set(0)

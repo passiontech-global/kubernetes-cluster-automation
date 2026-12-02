@@ -521,6 +521,27 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 	return proceed, unverifiable, evicted, refused, err
 }
 
+// OldestRunningPodFunc returns the oldest Running, non-terminating pod in
+// pods that satisfies match (nil match accepts every Running non-terminating
+// pod). Returns nil when nothing qualifies. The returned pointer aliases the
+// input slice; do not mutate it.
+func OldestRunningPodFunc(pods []corev1.Pod, match func(*corev1.Pod) bool) *corev1.Pod {
+	var oldest *corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
+			continue
+		}
+		if match != nil && !match(p) {
+			continue
+		}
+		if oldest == nil || p.CreationTimestamp.Before(&oldest.CreationTimestamp) {
+			oldest = p
+		}
+	}
+	return oldest
+}
+
 // OldestRunningPod returns the oldest Running, non-terminating pod
 // whose name matches any of prefixes as prefix+"-" — the
 // cluster-wide operator-pod pick several heals repeat (datastore's
@@ -531,27 +552,14 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 // the caller logs "no target" in its own wording. The returned
 // pointer aliases the input slice; do not mutate it.
 func OldestRunningPod(pods []corev1.Pod, prefixes ...string) *corev1.Pod {
-	var oldest *corev1.Pod
-	for i := range pods {
-		p := &pods[i]
-		if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
-			continue
-		}
-		matched := false
+	return OldestRunningPodFunc(pods, func(p *corev1.Pod) bool {
 		for _, prefix := range prefixes {
 			if strings.HasPrefix(p.Name, prefix+"-") {
-				matched = true
-				break
+				return true
 			}
 		}
-		if !matched {
-			continue
-		}
-		if oldest == nil || p.CreationTimestamp.Before(&oldest.CreationTimestamp) {
-			oldest = p
-		}
-	}
-	return oldest
+		return false
+	})
 }
 
 // Gate runs AllowedV's mutex+budget shape — the nil-heals-ledger,

@@ -292,12 +292,8 @@ func otelColPodWorkload(pod *corev1.Pod) string {
 		return inst
 	}
 	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		if ctrl.Kind == "ReplicaSet" {
-			if dep := kube.DeploymentFromReplicaSetName(ctrl.Name); dep != "" {
-				return dep
-			}
-		}
-		return ctrl.Name
+		_, name := kube.NormalizeOwnerWorkload(ctrl.Kind, ctrl.Name)
+		return name
 	}
 	if name := pod.Labels["app.kubernetes.io/name"]; name != "" {
 		return name

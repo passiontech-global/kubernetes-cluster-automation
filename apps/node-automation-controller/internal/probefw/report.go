@@ -175,6 +175,11 @@ func (r *SweepReport) Findings() []string {
 	return r.findings
 }
 
+// Err returns the first tolerated infra error recorded on the report, if any.
+func (r *SweepReport) Err() error {
+	return r.firstErr
+}
+
 // Sorted returns this sweep's findings sorted — the deterministic
 // join order the standard Why tail produces, exposed for custom Why
 // builds and for heal loops that iterate findings.

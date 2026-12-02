@@ -301,12 +301,8 @@ func nativeSidecarSpecMap(pod *corev1.Pod) map[string]*corev1.Container {
 
 func nativeSidecarWorkloadName(pod *corev1.Pod) string {
 	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
-		if ref.Kind == "ReplicaSet" {
-			if dep := kube.DeploymentFromReplicaSetName(ref.Name); dep != "" {
-				return dep
-			}
-		}
-		return ref.Name
+		_, name := kube.NormalizeOwnerWorkload(ref.Kind, ref.Name)
+		return name
 	}
 	if app := pod.Labels["app.kubernetes.io/name"]; app != "" {
 		return app
@@ -403,27 +399,7 @@ func nativeSidecarStartupSince(pod *corev1.Pod, st corev1.ContainerStatus) time.
 	if st.State.Running != nil && !st.State.Running.StartedAt.IsZero() {
 		return st.State.Running.StartedAt.Time
 	}
-	var since time.Time
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionFalse && !cond.LastTransitionTime.IsZero() {
-			since = cond.LastTransitionTime.Time
-			break
-		}
-	}
-	if since.IsZero() {
-		if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
-			since = pod.Status.StartTime.Time
-		} else {
-			since = pod.CreationTimestamp.Time
-		}
-	}
-	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue &&
-			!cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.Time.After(since) {
-			since = cond.LastTransitionTime.Time
-		}
-	}
-	return since
+	return kube.PodStartupSince(pod)
 }
 
 func nativeSidecarStartupDetail(st corev1.ContainerStatus) string {

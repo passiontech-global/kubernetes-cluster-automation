@@ -209,11 +209,10 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		}
 
 		cs := fake.NewSimpleClientset(awsNode, evSubnet, evRoute, evENI, evQuota, evStale, evNormal)
-		var sawWarningSelector bool
+		var eventListCalls int
 		cs.PrependReactor("list", "events", func(action ktesting.Action) (bool, runtime.Object, error) {
-			la := action.(ktesting.ListAction)
-			if strings.Contains(la.GetListRestrictions().Fields.String(), "type=Warning") {
-				sawWarningSelector = true
+			if _, ok := action.(ktesting.ListAction); ok {
+				eventListCalls++
 			}
 			return false, nil, nil
 		})
@@ -223,8 +222,8 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
 
 		res := probetest.RunCheck(ctx, p.Deps, chk)
-		if res.Pass || !sawWarningSelector {
-			t.Fatalf("expected FAIL on cloud quota events with type=Warning selector, got res=%+v sawSelector=%v", res, sawWarningSelector)
+		if res.Pass || eventListCalls != 1 {
+			t.Fatalf("expected FAIL with 1 shared AllEvents list, got res=%+v eventListCalls=%d", res, eventListCalls)
 		}
 		for _, tc := range []struct{ ns, kind, name, reason string }{
 			{"apps", "Pod", "api-0", "InsufficientFreeAddressesInSubnet"},
