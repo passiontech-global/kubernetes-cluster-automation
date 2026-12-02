@@ -128,25 +128,35 @@ func parseSliceQuarantineAnnotations(list []*discoveryv1.EndpointSlice) map[stri
 	return out
 }
 
+type addrFamily uint8
+
+const (
+	familyOther addrFamily = iota
+	familyIPv4
+	familyIPv6
+)
+
+func ipAddrFamily(raw string) addrFamily {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return familyOther
+	}
+	if addr.Is4() {
+		return familyIPv4
+	}
+	return familyIPv6
+}
+
 // maxBackendsPerFamily counts distinct backend IPs per address family (IPv4 vs
 // IPv6) and returns the largest family count. On a dual-stack single-controller
 // cluster (1 IPv4 + 1 IPv6 = 2 IPs total), each family has only 1 backend so
 // the min-backends guard does not falsely treat it as a 2-controller HA cluster.
 func maxBackendsPerFamily(ips []string) int {
-	var v4, v6, other int
+	var counts [3]int
 	for _, raw := range ips {
-		addr, err := netip.ParseAddr(raw)
-		if err != nil {
-			other++
-			continue
-		}
-		if addr.Is4() {
-			v4++
-		} else {
-			v6++
-		}
+		counts[ipAddrFamily(raw)]++
 	}
-	return max(v4, max(v6, other))
+	return max(counts[familyIPv4], max(counts[familyIPv6], counts[familyOther]))
 }
 
 func writeQuarantineAnnotation(obj metav1.Object, set map[string]bool) {

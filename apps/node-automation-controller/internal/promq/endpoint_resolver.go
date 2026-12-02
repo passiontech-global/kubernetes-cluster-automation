@@ -24,11 +24,19 @@ type negCacheKey struct {
 	client *http.Client
 }
 
+type resolveFlight struct {
+	done     chan struct{}
+	endpoint string
+	ok       bool
+}
+
 // EndpointResolver resolves a /api/v1/query URL from either explicit
 // Setup-time configuration or live AutoDetectTarget probing.
 // Negative detections (no reachable Prometheus/VictoriaMetrics backend)
 // are cached for NegativeTTL (default 2m) and return ("", false) so
 // callers skip PromQL cleanly instead of querying an unreachable default.
+// Concurrent callers for the same (mode, client) share one in-flight
+// probe instead of stampeding.
 type EndpointResolver struct {
 	ExplicitEndpoint string
 	AutoDetect       bool
@@ -39,6 +47,7 @@ type EndpointResolver struct {
 
 	mu       sync.Mutex
 	negUntil map[negCacheKey]time.Time
+	flights  map[negCacheKey]*resolveFlight
 }
 
 // NewEndpointResolverFromEnv resolves HEALTH_PROMETHEUS_QUERY_URL,
@@ -103,45 +112,106 @@ func (r *EndpointResolver) Resolve(ctx context.Context, httpClient *http.Client)
 	}
 	key := negCacheKey{mode: mode, client: clientKey}
 
-	if ttl > 0 {
-		now := nowFn()
-		r.mu.Lock()
-		until, negCached := r.negUntil[key]
-		r.mu.Unlock()
-		if negCached && now.Before(until) {
-			return "", false
-		}
-	}
-
 	detect := r.DetectFn
 	if detect == nil {
 		detect = AutoDetectTarget
 	}
-	target, detected := detect(ctx, httpClient, mode)
-	if detected && target.QueryURL != "" {
-		r.mu.Lock()
-		delete(r.negUntil, key)
-		r.mu.Unlock()
-		return target.QueryURL, true
-	}
 
-	if ttl > 0 && (ctx == nil || ctx.Err() == nil) {
-		r.mu.Lock()
-		if r.negUntil == nil {
-			r.negUntil = map[negCacheKey]time.Time{}
+	r.mu.Lock()
+	if ttl > 0 {
+		if until, negCached := r.negUntil[key]; negCached && nowFn().Before(until) {
+			r.mu.Unlock()
+			return "", false
 		}
-		r.negUntil[key] = nowFn().Add(ttl)
-		r.mu.Unlock()
 	}
-	return "", false
+	if ctx != nil && ctx.Err() != nil {
+		r.mu.Unlock()
+		target, detected := detect(ctx, httpClient, mode)
+		if detected && target.QueryURL != "" {
+			return target.QueryURL, true
+		}
+		return "", false
+	}
+	f := r.flights[key]
+	if f == nil {
+		f = &resolveFlight{done: make(chan struct{})}
+		if r.flights == nil {
+			r.flights = map[negCacheKey]*resolveFlight{}
+		}
+		r.flights[key] = f
+		flightCtx := context.Background()
+		if ctx != nil {
+			flightCtx = context.WithoutCancel(ctx)
+		}
+		go r.runResolveFlight(flightCtx, key, httpClient, mode, ttl, nowFn, detect, f)
+	}
+	r.mu.Unlock()
+
+	if ctx != nil {
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return "", false
+		}
+	} else {
+		<-f.done
+	}
+	return f.endpoint, f.ok
 }
 
-// Invalidate clears any cached negative-probe entries on r.
+func (r *EndpointResolver) runResolveFlight(ctx context.Context, key negCacheKey, httpClient *http.Client,
+	mode ObsBackendMode, ttl time.Duration, nowFn func() time.Time,
+	detect func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool), f *resolveFlight) {
+	settled := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.mu.Lock()
+			if r.flights[key] == f {
+				delete(r.flights, key)
+			}
+			if !settled {
+				f.endpoint, f.ok = "", false
+				close(f.done)
+				settled = true
+			}
+			r.mu.Unlock()
+		}
+	}()
+
+	target, detected := detect(ctx, httpClient, mode)
+	ep := ""
+	ok := detected && target.QueryURL != ""
+	if ok {
+		ep = target.QueryURL
+	}
+
+	r.mu.Lock()
+	if r.flights[key] == f {
+		delete(r.flights, key)
+		if ok {
+			delete(r.negUntil, key)
+		} else if ttl > 0 {
+			if r.negUntil == nil {
+				r.negUntil = map[negCacheKey]time.Time{}
+			}
+			r.negUntil[key] = nowFn().Add(ttl)
+		}
+	}
+	r.mu.Unlock()
+
+	f.endpoint, f.ok = ep, ok
+	close(f.done)
+	settled = true
+}
+
+// Invalidate clears any cached negative-probe entries and detaches any
+// in-flight probes on r.
 func (r *EndpointResolver) Invalidate() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	clear(r.negUntil)
+	clear(r.flights)
 	r.mu.Unlock()
 }

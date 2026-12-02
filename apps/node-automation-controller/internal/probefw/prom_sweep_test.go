@@ -243,4 +243,31 @@ func TestPromSweepPartialErrorCarryLedgerWhereVsCircuitOpenCarryAsInfra(t *testi
 			t.Fatalf("expected CarryAsInfra to carry all ledger tuples, Why = %q", out.Why)
 		}
 	})
+
+	t.Run("malformed explicit HEALTH_HTTP_CONTENT_URL surfaces InfraErr instead of unconfigured skip", func(t *testing.T) {
+		d := NewDeps("test", nil, nil, nil, Config{
+			Timeouts: TimeoutsConfig{Check: 2 * time.Second},
+			HTTPContent: HTTPContentConfig{
+				URL:         "no-scheme",
+				URLExplicit: true,
+			},
+		})
+		ledger := seedTestLedger(g)
+		var rep SweepReport
+		res := PromSweep(WithSweepSnapshot(t.Context(), d), d, PromSweepOpts{
+			Queries: []PromSweepQuery{{Name: "q1", Query: "up"}},
+			Report:  &rep,
+			Ledger:  &ledger,
+		})
+		if res.Unconfigured || res.CircuitOpen || res.OK() || res.Skipped() || res.Err == nil {
+			t.Fatalf("expected non-unconfigured Err result for malformed explicit URL, got %+v", res)
+		}
+		out := rep.Result(&ledger, g.DeleteLabelValues, "issues: ", ", ")
+		if out.Infra == nil || out.Pass {
+			t.Fatalf("expected Infra != nil and Pass=false, got %+v", out)
+		}
+		if !strings.Contains(out.Why, "prom/a (prometheus unavailable)") || !strings.Contains(out.Why, "k8s/b (prometheus unavailable)") {
+			t.Fatalf("expected CarryAsInfra to carry all tuples, Why = %q", out.Why)
+		}
+	})
 }

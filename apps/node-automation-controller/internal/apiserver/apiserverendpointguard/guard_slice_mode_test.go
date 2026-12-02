@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -667,6 +669,206 @@ func TestEndpointGuardDualStackSingleControllerAndMultiSliceQuarantine(t *testin
 		}
 		if _, left := gotV6.Annotations[endpointGuardAnno]; left {
 			t.Fatalf("stale quarantine annotation left on kubernetes-v6: %v", gotV6.Annotations)
+		}
+	})
+
+	mkDualSlices := func(v4IPs, v6IPs, v4Quar, v6Quar []string) (*discoveryv1.EndpointSlice, *discoveryv1.EndpointSlice) {
+		mk := func(name string, addrType discoveryv1.AddressType, ips, quar []string) *discoveryv1.EndpointSlice {
+			eps := &discoveryv1.EndpointSlice{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: endpointGuardNS, Name: name,
+					Labels: map[string]string{discoveryv1.LabelServiceName: endpointGuardName},
+				},
+				AddressType: addrType,
+			}
+			if len(quar) > 0 {
+				eps.Annotations = map[string]string{endpointGuardAnno: strings.Join(quar, ",")}
+			}
+			ready := true
+			for _, ip := range ips {
+				eps.Endpoints = append(eps.Endpoints, discoveryv1.Endpoint{
+					Addresses:  []string{ip},
+					Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+				})
+			}
+			return eps
+		}
+		return mk("kubernetes-v4", discoveryv1.AddressTypeIPv4, v4IPs, v4Quar),
+			mk("kubernetes-v6", discoveryv1.AddressTypeIPv6, v6IPs, v6Quar)
+	}
+
+	t.Run("F3-1: healthy IPv6 backends never vouch for removing the last IPv4 backend", func(t *testing.T) {
+		v4Slice, v6Slice := mkDualSlices([]string{"10.0.0.1", "10.0.0.2"}, []string{"fd00::1", "fd00::2"}, nil, nil)
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("v4-1 wedged")},
+			"10.0.0.2": {err: errors.New("v4-2 wedged")},
+			"fd00::1":  apiHealthyProbe(500),
+			"fd00::2":  apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotV4, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sliceAddrSet(gotV4); !got["10.0.0.1"] || !got["10.0.0.2"] {
+			t.Fatalf("IPv4 slice lost backends despite 0 healthy IPv4 peers: %v", got)
+		}
+		if ann := gotV4.Annotations[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation written when IPv4 had no healthy peer: %q", ann)
+		}
+	})
+
+	t.Run("F3-1: healthy IPv4 backends never vouch for removing the sole IPv6 backend", func(t *testing.T) {
+		v4Slice, v6Slice := mkDualSlices([]string{"10.0.0.1", "10.0.0.2"}, []string{"fd00::1"}, nil, nil)
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": apiHealthyProbe(500),
+			"10.0.0.2": apiHealthyProbe(500),
+			"fd00::1":  {err: errors.New("v6 wedged")},
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotV6, err := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("sole IPv6 backend removed via IPv4 healthy peers: %v", sliceAddrSet(gotV6))
+		}
+	})
+
+	t.Run("F3-1: per-family quarantine removes one wedged backend per family while keeping one healthy per family", func(t *testing.T) {
+		v4Slice, v6Slice := mkDualSlices([]string{"10.0.0.1", "10.0.0.2"}, []string{"fd00::1", "fd00::2"}, nil, nil)
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("v4 wedged")},
+			"10.0.0.2": apiHealthyProbe(500),
+			"fd00::1":  {err: errors.New("v6 wedged")},
+			"fd00::2":  apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotV4, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		gotV6, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if addrs := sliceAddrSet(gotV4); addrs["10.0.0.1"] || !addrs["10.0.0.2"] {
+			t.Fatalf("v4 slice = %v, want only 10.0.0.2", addrs)
+		}
+		if addrs := sliceAddrSet(gotV6); addrs["fd00::1"] || !addrs["fd00::2"] {
+			t.Fatalf("v6 slice = %v, want only fd00::2", addrs)
+		}
+		if ann := gotV4.Annotations[endpointGuardAnno]; ann != "10.0.0.1,fd00::1" {
+			t.Fatalf("primary annotation = %q, want 10.0.0.1,fd00::1", ann)
+		}
+	})
+
+	t.Run("F3-1: re-listed quarantined IPv4 stays when sole active IPv4 is wedged despite healthy IPv6", func(t *testing.T) {
+		v4Slice, v6Slice := mkDualSlices([]string{"10.0.0.1", "10.0.0.2"}, []string{"fd00::1", "fd00::2"}, []string{"10.0.0.1"}, nil)
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": apiHealthyProbe(500),
+			"10.0.0.2": {err: errors.New("v4-2 wedged")},
+			"fd00::1":  apiHealthyProbe(500),
+			"fd00::2":  apiHealthyProbe(500),
+		})
+		for range endpointGuardErrCycles {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotV4, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		if addrs := sliceAddrSet(gotV4); !addrs["10.0.0.1"] || !addrs["10.0.0.2"] {
+			t.Fatalf("IPv4 slice emptied via IPv6 healthy peers: %v", addrs)
+		}
+	})
+
+	t.Run("F3-2: single-controller dual-stack un-quarantines pre-existing quarantined IP while blocking new removals", func(t *testing.T) {
+		v4Slice, v6Slice := mkDualSlices([]string{"10.0.0.1"}, []string{"fd00::1"}, []string{"fd00::1"}, nil)
+		cs := fake.NewSimpleClientset(v4Slice, v6Slice)
+		dyn := testutil.NewDynamicClient()
+		fakeServerVersion(cs, "1", "34")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("v4 wedged")},
+			"fd00::1":  apiHealthyProbe(500),
+		})
+		for range endpointGuardRecoverCyc {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotV4, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v4", metav1.GetOptions{})
+		gotV6, _ := cs.DiscoveryV1().EndpointSlices(endpointGuardNS).Get(ctx, "kubernetes-v6", metav1.GetOptions{})
+		if !sliceAddrSet(gotV4)["10.0.0.1"] {
+			t.Fatalf("single-controller wedged 10.0.0.1 should not be removed: %v", sliceAddrSet(gotV4))
+		}
+		if !sliceAddrSet(gotV6)["fd00::1"] {
+			t.Fatalf("recovered fd00::1 should remain in v6 slice: %v", sliceAddrSet(gotV6))
+		}
+		if ann, has := gotV4.Annotations[endpointGuardAnno]; has {
+			t.Fatalf("pre-existing quarantine annotation not cleared on recovery: %q", ann)
+		}
+		if g.quarantineActive || len(g.memQuarantine) != 0 {
+			t.Fatalf("quarantine state not cleared: active=%v mem=%v", g.quarantineActive, g.memQuarantine)
+		}
+	})
+
+	t.Run("F3-2: single-controller dual-stack hosted plane re-adds absent quarantined IP via peer discovery", func(t *testing.T) {
+		cpNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "cp-0",
+				Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+			},
+			Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: "10.0.0.1"},
+				{Type: corev1.NodeInternalIP, Address: "fd00::1"},
+			}},
+		}
+		cs := fake.NewSimpleClientset(
+			kubeMirrorSlice("kubernetes-89b87", []string{"10.0.0.1"}),
+			cpNode)
+		dyn := testutil.NewDynamicClient(
+			kubeEndpoints([]string{"10.0.0.1"}, nil, []string{"fd00::1"}))
+		fakeServerVersion(cs, "1", "37")
+
+		g := newEndpointGuard(cs, dyn, probeTable{
+			"10.0.0.1": {err: errors.New("v4 wedged")},
+			"fd00::1":  apiHealthyProbe(500),
+		})
+		for range endpointGuardRecoverCyc {
+			if err := g.run(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ep := getKubeEndpoints(t, dyn)
+		addrs := endpointAddrSet(ep)
+		if !addrs["10.0.0.1"] || !addrs["fd00::1"] {
+			t.Fatalf("endpoints = %v, want both 10.0.0.1 and fd00::1", addrs)
+		}
+		if ann := ep.GetAnnotations()[endpointGuardAnno]; ann != "" {
+			t.Fatalf("quarantine annotation = %q, want empty", ann)
 		}
 	})
 }

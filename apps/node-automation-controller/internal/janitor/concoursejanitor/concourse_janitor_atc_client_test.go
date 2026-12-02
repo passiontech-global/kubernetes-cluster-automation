@@ -440,6 +440,66 @@ func TestATCClientLegacySkyTokenAndBasicFallback(t *testing.T) {
 			t.Fatalf("workerState = (%q, %v), want (landed, nil)", st, err)
 		}
 	})
+
+	t.Run("basic auth fallback executes probeReq and fails login on 401", func(t *testing.T) {
+		var workerProbes atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sky/issuer/token", "/sky/token":
+				w.WriteHeader(http.StatusNotFound)
+			case "/api/v1/workers":
+				workerProbes.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		c := newATCClient(srv.URL, srv.Client())
+		err := c.login(ctx, "admin", "wrong")
+		if err == nil || !strings.Contains(err.Error(), "401") {
+			t.Fatalf("expected 401 from basic auth probeReq, got %v", err)
+		}
+		if workerProbes.Load() != 1 {
+			t.Fatalf("expected 1 GET /api/v1/workers probe during ModeBasic login, got %d", workerProbes.Load())
+		}
+		if c.auth != nil {
+			t.Fatal("expected c.auth to remain nil on failed Basic login")
+		}
+	})
+}
+
+func TestATCClientLoginClearsStaleAuthOnFailure(t *testing.T) {
+	var tokenCode atomic.Int32
+	tokenCode.Store(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sky/issuer/token" {
+			code := int(tokenCode.Load())
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write([]byte(`{"access_token":"tok-1","token_type":"Bearer"}`))
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := newATCClient(srv.URL, srv.Client())
+	if err := c.login(ctx, "admin", "pw"); err != nil {
+		t.Fatalf("initial login failed: %v", err)
+	}
+	if c.auth == nil {
+		t.Fatal("expected non-nil c.auth after successful login")
+	}
+
+	tokenCode.Store(http.StatusUnauthorized)
+	if err := c.login(ctx, "admin", "rotated"); err == nil {
+		t.Fatal("expected second login to fail with 401")
+	}
+	if c.auth != nil {
+		t.Fatal("failed later login left stale c.auth populated")
+	}
 }
 
 // ATC API JSON responses are bounded to maxATCAPIBytes (4 MiB): an

@@ -263,26 +263,29 @@ func (g *apiServerEndpointGuard) evaluateBackends(ctx context.Context,
 
 // decideQuarantine turns the per-backend verdicts into this cycle's
 // removal/re-add lists. It runs only after run()'s min-backends gate:
-// the SKIP/recovering logs below exist to explain edit decisions, so
-// on probe-only clusters they must stay silent. reconcilerDriven tells
-// whether the apiserver's own endpoint reconciler owns the SSOT
-// objects (self-hosted planes — it re-lists live backends every ~10s);
-// peerIPs is the independently discovered control-plane peer set used
-// only when no such reconciler exists (hosted planes — P0-3).
+// on single-controller clusters (allowQuarantineRemovals == false) new
+// removals are prohibited, while pre-existing quarantined IPs can still
+// be re-added on recovery. reconcilerDriven tells whether the apiserver's
+// own endpoint reconciler owns the SSOT objects (self-hosted planes — it
+// re-lists live backends every ~10s); peerIPs is the independently
+// discovered control-plane peer set used only when no such reconciler
+// exists (hosted planes — P0-3).
 func (g *apiServerEndpointGuard) decideQuarantine(log logr.Logger,
 	results map[string]backendOutcome, activeIPs []string,
 	routableIPs, quarantinedIPs map[string]bool,
-	reconcilerDriven bool, peerIPs map[string]bool) (toRemove, toAdd []string, healthyActive int) {
+	reconcilerDriven bool, peerIPs map[string]bool,
+	allowQuarantineRemovals bool) (toRemove, toAdd []string, healthyActive int) {
 	// ---- Decide removals -------------------------------------------------
 	// A wedged active IP may be quarantined only while at least one
-	// OTHER ROUTABLE IP is healthy this cycle — processed in sorted
-	// order so a multi-wedge cycle can never remove the last healthy
-	// backend. "Routable" excludes notReadyAddresses / Ready=false
-	// slice endpoints: kube-proxy never routes to them, so a notReady
-	// backend that happens to probe fine must not vouch for pulling
-	// the last Ready endpoint — that would flap kubernetes.default to
-	// zero routable addresses (notReady suspects are still probed and
-	// quarantined above; only the healthy-peer accounting changes).
+	// OTHER ROUTABLE IP IN THE SAME ADDRESS FAMILY (IPv4 vs IPv6) is
+	// healthy this cycle — processed in sorted order so a multi-wedge
+	// cycle can never remove the last healthy backend of either family.
+	// Healthy IPv6 backends must never vouch for pulling the last IPv4
+	// backend (or vice versa), which would empty that family's slice.
+	// "Routable" excludes notReadyAddresses / Ready=false slice endpoints:
+	// kube-proxy never routes to them, so a notReady backend that happens
+	// to probe fine must not vouch for pulling the last Ready endpoint.
+	var healthyByFamily [3]int
 	for ip := range routableIPs {
 		// An IP already under quarantine must not count as a healthy
 		// active backend — the apiserver may transiently re-list it
@@ -290,28 +293,32 @@ func (g *apiServerEndpointGuard) decideQuarantine(log logr.Logger,
 		// back out, so vouching with it could quarantine the last
 		// genuinely healthy backend.
 		if results[ip].healthy && !quarantinedIPs[ip] {
-			healthyActive++
+			healthyByFamily[ipAddrFamily(ip)]++
 		}
 	}
-	for _, ip := range activeIPs { // activeIPs is sorted
-		relistedQuarantined := quarantinedIPs[ip] &&
-			(g.backends[ip] == nil || g.backends[ip].okStreak < endpointGuardRecoverCyc)
-		if !results[ip].wedged && !relistedQuarantined {
-			continue
-		}
-		if healthyActive < 1 {
-			log.Info("SKIP-QUARANTINE: no healthy backend would remain — fail closed",
-				"ip", ip)
-			continue
-		}
-		toRemove = append(toRemove, ip)
-		// A routable IP that was counted healthy but is now being
-		// pulled must not keep vouching for later removals in the
-		// same sweep.
-		if results[ip].healthy && !quarantinedIPs[ip] {
-			healthyActive--
+	if allowQuarantineRemovals {
+		for _, ip := range activeIPs { // activeIPs is sorted
+			relistedQuarantined := quarantinedIPs[ip] &&
+				(g.backends[ip] == nil || g.backends[ip].okStreak < endpointGuardRecoverCyc)
+			if !results[ip].wedged && !relistedQuarantined {
+				continue
+			}
+			fam := ipAddrFamily(ip)
+			if healthyByFamily[fam] < 1 {
+				log.Info("SKIP-QUARANTINE: no healthy backend would remain in address family — fail closed",
+					"ip", ip)
+				continue
+			}
+			toRemove = append(toRemove, ip)
+			// A routable IP that was counted healthy but is now being
+			// pulled must not keep vouching for later removals in the
+			// same sweep.
+			if results[ip].healthy && !quarantinedIPs[ip] {
+				healthyByFamily[fam]--
+			}
 		}
 	}
+	healthyActive = healthyByFamily[familyOther] + healthyByFamily[familyIPv4] + healthyByFamily[familyIPv6]
 	if len(toRemove) > 0 {
 		// cp-component-restart: quarantining the IP only protects NEW dials —
 		// pooled keep-alive connections to the wedged backend stay

@@ -52,8 +52,12 @@ func newATCClient(base string, hc *http.Client) *atcClient {
 // login configures a concourseauth.TokenSource and primes the initial
 // credential (trying /sky/issuer/token, falling back to /sky/token, and
 // latching Basic auth only when both token endpoints return 404/405).
-// Any failure here is a real error; the caller degrades to flyOK=false.
+// Any stale c.auth from an earlier sweep is cleared before probing, and
+// when ModeBasic is selected the probe request is executed against
+// /api/v1/workers to verify the Basic credentials immediately. Any
+// failure here is a real error; the caller degrades to flyOK=false.
 func (c *atcClient) login(ctx context.Context, user, pass string) error {
+	c.auth = nil
 	ts := concourseauth.NewTokenSource(concourseauth.Config{
 		BaseURL:    c.base,
 		User:       user,
@@ -66,6 +70,20 @@ func (c *atcClient) login(ctx context.Context, user, pass string) error {
 	}
 	if _, err := ts.Authorize(ctx, probeReq); err != nil {
 		return err
+	}
+	if ts.Mode() == concourseauth.ModeBasic {
+		hc := c.hc
+		if hc == nil {
+			hc = http.DefaultClient
+		}
+		resp, err := hc.Do(probeReq) //nolint:bodyclose // closed via httpx.DrainAndClose
+		if err != nil {
+			return err
+		}
+		httpx.DrainAndClose(resp.Body, 64<<10)
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("atc %s %s: status %s", probeReq.Method, probeReq.URL.Path, resp.Status)
+		}
 	}
 	c.auth = ts
 	return nil

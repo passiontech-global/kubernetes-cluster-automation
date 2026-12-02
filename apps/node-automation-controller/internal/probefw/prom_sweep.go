@@ -123,12 +123,20 @@ func PromSweep(ctx context.Context, d *Deps, opts PromSweepOpts) PromSweepResult
 				Err:         epErr,
 			}
 		}
-		if opts.Report != nil && opts.Ledger != nil {
-			reason := cmp.Or(opts.UnconfiguredReason, "prometheus unconfigured")
-			opts.Report.CarryLedgerWhere(opts.Ledger, reason, opts.CarryPred)
+		if errors.Is(epErr, errNoPromEndpoint) ||
+			(!d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit && d.promEndpointOverride == "") {
+			if opts.Report != nil && opts.Ledger != nil {
+				reason := cmp.Or(opts.UnconfiguredReason, "prometheus unconfigured")
+				opts.Report.CarryLedgerWhere(opts.Ledger, reason, opts.CarryPred)
+			}
+			return PromSweepResult{
+				Unconfigured: true,
+			}
 		}
+		reason := cmp.Or(opts.QueryErrorReason, "prometheus unavailable")
+		carryWithInfra(opts.Report, opts.Ledger, reason, opts.CarryPred, epErr)
 		return PromSweepResult{
-			Unconfigured: true,
+			Err: epErr,
 		}
 	}
 

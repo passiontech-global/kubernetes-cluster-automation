@@ -87,7 +87,8 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 
 	results, toExpire := g.evaluateBackends(ctx, allIPs, activeIPs, quarantinedIPs)
 
-	if maxBackendsPerFamily(allIPs) < endpointGuardMinBackends && len(toExpire) == 0 {
+	allowQuarantineRemovals := maxBackendsPerFamily(allIPs) >= endpointGuardMinBackends
+	if !allowQuarantineRemovals && len(quarantinedIPs) == 0 && len(toExpire) == 0 {
 		log.Info("sweep done: single-controller cluster — probe only, no edits",
 			"backends", allIPs)
 		return nil
@@ -100,7 +101,8 @@ func (g *apiServerEndpointGuard) run(ctx context.Context) error {
 	}
 
 	toRemove, toAdd, healthyActive := g.decideQuarantine(log, results,
-		activeIPs, routableIPs, quarantinedIPs, reconcilerDriven, peerIPs)
+		activeIPs, routableIPs, quarantinedIPs, reconcilerDriven, peerIPs,
+		allowQuarantineRemovals)
 
 	qPost := maps.Clone(quarantinedIPs)
 	for _, ip := range toRemove {

@@ -1,6 +1,7 @@
 package promq
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -380,6 +381,56 @@ func TestAutoDetectTargetDefaultTargetsAndClientIsolation(t *testing.T) {
 	}
 	if !ok3 || got3.Backend != BackendVictoriaMetrics || got3.DNSHost != DefaultVMSingleTarget().DNSHost {
 		t.Fatalf("cVMSingle = (%+v, %v)", got3, ok3)
+	}
+}
+
+func TestTargetDetectorSingleflight(t *testing.T) {
+	var probeCalls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			probeCalls.Add(1)
+			startOnce.Do(func() { close(started) })
+			<-release
+			return textResp(http.StatusOK, "Prometheus Server is Healthy."), nil
+		}),
+	}
+	detector := &TargetDetector{
+		Targets:      []ObsTarget{DefaultPrometheusTarget()},
+		ProbeTimeout: 2 * time.Second,
+		TTL:          2 * time.Minute,
+	}
+
+	const n = 8
+	var entered sync.WaitGroup
+	var wg sync.WaitGroup
+	results := make([]bool, n)
+	targets := make([]ObsTarget, n)
+	for i := range n {
+		entered.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			entered.Done()
+			targets[i], results[i] = detector.Detect(context.Background(), client, ObsBackendAuto)
+		}()
+	}
+	entered.Wait()
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("concurrent Detect calls issued %d probes, want 1 (singleflight)", got)
+	}
+	for i := range n {
+		if !results[i] || targets[i].Backend != BackendPrometheus {
+			t.Fatalf("caller %d = (%+v, %v), want (Prometheus, true)", i, targets[i], results[i])
+		}
 	}
 }
 

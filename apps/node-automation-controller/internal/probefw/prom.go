@@ -22,7 +22,10 @@ func (d *Deps) PromEndpoint() (string, error) {
 		d.promEndpointOverride, d.Cfg.HTTPContent.URL)
 }
 
-var errObsBackendUnknown = errors.New("observability backend undetermined")
+var (
+	errObsBackendUnknown = errors.New("observability backend undetermined")
+	errNoPromEndpoint    = errors.New("prometheus endpoint unconfigured")
+)
 
 // ObsTarget returns the active observability target for this sweep.
 // When Cfg.HTTPContent.AutoDetect is true and HEALTH_HTTP_CONTENT_URL
@@ -63,7 +66,8 @@ func (d *Deps) ObsTarget(ctx context.Context) (promq.ObsTarget, bool) {
 // PromEndpointCtx resolves the /api/v1/query URL for ctx: an explicit
 // HEALTH_PROMETHEUS_QUERY_URL override wins verbatim, else when
 // auto-detection is active it uses ObsTarget(ctx), otherwise it falls
-// back to PromEndpoint().
+// back to PromEndpoint() (returning errNoPromEndpoint when neither
+// override, auto-detect, nor any URL is configured).
 func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 	if d.promEndpointOverride != "" {
 		return d.promEndpointOverride, nil
@@ -77,6 +81,9 @@ func (d *Deps) PromEndpointCtx(ctx context.Context) (string, error) {
 			return target.QueryURL, nil
 		}
 		return promq.ResolveEndpoint("", target.HealthURL)
+	}
+	if !d.Cfg.HTTPContent.AutoDetect && !d.Cfg.HTTPContent.URLExplicit && d.Cfg.HTTPContent.URL == "" {
+		return "", errNoPromEndpoint
 	}
 	return d.PromEndpoint()
 }

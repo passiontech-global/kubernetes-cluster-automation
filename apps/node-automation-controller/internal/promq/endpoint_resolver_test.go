@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,5 +133,108 @@ func TestEndpointResolverCancelledCtxDoesNotPoisonNegativeCache(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("expected 2 DetectFn calls (cancelled ctx not cached), got %d", calls.Load())
+	}
+}
+
+func TestEndpointResolverSingleflightColdStartAndExpiredNegCache(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var healthy atomic.Bool
+	var detectCalls atomic.Int32
+	var gateMu sync.Mutex
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+
+	r := &EndpointResolver{
+		AutoDetect:  true,
+		Mode:        ObsBackendAuto,
+		NegativeTTL: 2 * time.Minute,
+		Now:         nowFn,
+		DetectFn: func(context.Context, *http.Client, ObsBackendMode) (ObsTarget, bool) {
+			detectCalls.Add(1)
+			gateMu.Lock()
+			s, rel := started, release
+			startOnce.Do(func() { close(s) })
+			gateMu.Unlock()
+			<-rel
+			if healthy.Load() {
+				return DefaultPrometheusTarget(), true
+			}
+			return DefaultPrometheusTarget(), false
+		},
+	}
+
+	runBurst := func(n int) ([]string, []bool) {
+		var entered sync.WaitGroup
+		var wg sync.WaitGroup
+		eps := make([]string, n)
+		oks := make([]bool, n)
+		for i := range n {
+			entered.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				entered.Done()
+				eps[i], oks[i] = r.Resolve(context.Background(), nil)
+			}()
+		}
+		entered.Wait()
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		return eps, oks
+	}
+
+	// 1. Cold start while backend down: 8 concurrent callers share 1 probe burst and populate negUntil.
+	eps, oks := runBurst(8)
+	if got := detectCalls.Load(); got != 1 {
+		t.Fatalf("cold-start concurrent Resolve issued %d probes, want 1", got)
+	}
+	for i := range eps {
+		if oks[i] || eps[i] != "" {
+			t.Fatalf("caller %d = (%q, %v), want ('', false)", i, eps[i], oks[i])
+		}
+	}
+
+	// 2. Inside NegativeTTL: cached negative result serves without probing.
+	advance(90 * time.Second)
+	if ep, ok := r.Resolve(context.Background(), nil); ok || ep != "" {
+		t.Fatalf("Resolve inside NegativeTTL = (%q, %v), want ('', false)", ep, ok)
+	}
+	if got := detectCalls.Load(); got != 1 {
+		t.Fatalf("Resolve inside NegativeTTL probed (%d calls), want 1", got)
+	}
+
+	// 3. Past NegativeTTL with backend healthy: 8 concurrent callers share 1 recovery probe burst.
+	gateMu.Lock()
+	started = make(chan struct{})
+	release = make(chan struct{})
+	startOnce = sync.Once{}
+	gateMu.Unlock()
+	healthy.Store(true)
+	advance(31 * time.Second)
+
+	eps, oks = runBurst(8)
+	if got := detectCalls.Load(); got != 2 {
+		t.Fatalf("post-expiry concurrent Resolve issued %d total probes, want 2", got)
+	}
+	wantEP := DefaultPrometheusTarget().QueryURL
+	for i := range eps {
+		if !oks[i] || eps[i] != wantEP {
+			t.Fatalf("caller %d = (%q, %v), want (%q, true)", i, eps[i], oks[i], wantEP)
+		}
 	}
 }

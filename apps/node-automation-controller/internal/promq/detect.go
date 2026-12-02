@@ -230,18 +230,27 @@ type cachedTarget struct {
 	expiresAt time.Time
 }
 
+type detectFlight struct {
+	done     chan struct{}
+	target   ObsTarget
+	detected bool
+}
+
 // TargetDetector probes candidate observability health endpoints with a
 // bounded per-probe timeout and caches positive detections for TTL.
 // Distinct *http.Client pointers maintain independent cache entries so
 // custom test clients never pollute each other or production defaults.
+// Concurrent callers for the same (mode, client) share one in-flight
+// probe burst instead of stampeding.
 type TargetDetector struct {
 	Targets      []ObsTarget
 	ProbeTimeout time.Duration
 	TTL          time.Duration // 0 defaults to 2m; <0 disables caching
 	Now          func() time.Time
 
-	mu    sync.Mutex
-	cache map[cacheKey]cachedTarget
+	mu      sync.Mutex
+	cache   map[cacheKey]cachedTarget
+	flights map[cacheKey]*detectFlight
 }
 
 var defaultTargetDetector = &TargetDetector{}
@@ -258,16 +267,20 @@ func InvalidateAutoDetectCache() {
 	defaultTargetDetector.Invalidate()
 }
 
-// Invalidate clears all cached target detections on d.
+// Invalidate clears all cached target detections and detaches any
+// in-flight probes on d so stale results cannot populate the cache.
 func (d *TargetDetector) Invalidate() {
 	d.mu.Lock()
 	clear(d.cache)
+	clear(d.flights)
 	d.mu.Unlock()
 }
 
 // Detect returns the highest-priority healthy target allowed by mode.
-// When all candidate probes fail, it returns DefaultTargetForMode(mode)
-// and detected=false without caching the negative result.
+// Concurrent callers with the same normalized (mode, client) share one
+// in-flight probe burst. When all candidate probes fail, it returns
+// DefaultTargetForMode(mode) and detected=false without caching the
+// negative result.
 func (d *TargetDetector) Detect(ctx context.Context, httpClient *http.Client, mode ObsBackendMode) (ObsTarget, bool) {
 	normalizedMode, ok := ParseObsBackendMode(string(mode))
 	if !ok {
@@ -286,43 +299,98 @@ func (d *TargetDetector) Detect(ctx context.Context, httpClient *http.Client, mo
 	}
 
 	key := cacheKey{mode: normalizedMode, client: httpClient}
+	d.mu.Lock()
 	if ttl > 0 {
-		now := nowFn()
-		d.mu.Lock()
-		entry, found := d.cache[key]
-		d.mu.Unlock()
-		if found && now.Before(entry.expiresAt) {
+		if entry, found := d.cache[key]; found && nowFn().Before(entry.expiresAt) {
+			d.mu.Unlock()
 			return entry.target, true
 		}
 	}
+	if ctx != nil && ctx.Err() != nil {
+		d.mu.Unlock()
+		return d.fallbackForMode(normalizedMode), false
+	}
+	f := d.flights[key]
+	if f == nil {
+		f = &detectFlight{done: make(chan struct{})}
+		if d.flights == nil {
+			d.flights = map[cacheKey]*detectFlight{}
+		}
+		d.flights[key] = f
+		probeBase := context.Background()
+		if ctx != nil {
+			probeBase = context.WithoutCancel(ctx)
+		}
+		go d.runDetectFlight(probeBase, key, httpClient, normalizedMode, ttl, nowFn, f)
+	}
+	d.mu.Unlock()
 
-	candidates := d.candidatesForMode(normalizedMode)
+	if ctx != nil {
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return d.fallbackForMode(normalizedMode), false
+		}
+	} else {
+		<-f.done
+	}
+	return f.target, f.detected
+}
+
+func (d *TargetDetector) runDetectFlight(ctx context.Context, key cacheKey, httpClient *http.Client,
+	mode ObsBackendMode, ttl time.Duration, nowFn func() time.Time, f *detectFlight) {
+	candidates := d.candidatesForMode(mode)
 	timeout := d.ProbeTimeout
 	if timeout <= 0 {
 		timeout = defaultProbeTimeout
 	}
+	settled := false
+	defer func() {
+		if r := recover(); r != nil {
+			d.mu.Lock()
+			if d.flights[key] == f {
+				delete(d.flights, key)
+			}
+			if !settled {
+				f.target, f.detected = d.fallbackForMode(mode), false
+				close(f.done)
+				settled = true
+			}
+			d.mu.Unlock()
+		}
+	}()
 
+	target := d.fallbackForMode(mode)
+	detected := false
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			break
 		}
 		if probeHealthTarget(ctx, httpClient, candidate, timeout) {
-			if ttl > 0 {
-				d.mu.Lock()
-				if d.cache == nil {
-					d.cache = map[cacheKey]cachedTarget{}
-				}
-				d.cache[key] = cachedTarget{
-					target:    candidate,
-					expiresAt: nowFn().Add(ttl),
-				}
-				d.mu.Unlock()
-			}
-			return candidate, true
+			target = candidate
+			detected = true
+			break
 		}
 	}
 
-	return d.fallbackForMode(normalizedMode), false
+	d.mu.Lock()
+	if d.flights[key] == f {
+		delete(d.flights, key)
+		if detected && ttl > 0 {
+			if d.cache == nil {
+				d.cache = map[cacheKey]cachedTarget{}
+			}
+			d.cache[key] = cachedTarget{
+				target:    target,
+				expiresAt: nowFn().Add(ttl),
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	f.target, f.detected = target, detected
+	close(f.done)
+	settled = true
 }
 
 func (d *TargetDetector) allTargets() []ObsTarget {
