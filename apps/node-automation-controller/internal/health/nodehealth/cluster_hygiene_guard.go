@@ -9,7 +9,7 @@
 // Emits node_automation_cluster_hygiene_issue{target,reason} and
 // cooldown-deduped Warning Events (ClusterHygieneIssue).
 //
-// Opt-in GC (NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED=true, default false):
+// Default-on GC (NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED, default true; opt-out with "false"):
 // ONLY deletes unowned node-debugger-* / kubectl-debug-* Pods that are ALREADY
 // terminal (Succeeded/Failed) and aged >= 24h via UID-preconditioned delete,
 // bounded per sweep. Never deletes running Pods or Pods merely carrying
@@ -76,7 +76,7 @@ type clusterHygieneGuardCheck struct {
 func NewClusterHygieneGuardCheck(d *probefw.Deps) probefw.Check {
 	return &clusterHygieneGuardCheck{
 		Deps:      d,
-		gcEnabled: envx.Gate("NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED", false),
+		gcEnabled: envx.Gate("NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED", true),
 	}
 }
 

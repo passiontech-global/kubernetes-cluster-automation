@@ -12,7 +12,7 @@
 // node_automation_apiserver_event_flooder, node_automation_apiserver_write_churn_rps)
 // and a cooldown-deduped Warning Event (APIServerEventChurn).
 //
-// Emergency Event GC is strictly opt-in (NODE_AUTOMATION_EVENT_STORM_GC_ENABLED):
+// Emergency Event GC is default-on (NODE_AUTOMATION_EVENT_STORM_GC_ENABLED, default true; opt-out with "false"):
 // when total cluster Events exceed 20,000, UID-deletes Normal Events and older
 // duplicate non-Normal Events older than 15m (preserving all recent Warning
 // Events and the newest representative of old Warning groups), capped at
@@ -117,7 +117,7 @@ type apiserverEventChurnGuardCheck struct {
 func NewAPIServerEventChurnGuard(d *probefw.Deps) probefw.Check {
 	return &apiserverEventChurnGuardCheck{
 		Deps:           d,
-		gcEnabled:      envx.Gate("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", false),
+		gcEnabled:      envx.Gate("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", true),
 		totalThreshold: eventChurnTotalThreshold,
 	}
 }

@@ -319,6 +319,11 @@ func TestPodResizeWedgeGuardDetectionAndMetrics(t *testing.T) {
 }
 
 func TestPodResizeWedgeGuardEnvKnobs(t *testing.T) {
+	chkDefault := NewPodResizeWedgeGuardCheck(probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())).(*podResizeWedgeGuardCheck)
+	if chkDefault.minAge != 15*time.Minute || !chkDefault.evictEnabled {
+		t.Fatalf("unset defaults = (%v, %v), want (15m, true)", chkDefault.minAge, chkDefault.evictEnabled)
+	}
+
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", "5m")
 	t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "true")
 
@@ -364,8 +369,9 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		return &evicted
 	}
 
-	t.Run("eviction disabled by default performs zero evictions", func(t *testing.T) {
+	t.Run("eviction disabled via false performs zero evictions", func(t *testing.T) {
 		podResizeWedgedGauge.Reset()
+		t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "false")
 		sib := makeResizePod("apps", "web-sib", "u-sib", corev1.PodRunning, true, rsOwner)
 		wedged := makeResizePod("apps", "web-0", "u-0", corev1.PodRunning, true, rsOwner, corev1.PodCondition{
 			Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonDeferred, LastTransitionTime: oldTime,
@@ -375,6 +381,9 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		p := testProber(cs)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*podResizeWedgeGuardCheck](t, p)
+		if chk.evictEnabled {
+			t.Fatal("expected evictEnabled=false when opted out")
+		}
 
 		sctx := probetest.SweepCtx(ctx, chk.Deps)
 		res := chk.Run(sctx)
@@ -386,7 +395,6 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 
 	t.Run("safety filters exclude system ns, mirror, unowned, DaemonSet, Infeasible, InProgress, sole Ready", func(t *testing.T) {
 		podResizeWedgedGauge.Reset()
-		t.Setenv("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", "true")
 		defCond := corev1.PodCondition{
 			Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonDeferred, LastTransitionTime: oldTime,
 		}
@@ -435,6 +443,9 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		p := testProber(cs)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*podResizeWedgeGuardCheck](t, p)
+		if !chk.evictEnabled {
+			t.Fatal("expected NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED default true")
+		}
 
 		beforeHeals := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodResizeWedgeGuard))
 		sctx := probetest.SweepCtx(ctx, chk.Deps)

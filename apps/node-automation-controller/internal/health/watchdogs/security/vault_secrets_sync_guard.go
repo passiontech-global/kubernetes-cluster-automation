@@ -17,8 +17,8 @@
 // Emits node_automation_vault_secrets_degraded{kind,namespace,name,reason} and
 // cooldown-deduped Warning Events (VaultSecretsDegraded).
 //
-// Opt-in remediation (NODE_AUTOMATION_VAULT_SECRETS_NUDGE_ENABLED, default
-// false): stamps a sync-nudge annotation on wedged VaultStaticSecret /
+// Default-on remediation (NODE_AUTOMATION_VAULT_SECRETS_NUDGE_ENABLED, default
+// true; opt-out with "false"): stamps a sync-nudge annotation on wedged VaultStaticSecret /
 // VaultAuth CRs via heal.PatchObject STRICTLY ONLY when Vault is NOT sealed.
 //
 // SYMBOL HYGIENE: every package-private symbol uses the vaultSync* prefix.
@@ -121,7 +121,7 @@ type vaultSyncGuardCheck struct {
 func NewVaultSecretsSyncGuardCheck(d *probefw.Deps) probefw.Check {
 	return &vaultSyncGuardCheck{
 		Deps:         d,
-		nudgeEnabled: envx.Gate(vaultSyncNudgeEnv, false),
+		nudgeEnabled: envx.Gate(vaultSyncNudgeEnv, true),
 	}
 }
 

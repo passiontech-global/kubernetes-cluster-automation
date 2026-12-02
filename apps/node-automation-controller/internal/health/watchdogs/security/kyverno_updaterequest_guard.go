@@ -9,7 +9,7 @@
 // node_automation_kyverno_updaterequests_stuck{namespace,state} and a
 // cooldown-deduped Warning Event (KyvernoUpdateRequestStuck).
 //
-// Remediation is strictly opt-in (NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED):
+// Remediation is default-on (NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED, default true; opt-out with "false"):
 //   - GCs Failed/Completed UpdateRequests older than 2h (UID-delete, cap 50/sweep);
 //   - Bounces 1 kyverno-background-controller pod via heal.DeletePod when
 //     Pending backlog remains stalled >=30m (HealAllowed + 1h cooldown +
@@ -93,7 +93,7 @@ type kyvernoUpdateRequestGuardCheck struct {
 func NewKyvernoUpdateRequestGuard(d *probefw.Deps) probefw.Check {
 	return &kyvernoUpdateRequestGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", false),
+		healEnabled: envx.Gate("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", true),
 	}
 }
 

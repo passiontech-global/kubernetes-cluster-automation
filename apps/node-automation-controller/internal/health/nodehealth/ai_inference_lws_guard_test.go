@@ -141,6 +141,7 @@ func TestAIInferenceLWSGuardStrictPresenceGate(t *testing.T) {
 func TestAIInferenceLWSGuardDetectionAndVLLM(t *testing.T) {
 	aiInfDegradedGauge.Reset()
 	t.Cleanup(aiInfDegradedGauge.Reset)
+	t.Setenv(aiInfHealEnv, "false")
 	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
@@ -213,10 +214,9 @@ func TestAIInferenceLWSGuardDetectionAndVLLM(t *testing.T) {
 func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 	now := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
 
-	t.Run("evicts degraded LWS leader only when >=1 other healthy replica exists", func(t *testing.T) {
+	t.Run("evicts degraded LWS leader by default when >=1 other healthy replica exists", func(t *testing.T) {
 		aiInfDegradedGauge.Reset()
 		t.Cleanup(aiInfDegradedGauge.Reset)
-		t.Setenv(aiInfHealEnv, "true")
 
 		lws := aiInfMakeLWS("ml", "qwen")
 		g0Leader := aiInfMakePod("ml", "qwen-0", "qwen", "0", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
@@ -236,10 +236,45 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+		if !chk.healEnabled {
+			t.Fatalf("expected %s default true", aiInfHealEnv)
+		}
 
 		_ = probetest.RunCheck(ctx, p.Deps, chk)
 		if evicts.Load() != 1 {
 			t.Fatalf("expected 1 leader eviction when healthy sibling group exists, got %d", evicts.Load())
+		}
+	})
+
+	t.Run("skips eviction when opted out via false", func(t *testing.T) {
+		aiInfDegradedGauge.Reset()
+		t.Cleanup(aiInfDegradedGauge.Reset)
+		t.Setenv(aiInfHealEnv, "false")
+
+		lws := aiInfMakeLWS("ml", "qwen")
+		g0Leader := aiInfMakePod("ml", "qwen-0", "qwen", "0", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		g0Worker := aiInfMakePod("ml", "qwen-0-1", "qwen", "0", "1", corev1.PodRunning, corev1.ConditionFalse, now.Add(-8*time.Minute))
+		g1Leader := aiInfMakePod("ml", "qwen-1", "qwen", "1", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		g1Worker := aiInfMakePod("ml", "qwen-1-1", "qwen", "1", "1", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+
+		cs := fake.NewSimpleClientset(g0Leader, g0Worker, g1Leader, g1Worker)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+		if chk.healEnabled {
+			t.Fatalf("expected healEnabled=false when %s=false", aiInfHealEnv)
+		}
+
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if evicts.Load() != 0 {
+			t.Fatalf("expected 0 evictions when opted out via false, got %d", evicts.Load())
 		}
 	})
 

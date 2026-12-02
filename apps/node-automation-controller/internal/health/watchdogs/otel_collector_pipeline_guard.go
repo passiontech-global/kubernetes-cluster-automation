@@ -12,8 +12,8 @@
 // Emits node_automation_otel_collector_degraded{namespace,workload,reason} and
 // cooldown-deduped Warning Events (OTelCollectorDegraded).
 //
-// Opt-in remediation (NODE_AUTOMATION_OTEL_COLLECTOR_HEAL_ENABLED, default
-// false): evicts 1 wedged collector pod via heal.EvictPodNotFound gated on
+// Default-on remediation (NODE_AUTOMATION_OTEL_COLLECTOR_HEAL_ENABLED, default
+// true; opt-out with "false"): evicts 1 wedged collector pod via heal.EvictPodNotFound gated on
 // ReadySiblings >= 1, HealAllowed, TargetBreaker, dry-run, and self-heal.
 // Never bounces collector pods experiencing 401/403 authentication/authorization
 // errors (restarting cannot fix bad credentials/RBAC).
@@ -130,7 +130,7 @@ type otelColGuardCheck struct {
 func NewOTelCollectorPipelineGuardCheck(d *probefw.Deps) probefw.Check {
 	return &otelColGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate(otelColHealEnv, false),
+		healEnabled: envx.Gate(otelColHealEnv, true),
 	}
 }
 

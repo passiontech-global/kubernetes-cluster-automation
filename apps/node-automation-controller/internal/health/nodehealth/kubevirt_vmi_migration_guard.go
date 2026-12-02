@@ -15,8 +15,8 @@
 // Emits node_automation_kubevirt_migration_degraded{kind,namespace,name,reason}
 // and cooldown-deduped Warning Events (KubeVirtMigrationDegraded).
 //
-// Opt-in remediation (NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED, default
-// false): cancels a stuck VirtualMachineInstanceMigration CR via
+// Default-on remediation (NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED, default
+// true; opt-out with "false"): cancels a stuck VirtualMachineInstanceMigration CR via
 // heal.DeleteObject (NEVER deletes a live VirtualMachineInstance!) or evicts
 // a wedged virt-handler pod via heal.EvictPodNotFound under HealAllowed +
 // TargetBreaker + cooldown.
@@ -106,7 +106,7 @@ type kubevirtGuardCheck struct {
 func NewKubeVirtVMIMigrationGuardCheck(d *probefw.Deps) probefw.Check {
 	return &kubevirtGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate(kubevirtHealEnv, false),
+		healEnabled: envx.Gate(kubevirtHealEnv, true),
 	}
 }
 

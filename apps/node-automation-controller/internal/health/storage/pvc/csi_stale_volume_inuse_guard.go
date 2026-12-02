@@ -8,7 +8,7 @@
 // Emits node_automation_csi_stale_volume_inuse{node,driver,volume} and deduped
 // Warning Events (CSIStaleVolumeInUse).
 //
-// Opt-in heal (NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED=true): bounces
+// Default-on heal (NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED, default true; opt-out with "false"): bounces
 // the matching CSI node-plugin pod on the affected node via heal.DeletePod,
 // gated by HealAllowed (maintenance mutex + budget + 1h cooldown),
 // heal.TargetBreaker, and a cap of 1 bounce per sweep.
@@ -78,7 +78,7 @@ type csiStaleVolumeInUseGuardCheck struct {
 func NewCSIStaleVolumeInUseGuard(d *probefw.Deps) probefw.Check {
 	return &csiStaleVolumeInUseGuardCheck{
 		Deps:          d,
-		bounceEnabled: envx.Gate("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", false),
+		bounceEnabled: envx.Gate("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", true),
 	}
 }
 

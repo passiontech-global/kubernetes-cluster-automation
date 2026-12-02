@@ -16,8 +16,8 @@
 // Emits node_automation_kafka_connect_degraded{namespace,name,reason} and
 // cooldown-deduped Warning Events (KafkaConnectDegraded).
 //
-// Opt-in remediation (NODE_AUTOMATION_KAFKA_CONNECT_RESTART_ENABLED, default
-// false): patches Strimzi restart annotation (strimzi.io/restart-task: "<id>"
+// Default-on remediation (NODE_AUTOMATION_KAFKA_CONNECT_RESTART_ENABLED, default
+// true; opt-out with "false"): patches Strimzi restart annotation (strimzi.io/restart-task: "<id>"
 // or strimzi.io/restart: "true") on KafkaConnector CR via heal.PatchObject — NO
 // HTTP/mTLS calls to Connect pods — guarded by 30m cooldown, TargetBreaker,
 // HealAllowed (maintenance/budget), FluxPatchGate, and dry-run.
@@ -100,7 +100,7 @@ type kafkaConnGuardCheck struct {
 func NewKafkaConnectRebalanceGuardCheck(d *probefw.Deps) probefw.Check {
 	return &kafkaConnGuardCheck{
 		Deps:           d,
-		restartEnabled: envx.Gate(kafkaConnRestartEnv, false),
+		restartEnabled: envx.Gate(kafkaConnRestartEnv, true),
 	}
 }
 

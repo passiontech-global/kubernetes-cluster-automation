@@ -55,7 +55,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn()) // default dead Prom endpoint
 		probetest.FreezeNow(d, base)
 		chk := NewAPIServerEventChurnGuard(d)
-		if g := chk.(*apiserverEventChurnGuardCheck); g.totalThreshold != 20000 || g.gcEnabled {
+		if g := chk.(*apiserverEventChurnGuardCheck); g.totalThreshold != 20000 || !g.gcEnabled {
 			t.Fatalf("unexpected defaults: threshold=%d gcEnabled=%v", g.totalThreshold, g.gcEnabled)
 		}
 
@@ -132,9 +132,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 	eventChurnWriteChurnGauge.Reset()
 	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 
-	t.Run("detects flooders and preserves recent Warning events when GC opt-in enabled", func(t *testing.T) {
-		t.Setenv("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", "true")
-
+	t.Run("detects flooders and preserves recent Warning events when GC default-on enabled", func(t *testing.T) {
 		var objs []runtime.Object
 		// 550 old Normal events (>15m) -> exceed 500/sweep cap and test cap enforcement.
 		for i := 0; i < 550; i++ {
@@ -156,6 +154,9 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
 		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		if !chk.gcEnabled {
+			t.Fatal("expected NODE_AUTOMATION_EVENT_STORM_GC_ENABLED default true")
+		}
 		chk.totalThreshold = 100 // lower threshold for fast unit test
 
 		deleted := 0
@@ -208,7 +209,8 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		}
 	})
 
-	t.Run("GC disabled by default does not delete events", func(t *testing.T) {
+	t.Run("GC disabled explicitly via false does not delete events", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_EVENT_STORM_GC_ENABLED", "false")
 		var objs []runtime.Object
 		for i := 0; i < 210; i++ {
 			objs = append(objs, makeCoreEvent("apps", fmt.Sprintf("ev-%03d", i),
@@ -218,6 +220,9 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
 		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
+		if chk.gcEnabled {
+			t.Fatal("expected gcEnabled=false when opted out")
+		}
 		chk.totalThreshold = 100
 
 		deleted := 0
@@ -230,7 +235,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			t.Fatal("expected FAIL")
 		}
 		if deleted != 0 {
-			t.Fatalf("GC disabled by default deleted %d events", deleted)
+			t.Fatalf("GC disabled via false deleted %d events", deleted)
 		}
 	})
 

@@ -88,6 +88,9 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 	cs := fake.NewSimpleClientset(forgottenNode, precordonedNode, kuredNode, youngCordonNode, debugPod, ephemPod)
 	p := testProber(cs)
 	chk := probetest.MustCheck[*clusterHygieneGuardCheck](t, p)
+	if chk.gcEnabled {
+		t.Fatal("expected gcEnabled=false when opted out via env")
+	}
 	probetest.FreezeNow(p.Deps, base)
 
 	res := probetest.RunCheck(ctx, p.Deps, chk)
@@ -134,8 +137,7 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 	}
 }
 
-func TestClusterHygieneGuardOptInGCOnlyTerminalDebugPods(t *testing.T) {
-	t.Setenv("NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED", "true")
+func TestClusterHygieneGuardDefaultOnGCOnlyTerminalDebugPods(t *testing.T) {
 	base := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 
 	termDebug := &corev1.Pod{
@@ -173,6 +175,9 @@ func TestClusterHygieneGuardOptInGCOnlyTerminalDebugPods(t *testing.T) {
 
 	p := testProber(cs)
 	chk := probetest.MustCheck[*clusterHygieneGuardCheck](t, p)
+	if !chk.gcEnabled {
+		t.Fatal("expected NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED default true")
+	}
 	probetest.FreezeNow(p.Deps, base)
 
 	_ = probetest.RunCheck(ctx, p.Deps, chk)

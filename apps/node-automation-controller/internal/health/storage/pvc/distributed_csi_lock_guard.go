@@ -12,7 +12,7 @@
 // Emits node_automation_distributed_csi_lock_wedged{namespace,kind,name,reason}
 // and cooldown-deduped Warning Events (DistributedCSILockWedged).
 //
-// Opt-in heal (NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED=true): STRICTLY
+// Default-on heal (NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED, default true; opt-out with "false"): STRICTLY
 // fail-closed unless the previous node is confirmed dead (`missing_node` or
 // `out-of-service`). When confirmed dead, bounces the node's `csi-rbdplugin`
 // pod via heal.DeletePod (UID-preconditioned, HealAllowed maintenance mutex +
@@ -103,7 +103,7 @@ type distCSILockGuardCheck struct {
 func NewDistributedCSILockGuard(d *probefw.Deps) probefw.Check {
 	return &distCSILockGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", false),
+		healEnabled: envx.Gate("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", true),
 	}
 }
 

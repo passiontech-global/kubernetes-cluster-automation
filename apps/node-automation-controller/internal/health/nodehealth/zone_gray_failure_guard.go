@@ -14,7 +14,7 @@
 // >=NODE_AUTOMATION_ZONE_GRAY_HOLD_DURATION (default 10m). Always emits
 // ZoneGrayFailureDetected Warning Events and Prometheus gauges (default-on).
 //
-// When NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED=true, applies temporary
+// Default-on shedding (NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED, default true; opt-out with "false"): applies temporary
 // passiontech.dev/zone-gray-failure=true:PreferNoSchedule taint to worker nodes
 // ONLY in the degraded zone under hard safety caps (>=3 zones, >=2 healthy
 // zones remaining, max 1 zone shed at any time, heal.AllowedV + fleet Budget).
@@ -128,7 +128,7 @@ func NewZoneGrayFailureGuardCheck(d *probefw.Deps) probefw.Check {
 		Deps:            d,
 		holdDuration:    hold,
 		recoverDuration: recoverDur,
-		shedEnabled:     envx.Gate("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", false),
+		shedEnabled:     envx.Gate("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", true),
 	}
 }
 

@@ -206,23 +206,30 @@ func TestCSIStaleVolumeInUseOptInHealBounceCapAndBreaker(t *testing.T) {
 		makeCSIPod("kube-system", "ceph-csi-node-2", "worker-2", "ceph.csi.ceph.com"),
 	}
 
-	// Default (env gate false): observe-only, no pod deleted.
+	// Explicit opt-out (env gate false): observe-only, no pod deleted.
+	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "false")
 	csDefault := fake.NewSimpleClientset(objs...)
 	pDef := probetest.NewCheckProber(csDefault, nil, NewCSIStaleVolumeInUseGuard)
 	chkDef := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, pDef)
+	if chkDef.bounceEnabled {
+		t.Fatal("expected bounceEnabled=false when opted out")
+	}
 	probetest.FreezeNow(pDef.Deps, base)
 	_ = probetest.RunCheck(ctx, pDef.Deps, chkDef)
 	probetest.FreezeNow(pDef.Deps, base.Add(16*time.Minute))
 	_ = probetest.RunCheck(ctx, pDef.Deps, chkDef)
 	if _, err := csDefault.CoreV1().Pods("kube-system").Get(ctx, "ebs-csi-node-1", metav1.GetOptions{}); err != nil {
-		t.Fatalf("default gate=false must not delete CSI pod: %v", err)
+		t.Fatalf("explicit gate=false must not delete CSI pod: %v", err)
 	}
 
-	// Opt-in enabled: bounces at most 1 pod per sweep (cap=1).
-	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "true")
+	// Default-on (unset): bounces at most 1 pod per sweep (cap=1).
+	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "")
 	cs := fake.NewSimpleClientset(objs...)
 	p := probetest.NewCheckProber(cs, nil, NewCSIStaleVolumeInUseGuard)
 	chk := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, p)
+	if !chk.bounceEnabled {
+		t.Fatal("expected NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED default true")
+	}
 
 	probetest.FreezeNow(p.Deps, base)
 	_ = probetest.RunCheck(ctx, p.Deps, chk)

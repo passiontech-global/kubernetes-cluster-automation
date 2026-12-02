@@ -106,8 +106,6 @@ func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
 }
 
 func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *testing.T) {
-	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "true")
-
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	fencedOldNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "w-old"},
@@ -182,6 +180,9 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	p := testProberDyn(cs, dyn)
 	probetest.FreezeNow(p.Deps, base)
 	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	if !chk.healEnabled {
+		t.Fatal("expected NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED default true")
+	}
 
 	res := probetest.RunCheck(ctx, p.Deps, chk)
 	if res.Pass || res.Infra != nil {
@@ -199,6 +200,23 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	// Verify dry-run suppresses delete.
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameDistributedCSILockGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+	// Verify explicit opt-out via "false" skips bounce even when old node is fenced.
+	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "false")
+	csDis := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
+	pDis := testProberDyn(csDis, testutil.NewFakeDyn(kinds))
+	probetest.FreezeNow(pDis.Deps, base)
+	chkDis := probetest.MustCheck[*distCSILockGuardCheck](t, pDis)
+	if chkDis.healEnabled {
+		t.Fatal("expected healEnabled=false when NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED=false")
+	}
+	resDis := probetest.RunCheck(ctx, pDis.Deps, chkDis)
+	if resDis.Pass {
+		t.Fatal("expected FAIL on RBD lock even when heal opted out")
+	}
+	if _, err := csDis.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected csi-rbdplugin-new preserved when opted out via false, got err=%v", err)
+	}
 }
 
 func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *testing.T) {

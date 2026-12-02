@@ -142,7 +142,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		}
 	})
 
-	t.Run("opt-in disabled vs enabled Strimzi restart-task annotation patch and dry-run", func(t *testing.T) {
+	t.Run("disabled via false vs default-on Strimzi restart-task annotation patch and dry-run", func(t *testing.T) {
 		kafkaConnDegradedGauge.Reset()
 		t.Cleanup(kafkaConnDegradedGauge.Reset)
 
@@ -150,11 +150,16 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 			now.Add(-10*time.Minute),
 			map[string]any{"id": int64(2), "state": "FAILED", "trace": "org.apache.kafka.connect.errors.RetriableException: socket timeout"})
 
-		// Default disabled: detects & FAILs without patching annotation.
+		// Explicit opt-out: detects & FAILs without patching annotation.
+		t.Setenv(kafkaConnRestartEnv, "false")
 		dynDis := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
 		pDis := testProberDyn(fake.NewSimpleClientset(), dynDis)
 		probetest.FreezeNow(pDis.Deps, now)
-		if res := probetest.RunCheck(ctx, pDis.Deps, probetest.MustCheck[*kafkaConnGuardCheck](t, pDis)); res.Pass {
+		chkDis := probetest.MustCheck[*kafkaConnGuardCheck](t, pDis)
+		if chkDis.restartEnabled {
+			t.Fatalf("expected restartEnabled=false when %s=false", kafkaConnRestartEnv)
+		}
+		if res := probetest.RunCheck(ctx, pDis.Deps, chkDis); res.Pass {
 			t.Fatal("expected FAIL on transient task FAILED >=5m")
 		}
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "orders-sink", kafkaConnReasonTaskFailed)); got != 1 {
@@ -162,11 +167,11 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		}
 		gotDis, _ := dynDis.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
 		if gotDis.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
-			t.Fatal("expected no restart annotation patch when opt-in disabled")
+			t.Fatal("expected no restart annotation patch when opted out via false")
 		}
 
-		// Dry-run blocks patch even when enabled.
-		t.Setenv(kafkaConnRestartEnv, "true")
+		// Dry-run blocks patch even when default-on.
+		t.Setenv(kafkaConnRestartEnv, "")
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameKafkaConnectRebalanceGuard: true})
 		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
 		pDry := testProberDyn(fake.NewSimpleClientset(), dynDry)
@@ -178,11 +183,14 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		}
 		heal.ConfigureDryRun(false, nil)
 
-		// Enabled: patches strimzi.io/restart-task="2".
+		// Default-on (unset): patches strimzi.io/restart-task="2".
 		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
 		pLive := testProberDyn(fake.NewSimpleClientset(), dynLive)
 		probetest.FreezeNow(pLive.Deps, now)
 		chkLive := probetest.MustCheck[*kafkaConnGuardCheck](t, pLive)
+		if !chkLive.restartEnabled {
+			t.Fatalf("expected %s default true", kafkaConnRestartEnv)
+		}
 		if res := probetest.RunCheck(ctx, pLive.Deps, chkLive); res.Pass {
 			t.Fatal("expected FAIL on transient task FAILED >=5m")
 		}

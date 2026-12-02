@@ -161,6 +161,7 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 
 	t.Run("observe-only flags stuck >15m, dedupes event, and never deletes/bounces", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "false")
 		bgPod := makeKyvernoBGPod("kyverno", "kyverno-background-controller-abc-1", base.Add(-2*time.Hour))
 		cs := fake.NewSimpleClientset(bgPod)
 		dyn := kyvernoFakeDyn(
@@ -172,6 +173,9 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base)
 		chk := NewKyvernoUpdateRequestGuard(d)
+		if chk.(*kyvernoUpdateRequestGuardCheck).healEnabled {
+			t.Fatal("expected healEnabled=false when opted out")
+		}
 
 		sctx := probetest.SweepCtx(ctx, d)
 		res := chk.Run(sctx)
@@ -201,8 +205,7 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		}
 	})
 
-	t.Run("heal enabled GCs Failed/Completed >2h (cap 50) and bounces bg-controller under mutex/cooldown/breaker", func(t *testing.T) {
-		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "true")
+	t.Run("heal enabled by default GCs Failed/Completed >2h (cap 50) and bounces bg-controller under mutex/cooldown/breaker", func(t *testing.T) {
 		heal.ConfigureBudget(10, time.Hour)
 		heal.ConfigureTargetBreaker(2, 3*time.Hour)
 		t.Cleanup(func() {
@@ -249,6 +252,9 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		dMaint := probetest.NewDeps(cs, dynMaint)
 		probetest.FreezeNow(dMaint, base)
 		chk := NewKyvernoUpdateRequestGuard(dMaint)
+		if !chk.(*kyvernoUpdateRequestGuardCheck).healEnabled {
+			t.Fatal("expected NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED default true")
+		}
 		chk.Run(probetest.SweepCtx(ctx, dMaint))
 		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod1.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("maintenance hold bounced pod1: %v", err)

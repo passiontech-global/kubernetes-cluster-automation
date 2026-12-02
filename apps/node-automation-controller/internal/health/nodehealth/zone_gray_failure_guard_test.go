@@ -74,6 +74,9 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
@@ -138,6 +141,9 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
@@ -183,6 +189,9 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
@@ -194,9 +203,7 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 }
 
 func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
-	t.Run("opt-in shedding taints workers ONLY (never CP), enforces max-1-zone cap, auto-untaints after 15m recovery", func(t *testing.T) {
-		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
-
+	t.Run("default-on shedding taints workers ONLY (never CP), enforces max-1-zone cap, auto-untaints after 15m recovery", func(t *testing.T) {
 		cpA := zoneGrayTestCP("cp-a", "az-a")
 		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
 			Type: corev1.NodeConditionType(nodecond.NebulaSlowpath), Status: corev1.ConditionTrue,
@@ -210,6 +217,9 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		base := time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
@@ -303,6 +313,9 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		base := time.Date(2026, 11, 25, 14, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
@@ -333,6 +346,9 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		base := time.Date(2026, 11, 25, 15, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
@@ -456,6 +472,33 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		probetest.AssertCounterDelta(t, p500.Name, beforeErrs, 1)
 		if proceed, _ := chk500.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-spent", time.Minute, t2); proceed {
 			t.Fatal("real 500 API error must NOT refund fleet budget grant")
+		}
+	})
+
+	t.Run("shedding disabled via false detects gray failure without tainting", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "false")
+		base := time.Date(2026, 11, 25, 18, 0, 0, 0, time.UTC)
+
+		a1 := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		cs := fake.NewSimpleClientset(a1, b1, c1)
+		p := probetest.NewCheckProber(cs, nil, NewZoneGrayFailureGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*zoneGrayFailureGuardCheck](t, p)
+		if chk.shedEnabled {
+			t.Fatal("expected shedEnabled=false when opted out")
+		}
+
+		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL even when shedding opted out")
+		}
+		gotA1, _ := cs.CoreV1().Nodes().Get(ctx, "a1", metav1.GetOptions{})
+		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("must NOT taint worker when NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED=false")
 		}
 	})
 }

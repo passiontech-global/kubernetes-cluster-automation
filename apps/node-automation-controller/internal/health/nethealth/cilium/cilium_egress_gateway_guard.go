@@ -19,8 +19,8 @@
 //     gateway node (checked via Node.Status.Addresses, CiliumNode addresses,
 //     and cilium-agent pod IPs/annotations)
 //
-// Remediation (detect-only by default):
-//   - Opt-in via NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED=true: bounces
+// Remediation (default-on, opt-out with "false"):
+//   - NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED (default true): bounces
 //     the wedged cilium-agent pod on a gateway node ONLY when an alternate
 //     healthy gateway/standby node exists (HealAllowed + TargetBreaker +
 //     heal.EvictPodNotFound, enforcing dry-run and passiontech.dev/self-heal).
@@ -102,7 +102,7 @@ type ciliumEgressGWGuardCheck struct {
 func NewCiliumEgressGatewayGuardCheck(d *probefw.Deps) probefw.Check {
 	return &ciliumEgressGWGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", false),
+		healEnabled: envx.Gate("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", true),
 	}
 }
 

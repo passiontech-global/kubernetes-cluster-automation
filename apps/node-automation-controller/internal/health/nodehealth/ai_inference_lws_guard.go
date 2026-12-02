@@ -16,8 +16,8 @@
 // Emits node_automation_ai_inference_degraded{kind,namespace,name,reason} and
 // cooldown-deduped Warning Events (AIInferenceDegraded).
 //
-// Opt-in remediation (NODE_AUTOMATION_AI_INFERENCE_LWS_HEAL_ENABLED, default
-// false): bounded-evicts 1 degraded LWS group leader pod via
+// Default-on remediation (NODE_AUTOMATION_AI_INFERENCE_LWS_HEAL_ENABLED, default
+// true; opt-out with "false"): bounded-evicts 1 degraded LWS group leader pod via
 // heal.EvictPodNotFound ONLY when >=1 other healthy LWS group replica exists,
 // non-system namespace, HealAllowed, TargetBreaker, dry-run, and self-heal.
 //
@@ -115,7 +115,7 @@ type aiInfGuardCheck struct {
 func NewAIInferenceLWSGuardCheck(d *probefw.Deps) probefw.Check {
 	return &aiInfGuardCheck{
 		Deps:        d,
-		healEnabled: envx.Gate(aiInfHealEnv, false),
+		healEnabled: envx.Gate(aiInfHealEnv, true),
 	}
 }
 

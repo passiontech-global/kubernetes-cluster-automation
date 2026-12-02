@@ -108,6 +108,7 @@ func TestOTelCollectorPipelineGuardStrictPresenceGate(t *testing.T) {
 func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 	otelColDegradedGauge.Reset()
 	t.Cleanup(otelColDegradedGauge.Reset)
+	t.Setenv(otelColHealEnv, "false")
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
@@ -166,13 +167,16 @@ func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	probetest.FreezeNow(p.Deps, now)
 	chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+	if chk.healEnabled {
+		t.Fatalf("expected healEnabled=false when %s=false", otelColHealEnv)
+	}
 
 	res := probetest.RunCheck(ctx, p.Deps, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on degraded collector, got %+v", res)
 	}
 	if evictCount != 0 {
-		t.Fatalf("expected detect-only default (0 evictions), got %d", evictCount)
+		t.Fatalf("expected detect-only when opted out (0 evictions), got %d", evictCount)
 	}
 
 	for _, reason := range []string{
@@ -222,10 +226,9 @@ func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 	now := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
 
-	t.Run("evicts wedged pod when ReadySiblings >= 1", func(t *testing.T) {
+	t.Run("evicts wedged pod by default when ReadySiblings >= 1", func(t *testing.T) {
 		otelColDegradedGauge.Reset()
 		t.Cleanup(otelColDegradedGauge.Reset)
-		t.Setenv(otelColHealEnv, "true")
 
 		podBad := otelColMakePod("observability", "otel-collector-0", "otel-gw", "rs-gw", corev1.ConditionFalse,
 			corev1.ContainerStatus{
@@ -248,6 +251,9 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+		if !chk.healEnabled {
+			t.Fatalf("expected %s default true", otelColHealEnv)
+		}
 
 		res := probetest.RunCheck(ctx, p.Deps, chk)
 		if res.Pass {

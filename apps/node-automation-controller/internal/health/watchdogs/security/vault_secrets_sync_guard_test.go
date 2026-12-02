@@ -210,6 +210,9 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		if !chk.nudgeEnabled {
+			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
+		}
 		_ = probetest.RunCheck(ctx, p.Deps, chk)
 
 		if patches.Load() != 0 {
@@ -217,10 +220,9 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		}
 	})
 
-	t.Run("nudges wedged VaultStaticSecret and VaultAuth when Vault is unsealed", func(t *testing.T) {
+	t.Run("nudges wedged VaultStaticSecret and VaultAuth when Vault is unsealed (default-on)", func(t *testing.T) {
 		vaultSyncDegradedGauge.Reset()
 		t.Cleanup(vaultSyncDegradedGauge.Reset)
-		t.Setenv(vaultSyncNudgeEnv, "true")
 
 		vaultReadyPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -247,6 +249,9 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		if !chk.nudgeEnabled {
+			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
+		}
 		_ = probetest.RunCheck(ctx, p.Deps, chk)
 
 		if patches.Load() != 2 {
@@ -268,6 +273,45 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		_ = probetest.RunCheck(ctx, p.Deps, chk)
 		if patches.Load() != 0 {
 			t.Fatalf("expected 0 patches under dry-run, got %d", patches.Load())
+		}
+	})
+
+	t.Run("does not nudge when opted out via false", func(t *testing.T) {
+		vaultSyncDegradedGauge.Reset()
+		t.Cleanup(vaultSyncDegradedGauge.Reset)
+		t.Setenv(vaultSyncNudgeEnv, "false")
+
+		vaultReadyPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "vault",
+				Name:      "vault-0",
+				UID:       types.UID("v-ready"),
+				Labels:    map[string]string{"app.kubernetes.io/name": "vault"},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		vssBad := vaultSyncMakeCR("VaultStaticSecret", "apps", "vss-bad", "SecretSynced", "False", now.Add(-20*time.Minute))
+		cs := fake.NewSimpleClientset(vaultReadyPod)
+		dyn := testutil.NewFakeDyn(vaultSyncListKinds(), vssBad)
+		var patches atomic.Int32
+		dyn.PrependReactor("patch", "vaultstaticsecrets", func(ktesting.Action) (bool, runtime.Object, error) {
+			patches.Add(1)
+			return false, nil, nil
+		})
+
+		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		if chk.nudgeEnabled {
+			t.Fatalf("expected nudgeEnabled=false when %s=false", vaultSyncNudgeEnv)
+		}
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+		if patches.Load() != 0 {
+			t.Fatalf("expected ZERO nudge patches when opted out via false, got %d", patches.Load())
 		}
 	})
 }

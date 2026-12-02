@@ -256,8 +256,9 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 	base := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
 
-	t.Run("detect-only by default does not evict wedged cilium-agent", func(t *testing.T) {
+	t.Run("detect-only when opted out with false does not evict wedged cilium-agent", func(t *testing.T) {
 		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		t.Setenv("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", "false")
 		pol := makeCiliumEgressGWPolicy("heal-default-off", map[string]any{
 			"egressGateway": map[string]any{
 				"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}},
@@ -280,16 +281,18 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+		if chk.healEnabled {
+			t.Fatal("expected healEnabled=false when opted out")
+		}
 
 		_ = probetest.RunCheck(ctx, p.Deps, chk)
 		if evicted {
-			t.Fatal("default detect-only mode must NOT evict cilium-agent")
+			t.Fatal("detect-only mode with false opt-out must NOT evict cilium-agent")
 		}
 	})
 
-	t.Run("opt-in heal evicts wedged cilium-agent only when alternate healthy gateway exists", func(t *testing.T) {
+	t.Run("default-on heal evicts wedged cilium-agent only when alternate healthy gateway exists", func(t *testing.T) {
 		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
-		t.Setenv("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", "true")
 
 		pol := makeCiliumEgressGWPolicy("heal-on", map[string]any{
 			"egressGateway": map[string]any{
@@ -315,6 +318,9 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
 		probetest.FreezeNow(p.Deps, base)
 		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+		if !chk.healEnabled {
+			t.Fatal("expected NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED default true")
+		}
 
 		// Dry-run must NOT evict.
 		_ = probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)

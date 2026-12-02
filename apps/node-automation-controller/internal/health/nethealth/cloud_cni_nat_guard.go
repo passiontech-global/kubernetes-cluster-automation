@@ -14,7 +14,7 @@
 //     most 1 wedged aws-node pod per sweep (DeletePodHealOnNode, 30m cooldown,
 //     TargetBreaker, budget, dry-run) and reaps terminal pods holding IPs on
 //     IP-exhausted nodes (cap 20/node, 30m cooldown, garbage collection).
-//   - Opt-in (NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED, default false): applies temporary
+//   - Default-ON (NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED, default true; opt-out with "false"): applies temporary
 //     PreferNoSchedule taint passiontech.dev/aws-cni-ipam-exhausted on affected
 //     worker nodes during subnet IP exhaustion, and untaints unconditionally once
 //     recovered.
@@ -108,12 +108,12 @@ type cloudCNINATGuardCheck struct {
 
 // NewCloudCNINATGuardCheck constructs the cloud-cni-nat-guard check, resolving
 // NODE_AUTOMATION_AWS_CNI_BOUNCE_ENABLED (default true) and
-// NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED (default false) once at startup.
+// NODE_AUTOMATION_AWS_CNI_TAINT_ENABLED (default true) once at startup.
 func NewCloudCNINATGuardCheck(d *probefw.Deps) probefw.Check {
 	return &cloudCNINATGuardCheck{
 		Deps:          d,
 		bounceEnabled: envx.Gate(cloudCNIBounceEnv, true),
-		taintEnabled:  envx.Gate(cloudCNITaintEnv, false),
+		taintEnabled:  envx.Gate(cloudCNITaintEnv, true),
 	}
 }
 

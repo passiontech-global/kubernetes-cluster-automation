@@ -120,7 +120,7 @@ func TestCloudCNINATGuardBouncesWedgedAWSNodePod(t *testing.T) {
 	}
 }
 
-func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsWhenOptedIn(t *testing.T) {
+func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	worker := testutil.Node("w1", corev1.ConditionTrue, nil)
 	cp := testutil.Node("cp1", corev1.ConditionTrue, nil)
@@ -145,7 +145,9 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsWhenOptedIn(t *tes
 	p.Deps.Cfg.HTTPContent.URL = ""
 	p.Deps.Now = func() time.Time { return now }
 	chk := probetest.MustCheck[*cloudCNINATGuardCheck](t, p)
-	chk.taintEnabled = true
+	if !chk.taintEnabled {
+		t.Fatalf("expected %s default true", cloudCNITaintEnv)
+	}
 
 	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
 	if res.Pass {
@@ -176,6 +178,27 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsWhenOptedIn(t *tes
 	for _, tt := range gotW1After.Spec.Taints {
 		if tt.Key == cloudCNITaintKey {
 			t.Fatalf("expected taint %q removed after recovery", cloudCNITaintKey)
+		}
+	}
+
+	// Explicit opt-out via "false" skips tainting during subnet IP exhaustion.
+	t.Setenv(cloudCNITaintEnv, "false")
+	csOptOut := fake.NewSimpleClientset(worker, cp, ev)
+	pOptOut := probetest.NewCheckProber(csOptOut, probetest.OpDyn(), NewCloudCNINATGuardCheck)
+	pOptOut.Deps.Cfg.HTTPContent.URL = ""
+	pOptOut.Deps.Now = func() time.Time { return now }
+	chkOptOut := probetest.MustCheck[*cloudCNINATGuardCheck](t, pOptOut)
+	if chkOptOut.taintEnabled {
+		t.Fatalf("expected taintEnabled=false when %s=false", cloudCNITaintEnv)
+	}
+	resOptOut := chkOptOut.Run(probetest.SweepCtx(ctx, pOptOut.Deps))
+	if resOptOut.Pass {
+		t.Fatal("subnet exhaustion event must fail check even when taint opted out")
+	}
+	gotW1OptOut, _ := csOptOut.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	for _, tt := range gotW1OptOut.Spec.Taints {
+		if tt.Key == cloudCNITaintKey {
+			t.Fatalf("unexpected taint %q when %s=false", cloudCNITaintKey, cloudCNITaintEnv)
 		}
 	}
 }

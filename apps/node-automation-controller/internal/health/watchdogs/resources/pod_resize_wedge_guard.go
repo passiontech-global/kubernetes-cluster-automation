@@ -4,8 +4,8 @@
 // (default 15m via NODE_AUTOMATION_POD_RESIZE_MIN_AGE).
 //
 // Emits node_automation_pod_resize_wedged{namespace,pod,reason} and a
-// cooldown-deduped Warning Event (PodResizeWedged). When opt-in
-// eviction is enabled (NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED=true),
+// cooldown-deduped Warning Event (PodResizeWedged). With default-on eviction
+// (NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED, default true; opt-out with "false"),
 // PDB-safely evicts eligible PodResizePending/Deferred pods so the
 // controller can reschedule them onto a node with headroom.
 package resources
@@ -75,7 +75,7 @@ func NewPodResizeWedgeGuardCheck(d *probefw.Deps) probefw.Check {
 	return &podResizeWedgeGuardCheck{
 		Deps:         d,
 		minAge:       envx.GetenvDuration("NODE_AUTOMATION_POD_RESIZE_MIN_AGE", podResizeDefaultMinAge),
-		evictEnabled: envx.Gate("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", false),
+		evictEnabled: envx.Gate("NODE_AUTOMATION_POD_RESIZE_EVICT_ENABLED", true),
 	}
 }
 

@@ -110,6 +110,7 @@ func TestKubeVirtVMIMigrationGuardStrictPresenceGate(t *testing.T) {
 func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 	kubevirtDegradedGauge.Reset()
 	t.Cleanup(kubevirtDegradedGauge.Reset)
+	t.Setenv(kubevirtHealEnv, "false")
 	now := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
 
 	cordonedNode := &corev1.Node{
@@ -147,6 +148,9 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 	p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
 	probetest.FreezeNow(p.Deps, now)
 	chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+	if chk.healEnabled {
+		t.Fatalf("expected healEnabled=false when %s=false", kubevirtHealEnv)
+	}
 
 	res := probetest.RunCheck(ctx, p.Deps, chk)
 	if res.Pass || res.Infra != nil {
@@ -184,10 +188,9 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 	now := time.Date(2026, 12, 1, 19, 0, 0, 0, time.UTC)
 
-	t.Run("cancels stuck migration and bounces virt-handler while never deleting live VMI", func(t *testing.T) {
+	t.Run("cancels stuck migration and bounces virt-handler by default while never deleting live VMI", func(t *testing.T) {
 		kubevirtDegradedGauge.Reset()
 		t.Cleanup(kubevirtDegradedGauge.Reset)
-		t.Setenv(kubevirtHealEnv, "true")
 
 		// Node is cordoned >45m ago so it does not trip maintenance hold, allowing
 		// drain-unblock / migration cancel testing while verifying live VMI is untouched.
@@ -242,6 +245,9 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+		if !chk.healEnabled {
+			t.Fatalf("expected %s default true", kubevirtHealEnv)
+		}
 
 		res := probetest.RunCheck(ctx, p.Deps, chk)
 		if res.Pass {
