@@ -130,6 +130,27 @@ func numNeg(v any) (any, error) {
 	return nil, fmt.Errorf("cannot negate %v", v)
 }
 
+func numPos(v any) (any, error) {
+	switch t := v.(type) {
+	case float64:
+		return t, nil
+	case float32:
+		return float64(t), nil
+	case bool:
+		if t {
+			return int64(1), nil
+		}
+		return int64(0), nil
+	}
+	if i, ok := asInt64(v); ok {
+		return i, nil
+	}
+	if u, ok := asUint64(v); ok {
+		return u, nil
+	}
+	return nil, fmt.Errorf("bad operand type for unary +: %T", v)
+}
+
 // addInt64/subInt64/mulInt64 are the exact int64 fast paths for
 // binOp's arithmetic: ok=false means the true result does not fit
 // int64 and the caller promotes to float64 — a silent wraparound

@@ -37,7 +37,9 @@ mise.toml                      tool pins: go, git-cliff, ko, golangci-lint, hado
 ```
 
 Each app is an independent Go module with its own dependencies, image
-build (`ko`), and release cadence.
+build (`ko` for `node-automation-controller` and `webhook-dispatcher`;
+Docker `buildx` via `Dockerfile` for `node-host-agent`), and release
+cadence.
 
 ## Development
 
@@ -45,13 +47,14 @@ build (`ko`), and release cadence.
 mise install                 # all tools pinned in mise.toml
 
 moon query projects          # list workspace projects
-moon run :format :vet :test  # shared tasks across all projects
+moon run :format :vet :lint :test  # shared tasks across all projects
 moon run :lint-dockerfile    # hadolint — apps tagged `docker` only
 moon run node-host-agent:build
 moon run node-automation-controller:image   # ko build (needs KO_DOCKER_REPO)
+moon run node-host-agent:image              # docker buildx push (needs KO_DOCKER_REPO)
 ```
 
-Common tasks (`test`, `vet`, `format`) are defined once in
+Common tasks (`test`, `vet`, `format`, `lint`) are defined once in
 `.moon/tasks/all.yml` and inherited by every project;
 `.moon/tasks/tag-docker.yml` adds `lint-dockerfile` (hadolint) to the
 apps tagged `docker`; `build`/`image` live in each app's `moon.yml`. All
@@ -66,13 +69,16 @@ per-module dependency resolution.
 
 Per-app, independent of each other. Tag scheme: `<app>/vX.Y.Z`.
 
-- Push to `main` under `apps/<app>/**` → `release-<app>.yml` runs
-  automatically (other apps untouched).
+- Push to `main` under `apps/<app>/**` (or the `libs/hostkit/**`
+  subpackages and `libs/jinja/**` that `<app>` actually imports,
+  enforced by `releaseglob`) → `release-<app>.yml` runs automatically
+  (other apps untouched).
 - Manual: `gh workflow run release-node-host-agent.yml` — optional
   `-f version=v0.1.0`, `-f prerelease=true`.
 - Pipeline (`release-app.yml`): `git-cliff` semver bump over
-  conventional commits scoped to `apps/<app>` → `moon` vet/test/build →
-  `ko` pushes `ghcr.io/passiontech-global/<app>:{version,latest}` →
+  conventional commits scoped to `apps/<app>` (plus `lib_paths`) →
+  `moon` lint/vet/test/build → `ko` (or `docker buildx` for
+  `node-host-agent`) pushes `ghcr.io/passiontech-global/<app>:{version,latest}` →
   GitHub Release `<app>/vX.Y.Z`.
 
 Note: `node-automation-controller`'s pre-monorepo `vX.Y.Z` tags remain

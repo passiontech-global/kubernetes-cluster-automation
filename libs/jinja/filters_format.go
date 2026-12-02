@@ -127,19 +127,21 @@ func pyFormat(format string, args []any) (string, error) {
 			if !validFmtSpec(spec, false) {
 				return "", fmt.Errorf("format: unsupported %%%s%c spec", spec, conv)
 			}
+			var ch string
 			if iv, ok := ToInt(a); ok {
 				if iv < 0 || iv > utf8.MaxRune {
 					return "", fmt.Errorf("format: %%c arg %d out of Unicode range", iv)
 				}
-				b.WriteString(string(rune(iv)))
+				ch = string(rune(iv))
 			} else {
 				sv := Stringify(a)
 				r, size := utf8.DecodeRuneInString(sv)
 				if sv == "" || size != len(sv) {
 					return "", fmt.Errorf("format: %%c arg %q must be an int or single-character string", sv)
 				}
-				b.WriteRune(r)
+				ch = string(r)
 			}
+			writePadded(&b, ch, spec)
 		case 's', 'v', 'r':
 			// Same flags→width→.precision order as the numeric
 			// conversions — "%5-2s" used to slip through and
@@ -168,14 +170,7 @@ func pyFormat(format string, args []any) (string, error) {
 					}
 				}
 			}
-			width := specWidth(spec)
-			if strings.Contains(spec, "-") {
-				fmt.Fprintf(&b, "%-*s", width, sv)
-			} else if width > 0 {
-				fmt.Fprintf(&b, "%*s", width, sv)
-			} else {
-				b.WriteString(sv)
-			}
+			writePadded(&b, sv, spec)
 		}
 		i = j
 		if b.Len() > maxStringBytes {
@@ -197,6 +192,19 @@ func pyFormat(format string, args []any) (string, error) {
 
 // pyRepr renders v in Python repr() style — strings are single-quoted
 // (or double-quoted if they contain ' and no ") with standard escapes.
+func writePadded(b *strings.Builder, s, spec string) {
+	width := specWidth(spec)
+	if width > 0 {
+		if strings.Contains(spec, "-") {
+			fmt.Fprintf(b, "%-*s", width, s)
+		} else {
+			fmt.Fprintf(b, "%*s", width, s)
+		}
+		return
+	}
+	b.WriteString(s)
+}
+
 func pyRepr(v any) string {
 	s, ok := v.(string)
 	if !ok {

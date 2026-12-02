@@ -171,6 +171,8 @@ func (e unExpr) eval(s *scope) (any, error) {
 		return !Truthy(v), nil
 	case "-":
 		return numNeg(v)
+	case "+":
+		return numPos(v)
 	}
 	return v, nil
 }

@@ -589,3 +589,31 @@ func TestLedgersReclaimEmptyMaps(t *testing.T) {
 		t.Fatalf("StreakLedger failed to re-arm after map reclamation: Hit=%d", n)
 	}
 }
+
+func TestCooldownSetLenAndClear(t *testing.T) {
+	var c CooldownSet
+	if got := c.Len(); got != 0 {
+		t.Fatalf("empty CooldownSet.Len() = %d, want 0", got)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.Stamp("a", now)
+	c.Stamp("b", now)
+	if got := c.Len(); got != 2 {
+		t.Fatalf("CooldownSet.Len() after 2 stamps = %d, want 2", got)
+	}
+	c.Forget("a")
+	if got := c.Len(); got != 1 {
+		t.Fatalf("CooldownSet.Len() after Forget = %d, want 1", got)
+	}
+	c.Clear()
+	if got := c.Len(); got != 0 {
+		t.Fatalf("CooldownSet.Len() after Clear = %d, want 0", got)
+	}
+	if c.CooledDown("b", time.Minute, now) {
+		t.Fatal("CooldownSet.CooledDown(b) = true after Clear, want false")
+	}
+	c.Stamp("c", now)
+	if got := c.Len(); got != 1 || !c.CooledDown("c", time.Minute, now) {
+		t.Fatalf("CooldownSet failed to re-arm after Clear: len=%d cooled=%v", got, c.CooledDown("c", time.Minute, now))
+	}
+}

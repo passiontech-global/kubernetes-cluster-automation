@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -87,7 +88,19 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 func selectAttrKey(v any, path string) any {
 	cur := v
 	for seg := range strings.SplitSeq(path, ".") {
-		cur = getAttr(cur, seg)
+		if allDigits(seg) && !isMappingValue(cur) {
+			i, err := strconv.ParseInt(seg, 10, 64)
+			if err != nil {
+				return Undefined{seg}
+			}
+			next, err := getIndex(cur, i)
+			if err != nil {
+				return Undefined{seg}
+			}
+			cur = next
+		} else {
+			cur = getAttr(cur, seg)
+		}
 		if _, u := cur.(Undefined); u {
 			return cur
 		}

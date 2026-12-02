@@ -11,8 +11,8 @@ import (
 // (which owns the {{ }}/{% %} tag splitter and statement AST). The
 // precedence chain, loosest to tightest: ternary → or → and → not →
 // compare (==/!=/</<=/>/>=, in, not in) → test (is [not] test) →
-// ~ concat → additive → multiplicative → unary → postfix (filter |,
-// .attr, [idx], call) → primary.
+// ~ concat → additive → multiplicative → filter (|) → unary →
+// postfix (.attr, [idx], call) → primary.
 
 const (
 	exprMaxDepth = 100
@@ -300,7 +300,7 @@ func (p *parser) parseAdd() (expr, error) {
 }
 
 func (p *parser) parseMul() (expr, error) {
-	l, err := p.parseUnary()
+	l, err := p.parseFilter()
 	if err != nil {
 		return nil, err
 	}
@@ -309,13 +309,45 @@ func (p *parser) parseMul() (expr, error) {
 			return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
 		}
 		op := p.next().val
-		r, err := p.parseUnary()
+		r, err := p.parseFilter()
 		if err != nil {
 			return nil, err
 		}
 		l = binExpr{op, l, r}
 	}
 	return l, nil
+}
+
+func (p *parser) parseFilter() (expr, error) {
+	e, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for n := 0; p.at("|"); n++ {
+		if n >= exprMaxChain {
+			return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
+		}
+		p.next()
+		// The filter name must be a name token — `x | }` or
+		// `x | 1` used to consume the token blindly and build
+		// a filterExpr with an empty/garbage name that failed
+		// (or worse, matched) at render time.
+		if !p.atKind(tokName) {
+			return nil, fmt.Errorf("filter: expected filter name after '|', got %q", p.peek().val)
+		}
+		name := p.next().val
+		var args []expr
+		var kw []kwarg
+		if p.at("(") {
+			p.next()
+			args, kw, err = p.parseCallArgs("filter")
+			if err != nil {
+				return nil, err
+			}
+		}
+		e = filterExpr{in: e, name: name, args: args, kw: kw}
+	}
+	return e, nil
 }
 
 func (p *parser) parseUnary() (expr, error) {
@@ -337,7 +369,11 @@ func (p *parser) parseUnary() (expr, error) {
 		}
 		defer p.leave()
 		p.next()
-		return p.parseUnary()
+		e, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return unExpr{"+", e}, nil
 	}
 	return p.parsePostfix()
 }
@@ -349,29 +385,6 @@ func (p *parser) parsePostfix() (expr, error) {
 	}
 	for n := 0; ; n++ {
 		switch {
-		case p.at("|"):
-			if n >= exprMaxChain {
-				return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)
-			}
-			p.next()
-			// The filter name must be a name token — `x | }` or
-			// `x | 1` used to consume the token blindly and build
-			// a filterExpr with an empty/garbage name that failed
-			// (or worse, matched) at render time.
-			if !p.atKind(tokName) {
-				return nil, fmt.Errorf("filter: expected filter name after '|', got %q", p.peek().val)
-			}
-			name := p.next().val
-			var args []expr
-			var kw []kwarg
-			if p.at("(") {
-				p.next()
-				args, kw, err = p.parseCallArgs("filter")
-				if err != nil {
-					return nil, err
-				}
-			}
-			e = filterExpr{in: e, name: name, args: args, kw: kw}
 		case p.at("."):
 			if n >= exprMaxChain {
 				return nil, fmt.Errorf("expression chain exceeds %d links", exprMaxChain)

@@ -492,9 +492,15 @@ func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) bool {
 		s.res.Unresolved = append(s.res.Unresolved,
 			fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
 		return false
+	case *ast.SelectorExpr:
+		// Selector (e.g. envnames.EnvFoo) — kept quiet when another
+		// package owns the constant table.
+		return false
 	default:
-		// Selector (e.g. envnames.EnvFoo) or call result — kept quiet
-		// when another package owns the constant table.
+		// Any other dynamic expression (CallExpr, IndexExpr, etc.)
+		// cannot be resolved statically — record in Unresolved.
+		s.res.Unresolved = append(s.res.Unresolved,
+			fmt.Sprintf("%s (%T)", s.site(s.fset, pos), k))
 		return false
 	}
 }

@@ -247,17 +247,18 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// directly would skip/duplicate elements where the old
 	// append-built snapshot did not. One clone is still cheaper
 	// than the per-item bind+cond pass it replaces.
+	// Only clone *List/[]any whose backing slice is returned live
+	// by toIterBounded; *OMap/map/[]string/string already allocate
+	// a fresh slice. Clone before the `if` filter pass too so an
+	// inline mutation inside a condition (e.g. l.pop()) cannot
+	// shift the backing array mid-pass.
+	switch v.(type) {
+	case *List, []any:
+		items = slices.Clone(items)
+	}
 	var kept []any
 	if len(n.conds) == 0 && len(n.names) == 1 {
-		// Only clone *List/[]any whose backing slice is returned live
-		// by toIterBounded; *OMap/map/[]string/string already allocate
-		// a fresh slice.
-		switch v.(type) {
-		case *List, []any:
-			kept = slices.Clone(items)
-		default:
-			kept = items
-		}
+		kept = items
 	} else {
 		for _, it := range items {
 			if err := burnLoopStep(steps); err != nil {

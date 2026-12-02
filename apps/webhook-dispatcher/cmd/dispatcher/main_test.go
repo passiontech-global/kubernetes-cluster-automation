@@ -584,3 +584,17 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestInternalAndPprofServerReadTimeouts(t *testing.T) {
+	intOpts := internalServerOpts()
+	if intOpts.ReadTimeout != 10*time.Second {
+		t.Fatalf("internalServerOpts().ReadTimeout = %v, want 10s", intOpts.ReadTimeout)
+	}
+	ppOpts := pprofServerOpts()
+	if ppOpts.ReadTimeout != 10*time.Second {
+		t.Fatalf("pprofServerOpts().ReadTimeout = %v, want 10s", ppOpts.ReadTimeout)
+	}
+	if ppOpts.WriteTimeout != 0 {
+		t.Fatalf("pprofServerOpts().WriteTimeout = %v, want 0 (streaming profile)", ppOpts.WriteTimeout)
+	}
+}

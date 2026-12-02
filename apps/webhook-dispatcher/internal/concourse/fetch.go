@@ -187,12 +187,14 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 						carried := getPrevByPipeline()[carryKey]
 						results[i] = append(results[i], carried...)
 						failed[i] = true
-						if prevTS, ok := prevUpdated[carryKey]; ok {
+						prevTS, hadPrior := prevUpdated[carryKey]
+						if hadPrior {
 							nextUpdated[i] = prevTS
 						}
-						if len(carried) == 0 {
-							// Nothing to carry over — the new index would
-							// silently lack this pipeline's resources.
+						if len(carried) == 0 && !hadPrior {
+							// Nothing to carry over and no prior scan —
+							// the new index would silently lack this
+							// pipeline's resources.
 							lost[i] = p.Name
 						}
 						logger().Warn("pipeline resource listing failed — keeping last-known resources",

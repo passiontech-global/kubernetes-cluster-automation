@@ -49,7 +49,7 @@ type Client struct {
 	Password     string
 	WebhookToken string // CI_WEBHOOK_TOKEN, sent as webhook_token=…
 
-	// HTTP is the client used for ATC calls; nil -> http.DefaultClient.
+	// HTTP is the client used for ATC calls; nil -> default 15s-timeout client.
 	HTTP *http.Client
 
 	// IndexTTL bounds how long the resource index is served from
@@ -204,11 +204,15 @@ func SameOriginRedirectPolicy(base string) func(*http.Request, []*http.Request) 
 	return httpx.SameOriginRedirectPolicy(bu)
 }
 
+var defaultHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+}
+
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return defaultHTTPClient
 }
 
 func (c *Client) ttl() time.Duration {

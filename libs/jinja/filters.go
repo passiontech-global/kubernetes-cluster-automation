@@ -227,7 +227,10 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 			r, _ := utf8.DecodeRuneInString(s)
 			return string(r), nil
 		}
-		l := ToIter(v)
+		l, err := toIterBounded(v, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("first: %w", err)
+		}
 		if len(l) == 0 {
 			return Undefined{"first"}, nil
 		}
@@ -240,7 +243,10 @@ func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (a
 			r, _ := utf8.DecodeLastRuneInString(s)
 			return string(r), nil
 		}
-		l := ToIter(v)
+		l, err := toIterBounded(v, maxSeqElems)
+		if err != nil {
+			return nil, fmt.Errorf("last: %w", err)
+		}
 		if len(l) == 0 {
 			return Undefined{"last"}, nil
 		}

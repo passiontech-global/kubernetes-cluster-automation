@@ -327,6 +327,26 @@ func TestWriteFileDirect(t *testing.T) {
 	if string(got) != "new\n" {
 		t.Fatalf("overwrite content = %q", got)
 	}
+
+	// Write failure on a newly created file must remove the orphan file.
+	newPath := filepath.Join(dir, "orphan")
+	failWrite := func(*os.File, []byte) (int, error) {
+		return 0, errors.New("injected write error")
+	}
+	if err := writeFileDirectWith(newPath, []byte("abc"), false, false, failWrite); err == nil {
+		t.Fatal("writeFileDirectWith succeeded — want error")
+	}
+	if _, err := os.Stat(newPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("newly created file %q survived write failure (stat err=%v)", newPath, err)
+	}
+
+	// Write failure on a pre-existing file must NOT remove the target.
+	if err := writeFileDirectWith(path, []byte("abc"), false, false, failWrite); err == nil {
+		t.Fatal("writeFileDirectWith on existing file succeeded — want error")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("pre-existing file %q was removed on write failure: %v", path, err)
+	}
 }
 
 // WriteFileAtomicNoSync lands content through the same tmp+rename

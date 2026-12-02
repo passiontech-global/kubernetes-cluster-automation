@@ -262,13 +262,9 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("binding public listener %q: %w", listenAddr, err)
 	}
 	// Internal listener (metrics): trusted cluster network surface, so
-	// still bound header read time and size (a stalled scrape conn
+	// still bound read/header time and size (a stalled scrape conn
 	// must not park a goroutine forever).
-	internalSrv, err := httpx.New(metricsAddr, internalMux, httpx.Opts{
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-	})
+	internalSrv, err := httpx.New(metricsAddr, internalMux, internalServerOpts())
 	if err != nil {
 		logger().Error("binding metrics listener", "addr", metricsAddr, "error", err)
 		_ = publicSrv.Close()
@@ -282,10 +278,7 @@ func run(ctx context.Context, args []string) error {
 	var pprofSrv *httpx.Server
 	var pprofBound string
 	if pprofAddr != "" {
-		pprofSrv, err = httpx.New(pprofAddr, pprofx.NewMux(), httpx.Opts{
-			ReadHeaderTimeout: 5 * time.Second,
-			MaxHeaderBytes:    8 << 10,
-		})
+		pprofSrv, err = httpx.New(pprofAddr, pprofx.NewMux(), pprofServerOpts())
 		if err != nil {
 			logger().Error("binding pprof listener", "addr", pprofAddr, "error", err)
 			_ = internalSrv.Close()
@@ -307,6 +300,23 @@ func run(ctx context.Context, args []string) error {
 		return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, &ready, client)
 	}
 	return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, pprofSrv, wh, &ready, client)
+}
+
+func internalServerOpts() httpx.Opts {
+	return httpx.Opts{
+		ReadTimeout:       10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+	}
+}
+
+func pprofServerOpts() httpx.Opts {
+	return httpx.Opts{
+		ReadTimeout:       10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+	}
 }
 
 type listenerServer interface {

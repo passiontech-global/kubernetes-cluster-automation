@@ -19,10 +19,16 @@ type boundMethod struct {
 	name string
 }
 
-var methodNames = map[string]bool{
-	"items": true, "append": true, "keys": true, "values": true,
-	"get": true, "endswith": true, "startswith": true, "split": true,
-	"strip": true, "index": true, "pop": true, "extend": true,
+var mapMethodNames = map[string]bool{
+	"items": true, "keys": true, "values": true, "get": true,
+}
+
+var listMethodNames = map[string]bool{
+	"append": true, "extend": true, "pop": true, "index": true,
+}
+
+var strMethodNames = map[string]bool{
+	"endswith": true, "startswith": true, "split": true, "strip": true, "index": true,
 }
 
 func getAttr(v any, key string) any {
@@ -31,12 +37,7 @@ func getAttr(v any, key string) any {
 		if val, ok := t.Get(key); ok {
 			return val
 		}
-		if methodNames[key] {
-			return boundMethod{v, key}
-		}
-		return Undefined{key}
-	case *List, string:
-		if methodNames[key] {
+		if mapMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
@@ -44,7 +45,7 @@ func getAttr(v any, key string) any {
 		if val, ok := t[key]; ok {
 			return val
 		}
-		if methodNames[key] {
+		if mapMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
@@ -52,12 +53,17 @@ func getAttr(v any, key string) any {
 		if val, ok := t[key]; ok {
 			return val
 		}
-		if methodNames[key] {
+		if mapMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
-	case []any, []string:
-		if methodNames[key] {
+	case *List, []any, []string:
+		if listMethodNames[key] {
+			return boundMethod{v, key}
+		}
+		return Undefined{key}
+	case string:
+		if strMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
@@ -166,10 +172,15 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			return &List{pairs}, nil
 		}
 	case "append":
-		if _, isStrs := m.obj.([]string); isStrs {
+		switch l := m.obj.(type) {
+		case []string:
 			return nil, errors.New("append: cannot mutate a []string value")
-		}
-		if l, ok := m.obj.(*List); ok && l != nil {
+		case []any:
+			return nil, errors.New("append: cannot mutate an immutable []any sequence (convert with | list first)")
+		case *List:
+			if l == nil {
+				return nil, errors.New("append: cannot mutate a nil *List")
+			}
 			if len(l.V)+len(args) > maxSeqElems {
 				return nil, fmt.Errorf("append: list exceeds %d elements", maxSeqElems)
 			}
@@ -180,10 +191,15 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 		if len(args) != 1 {
 			return nil, errors.New("extend: expected exactly one iterable argument")
 		}
-		if _, isStrs := m.obj.([]string); isStrs {
+		switch l := m.obj.(type) {
+		case []string:
 			return nil, errors.New("extend: cannot mutate a []string value")
-		}
-		if l, ok := m.obj.(*List); ok && l != nil {
+		case []any:
+			return nil, errors.New("extend: cannot mutate an immutable []any sequence (convert with | list first)")
+		case *List:
+			if l == nil {
+				return nil, errors.New("extend: cannot mutate a nil *List")
+			}
 			exts, err := toIterBounded(args[0], maxSeqElems)
 			if err != nil {
 				return nil, fmt.Errorf("extend: %w", err)
@@ -225,7 +241,10 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			return nil, nil
 		}
 	case "endswith", "startswith":
-		str := Stringify(m.obj)
+		str, ok := m.obj.(string)
+		if !ok {
+			break
+		}
 		if len(args) == 0 {
 			return false, nil
 		}
@@ -234,7 +253,10 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 		}
 		return strings.HasPrefix(str, Stringify(args[0])), nil
 	case "split":
-		str := Stringify(m.obj)
+		str, ok := m.obj.(string)
+		if !ok {
+			break
+		}
 		if len(args) == 0 {
 			parts, err := splitWSBounded(str)
 			if err != nil {
@@ -248,26 +270,46 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 		}
 		return &List{parts}, nil
 	case "strip":
-		return strings.TrimSpace(Stringify(m.obj)), nil
+		str, ok := m.obj.(string)
+		if !ok {
+			break
+		}
+		return strings.TrimSpace(str), nil
 	case "index":
 		if len(args) == 0 {
 			return nil, errors.New("index: missing argument")
 		}
-		items, err := toIterBounded(m.obj, maxSeqElems)
-		if err != nil {
-			return nil, fmt.Errorf("index: %w", err)
-		}
-		for i, it := range items {
-			if deepEq(it, args[0]) {
-				return int64(i), nil
+		if str, ok := m.obj.(string); ok {
+			sub := Stringify(args[0])
+			idx := strings.Index(str, sub)
+			if idx < 0 {
+				return nil, errors.New("index: not found")
 			}
+			return int64(utf8.RuneCountInString(str[:idx])), nil
 		}
-		return nil, errors.New("index: not found")
+		switch m.obj.(type) {
+		case *List, []any, []string:
+			items, err := toIterBounded(m.obj, maxSeqElems)
+			if err != nil {
+				return nil, fmt.Errorf("index: %w", err)
+			}
+			for i, it := range items {
+				if deepEq(it, args[0]) {
+					return int64(i), nil
+				}
+			}
+			return nil, errors.New("index: not found")
+		}
 	case "pop":
-		if _, isStrs := m.obj.([]string); isStrs {
+		switch l := m.obj.(type) {
+		case []string:
 			return nil, errors.New("pop: cannot mutate a []string value")
-		}
-		if l, ok := m.obj.(*List); ok && l != nil {
+		case []any:
+			return nil, errors.New("pop: cannot mutate an immutable []any sequence (convert with | list first)")
+		case *List:
+			if l == nil {
+				return nil, errors.New("pop: cannot mutate a nil *List")
+			}
 			if len(l.V) == 0 {
 				return nil, errors.New("pop: empty list")
 			}

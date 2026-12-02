@@ -179,7 +179,7 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 	case *OMap:
 		b.WriteByte('{')
 		for i, k := range t.Keys() {
-			if b.Len() > maxStringBytes {
+			if b.Len() > maxStringBytes || b.Len()+len(k)+4 > maxStringBytes {
 				if i > 0 {
 					b.WriteString(", ")
 				}
@@ -220,7 +220,7 @@ func writeStringifyMap[V any](m map[string]V, b *strings.Builder, depth int, ste
 	keys := slices.Sorted(maps.Keys(m))
 	b.WriteByte('{')
 	for i, k := range keys {
-		if b.Len() > maxStringBytes {
+		if b.Len() > maxStringBytes || b.Len()+len(k)+4 > maxStringBytes {
 			if i > 0 {
 				b.WriteString(", ")
 			}

@@ -21,6 +21,9 @@ func TestParseClientAddrBracketedIPv6(t *testing.T) {
 		{"[2001:db8::1%eth0]", false, ""},
 		{"[]", false, ""},
 		{"[not-an-ip]", false, ""},
+		{"[10.0.0.1]", false, ""},
+		{"[10.0.0.1]:8080", false, ""},
+		{"10.0.0.1:8080", true, "10.0.0.1"},
 	}
 	for _, tc := range cases {
 		got, ok := parseClientAddr(tc.raw)
@@ -62,5 +65,31 @@ func TestClientIPXFFBracketedIPv6AndMappedProxyCIDR(t *testing.T) {
 	// Untrusted IPv6 peer must not match ::ffff:... prefixes.
 	if h.isTrustedProxy(netip.MustParseAddr("2001:db8::1")) {
 		t.Fatal("expected 2001:db8::1 to not be trusted")
+	}
+}
+
+func TestClientIPMalformedXFFAfterTrustedProxyFallsBack(t *testing.T) {
+	h := NewWithOptions(testSecret, &fakeBackend{}, Options{
+		TrustedProxyCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.0.0.0/8"),
+		},
+	})
+
+	// Malformed hop left of a trusted proxy must NOT return the trusted proxy IP;
+	// without CF-Connecting-IP it falls back to peerAddr.
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
+	req.RemoteAddr = "10.0.0.1:443"
+	req.Header.Set("X-Forwarded-For", "203.0.113.5, garbage, 10.0.0.2")
+	if got := h.clientIP(req); got != "10.0.0.1" {
+		t.Fatalf("clientIP without CF-Connecting-IP = %q, want 10.0.0.1 (peerAddr)", got)
+	}
+
+	// With valid CF-Connecting-IP, malformed XFF falls back to CF-Connecting-IP.
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
+	req2.RemoteAddr = "10.0.0.1:443"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.5, [10.0.0.9], 10.0.0.2")
+	req2.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	if got := h.clientIP(req2); got != "198.51.100.77" {
+		t.Fatalf("clientIP with CF-Connecting-IP = %q, want 198.51.100.77", got)
 	}
 }

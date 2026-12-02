@@ -27,6 +27,31 @@ func DrainAndClose(rc io.ReadCloser, maxBytes int64) {
 	_ = rc.Close()
 }
 
+// maxNoProgressReads bounds consecutive (0, nil) reads before a
+// reader is rejected with io.ErrNoProgress (guards against spinning).
+const maxNoProgressReads = 16
+
+type noProgressReader struct {
+	r         io.Reader
+	zeroReads int
+}
+
+func (n *noProgressReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	nr, err := n.r.Read(p)
+	if nr == 0 && err == nil {
+		n.zeroReads++
+		if n.zeroReads >= maxNoProgressReads {
+			return 0, io.ErrNoProgress
+		}
+		return 0, nil
+	}
+	n.zeroReads = 0
+	return nr, err
+}
+
 // ReadBounded reads at most maxBytes from r, probing up to maxBytes+1
 // bytes so callers can distinguish an exact-cap payload from a
 // truncated/oversized stream cleanly. Returns (data, truncated, err).
@@ -43,7 +68,7 @@ func ReadBounded(r io.Reader, maxBytes int64) ([]byte, bool, error) {
 	if maxBytes < math.MaxInt64 {
 		lr = io.LimitReader(r, maxBytes+1)
 	}
-	data, err := io.ReadAll(lr)
+	data, err := io.ReadAll(&noProgressReader{r: lr})
 	if int64(len(data)) > maxBytes {
 		return data[:maxBytes], true, err
 	}
@@ -74,6 +99,7 @@ type BoundedReader struct {
 	r           io.Reader
 	max         int64
 	read        int64
+	zeroReads   int
 	truncated   bool
 	done        bool
 	errOnExceed bool
@@ -154,10 +180,18 @@ func (b *BoundedReader) Read(p []byte) (int, error) {
 		if err == io.EOF {
 			b.done = true
 		}
+		if n == 0 && err == nil {
+			b.zeroReads++
+			if b.zeroReads >= maxNoProgressReads {
+				return 0, io.ErrNoProgress
+			}
+		} else {
+			b.zeroReads = 0
+		}
 		return n, err
 	}
 	var probe [1]byte
-	for range 16 {
+	for range maxNoProgressReads {
 		pn, perr := b.r.Read(probe[:])
 		if pn > 0 {
 			b.truncated = true

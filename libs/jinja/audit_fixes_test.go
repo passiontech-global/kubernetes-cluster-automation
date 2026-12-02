@@ -561,7 +561,8 @@ func TestPyFormatSpecValidation(t *testing.T) {
 		`{{ '%-5s!' | format('a') }}`:    "a    !",
 		`{{ '%5s!' | format('a') }}`:     "    a!",
 		`{{ '%c' | format(65) }}`:        "A",
-		`{{ '%5c' | format(65) }}`:       "A",
+		`{{ '%5c' | format(65) }}`:       "    A",
+		`{{ '%-5c' | format(65) }}`:      "A    ",
 	}
 	for tpl, want := range cases {
 		got, err := renderBounded(t, tpl, nil)

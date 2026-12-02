@@ -224,3 +224,46 @@ func TestDrainOnClose(t *testing.T) {
 		t.Fatalf("inner closed=%v read=%d, want true and 8", inner.closed, inner.read)
 	}
 }
+
+type zeroNilReader struct {
+	zerosBeforePayload int
+	payload            []byte
+	sent               bool
+}
+
+func (z *zeroNilReader) Read(p []byte) (int, error) {
+	if z.zerosBeforePayload > 0 {
+		z.zerosBeforePayload--
+		return 0, nil
+	}
+	if z.payload == nil || z.sent {
+		if z.payload == nil {
+			return 0, nil
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, z.payload)
+	z.sent = true
+	return n, nil
+}
+
+func TestNoProgressReadersReturnErrNoProgress(t *testing.T) {
+	if _, _, err := ReadBounded(&zeroNilReader{}, 64); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("ReadBounded(0,nil) err = %v, want io.ErrNoProgress", err)
+	}
+	if _, err := ReadAllBounded(&zeroNilReader{}, 64); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("ReadAllBounded(0,nil) err = %v, want io.ErrNoProgress", err)
+	}
+	if _, err := io.ReadAll(NewBoundedReader(&zeroNilReader{}, 64)); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("NewBoundedReader(0,nil) err = %v, want io.ErrNoProgress", err)
+	}
+	if _, err := io.ReadAll(LimitReader(&zeroNilReader{}, 64)); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("LimitReader(0,nil) err = %v, want io.ErrNoProgress", err)
+	}
+
+	// A few (0, nil) reads followed by actual payload still succeed.
+	data, truncated, err := ReadBounded(&zeroNilReader{zerosBeforePayload: 3, payload: []byte("ok")}, 64)
+	if err != nil || truncated || string(data) != "ok" {
+		t.Fatalf("transient (0,nil) ReadBounded = (%q, %v, %v), want (ok, false, nil)", data, truncated, err)
+	}
+}

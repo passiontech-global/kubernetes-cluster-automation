@@ -1686,6 +1686,59 @@ func TestFetchIndexAllToFetchFailedWithSkippedPipelineErrors(t *testing.T) {
 	}
 }
 
+func TestZeroRepoPipelineWithPriorScan500DoesNotAbortRefresh(t *testing.T) {
+	clk := &fakeClock{now: time.Unix(5000, 0)}
+	stub := newATCStub(t, map[string]string{
+		"/api/v1/teams/main/pipelines": `[
+			{"name":"p-git","last_updated":100},
+			{"name":"p-empty","last_updated":200}
+		]`,
+		"/api/v1/teams/main/pipelines/p-git/config":   p2Body,
+		"/api/v1/teams/main/pipelines/p-empty/config": `{"config":{"resources":[{"name":"tick","type":"time","source":{"interval":"1h"}}]}}`,
+	})
+	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+
+	if _, err := c.Resources(t.Context()); err != nil {
+		t.Fatalf("initial Resources err = %v", err)
+	}
+
+	// Both pipelines update; p-git succeeds, p-empty (which had 0 repo
+	// resources in prev index, but IS recorded in prevUpdated) returns 500.
+	// Refresh must succeed without aborting on p-empty.
+	stub.setRoute("/api/v1/teams/main/pipelines", `[
+		{"name":"p-git","last_updated":101},
+		{"name":"p-empty","last_updated":201}
+	]`)
+	stub.fail("/api/v1/teams/main/pipelines/p-empty/config", http.StatusInternalServerError)
+
+	c.mu.RLock()
+	snap := append([]Resource(nil), c.index...)
+	prevUpdated := c.pipelineUpdated
+	prevFetchedAt := c.fetchedAt
+	c.mu.RUnlock()
+
+	idx, updated, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false)
+	if err != nil {
+		t.Fatalf("fetchIndexWithState err = %v, want nil when 500 hits known zero-repo pipeline", err)
+	}
+	if len(idx) != 1 || idx[0].Pipeline != "p-git" {
+		t.Fatalf("idx = %+v, want [p-git]", idx)
+	}
+	if updated[pipelineKey{name: "p-empty"}] != 200 {
+		t.Fatalf("carried updated ts for p-empty = %d, want 200", updated[pipelineKey{name: "p-empty"}])
+	}
+
+	// A brand-new pipeline with no prior scan returning 500 MUST still fail.
+	stub.setRoute("/api/v1/teams/main/pipelines", `[
+		{"name":"p-git","last_updated":101},
+		{"name":"p-brandnew","last_updated":300}
+	]`)
+	stub.fail("/api/v1/teams/main/pipelines/p-brandnew/config", http.StatusInternalServerError)
+	if _, _, err := c.fetchIndexWithState(t.Context(), snap, prevUpdated, prevFetchedAt, false); err == nil {
+		t.Fatal("fetchIndexWithState succeeded when brand-new pipeline had 500 and no prior scan")
+	}
+}
+
 func TestFetchIndexWorkerPanicRecovers(t *testing.T) {
 	// 1. Cold start with >fetchIndexWorkers pipelines all panicking must
 	//    recover each panic as a pipeline fetch error without crashing or deadlocking.

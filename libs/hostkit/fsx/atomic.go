@@ -253,6 +253,10 @@ func writeFileAtomicWith(path string, data []byte, noSync bool) error {
 // and the target did not exist beforehand (EXDEV on an absent target),
 // the parent directory is fsynced too to match WriteFile's DirSync contract.
 func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) error {
+	return writeFileDirectWith(path, data, syncFile, dirSyncOnCreate, nil)
+}
+
+func writeFileDirectWith(path string, data []byte, syncFile, dirSyncOnCreate bool, writeFn func(*os.File, []byte) (int, error)) error {
 	f, created, err := openDirectWrite(path)
 	if err != nil {
 		return err
@@ -262,7 +266,10 @@ func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) e
 		werr = f.Chmod(0o644)
 	}
 	if werr == nil {
-		if n, err := f.Write(data); err != nil {
+		if writeFn == nil {
+			writeFn = (*os.File).Write
+		}
+		if n, err := writeFn(f, data); err != nil {
 			werr = err
 		} else if n < len(data) {
 			werr = io.ErrShortWrite
@@ -274,6 +281,9 @@ func writeFileDirect(path string, data []byte, syncFile, dirSyncOnCreate bool) e
 	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
+	}
+	if werr != nil && created {
+		_ = os.Remove(path)
 	}
 	if werr == nil && dirSyncOnCreate && created {
 		werr = syncDir(filepath.Dir(path))

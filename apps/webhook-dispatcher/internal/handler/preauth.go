@@ -127,8 +127,19 @@ func parseClientAddr(raw string) (netip.Addr, bool) {
 	if s == "" {
 		return netip.Addr{}, false
 	}
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		s = s[1 : len(s)-1]
+	if strings.HasPrefix(s, "[") {
+		if strings.HasSuffix(s, "]") {
+			if a, err := netip.ParseAddr(s[1 : len(s)-1]); err == nil && a.Zone() == "" && a.Is6() {
+				return a.Unmap(), true
+			}
+			return netip.Addr{}, false
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
+			if a, err := netip.ParseAddr(host); err == nil && a.Zone() == "" && a.Is6() {
+				return a.Unmap(), true
+			}
+		}
+		return netip.Addr{}, false
 	}
 	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
 		return a.Unmap(), true
@@ -143,8 +154,9 @@ func parseClientAddr(raw string) (netip.Addr, bool) {
 
 // clientIPFromXFF walks X-Forwarded-For hops right-to-left, stripping
 // trusted proxy hops until the first untrusted client IP is reached.
-// An invalid or empty segment terminates the walk so a spoofed prefix
-// to its left cannot be trusted.
+// An invalid or empty segment fails closed (returns false) so the
+// caller falls back to CF-Connecting-IP/peerAddr instead of bucketing
+// traffic onto a trusted proxy IP.
 func (h *Handler) clientIPFromXFF(values []string) (netip.Addr, bool) {
 	var hops []string
 	for _, v := range values {
@@ -163,9 +175,6 @@ func (h *Handler) clientIPFromXFF(values []string) (netip.Addr, bool) {
 	for i := len(hops) - 1; i >= 0; i-- {
 		addr, ok := parseClientAddr(hops[i])
 		if !ok {
-			if haveTrusted {
-				return lastTrusted, true
-			}
 			return netip.Addr{}, false
 		}
 		if !h.isTrustedProxy(addr) {
@@ -200,7 +209,6 @@ func (h *Handler) clientIP(r *http.Request) string {
 		if ip, ok := h.clientIPFromXFF(xff); ok {
 			return ip.String()
 		}
-		return peerAddr.String()
 	}
 	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
 		if addr, ok := parseClientAddr(cf); ok {

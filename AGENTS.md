@@ -12,7 +12,7 @@ per-module there).
 | `apps/node-automation-controller` | Go module | controller-runtime operator: 32 modules + 137-check cluster-health sweep |
 | `apps/node-host-agent` | Go module | per-node agent (DaemonSet + standalone systemd unit) |
 | `apps/webhook-dispatcher` | Go module | GitHub org webhook → Concourse check fan-out |
-| `libs/hostkit` | Go module, stdlib-only leaf | `envx` (env knobs), `envdoc` (AST env-coverage scanner), `logx`, `timex`, `nodecond`, `fsx` (atomic file IO), `ledger` (cooldown/first-seen/streak/seen ledgers), `httpx` (+`pprofx`) |
+| `libs/hostkit` | Go module, stdlib-only leaf | `envx` (env knobs), `envdoc` (AST env-coverage scanner), `releaseglob` (workflow/glob drift guard), `concourseauth` (ATC dual-mode auth), `logx`, `timex`, `nodecond`, `fsx` (atomic file IO), `ledger` (cooldown/first-seen/streak/seen ledgers), `httpx` (+`pprofx`) |
 | `libs/jinja` | Go module, leaf | mini-Jinja2 evaluator + ordered-map/YAML values (only dep: `go.yaml.in/yaml/v3`) |
 
 Dependency direction is strictly downward: apps → libs/hostkit,
@@ -50,11 +50,14 @@ read it before editing that module:
 # per module (moon equivalents: moon run <project>:test :vet :format :lint)
 for m in libs/hostkit libs/jinja apps/webhook-dispatcher \
          apps/node-automation-controller apps/node-host-agent; do
-  (cd "$m" && gofmt -l . && go vet ./... && go test -race ./...)
+  (cd "$m" && \
+    GOWORK=off gofmt -l . && \
+    GOWORK=off go vet ./... && \
+    GOWORK=off go test -race ./... && \
+    GOWORK=off golangci-lint run ./...)
 done
-golangci-lint run ./...        # repo root — depguard layering rules
 hadolint apps/*/Dockerfile
-moon run :lint :vet :test :build
+moon run :format :vet :lint :lint-dockerfile :test :build
 ```
 
 Release: per-app, tag `<app>/vX.Y.Z`; workflows under

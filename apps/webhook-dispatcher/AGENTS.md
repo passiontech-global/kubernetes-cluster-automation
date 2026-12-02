@@ -28,14 +28,15 @@ Two listeners, deliberately split:
   `GET /metrics` — served from a DEDICATED `prometheus.Registry`
   (`handler.RegisterMetrics` + `concourse.RegisterMetrics`; never
   `prometheus.DefaultRegisterer`, so index/fan-out internals cannot
-  leak to GitHub's side). Caps header reads at 5s / 8 KiB.
+  leak to GitHub's side). Caps reads at 10s (`ReadTimeout`), header
+  reads at 5s / 8 KiB.
 - PPROF (`PPROF_ADDR`, default `127.0.0.1:9116`, validated via
   `httpx.ValidateLoopbackAddr`; empty disables): loopback-only
   `/debug/pprof/*` wired through hostkit's `httpx/pprofx`
   (`pprofx.NewMux` in `cmd/dispatcher/main.go`; the only importer of
   `net/http/pprof`, so there is no DefaultServeMux side effect).
-  WriteTimeout stays 0 because `/debug/pprof/profile` streams until
-  the client disconnects.
+  `ReadTimeout` is 10s; `WriteTimeout` stays 0 because
+  `/debug/pprof/profile` streams until the client disconnects.
 
 Shutdown contract: on SIGINT/SIGTERM listeners drain (10s public, 5s
 internal/pprof), then `Handler.Wait` waits for in-flight fan-outs with
@@ -170,12 +171,14 @@ lives in `docs/env.md` (hand-maintained; update it when adding a knob).
 
 ```sh
 cd apps/webhook-dispatcher
-GOWORK=off go build ./... && GOWORK=off go vet ./... && \
-  GOWORK=off go test -race ./... && golangci-lint run ./...
+GOWORK=off go build ./... && test -z "$(gofmt -l .)" && \
+  GOWORK=off go vet ./... && GOWORK=off go test -race ./... && \
+  GOWORK=off golangci-lint run ./... && hadolint Dockerfile
 ```
 
-Moon equivalents (test/vet/format/lint come from .moon/tasks/all.yml —
-test is exactly `go test -race ./...`):
+Moon equivalents (test/vet/format/lint come from `.moon/tasks/all.yml` —
+test is `go test -race ./...`; `lint-dockerfile` from
+`.moon/tasks/tag-docker.yml`):
 
 ```sh
 moon run webhook-dispatcher:test webhook-dispatcher:vet \

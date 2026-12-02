@@ -187,6 +187,20 @@ func (c *CooldownSet) Last(key string) (time.Time, bool) {
 	return t, ok
 }
 
+// Len reports how many keys are currently tracked.
+func (c *CooldownSet) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.last)
+}
+
+// Clear drops every tracked cooldown stamp.
+func (c *CooldownSet) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = nil
+}
+
 // FirstSeenLedger tracks when each key was first observed — the
 // persistence window behind "condition held for >Nm" signatures.
 type FirstSeenLedger struct {

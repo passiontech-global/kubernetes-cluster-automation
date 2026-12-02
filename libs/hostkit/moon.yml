@@ -18,3 +18,17 @@ fileGroups:
     - '**/*.go'
     - 'go.mod'
     - 'go.sum'
+
+tasks:
+  # releaseglob's TestGovulncheckMapping reads .github/workflows/ci.yml
+  # and runs `go list -deps ./cmd/...` in every app — declare those as
+  # test inputs so `moon ci` re-runs hostkit:test on workflow or app
+  # dependency edits.
+  test:
+    inputs:
+      - '/.github/workflows/ci.yml'
+      - '/apps/*/go.mod'
+      - '/apps/*/go.sum'
+      - '/apps/*/cmd/**/*.go'
+      - '/apps/*/internal/**/*.go'
+      - '!/apps/**/*_test.go'

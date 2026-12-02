@@ -135,3 +135,42 @@ func dynName() string { return "X" }
 		t.Fatalf("Unresolved = %v (count=%d), want 4", res.Unresolved, len(res.Unresolved))
 	}
 }
+
+func TestScanTreeDynamicCallAndIndexLandInUnresolvedSelectorQuiet(t *testing.T) {
+	root := t.TempDir()
+	envxDir := filepath.Join(root, "envxlib")
+	fixtureEnvx(t, envxDir)
+	modRoot := filepath.Join(root, "mod")
+
+	writeFile(t, filepath.Join(modRoot, "cmd", "app", "main.go"), `package main
+
+import "github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+
+type ext struct{}
+func (ext) Key() string { return "X" }
+var envnames = struct{ Foo string }{Foo: "FOO_ENV"}
+
+func main() {
+	keys := []string{"A"}
+	_ = envx.Getenv(dynName(), "d")
+	_ = envx.Getenv(keys[0], "d")
+	_ = envx.Getenv(envnames.Foo, "d")
+	_ = envx.Getenv(ext{}.Key(), "d")
+}
+
+func dynName() string { return "X" }
+`)
+
+	res, err := ScanTree(Options{
+		Root:    modRoot,
+		EnvxDir: envxDir,
+	})
+	if err != nil {
+		t.Fatalf("ScanTree: %v", err)
+	}
+	// dynName(), keys[0], and ext{}.Key() must land in Unresolved, while
+	// selector envnames.Foo stays quiet.
+	if len(res.Unresolved) != 3 {
+		t.Fatalf("Unresolved = %v (count=%d), want 3", res.Unresolved, len(res.Unresolved))
+	}
+}

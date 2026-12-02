@@ -512,3 +512,14 @@ func TestClientURLCacheMutatedBeforeFirstCall(t *testing.T) {
 		t.Fatalf("CheckWebhook query = %q, want %q", gotQuery, wantQuery)
 	}
 }
+
+func TestClientHTTPClientFallbackHasNonZeroTimeout(t *testing.T) {
+	c := &Client{}
+	hc := c.httpClient()
+	if hc == nil || hc == http.DefaultClient {
+		t.Fatalf("httpClient() returned nil or http.DefaultClient")
+	}
+	if hc.Timeout <= 0 {
+		t.Fatalf("httpClient().Timeout = %v, want > 0", hc.Timeout)
+	}
+}
