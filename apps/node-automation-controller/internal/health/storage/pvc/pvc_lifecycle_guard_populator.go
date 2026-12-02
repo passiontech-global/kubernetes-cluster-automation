@@ -206,7 +206,9 @@ func hasReadyPopulatorPod(pods []corev1.Pod, podsErr error, apiGroup, kind strin
 		return true
 	}
 	kindLower := strings.ToLower(kind)
-	groupPrefix := strings.ToLower(strings.Split(apiGroup, ".")[0])
+	groupLower := strings.ToLower(strings.TrimSpace(apiGroup))
+	groupHyphen := strings.ReplaceAll(groupLower, ".", "-")
+	matchGroup := strings.Contains(groupLower, ".")
 	for i := range pods {
 		p := &pods[i]
 		if !probefw.PodRunningReady(p) {
@@ -215,12 +217,14 @@ func hasReadyPopulatorPod(pods []corev1.Pod, podsErr error, apiGroup, kind strin
 		nameLower := strings.ToLower(p.Name)
 		if strings.Contains(nameLower, "populator") ||
 			(kindLower != "" && strings.Contains(nameLower, kindLower)) ||
-			(groupPrefix != "" && len(groupPrefix) >= 3 && strings.Contains(nameLower, groupPrefix)) {
+			(matchGroup && (strings.Contains(nameLower, groupLower) || strings.Contains(nameLower, groupHyphen))) {
 			return true
 		}
 		for _, k := range []string{"app.kubernetes.io/name", "app", "k8s-app"} {
 			v := strings.ToLower(p.Labels[k])
-			if strings.Contains(v, "populator") || (kindLower != "" && strings.Contains(v, kindLower)) {
+			if strings.Contains(v, "populator") ||
+				(kindLower != "" && strings.Contains(v, kindLower)) ||
+				(matchGroup && (strings.Contains(v, groupLower) || strings.Contains(v, groupHyphen))) {
 				return true
 			}
 		}
@@ -245,7 +249,11 @@ func (c *pvcLifecycleGuardCheck) scanCSIStorageCapacities(
 		})
 	switch {
 	case err == nil:
-	case apierrors.IsForbidden(err) || kube.IsCRDAbsent(err):
+	case apierrors.IsForbidden(err):
+		log.V(1).Info("CSIStorageCapacity list skipped (403)", "error", err)
+		capRep.CarryLedgerTo(&c.capacityEmitted, "csistoragecapacity list forbidden (403)", summaryRep, nil)
+		return
+	case kube.IsCRDAbsent(err):
 		return
 	default:
 		summaryRep.InfraErr(fmt.Errorf("list csistoragecapacities: %w", err))

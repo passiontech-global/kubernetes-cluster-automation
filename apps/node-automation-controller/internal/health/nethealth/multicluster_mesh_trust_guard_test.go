@@ -14,9 +14,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +39,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -678,5 +683,69 @@ func TestMultiClusterMeshTrustGuardPresenceGate(t *testing.T) {
 	}
 	if promHits != 0 {
 		t.Fatalf("expected 0 PromQL queries when neither ClusterMesh nor SPIRE exists, got %d", promHits)
+	}
+}
+
+func TestMultiClusterMeshTrustGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
+	t.Setenv(mcTrustHealEnv, "false")
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	cmPod := mcTrustPod("kube-system", "clustermesh-apiserver-abc", "worker-1", base.Add(-1*time.Hour), true)
+	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod)
+
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	pUnconf := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	pUnconf.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(pUnconf.Deps, base)
+	resUnconf := probetest.RunCheck(ctx, pUnconf.Deps, pUnconf.Checks[0])
+	if !resUnconf.Pass || resUnconf.Infra != nil {
+		t.Fatalf("expected clean Pass without InfraErr when Prometheus unconfigured, got %+v", resUnconf)
+	}
+
+	// Active clustermesh degraded gauge followed by circuit-open -> carries gauge + sets InfraErr.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "cilium_clustermesh_remote_clusters") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"target_cluster": "eu-central-1", "status": "disconnected"}, Value: 1},
+			}
+		}
+		return nil
+	})
+	p := probetest.NewCheckProber(fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod), probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	probetest.FreezeNow(p.Deps, base)
+	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
+	resSustained := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if resSustained.Pass {
+		t.Fatal("expected FAIL after sustained remote cluster disconnect")
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: netHealthRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, p.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctx, "up{m=\""+string(rune('a'+i))+"\"}")
+	}
+	resOpen := p.Checks[0].Run(sctx)
+	probetest.VerifySweep(sctx)
+	if resOpen.Pass || resOpen.Infra == nil || !strings.Contains(resOpen.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", resOpen)
+	}
+	if m := probetest.FindMetric(t, "node_automation_clustermesh_degraded", map[string]string{
+		"cluster": "eu-central-1", "reason": mcTrustReasonRemoteDisconnected,
+	}); m == nil {
+		t.Fatal("expected carried clustermesh_degraded gauge on circuit-open")
 	}
 }

@@ -54,11 +54,12 @@ const (
 	// CheckNameKubeVirtVMIMigrationGuard is the registry check name for 13B.5.
 	CheckNameKubeVirtVMIMigrationGuard = "kubevirt-vmi-migration-guard"
 
-	kubevirtHealEnv         = "NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED"
-	kubevirtMigrationMaxAge = 30 * time.Minute
-	kubevirtEventCooldown   = 30 * time.Minute
-	kubevirtHealCooldown    = 30 * time.Minute
-	kubevirtEventReason     = "KubeVirtMigrationDegraded"
+	kubevirtHealEnv              = "NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED"
+	kubevirtMigrationMaxAge      = 30 * time.Minute
+	kubevirtHandlerUnreadyWindow = 5 * time.Minute
+	kubevirtEventCooldown        = 30 * time.Minute
+	kubevirtHealCooldown         = 30 * time.Minute
+	kubevirtEventReason          = "KubeVirtMigrationDegraded"
 
 	kubevirtReasonMigrationStuck   = "migration_stuck"
 	kubevirtReasonVMIBlockingDrain = "vmi_blocking_drain"
@@ -138,7 +139,8 @@ func (c *kubevirtGuardCheck) Run(ctx context.Context) probefw.Result {
 	// Pass=true immediately without calling AllNodes or AllPods.
 	if len(vmis) == 0 && len(migrations) == 0 {
 		c.firstSeen.Prune(func(k string) bool {
-			return !migOK && strings.HasPrefix(k, "mig/")
+			return (!migOK && strings.HasPrefix(k, "mig/")) ||
+				(!vmiOK && strings.HasPrefix(k, "handler/"))
 		})
 		return rep.Result(&c.emitted, kubevirtDegradedGauge.DeleteLabelValues,
 			"kubevirt migration degraded: ", ", ")
@@ -157,17 +159,20 @@ func (c *kubevirtGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	podListOK := true
 	if len(vmis) > 0 {
-		findings = append(findings, c.evaluateVMIsAndHandlers(ctx, log, vmis, &rep)...)
+		var vmiFindings []kubevirtFinding
+		vmiFindings, podListOK = c.evaluateVMIsAndHandlers(ctx, log, now, vmis, liveFirstSeen, &rep)
+		findings = append(findings, vmiFindings...)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
 			return true
 		}
-		return !migOK && strings.HasPrefix(k, "mig/")
+		return (!migOK && strings.HasPrefix(k, "mig/")) ||
+			((!vmiOK || !podListOK) && strings.HasPrefix(k, "handler/"))
 	})
-	_ = vmiOK
 
 	deduped := kubevirtDedupAndSort(findings)
 	for _, f := range deduped {
@@ -287,9 +292,11 @@ func kubevirtMigrationSince(mig *unstructured.Unstructured) time.Time {
 func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 	ctx context.Context,
 	log logr.Logger,
+	now time.Time,
 	vmis []unstructured.Unstructured,
+	liveFirstSeen map[string]bool,
 	rep *probefw.SweepReport,
-) []kubevirtFinding {
+) ([]kubevirtFinding, bool) {
 	var out []kubevirtFinding
 
 	cordonedNodes := map[string]bool{}
@@ -339,7 +346,7 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 	}
 
 	if len(vmiNodes) == 0 {
-		return out
+		return out, true
 	}
 
 	pods, podErr := c.AllPods(ctx)
@@ -352,7 +359,7 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 		rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
 			return len(lv) >= 4 && lv[3] == kubevirtReasonHandlerUnready
 		})
-		return out
+		return out, false
 	}
 
 	for i := range pods {
@@ -367,6 +374,11 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 			heal.RecordTargetHealthy(CheckNameKubeVirtVMIMigrationGuard, "handler/"+p.Namespace+"/"+p.Name)
 			continue
 		}
+		since, _ := probefw.PodUnreadySince(p)
+		fsKey := "handler/" + p.Namespace + "/" + p.Name
+		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, kubevirtHandlerUnreadyWindow, liveFirstSeen, log) {
+			continue
+		}
 		out = append(out, kubevirtFinding{
 			apiVersion: "v1",
 			kind:       "Pod",
@@ -374,12 +386,12 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 			name:       p.Name,
 			uid:        p.UID,
 			reason:     kubevirtReasonHandlerUnready,
-			detail: fmt.Sprintf("virt-handler pod %s/%s unready on node %s hosting active VMI(s)",
-				p.Namespace, p.Name, p.Spec.NodeName),
+			detail: fmt.Sprintf("virt-handler pod %s/%s unready >=%s on node %s hosting active VMI(s)",
+				p.Namespace, p.Name, kubevirtHandlerUnreadyWindow, p.Spec.NodeName),
 			handlerPod: p,
 		})
 	}
-	return out
+	return out, true
 }
 
 func kubevirtVMINotLiveMigratable(vmi *unstructured.Unstructured) bool {
@@ -544,6 +556,7 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
+			kube.ReleaseWorkloadDisruption(ctx, pod)
 			heal.RefundGrant(now)
 			heal.RefundTarget(CheckNameKubeVirtVMIMigrationGuard, targetKey, now)
 			log.Info("SKIP: virt-handler evict forbidden (403)", "pod", pod.Namespace+"/"+pod.Name, "error", err)

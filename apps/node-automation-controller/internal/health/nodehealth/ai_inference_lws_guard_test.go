@@ -1,6 +1,7 @@
 package nodehealth
 
 import (
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -296,6 +298,65 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 		_ = probetest.RunCheck(ctx, p2.Deps, chk2)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
+		}
+	})
+
+	t.Run("403 releases workload disruption and self-heal opt-out continues to next candidate", func(t *testing.T) {
+		aiInfDegradedGauge.Reset()
+		t.Cleanup(aiInfDegradedGauge.Reset)
+		t.Setenv(aiInfHealEnv, "true")
+
+		// 1) 403 releases disruption slot.
+		lws := aiInfMakeLWS("ml", "qwen")
+		g0L := aiInfMakePod("ml", "qwen-0", "qwen", "0", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		g0W := aiInfMakePod("ml", "qwen-0-1", "qwen", "0", "1", corev1.PodRunning, corev1.ConditionFalse, now.Add(-8*time.Minute))
+		g1L := aiInfMakePod("ml", "qwen-1", "qwen", "1", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		g1W := aiInfMakePod("ml", "qwen-1-1", "qwen", "1", "1", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		cs403 := fake.NewSimpleClientset(g0L, g0W, g1L, g1W)
+		cs403.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "qwen-0", errors.New("rbac"))
+			}
+			return false, nil, nil
+		})
+		p403 := probetest.NewCheckProber(cs403, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
+		probetest.FreezeNow(p403.Deps, now)
+		chk403 := probetest.MustCheck[*aiInfGuardCheck](t, p403)
+		sctx := probetest.SweepCtx(ctx, chk403.Deps)
+		_ = chk403.Run(sctx)
+		if !kube.TryReserveWorkloadDisruption(sctx, g0L) {
+			t.Fatal("403 Forbidden eviction must release workload disruption slot")
+		}
+		probetest.VerifySweep(sctx)
+
+		// 2) Self-heal opt-out on first candidate continues to second eligible LWS leader.
+		lwsA := aiInfMakeLWS("ml-a", "alpha")
+		a0L := aiInfMakePod("ml-a", "alpha-0", "alpha", "0", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		a0L.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+		a0W := aiInfMakePod("ml-a", "alpha-0-1", "alpha", "0", "1", corev1.PodRunning, corev1.ConditionFalse, now.Add(-8*time.Minute))
+		a1L := aiInfMakePod("ml-a", "alpha-1", "alpha", "1", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		a1W := aiInfMakePod("ml-a", "alpha-1-1", "alpha", "1", "1", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+
+		lwsB := aiInfMakeLWS("ml-b", "beta")
+		b0L := aiInfMakePod("ml-b", "beta-0", "beta", "0", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		b0W := aiInfMakePod("ml-b", "beta-0-1", "beta", "0", "1", corev1.PodRunning, corev1.ConditionFalse, now.Add(-8*time.Minute))
+		b1L := aiInfMakePod("ml-b", "beta-1", "beta", "1", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+		b1W := aiInfMakePod("ml-b", "beta-1-1", "beta", "1", "1", corev1.PodRunning, corev1.ConditionTrue, now.Add(-20*time.Minute))
+
+		csOpt := fake.NewSimpleClientset(a0L, a0W, a1L, a1W, b0L, b0W, b1L, b1W)
+		var evictedNS []string
+		csOpt.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictedNS = append(evictedNS, act.GetNamespace())
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		pOpt := probetest.NewCheckProber(csOpt, testutil.NewFakeDyn(aiInfListKinds(), lwsA, lwsB), NewAIInferenceLWSGuardCheck)
+		probetest.FreezeNow(pOpt.Deps, now)
+		_ = probetest.RunCheck(ctx, pOpt.Deps, probetest.MustCheck[*aiInfGuardCheck](t, pOpt))
+		if len(evictedNS) != 1 || evictedNS[0] != "ml-b" {
+			t.Fatalf("expected opt-out in ml-a to continue and evict ml-b leader, got %v", evictedNS)
 		}
 	})
 }

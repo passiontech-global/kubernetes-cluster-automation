@@ -32,9 +32,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
@@ -197,7 +199,6 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 				continue
 			}
 			entryHealthy := make([]*corev1.Node, 0)
-			var entryWedged []*corev1.Pod
 
 			for j := range nodes {
 				n := &nodes[j]
@@ -210,7 +211,6 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 				agent := agentByNode[n.Name]
 				if agent != nil && !kube.PodReadyCond(agent) {
 					if agent.DeletionTimestamp == nil {
-						entryWedged = append(entryWedged, agent)
 						wedgedNodes[n.Name] = agent
 					}
 					continue
@@ -229,17 +229,8 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 				}
 				if !ipFound {
 					missingEgressIP = true
-				} else {
-					for _, hn := range entryHealthy {
-						if !ciliumEgressGWNodeHasIP(hn, ciliumNodesByName[hn.Name], agentByNode[hn.Name], entry.egressIP) {
-							if agent := agentByNode[hn.Name]; agent != nil && agent.DeletionTimestamp == nil {
-								wedgedNodes[hn.Name] = agent
-							}
-						}
-					}
 				}
 			}
-			_ = entryWedged
 		}
 
 		var reasons []string
@@ -261,10 +252,11 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		// Collect wedged cilium-agent pods on gateway nodes ONLY when >=1 healthy
-		// alternate gateway node exists for this policy.
+		// alternate gateway node exists for this policy. Never mark a healthy
+		// standby gateway node (e.g. active-standby egressIP) as wedged.
 		if len(healthyNodes) >= 1 && len(wedgedNodes) > 0 {
 			for nodeName, agentPod := range wedgedNodes {
-				if healthyNodes[nodeName] != nil && len(healthyNodes) < 2 {
+				if healthyNodes[nodeName] != nil {
 					continue
 				}
 				if seenHealNode[nodeName] {
@@ -489,7 +481,7 @@ func ciliumEgressGWNodeHasIP(
 			}
 		}
 		for _, v := range cn.GetAnnotations() {
-			if strings.Contains(v, egressIP) {
+			if ciliumEgressGWAnnotationHasIP(v, egressIP) {
 				return true
 			}
 		}
@@ -502,6 +494,32 @@ func ciliumEgressGWNodeHasIP(
 			if strings.TrimSpace(pip.IP) == egressIP {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func ciliumEgressGWAnnotationHasIP(val, egressIP string) bool {
+	targetAddr, targetErr := netip.ParseAddr(strings.TrimSpace(egressIP))
+	tokens := strings.FieldsFunc(val, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		switch r {
+		case ',', '"', '\'', '[', ']', '{', '}', ';', '(', ')', '=':
+			return true
+		}
+		return false
+	})
+	for _, tok := range tokens {
+		if targetErr == nil {
+			if addr, err := netip.ParseAddr(tok); err == nil && addr == targetAddr {
+				return true
+			}
+			continue
+		}
+		if tok == egressIP {
+			return true
 		}
 	}
 	return false

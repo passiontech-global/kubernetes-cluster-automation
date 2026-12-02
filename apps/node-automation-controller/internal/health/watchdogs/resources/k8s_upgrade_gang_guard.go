@@ -107,6 +107,7 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	liveFirstSeen := map[string]bool{}
 	var pgErr, kwErr, kqErr error
+	var kqForbidden bool
 	if c.Dyn != nil {
 		var pgFindings []upgradeGangFinding
 		pgFindings, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
@@ -129,10 +130,14 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		findings = append(findings, kwFindings...)
 
 		var kqFindings []upgradeGangFinding
-		kqFindings, kqErr = c.scanKueueQueues(ctx, log, now, liveFirstSeen)
+		kqFindings, kqForbidden, kqErr = c.scanKueueQueues(ctx, log, now, liveFirstSeen)
 		if kqErr != nil {
 			rep.InfraErr(kqErr)
 			rep.CarryLedgerWhere(&c.emitted, "kueue queue scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && (lv[1] == "ClusterQueue" || lv[1] == "LocalQueue")
+			})
+		} else if kqForbidden {
+			rep.CarryLedgerWhere(&c.emitted, "kueue queue list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && (lv[1] == "ClusterQueue" || lv[1] == "LocalQueue")
 			})
 		}
@@ -149,7 +154,7 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		if kwErr != nil && strings.HasPrefix(k, "kueue/") {
 			return true
 		}
-		if kqErr != nil && strings.HasPrefix(k, "kueue-cohort/") {
+		if (kqErr != nil || kqForbidden) && strings.HasPrefix(k, "kueue-cohort/") {
 			return true
 		}
 		return false

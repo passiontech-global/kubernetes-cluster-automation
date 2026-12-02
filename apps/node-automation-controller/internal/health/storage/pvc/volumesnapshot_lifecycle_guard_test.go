@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -617,15 +618,29 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 
 		p := testProberDyn(cs, dyn)
+		p.Deps.Name = "test-vs-403"
 		probetest.FreezeNow(p.Deps, now)
 		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
 
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		errBefore := probetest.CounterSnapshot(t, p.Deps.Name)
+
 		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
 		_ = chk.Run(sctx1)
-		probetest.VerifySweep(sctx1)
 		if len(*evicted) != 0 {
 			t.Fatalf("expected 0 evictions on 403, got %v", *evicted)
 		}
+		probetest.AssertCounterDelta(t, p.Deps.Name, errBefore, 0)
+		if !kube.TryReserveWorkloadDisruption(sctx1, ctrlPod) {
+			t.Fatal("403 Forbidden eviction must release workload disruption slot")
+		}
+		probetest.VerifySweep(sctx1)
+		if proceed, _ := chk.HealAllowed(sctx1, logr.Discard(), nil, "after-403-refund", time.Minute, now); !proceed {
+			t.Fatal("403 Forbidden eviction must refund heal budget grant")
+		}
+		// Re-arm budget consumed by the assertion above before testing retry eviction.
+		heal.ConfigureBudget(1, time.Hour)
 
 		// With target breaker limit=1, refunded target grant allows eviction on next sweep.
 		probetest.FreezeNow(p.Deps, now.Add(31*time.Minute))

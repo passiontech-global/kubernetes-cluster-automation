@@ -300,8 +300,11 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateSPIREProm(
 	}
 
 	for _, q := range queries {
-		if q.err != nil {
+		if !promConfigured || q.err != nil {
 			if !spirePresent || !promConfigured {
+				trustRep.CarryLedgerTo(&c.trustEmitted, "promql unavailable", summaryRep, func(_ string, lv []string) bool {
+					return len(lv) >= 3 && lv[0] == "SPIRE" && lv[2] == q.reason
+				})
 				continue
 			}
 			summaryRep.InfraErr(fmt.Errorf("promql %s: %w", q.reason, q.err))

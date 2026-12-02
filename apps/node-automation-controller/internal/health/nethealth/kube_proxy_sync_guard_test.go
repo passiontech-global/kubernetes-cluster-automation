@@ -7,6 +7,9 @@
 package nethealth
 
 import (
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +24,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func kubeProxyTestPod(name, node, ip string, dsOwned bool) *corev1.Pod {
@@ -461,5 +466,75 @@ func TestKubeProxySyncGuardB5HistogramQueryAndCiliumNoOp(t *testing.T) {
 	}
 	if promHits != 0 {
 		t.Fatalf("expected 0 PromQL queries when len(kubeProxyPods)==0, got %d", promHits)
+	}
+}
+
+type netHealthRTFunc func(*http.Request) (*http.Response, error)
+
+func (f netHealthRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestKubeProxySyncGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
+	kubeProxySyncDegradedGauge.Reset()
+	kubeProxyNFTCommentRiskGauge.Reset()
+	t.Cleanup(func() {
+		kubeProxySyncDegradedGauge.Reset()
+		kubeProxyNFTCommentRiskGauge.Reset()
+	})
+
+	kp := kubeProxyTestPod("kube-proxy-a", "worker-1", "10.0.0.1", true)
+	node := probetest.ReadyWorkerNode("worker-1", "", 0, false)
+
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	pUnconf := probetest.NewCheckProber(fake.NewSimpleClientset(node, kp), nil, NewKubeProxySyncGuardCheck)
+	pUnconf.Cfg.HTTPContent.URL = ""
+	resUnconf := probetest.RunCheck(ctx, pUnconf.Deps, pUnconf.Checks[0])
+	if !resUnconf.Pass || resUnconf.Infra != nil {
+		t.Fatalf("expected clean Pass without InfraErr when Prometheus unconfigured, got %+v", resUnconf)
+	}
+
+	// Active degraded gauge followed by circuit-open -> carries gauge + sets InfraErr.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "kubeproxy_sync_proxy_rules_iptables_restore_failures_total") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"instance": "10.0.0.1:10249"},
+				Value:  3,
+			}}
+		}
+		return nil
+	})
+	p := probetest.NewCheckProber(fake.NewSimpleClientset(node, kp), nil, NewKubeProxySyncGuardCheck)
+	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
+	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	if res1.Pass {
+		t.Fatal("expected initial FAIL on iptables_restore_failures")
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: netHealthRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, p.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctx, "up{k=\""+string(rune('a'+i))+"\"}")
+	}
+	resOpen := p.Checks[0].Run(sctx)
+	probetest.VerifySweep(sctx)
+	if resOpen.Pass || resOpen.Infra == nil || !strings.Contains(resOpen.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", resOpen)
+	}
+	if m := probetest.FindMetric(t, "node_automation_kube_proxy_sync_degraded", map[string]string{
+		"node": "worker-1", "reason": kubeProxyReasonIptablesRestoreFailures,
+	}); m == nil {
+		t.Fatal("expected carried kube_proxy_sync_degraded gauge on circuit-open")
 	}
 }

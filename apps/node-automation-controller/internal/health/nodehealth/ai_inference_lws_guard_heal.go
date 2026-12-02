@@ -77,6 +77,7 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
+				kube.ReleaseWorkloadDisruption(ctx, pod)
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameAIInferenceLWSGuard, cand.lwsKey, now)
 				log.Info("SKIP: ai inference LWS leader evict forbidden (403)",
@@ -94,8 +95,11 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 			if notFound {
 				continue
 			}
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(ctx) {
 				return
+			}
+			if heal.ObjectSelfHealMode(ctx, pod) != "" {
+				continue
 			}
 			continue
 		}

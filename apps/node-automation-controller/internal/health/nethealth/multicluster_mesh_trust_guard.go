@@ -196,10 +196,13 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 			)
 		}
 		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
-		if sw.Skipped() {
+		switch {
+		case sw.CircuitOpen:
+			remoteErr, spireAttestErr, spireUpErr = sw.Err, sw.Err, sw.Err
+		case sw.Unconfigured:
 			promConfigured = false
 			remoteErr, spireAttestErr, spireUpErr = sw.Err, sw.Err, sw.Err
-		} else {
+		default:
 			if r, ok := sw.ByName("remote"); ok {
 				remoteSamples, remoteErr = r.Samples, r.Err
 			}
@@ -216,13 +219,13 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		ctx, log, now, hasClusterMesh, promConfigured,
 		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, &eventsEmitted,
 	)
-	if remoteErr == nil {
+	if promConfigured && remoteErr == nil {
 		c.remoteFirstSeen.Prune(func(k string) bool { return liveRemoteFS[k] })
 	}
 
 	if c.healEnabled && remoteSyncDegraded && c.remoteSyncStreaks.Count("remote") >= mcTrustSustainedHealHits && len(meshPods) > 0 {
 		c.maybeBounceClusterMeshPod(ctx, log, now, meshPods)
-	} else if remoteErr == nil && c.remoteSyncStreaks.Count("remote") == 0 && len(meshPods) > 0 {
+	} else if promConfigured && remoteErr == nil && c.remoteSyncStreaks.Count("remote") == 0 && len(meshPods) > 0 {
 		for _, p := range meshPods {
 			heal.RecordTargetHealthy(CheckNameMultiClusterMeshTrustGuard, kube.PodControllerKey(p))
 		}
@@ -429,7 +432,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 	summaryRep *probefw.SweepReport,
 	eventsEmitted *int,
 ) bool {
-	if promErr != nil {
+	if !promConfigured || promErr != nil {
 		if !hasClusterMesh || !promConfigured {
 			// Clean no-op when ClusterMesh or Prometheus is absent.
 			log.V(1).Info("multicluster-mesh-trust-guard clustermesh PromQL skipped", "error", promErr)

@@ -65,16 +65,26 @@ func (c *otelColGuardCheck) healDegradedPods(
 			}
 			continue
 		}
-		for _, p := range podsByWorkload[f.ns+"/"+f.workload] {
-			k := p.Namespace + "/" + p.Name
-			if !seenPod[k] {
-				seenPod[k] = true
-				candidates = append(candidates, p)
+		wlPods := podsByWorkload[f.ns+"/"+f.workload]
+		if len(wlPods) > 0 {
+			for _, p := range wlPods {
+				k := p.Namespace + "/" + p.Name
+				if !seenPod[k] {
+					seenPod[k] = true
+					candidates = append(candidates, p)
+				}
 			}
+			continue
 		}
-	}
-	if len(candidates) == 0 && len(otelPods) > 0 {
+		// Fallback when podsByWorkload misses: scope strictly to f.ns,
+		// never across all namespaces cluster-wide.
+		if f.ns == "" {
+			continue
+		}
 		for _, p := range otelPods {
+			if p.Namespace != f.ns {
+				continue
+			}
 			k := p.Namespace + "/" + p.Name
 			if !seenPod[k] {
 				seenPod[k] = true
@@ -126,6 +136,7 @@ func (c *otelColGuardCheck) healDegradedPods(
 		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
+				kube.ReleaseWorkloadDisruption(ctx, pod)
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameOTelCollectorPipelineGuard, targetKey, now)
 				log.Info("SKIP: otel collector pod evict forbidden (403)",
@@ -142,8 +153,11 @@ func (c *otelColGuardCheck) healDegradedPods(
 			if notFound {
 				continue
 			}
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
+			if heal.IsDryRunContext(ctx) {
 				return
+			}
+			if heal.ObjectSelfHealMode(ctx, pod) != "" {
+				continue
 			}
 			continue
 		}

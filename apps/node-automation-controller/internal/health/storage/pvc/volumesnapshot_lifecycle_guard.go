@@ -378,34 +378,35 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 
 	ctrl := metav1.GetControllerOf(pod)
 	targetKey := pod.Namespace + "." + ctrl.Name
-	allowed, reason, _ := heal.WithTargetBreaker(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now, func() (bool, error) {
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
-		switch {
-		case err != nil:
-			metrics.IncError(c.Name)
-			log.Error(err, "snapshot-controller eviction failed", "pod", podKey)
-			if apierrors.IsForbidden(err) {
-				heal.RefundGrant(now)
-			}
-			return false, err
-		case refused:
-			heal.RefundGrant(now)
-			if notFound {
-				log.V(1).Info("DEFER: snapshot-controller pod vanished before eviction", "pod", podKey)
-			} else {
-				log.Info("DEFER: snapshot-controller eviction refused (PDB/hold/quorum)", "pod", podKey)
-			}
-			return false, nil
-		case evicted:
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard).Inc()
-			log.Info("EVICT: hung CSI snapshot-controller pod evicted for reschedule", "pod", podKey)
-		}
-		return true, nil
-	})
-	if !allowed {
+	if allowed, reason := heal.TryAcquireTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now); !allowed {
 		heal.RefundGrant(now)
 		log.Info("DEFER: snapshot-controller target circuit open",
 			"pod", podKey, "target", targetKey, "reason", reason)
+		return
+	}
+	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
+	switch {
+	case err != nil:
+		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+			kube.ReleaseWorkloadDisruption(ctx, pod)
+			heal.RefundGrant(now)
+			heal.RefundTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now)
+			log.V(1).Info("DEFER: snapshot-controller eviction absorbed", "pod", podKey, "error", err)
+			return
+		}
+		metrics.IncError(c.Name)
+		log.Error(err, "snapshot-controller eviction failed", "pod", podKey)
+	case refused:
+		heal.RefundGrant(now)
+		heal.RefundTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now)
+		if notFound {
+			log.V(1).Info("DEFER: snapshot-controller pod vanished before eviction", "pod", podKey)
+		} else {
+			log.Info("DEFER: snapshot-controller eviction refused (PDB/hold/quorum)", "pod", podKey)
+		}
+	case evicted:
+		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard).Inc()
+		log.Info("EVICT: hung CSI snapshot-controller pod evicted for reschedule", "pod", podKey)
 	}
 }
 

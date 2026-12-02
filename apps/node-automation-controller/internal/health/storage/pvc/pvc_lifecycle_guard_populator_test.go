@@ -1,6 +1,7 @@
 package pvc
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"testing"
@@ -8,11 +9,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -206,4 +210,128 @@ func TestPVCLifecycleGuardCSIStorageCapacity(t *testing.T) {
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after cleanup, got %+v", res2)
 	}
+}
+
+func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
+	pvcPopulatorMissingGauge.Reset()
+	csiStorageCapacityGauge.Reset()
+	t.Cleanup(func() {
+		pvcPopulatorMissingGauge.Reset()
+		csiStorageCapacityGauge.Reset()
+	})
+	now := time.Date(2026, 12, 1, 22, 30, 0, 0, time.UTC)
+
+	t.Run("generic csi prefix pod ebs-csi-node does not satisfy csi.example.com populator", func(t *testing.T) {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "apps",
+				Name:              "pvc-csi-pop",
+				UID:               "pvc-csi-1",
+				CreationTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				DataSourceRef: &corev1.TypedObjectReference{
+					APIGroup: ptr.To("csi.example.com"),
+					Kind:     "DataSeed",
+					Name:     "seed-1",
+				},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+		}
+		ebsCSIPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "ebs-csi-node-abc12"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		vp := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "populator.storage.k8s.io/v1beta1",
+			"kind":       "VolumePopulator",
+			"metadata":   map[string]any{"name": "example-pop"},
+			"sourceKind": map[string]any{"group": "csi.example.com", "kind": "DataSeed"},
+		}}
+
+		cs := fake.NewSimpleClientset(pvc, ebsCSIPod)
+		dyn := testutil.NewFakeDyn(pvcPopulatorListKinds(), vp)
+		p := probetest.NewCheckProber(cs, dyn, NewPVCLifecycleGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected populator_missing FAIL when only ebs-csi-node pod exists")
+		}
+		if g := probetest.FindMetric(t, "node_automation_pvc_populator_missing", map[string]string{
+			"namespace": "apps", "pvc": "pvc-csi-pop", "reason": pvcPopulatorMissingReason,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected populator_missing gauge=1, got %v", g)
+		}
+
+		// A ready pod matching the full group ("csi-example-com-controller-0") satisfies it.
+		popCtrl := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "storage", Name: "csi-example-com-controller-0"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		_, _ = cs.CoreV1().Pods("storage").Create(ctx, popCtrl, metav1.CreateOptions{})
+		probetest.FreezeNow(p.Deps, now.Add(2*time.Minute))
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if strings.Contains(res2.Why, pvcPopulatorMissingReason) {
+			t.Fatalf("expected populator_missing cleared once csi-example-com-controller pod is Ready, got %+v", res2)
+		}
+		if g := probetest.FindMetric(t, "node_automation_pvc_populator_missing", map[string]string{
+			"namespace": "apps", "pvc": "pvc-csi-pop", "reason": pvcPopulatorMissingReason,
+		}); g != nil {
+			t.Fatalf("expected populator_missing gauge pruned once csi-example-com-controller Ready, got %v", g)
+		}
+	})
+
+	t.Run("403 on CSIStorageCapacity list carries active capacityEmitted ledger without InfraErr", func(t *testing.T) {
+		liveNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "worker-1",
+				Labels: map[string]string{"kubernetes.io/hostname": "worker-1"},
+			},
+		}
+		cscZero := &storagev1.CSIStorageCapacity{
+			ObjectMeta:       metav1.ObjectMeta{Namespace: "kube-system", Name: "csc-403", UID: "csc-403"},
+			StorageClassName: "local-csi",
+			Capacity:         resource.NewQuantity(0, resource.BinarySI),
+			NodeTopology:     &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/hostname": "worker-1"}},
+		}
+
+		cs := fake.NewSimpleClientset(liveNode, cscZero)
+		forbid := false
+		cs.PrependReactor("list", "csistoragecapacities", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if forbid {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "csistoragecapacities"}, "", errors.New("rbac"))
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewCheckProber(cs, nil, NewPVCLifecycleGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+
+		// Sweep 1: emit csc-403 gauge.
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res1.Pass {
+			t.Fatal("expected initial FAIL for zero-capacity CSIStorageCapacity")
+		}
+
+		// Sweep 2: 403 Forbidden must carry c.capacityEmitted without wiping gauge or setting InfraErr.
+		forbid = true
+		probetest.FreezeNow(p.Deps, now.Add(time.Minute))
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Pass || res2.Infra != nil {
+			t.Fatalf("403 must carry active capacityEmitted tuple without InfraErr, got %+v", res2)
+		}
+		if g := probetest.FindMetric(t, "node_automation_csi_storage_capacity_issue", map[string]string{
+			"namespace": "kube-system", "name": "csc-403", "reason": csiCapacityReasonZero,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried csi_storage_capacity_issue gauge=1 on 403, got %v", g)
+		}
+	})
 }

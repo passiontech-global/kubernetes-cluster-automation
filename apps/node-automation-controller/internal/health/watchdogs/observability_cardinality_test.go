@@ -1,17 +1,23 @@
 package watchdogs
 
 import (
+	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 func TestObservabilityCardinalityGuard(t *testing.T) {
@@ -349,4 +355,77 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 			t.Fatalf("stale VM culprit series not deleted on recovery: %v", m)
 		}
 	})
+}
+
+func TestObservabilityCardinalityAttributionCircuitOpenVsUnconfigured(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_OBS_HEAD_SERIES_WARN", "1000")
+	t.Setenv("NODE_AUTOMATION_OBS_HEAD_SERIES_GROWTH_PER_HOUR", "500")
+
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		switch {
+		case strings.Contains(query, "Watchdog"):
+			return []probetest.PromTestSample{{Value: 1}}
+		case query == obsHeadSeriesQuery:
+			return []probetest.PromTestSample{{Value: 2000}}
+		case query == obsHeadSeriesGrowthQuery:
+			return []probetest.PromTestSample{{Value: 100}}
+		case query == obsCardinalitySeriesAddedQuery:
+			return []probetest.PromTestSample{{Labels: map[string]string{"job": "noisy-app", "namespace": "prod"}, Value: 1200}}
+		}
+		return nil
+	})
+
+	cs := fake.NewSimpleClientset()
+	p := testProber(cs)
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+
+	// Populate active culprit gauge on cycle 1.
+	res1 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	if res1.Pass {
+		t.Fatal("expected FAIL when head_series exceeds warn threshold")
+	}
+
+	// Circuit-open during attribution PromSweep must set inconclusive + InfraErr and carry culprit gauge.
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: obsRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctxOpen := probetest.SweepCtx(ctx, chk.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctxOpen, "up{c=\""+string(rune('a'+i))+"\"}")
+	}
+	var repOpen probefw.SweepReport
+	inconclusiveOpen := false
+	chk.evalCardinality(sctxOpen, logr.Discard(), &repOpen, promq.BackendPrometheus, nil, map[string]bool{}, &inconclusiveOpen,
+		[]promq.Sample{{Value: 2000}}, nil, []promq.Sample{{Value: 100}}, nil)
+	verdictOpen := repOpen.Result(&chk.emitted, obsPipelineDegradedGauge.DeleteLabelValues, "obs: ", ", ")
+	if !inconclusiveOpen || verdictOpen.Infra == nil || !strings.Contains(verdictOpen.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected inconclusive=true + circuit-open InfraErr, got inconclusive=%v verdict=%+v", inconclusiveOpen, verdictOpen)
+	}
+	if m := probetest.FindMetric(t, "node_automation_prometheus_cardinality_culprit", map[string]string{"job": "noisy-app", "namespace": "prod"}); m == nil {
+		t.Fatal("expected culprit gauge carried on circuit-open")
+	}
+
+	// Unconfigured PromSweep during attribution must clean-skip without InfraErr.
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: ""}
+	var repUnconf probefw.SweepReport
+	inconclusiveUnconf := false
+	chk.evalCardinality(probetest.SweepCtx(ctx, chk.Deps), logr.Discard(), &repUnconf, promq.BackendPrometheus, nil, map[string]bool{}, &inconclusiveUnconf,
+		[]promq.Sample{{Value: 2000}}, nil, []promq.Sample{{Value: 100}}, nil)
+	verdictUnconf := repUnconf.Result(&chk.emitted, obsPipelineDegradedGauge.DeleteLabelValues, "obs: ", ", ")
+	if inconclusiveUnconf || verdictUnconf.Infra != nil {
+		t.Fatalf("expected clean skip without InfraErr when unconfigured, got inconclusive=%v verdict=%+v", inconclusiveUnconf, verdictUnconf)
+	}
 }

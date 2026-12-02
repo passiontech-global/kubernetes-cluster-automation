@@ -392,4 +392,93 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			t.Fatal("self-heal=disabled annotation must suppress eviction")
 		}
 	})
+
+	t.Run("active-standby healthy gateway lacking egressIP is never evicted", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		t.Setenv("NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED", "true")
+
+		pol := makeCiliumEgressGWPolicy("active-standby", map[string]any{
+			"egressGateway": map[string]any{
+				"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}},
+				"egressIP":     "10.20.0.99",
+			},
+		})
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.20.0.10")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "10.20.0.11")
+		cn1 := makeCiliumNodeWithIPs("gw-1", "10.20.0.10", "10.20.0.99")
+		cn2 := makeCiliumNodeWithIPs("gw-2", "10.20.0.11")
+		a1 := makeCiliumAgentPod("cilium-1", "gw-1", true, nil)
+		a2 := makeCiliumAgentPod("cilium-2", "gw-2", true, nil)
+
+		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
+		var evictedPods []string
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				ev := act.(ktesting.CreateAction).GetObject().(*policyv1.Eviction)
+				evictedPods = append(evictedPods, ev.Name)
+				return true, ev, nil
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
+		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected Pass=true for active-standby multi-gateway, got %+v", res)
+		}
+		if len(evictedPods) != 0 {
+			t.Fatalf("healthy standby gateway cilium-agent must NEVER be evicted, got %v", evictedPods)
+		}
+	})
+}
+
+func TestCiliumEgressGatewayGuardAnnotationIPTokenMatch(t *testing.T) {
+	base := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+
+	t.Run("prefix IP 10.0.0.10 in CiliumNode annotation must not match 10.0.0.1", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		pol := makeCiliumEgressGWPolicy("exact-ip", map[string]any{
+			"egressGateway": map[string]any{
+				"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}},
+				"egressIP":     "10.0.0.1",
+			},
+		})
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "192.168.1.1")
+		n2 := makeCiliumEgressGWNode("gw-2", true, false, map[string]string{"egress-gw": "true"}, "192.168.1.2")
+		cn1 := makeCiliumNodeWithIPs("gw-1", "192.168.1.1")
+		cn1.SetAnnotations(map[string]string{"io.cilium/egress-ips": `["10.0.0.10","10.0.0.100"]`})
+		cn2 := makeCiliumNodeWithIPs("gw-2", "192.168.1.2")
+
+		cs := fake.NewSimpleClientset(n1, n2)
+		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
+		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected egress_ip_missing when annotation only contains 10.0.0.10")
+		}
+		if v, ok := egressGWGaugeVal(t, "exact-ip", ciliumEgressGWReasonMissingIP); !ok || v != 1 {
+			t.Fatalf("expected %s gauge=1, got (%v, %v)", ciliumEgressGWReasonMissingIP, v, ok)
+		}
+	})
+
+	t.Run("exact IP token in comma or JSON annotation matches", func(t *testing.T) {
+		if !ciliumEgressGWAnnotationHasIP(`["10.0.0.10","10.0.0.1"]`, "10.0.0.1") {
+			t.Fatal("expected JSON array token 10.0.0.1 to match")
+		}
+		if !ciliumEgressGWAnnotationHasIP("10.0.0.2, 10.0.0.1", "10.0.0.1") {
+			t.Fatal("expected comma-separated token 10.0.0.1 to match")
+		}
+		if ciliumEgressGWAnnotationHasIP("10.0.0.10, 10.0.0.11", "10.0.0.1") {
+			t.Fatal("expected 10.0.0.10/10.0.0.11 not to match 10.0.0.1")
+		}
+		if !ciliumEgressGWAnnotationHasIP(`{"ip":"2001:db8::1"}`, "2001:0db8::1") {
+			t.Fatal("expected IPv6 token canonicalization to match")
+		}
+	})
 }

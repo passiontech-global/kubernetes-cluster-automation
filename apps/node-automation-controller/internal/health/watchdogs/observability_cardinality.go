@@ -166,22 +166,37 @@ func (p *observabilityPipelineCheck) evalCardinality(
 				{Name: "samples_scraped", Query: obsCardinalitySamplesScrapedQuery, Optional: true},
 			},
 		})
-		addedSamples, addedErr = attrSw.At(0).Samples, attrSw.At(0).Err
-		scrapedSamples, scrapedErr = attrSw.At(1).Samples, attrSw.At(1).Err
-		if addedErr != nil {
+		switch {
+		case attrSw.CircuitOpen:
 			*inconclusive = true
-			log.Info("WARN: scrape_series_added attribution query failed", "error", addedErr)
-			rep.InfraErr(addedErr)
+			log.Info("WARN: cardinality attribution queries skipped — prometheus circuit open", "error", attrSw.Err)
+			rep.InfraErr(attrSw.Err)
 			for k, lv := range p.culpritEmitted.Last() {
 				p.culpritEmitted.Emit(k, lv...)
 			}
-		} else {
-			p.emitCulpritSamples(addedSamples)
-		}
-		if scrapedErr != nil {
-			*inconclusive = true
-			log.Info("WARN: scrape_samples_scraped attribution query failed", "error", scrapedErr)
-			rep.InfraErr(scrapedErr)
+		case attrSw.Unconfigured:
+			log.V(1).Info("cardinality attribution queries skipped — prometheus unconfigured")
+			for k, lv := range p.culpritEmitted.Last() {
+				p.culpritEmitted.Emit(k, lv...)
+			}
+		default:
+			addedSamples, addedErr = attrSw.At(0).Samples, attrSw.At(0).Err
+			scrapedSamples, scrapedErr = attrSw.At(1).Samples, attrSw.At(1).Err
+			if addedErr != nil {
+				*inconclusive = true
+				log.Info("WARN: scrape_series_added attribution query failed", "error", addedErr)
+				rep.InfraErr(addedErr)
+				for k, lv := range p.culpritEmitted.Last() {
+					p.culpritEmitted.Emit(k, lv...)
+				}
+			} else {
+				p.emitCulpritSamples(addedSamples)
+			}
+			if scrapedErr != nil {
+				*inconclusive = true
+				log.Info("WARN: scrape_samples_scraped attribution query failed", "error", scrapedErr)
+				rep.InfraErr(scrapedErr)
+			}
 		}
 	}
 

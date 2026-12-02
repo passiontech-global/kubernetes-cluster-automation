@@ -2,6 +2,7 @@ package watchdogs
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -357,5 +358,148 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 		}
 		_ = restclient.Config{}
 		_ = kube.DefaultListPageSize
+	})
+}
+
+func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) {
+	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+
+	t.Run("403 eviction releases workload disruption slot", func(t *testing.T) {
+		otelColDegradedGauge.Reset()
+		t.Cleanup(otelColDegradedGauge.Reset)
+		t.Setenv(otelColHealEnv, "true")
+
+		podBad := otelColMakePod("observability", "otel-collector-0", "otel-gw", "rs-gw", corev1.ConditionFalse,
+			corev1.ContainerStatus{
+				Name:  "otc-container",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			})
+		podGood := otelColMakePod("observability", "otel-collector-1", "otel-gw", "rs-gw", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+
+		cs := fake.NewSimpleClientset(podBad, podGood)
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "otel-collector-0", errors.New("rbac"))
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+
+		sctx := probetest.SweepCtx(ctx, chk.Deps)
+		_ = chk.Run(sctx)
+		if !kube.TryReserveWorkloadDisruption(sctx, podBad) {
+			t.Fatal("403 Forbidden eviction must release workload disruption slot")
+		}
+		probetest.VerifySweep(sctx)
+	})
+
+	t.Run("fallback candidate lookup is strictly scoped to f.ns", func(t *testing.T) {
+		otelColDegradedGauge.Reset()
+		t.Cleanup(otelColDegradedGauge.Reset)
+		t.Setenv(otelColHealEnv, "true")
+
+		// PromQL reports degradation in team-a for an unmapped workload; team-b has healthy-sibling pods.
+		srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+			if strings.Contains(query, "otelcol_processor_refused_spans_total") {
+				return []probetest.PromTestSample{{
+					Labels: map[string]string{"namespace": "team-a", "job": "unmapped-job"},
+					Value:  5,
+				}}
+			}
+			return nil
+		})
+		podTeamB0 := otelColMakePod("team-b", "otel-collector-0", "otel-b", "rs-b", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+		podTeamB1 := otelColMakePod("team-b", "otel-collector-1", "otel-b", "rs-b", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+
+		cs := fake.NewSimpleClientset(podTeamB0, podTeamB1)
+		var evicted []string
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				ev := act.(ktesting.CreateAction).GetObject()
+				_ = ev
+				evicted = append(evicted, act.GetNamespace())
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if len(evicted) != 0 {
+			t.Fatalf("fallback must NOT touch team-b pods for team-a finding, evicted=%v", evicted)
+		}
+
+		// Adding team-a collector pods allows scoped fallback within team-a only.
+		podTeamA0 := otelColMakePod("team-a", "otel-collector-0", "otel-a", "rs-a", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+		podTeamA1 := otelColMakePod("team-a", "otel-collector-1", "otel-a", "rs-a", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+		cs2 := fake.NewSimpleClientset(podTeamA0, podTeamA1, podTeamB0, podTeamB1)
+		var evicted2 []string
+		cs2.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicted2 = append(evicted2, act.GetNamespace())
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		p2 := probetest.NewCheckProber(cs2, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		p2.Cfg.HTTPContent.URL = srv.URL
+		p2.HTTPClient = srv.Client()
+		probetest.FreezeNow(p2.Deps, now)
+		_ = probetest.RunCheck(ctx, p2.Deps, probetest.MustCheck[*otelColGuardCheck](t, p2))
+		if len(evicted2) != 1 || evicted2[0] != "team-a" {
+			t.Fatalf("expected 1 scoped eviction in team-a, got %v", evicted2)
+		}
+	})
+
+	t.Run("per-pod self-heal opt-out continues to remaining eligible pods", func(t *testing.T) {
+		otelColDegradedGauge.Reset()
+		t.Cleanup(otelColDegradedGauge.Reset)
+		t.Setenv(otelColHealEnv, "true")
+
+		podOptOut := otelColMakePod("ns-a", "otel-collector-0", "otel-a", "rs-a", corev1.ConditionFalse,
+			corev1.ContainerStatus{
+				Name:  "otc-container",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			})
+		podOptOut.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+		podASib := otelColMakePod("ns-a", "otel-collector-1", "otel-a", "rs-a", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+
+		podEligible := otelColMakePod("ns-b", "otel-collector-0", "otel-b", "rs-b", corev1.ConditionFalse,
+			corev1.ContainerStatus{
+				Name:  "otc-container",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			})
+		podBSib := otelColMakePod("ns-b", "otel-collector-1", "otel-b", "rs-b", corev1.ConditionTrue,
+			corev1.ContainerStatus{Name: "otc-container", Ready: true})
+
+		cs := fake.NewSimpleClientset(podOptOut, podASib, podEligible, podBSib)
+		var evictedNS []string
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evictedNS = append(evictedNS, act.GetNamespace())
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+
+		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		_ = probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*otelColGuardCheck](t, p))
+		if len(evictedNS) != 1 || evictedNS[0] != "ns-b" {
+			t.Fatalf("expected opt-out in ns-a to continue and evict ns-b pod, got %v", evictedNS)
+		}
 	})
 }

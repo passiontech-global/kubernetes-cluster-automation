@@ -419,7 +419,12 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	d3.Name = "test-ai-gang-403"
 	probetest.FreezeNow(d3, base)
 	chk3 := NewAITrainingGangGuardCheck(d3)
-	_ = probetest.RunCheck(ctx, d3, chk3)
+	sctx3 := probetest.SweepCtx(ctx, d3)
+	_ = chk3.Run(sctx3)
+	if !kube.TryReserveWorkloadDisruption(sctx3, podWedged) {
+		t.Fatal("403 Forbidden eviction must release workload disruption slot")
+	}
+	probetest.VerifySweep(sctx3)
 
 	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-ai-gang-403"}); m != nil && m.GetCounter().GetValue() != 0 {
 		t.Fatalf("403 Forbidden eviction must not call metrics.IncError, got %v", m.GetCounter().GetValue())

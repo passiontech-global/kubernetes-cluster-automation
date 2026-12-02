@@ -203,11 +203,17 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		queries[i] = probefw.PromSweepQuery{Name: q.reason, Query: q.query, Optional: true}
 	}
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
-	if sw.Skipped() {
+	switch {
+	case sw.CircuitOpen:
 		anyBounceQueryFailed = true
-		log.V(1).Info("kube-proxy-sync-guard promql unavailable, skipping sync queries", "error", sw.Err)
-		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unavailable", &summaryRep, nil)
-	} else {
+		summaryRep.InfraErr(sw.Err)
+		log.V(1).Info("kube-proxy-sync-guard promql circuit open, skipping sync queries", "error", sw.Err)
+		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus circuit open", &summaryRep, nil)
+	case sw.Unconfigured:
+		anyBounceQueryFailed = true
+		log.V(1).Info("kube-proxy-sync-guard promql unconfigured, skipping sync queries")
+		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unconfigured", &summaryRep, nil)
+	default:
 		for i, q := range kubeProxyQueries {
 			qres := sw.At(i)
 			if qerr := qres.Err; qerr != nil {

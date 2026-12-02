@@ -1,6 +1,7 @@
 package nodehealth
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -131,8 +133,12 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{NodeName: "virt-node-2"},
 		Status: corev1.PodStatus{
-			Phase:      corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodReady,
+				Status:             corev1.ConditionFalse,
+				LastTransitionTime: metav1.NewTime(now.Add(-6 * time.Minute)),
+			}},
 		},
 	}
 
@@ -207,8 +213,12 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			},
 			Spec: corev1.PodSpec{NodeName: "virt-node-1"},
 			Status: corev1.PodStatus{
-				Phase:      corev1.PodRunning,
-				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(now.Add(-6 * time.Minute)),
+				}},
 			},
 		}
 
@@ -274,8 +284,12 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			},
 			Spec: corev1.PodSpec{NodeName: "virt-node-2"},
 			Status: corev1.PodStatus{
-				Phase:      corev1.PodRunning,
-				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(now.Add(-6 * time.Minute)),
+				}},
 			},
 		}
 
@@ -299,6 +313,76 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 		migs, _ := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(ctx, metav1.ListOptions{})
 		if len(migs.Items) != 1 {
 			t.Fatalf("expected migration CR preserved under dry-run, got %d", len(migs.Items))
+		}
+	})
+
+	t.Run("transient virt-handler unready does not evict until sustained >= 5m and 403 releases disruption slot", func(t *testing.T) {
+		kubevirtDegradedGauge.Reset()
+		t.Cleanup(kubevirtDegradedGauge.Reset)
+		t.Setenv(kubevirtHealEnv, "true")
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "virt-node-3"}}
+		vmi := kubevirtMakeVMI("vms", "linux-vm-3", "virt-node-3", "True")
+		// Zero LastTransitionTime & CreationTimestamp: must wait for 5m firstSeen persistence window.
+		handlerTransient := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kubevirt",
+				Name:      "virt-handler-n3",
+				UID:       "vh-3",
+				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+			},
+			Spec: corev1.PodSpec{NodeName: "virt-node-3"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(node, handlerTransient)
+		var evicts atomic.Int32
+		return403 := true
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+				if return403 {
+					return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "virt-handler-n3", errors.New("rbac"))
+				}
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi)
+		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+
+		// Cycle 1 (T=0): transient unready -> Pass=true, 0 evictions.
+		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res1.Pass || evicts.Load() != 0 {
+			t.Fatalf("1st transient unready cycle must not emit or evict, got res=%+v evicts=%d", res1, evicts.Load())
+		}
+
+		// Cycle 2 (T+5m): sustained >=5m -> detects virt_handler_unready, attempts eviction; 403 releases disruption slot.
+		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		res2 := chk.Run(sctx2)
+		if res2.Pass {
+			t.Fatal("sustained >=5m unready virt-handler must FAIL")
+		}
+		if evicts.Load() != 1 {
+			t.Fatalf("expected 1 eviction attempt at >=5m, got %d", evicts.Load())
+		}
+		if !kube.TryReserveWorkloadDisruption(sctx2, handlerTransient) {
+			t.Fatal("403 Forbidden virt-handler eviction must release workload disruption slot")
+		}
+		probetest.VerifySweep(sctx2)
+
+		// Cycle 3 (T+6m): 403 cleared -> succeeds.
+		return403 = false
+		probetest.FreezeNow(p.Deps, now.Add(6*time.Minute))
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if evicts.Load() != 2 {
+			t.Fatalf("expected 2nd eviction attempt to succeed after 403 refund, got %d", evicts.Load())
 		}
 	})
 }

@@ -1,9 +1,11 @@
 package resources
 
 import (
+	"errors"
 	"maps"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,5 +381,94 @@ func TestK8sUpgradeGangGuardKueueQueuesAndCohortStarvation(t *testing.T) {
 	res3 := probetest.RunCheck(ctx, p2.Deps, chk2)
 	if res3.Pass || !strings.Contains(res3.Why, "cq-v1b1") {
 		t.Fatalf("expected v1beta1 fallback ClusterQueue detection, got %+v", res3)
+	}
+}
+
+func TestK8sUpgradeGangGuardKueue403CarriesLedgersAndPreservesCohortFirstSeen(t *testing.T) {
+	base := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC)
+	k8sUpgradeGangIssueGauge.Reset()
+	t.Cleanup(k8sUpgradeGangIssueGauge.Reset)
+
+	cqInactive := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-inactive", "uid": "cq-1"},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{"type": "Active", "status": "False"}},
+		},
+	}}
+	cqStarving := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-starving", "uid": "cq-2"},
+		"spec":       map[string]any{"cohort": "gpu-cohort"},
+		"status": map[string]any{
+			"conditions":        []any{map[string]any{"type": "Active", "status": "True"}},
+			"pendingWorkloads":  int64(2),
+			"admittedWorkloads": int64(0),
+		},
+	}}
+	lqDangling := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "LocalQueue",
+		"metadata":   map[string]any{"namespace": "ml", "name": "lq-bad", "uid": "lq-1"},
+		"spec":       map[string]any{"clusterQueue": "deleted-cq"},
+	}}
+
+	var forbidQueues atomic.Bool
+	dyn := testutil.NewFakeDyn(gangListKinds(), cqInactive, cqStarving, lqDangling)
+	dyn.PrependReactor("list", "clusterqueues", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidQueues.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "clusterqueues"}, "", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+	dyn.PrependReactor("list", "localqueues", func(ktesting.Action) (bool, runtime.Object, error) {
+		if forbidQueues.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "localqueues"}, "", errors.New("rbac"))
+		}
+		return false, nil, nil
+	})
+
+	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p)
+
+	// Sweep 1 (T0): emit cq-inactive + lq-bad and arm kueue-cohort/cq-starving firstSeen.
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected FAIL on Sweep 1, got %+v", res1)
+	}
+	if _, ok := chk.firstSeen.Seen("kueue-cohort/cq-starving", base); !ok {
+		t.Fatal("expected kueue-cohort/cq-starving firstSeen entry to be armed")
+	}
+
+	// Sweep 2 (+15m): 403 Forbidden on ClusterQueue & LocalQueue must carry gauges without InfraErr and preserve kueue-cohort/ firstSeen.
+	forbidQueues.Store(true)
+	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass || res2.Infra != nil {
+		t.Fatalf("403 must carry active ClusterQueue/LocalQueue tuples without InfraErr, got %+v", res2)
+	}
+	for _, want := range []struct{ ns, kind, name, reason string }{
+		{"", "ClusterQueue", "cq-inactive", reasonKueueClusterQueueInactive},
+		{"ml", "LocalQueue", "lq-bad", reasonKueueLocalQueueMissingCQ},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+			"namespace": want.ns, "kind": want.kind, "name": want.name, "reason": want.reason,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried gauge=1 for %+v on 403, got %v", want, m)
+		}
+	}
+	if _, ok := chk.firstSeen.Seen("kueue-cohort/cq-starving", base.Add(15*time.Minute)); !ok {
+		t.Fatal("403 on ClusterQueue must preserve kueue-cohort/ firstSeen entry")
+	}
+
+	// Sweep 3 (+31m): 403 clears -> cq-starving fires immediately because firstSeen was preserved from T0!
+	forbidQueues.Store(false)
+	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
+	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res3.Pass || !strings.Contains(res3.Why, "cq-starving") {
+		t.Fatalf("expected cq-starving to fire after 31m with preserved firstSeen, got %+v", res3)
 	}
 }

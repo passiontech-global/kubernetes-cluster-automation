@@ -104,6 +104,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
+				kube.ReleaseWorkloadDisruption(ctx, pod)
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameAITrainingGangGuard, cand.gangKey, now)
 				log.Info("SKIP: ai training gang rank pod evict forbidden (403)",

@@ -43,10 +43,11 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 	log logr.Logger,
 	now time.Time,
 	liveFirstSeen map[string]bool,
-) ([]upgradeGangFinding, error) {
+) ([]upgradeGangFinding, bool, error) {
 	var out []upgradeGangFinding
 	liveCQs := map[string]bool{}
 	cqKnown := false
+	forbidden := false
 
 	cqs, cqGVR, cqErr := kube.ListFirstGVR(ctx, kueueClusterQueueGVRs, c.SafeAllUnstructured)
 	switch {
@@ -94,16 +95,17 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 	case kube.IsCRDAbsent(cqErr):
 		cqKnown = true
 	case apierrors.IsForbidden(cqErr):
+		forbidden = true
 		log.V(1).Info("Kueue ClusterQueue list skipped (403)", "error", cqErr)
 	default:
-		return nil, fmt.Errorf("list kueue clusterqueues: %w", cqErr)
+		return nil, false, fmt.Errorf("list kueue clusterqueues: %w", cqErr)
 	}
 
 	lqs, lqGVR, lqErr := kube.ListFirstGVR(ctx, kueueLocalQueueGVRs, c.SafeAllUnstructured)
 	switch {
 	case lqErr == nil:
 		if !cqKnown {
-			return out, nil
+			return out, forbidden, nil
 		}
 		lqAPIVer := lqGVR.Group + "/" + lqGVR.Version
 		for i := range lqs {
@@ -125,13 +127,16 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueQueues(
 				})
 			}
 		}
-	case kube.IsCRDAbsent(lqErr) || apierrors.IsForbidden(lqErr):
-		log.V(1).Info("Kueue LocalQueue list skipped", "error", lqErr)
+	case kube.IsCRDAbsent(lqErr):
+		log.V(1).Info("Kueue LocalQueue CRD absent, skipping", "error", lqErr)
+	case apierrors.IsForbidden(lqErr):
+		forbidden = true
+		log.V(1).Info("Kueue LocalQueue list skipped (403)", "error", lqErr)
 	default:
-		return out, fmt.Errorf("list kueue localqueues: %w", lqErr)
+		return out, forbidden, fmt.Errorf("list kueue localqueues: %w", lqErr)
 	}
 
-	return out, nil
+	return out, forbidden, nil
 }
 
 func isKueueClusterQueueInactive(cq *unstructured.Unstructured) bool {
