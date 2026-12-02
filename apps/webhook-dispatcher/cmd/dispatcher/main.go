@@ -35,14 +35,16 @@
 //
 // Env contract:
 //
-//	GITHUB_WEBHOOK_SECRET  (required) HMAC key configured on the org webhook
-//	CI_WEBHOOK_TOKEN       (required) Concourse check webhook token
-//	LOCAL_USERS            (required) Concourse basic auth "user:password"
-//	CONCOURSE_URL          (default http://concourse-web:8080)
-//	CONCOURSE_TEAM         (default main)
-//	LISTEN_ADDR            (default :8080)
-//	METRICS_ADDR           (default :9115)
-//	PPROF_ADDR             (default 127.0.0.1:9116; loopback-only, empty disables)
+//	GITHUB_WEBHOOK_SECRET    (required) HMAC key configured on the org webhook
+//	CI_WEBHOOK_TOKEN         (required) Concourse check webhook token
+//	LOCAL_USERS              (required) Concourse basic auth "user:password"
+//	CONCOURSE_URL            (default http://concourse-web:8080)
+//	CONCOURSE_TEAM           (default main)
+//	LISTEN_ADDR              (default :8080)
+//	METRICS_ADDR             (default :9115)
+//	PPROF_ADDR               (default 127.0.0.1:9116; loopback-only, empty disables)
+//	TRUSTED_PROXY_CIDRS      (default empty; comma-separated proxy CIDRs for XFF/CF-Connecting-IP)
+//	WEBHOOK_MAX_PREAUTH_PER_IP (default 128; positive per-IP pre-auth concurrency cap)
 //
 // See docs/env.md for the full catalog.
 package main
@@ -54,6 +56,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -69,6 +72,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/handler"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx/pprofx"
@@ -76,75 +80,20 @@ import (
 
 var version = "dev"
 
-// parseLocalUsers splits Concourse basic auth "user:password" on the
-// first colon so passwords may contain colons.
-func parseLocalUsers(s string) (user, password string, ok bool) {
-	user, password, ok = strings.Cut(s, ":")
-	return user, password, ok && user != "" && password != ""
-}
-
-// parseLocalUsersEnv resolves LOCAL_USERS, which the Concourse web
-// node accepts as a comma-separated "user:pass" list. The dispatcher
-// needs exactly one credential pair — it takes the FIRST entry that
-// parses and warns about the rest (extra users would silently never
-// authenticate, which is almost certainly a config mistake).
-func parseLocalUsersEnv(s string) (user, password string, ok bool) {
-	var parts []string
-	for _, entry := range splitLocalUsers(strings.TrimSpace(s)) {
-		// Trim each entry and drop empties — "u:p, ,v:q" or a
-		// trailing comma must not produce a phantom second user.
-		if entry = strings.TrimSpace(entry); entry != "" {
-			parts = append(parts, entry)
-		}
+func parseTrustedProxyCIDRs(raw string) ([]netip.Prefix, error) {
+	items := envx.SplitCommaList(raw)
+	if len(items) == 0 {
+		return nil, nil
 	}
-	if len(parts) == 1 {
-		return parseLocalUsers(parts[0])
-	}
-	for i, entry := range parts {
-		if u, p, good := parseLocalUsers(entry); good {
-			logger().Warn("LOCAL_USERS lists multiple users — only the first valid entry is used",
-				"users_total", len(parts),
-				"entry_index", i)
-			return u, p, true
+	prefixes := make([]netip.Prefix, 0, len(items))
+	for _, item := range items {
+		pfx, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q: %w", item, err)
 		}
+		prefixes = append(prefixes, pfx)
 	}
-	return "", "", false
-}
-
-// splitLocalUsers cuts LOCAL_USERS on commas — but ONLY at commas
-// that actually separate entries. A comma is a separator when the
-// segment after it carries the "user:pass" shape (contains ':'), so
-// a password containing a comma ("user:pa,ss") is not silently
-// truncated to "pa".
-func splitLocalUsers(s string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] != ',' || !usersSeparatorAhead(s, i) {
-			continue
-		}
-		parts = append(parts, s[start:i])
-		start = i + 1
-	}
-	return append(parts, s[start:])
-}
-
-// usersSeparatorAhead reports whether the comma at s[i] separates
-// entries: either the next non-empty comma-delimited segment carries
-// the "user:pass" marker ':', or only empty/whitespace segments
-// remain (trailing comma).
-func usersSeparatorAhead(s string, i int) bool {
-	rest := s[i+1:]
-	for {
-		seg, after, hasComma := strings.Cut(rest, ",")
-		if strings.TrimSpace(seg) != "" {
-			return strings.Contains(seg, ":")
-		}
-		if !hasComma {
-			return true
-		}
-		rest = after
-	}
+	return prefixes, nil
 }
 
 func main() {
@@ -191,11 +140,14 @@ func run(ctx context.Context, args []string) error {
 
 	// LOCAL_USERS carries Concourse basic auth as "user:password" —
 	// the Concourse web node also accepts a comma-separated user list;
-	// the first valid entry wins (see parseLocalUsersEnv).
-	user, password, ok := parseLocalUsersEnv(os.Getenv("LOCAL_USERS"))
-	if !ok {
+	// the first valid entry wins (via concourseauth.ParseLocalUsers).
+	user, password, multi, err := concourseauth.ParseLocalUsers(os.Getenv("LOCAL_USERS"))
+	if err != nil {
 		logger().Error("LOCAL_USERS must be in 'user:password' form")
 		return errors.New("LOCAL_USERS must be in 'user:password' form")
+	}
+	if multi {
+		logger().Warn("LOCAL_USERS lists multiple users — only the first valid entry is used")
 	}
 
 	// Connection pool tuned for the fan-out shape: 16 check-webhook
@@ -230,7 +182,17 @@ func run(ctx context.Context, args []string) error {
 		IndexTTL: time.Minute,
 	}
 
-	wh := handler.New(os.Getenv("GITHUB_WEBHOOK_SECRET"), client)
+	trustedProxies, err := parseTrustedProxyCIDRs(envx.String("TRUSTED_PROXY_CIDRS", ""))
+	if err != nil {
+		logger().Error("invalid TRUSTED_PROXY_CIDRS", "error", err)
+		return err
+	}
+	maxPreAuthPerIP := envx.GetenvIntMin("WEBHOOK_MAX_PREAUTH_PER_IP", handler.DefaultMaxPreAuthPerIP, 1)
+
+	wh := handler.NewWithOptions(os.Getenv("GITHUB_WEBHOOK_SECRET"), client, handler.Options{
+		TrustedProxyCIDRs: trustedProxies,
+		MaxPreAuthPerIP:   maxPreAuthPerIP,
+	})
 
 	// All Prometheus metrics register on this dedicated registry,
 	// served by the internal listener only — the public listener faces

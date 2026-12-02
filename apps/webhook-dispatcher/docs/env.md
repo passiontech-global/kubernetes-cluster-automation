@@ -26,6 +26,8 @@ of guaranteeing 401s/502s at request time.
 | `LISTEN_ADDR` | `:8080` | PUBLIC listener: `POST /webhook`, `GET /healthz` (liveness), `GET /readyz` (readiness — `ok` once both listeners are serving). Keep this as what the GitHub-facing service/ingress exposes; `/metrics` was deliberately moved off it. |
 | `METRICS_ADDR` | `:9115` | INTERNAL listener: `GET /metrics` (Prometheus, served from a dedicated `prometheus.Registry` — never the default one). Operational surface for the cluster's scrape tooling; must not be reachable from GitHub's side (pipeline topology and ATC error rates leak through it). |
 | `PPROF_ADDR` | `127.0.0.1:9116` | LOOPBACK-ONLY diagnostic listener: `net/http/pprof` under `/debug/pprof/` (validated via `httpx.ValidateLoopbackAddr` — wildcard or non-loopback binds fail boot; empty string disables the listener). |
+| `TRUSTED_PROXY_CIDRS` | `""` (empty) | Optional comma-separated list of trusted proxy CIDRs (e.g. `10.0.0.0/8,172.16.0.0/12`). When empty (the default), pre-auth rate limiting trusts `r.RemoteAddr` only to prevent header spoofing. When set and the TCP peer matches a trusted CIDR, the real client IP is extracted via right-to-left hop walking over `X-Forwarded-For` (falling back to `CF-Connecting-IP`). |
+| `WEBHOOK_MAX_PREAUTH_PER_IP` | `128` | Positive integer capping concurrent unauthenticated pre-auth body reads per client IP (`<= 0` or invalid values warn and fall back to `128`). |
 
 ## Not env-tunable (for completeness)
 

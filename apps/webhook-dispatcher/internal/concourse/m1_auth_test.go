@@ -11,24 +11,31 @@ import (
 
 func TestAuthRefreshAtClampsNegativeHalfTTL(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
-	var minted atomic.Bool
+	var mints atomic.Int32
 	var calls atomic.Int32
 	nowFn := func() time.Time {
-		if minted.Load() && calls.Add(1) >= 2 {
+		switch calls.Add(1) {
+		case 1:
+			// First clock read at line 386 (computing expires = t0 + 1s).
+			return t0
+		case 2:
 			// Second clock read after mint (computing half-TTL margin)
 			// jumps past expires = t0 + 1s.
 			return t0.Add(5 * time.Second)
+		default:
+			// Subsequent calls sit at t0 + 2s: past expires (t0 + 1s),
+			// before the unclamped negative-half-TTL refreshAt (t0 + 3s).
+			return t0.Add(2 * time.Second)
 		}
-		return t0
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/sky/issuer/token":
-			minted.Store(true)
+			n := mints.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token": "tok-short",
+				"access_token": "tok-short-" + string(rune('0'+n)),
 				"token_type":   "bearer",
 				"expires_in":   1,
 			})
@@ -48,12 +55,15 @@ func TestAuthRefreshAtClampsNegativeHalfTTL(t *testing.T) {
 	if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err != nil {
 		t.Fatalf("getJSON failed: %v", err)
 	}
-	a := c.authPtr.Load()
-	if a == nil {
+	if c.authPtr.Load() == nil {
 		t.Fatal("expected authenticator to be initialized")
 	}
-	wantExpires := t0.Add(1 * time.Second)
-	if !a.refreshAt.Equal(wantExpires) {
-		t.Fatalf("refreshAt=%v, want %v (negative half-TTL must clamp margin to 0)", a.refreshAt, wantExpires)
+	// At t0 + 2s (> expires = t0 + 1s), clamped margin=0 forces a re-mint
+	// instead of serving an expired token until t0 + 3s.
+	if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err != nil {
+		t.Fatalf("second getJSON failed: %v", err)
+	}
+	if got := mints.Load(); got != 2 {
+		t.Fatalf("mints=%d, want 2 (negative half-TTL must clamp margin to 0)", got)
 	}
 }

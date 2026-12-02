@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,76 +20,58 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/webhook-dispatcher/internal/handler"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 )
 
-func TestParseLocalUsers(t *testing.T) {
-	cases := []struct {
-		name           string
-		in             string
-		user, password string
-		ok             bool
-	}{
-		{"basic", "admin:pw", "admin", "pw", true},
-		// Only the first colon splits — bcrypt hashes and passwords
-		// with colons survive intact.
-		{"colon in password", "admin:pw:with:colons", "admin", "pw:with:colons", true},
-		{"empty password", "admin:", "", "", false},
-		{"empty user", ":pw", "", "", false},
-		{"no colon", "admin", "", "", false},
-		{"empty", "", "", "", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			user, password, ok := parseLocalUsers(tc.in)
-			if ok != tc.ok {
-				t.Fatalf("parseLocalUsers(%q) ok=%v want %v", tc.in, ok, tc.ok)
-			}
-			if ok && (user != tc.user || password != tc.password) {
-				t.Fatalf("parseLocalUsers(%q)=(%q,%q) want (%q,%q)",
-					tc.in, user, password, tc.user, tc.password)
-			}
-		})
+func TestParseLocalUsersIntegration(t *testing.T) {
+	u, p, multi, err := concourseauth.ParseLocalUsers("admin:pa,ss,ops:pw")
+	if err != nil || u != "admin" || p != "pa,ss" || !multi {
+		t.Fatalf("ParseLocalUsers = (%q, %q, multi=%v, err=%v)", u, p, multi, err)
 	}
 }
 
-func TestParseLocalUsersEnv(t *testing.T) {
-	cases := []struct {
-		name           string
-		in             string
-		user, password string
-		ok             bool
-	}{
-		{"single", "admin:pw", "admin", "pw", true},
-		{"surrounding space", "  admin:pw  ", "admin", "pw", true},
-		{"two users first wins", "admin:pw,ops:secret", "admin", "pw", true},
-		// A comma is a separator ONLY when the segment after it has
-		// the user:pass shape — a comma inside a password survives.
-		{"comma in password", "admin:pa,ss", "admin", "pa,ss", true},
-		{"comma then user", "admin:pa,ss,ops:pw", "admin", "pa,ss", true},
-		// A trailing comma or empty/whitespace segment between entries
-		// is a separator and gets dropped rather than corrupting the
-		// password.
-		{"trailing comma dropped", "admin:pw,", "admin", "pw", true},
-		{"trailing comma with space dropped", "admin:pw, , ", "admin", "pw", true},
-		{"empty segment between users", "u:p, ,v:q", "u", "p", true},
-		{"leading comma dropped", ",admin:pw", "admin", "pw", true},
-		{"space-only entries dropped", " , admin:pw", "admin", "pw", true},
-		{"first invalid second valid", "broken,ops:pw", "ops", "pw", true},
-		{"all invalid", "a,b,c", "", "", false},
-		{"empty", "", "", "", false},
-		{"whitespace only", "   ", "", "", false},
+func TestParseTrustedProxyCIDRs(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		got, err := parseTrustedProxyCIDRs("  ,  ")
+		if err != nil || len(got) != 0 {
+			t.Fatalf("parseTrustedProxyCIDRs(empty) = (%v, %v)", got, err)
+		}
+	})
+	t.Run("valid_v4_and_v6", func(t *testing.T) {
+		got, err := parseTrustedProxyCIDRs("10.0.0.0/8, fd00::/8")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("fd00::/8")}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("invalid_cidr_errors", func(t *testing.T) {
+		if _, err := parseTrustedProxyCIDRs("10.0.0.0/8,not-a-cidr"); err == nil {
+			t.Fatal("expected error for invalid CIDR")
+		}
+	})
+}
+
+func TestRunRejectsInvalidTrustedProxyCIDRs(t *testing.T) {
+	saveSlogDefault(t)
+	setValidRunEnv(t)
+	t.Setenv("TRUSTED_PROXY_CIDRS", "bad-cidr")
+	if err := run(t.Context(), nil); err == nil {
+		t.Fatal("expected run to fail on invalid TRUSTED_PROXY_CIDRS")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			user, password, ok := parseLocalUsersEnv(tc.in)
-			if ok != tc.ok {
-				t.Fatalf("parseLocalUsersEnv(%q) ok=%v want %v", tc.in, ok, tc.ok)
-			}
-			if ok && (user != tc.user || password != tc.password) {
-				t.Fatalf("parseLocalUsersEnv(%q)=(%q,%q) want (%q,%q)",
-					tc.in, user, password, tc.user, tc.password)
-			}
-		})
+}
+
+func TestRunAcceptsTrustedProxyCIDRsAndMaxPreAuthPerIP(t *testing.T) {
+	saveSlogDefault(t)
+	setValidRunEnv(t)
+	t.Setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8,127.0.0.1/32")
+	t.Setenv("WEBHOOK_MAX_PREAUTH_PER_IP", "64")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := run(ctx, nil); err != nil {
+		t.Fatalf("run failed: %v", err)
 	}
 }
 

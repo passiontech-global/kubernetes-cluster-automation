@@ -17,19 +17,16 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 )
 
-// mintAuth builds a bare atcAuth pointed at srv — no Client needed:
-// mint only touches baseURL, the client transport and the form body.
-func mintAuth(srv *httptest.Server) *atcAuth {
-	return &atcAuth{
-		client:  srv.Client(),
-		baseURL: strings.TrimSuffix(srv.URL, "/"),
-		user:    "u",
-		pass:    "p",
-		form:    "grant_type=password",
-	}
-}
+const (
+	testTokenDefaultTTL      = time.Hour
+	testTokenMaxTTL          = 24 * time.Hour
+	testBasicRecoveryBackoff = time.Minute
+	testMaxTokenBody         = 64 << 10
+)
 
 func tokenBody(expiresIn string) string {
 	return fmt.Sprintf(`{"access_token":"tok","token_type":"Bearer","expires_in":%s}`, expiresIn)
@@ -38,63 +35,78 @@ func tokenBody(expiresIn string) string {
 func TestMintExpiresInClamp(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name    string
-		body    string
-		wantMin time.Duration // expiry - now must be within [wantMin, wantMax]
-		wantMax time.Duration
+		name           string
+		body           string
+		advanceCached  time.Duration
+		advanceRefresh time.Duration
 	}{
 		{
-			name:    "normal value honored",
-			body:    tokenBody("1800"),
-			wantMin: 29 * time.Minute,
-			wantMax: 31 * time.Minute,
+			name:           "normal value honored",
+			body:           tokenBody("1800"),
+			advanceCached:  28 * time.Minute,
+			advanceRefresh: 2 * time.Minute,
 		},
 		{
 			// time.Duration(math.MaxInt64) * time.Second overflows
 			// int64 and would wrap the expiry into the past — the
-			// clamp must keep it within tokenMaxTTL.
-			name:    "huge expires_in clamped to 24h, no overflow",
-			body:    tokenBody(fmt.Sprint(math.MaxInt64)),
-			wantMin: tokenMaxTTL - time.Minute,
-			wantMax: tokenMaxTTL,
+			// clamp must keep it within 24h so it stays cached at 23h.
+			name:           "huge expires_in clamped to 24h, no overflow",
+			body:           tokenBody(fmt.Sprint(math.MaxInt64)),
+			advanceCached:  23 * time.Hour,
+			advanceRefresh: 2 * time.Hour,
 		},
 		{
-			name:    "just over the cap clamped to 24h",
-			body:    tokenBody(fmt.Sprint(int64(30 * 24 * 3600))),
-			wantMin: tokenMaxTTL - time.Minute,
-			wantMax: tokenMaxTTL,
+			name:           "just over the cap clamped to 24h",
+			body:           tokenBody(fmt.Sprint(int64(30 * 24 * 3600))),
+			advanceCached:  23 * time.Hour,
+			advanceRefresh: 2 * time.Hour,
 		},
 		{
-			name:    "zero falls back to default TTL",
-			body:    tokenBody("0"),
-			wantMin: tokenDefaultTTL - time.Minute,
-			wantMax: tokenDefaultTTL,
+			name:           "zero falls back to default TTL",
+			body:           tokenBody("0"),
+			advanceCached:  30 * time.Minute,
+			advanceRefresh: 35 * time.Minute,
 		},
 		{
-			name:    "negative falls back to default TTL",
-			body:    tokenBody("-5"),
-			wantMin: tokenDefaultTTL - time.Minute,
-			wantMax: tokenDefaultTTL,
+			name:           "negative falls back to default TTL",
+			body:           tokenBody("-5"),
+			advanceCached:  30 * time.Minute,
+			advanceRefresh: 35 * time.Minute,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var mints atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mints.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
-			before := time.Now()
-			_, expires, basic, err := mintAuth(srv).mint(context.Background())
-			if err != nil {
+
+			clk := newFakeClock()
+			c := &Client{BaseURL: srv.URL, User: "u", Password: "p", now: clk.Now}
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
+			if _, err := c.authorize(t.Context(), req); err != nil {
 				t.Fatal(err)
 			}
-			if basic {
-				t.Fatal("mint latched basic mode, want bearer")
+			if c.authPtr.Load().Mode() != concourseauth.ModeBearer {
+				t.Fatalf("mode=%v want ModeBearer", c.authPtr.Load().Mode())
 			}
-			ttl := expires.Sub(before)
-			if ttl < tc.wantMin || ttl > tc.wantMax+time.Minute {
-				t.Fatalf("ttl=%v want [%v, %v]", ttl, tc.wantMin, tc.wantMax+time.Minute)
+			clk.Advance(tc.advanceCached)
+			if _, err := c.authorize(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if got := mints.Load(); got != 1 {
+				t.Fatalf("after %v mints=%d want 1 (still cached)", tc.advanceCached, got)
+			}
+			clk.Advance(tc.advanceRefresh)
+			if _, err := c.authorize(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if got := mints.Load(); got != 2 {
+				t.Fatalf("after +%v mints=%d want 2 (refreshed)", tc.advanceRefresh, got)
 			}
 		})
 	}
@@ -445,9 +457,11 @@ func TestAuthOIDCDecodeRemainsStrict(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, _, _, err := mintAuth(srv).mint(t.Context())
+			c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
+			_, err := c.authorize(t.Context(), req)
 			if err == nil {
-				t.Fatalf("mint(%s) succeeded, want strict json/v2 decode error", tc.name)
+				t.Fatalf("authorize(%s) succeeded, want strict json/v2 decode error", tc.name)
 			}
 		})
 	}
@@ -518,8 +532,8 @@ func TestBearerModeTreatsToken404And405AsTransient(t *testing.T) {
 			if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err != nil {
 				t.Fatalf("initial bearer getJSON failed: %v", err)
 			}
-			if a := c.authPtr.Load(); a == nil || a.mode != authModeBearer {
-				t.Fatalf("mode=%v want authModeBearer", a.mode)
+			if a := c.authPtr.Load(); a == nil || a.Mode() != concourseauth.ModeBearer {
+				t.Fatalf("mode=%v want ModeBearer", a.Mode())
 			}
 
 			// Simulate token expiry + both /sky/* returning 404/405.
@@ -531,8 +545,8 @@ func TestBearerModeTreatsToken404And405AsTransient(t *testing.T) {
 			if basicSeen.Load() {
 				t.Fatal("Basic auth was sent after bearer mode downgrade attempt")
 			}
-			if a := c.authPtr.Load(); a.mode != authModeBearer {
-				t.Fatalf("mode downgraded to %v, want authModeBearer preserved", a.mode)
+			if a := c.authPtr.Load(); a.Mode() != concourseauth.ModeBearer {
+				t.Fatalf("mode downgraded to %v, want ModeBearer preserved", a.Mode())
 			}
 
 			// Also verify 401 invalidation -> re-mint hitting 404/405 does not downgrade.
@@ -549,8 +563,8 @@ func TestBearerModeTreatsToken404And405AsTransient(t *testing.T) {
 			if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err == nil {
 				t.Fatal("expected error on 401 re-mint when token endpoints 404/405")
 			}
-			if a := c.authPtr.Load(); a.mode != authModeBearer {
-				t.Fatalf("mode downgraded on 401 remint to %v, want authModeBearer", a.mode)
+			if a := c.authPtr.Load(); a.Mode() != concourseauth.ModeBearer {
+				t.Fatalf("mode downgraded on 401 remint to %v, want ModeBearer", a.Mode())
 			}
 		})
 	}
@@ -623,8 +637,8 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 		if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err != nil {
 			t.Fatalf("initial basic getJSON failed: %v", err)
 		}
-		if a := c.authPtr.Load(); a.mode != authModeBasic {
-			t.Fatalf("mode=%v want authModeBasic", a.mode)
+		if a := c.authPtr.Load(); a.Mode() != concourseauth.ModeBasic {
+			t.Fatalf("mode=%v want ModeBasic", a.Mode())
 		}
 
 		// ATC upgrades: /sky/issuer/token now 200 and API rejects Basic with 401.
@@ -637,8 +651,8 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 		if !out.OK {
 			t.Fatal("expected OK=true after Basic -> Auto -> Bearer recovery")
 		}
-		if a := c.authPtr.Load(); a.mode != authModeBearer {
-			t.Fatalf("mode=%v want authModeBearer", a.mode)
+		if a := c.authPtr.Load(); a.Mode() != concourseauth.ModeBearer {
+			t.Fatalf("mode=%v want ModeBearer", a.Mode())
 		}
 		mu.Lock()
 		lastAuth := authHeaders[len(authHeaders)-1]
@@ -694,7 +708,7 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 		}
 
 		// Call 2 inside backoff window: must NOT probe /sky/* again.
-		clk.Advance(basicRecoveryBackoff / 2)
+		clk.Advance(testBasicRecoveryBackoff / 2)
 		if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err == nil {
 			t.Fatal("expected 401 error during backoff")
 		}
@@ -704,7 +718,7 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 
 		// Call 3 after backoff expires: /sky/issuer/token now available -> recovers.
 		skyAvailable.Store(true)
-		clk.Advance(basicRecoveryBackoff)
+		clk.Advance(testBasicRecoveryBackoff)
 		if err := c.getJSON(t.Context(), "/api/v1/teams/main/x", &out); err != nil {
 			t.Fatalf("getJSON after backoff failed: %v", err)
 		}
@@ -810,13 +824,15 @@ func TestMintOversizedBodyRejected(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"` + strings.Repeat("a", maxTokenBody) + `"}`))
+		_, _ = w.Write([]byte(`{"access_token":"` + strings.Repeat("a", testMaxTokenBody) + `"}`))
 	}))
 	defer srv.Close()
 
-	_, _, _, err := mintAuth(srv).mint(t.Context())
+	c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
+	_, err := c.authorize(t.Context(), req)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("mint oversized body err = %v, want exceeds error", err)
+		t.Fatalf("authorize oversized body err = %v, want exceeds error", err)
 	}
 }
 
@@ -825,20 +841,23 @@ func TestMint404WithOversizedBodyStillFallsBack(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/sky/issuer/token" {
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(strings.Repeat("x", maxTokenBody+1024)))
+			_, _ = w.Write([]byte(strings.Repeat("x", testMaxTokenBody+1024)))
 			return
 		}
 		if r.URL.Path == "/sky/token" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
-			_, _ = w.Write([]byte(strings.Repeat("y", maxTokenBody+1024)))
+			_, _ = w.Write([]byte(strings.Repeat("y", testMaxTokenBody+1024)))
 			return
 		}
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
-	tok, _, basic, err := mintAuth(srv).mint(t.Context())
-	if err != nil || !basic || tok != "" {
-		t.Fatalf("mint oversized 404/405 = (%q, basic=%v, err=%v), want (\"\", true, nil)", tok, basic, err)
+	c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
+	tok, err := c.authorize(t.Context(), req)
+	if err != nil || tok != "" || c.authPtr.Load().Mode() != concourseauth.ModeBasic {
+		t.Fatalf("authorize oversized 404/405 = (%q, mode=%v, err=%v), want (\"\", ModeBasic, nil)",
+			tok, c.authPtr.Load().Mode(), err)
 	}
 }

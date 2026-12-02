@@ -456,8 +456,8 @@ func TestSafeBaseURLStripsUserinfoInRequests(t *testing.T) {
 	if err := c.getJSON(t.Context(), "/api/v1/teams/main/pipelines", &out); err != nil {
 		t.Fatalf("getJSON: %v", err)
 	}
-	if a := c.ensureAuth(); a.baseURL != srv.URL || a.safeBaseURL != srv.URL {
-		t.Fatalf("ensureAuth URLs = (%q, %q), want (%q, %q)", a.baseURL, a.safeBaseURL, srv.URL, srv.URL)
+	if c.ensureAuth() == nil || c.trimmedBaseURL() != srv.URL || c.SafeBaseURL() != srv.URL+"/" {
+		t.Fatalf("client URLs = (%q, %q), want (%q, %q)", c.trimmedBaseURL(), c.SafeBaseURL(), srv.URL, srv.URL+"/")
 	}
 	code, err := c.CheckWebhook(t.Context(), Resource{Pipeline: "p1", Name: "r1"})
 	if err != nil || code != http.StatusCreated {

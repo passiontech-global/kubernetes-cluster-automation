@@ -71,7 +71,7 @@ func TestEnvDocCoversSource(t *testing.T) {
 		Required: []string{
 			"GITHUB_WEBHOOK_SECRET", "CI_WEBHOOK_TOKEN", "LOCAL_USERS",
 			"CONCOURSE_URL", "CONCOURSE_TEAM", "LISTEN_ADDR", "METRICS_ADDR",
-			"PPROF_ADDR",
+			"PPROF_ADDR", "TRUSTED_PROXY_CIDRS", "WEBHOOK_MAX_PREAUTH_PER_IP",
 		},
 		RequireNonEmpty: true,
 	})

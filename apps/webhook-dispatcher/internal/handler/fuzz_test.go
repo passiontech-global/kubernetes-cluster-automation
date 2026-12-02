@@ -40,9 +40,9 @@ func TestPreAuthPerIPLimitAndCleanup(t *testing.T) {
 	h := New(testSecret, &fakeBackend{})
 	validSig := "sha256=" + strings.Repeat("a", 64)
 
-	// Hold maxPreAuthPerIP (32) concurrent pre-auth slots for 192.0.2.10.
-	releases := make([]func(), 0, maxPreAuthPerIP)
-	for i := range maxPreAuthPerIP {
+	// Hold DefaultMaxPreAuthPerIP (128) concurrent pre-auth slots for 192.0.2.10.
+	releases := make([]func(), 0, DefaultMaxPreAuthPerIP)
+	for i := range DefaultMaxPreAuthPerIP {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", nil)
 		req.RemoteAddr = "192.0.2.10:12345"

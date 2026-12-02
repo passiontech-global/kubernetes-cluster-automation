@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/concourseauth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
 )
 
@@ -123,7 +124,7 @@ type Client struct {
 	// so invalidateToken's compare-and-clear never has to take the
 	// index mutex (or observe a half-built state).
 	authOnce sync.Once
-	authPtr  atomic.Pointer[atcAuth]
+	authPtr  atomic.Pointer[concourseauth.TokenSource]
 
 	// urlOnce caches normalized/escaped URL prefixes derived from
 	// BaseURL, Team, and WebhookToken so CheckWebhook and getJSON do

@@ -173,6 +173,14 @@ func (h *Handler) accept(w http.ResponseWriter, r *http.Request,
 		handedOff = true
 		go func() {
 			defer h.fanoutDone()
+			defer func() {
+				if r := recover(); r != nil {
+					fanoutTotal.WithLabelValues("error").Inc()
+					logger().Error("webhook fan-out panicked",
+						"delivery", delivery, "event", event,
+						"repo", p.Repository.FullName, "panic", r)
+				}
+			}()
 			h.dispatch(matched, delivery, event, p.Repository.FullName)
 		}()
 	}
@@ -255,7 +263,16 @@ func (h *Handler) dispatch(resources []concourse.Resource,
 // 1 when the POST landed a 2xx (0 otherwise) so callers can count
 // "checked" resources without a second channel.
 func (h *Handler) checkOne(ctx context.Context, res concourse.Resource,
-	delivery string) int64 {
+	delivery string) (checked int64) {
+	defer func() {
+		if r := recover(); r != nil {
+			fanoutTotal.WithLabelValues("error").Inc()
+			logger().Error("check webhook panicked",
+				"pipeline", res.Pipeline, "resource", res.Name,
+				"repo", res.Repo, "delivery", delivery, "panic", r)
+			checked = 0
+		}
+	}()
 	acquired := false
 	if ctx.Err() == nil {
 		select {
