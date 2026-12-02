@@ -225,6 +225,12 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"ai-inference-lws-guard",
 		"vault-secrets-sync-guard",
 		"kubevirt-vmi-migration-guard",
+		// Wave 14B standalone checks — appended at end of healthRows.
+		"inference-pool-epp-guard",
+		"kafka-connect-rebalance-guard",
+		"workflow-compute-guard",
+		"cloud-workload-identity-guard",
+		"cloud-cni-nat-guard",
 	}
 	var got []string
 	for _, m := range Modules {

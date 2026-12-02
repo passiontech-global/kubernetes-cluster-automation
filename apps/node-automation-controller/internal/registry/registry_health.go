@@ -9,6 +9,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/clusterhealthprobes"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/dragonfly"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/kafka"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/nats"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/percona"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/postgres"
@@ -224,4 +225,11 @@ var healthRows = []shared.Module{
 	{Name: "ai-inference-lws-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_AI_INFERENCE_LWS_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameAIInferenceLWSGuard, New: nodehealth.NewAIInferenceLWSGuardCheck}},
 	{Name: "vault-secrets-sync-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_VAULT_SECRETS_SYNC_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameVaultSecretsSyncGuard, New: security.NewVaultSecretsSyncGuardCheck}},
 	{Name: "kubevirt-vmi-migration-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KUBEVIRT_VMI_MIGRATION_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameKubeVirtVMIMigrationGuard, New: nodehealth.NewKubeVirtVMIMigrationGuardCheck}},
+	// Wave 14B standalone checks — appended at end so check execution
+	// ordering for existing checks stays unchanged.
+	{Name: "inference-pool-epp-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INFERENCE_POOL_EPP_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameInferencePoolEPPGuard, New: nodehealth.NewInferencePoolEPPGuardCheck}},
+	{Name: "kafka-connect-rebalance-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KAFKA_CONNECT_REBALANCE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: kafka.CheckNameKafkaConnectRebalanceGuard, New: kafka.NewKafkaConnectRebalanceGuardCheck}},
+	{Name: "workflow-compute-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKFLOW_COMPUTE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nodehealth.CheckNameWorkflowComputeGuard, New: nodehealth.NewWorkflowComputeGuardCheck}},
+	{Name: "cloud-workload-identity-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CLOUD_WORKLOAD_IDENTITY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameCloudWorkloadIdentityGuard, New: security.NewCloudWorkloadIdentityGuardCheck}},
+	{Name: "cloud-cni-nat-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CLOUD_CNI_NAT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: nethealth.CheckNameCloudCNINATGuard, New: nethealth.NewCloudCNINATGuardCheck}},
 }

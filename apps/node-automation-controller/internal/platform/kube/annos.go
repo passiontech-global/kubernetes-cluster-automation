@@ -318,6 +318,10 @@ const (
 	// conditions all read healthy (incident 2026-11-12 nonprod
 	// lanit-04: webhook EOFs on linkerd-destination pods).
 	TaintApiserverUnreachable = "passiontech.dev/apiserver-unreachable"
+	// TaintAWSCNIIPAMExhausted is cloud-cni-nat-guard's opt-in soft
+	// PreferNoSchedule taint applied to worker nodes experiencing
+	// AWS VPC CNI subnet IP exhaustion (auto-removed on recovery).
+	TaintAWSCNIIPAMExhausted = "passiontech.dev/aws-cni-ipam-exhausted"
 )
 
 // RemediationTaints is the canonical list of EVERY remediation

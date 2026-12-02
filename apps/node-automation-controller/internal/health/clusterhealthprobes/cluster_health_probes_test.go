@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/dragonfly"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/kafka"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/nats"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/percona"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/postgres"
@@ -85,7 +86,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 137-check roster in sweep order, which is what
+// the full 142-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -244,6 +245,12 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: nodehealth.CheckNameAIInferenceLWSGuard, New: nodehealth.NewAIInferenceLWSGuardCheck},
 		{Name: security.CheckNameVaultSecretsSyncGuard, New: security.NewVaultSecretsSyncGuardCheck},
 		{Name: nodehealth.CheckNameKubeVirtVMIMigrationGuard, New: nodehealth.NewKubeVirtVMIMigrationGuardCheck},
+		// Wave 14B standalone checks — appended at end of healthRows.
+		{Name: nodehealth.CheckNameInferencePoolEPPGuard, New: nodehealth.NewInferencePoolEPPGuardCheck},
+		{Name: kafka.CheckNameKafkaConnectRebalanceGuard, New: kafka.NewKafkaConnectRebalanceGuardCheck},
+		{Name: nodehealth.CheckNameWorkflowComputeGuard, New: nodehealth.NewWorkflowComputeGuardCheck},
+		{Name: security.CheckNameCloudWorkloadIdentityGuard, New: security.NewCloudWorkloadIdentityGuardCheck},
+		{Name: nethealth.CheckNameCloudCNINATGuard, New: nethealth.NewCloudCNINATGuardCheck},
 	}
 }
 
@@ -427,8 +434,12 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// Round 3 Stage 1: additional presence-gated/B15-B17 check reporting
 	// Infra on failed list/query -> 67 total.
 	// Wave 13: 4 checks reach AllPods/PromQuery on empty fakes -> 71 total.
-	if got := errCount() - before; got != 71 {
-		t.Fatalf("run errors delta = %v, want 71", got)
+	// Wave 14B: cloud-workload-identity-guard and cloud-cni-nat-guard call
+	// AllPods on empty fakes (+2), while inference-pool-epp-guard,
+	// kafka-connect-rebalance-guard, and workflow-compute-guard skip
+	// cleanly on empty fakes (+0) -> 73 total.
+	if got := errCount() - before; got != 73 {
+		t.Fatalf("run errors delta = %v, want 73", got)
 	}
 }
 

@@ -223,6 +223,12 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"ai-inference-lws-guard", "health"},
 	{"vault-secrets-sync-guard", "health"},
 	{"kubevirt-vmi-migration-guard", "health"},
+	// Wave 14B standalone checks — appended at end.
+	{"inference-pool-epp-guard", "health"},
+	{"kafka-connect-rebalance-guard", "health"},
+	{"workflow-compute-guard", "health"},
+	{"cloud-workload-identity-guard", "health"},
+	{"cloud-cni-nat-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -575,6 +581,9 @@ var goldenMetricFamilies = []string{
 	"node_automation_inference_pool_degraded",
 	"node_automation_kafka_connect_degraded",
 	"node_automation_workflow_compute_degraded",
+	// Wave 14B.2 standalone check metrics.
+	"node_automation_cloud_workload_identity_degraded",
+	"node_automation_cloud_cni_nat_degraded",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key
@@ -681,6 +690,8 @@ var goldenAnnoKeys = []struct{ Key, Value string }{
 	{"AnnoFluxImageAutoBreakOptIn", "passiontech.dev/flux-image-auto-break"},
 	{"AnnoFluxImageAutoSuspendedBy", "passiontech.dev/flux-image-auto-suspended-by"},
 	{"AnnoLastFluxImageRepoNudge", "passiontech.dev/last-flux-imagerepo-nudge"},
+	// Wave 14B.2 taints.
+	{"TaintAWSCNIIPAMExhausted", "passiontech.dev/aws-cni-ipam-exhausted"},
 }
 
 func TestGoldenRegistryRows(t *testing.T) {
@@ -1024,6 +1035,8 @@ func annoKeyFor(t *testing.T, name string) string {
 		return kube.AnnoFluxImageAutoSuspendedBy
 	case "AnnoLastFluxImageRepoNudge":
 		return kube.AnnoLastFluxImageRepoNudge
+	case "TaintAWSCNIIPAMExhausted":
+		return kube.TaintAWSCNIIPAMExhausted
 	default:
 		t.Fatalf("golden key %s no longer exists as an exported const in internal/platform/kube/annos.go — update the golden consciously", name)
 		return ""
