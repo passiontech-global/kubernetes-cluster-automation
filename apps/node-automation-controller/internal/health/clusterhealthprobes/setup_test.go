@@ -73,8 +73,8 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	}
 	testutil.ExpectPeriodic(t, m, "cluster-health-probes", 5*time.Minute)
 	p := m.Added[0].(*shared.Periodic)
-	if p.RunTimeout != 35*time.Minute {
-		t.Fatalf("130-check RunTimeout = %v, want 35m (17 waves * 2m + 1m)", p.RunTimeout)
+	if p.RunTimeout != 37*time.Minute {
+		t.Fatalf("137-check RunTimeout = %v, want 37m (18 waves * 2m + 1m)", p.RunTimeout)
 	}
 
 	mEmpty := testutil.NewStubManager()

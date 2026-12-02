@@ -215,6 +215,14 @@ var goldenRegistryRows = []struct{ Name, Group string }{
 	{"istio-ambient-envoy-guard", "health"},
 	{"volsync-dr-rpo-guard", "health"},
 	{"spot-termination-coord-guard", "health"},
+	// Wave 13 standalone checks — appended at end.
+	{"cilium-egress-gateway-guard", "health"},
+	{"vip-bgp-speaker-guard", "health"},
+	{"scheduler-preemption-storm-guard", "health"},
+	{"otel-collector-pipeline-guard", "health"},
+	{"ai-inference-lws-guard", "health"},
+	{"vault-secrets-sync-guard", "health"},
+	{"kubevirt-vmi-migration-guard", "health"},
 }
 
 // goldenMetricFamilies is the frozen set of metric family names the
@@ -546,6 +554,17 @@ var goldenMetricFamilies = []string{
 	"node_automation_istio_envoy_issue",
 	"node_automation_volsync_dr_issue",
 	"node_automation_spot_termination_active",
+	// Wave 13 standalone + extension check metrics.
+	"node_automation_cilium_egress_gateway_degraded",
+	"node_automation_vip_speaker_degraded",
+	"node_automation_scheduler_preemption_storm_guard",
+	"node_automation_otel_collector_degraded",
+	"node_automation_ai_inference_degraded",
+	"node_automation_vault_secrets_degraded",
+	"node_automation_kubevirt_migration_degraded",
+	"node_automation_pvc_populator_missing",
+	"node_automation_csi_storage_capacity_issue",
+	"node_automation_karpenter_nodeclass_drift",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

@@ -85,7 +85,7 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 }
 
 // fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 130-check roster in sweep order, which is what
+// the full 137-check roster in sweep order, which is what
 // SetupModules collects into Deps.CheckRegs on a default boot.
 // clusterhealthprobes may not import internal/registry (depguard:
 // domains never import the wiring layer — and a test-internal
@@ -236,6 +236,14 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: nethealth.CheckNameIstioAmbientEnvoyGuard, New: nethealth.NewIstioAmbientEnvoyGuardCheck},
 		{Name: pvc.CheckNameVolSyncDRRPOGuard, New: pvc.NewVolSyncDRRPOGuardCheck},
 		{Name: nodehealth.CheckNameSpotTerminationCoordGuard, New: nodehealth.NewSpotTerminationCoordGuardCheck},
+		// Wave 13 standalone checks — appended at end of healthRows.
+		{Name: cilium.CheckNameCiliumEgressGatewayGuard, New: cilium.NewCiliumEgressGatewayGuardCheck},
+		{Name: nethealth.CheckNameVIPBGPSpeakerGuard, New: nethealth.NewVIPBGPSpeakerGuardCheck},
+		{Name: resources.CheckNameSchedulerPreemptionStormGuard, New: resources.NewSchedulerPreemptionStormGuardCheck},
+		{Name: watchdogs.CheckNameOTelCollectorPipelineGuard, New: watchdogs.NewOTelCollectorPipelineGuardCheck},
+		{Name: nodehealth.CheckNameAIInferenceLWSGuard, New: nodehealth.NewAIInferenceLWSGuardCheck},
+		{Name: security.CheckNameVaultSecretsSyncGuard, New: security.NewVaultSecretsSyncGuardCheck},
+		{Name: nodehealth.CheckNameKubeVirtVMIMigrationGuard, New: nodehealth.NewKubeVirtVMIMigrationGuardCheck},
 	}
 }
 
@@ -418,8 +426,9 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	// spot-termination-coord-guard) (+3) report Infra on failed list -> 66 total.
 	// Round 3 Stage 1: additional presence-gated/B15-B17 check reporting
 	// Infra on failed list/query -> 67 total.
-	if got := errCount() - before; got != 67 {
-		t.Fatalf("run errors delta = %v, want 67", got)
+	// Wave 13: 4 checks reach AllPods/PromQuery on empty fakes -> 71 total.
+	if got := errCount() - before; got != 71 {
+		t.Fatalf("run errors delta = %v, want 71", got)
 	}
 }
 

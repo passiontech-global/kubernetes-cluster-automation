@@ -217,6 +217,14 @@ func TestCheckRegSweepOrder(t *testing.T) {
 		"istio-ambient-envoy-guard",
 		"volsync-dr-rpo-guard",
 		"spot-termination-coord-guard",
+		// Wave 13 standalone checks — appended at end of healthRows.
+		"cilium-egress-gateway-guard",
+		"vip-bgp-speaker-guard",
+		"scheduler-preemption-storm-guard",
+		"otel-collector-pipeline-guard",
+		"ai-inference-lws-guard",
+		"vault-secrets-sync-guard",
+		"kubevirt-vmi-migration-guard",
 	}
 	var got []string
 	for _, m := range Modules {
