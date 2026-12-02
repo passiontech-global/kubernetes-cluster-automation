@@ -8,6 +8,7 @@
 package olm
 
 import (
+	"context"
 	jsonv1 "encoding/json"
 	json "encoding/json/v2"
 	"testing"
@@ -626,4 +627,20 @@ func TestAutoPatchOperatorCSVsRefundsBudgetOnForbiddenAndDryRun(t *testing.T) {
 	if proceed, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "verify-budget", time.Minute, base); !proceed {
 		t.Fatal("403 Forbidden on CSV autopatch leaked fleet budget grant")
 	}
+}
+
+func TestAutoApproveAndAutoPatchSkipIncErrorOnCanceledCtx(t *testing.T) {
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dyn := probetest.OpDyn()
+	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	chk := probetest.MustCheck[*olmHealthCheck](t, p)
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	sctx := probetest.SweepCtx(cctx, chk.Deps)
+
+	before := probetest.CounterSnapshot(t, chk.Name)
+	chk.autoPatchOperatorCSVs(sctx, logr.Discard(), base)
+	chk.autoApproveStuckInstallPlans(sctx, logr.Discard(), base)
+	probetest.AssertCounterDelta(t, chk.Name, before, 0)
 }

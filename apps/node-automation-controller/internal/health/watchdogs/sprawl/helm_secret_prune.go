@@ -12,7 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -84,7 +83,7 @@ func (p *apiObjectSprawlReportGCCheck) pruneHelmSecrets(ctx context.Context,
 					"secret", s.Name, "status", s.Labels["status"], "version", version)
 			},
 			DeleteFailed: func(s *corev1.Secret, err error) {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "superseded helm secret delete failed",
 					"secret", s.Namespace+"/"+s.Name)
 			},

@@ -17,7 +17,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -45,7 +44,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			&p.localPVHealed, pvcKey,
 			localPVEphemeralHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -94,14 +93,14 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			// the check doesn't error-loop every sweep, keep the
 			// pod, and surface once.
 			heal.RefundGrant(now)
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(pvcErr, "ephemeral localpv pvc delete forbidden — RBAC scope blocks the heal; stamping cooldown",
 				"pvc", pvcKey)
 			p.localPVHealed.Stamp(pvcKey, now)
 			continue
 		case derr != nil:
 			heal.RefundGrant(now)
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(derr, "ephemeral localpv pvc delete failed", "pvc", pvcKey)
 			continue
 		default:
@@ -122,7 +121,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			if !mutated {
 				heal.RefundGrant(now)
 			}
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "stranded pod live confirm failed — keeping pod (fail closed)",
 				"pod", h.pod.Namespace+"/"+h.pod.Name)
 			continue
@@ -145,7 +144,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 				if !mutated {
 					heal.RefundGrant(now)
 				}
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "stranded pod delete failed",
 					"pod", h.pod.Namespace+"/"+h.pod.Name)
 				continue
@@ -196,7 +195,7 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	var obj metav1.Object
 	dep, err := p.Deployment(ctx, openebsProvisionerNS, openebsProvisionerName)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: read localpv provisioner deployment failed — heal deferred",
 			"error", err)
 		return
@@ -261,7 +260,7 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 			return err
 		},
 		pvcProvHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist localpv provisioner heal stamp failed",
 			"deployment", openebsProvisionerNS+"/"+openebsProvisionerName)
 	}

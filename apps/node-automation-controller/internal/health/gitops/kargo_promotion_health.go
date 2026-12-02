@@ -26,7 +26,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -233,7 +232,7 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		&p.warehouseRefreshHealed, wh, kube.AnnoLastKargoRefresh, key,
 		kargoWarehouseRefreshCool, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -245,7 +244,7 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		kube.AnnoLastKargoRefresh: token,
 	})
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "marshal kargo warehouse refresh patch failed",
 			"warehouse", key)
 		return
@@ -263,7 +262,7 @@ func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Conte
 		return err
 	})
 	if perr != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(perr, "kargo warehouse refresh patch failed",
 			"warehouse", key)
 		return

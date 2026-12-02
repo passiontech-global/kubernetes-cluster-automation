@@ -384,7 +384,7 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 		healKey := probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, podKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, vipBGPHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -410,7 +410,7 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 					"pod", podKey, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "vip/bgp speaker eviction failed", "pod", podKey)
 		case refused:
 			heal.RefundTarget(CheckNameVIPBGPSpeakerGuard, targetKey, now)

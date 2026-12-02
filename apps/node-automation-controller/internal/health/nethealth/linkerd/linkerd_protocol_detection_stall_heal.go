@@ -69,7 +69,7 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 	proceed, unverifiable := p.HealAllowed(ctx, log,
 		&p.Heals, ck, linkerdOpaqueHealCool, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -103,7 +103,7 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 		// never refund after a failed K8s API call) — the failure
 		// is absorbed here, so account it as a tolerated sub-error.
 		if attempted {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		} else {
 			heal.RefundGrant(now)
 		}
@@ -165,7 +165,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 		}
 		evicted, refused, err := heal.EvictPod(ctx, p.CS, &p.Heals, ck, pod, now)
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "linkerd opaque-ports pod eviction failed",
 				"pod", pod.Namespace+"/"+pod.Name)
 			return
@@ -187,7 +187,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 
 	didDelete, err := heal.DeletePod(ctx, p.CS, &p.Heals, ck, pod, now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "linkerd opaque-ports pod delete failed",
 			"pod", pod.Namespace+"/"+pod.Name)
 		return

@@ -36,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -88,7 +87,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pod census failed — skipped (fail closed)", "error", err)
 		return
 	}
@@ -119,7 +118,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: node census failed — skipped (fail closed)", "error", err)
 		return
 	}
@@ -130,7 +129,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pvcs, err := p.AllPVCs(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pvc census failed — skipped (fail closed)", "error", err)
 		return
 	}
@@ -141,7 +140,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 
 	pvs, err := p.AllPersistentVolumes(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: cnpg standby reseed: pv census failed — skipped (fail closed)", "error", err)
 		return
 	}
@@ -185,7 +184,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGStandbyReseed(
 			return false
 		}
 		if berr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: cnpg standby reseed: backup list failed — skipped (fail closed)", "error", berr)
 			backupsAvail = false
 			return false

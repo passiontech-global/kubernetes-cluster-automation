@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -78,7 +77,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	healKey := probefw.SelfHealKey(CheckNameSchedulerWatchdog, "preemption-job/"+job.Namespace+"/"+job.Name)
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, healKey, schedulerPreemptionHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -101,7 +100,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	if err != nil {
 		heal.RefundGrant(now)
 		heal.RefundTarget(CheckNameSchedulerWatchdog, targetKey, now)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 
@@ -123,7 +122,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	})
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		}
 		log.Error(perr, "suspend preempting Job failed", "job", job.Namespace+"/"+job.Name)
 		return
@@ -166,7 +165,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, healKey, schedulerPreemptionHealCooldown, now)
 	if unverifiable {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -203,7 +202,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		heal.RefundGrant(now)
 		heal.RefundTarget(CheckNameSchedulerWatchdog, targetKey, now)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 
@@ -226,7 +225,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	if perr != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		}
 		log.Error(perr, "trim preempting Deployment failed", "deployment", dep.Namespace+"/"+dep.Name)
 		return
@@ -310,7 +309,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		proceed, unverifiable := p.HealAllowed(ctx, log, nil,
 			probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), 0, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -348,7 +347,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 			}
 			log.Error(perr, "restore preempting Job failed", "job", job.Namespace+"/"+job.Name)
 			continue
@@ -433,7 +432,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), 0, now)
 		if unverifiable {
 			kube.ReleaseWorkloadKey(ctx, key)
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -480,7 +479,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if perr != nil {
 			kube.ReleaseWorkloadKey(ctx, key)
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 			}
 			log.Error(perr, "restore preempting Deployment failed", "deployment", dep.Namespace+"/"+dep.Name)
 			continue

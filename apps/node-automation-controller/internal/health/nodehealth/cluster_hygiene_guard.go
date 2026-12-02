@@ -31,7 +31,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -299,7 +298,7 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 		case apierrors.IsConflict(rawErr):
 			// Recreated with different UID — skip cleanly.
 		case err != nil:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "orphan terminal debug pod GC failed", "pod", f.target)
 		case executed:
 			kube.MarkPodDeleted(ctx, pod.UID)

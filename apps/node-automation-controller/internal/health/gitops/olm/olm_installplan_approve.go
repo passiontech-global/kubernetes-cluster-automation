@@ -3,13 +3,13 @@ package olm
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -38,8 +38,10 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 	switch {
 	case kube.IsCRDAbsent(err):
 		return
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		return
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: olm installplan scan — list failed", "error", err)
 		return
 	}
@@ -73,7 +75,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			&p.plansApproved, plan, olmInstallPlanApproveAnno, key,
 			olmInstallPlanApproveCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -85,7 +87,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 				olmInstallPlanApproveAnno: now.UTC().Format(time.RFC3339)}},
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			heal.RefundGrant(now)
 			continue
 		}
@@ -102,7 +104,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "olm installplan auto-approve failed",
 				"installplan", plan.GetNamespace()+"/"+plan.GetName())
 			continue

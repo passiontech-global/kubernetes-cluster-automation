@@ -13,7 +13,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -242,7 +241,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.rwoHeals, ck, rwoDeadlockHealCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -255,7 +254,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 			log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
 			return
 		}
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "RWO deadlock old pod delete failed", "pod", oldPod.Namespace+"/"+oldPod.Name)
 		return
 	}

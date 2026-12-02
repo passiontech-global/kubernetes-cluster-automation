@@ -37,7 +37,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -405,7 +404,7 @@ func (p *apiserverEventChurnGuardCheck) gcStaleEvents(ctx context.Context,
 				"event", c.ev.Namespace+"/"+c.ev.Name)
 			return
 		case err != nil:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "event storm GC delete failed",
 				"event", c.ev.Namespace+"/"+c.ev.Name)
 			continue
@@ -450,7 +449,7 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: apiserver event churn event create failed (RBAC?)",
 			"error", err)
 		return

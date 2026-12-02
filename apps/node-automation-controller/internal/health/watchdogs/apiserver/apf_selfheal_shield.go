@@ -42,7 +42,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -438,7 +437,7 @@ func (g *apfSweepGate) acquire(ctx context.Context, log logr.Logger, target stri
 		probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), 0, g.now)
 	switch {
 	case unverifiable:
-		metrics.IncError(g.check.Name)
+		g.check.IncError(ctx)
 		g.deniedReason = "maintenance unverifiable"
 	case !proceed:
 		g.deniedReason = "maintenance active"

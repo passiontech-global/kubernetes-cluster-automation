@@ -27,7 +27,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -199,7 +198,7 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 		healKey := probefw.SelfHealKey(CheckNameSchedulingGateWedgeGuard, podKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedulingGateHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			break
 		}
 		if !proceed {
@@ -222,7 +221,7 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 		payload, err := json.Marshal(patchDoc, json.FormatNilMapAsNull(true))
 		if err != nil {
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "marshal schedulingGates clear patch", "pod", podKey)
 			continue
 		}
@@ -240,7 +239,7 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsForbidden(err) {
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "clear schedulingGates failed", "pod", podKey)
 			continue
 		}

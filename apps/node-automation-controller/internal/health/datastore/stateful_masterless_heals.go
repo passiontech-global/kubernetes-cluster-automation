@@ -21,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -79,7 +78,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	// PERMANENTLY (nothing recreates it).
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list dragonfly-operator pods failed — heal deferred",
 			"error", err)
 		return
@@ -119,7 +118,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 		&p.drHealed, sig.sts, dragonflyHealAnno, key,
 		dragonflyHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -128,7 +127,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	didDelete, err := heal.DeletePod(ctx, p.CS, &p.drHealed, key, target,
 		now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "dragonfly operator delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -161,7 +160,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 			return err
 		},
 		dragonflyHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist dragonfly heal stamp failed",
 			"statefulset", sig.sts.Namespace+"/"+sig.sts.Name)
 	}
@@ -260,14 +259,14 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 
 	sel, err := metav1.LabelSelectorAsSelector(sig.sts.Spec.Selector)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: statefulset selector unparseable — deadlock heal deferred",
 			"statefulset", stsKey, "error", err)
 		return
 	}
 	allPods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list statefulset pods failed — deadlock heal deferred",
 			"statefulset", stsKey, "error", err)
 		return
@@ -334,7 +333,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 		&p.drPodHealed, sig.sts, dragonflyPodHealAnno,
 		stsKey, dragonflyPodHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -345,7 +344,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 	// TOCTOU: a same-named replacement pod is not ours to reap.
 	didDelete, err := heal.DeletePod(ctx, p.CS, &p.drPodHealed, stsKey, target, now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "dragonfly dual-replica pod delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -380,7 +379,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 			return err
 		},
 		dragonflyPodHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist dragonfly pod heal stamp failed",
 			"statefulset", stsKey)
 	}

@@ -37,7 +37,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -303,7 +302,7 @@ func (p *hpaScalingGuardCheck) maybeBounceMetricsServer(ctx context.Context,
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	var unready []*corev1.Pod
@@ -370,7 +369,7 @@ func (p *hpaScalingGuardCheck) emitHPAEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: hpa guard event create failed (RBAC?)",
 			"error", err)
 		return

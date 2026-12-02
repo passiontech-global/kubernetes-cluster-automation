@@ -492,7 +492,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 		healKey := probefw.SelfHealKey(CheckNameDistributedCSILockGuard, "csi-rbdplugin/"+cand.targetNode)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, distCSIHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -501,7 +501,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 
 		deleted, derr := heal.DeletePod(ctx, c.CS, &c.Heals, healKey, pluginPod, now)
 		if derr != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(derr, "csi-rbdplugin pod delete failed",
 				"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
 			continue

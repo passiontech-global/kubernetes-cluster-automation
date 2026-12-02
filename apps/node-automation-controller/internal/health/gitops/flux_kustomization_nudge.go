@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/flux"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -84,7 +83,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 		&p.reconcileHealed, kust,
 		kube.AnnoFluxRequestedAt, ck, fluxKustHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -114,7 +113,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 		},
 		kube.AnnoFluxRequestedAt, &p.reconcileHealed, ck, now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "kustomization requestedAt patch failed",
 			"kustomization", key)
 		return
@@ -159,7 +158,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 		&p.sourceNudgeHealed, src,
 		kube.AnnoFluxRequestedAt, ck, fluxKustHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -192,7 +191,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 		},
 		[]string{kube.AnnoFluxRequestedAt, kube.AnnoLastSourceNudge},
 		&p.sourceNudgeHealed, ck, now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "flux source requestedAt patch failed",
 			"source", kind+"/"+ns+"/"+name)
 		return

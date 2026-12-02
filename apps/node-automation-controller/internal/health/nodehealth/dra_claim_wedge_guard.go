@@ -33,7 +33,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -393,7 +392,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "status/"+claimKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, draClaimHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -443,7 +442,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "marshal ResourceClaim status patch failed", "claim", claimKey)
 		return false
 	}
@@ -466,7 +465,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 			log.V(1).Info("DEFER: ResourceClaim /status patch skipped",
 				"claim", claimKey, "error", err)
 		default:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "ResourceClaim /status patch failed", "claim", claimKey)
 		}
 		return false

@@ -445,7 +445,7 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 		selfHealKey := probefw.SelfHealKey(CheckNameSATokenCertLifecycleGuard, targetKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, selfHealKey, saTokenCertBounceCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -468,7 +468,7 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "sa-token-401 pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
 		case refused:
 			heal.RefundTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now)

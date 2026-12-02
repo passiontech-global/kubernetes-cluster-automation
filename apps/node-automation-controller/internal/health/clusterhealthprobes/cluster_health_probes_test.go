@@ -508,6 +508,53 @@ func TestRunAbortEmitsNothing(t *testing.T) {
 	}
 }
 
+// Regression test for the CI scheduling race where check #0 (DNS) yields
+// slightly while concurrent workers enter olm-subscription-health's
+// unmemoized installplans scan right as the sweep context cancels:
+// direct IncError paths inside checks must suppress context.Canceled so
+// an aborted sweep never leaks a +1 run-errors increment.
+func TestRunAbortMidSweepConcurrentInstallPlanScanEmitsNothing(t *testing.T) {
+	cctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dyn := probetest.OpDyn()
+	var once sync.Once
+	subsListed := make(chan struct{})
+	dyn.PrependReactor("list", "subscriptions", func(ktesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() {
+			cancel()
+			close(subsListed)
+		})
+		return false, nil, nil
+	})
+
+	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	p.LookupHost = func(context.Context, string) ([]string, error) {
+		select {
+		case <-subsListed:
+		case <-time.After(5 * time.Second):
+			cancel()
+		}
+		return []string{"10.0.0.1"}, nil
+	}
+
+	errCount := func() float64 {
+		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
+			map[string]string{"queue": p.Name})
+		if m == nil {
+			return 0
+		}
+		return m.GetCounter().GetValue()
+	}
+	beforeErrs := errCount()
+	if err := p.run(cctx); err != nil {
+		t.Fatalf("aborted sweep must return nil, got %v", err)
+	}
+	if afterErrs := errCount(); afterErrs != beforeErrs {
+		t.Fatalf("aborted mid-sweep run incremented run-errors: %v -> %v", beforeErrs, afterErrs)
+	}
+}
+
 // HEALTH_* env knobs: garbage strings, zero and negative values must
 // not silently produce dangerous config — HEALTH_CHECK_TIMEOUT=0
 // would instant-fail every probe, HEALTH_MAX_POD_RESTARTS=-1 would

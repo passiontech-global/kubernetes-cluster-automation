@@ -143,7 +143,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 	// pod deleted earlier in the sweep is already tombstoned out.
 	allPods, err := d.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		log.Info("WARN: list pods failed — operator heal deferred",
 			"check", checkName, "namespace", ns, "error", err)
 		return 0
@@ -173,7 +173,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 	proceed, unverifiable := d.HealAllowed(ctx, log, heals, key,
 		cooldown, now)
 	if unverifiable {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return 0
 	}
 	if !proceed {
@@ -189,7 +189,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 		didDelete, err := heal.DeletePod(ctx, d.CS, heals, key, pod, now)
 		if err != nil {
 			attempted = true
-			metrics.IncError(d.Name)
+			d.IncError(ctx)
 			log.Error(err, "operator pod delete failed",
 				"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
 			continue
@@ -324,7 +324,7 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 				}
 				return nil
 			}, opts.StampAnno, opts.Heals, opts.HealKey, now); serr != nil {
-			metrics.IncError(d.Name)
+			d.IncError(ctx)
 			log.Error(serr, "workload cooldown stamp failed",
 				"kind", opts.Kind, "workload", opts.Namespace+"/"+opts.Name)
 		}

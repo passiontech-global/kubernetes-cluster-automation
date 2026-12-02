@@ -26,6 +26,7 @@ import (
 	"context"
 	jsonv1 "encoding/json"
 	json "encoding/json/v2"
+	"errors"
 	"strings"
 	"time"
 
@@ -36,7 +37,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -101,8 +101,10 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 	switch {
 	case kube.IsCRDAbsent(err):
 		return // OLM not installed (or its CRDs absent — same quiet skip)
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		return
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: olm csv auto-patch — list failed", "error", err)
 		return
 	}
@@ -135,7 +137,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			&p.csvPatched, csv, olmCSVPatchHealAnno, key,
 			olmCSVPatchCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -191,7 +193,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 					olmCSVPatchHealAnno: now.UTC().Format(time.RFC3339)}},
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			// Marshal failed BEFORE the patch was attempted — no
 			// mutation executed, hand the grant back.
 			heal.RefundGrant(now)
@@ -220,7 +222,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 					"conflict", apierrors.IsConflict(perr))
 				continue
 			}
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "olm csv auto-patch failed",
 				"csv", csv.GetNamespace()+"/"+csv.GetName())
 			continue

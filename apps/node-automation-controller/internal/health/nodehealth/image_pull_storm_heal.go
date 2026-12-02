@@ -17,7 +17,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -170,7 +169,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		ck := probefw.SelfHealKey(CheckNameImagePullStorm, kube.PodControllerKey(pod))
 		proceed, unverifiable := p.HealAllowed(ctx, log, &p.recoveryHeals, ck, imagePullRecoveryCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -185,7 +184,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "image-pull recovery pod delete failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
@@ -250,7 +249,7 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 		deps, depsErr = p.AllDeployments(ctx)
 		if depsErr != nil {
 			if !apierrors.IsForbidden(depsErr) {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(depsErr, "list deployments for 429 image-pull guard failed")
 			}
 		} else {
@@ -266,7 +265,7 @@ func (p *imagePullStormCheck) handleRegistryRateLimits(
 		rssErr = err
 		if err != nil {
 			if !apierrors.IsForbidden(err) {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "list replicasets for 429 image-pull guard failed")
 			}
 		} else {
@@ -395,7 +394,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 	}
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.recoveryHeals, ck, 0, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -413,7 +412,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 	})
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -431,7 +430,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 	})
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		}
 		log.Error(perr, "deployment 429 pause/unpause patch failed",
 			"deployment", dep.Namespace+"/"+dep.Name, "pause", pause)

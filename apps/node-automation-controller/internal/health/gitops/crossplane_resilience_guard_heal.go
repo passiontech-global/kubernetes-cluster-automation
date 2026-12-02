@@ -18,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -40,7 +39,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	groupKey := "pause/" + grp.provider + "/" + grp.kind
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.pauseCooldown, groupKey, crossplanePauseCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -56,7 +55,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	})
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 
@@ -91,7 +90,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 				continue
 			}
 			grantConsumed = true
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "crossplane Managed CR auto-pause failed", "kind", grp.kind, "namespace", ns, "name", name)
 			continue
 		}

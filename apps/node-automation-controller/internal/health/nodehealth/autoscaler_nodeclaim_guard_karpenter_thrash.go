@@ -14,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -71,7 +70,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-deploy/"+dep.Namespace+"/"+dep.Name)
 			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
 			if unverifiable {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				return
 			}
 			if !proceed {
@@ -91,7 +90,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			if err != nil {
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				continue
 			}
 			patchedPods := 0
@@ -110,7 +109,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 				})
 				if perr != nil {
 					if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-						metrics.IncError(c.Name)
+						c.IncError(ctx)
 						anyNon403Err = true
 					}
 					log.Error(perr, "Karpenter anti-thrash Pod patch failed", "pod", p.Namespace+"/"+p.Name)
@@ -142,7 +141,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-nodepool/"+np.GetName())
 			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
 			if unverifiable {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				return
 			}
 			if !proceed {
@@ -162,7 +161,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			if err != nil {
 				heal.RefundGrant(now)
 				heal.RefundTarget(CheckNameAutoscalerNodeClaimGuard, targetKey, now)
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				continue
 			}
 			executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -183,7 +182,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 			})
 			if perr != nil {
 				if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-					metrics.IncError(c.Name)
+					c.IncError(ctx)
 				}
 				log.Error(perr, "Karpenter anti-thrash NodePool patch failed", "nodepool", np.GetName())
 				continue
@@ -232,7 +231,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
 			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-pod/"+p.Namespace+"/"+p.Name), 0, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -269,7 +268,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "clear Karpenter anti-thrash Pod patch failed", "pod", p.Namespace+"/"+p.Name)
 			continue
@@ -306,7 +305,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
 			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-deploy/"+dep.Namespace+"/"+dep.Name), 0, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -342,7 +341,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "clear Karpenter anti-thrash Deployment patch failed", "deployment", dep.Namespace+"/"+dep.Name)
 			continue
@@ -379,7 +378,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
 			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-nodepool/"+np.GetName()), 0, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -417,7 +416,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "clear Karpenter anti-thrash NodePool patch failed", "nodepool", np.GetName())
 			continue

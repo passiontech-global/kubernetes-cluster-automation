@@ -17,6 +17,7 @@ package probefw
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"time"
@@ -183,6 +184,17 @@ func NewDeps(name string, cs kubernetes.Interface, dyn dynamic.Interface,
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
 	})
 	return deps
+}
+
+// IncError increments the module's run-error counters unless ctx was
+// cancelled (SIGTERM / sweep abort): an aborted sweep must bail silently
+// without emitting FAIL or run-error signals, whereas per-check
+// DeadlineExceeded and active contexts still increment normally.
+func (d *Deps) IncError(ctx context.Context) {
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	metrics.IncError(d.Name)
 }
 
 // Config holds the framework-wide sweep configuration: remote-call

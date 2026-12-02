@@ -14,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -108,7 +107,7 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		&p.reloadHeals, w.obj, kube.AnnoLastSubPathReload, ck,
 		subPathReloadCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
@@ -132,7 +131,7 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		StampAnno:     kube.AnnoLastSubPathReload,
 	})
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "subpath drift restart-template patch failed",
 			"workload", key)
 		return false, attempted
@@ -170,7 +169,7 @@ func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: subpath drift event create failed (RBAC?)",
 			"error", err)
 		return

@@ -23,7 +23,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -71,7 +70,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 
 	pods, err := p.leaderPods(ctx, op, lease)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: leader pod resolution failed — heal deferred",
 			"operator", op.name, "error", err)
 		return
@@ -130,7 +129,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 		&p.opHealed, leaseObj, operatorHealAnno,
 		podKey, operatorHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -152,7 +151,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 				continue
 			}
 			apiErr = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "stuck operator leader delete failed",
 				"pod", pod.Namespace+"/"+pod.Name, "operator", op.name)
 			continue
@@ -197,7 +196,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 			return err
 		},
 		operatorHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist heal stamp failed", "operator", op.name)
 	}
 	// The stamp patch mutated the Lease — drop the sweep's lease

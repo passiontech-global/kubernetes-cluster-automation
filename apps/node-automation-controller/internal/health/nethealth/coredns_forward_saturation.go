@@ -39,7 +39,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -194,7 +193,7 @@ func (p *coreDNSForwardSaturationCheck) emitSaturationEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: coredns saturation event create failed (RBAC?)",
 			"error", err)
 		return
@@ -215,7 +214,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	dep, err := p.Deployment(ctx, "kube-system", "coredns")
 	switch {
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: coredns boost deployment get failed", "error", err)
 		return
 	case dep == nil:
@@ -236,7 +235,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		ck, coreDNSFwdSatBoostWindow, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -279,7 +278,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	})
 	if err != nil {
 		heal.RefundGrant(now) // no patch attempted — hand the token back
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCoreDNSForwardSaturation)
@@ -295,7 +294,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		return err
 	})
 	if perr != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(perr, "coredns boost patch failed")
 		return
 	}

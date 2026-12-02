@@ -420,7 +420,7 @@ func (c *extDNSGuardCheck) maybeBouncePod(
 		ctx, log, &c.Heals, healKey, extDNSHealCooldown, f.pod, now)
 	if !proceed {
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		return
 	}
@@ -430,7 +430,7 @@ func (c *extDNSGuardCheck) maybeBouncePod(
 		return
 	}
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "external-dns pod eviction failed",
 			"pod", f.ns+"/"+f.pod.Name, "reason", f.reason)
 		return

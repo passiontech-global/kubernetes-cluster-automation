@@ -34,7 +34,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -183,7 +182,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 			healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "ring-forget/"+seenKey)
 			proceed, unverifiable := p.HealAllowed(ctx, log, &p.ringHeals, healKey, obsRingForgetCooldown, now)
 			if unverifiable {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				continue
 			}
 			if !proceed {
@@ -198,7 +197,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 				continue
 			}
 			if perr := p.forgetRingPeer(ctx, ep.url, peer.ID); perr != nil {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(perr, "forget stale observability ring peer failed",
 					"component", ep.component, "peer", peer.ID)
 				continue
@@ -448,14 +447,14 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 		proceed, unverifiable, evicted, refused, evictErr := p.EvictPodV(
 			ctx, log, &p.vmQueueHeals, healKey, obsVMAgentEvictCooldown, pod, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			continue
 		}
 		if !proceed || refused {
 			continue
 		}
 		if evictErr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(evictErr, "vmagent persistentqueue pod eviction failed", "pod", key)
 			continue
 		}

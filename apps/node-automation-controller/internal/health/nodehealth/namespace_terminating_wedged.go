@@ -26,7 +26,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -219,7 +218,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	proceed, unverifiable := p.HealAllowed(ctx, log,
 		&p.Heals, ck, nsFinalizerSweepCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -254,7 +253,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 			return
 		}
 		if firstLoad {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		}
 		log.Info("WARN: partial discovery failure — sweeping the resolved groups",
 			"namespace", nsName, "error", err)
@@ -311,7 +310,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 					meta.IsNoMatchError(lerr) {
 					continue
 				}
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Info("WARN: namespace finalizer sweep — resource list failed",
 					"namespace", nsName, "gvr", gvr.String(), "error", lerr)
 				continue
@@ -437,7 +436,7 @@ func (p *namespaceTerminatingWedgedCheck) maybeStripFinalizers(ctx context.Conte
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 			return false, false
 		case perr != nil:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "finalizer strip failed",
 				"gvr", gvr.String(), "object", obj.GetNamespace()+"/"+obj.GetName())
 		}

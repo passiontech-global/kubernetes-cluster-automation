@@ -19,7 +19,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -315,7 +314,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 								})
 							if err != nil {
 								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
-								metrics.IncError(p.Name)
+								p.IncError(ctx)
 								log.Error(err, axis.label+" taint failed", "node", n.Name)
 							} else if !executed {
 								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
@@ -342,7 +341,7 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 							return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
 						})
 					if err != nil {
-						metrics.IncError(p.Name)
+						p.IncError(ctx)
 						log.Error(err, axis.label+" untaint failed", "node", n.Name)
 					} else if executed {
 						p.InvalidateNodes(ctx) // node taints changed

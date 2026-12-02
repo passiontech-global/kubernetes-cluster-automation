@@ -82,7 +82,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 	// leaving delivered slice deletes unstamped.
 	pods, err := p.PodsIn(ctx, kube.LinkerdNS)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list linkerd pods failed — heal deferred",
 			"error", err)
 		return
@@ -140,7 +140,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		&p.linkerdDesyncHealed, svc, linkerdDestHealAnno, svcKey,
 		linkerdDestHealEscalation[fails], now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -173,7 +173,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 			// us to it; nothing to heal.
 		case err != nil:
 			apiErr = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "stale endpointslice delete failed",
 				"endpointslice", sl.ns+"/"+sl.name, "service", svcKey)
 		}
@@ -193,7 +193,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		didDelete, err := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
 		if err != nil {
 			apiErr = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "linkerd-destination delete failed",
 				"pod", target.Namespace+"/"+target.Name)
 		} else if !didDelete {
@@ -234,7 +234,7 @@ func (p *linkerdEndpointSyncCheck) stampLinkerdDestinationHeal(
 	// same patch closure — reuse it for the heal stamp.
 	if err := heal.StampPersisted(ctx, svc, p.linkerdSvcPatch(svc),
 		linkerdDestHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist linkerd endpoint heal stamp failed",
 			"service", svcKey)
 	}

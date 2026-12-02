@@ -33,7 +33,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -308,7 +307,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 	healKey := probefw.SelfHealKey(CheckNameKMSSecretMigrator, "batch")
 	proceed, unverifiable := c.HealAllowed(ctx, log, nil, healKey, 0, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -325,7 +324,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			kube.AnnoKMSKeyGeneration: item.targetKey,
 		})
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -342,7 +341,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 		if perr != nil {
 			if !apierrors.IsNotFound(perr) && !apierrors.IsForbidden(perr) {
 				attempted++
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				log.Error(perr, "kms secret re-encrypt patch failed",
 					"secret", sec.Namespace+"/"+sec.Name)
 			}

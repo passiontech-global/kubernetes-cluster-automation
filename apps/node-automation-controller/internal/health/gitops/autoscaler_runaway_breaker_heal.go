@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -95,7 +94,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayDeployments(
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, autoscalerHealCooldown, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -114,7 +113,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayDeployments(
 		)
 		if err != nil {
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -135,7 +134,7 @@ func (c *autoscalerRunawayBreakerCheck) maybePauseRunawayDeployments(
 					"deployment", f.dep.Namespace+"/"+f.dep.Name, "error", perr)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "Deployment runaway pause patch failed",
 				"deployment", f.dep.Namespace+"/"+f.dep.Name)
 			continue
@@ -188,7 +187,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 		proceed, unverifiable := c.HealAllowed(ctx, log, nil, ck, 0, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -207,7 +206,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 		)
 		if err != nil {
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -228,7 +227,7 @@ func (c *autoscalerRunawayBreakerCheck) maybeAutoUnpauseDeployments(
 					"deployment", dep.Namespace+"/"+dep.Name, "error", perr)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "Deployment runaway unpause patch failed",
 				"deployment", dep.Namespace+"/"+dep.Name)
 			continue

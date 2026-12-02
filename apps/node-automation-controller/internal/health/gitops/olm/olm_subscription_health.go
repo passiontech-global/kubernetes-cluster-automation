@@ -18,7 +18,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -220,7 +219,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	var obj metav1.Object
 	dep, err := p.Deployment(ctx, olmOperatorNS, olmOperatorPodPrefix)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: read olm-operator deployment failed — heal deferred",
 			"error", err)
 		return
@@ -235,7 +234,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	// and the mutex verdict slot stay unspent.
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — olm-operator heal deferred",
 			"error", err)
 		return
@@ -265,7 +264,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
 		&p.olmHealed, obj, olmHealAnno, key, olmHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -274,7 +273,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	didDelete, err := heal.DeletePod(ctx, p.CS, &p.olmHealed, key, target,
 		now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "olm-operator pod delete failed",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -320,7 +319,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 			return err
 		},
 		olmHealAnno, nil, "", now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "persist olm-operator heal stamp failed",
 			"deployment", olmOperatorNS+"/"+olmOperatorPodPrefix)
 	}

@@ -159,7 +159,7 @@ func (p *gatewayRouteHealthCheck) maybeBounceGatewayController(ctx context.Conte
 		ctx, log, &p.Heals, ck, gwControllerHealCooldown, target, now)
 	if !proceed {
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 		}
 		return
 	}
@@ -169,7 +169,7 @@ func (p *gatewayRouteHealthCheck) maybeBounceGatewayController(ctx context.Conte
 		return
 	}
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "hung gateway controller pod eviction failed",
 			"gateway", cand.gwKey, "pod", target.Namespace+"/"+target.Name)
 		return
@@ -186,12 +186,12 @@ func (p *gatewayRouteHealthCheck) findGatewayControllerPod(ctx context.Context,
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return nil
 	}
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return nil
 	}
 	nodesByName := make(map[string]*corev1.Node, len(nodes))

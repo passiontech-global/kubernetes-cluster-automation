@@ -181,7 +181,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Info("WARN: list nodes failed — ghost ephemeral bloat eviction skipped", "error", err)
 		return
 	}
@@ -217,7 +217,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, ghostEphemeralEvictCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -228,7 +228,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 			evicted, refused, notFound, evErr := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
 			switch {
 			case evErr != nil:
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				log.Error(evErr, "ghost ephemeral bloat pod eviction failed",
 					"pod", podKey, "node", pod.Spec.NodeName)
 				if apierrors.IsForbidden(evErr) {

@@ -217,7 +217,7 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 		ck := probefw.SelfHealKey(CheckNamePodResizeWedgeGuard, kube.PodControllerKey(pod))
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, podResizeEvictCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			break
 		}
 		if !proceed {
@@ -244,7 +244,7 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 				continue
 			}
 			attempted++
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "pod-resize eviction failed", "pod", podKey)
 		case refused:
 			heal.RefundTarget(CheckNamePodResizeWedgeGuard, targetKey, now)

@@ -7,6 +7,7 @@
 package probefw
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
@@ -801,5 +803,51 @@ func TestSharedMedianAndClassifiers(t *testing.T) {
 		!IsDBQuorumWorkload(map[string]string{"app.kubernetes.io/part-of": "dragonfly"}) ||
 		IsDBQuorumWorkload(map[string]string{"app": "web"}) {
 		t.Fatal("IsDBQuorumWorkload returned unexpected result")
+	}
+}
+
+func TestDepsIncErrorSkipsCanceledAllowsDeadlineExceeded(t *testing.T) {
+	const queue = "test-probefw-inc-error-ctx"
+	d := &Deps{Name: queue}
+	errCount := func() float64 {
+		fams, err := ctrlmetrics.Registry.Gather()
+		if err != nil {
+			t.Fatalf("gather: %v", err)
+		}
+		for _, f := range fams {
+			if f.GetName() != "shell_operator_hook_run_errors_total" {
+				continue
+			}
+			for _, m := range f.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if l.GetName() == "queue" && l.GetValue() == queue {
+						return m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return 0
+	}
+
+	before := errCount()
+	d.IncError(t.Context())
+	if got := errCount() - before; got != 1 {
+		t.Fatalf("active ctx IncError delta = %v, want 1", got)
+	}
+
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	beforeCancel := errCount()
+	d.IncError(cctx)
+	if got := errCount() - beforeCancel; got != 0 {
+		t.Fatalf("canceled ctx IncError delta = %v, want 0", got)
+	}
+
+	dctx, dcancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer dcancel()
+	beforeDeadline := errCount()
+	d.IncError(dctx)
+	if got := errCount() - beforeDeadline; got != 1 {
+		t.Fatalf("DeadlineExceeded ctx IncError delta = %v, want 1", got)
 	}
 }

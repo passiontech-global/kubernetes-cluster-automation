@@ -35,7 +35,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -340,7 +339,7 @@ func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 	healKey := probefw.SelfHealKey(CheckNameFluxImageAutomationGuard, "suspend/"+ns+"/"+name)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, fluxImgSuspendCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -367,7 +366,7 @@ func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 	})
 	if err != nil {
 		if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) && !apierrors.IsForbidden(err) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		log.Error(err, "suspend looping ImageUpdateAutomation failed", "automation", ns+"/"+name)
 		return
@@ -397,7 +396,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 	// a fleet budget grant, so BudgetGranted stays false on heal.PatchObject.
 	proceed, unverifiable := c.HealAllowedUpgradeOnlyPersisted(ctx, log, &c.Heals, obj, kube.AnnoLastFluxImageRepoNudge, healKey, fluxImgNudgeCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -410,7 +409,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 		kube.AnnoLastFluxImageRepoNudge: now.UTC().Format(time.RFC3339),
 	})
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -428,7 +427,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 	})
 	if perr != nil {
 		if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) && !apierrors.IsForbidden(perr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		log.Error(perr, "nudge ImageRepository failed", "imagerepository", ns+"/"+name)
 		return false

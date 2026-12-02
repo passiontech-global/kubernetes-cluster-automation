@@ -46,7 +46,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -367,7 +366,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		healKey, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -384,7 +383,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 				"cronjob", key, "job", jobName)
 			return
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "cronjob forbid zombie: job re-check failed",
 			"cronjob", key, "job", jobName)
 		return
@@ -396,7 +395,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			return
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "cronjob forbid zombie: get for status clear failed",
 			"cronjob", key)
 		return
@@ -442,7 +441,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 				"cronjob", key, "job", jobName, "error", err)
 			return
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "cronjob forbid zombie: status.active clear failed",
 			"cronjob", key, "job", jobName)
 		return
@@ -479,7 +478,7 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 		healKey, cjForbidHealCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -504,7 +503,7 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 			"cronjob", key, "job", job.Namespace+"/"+job.Name)
 		return
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "cronjob forbid zombie job delete failed",
 			"cronjob", key, "job", job.Namespace+"/"+job.Name)
 		return

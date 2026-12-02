@@ -208,7 +208,7 @@ func (p *meshControlPlaneCheck) healComponentPod(ctx context.Context, log logr.L
 	component, ns, prefix string, cooldown time.Duration, now time.Time) {
 	pods, err := p.PodsIn(ctx, ns)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — heal deferred", "ns", ns, "error", err)
 		return
 	}
@@ -262,7 +262,7 @@ func (p *meshControlPlaneCheck) ciliumOperatorLeaderPod(ctx context.Context,
 	}
 	lease, err := p.Lease(ctx, ciliumOperatorNS, ciliumOperatorLease)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: get cilium-operator leader lease failed — first Running pod fallback",
 			"lease", ciliumOperatorNS+"/"+ciliumOperatorLease, "error", err)
 		return fallback
@@ -318,7 +318,7 @@ func (p *meshControlPlaneCheck) healNamedPod(ctx context.Context, log logr.Logge
 	proceed, unverifiable := p.HealAllowed(ctx, log,
 		&p.Heals, component, cooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -326,7 +326,7 @@ func (p *meshControlPlaneCheck) healNamedPod(ctx context.Context, log logr.Logge
 	}
 	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, component, pod, now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "control-plane pod delete failed", "pod", key)
 		return
 	}

@@ -43,7 +43,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -402,7 +401,7 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 	})
 	if perr != nil {
 		if !schedPreemptAbsorbPatchErr(perr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "failed to auto-resume batch workload after preemption pause TTL", "kind", kind, "target", ns+"/"+name)
 		}
 		return false
@@ -422,7 +421,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	healKey := probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, kind+"/"+ns+"/"+name)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedPreemptHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -456,7 +455,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	})
 	if perr != nil {
 		if !schedPreemptAbsorbPatchErr(perr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "failed to suspend preemption-storm batch workload", "kind", kind, "target", ns+"/"+name)
 		}
 		return false

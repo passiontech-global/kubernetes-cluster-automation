@@ -327,7 +327,7 @@ func (c *ciliumEgressGWGuardCheck) healWedgedAgents(
 		healKey := probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, podKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, ciliumEgressGWHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -353,7 +353,7 @@ func (c *ciliumEgressGWGuardCheck) healWedgedAgents(
 					"policy", cand.policy, "node", cand.node, "pod", podKey, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "cilium-agent eviction failed for egress gateway node",
 				"policy", cand.policy, "node", cand.node, "pod", podKey)
 		case refused:

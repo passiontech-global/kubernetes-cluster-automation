@@ -208,7 +208,7 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
 	proceed, unverifiable := d.HealAllowed(ctx, log,
 		&d.Heals, key, cooldown, now)
 	if unverifiable {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -216,7 +216,7 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
 	}
 	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, pod, now)
 	if err != nil {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		log.Error(err, "heal pod delete failed",
 			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
 		return false
@@ -263,7 +263,7 @@ func (d *Deps) DeletePodHealOnNode(ctx context.Context, log logr.Logger,
 	proceed, unverifiable := d.HealAllowedOnNode(ctx, log,
 		&d.Heals, key, pod.Spec.NodeName, cooldown, now)
 	if unverifiable {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -271,7 +271,7 @@ func (d *Deps) DeletePodHealOnNode(ctx context.Context, log logr.Logger,
 	}
 	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, pod, now)
 	if err != nil {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		log.Error(err, "heal pod delete failed",
 			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
 		return false

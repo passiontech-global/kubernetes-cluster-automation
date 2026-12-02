@@ -316,7 +316,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, podTerminatingHealCooldown, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -348,7 +348,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 				"pod", f.pod.Namespace+"/"+f.pod.Name, "error", rawErr)
 			continue
 		case err != nil:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "stuck Terminating pod force-delete failed",
 				"pod", f.pod.Namespace+"/"+f.pod.Name)
 			continue

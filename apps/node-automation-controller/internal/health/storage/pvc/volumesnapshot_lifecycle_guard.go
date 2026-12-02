@@ -321,7 +321,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 ) {
 	pods, err := c.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "volumesnapshot controller pod list failed")
 		return
 	}
@@ -369,7 +369,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 	ck := probefw.SelfHealKey(CheckNameVolumeSnapshotLifecycleGuard, kube.PodControllerKey(pod))
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, volumeSnapshotControllerCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -394,7 +394,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 			log.V(1).Info("DEFER: snapshot-controller eviction absorbed", "pod", podKey, "error", err)
 			return
 		}
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "snapshot-controller eviction failed", "pod", podKey)
 	case refused:
 		heal.RefundGrant(now)

@@ -317,7 +317,7 @@ func (p *kyvernoUpdateRequestGuardCheck) gcStaleUpdateRequests(ctx context.Conte
 			}
 			return
 		case err != nil:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "kyverno updaterequest GC delete failed",
 				"updaterequest", c.ns+"/"+c.name)
 			continue
@@ -340,7 +340,7 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — kyverno-background-controller bounce deferred",
 			"error", err)
 		return
@@ -365,7 +365,7 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		healKey, kyvernoURBounceCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -375,7 +375,7 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		func() (bool, error) {
 			deleted, delErr := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, target, now)
 			if delErr != nil {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(delErr, "kyverno-background-controller pod delete failed",
 					"pod", target.Namespace+"/"+target.Name)
 				return true, delErr
@@ -418,7 +418,7 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: kyverno updaterequest event create failed (RBAC?)",
 			"namespace", ns, "error", err)
 		return

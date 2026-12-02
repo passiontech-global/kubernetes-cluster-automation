@@ -13,7 +13,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -27,7 +26,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	proceed, unverifiable := p.HealAllowedPersisted(ctx, log, &p.Heals,
 		cand.cr, kube.AnnoLastCNPGReseed, key, cnpgStandbyReseedCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -54,7 +53,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	if err != nil {
 		heal.RefundGrant(now)
 		if !apierrors.IsNotFound(err) {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "cnpg standby reseed: live cluster get failed (fail closed)",
 				"cluster", ns+"/"+clusterName)
 		}
@@ -78,7 +77,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 	if err != nil {
 		heal.RefundGrant(now)
 		if !apierrors.IsNotFound(err) {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "cnpg standby reseed: live pod get failed (fail closed)",
 				"pod", ns+"/"+cand.pod.Name)
 		}
@@ -121,7 +120,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			if !mutated {
 				heal.RefundGrant(now)
 			}
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(derr, "cnpg standby pvc delete failed", "pvc", ns+"/"+pvc.Name)
 			return
 		default:
@@ -137,7 +136,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 		if !mutated {
 			heal.RefundGrant(now)
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(perr, "cnpg standby pod delete failed", "pod", ns+"/"+livePod.Name)
 		return
 	}
@@ -159,7 +158,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 			})
 			return perr
 		}, kube.AnnoLastCNPGReseed, &p.Heals, key, now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "cnpg standby reseed: stamp cluster cooldown failed",
 			"cluster", ns+"/"+clusterName)
 	}

@@ -41,7 +41,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -268,7 +267,7 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: write storm event create failed (RBAC?)",
 			"error", err)
 		return
@@ -326,7 +325,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		ck, writeStormReliefCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -364,7 +363,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			return perr
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "write storm flux suspend failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
 			continue
@@ -410,7 +409,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 		probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), 0, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false
 	case !proceed:
 		return false
@@ -434,7 +433,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 			return perr
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "write storm flux restore failed",
 				"kind", t.gvr.Resource, "object", t.ns+"/"+t.name)
 			ok = false
@@ -487,7 +486,7 @@ func (p *apiserverWriteStormCheck) stormFluxTargetsChecked(ctx context.Context,
 			continue // this Flux kind not installed — nothing to do
 		}
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: write storm flux census failed",
 				"kind", gvr.Resource, "error", err)
 			allOK = false

@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -69,7 +68,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 				continue
 			}
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "rollout wedge terminal pod delete failed",
 				"pod", ns+"/"+pod.Name)
 			continue
@@ -112,7 +111,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			proceed2, unverifiable2 := p.HealAllowed(ctx, log, &p.nudgeHeals,
 				ck2, rolloutWedgeRSZeroCooldown, now)
 			if unverifiable2 {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				return false, nil
 			}
 			if proceed2 {
@@ -137,7 +136,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 							nonExec++
 							continue
 						}
-						metrics.IncError(p.Name)
+						p.IncError(ctx)
 						log.Error(perr, "rollout wedge stale RS zero failed",
 							"replicaset", ns+"/"+rs.name)
 						continue
@@ -185,7 +184,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		&p.nudgeHeals, d, kube.AnnoLastDeploymentUnstick, ck,
 		rolloutWedgeNudgeCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false, nil
 	}
 	if !proceed {
@@ -219,7 +218,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	})
 	if err != nil {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "rollout wedge template nudge failed",
 			"deployment", ns+"/"+name)
 		return false, nil
@@ -242,7 +241,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			})
 			return err
 		}, kube.AnnoLastDeploymentUnstick, &p.nudgeHeals, ck, now); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "rollout wedge nudge stamp failed",
 			"deployment", ns+"/"+name)
 	}
@@ -279,7 +278,7 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: rollout wedge event create failed (RBAC?)",
 			"error", err)
 		return
@@ -475,7 +474,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.antiAffinityHeals,
 		ck, rolloutWedgeRSZeroCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -487,7 +486,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	})
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false
 	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
@@ -511,7 +510,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 			return false
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "anti-affinity old ReplicaSet scale-down failed",
 			"replicaset", d.Namespace+"/"+oldTarget.name, "deployment", d.Namespace+"/"+d.Name)
 		return false

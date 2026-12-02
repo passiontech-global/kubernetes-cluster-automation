@@ -61,7 +61,7 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 		healKey := probefw.SelfHealKey(CheckNameAIInferenceLWSGuard, cand.lwsKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, aiInfHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -84,7 +84,7 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 					"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "ai inference LWS leader evict failed",
 				"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name)
 			continue

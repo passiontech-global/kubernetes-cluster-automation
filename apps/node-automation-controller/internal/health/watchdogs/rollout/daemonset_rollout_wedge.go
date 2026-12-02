@@ -52,7 +52,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -442,7 +441,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		healKey, dsWedgeHealCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
@@ -475,7 +474,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 			heal.RefundTarget(CheckNameDaemonSetRolloutWedge, targetKey, now)
 			heal.RefundGrant(now)
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "daemonset wedge pod delete failed",
 			"daemonset", dsKey, "pod", pod.Namespace+"/"+pod.Name)
 		return

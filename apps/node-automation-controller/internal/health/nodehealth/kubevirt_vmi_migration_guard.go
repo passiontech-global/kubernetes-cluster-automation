@@ -489,7 +489,7 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, kubevirtHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -515,7 +515,7 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 	})
 	if derr != nil {
 		if !apierrors.IsForbidden(derr) && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		log.Error(derr, "cancel stuck VirtualMachineInstanceMigration failed", "migration", mig.GetNamespace()+"/"+mig.GetName())
 		return
@@ -541,7 +541,7 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, kubevirtHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -562,7 +562,7 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 			log.Info("SKIP: virt-handler evict forbidden (403)", "pod", pod.Namespace+"/"+pod.Name, "error", err)
 			return
 		}
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "virt-handler pod evict failed", "pod", pod.Namespace+"/"+pod.Name)
 		return
 	}

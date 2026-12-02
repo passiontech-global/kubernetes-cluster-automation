@@ -21,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -346,7 +345,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 			proceed, unverifiable := p.HealAllowed(ctx, log,
 				&p.Heals, key, cnpgUnfenceCooldown, now)
 			if unverifiable {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				continue
 			}
 			if !proceed {
@@ -361,7 +360,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 						"cluster", ns+"/"+name, "instance", inst, "error", err)
 					break
 				}
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "cnpg unfence patch failed",
 					"cluster", ns+"/"+name, "instance", inst)
 				continue

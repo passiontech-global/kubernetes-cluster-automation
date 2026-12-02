@@ -16,7 +16,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -51,7 +50,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 		healKey := CheckNameGPUFleetStragglerGuard + "/taint/" + nodeName
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, gpuStragglerTaintCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -75,7 +74,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			return kube.TaintNode(pctx, c.CS, n.Name, gpuStragglerTaintKey, gpuStragglerTaintValue, corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "gpu straggler taint failed", "node", nodeName)
 			continue
 		}
@@ -109,7 +108,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 		}
 		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, CheckNameGPUFleetStragglerGuard+"/untaint/"+n.Name, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -125,7 +124,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			return kube.UntaintNode(pctx, c.CS, n.Name, gpuStragglerTaintKey)
 		})
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "gpu straggler untaint failed", "node", n.Name)
 			continue
 		}

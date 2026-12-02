@@ -123,7 +123,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 ) {
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — csi-resizer bounce skipped", "error", err)
 		return
 	}
@@ -146,7 +146,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, ck, pvcModifyResizerBounceCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -156,7 +156,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 	allowed, reason, _ := heal.WithTargetBreaker(CheckNamePVCResizeStallGuard, targetKey, now, func() (bool, error) {
 		deleted, derr := heal.DeletePod(ctx, p.CS, &p.Heals, ck, target, now)
 		if derr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
 			if apierrors.IsForbidden(derr) {
 				heal.RefundGrant(now)

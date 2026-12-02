@@ -146,7 +146,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 	// so the headroom check reflects the live post-cordon unschedulable state.
 	freshNodes, err := p.AllNodes(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list nodes for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
@@ -188,31 +188,31 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
 	replicaSets, err := p.AllReplicaSets(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list replicasets for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
 	deployments, err := p.AllDeployments(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list deployments for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
 	statefulSets, err := p.AllStatefulSets(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list statefulsets for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
 	pdbs, err := p.AllPDBs(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pdbs for overload shedding failed — shedding deferred", "error", err)
 		return
 	}
@@ -262,7 +262,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 			proceed, unverifiable := p.HealAllowedClusterWideOnly(ctx, log,
 				&p.overloadShedCooldown, node.Name, nodeOverloadedShedCooldown, now)
 			if unverifiable {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				return
 			}
 			if !proceed {
@@ -272,7 +272,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 				&p.overloadShedCooldown, node.Name, pod, now)
 			switch {
 			case err != nil:
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "overload pod eviction failed",
 					"node", node.Name, "pod", pod.Namespace+"/"+pod.Name)
 				goto nextNode

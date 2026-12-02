@@ -32,7 +32,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -413,7 +412,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 		healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, nc.GetName())
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimGCCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -431,7 +430,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 		})
 		if derr != nil {
 			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(derr, "orphan NodeClaim UID delete failed", "nodeclaim", nc.GetName())
 			continue

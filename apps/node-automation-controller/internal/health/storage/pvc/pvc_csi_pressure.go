@@ -12,7 +12,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -109,7 +108,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.csiHeals, ck, csiTaintCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	case !proceed:
 		return false
@@ -145,7 +144,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err):
 		return false
 	case err != nil:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "taint CSINode volume-pressure node failed", "node", nodeName)
 		return false
 	case !executed:

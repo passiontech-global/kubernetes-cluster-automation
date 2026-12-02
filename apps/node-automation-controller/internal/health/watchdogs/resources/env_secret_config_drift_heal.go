@@ -18,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -266,7 +265,7 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 		&p.reloadHeals, w.obj, annoLastEnvSecretConfigReload, ck,
 		envDriftReloadCooldown, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
@@ -296,7 +295,7 @@ func (p *envSecretConfigDriftCheck) reloadEnvWorkload(ctx context.Context,
 				"workload", key, "error", err)
 			return false, false
 		}
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "env/secret config drift restart-template patch failed",
 			"workload", key)
 		return false, attempted
@@ -334,7 +333,7 @@ func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: env/secret config drift event create failed (RBAC?)",
 			"error", err)
 		return

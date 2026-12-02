@@ -20,7 +20,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -51,7 +50,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 				payload[1:]...)
 		}
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "hang precordon uncordon patch marshal failed", "node", name)
 			continue
 		}
@@ -70,7 +69,7 @@ func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "hang precordon uncordon patch failed", "node", name)
 			continue
 		}
@@ -112,7 +111,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			nodeHangPreCordonAnno: nil,
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "hang precordon stale-stamp patch marshal failed", "node", name)
 			continue
 		}
@@ -131,7 +130,7 @@ func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "hang precordon stale-stamp patch failed", "node", name)
 			continue
 		}
@@ -227,7 +226,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 				payload[1:]...)
 		}
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "hang precordon patch marshal failed", "node", name)
 			continue
 		}
@@ -242,7 +241,7 @@ func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "hang precordon patch failed", "node", name)
 			continue
 		}

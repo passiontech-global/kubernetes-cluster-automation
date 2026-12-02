@@ -20,7 +20,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -243,7 +242,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 	if err != nil {
 		// Tolerated sub-failure: the sweep still reports the IPAM
 		// finding; only the cleanup is deferred to the next pass.
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — terminal reap deferred",
 			"node", node, "error", err)
 		return
@@ -277,7 +276,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			// so later sweep readers hide it. No cooldown stamp.
 			kube.MarkPodDeleted(ctx, pod.UID)
 		case err != nil:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "terminal pod reap failed",
 				"pod", pod.Namespace+"/"+pod.Name)
 		case executed:

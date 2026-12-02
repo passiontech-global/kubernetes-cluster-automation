@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -62,7 +61,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	existingFSs, listErr := c.listQuarantineFlowSchemas(ctx)
 	if listErr != nil {
 		if !apierrors.IsForbidden(listErr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Info("WARN: list FlowSchemas failed", "error", listErr)
 		}
 		for k, lv := range c.activeEmitted.Last() {
@@ -149,7 +148,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 			})
 			gate.recordWriteResult(executed, err)
 			if err != nil {
-				c.logQuarantineWriteErr(log, "update flowschema", fsName, err)
+				c.logQuarantineWriteErr(ctx, log, "update flowschema", fsName, err)
 				continue
 			}
 			if executed {
@@ -174,7 +173,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 		})
 		gate.recordWriteResult(executed, err)
 		if err != nil {
-			c.logQuarantineWriteErr(log, "create flowschema", fsName, err)
+			c.logQuarantineWriteErr(ctx, log, "create flowschema", fsName, err)
 			continue
 		}
 		if executed {
@@ -261,7 +260,7 @@ func (c *apfQuarantineBreakerCheck) deleteQuarantineFlowSchema(
 	})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			c.logQuarantineWriteErr(log, "delete flowschema", fs.Name, err)
+			c.logQuarantineWriteErr(ctx, log, "delete flowschema", fs.Name, err)
 			return false
 		}
 		return true
@@ -297,7 +296,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 		})
 		gate.recordWriteResult(executed, cerr)
 		if cerr != nil {
-			c.logQuarantineWriteErr(log, "create prioritylevelconfiguration", apfQuarantinePLCName, cerr)
+			c.logQuarantineWriteErr(ctx, log, "create prioritylevelconfiguration", apfQuarantinePLCName, cerr)
 			return false
 		}
 		if executed {
@@ -308,7 +307,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 		log.Info("WARN: apf quarantine PLC read forbidden (RBAC)", "error", err)
 		return false
 	case err != nil:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Info("WARN: get PriorityLevelConfiguration failed", "name", apfQuarantinePLCName, "error", err)
 		return false
 	}
@@ -334,7 +333,7 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 	})
 	gate.recordWriteResult(executed, uerr)
 	if uerr != nil {
-		c.logQuarantineWriteErr(log, "update prioritylevelconfiguration", apfQuarantinePLCName, uerr)
+		c.logQuarantineWriteErr(ctx, log, "update prioritylevelconfiguration", apfQuarantinePLCName, uerr)
 		return false
 	}
 	if executed {
@@ -343,12 +342,12 @@ func (c *apfQuarantineBreakerCheck) ensureQuarantinePLC(
 	return executed
 }
 
-func (c *apfQuarantineBreakerCheck) logQuarantineWriteErr(log logr.Logger, op, name string, err error) {
+func (c *apfQuarantineBreakerCheck) logQuarantineWriteErr(ctx context.Context, log logr.Logger, op, name string, err error) {
 	if apierrors.IsForbidden(err) {
 		log.Info("WARN: apf quarantine "+op+" forbidden (RBAC)", "name", name, "error", err)
 		return
 	}
-	metrics.IncError(c.Name)
+	c.IncError(ctx)
 	log.Error(err, "apf quarantine "+op+" failed", "name", name)
 }
 
@@ -452,7 +451,7 @@ func (g *apfQuarantineGate) acquire(ctx context.Context, log logr.Logger, target
 	proceed, unverifiable := g.check.HealAllowed(ctx, log, nil,
 		probefw.SelfHealKey(CheckNameAPFQuarantineBreaker, target), 0, g.now)
 	if unverifiable {
-		metrics.IncError(g.check.Name)
+		g.check.IncError(ctx)
 		return false
 	}
 	g.granted = proceed

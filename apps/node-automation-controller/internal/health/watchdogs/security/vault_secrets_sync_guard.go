@@ -44,7 +44,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -504,7 +503,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		}
 		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, healKey, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -541,7 +540,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "vault secrets sync nudge patch failed", "target", targetKey)
 			continue

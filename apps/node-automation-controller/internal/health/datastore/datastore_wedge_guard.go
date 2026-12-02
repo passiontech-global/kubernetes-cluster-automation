@@ -36,7 +36,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -380,7 +379,7 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 	healKey := probefw.SelfHealKey(CheckNameDatastoreWedgeGuard, "es-unblock/"+epKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, dsWedgeESUnblockCool, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -403,19 +402,19 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, strings.NewReader(`{"index.blocks.read_only_allow_delete":null}`))
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClientOrDefault().Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "elasticsearch unblock PUT failed", "service", epKey)
 		return
 	}
 	defer httpx.DrainAndClose(resp.Body, dsWedgeDrainBytes)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(fmt.Errorf("HTTP %d", resp.StatusCode), "elasticsearch unblock PUT rejected", "service", epKey)
 		return
 	}

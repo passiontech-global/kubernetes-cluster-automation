@@ -32,7 +32,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -306,7 +305,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		ck, gitopsMassPruneSuspendCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	case !proceed:
 		return false
@@ -322,7 +321,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	})
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameGitOpsMassPruneGuard)
@@ -350,7 +349,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 				"object", ns+"/"+name, "error", perr)
 			return true
 		default:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(perr, "Flux Kustomization mass-prune suspend failed", "object", ns+"/"+name)
 		}
 		return false

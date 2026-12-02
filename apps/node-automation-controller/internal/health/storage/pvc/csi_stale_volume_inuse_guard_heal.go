@@ -60,7 +60,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, csiStaleVolumeHealCooldown, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -82,7 +82,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 					"pod", csiPod.Namespace+"/"+csiPod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "CSI node-plugin pod delete failed",
 				"pod", csiPod.Namespace+"/"+csiPod.Name, "node", f.node.Name, "driver", f.driver)
 			continue

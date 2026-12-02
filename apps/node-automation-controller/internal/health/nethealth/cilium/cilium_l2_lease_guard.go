@@ -34,7 +34,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -312,7 +311,7 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, key,
 		ciliumL2LeaseHealCool, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -343,7 +342,7 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 		// UID precondition fired — a fresh Lease replaced the stale one.
 		return true
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: stale cilium L2 announce lease delete failed",
 			"lease", lease.Name, "error", err)
 		return false

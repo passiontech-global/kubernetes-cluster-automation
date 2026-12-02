@@ -383,7 +383,7 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				// apiserver/client failures count against the
 				// queue's run-error counters.
 				if o.infra != nil {
-					metrics.IncError(p.Name)
+					p.IncError(ctx)
 					if o.stack != "" {
 						log.Error(o.infra,
 							"health check probe panicked — marked FAIL",

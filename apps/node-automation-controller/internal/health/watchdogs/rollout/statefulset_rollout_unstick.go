@@ -53,7 +53,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -342,14 +341,14 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 		// Tolerated sub-failure: the sweep continues and the run
 		// does not fail — IncError keeps the queue-health metric
 		// honest about the unverifiable gate.
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	case !proceed:
 		return
 	}
 	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "statefulset unstick pod delete failed",
 			"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
 		return

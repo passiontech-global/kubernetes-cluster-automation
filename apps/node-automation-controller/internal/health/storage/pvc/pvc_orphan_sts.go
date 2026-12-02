@@ -15,7 +15,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -260,7 +259,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.orphanSTSHeals, ck, orphanSTSPVCCooldown, now)
 	switch {
 	case unverifiable:
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	case !proceed:
 		return false
@@ -270,7 +269,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	livePVC, err := c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		heal.RefundGrant(now)
 		return false
@@ -285,7 +284,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	if !ok {
 		listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.Pods(c.CS, pvc.Namespace))
 		if lerr != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			heal.RefundGrant(now)
 			return false
 		}
@@ -310,7 +309,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		switch {
 		case apierrors.IsNotFound(gerr):
 		case gerr != nil:
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			heal.RefundGrant(now)
 			return false
 		case liveSTS.DeletionTimestamp == nil:
@@ -328,7 +327,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		if !ok {
 			listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.StatefulSets(c.CS, pvc.Namespace))
 			if lerr != nil {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				heal.RefundGrant(now)
 				return false
 			}
@@ -364,7 +363,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 			dctx, pvc.Name, kube.UIDDeleteOptions(livePVC.UID, metav1.DeletePropagationBackground))
 	})
 	if derr != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(derr, "GC orphan StatefulSet PVC failed", "pvc", pvcKey)
 		return false
 	}

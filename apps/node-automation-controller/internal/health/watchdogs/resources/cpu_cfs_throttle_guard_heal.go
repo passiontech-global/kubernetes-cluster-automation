@@ -11,7 +11,6 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -100,7 +99,6 @@ func (c *cpuCFSGuardCheck) applyResizeRelief(
 				"pod", podKey, "container", cand.container)
 		}
 	}
-	_ = metrics.IncError
 }
 
 func cpuCFSOrigLimitKey(pod *corev1.Pod, container string) string {

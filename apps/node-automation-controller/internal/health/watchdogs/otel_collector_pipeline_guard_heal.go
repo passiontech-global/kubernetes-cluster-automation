@@ -120,7 +120,7 @@ func (c *otelColGuardCheck) healDegradedPods(
 		healKey := probefw.SelfHealKey(CheckNameOTelCollectorPipelineGuard, targetKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, otelColHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -143,7 +143,7 @@ func (c *otelColGuardCheck) healDegradedPods(
 					"pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "otel collector pod evict failed", "pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}

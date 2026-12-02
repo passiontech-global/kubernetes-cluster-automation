@@ -39,7 +39,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -420,7 +419,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 	healKey := probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "shed/"+b.zone)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, zoneGrayShedCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -440,7 +439,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 				corev1.TaintEffectPreferNoSchedule)
 		})
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "zone gray-failure taint failed", "zone", b.zone, "node", w.Name)
 			continue
 		}
@@ -486,7 +485,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 		})
 		if err != nil {
 			allUntainted = false
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "zone gray-failure untaint failed", "zone", b.zone, "node", w.Name)
 			continue
 		}

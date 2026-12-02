@@ -15,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -95,7 +94,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 	healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "pause/"+targetKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, ssaWarHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -116,7 +115,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 	if err != nil {
 		heal.RefundGrant(now)
 		heal.RefundTarget(CheckNameSSAFieldManagerWarGuard, targetKey, now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 
@@ -133,7 +132,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 	})
 	if perr != nil {
 		if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		log.Error(perr, "ssa war Flux pause patch failed", "workload", targetKey)
 		return
@@ -169,7 +168,7 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "clear/"+targetKey)
 		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, healKey, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -188,7 +187,7 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		}
 		payload, err := kube.MergePatchAnnos(annos)
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 
@@ -202,7 +201,7 @@ func (c *ssaWarCheck) clearExpiredPauses(
 		})
 		if perr != nil {
 			if !apierrors.IsForbidden(perr) && !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "ssa war Flux pause clear failed", "workload", targetKey)
 			continue

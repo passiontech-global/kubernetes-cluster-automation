@@ -15,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -125,7 +124,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 	proceed, unverifiable := d.HealAllowed(ctx, log,
 		&d.Heals, ck, opts.cooldown, now)
 	if unverifiable {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return false
 	}
 	if !proceed {
@@ -177,7 +176,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 				"target", kind+" "+opts.ns+"/"+opts.targetName)
 			return false
 		}
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		log.Error(patchErr, opts.sourceLabel+" cold-start rescue scale patch failed",
 			"target", kind+" "+opts.ns+"/"+opts.targetName, "replicas", opts.rescue)
 		return !apierrors.IsForbidden(patchErr)

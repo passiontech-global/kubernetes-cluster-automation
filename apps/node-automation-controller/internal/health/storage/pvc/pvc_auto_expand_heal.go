@@ -101,7 +101,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, pvcAutoExpandCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -128,7 +128,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 				}
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "pvc-auto-expand patch failed", "pvc", key, "target", targetQty.String())
 			continue
 		}

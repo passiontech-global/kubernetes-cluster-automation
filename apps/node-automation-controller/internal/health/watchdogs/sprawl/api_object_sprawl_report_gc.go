@@ -18,7 +18,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -540,7 +539,7 @@ func (p *apiObjectSprawlReportGCCheck) deleteOrphanReport(ctx context.Context,
 			"kind", rk.kind, "object", obj.GetNamespace()+"/"+obj.GetName())
 		return false
 	default:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "orphan report delete failed",
 			"kind", rk.kind, "object", obj.GetNamespace()+"/"+obj.GetName())
 		return false

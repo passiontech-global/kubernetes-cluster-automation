@@ -63,7 +63,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 	// is not ours to evict.
 	allowed, err := p.pdbAllows(ctx, pod)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: outlier evict — PDB gate unverifiable (fail closed)",
 			"pod", podKey, "error", err)
 		return
@@ -82,7 +82,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 	proceed, unverifiable := p.HealAllowed(ctx, log,
 		&p.Heals, ck, linkerdOutlierHealCool, now)
 	if unverifiable {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -99,7 +99,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 	evicted, refused, err := heal.EvictPod(ctx, p.CS, &p.Heals, ck, pod, now)
 	switch {
 	case err != nil:
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Error(err, "linkerd outlier pod eviction failed", "pod", podKey)
 		return
 	case refused:

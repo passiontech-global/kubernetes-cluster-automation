@@ -32,7 +32,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -179,7 +178,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 			healKey, cjAllowHealCooldown, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -210,7 +209,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 				continue
 			case err != nil:
 				attempted = true
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "cronjob allow runaway job delete failed",
 					"cronjob", cjKey, "job", job.Namespace+"/"+job.Name)
 				continue
@@ -313,7 +312,7 @@ func (p *cjAllowRunawayGuardCheck) emitAllowRunawayEvent(ctx context.Context,
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: cronjob allow runaway event create failed (RBAC?)",
 			"cronjob", key, "error", err)
 		return

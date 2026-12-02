@@ -22,7 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/reap"
@@ -201,7 +200,7 @@ func (p *apiObjectSprawlReportGCCheck) auditOrphanScrapeCRDs(
 					log.Info("WARN: orphan scrape CRD delete forbidden (RBAC pending)",
 						"kind", t.kind, "object", t.ns+"/"+t.name)
 				default:
-					metrics.IncError(p.Name)
+					p.IncError(ctx)
 					log.Error(err, "orphan scrape CRD delete failed",
 						"kind", t.kind, "object", t.ns+"/"+t.name)
 				}

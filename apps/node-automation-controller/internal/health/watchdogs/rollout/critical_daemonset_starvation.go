@@ -46,7 +46,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -272,7 +271,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: critical DS starvation node census failed", "error", err)
 		return
 	}
@@ -324,7 +323,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			ck, criticalDSHealCooldown, now)
 		switch {
 		case unverifiable:
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		case !proceed:
 			continue
@@ -344,7 +343,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 				return perr
 			})
 			if err != nil {
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "critical DS starvation compat-label patch failed",
 					"node", np.name, "daemonset", key)
 				continue
@@ -412,7 +411,7 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 		ReportingInstance: p.Name,
 		Now:               now,
 	}); err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: critical DS starvation event create failed (RBAC?)",
 			"error", err)
 		return

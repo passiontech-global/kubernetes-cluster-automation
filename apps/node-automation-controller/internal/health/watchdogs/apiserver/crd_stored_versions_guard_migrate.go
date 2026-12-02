@@ -19,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -46,7 +45,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.migrateCooldown,
 			cand.name, crdStoredVerMigrateCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			break
 		}
 		if !proceed {
@@ -77,7 +76,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 					"crd", cand.name, "gvr", crGVR.String(), "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "CRD storage migration CR list failed",
 				"crd", cand.name, "gvr", crGVR.String())
 			continue
@@ -102,7 +101,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 		if err != nil {
 			heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 
@@ -164,7 +163,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 					break
 				}
 				hadPatchErr = true
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 				log.Error(perr, "CRD storage migration CR patch failed",
 					"crd", cand.name, "cr", crKey)
 				break
@@ -197,7 +196,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			},
 		})
 		if err != nil {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		statusExecuted, serr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -224,7 +223,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				}
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(serr, "CRD /status storedVersions patch failed", "crd", cand.name)
 			c.migrateCooldown.Stamp(cand.name, now)
 			migratedCRDs++

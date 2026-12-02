@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -321,7 +320,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 		healKey := probefw.SelfHealKey(CheckNameArgoRolloutsGuard, "httproute/"+ns+"/"+name)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, argoRollHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -335,7 +334,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 		})
 		if err != nil {
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 
@@ -355,7 +354,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 		})
 		if perr != nil {
 			if !apierrors.IsNotFound(perr) && !apierrors.IsConflict(perr) && !apierrors.IsForbidden(perr) {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "reset orphaned canary HTTPRoute weights failed", "httproute", ns+"/"+name)
 			continue

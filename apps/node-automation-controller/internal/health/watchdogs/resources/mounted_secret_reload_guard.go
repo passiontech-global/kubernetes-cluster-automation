@@ -37,7 +37,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -394,7 +393,7 @@ func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 		&c.reloadHeals, w.obj, annoLastMountedSecretReload, ck,
 		mountedSecretReloadCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return false, false
 	}
 	if !proceed {
@@ -420,7 +419,7 @@ func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 		RecordAnnoPatch: true,
 	})
 	if err != nil {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		log.Error(err, "mounted secret reload patch failed", "workload", key)
 		return false, attempted
 	}

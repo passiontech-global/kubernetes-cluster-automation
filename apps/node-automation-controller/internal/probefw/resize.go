@@ -448,7 +448,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	ctx = heal.WithModuleIfUnset(ctx, opts.CheckName)
 	proceed, unverifiable := d.HealAllowed(ctx, log, opts.Heals, opts.HealKey, opts.Cooldown, opts.Now)
 	if unverifiable {
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return ResizeUnverifiable, curLimit, newLimit, origLimit, nil
 	}
 	if !proceed {
@@ -469,7 +469,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	if berr != nil {
 		heal.RefundTarget(opts.CheckName, targetKey, opts.Now)
 		heal.RefundGrant(opts.Now)
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return ResizeFailed, curLimit, newLimit, origLimit, berr
 	}
 
@@ -498,7 +498,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 			}
 			return ResizeUnsupportedOrGone, curLimit, newLimit, origLimit, patchErr
 		}
-		metrics.IncError(d.Name)
+		d.IncError(ctx)
 		return ResizeFailed, curLimit, newLimit, origLimit, patchErr
 	}
 	if !executed {

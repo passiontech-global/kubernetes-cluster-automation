@@ -15,7 +15,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -250,7 +249,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		// quorum guard runs before HealAllowed (heal-budget).
 		safe, err := p.rabbitQuorumSafe(ctx, pod)
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: quorum check failed — heal deferred",
 				"pod", key, "error", err)
 			continue
@@ -263,7 +262,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		proceed, unverifiable := p.HealAllowed(ctx, log,
 			&p.rbHealed, key, rabbitHealCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			continue
 		}
 		if !proceed {
@@ -271,7 +270,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 		}
 		didDelete, err := heal.DeletePod(ctx, p.CS, &p.rbHealed, key, pod, now)
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "suspended rabbitmq pod delete failed", "pod", key)
 			continue
 		}

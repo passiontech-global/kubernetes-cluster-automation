@@ -32,7 +32,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -314,7 +313,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			"status": map[string]any{"conditions": conds},
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "condition sweeper patch marshal failed", "node", n.Name)
 			continue
 		}
@@ -329,7 +328,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "condition sweeper patch failed", "node", n.Name)
 			continue
 		}
@@ -404,7 +403,7 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			case err != nil:
 				log.Info("WARN: kured DaemonSet lookup failed — skipping stale kured annotation sweep",
 					"error", err)
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				return nodesDirty
 			case ds == nil:
 				dsLockRaw = ""
@@ -420,7 +419,7 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			nodecond.KuredRebootInProgressAnno: nil,
 		})
 		if err != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(err, "kured-reboot-in-progress annotation patch marshal failed",
 				"node", n.Name)
 			continue
@@ -436,7 +435,7 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 			return err
 		})
 		if perr != nil {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Error(perr, "kured-reboot-in-progress annotation patch failed",
 				"node", n.Name)
 			continue

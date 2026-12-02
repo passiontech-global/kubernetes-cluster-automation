@@ -15,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -81,7 +80,7 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	healKey := probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, w.ns+"/"+w.kind+"/"+w.name)
 	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, livenessCascadeHealCooldown, now)
 	if unverifiable {
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 	if !proceed {
@@ -105,7 +104,7 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
 		heal.RefundGrant(now)
-		metrics.IncError(c.Name)
+		c.IncError(ctx)
 		return
 	}
 
@@ -127,7 +126,7 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	})
 	if perr != nil {
 		if attempted {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 		}
 		log.Error(perr, "liveness cascade break patch failed",
 			"workload", w.ns+"/"+w.kind+"/"+w.name)
@@ -182,7 +181,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 
 		proceed, unverifiable := c.HealAllowed(ctx, log, nil, probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), 0, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -207,7 +206,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		payload, err := json.Marshal(patchDoc)
 		if err != nil {
 			heal.RefundGrant(now)
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			continue
 		}
 		patched, attempted, perr := c.PatchWorkloadAndStamp(ctx, log, probefw.WorkloadPatchOpts{
@@ -226,7 +225,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		})
 		if perr != nil {
 			if attempted {
-				metrics.IncError(c.Name)
+				c.IncError(ctx)
 			}
 			log.Error(perr, "liveness cascade hold clear failed",
 				"workload", w.ns+"/"+w.kind+"/"+w.name)

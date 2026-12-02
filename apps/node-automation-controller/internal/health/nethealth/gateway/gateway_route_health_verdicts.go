@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
@@ -41,7 +40,7 @@ func (p *gatewayRouteHealthCheck) serviceBackendUnresolved(ctx context.Context,
 		svcs, err := p.AllServices(ctx)
 		if err != nil {
 			c.svcErr = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: gateway route backend service list failed — verdict inconclusive",
 				"error", err)
 		} else {
@@ -99,7 +98,7 @@ func (p *gatewayRouteHealthCheck) loadGrants(ctx context.Context,
 			continue
 		case err != nil:
 			c.grantsErr = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: gateway route health — referencegrant list failed, grant verdicts inconclusive",
 				"resource", gvr.Resource, "error", err)
 			return
@@ -176,7 +175,7 @@ func (p *gatewayRouteHealthCheck) loadEndpointCensus(ctx context.Context,
 	slices, err := p.AllEndpointSlices(ctx)
 	if err != nil {
 		c.esErr = true
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		return err
 	}
 	for key, eps := range kube.ReadyEndpointsByService(slices) {
@@ -216,7 +215,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	// tolerated sub-failure the per-namespace lists were).
 	deps, err := p.AllDeployments(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: gateway route health — deployment census failed, downscaler verdict off",
 			"namespace", ns, "error", err)
 	} else {
@@ -232,7 +231,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 	}
 	stss, err := p.AllStatefulSets(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: gateway route health — statefulset census failed, downscaler verdict off",
 			"namespace", ns, "error", err)
 	} else {
@@ -263,7 +262,7 @@ func (p *gatewayRouteHealthCheck) loadNamespaceWorkloads(ctx context.Context,
 		// CRD-aware test client produces.
 		if !kube.IsCRDAbsent(err) && !c.rolloutErrLogged {
 			c.rolloutErrLogged = true
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			log.Info("WARN: gateway route health — rollout census failed, downscaler verdict off",
 				"namespace", ns, "error", err)
 		}

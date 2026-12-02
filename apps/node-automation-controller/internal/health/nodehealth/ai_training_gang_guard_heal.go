@@ -88,7 +88,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 		healKey := probefw.SelfHealKey(CheckNameAITrainingGangGuard, cand.gangKey)
 		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, aiGangEvictCooldown, now)
 		if unverifiable {
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -111,7 +111,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 					"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
 				continue
 			}
-			metrics.IncError(c.Name)
+			c.IncError(ctx)
 			log.Error(err, "ai training gang rank pod evict failed",
 				"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name)
 			continue

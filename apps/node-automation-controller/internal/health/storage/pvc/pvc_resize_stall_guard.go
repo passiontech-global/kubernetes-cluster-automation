@@ -206,7 +206,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		metrics.IncError(p.Name)
+		p.IncError(ctx)
 		log.Info("WARN: list pods failed — pvc resize bounce skipped", "error", err)
 		return
 	}
@@ -273,7 +273,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 		ck := probefw.SelfHealKey(CheckNamePVCResizeStallGuard, pvcKey)
 		proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, ck, pvcResizeBounceCooldown, now)
 		if unverifiable {
-			metrics.IncError(p.Name)
+			p.IncError(ctx)
 			return
 		}
 		if !proceed {
@@ -284,7 +284,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 			evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, p.CS, &p.Heals, ck, target, now)
 			switch {
 			case err != nil:
-				metrics.IncError(p.Name)
+				p.IncError(ctx)
 				log.Error(err, "pvc-resize pod eviction failed", "pvc", pvcKey, "pod", podKey)
 				if apierrors.IsForbidden(err) {
 					heal.RefundGrant(now)
