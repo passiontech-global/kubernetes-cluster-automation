@@ -1120,6 +1120,26 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.PodCgroupPidsPressure,
 			defaultReason: "PodCgroupPidsNormal",
 		},
+		{
+			latch:         latchdefs.LatchKernelModulesMissing,
+			condType:      nodecond.KernelModulesMissing,
+			defaultReason: "KernelModulesPresent",
+		},
+		{
+			latch:         latchdefs.LatchNodeRebootRequired,
+			condType:      nodecond.NodeRebootRequired,
+			defaultReason: "NodeRebootNotRequired",
+		},
+		{
+			latch:         latchdefs.LatchSwapThrashing,
+			condType:      nodecond.SwapThrashing,
+			defaultReason: "SwapActivityNormal",
+		},
+		{
+			latch:         latchdefs.LatchWorkloadIdentityProxyDegraded,
+			condType:      nodecond.WorkloadIdentityProxyDegraded,
+			defaultReason: "WorkloadIdentityProxyHealthy",
+		},
 	}
 
 	for _, tc := range cases {

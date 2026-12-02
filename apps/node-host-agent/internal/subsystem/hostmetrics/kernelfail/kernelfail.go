@@ -193,9 +193,10 @@ type Deps struct {
 	// the cache stamp: the latch streak advances only when a genuinely
 	// new sweep produced the numbers, not when a faster ticker re-reads
 	// the same 60s snapshot (Wave-5 P0).
-	EBPFSnapshot func() (progs, maps int, scanned bool, scanAt time.Time)
-	EBPFProgsMax int
-	EBPFMapsMax  int
+	EBPFSnapshot    func() (progs, maps int, scanned bool, scanAt time.Time)
+	EBPFJITSnapshot func() (allocBytes, limitBytes uint64, ok bool)
+	EBPFProgsMax    int
+	EBPFMapsMax     int
 	// ProcCount reuses the Collector's cached /proc PID count when available.
 	ProcCount func() (int, bool)
 
@@ -241,6 +242,10 @@ type Deps struct {
 	SysISCSISessionDir string
 	SysNVMeDir         string
 	ProcMDStatFile     string
+
+	// Wave-14A additions: kernel modules / reboot-required guard.
+	RebootRequiredMaxAge time.Duration
+	KernelReleaseFn      func() (string, error)
 
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
@@ -337,6 +342,7 @@ type Runner struct {
 	nic               nicState
 	ebpfStreak        int       // Wave-3 #10 consecutive NEW SCANS >= EBPFProgsMax / EBPFMapsMax
 	ebpfLastScanAt    time.Time // stamp of the snapshot the streak last consumed (zero = none)
+	ebpfJITStreak     int       // Wave-14A consecutive ticks bpf_jit_alloc_exec >= 80% of bpf_jit_limit
 	kernelDriftStreak int       // Wave-4 #9 consecutive ticks with THP or rp_filter drift
 	thpVars           thpVarsCache
 	gpuPCI            gpuPCICache
@@ -348,4 +354,6 @@ type Runner struct {
 	rdma              rdmaState
 	gpuFabric         gpuFabricState
 	storageFabric     storageFabricState
+	kmods             kernelModulesState
+	swapThrash        swapThrashState
 }

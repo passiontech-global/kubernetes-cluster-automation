@@ -150,6 +150,12 @@ const (
 	RAIDArrayDegraded     = "RAIDArrayDegraded"     // /proc/mdstat degraded or failed RAID member (raid-array-degraded latch)
 	CgroupFrozenWedge     = "CgroupFrozenWedge"     // Running non-Terminating pod cgroup.freeze==1 >=2 cycles (cgroup-frozen-wedge latch)
 	PodCgroupPidsPressure = "PodCgroupPidsPressure" // pod cgroup pids.current >= 90% of pids.max (pod-cgroup-pids-pressure latch)
+
+	// Wave-14A self-healing additions.
+	KernelModulesMissing          = "KernelModulesMissing"          // /lib/modules/<uname-r>/modules.dep missing >=2 ticks (kernel-modules-missing latch)
+	NodeRebootRequired            = "NodeRebootRequired"            // /var/run/reboot-required aged >=7d (node-reboot-required latch)
+	SwapThrashing                 = "SwapThrashing"                 // sustained swap thrash >=2000 pages/s & SwapFree <50% >=3 ticks (swap-thrashing latch)
+	WorkloadIdentityProxyDegraded = "WorkloadIdentityProxyDegraded" // local WI metadata proxy failing >=3 ticks (workload-identity-proxy-degraded latch)
 )
 
 // Node/Pod annotation keys carrying the L1 ↔ L3 cooperative
@@ -212,8 +218,8 @@ const (
 )
 
 // HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 85
-// latch-backed conditions plus ReadonlyFilesystem (86 total; the NPD
+// and re-stamps LastHeartbeatTime on each cycle while alive: all 89
+// latch-backed conditions plus ReadonlyFilesystem (90 total; the NPD
 // mount monitor rides the same heartbeat patch). InodePressure is in since
 // inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
 // kubelet itself never emits a condition of this type, so a frozen
@@ -284,6 +290,9 @@ var HeartbeatSweptNames = []string{
 	// Wave-13A self-healing additions.
 	StorageFabricDegraded, RAIDArrayDegraded,
 	CgroupFrozenWedge, PodCgroupPidsPressure,
+	// Wave-14A self-healing additions.
+	KernelModulesMissing, NodeRebootRequired,
+	SwapThrashing, WorkloadIdentityProxyDegraded,
 }
 
 // HangPreCordonNames are the hang-class conditions node-hang-
@@ -341,6 +350,9 @@ var HangPreCordonNames = []string{
 	// Wave-12 self-healing addition: a wedged proxy snapshotter stalls
 	// every image pull/mount on the node — isolate with the 2m hang fuse.
 	ContainerdSnapshotterWedged,
+	// Wave-14A self-healing addition: missing /lib/modules/<uname-r>/modules.dep
+	// breaks modprobe for CNI/CSI/kube-proxy — auto-precordon on 2m fuse.
+	KernelModulesMissing,
 }
 
 // ClockSkewPreCordonNames are the clock-health conditions on the
@@ -498,6 +510,9 @@ var StormGateNames = []string{
 	// descheduler storms while the node is actively degraded.
 	StorageFabricDegraded, RAIDArrayDegraded,
 	CgroupFrozenWedge, PodCgroupPidsPressure,
+	// Wave-14A self-healing additions: missing kernel modules (precordon
+	// invariant) and sustained swap thrashing gate descheduler storms.
+	KernelModulesMissing, SwapThrashing,
 }
 
 // PartitionNames are the network-partition conditions the

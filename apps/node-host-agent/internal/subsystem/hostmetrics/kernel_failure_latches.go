@@ -109,9 +109,10 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		// Wave-3 #10: eBPF resource leak latch (zero new I/O — reuses
 		// the shared sweep). ebpfSnapshotAt carries the cache stamp so
 		// the latch counts real scans, not repeated cached reads.
-		EBPFSnapshot: c.ebpfSnapshotAt,
-		EBPFProgsMax: c.cfg.EBPFProgsMax,
-		EBPFMapsMax:  c.cfg.EBPFMapsMax,
+		EBPFSnapshot:    c.ebpfSnapshotAt,
+		EBPFJITSnapshot: c.ebpfJITUsage,
+		EBPFProgsMax:    c.cfg.EBPFProgsMax,
+		EBPFMapsMax:     c.cfg.EBPFMapsMax,
 		ProcCount: func() (int, bool) {
 			if c.cfg.collectCacheTTL < 0 {
 				return 0, false
@@ -133,6 +134,8 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		NetstatFile:              c.cfg.NetstatFile,
 		NetstackListenDropsSurge: c.cfg.NetstackListenDropsSurge,
 		NetstackSynRetransSurge:  c.cfg.NetstackSynRetransSurge,
+		// Wave-14A: kernel modules / reboot-required age threshold.
+		RebootRequiredMaxAge: c.cfg.RebootRequiredMaxAge,
 		// Wave-12: system.slice cgroup v2 OOM pressure, RDMA fabric, GPU fabric.
 		CgroupRoot: c.cfg.CgroupRoot,
 		Coord:      c.cfg.Coord,

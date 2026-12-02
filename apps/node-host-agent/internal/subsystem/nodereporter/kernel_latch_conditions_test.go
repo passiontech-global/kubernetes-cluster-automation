@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 85 {
-		t.Fatalf("conditionDefs has %d defs, want 85 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 + 4 wave-13A latch→condition surface)",
+	if len(conditionDefs) != 89 {
+		t.Fatalf("conditionDefs has %d defs, want 89 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 + 4 wave-13A + 4 wave-14A latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -537,6 +537,34 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "PodCgroupPidsNormal",
 			defaultMsg:    "pod cgroup pids utilization below 90% of pids.max",
 			problemReason: "PodCgroupPidsPressureDetected",
+		},
+		{
+			latch:         latchdefs.LatchKernelModulesMissing,
+			condType:      nodecond.KernelModulesMissing,
+			defaultReason: "KernelModulesPresent",
+			defaultMsg:    "kernel modules.dep present for running kernel",
+			problemReason: "KernelModulesMissingDetected",
+		},
+		{
+			latch:         latchdefs.LatchNodeRebootRequired,
+			condType:      nodecond.NodeRebootRequired,
+			defaultReason: "NodeRebootNotRequired",
+			defaultMsg:    "no aged /var/run/reboot-required marker",
+			problemReason: "NodeRebootRequiredDetected",
+		},
+		{
+			latch:         latchdefs.LatchSwapThrashing,
+			condType:      nodecond.SwapThrashing,
+			defaultReason: "SwapActivityNormal",
+			defaultMsg:    "swap paging rate and usage within healthy bounds",
+			problemReason: "SwapThrashingDetected",
+		},
+		{
+			latch:         latchdefs.LatchWorkloadIdentityProxyDegraded,
+			condType:      nodecond.WorkloadIdentityProxyDegraded,
+			defaultReason: "WorkloadIdentityProxyHealthy",
+			defaultMsg:    "local workload identity metadata proxy responsive",
+			problemReason: "WorkloadIdentityProxyDegradedDetected",
 		},
 	}
 

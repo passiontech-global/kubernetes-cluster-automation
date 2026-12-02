@@ -234,6 +234,9 @@ type Config struct {
 	NetstackListenDropsSurge int
 	NetstackSynRetransSurge  int
 
+	// Wave-14A: age threshold for <HostRoot>/var/run/reboot-required.
+	RebootRequiredMaxAge time.Duration
+
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache
 	// (the test fixture pins -1: its scrapes mutate host state

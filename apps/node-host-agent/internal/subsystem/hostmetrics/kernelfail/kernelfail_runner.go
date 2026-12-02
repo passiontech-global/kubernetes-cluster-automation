@@ -198,6 +198,8 @@ func (r *Runner) Refresh(ctx context.Context) {
 	r.updateRDMAFabric()
 	r.updateGPUFabric(ctx)
 	r.updateStorageFabricAndRAID()
+	r.updateKernelModules()
+	r.updateSwapThrash()
 }
 
 // Close releases the /dev/kmsg fd the session holds.

@@ -1,8 +1,10 @@
 package kernelfail
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,5 +148,91 @@ func TestEBPFPressureHysteresisTouchesHeldMtime(t *testing.T) {
 	}
 	if !fi.ModTime().Equal(now) {
 		t.Fatalf("hysteresis mtime = %v, want %v", fi.ModTime(), now)
+	}
+}
+
+func TestEBPFJITPressureBumpCooldownRAMCapAndRecovery(t *testing.T) {
+	f := kfixture(t)
+	f.deps.HostRoot = "/"
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+
+	// 8 GiB RAM -> RAM/16 = 512 MiB (< 1 GiB cap).
+	memKB := uint64(8 * 1024 * 1024)
+	ramCeiling := (memKB * 1024) / 16
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "meminfo"),
+		fmt.Sprintf("MemTotal:       %d kB\n", memKB))
+
+	limitFile := filepath.Join(f.deps.ProcRoot, "sys", "net", "core", "bpf_jit_limit")
+	vmallocFile := filepath.Join(f.deps.ProcRoot, "vmallocinfo")
+	// Initial limit 400 MiB, alloc = 340 MiB (85% >= 80%).
+	const initLimit = uint64(400 << 20)
+	const allocA = uint64(200 << 20)
+	const allocB = uint64(140 << 20)
+	writePrefailFile(t, limitFile, fmt.Sprintf("%d\n", initLimit))
+	writePrefailFile(t, vmallocFile, fmt.Sprintf(
+		"0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n"+
+			"0xffffffffc0003000-0xffffffffc0004000 %d other_vmalloc+0x0/0x10\n"+
+			"0xffffffffc0005000-0xffffffffc0006000 %d bpf_jit_alloc_exec+0x10/0x20\n",
+		allocA, uint64(500<<20), allocB))
+
+	r := New(f.deps)
+	latchFile := filepath.Join(f.deps.StateDir, latchdefs.LatchFilePrefix+latchdefs.LatchEBPFPressure)
+
+	// Ticks 1-2: not latched yet, no bump yet.
+	r.updateEBPFPressure()
+	r.updateEBPFPressure()
+	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
+		t.Fatal("latched before 3 consecutive ticks")
+	}
+
+	// Tick 3: enters LatchEBPFPressure and bumps bpf_jit_limit capped at RAM/16 (512 MiB).
+	r.updateEBPFPressure()
+	if _, err := os.Stat(latchFile); err != nil {
+		t.Fatalf("expected LatchEBPFPressure after 3 ticks: %v", err)
+	}
+	gotLim, err := os.ReadFile(limitFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotLim)) != fmt.Sprintf("%d", ramCeiling) {
+		t.Fatalf("bumped bpf_jit_limit = %q, want %d (RAM/16)", strings.TrimSpace(string(gotLim)), ramCeiling)
+	}
+	logBytes, err := os.ReadFile(f.deps.Store.LogFile)
+	if err != nil || !strings.Contains(string(logBytes), latchdefs.ActionEntryPrefix(latchdefs.LatchEBPFPressure)) {
+		t.Fatalf("missing ACTION log entry (err=%v):\n%s", err, logBytes)
+	}
+
+	// Cooldown prevents immediate re-bump even if limit drops below ceiling within 1h.
+	now = now.Add(10 * time.Minute)
+	writePrefailFile(t, limitFile, fmt.Sprintf("%d\n", initLimit))
+	r.updateEBPFPressure()
+	gotLim2, _ := os.ReadFile(limitFile)
+	if strings.TrimSpace(string(gotLim2)) != fmt.Sprintf("%d", initLimit) {
+		t.Fatalf("re-bumped inside 1h cooldown: %q", strings.TrimSpace(string(gotLim2)))
+	}
+
+	// 1 GiB cap applies when host RAM is huge (e.g. 64 GiB -> RAM/16 = 4 GiB > 1 GiB).
+	now = now.Add(time.Hour)
+	writePrefailFile(t, filepath.Join(f.deps.ProcRoot, "meminfo"),
+		fmt.Sprintf("MemTotal:       %d kB\n", uint64(64*1024*1024)))
+	const largeInit = uint64(800 << 20)
+	writePrefailFile(t, limitFile, fmt.Sprintf("%d\n", largeInit))
+	writePrefailFile(t, vmallocFile, fmt.Sprintf(
+		"0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n",
+		uint64(700<<20)))
+	r.updateEBPFPressure()
+	gotLim3, _ := os.ReadFile(limitFile)
+	if strings.TrimSpace(string(gotLim3)) != fmt.Sprintf("%d", bpfJITMaxCeilingBytes) {
+		t.Fatalf("large-RAM bump = %q, want 1 GiB cap (%d)", strings.TrimSpace(string(gotLim3)), bpfJITMaxCeilingBytes)
+	}
+
+	// Drop alloc below 60% of 1 GiB -> cleanly exits LatchEBPFPressure.
+	writePrefailFile(t, vmallocFile, fmt.Sprintf(
+		"0xffffffffc0001000-0xffffffffc0002000 %d bpf_jit_alloc_exec+0x10/0x20\n",
+		uint64(100<<20)))
+	r.updateEBPFPressure()
+	if _, err := os.Stat(latchFile); !os.IsNotExist(err) {
+		t.Fatal("expected LatchEBPFPressure to exit once JIT utilization < 60%")
 	}
 }

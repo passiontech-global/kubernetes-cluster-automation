@@ -245,6 +245,11 @@ var logRules = []logRule{
 	{nodecond.RAIDArrayDegraded, latchdefs.StateEnterRe(latchdefs.LatchRAIDArrayDegraded)},
 	{nodecond.CgroupFrozenWedge, latchdefs.StateEnterRe(latchdefs.LatchCgroupFrozenWedge)},
 	{nodecond.PodCgroupPidsPressure, latchdefs.StateEnterRe(latchdefs.LatchPodCgroupPidsPressure)},
+	// --- wave-14A self-healing latch→event surface ---
+	{nodecond.KernelModulesMissing, latchdefs.StateEnterRe(latchdefs.LatchKernelModulesMissing)},
+	{nodecond.NodeRebootRequired, latchdefs.StateEnterRe(latchdefs.LatchNodeRebootRequired)},
+	{nodecond.SwapThrashing, latchdefs.StateEnterRe(latchdefs.LatchSwapThrashing)},
+	{nodecond.WorkloadIdentityProxyDegraded, latchdefs.StateEnterRe(latchdefs.LatchWorkloadIdentityProxyDegraded)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 }
@@ -300,4 +305,9 @@ var exitLogRules = []logRule{
 	{"RAIDArraysHealthy", latchdefs.StateExitRe(latchdefs.LatchRAIDArrayDegraded)},
 	{"CgroupFreezeNormal", latchdefs.StateExitRe(latchdefs.LatchCgroupFrozenWedge)},
 	{"PodCgroupPidsNormal", latchdefs.StateExitRe(latchdefs.LatchPodCgroupPidsPressure)},
+	// Wave-14A self-healing recovery events (DefaultReason spellings).
+	{"KernelModulesPresent", latchdefs.StateExitRe(latchdefs.LatchKernelModulesMissing)},
+	{"NodeRebootNotRequired", latchdefs.StateExitRe(latchdefs.LatchNodeRebootRequired)},
+	{"SwapActivityNormal", latchdefs.StateExitRe(latchdefs.LatchSwapThrashing)},
+	{"WorkloadIdentityProxyHealthy", latchdefs.StateExitRe(latchdefs.LatchWorkloadIdentityProxyDegraded)},
 }

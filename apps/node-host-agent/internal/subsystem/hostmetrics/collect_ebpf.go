@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 )
 
 const (
@@ -26,6 +28,14 @@ var (
 	descEBPFMaps = prometheus.NewDesc(
 		"node_host_agent_ebpf_maps_count",
 		"Unique eBPF map_id referenced by /proc/<pid>/fdinfo plus objects pinned in bpffs (a pin bpffs refuses to open counts once — the leak-audit signal).",
+		[]string{"node"}, nil)
+	descEBPFJITAllocBytes = prometheus.NewDesc(
+		"node_host_agent_ebpf_jit_alloc_bytes",
+		"Sum of bpf_jit_alloc_exec allocations from /proc/vmallocinfo in bytes.",
+		[]string{"node"}, nil)
+	descEBPFJITLimitBytes = prometheus.NewDesc(
+		"node_host_agent_ebpf_jit_limit_bytes",
+		"Kernel net.core.bpf_jit_limit sysctl ceiling in bytes.",
 		[]string{"node"}, nil)
 )
 
@@ -59,16 +69,27 @@ func (c *Collector) ebpfSnapshot() (progs, maps int, scanned bool) {
 	return progs, maps, scanned
 }
 
+// ebpfJITUsage reads bpf_jit_alloc_exec allocations from /proc/vmallocinfo
+// and the /proc/sys/net/core/bpf_jit_limit ceiling under ProcRoot.
+func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool) {
+	return kernelfail.ReadEBPFJITUsage(c.cfg.ProcRoot)
+}
+
 // collectEBPF emits the unique-id counts — 0 is real data (a node
 // whose cilium datapath failed to load carries no programs), so the
-// series emits whenever either source scanned.
+// series emits whenever either source scanned — plus optional JIT
+// allocation/limit gauges when vmallocinfo + bpf_jit_limit are readable.
 func (c *Collector) collectEBPF(ch chan<- prometheus.Metric) {
-	progs, maps, ok := c.ebpfSnapshot()
-	if !ok {
-		return
+	if progs, maps, ok := c.ebpfSnapshot(); ok {
+		ch <- prometheus.MustNewConstMetric(descEBPFProgs,
+			prometheus.GaugeValue, float64(progs), c.cfg.NodeName)
+		ch <- prometheus.MustNewConstMetric(descEBPFMaps,
+			prometheus.GaugeValue, float64(maps), c.cfg.NodeName)
 	}
-	ch <- prometheus.MustNewConstMetric(descEBPFProgs,
-		prometheus.GaugeValue, float64(progs), c.cfg.NodeName)
-	ch <- prometheus.MustNewConstMetric(descEBPFMaps,
-		prometheus.GaugeValue, float64(maps), c.cfg.NodeName)
+	if alloc, limit, ok := c.ebpfJITUsage(); ok {
+		ch <- prometheus.MustNewConstMetric(descEBPFJITAllocBytes,
+			prometheus.GaugeValue, float64(alloc), c.cfg.NodeName)
+		ch <- prometheus.MustNewConstMetric(descEBPFJITLimitBytes,
+			prometheus.GaugeValue, float64(limit), c.cfg.NodeName)
+	}
 }

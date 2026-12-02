@@ -294,3 +294,23 @@ func TestEBPFPartialProcFD0000PreservesLatch(t *testing.T) {
 		t.Fatalf("LatchEBPFPressure did not exit after recovery: err=%v", err)
 	}
 }
+
+func TestCollectEBPFJITGauges(t *testing.T) {
+	cfg, _ := fixture(t)
+	cfg.BpffsDir = filepath.Join(t.TempDir(), "no-bpffs")
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "sys", "net", "core", "bpf_jit_limit"), "524288000\n")
+	testutil.WriteFile(t, filepath.Join(cfg.ProcRoot, "vmallocinfo"),
+		"0xffffffffc0001000-0xffffffffc0005000 16384 bpf_jit_alloc_exec+0x10/0x20\n"+
+			"0xffffffffc0006000-0xffffffffc000a000 4096 other_alloc\n"+
+			"0xffffffffc000b000-0xffffffffc0010000 32768 bpf_jit_alloc_exec+0x10/0x20\n")
+	c := New(cfg)
+
+	got, ok := metricValue(t, c, "node_host_agent_ebpf_jit_alloc_bytes", map[string]string{"node": "node-a"})
+	if !ok || got != 49152 {
+		t.Fatalf("jit_alloc_bytes = (%v, %v), want (49152, true)", got, ok)
+	}
+	got, ok = metricValue(t, c, "node_host_agent_ebpf_jit_limit_bytes", map[string]string{"node": "node-a"})
+	if !ok || got != 524288000 {
+		t.Fatalf("jit_limit_bytes = (%v, %v), want (524288000, true)", got, ok)
+	}
+}

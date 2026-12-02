@@ -57,3 +57,9 @@ func NewCNINetns(d *wdeps.Deps) *CNINetnsCheck {
 func NewSystemdOOMD(d *wdeps.Deps) *SystemdOOMDCheck {
 	return newSystemdOOMD(d)
 }
+
+// NewWorkloadIdentityProxy returns the Wave-14A local Workload Identity
+// metadata proxy health guard.
+func NewWorkloadIdentityProxy(d *wdeps.Deps) *WorkloadIdentityProxyCheck {
+	return &WorkloadIdentityProxyCheck{d: d}
+}

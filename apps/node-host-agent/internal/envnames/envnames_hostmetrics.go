@@ -77,4 +77,7 @@ const (
 	EnvProactiveMemoryCompact   = "NODE_HOST_AGENT_PROACTIVE_MEMORY_COMPACT"
 	EnvNetstackListenDropsSurge = "NODE_HOST_AGENT_NETSTACK_LISTEN_DROPS_SURGE"
 	EnvNetstackSynRetransSurge  = "NODE_HOST_AGENT_NETSTACK_SYN_RETRANS_SURGE"
+
+	// Wave-14A: /var/run/reboot-required max age before LatchNodeRebootRequired arms.
+	EnvRebootRequiredMaxAge = "NODE_HOST_AGENT_REBOOT_REQUIRED_MAX_AGE"
 )

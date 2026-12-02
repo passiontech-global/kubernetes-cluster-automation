@@ -9,12 +9,12 @@ import (
 // allConditionNames enumerates every exported condition constant BY
 // IDENTIFIER — a renamed or deleted constant breaks this file's
 // compilation instead of silently drifting out of the test's reach.
-// 85 latch-backed + 7 non-heartbeat-owned (4 kubelet/permanent +
+// 89 latch-backed + 7 non-heartbeat-owned (4 kubelet/permanent +
 // ReadonlyFilesystem + LocalRemediationInProgress +
-// SpotTerminationPending) = 92. The constant must be enumerated here
+// SpotTerminationPending) = 96. The constant must be enumerated here
 // or it silently escapes every coverage assertion below.
 var allConditionNames = []string{
-	// Latch-backed (85).
+	// Latch-backed (89).
 	NodeOverloaded, WatchdogStale,
 	CiliumAgentDown, CiliumInitStuck,
 	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
@@ -59,6 +59,10 @@ var allConditionNames = []string{
 	RAIDArrayDegraded,
 	CgroupFrozenWedge,
 	PodCgroupPidsPressure,
+	KernelModulesMissing,
+	NodeRebootRequired,
+	SwapThrashing,
+	WorkloadIdentityProxyDegraded,
 	// Monitor- and kubelet-owned (6) — HostNetworkProblems sits here
 	// by declaration block but IS heartbeat-managed now that the
 	// kernelfail NIC-health guard latches it (see notHeartbeatManaged).
@@ -101,8 +105,8 @@ var legacyControllerSpellings = []string{
 }
 
 func TestConstantsNonEmptyAndUnique(t *testing.T) {
-	if len(allConditionNames) != 92 {
-		t.Fatalf("allConditionNames = %d entries, want 92 (85 latch-backed + 7 non-heartbeat-owned)",
+	if len(allConditionNames) != 96 {
+		t.Fatalf("allConditionNames = %d entries, want 96 (89 latch-backed + 7 non-heartbeat-owned)",
 			len(allConditionNames))
 	}
 	seen := make(map[string]bool, len(allConditionNames))
@@ -269,6 +273,14 @@ var conditionClasses = map[string]conditionClass{
 	RAIDArrayDegraded:     {stormGate: true},
 	CgroupFrozenWedge:     {stormGate: true},
 	PodCgroupPidsPressure: {stormGate: true},
+	// Wave-14A self-healing classifications: KernelModulesMissing takes
+	// the 2m hang precordon fuse + storm gate; SwapThrashing gates
+	// descheduler storms; NodeRebootRequired & WorkloadIdentityProxyDegraded
+	// are detect/heartbeat-only conditions.
+	KernelModulesMissing:          {stormGate: true, hangPreCordon: true},
+	NodeRebootRequired:            {},
+	SwapThrashing:                 {stormGate: true},
+	WorkloadIdentityProxyDegraded: {},
 }
 
 // TestAllConditionsExplicitlyClassified replaces the old
@@ -418,8 +430,8 @@ func TestHeartbeatSweptCoversLatchBackedExactly(t *testing.T) {
 			t.Errorf("HeartbeatSweptNames must contain latch-backed condition %q", name)
 		}
 	}
-	if latchBacked != 85 {
-		t.Fatalf("latch-backed constants enumerated = %d, want 85", latchBacked)
+	if latchBacked != 89 {
+		t.Fatalf("latch-backed constants enumerated = %d, want 89", latchBacked)
 	}
 }
 
@@ -682,7 +694,7 @@ func TestSpotTerminationPendingAndWave13AContract(t *testing.T) {
 	if !reflect.DeepEqual(StorageFabricPreCordonNames, []string{StorageFabricDegraded}) {
 		t.Fatalf("StorageFabricPreCordonNames = %v, want [%s]", StorageFabricPreCordonNames, StorageFabricDegraded)
 	}
-	if len(HeartbeatSweptNames) != 86 {
-		t.Fatalf("len(HeartbeatSweptNames) = %d, want 86", len(HeartbeatSweptNames))
+	if len(HeartbeatSweptNames) != 90 {
+		t.Fatalf("len(HeartbeatSweptNames) = %d, want 90", len(HeartbeatSweptNames))
 	}
 }

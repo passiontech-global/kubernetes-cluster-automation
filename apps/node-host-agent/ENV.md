@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (245 knobs
+source location of every reference in that package (246 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -196,6 +196,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_NIC_TX_TIMEOUT_THRESHOLD` — `config_env.go:147`
 - `NODE_HOST_AGENT_PROACTIVE_MEMORY_COMPACT` — `config_env.go:180`
 - `NODE_HOST_AGENT_PSI_FILE` — `config_env.go:73`
+- `NODE_HOST_AGENT_REBOOT_REQUIRED_MAX_AGE` — `config_env.go:187`
 - `NODE_HOST_AGENT_SYS_CLASS_NET` — `config_env.go:62`
 - `NODE_HOST_AGENT_THP_DEFRAG` — `config_env.go:171`
 - `NODE_HOST_AGENT_THP_ENABLED` — `config_env.go:169`

@@ -165,6 +165,12 @@ var conditionOrder = []string{
 	latchdefs.LatchRAIDArrayDegraded,
 	latchdefs.LatchCgroupFrozenWedge,
 	latchdefs.LatchPodCgroupPidsPressure,
+	// Wave-14A self-healing wave — appended at the tail so the 85
+	// existing conditions keep their rendered order.
+	latchdefs.LatchKernelModulesMissing,
+	latchdefs.LatchNodeRebootRequired,
+	latchdefs.LatchSwapThrashing,
+	latchdefs.LatchWorkloadIdentityProxyDegraded,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose

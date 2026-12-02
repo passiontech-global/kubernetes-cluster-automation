@@ -284,6 +284,11 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.RAIDArrayDegraded:     {"RAIDArraysHealthy", "software RAID arrays healthy (/proc/mdstat)"},
 		nodecond.CgroupFrozenWedge:     {"CgroupFreezeNormal", "no Running pod cgroup unexpectedly frozen"},
 		nodecond.PodCgroupPidsPressure: {"PodCgroupPidsNormal", "pod cgroup pids utilization below 90% of pids.max"},
+		// wave-14A self-healing latch→condition surface.
+		nodecond.KernelModulesMissing:          {"KernelModulesPresent", "kernel modules.dep present for running kernel"},
+		nodecond.NodeRebootRequired:            {"NodeRebootNotRequired", "no aged /var/run/reboot-required marker"},
+		nodecond.SwapThrashing:                 {"SwapActivityNormal", "swap paging rate and usage within healthy bounds"},
+		nodecond.WorkloadIdentityProxyDegraded: {"WorkloadIdentityProxyHealthy", "local workload identity metadata proxy responsive"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

@@ -249,6 +249,12 @@ const (
 	LatchRAIDArrayDegraded     = "raid-array-degraded"      // 13A.4 hostmetrics /proc/mdstat degraded or failed RAID member
 	LatchCgroupFrozenWedge     = "cgroup-frozen-wedge"      // 13A.5 workerhygiene Running non-Terminating pod cgroup.freeze==1 >=2 cycles
 	LatchPodCgroupPidsPressure = "pod-cgroup-pids-pressure" // 13A.5 workerhygiene pod cgroup pids.current >= 90% of pids.max >=2 cycles
+
+	// Wave-14A self-healing latches.
+	LatchKernelModulesMissing          = "kernel-modules-missing"           // 14A.1 hostmetrics /lib/modules/<uname-r>/modules.dep missing >=2 ticks
+	LatchNodeRebootRequired            = "node-reboot-required"             // 14A.1 hostmetrics /var/run/reboot-required aged >=7d
+	LatchSwapThrashing                 = "swap-thrashing"                   // 14A.1 hostmetrics sustained swap thrashing >=2000 pages/s & SwapFree <50% >=3 ticks
+	LatchWorkloadIdentityProxyDegraded = "workload-identity-proxy-degraded" // 14A.1 workerhygiene local WI metadata proxy failing >=3 ticks
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -454,6 +460,12 @@ var LatchDefs = []LatchDef{
 	{Name: LatchRAIDArrayDegraded, Owner: "hostmetrics"},
 	{Name: LatchCgroupFrozenWedge, Owner: "workerhygiene"},
 	{Name: LatchPodCgroupPidsPressure, Owner: "workerhygiene"},
+
+	// Wave-14A self-healing latches.
+	{Name: LatchKernelModulesMissing, Owner: "hostmetrics"},
+	{Name: LatchNodeRebootRequired, Owner: "hostmetrics"},
+	{Name: LatchSwapThrashing, Owner: "hostmetrics"},
+	{Name: LatchWorkloadIdentityProxyDegraded, Owner: "workerhygiene"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

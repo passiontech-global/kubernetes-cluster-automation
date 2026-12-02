@@ -115,6 +115,10 @@ const (
 	// Wave-13A self-healing guards — appended at the tail so existing
 	// check labels keep their dispatch order.
 	CheckCgroupPidsFreeze = "cgroup-pids-freeze" // cgroup v2 pod freeze wedge & pids.max fork-bomb guard
+
+	// Wave-14A self-healing guards — appended at the tail so existing
+	// check labels keep their dispatch order.
+	CheckWorkloadIdentityProxy = "workload-identity-proxy" // local EKS/GKE workload identity metadata proxy probe
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

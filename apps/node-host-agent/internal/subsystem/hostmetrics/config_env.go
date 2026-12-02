@@ -183,6 +183,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 			&cfg.NetstackListenDropsSurge, kernelfail.DefaultNetstackListenDropsSurge),
 		envx.IntKnob(envnames.EnvNetstackSynRetransSurge,
 			&cfg.NetstackSynRetransSurge, kernelfail.DefaultNetstackSynRetransSurge),
+		// Wave-14A: /var/run/reboot-required age threshold.
+		envx.DurationKnob(envnames.EnvRebootRequiredMaxAge,
+			&cfg.RebootRequiredMaxAge, kernelfail.DefaultRebootRequiredMaxAge),
 	})
 	return cfg
 }
