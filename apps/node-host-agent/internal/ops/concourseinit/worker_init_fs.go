@@ -98,8 +98,11 @@ func scaffoldPartitionDirs(root string, defaultMode os.FileMode, includePR bool)
 			}
 		}
 		mode := defaultMode
-		if d == "nx" {
+		switch d {
+		case "nx":
 			mode = nxCachePerm
+		case "pr":
+			mode = sharedRootPerm
 		}
 		if err := os.MkdirAll(sd, mode); err != nil {
 			return fmt.Errorf("mkdir %s: %w", d, err)
@@ -115,7 +118,7 @@ func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
 	}
 	var targets []permTarget
 	if includeRoot {
-		targets = append(targets, permTarget{path: root, mode: cfg.Mode})
+		targets = append(targets, permTarget{path: root, mode: sharedRootPerm})
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -137,8 +140,11 @@ func enforcePartitionPerms(root string, cfg Config, includeRoot bool) error {
 			continue
 		}
 		mode := cfg.Mode
-		if e.Name() == "nx" {
+		switch e.Name() {
+		case "nx":
 			mode = nxCachePerm
+		case "pr":
+			mode = sharedRootPerm
 		}
 		targets = append(targets, permTarget{path: p, mode: mode})
 	}

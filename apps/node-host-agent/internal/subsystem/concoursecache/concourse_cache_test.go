@@ -176,13 +176,22 @@ func TestPermInvariant(t *testing.T) {
 	if err := p.Sweep(context.Background(), root); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{sc, child, prDir, prGoBuild} {
+	for _, d := range []string{sc, prDir} {
 		fi, err := os.Stat(d)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0o777 {
-			t.Fatalf("%s perm %o, want 0777", d, fi.Mode().Perm())
+		if fi.Mode().Perm() != 0o777 || fi.Mode()&os.ModeSticky == 0 {
+			t.Fatalf("%s mode %v, want sticky 01777", d, fi.Mode())
+		}
+	}
+	for _, d := range []string{child, prGoBuild} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o777 || fi.Mode()&os.ModeSticky != 0 {
+			t.Fatalf("%s perm %v, want 0777 non-sticky", d, fi.Mode())
 		}
 	}
 	for _, d := range []string{nxRoot, nxPR} {
@@ -1319,4 +1328,113 @@ func TestEmptySweepTrashDoesNotInvalidateInFlightScanTrashGen(t *testing.T) {
 	if got := testutil.ToFloat64(p.baggageclaimBytes); got != 123456 {
 		t.Fatalf("baggageclaimBytes=%v want 123456 after empty SweepTrash", got)
 	}
+}
+
+func TestProtoProtectedFromRawFileAgeAndUsesLastUsed(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("proto"))
+
+	protoBin := ccFile(t, filepath.Join(sc, "proto", "bin", "proto"), 16, 45*24*time.Hour)
+	protoShim := ccFile(t, filepath.Join(sc, "proto", "bin", "proto-shim"), 16, 45*24*time.Hour)
+	manifest := ccFile(t, filepath.Join(sc, "proto", "tools", "bun", "manifest.json"), 16, 45*24*time.Hour)
+
+	bunActiveDir := filepath.Join(sc, "proto", "tools", "bun", "1.4.5")
+	bunActiveBin := ccFile(t, filepath.Join(bunActiveDir, "bun"), 64, 45*24*time.Hour)
+	ccFile(t, filepath.Join(bunActiveDir, ".last-used"), 8, time.Hour)
+	ccDir(t, bunActiveDir, 45*24*time.Hour)
+
+	bunStaleDir := filepath.Join(sc, "proto", "tools", "bun", "1.0.0")
+	ccFile(t, filepath.Join(bunStaleDir, "bun"), 64, 45*24*time.Hour)
+	ccDir(t, bunStaleDir, 45*24*time.Hour)
+
+	cacheStale := ccFile(t, filepath.Join(sc, "proto", "cache", "old.tar.xz"), 16, 16*24*time.Hour)
+	cacheFresh := ccFile(t, filepath.Join(sc, "proto", "cache", "new.tar.xz"), 16, 24*time.Hour)
+	tempStale := ccFile(t, filepath.Join(sc, "proto", "temp", "unpacked"), 16, 16*24*time.Hour)
+
+	// Default MiseHighMark: ephemeral proto/{cache,temp} age-prune at 15d while
+	// proto/bin and proto/tools binaries with old archive mtimes survive.
+	pDefault := ccPruner(t, nil)
+	if err := pDefault.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, cacheStale)
+	ccMissing(t, tempStale)
+	ccPresent(t, cacheFresh)
+	ccPresent(t, protoBin)
+	ccPresent(t, protoShim)
+	ccPresent(t, manifest)
+	ccPresent(t, bunActiveBin)
+	ccPresent(t, bunStaleDir)
+
+	// Under tight MiseHighMark, unused >30d version dirs are GC'd while active
+	// .last-used versions and proto/bin remain untouched.
+	pTight := ccPruner(t, func(c *Config) {
+		c.MiseHighMark = 1
+		c.MiseLowMark = 1
+	})
+	if err := pTight.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, bunStaleDir)
+	ccPresent(t, bunActiveBin)
+	ccPresent(t, protoBin)
+	ccPresent(t, manifest)
+}
+
+func TestBuildSizeCapProtectsNewestDir(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("bld"))
+	dir := filepath.Join(sc, "build")
+
+	only := filepath.Join(dir, "k-only")
+	ccFile(t, filepath.Join(only, "bundle.tar"), 64, time.Hour)
+	ccDir(t, only, time.Hour)
+
+	p := ccPruner(t, func(c *Config) {
+		c.BuildHighMark = 1
+		c.BuildLowMark = 1
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccPresent(t, only)
+
+	// Adding an older dir lets the cap trim k-old while keeping k-only (newest).
+	older := filepath.Join(dir, "k-older")
+	ccFile(t, filepath.Join(older, "bundle.tar"), 64, 5*time.Hour)
+	ccDir(t, older, 5*time.Hour)
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccMissing(t, older)
+	ccPresent(t, only)
+}
+
+func TestPRPartitionScalesSizeCaps(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("prcap"))
+
+	mainOld := ccFile(t, filepath.Join(sc, "turbo", "old.tar.zst"), 16*1024, 3*time.Hour)
+	mainNew := ccFile(t, filepath.Join(sc, "turbo", "new.tar.zst"), 4*1024, time.Hour)
+	prOld := ccFile(t, filepath.Join(sc, "pr", "turbo", "old.tar.zst"), 16*1024, 3*time.Hour)
+	prNew := ccFile(t, filepath.Join(sc, "pr", "turbo", "new.tar.zst"), 4*1024, time.Hour)
+
+	oldFi, err := os.Lstat(prOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSz := int64(entryBlocks(oldFi))
+	sz := int64(diskUsage(context.Background(), filepath.Join(sc, "turbo")))
+	p := ccPruner(t, func(c *Config) {
+		// Mainline fits under sz; /pr scales to halfMark(sz) < sz and trims prOld only.
+		c.TurboHighMark = sz
+		c.TurboLowMark = 2 * (sz - oldSz)
+	})
+	if err := p.Sweep(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	ccPresent(t, mainOld)
+	ccPresent(t, mainNew)
+	ccMissing(t, prOld)
+	ccPresent(t, prNew)
 }

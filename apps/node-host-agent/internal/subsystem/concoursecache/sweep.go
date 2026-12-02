@@ -227,8 +227,31 @@ func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDi
 		defer func() { _ = prRoot.Close() }()
 		prLog := log.With("partition", "pr")
 		p.enforcePermsRoot(prRoot, prLog)
-		p.prunePartitionBucketsRoot(ctx, prRoot, eff, doSlowScan, prLog)
+		p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, prLog)
 	}
+}
+
+func halfMark(v int64) int64 {
+	if v <= 0 {
+		return v
+	}
+	return max(1, v/2)
+}
+
+func prPartitionLimits(cfg Config) Config {
+	cfg.GoBuildHighMark = halfMark(cfg.GoBuildHighMark)
+	cfg.GoBuildLowMark = halfMark(cfg.GoBuildLowMark)
+	cfg.BuildHighMark = halfMark(cfg.BuildHighMark)
+	cfg.BuildLowMark = halfMark(cfg.BuildLowMark)
+	cfg.TurboHighMark = halfMark(cfg.TurboHighMark)
+	cfg.TurboLowMark = halfMark(cfg.TurboLowMark)
+	cfg.NodeDepsHighMark = halfMark(cfg.NodeDepsHighMark)
+	cfg.NodeDepsLowMark = halfMark(cfg.NodeDepsLowMark)
+	cfg.MiseHighMark = halfMark(cfg.MiseHighMark)
+	cfg.MiseLowMark = halfMark(cfg.MiseLowMark)
+	cfg.GoModHighMark = halfMark(cfg.GoModHighMark)
+	cfg.GoModLowMark = halfMark(cfg.GoModLowMark)
+	return cfg
 }
 
 func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan bool, log *slog.Logger) {
@@ -256,10 +279,11 @@ func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, e
 
 	// Scanner/tool/package caches: 15d files + empty dirs.
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
-		"uv", "pip", "bin", "py-tools", "bun", "proto", "uv-tools",
+		"uv", "pip", "bin", "py-tools", "bun", "uv-tools",
 		"npm", "pnpm", "cargo"} {
 		p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, log)
 	}
+	p.pruneProtoRoot(ctx, root, eff, doSlowScan, log)
 	p.pruneNodeDepsRoot(ctx, root, eff, log)
 	if doSlowScan {
 		p.pruneMiseRoot(ctx, root, eff, log)
@@ -377,7 +401,10 @@ func (p *Pruner) enforcePermsRoot(scRoot *os.Root, log *slog.Logger) {
 	}
 	for _, t := range targets {
 		mode := p.cfg.Mode
-		if t == "nx" {
+		switch t {
+		case ".", "pr":
+			mode = concourse.SharedRootPerm
+		case "nx":
 			mode = concourse.NxCachePerm
 		}
 		// fd-based: open O_NOFOLLOW relative to scRoot + Fchown/Fchmod

@@ -68,8 +68,8 @@ const (
 	ccPerm        = concourse.CachePerm
 	ccGoBuildHigh = 15 << 30 // 15728640 KiB
 	ccGoBuildLow  = 8 << 30  //  8388608 KiB
-	ccBuildHigh   = 4 << 30  //  4194304 KiB
-	ccBuildLow    = 2 << 30  //  2097152 KiB
+	ccBuildHigh   = 6 << 30  //  6291456 KiB
+	ccBuildLow    = 3 << 30  //  3145728 KiB
 	ccTurboHigh   = 4 << 30
 	ccTurboLow    = 2 << 30
 	ccNodeDepsHi  = 6 << 30 //  6291456 KiB
@@ -129,8 +129,8 @@ type Config struct {
 	GoBuildLowMark  int64         // trim oldest files to <= 8GiB
 
 	ArtifactMaxAge time.Duration // build+coverage -mtime +1
-	BuildHighMark  int64         // du > 4GiB
-	BuildLowMark   int64         // oldest <key> dirs to <= 2GiB
+	BuildHighMark  int64         // du > 6GiB
+	BuildLowMark   int64         // oldest <key> dirs to <= 3GiB
 	TurboHighMark  int64         // du > 4GiB
 	TurboLowMark   int64         // oldest files to <= 2GiB
 

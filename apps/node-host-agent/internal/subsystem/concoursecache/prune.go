@@ -171,12 +171,14 @@ func (p *Pruner) capOpenTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, 
 	// ONE walk gives the bucket du, every first-level dir's share, and
 	// the oldest-first dir list — avoiding a second ReadDir+Stat pass.
 	sz, perDir, topDirs := diskUsageAndTopDirsRoot(ctx, dirRoot)
-	if ctx.Err() != nil || int64(sz) <= high {
+	if ctx.Err() != nil || int64(sz) <= high || len(topDirs) < 2 {
 		return
 	}
 	need := int64(sz) - low
 	var freed int64
-	for _, d := range topDirs {
+	// Preserve the newest directory so a single large active build/snapshot
+	// dir never causes the cap pass to wipe the bucket empty mid-job.
+	for _, d := range topDirs[:len(topDirs)-1] {
 		if ctx.Err() != nil || freed >= need {
 			break
 		}

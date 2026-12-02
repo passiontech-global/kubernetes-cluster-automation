@@ -46,6 +46,7 @@ const (
 	sharedCacheSource = DefaultWorkDir + "/" + sharedCacheName
 	cacheOwner        = concourse.CacheOwner
 	cachePerm         = concourse.CachePerm
+	sharedRootPerm    = concourse.SharedRootPerm
 	nxCachePerm       = concourse.NxCachePerm
 	hostPrunedMarker  = concourse.HostPrunedMarker
 )

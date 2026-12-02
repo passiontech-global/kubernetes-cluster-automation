@@ -207,7 +207,13 @@ func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 			t.Fatalf("%s mode %o, want %o", d, fi.Mode().Perm(), wantMode)
 		}
 		if d == "pr" {
+			if fi.Mode()&os.ModeSticky == 0 {
+				t.Fatalf("pr mode %v missing sticky bit", fi.Mode())
+			}
 			continue
+		}
+		if fi.Mode()&os.ModeSticky != 0 {
+			t.Fatalf("%s mode %v should not be sticky", d, fi.Mode())
 		}
 		prSub := filepath.Join(sc, "pr", d)
 		want = append(want, prSub)
@@ -221,8 +227,8 @@ func TestWorkerInitScaffoldPermOwnership(t *testing.T) {
 	}
 	if fi, err := os.Stat(sc); err != nil {
 		t.Fatal(err)
-	} else if fi.Mode().Perm() != 0o777 {
-		t.Fatalf("shared-cache mode %o, want 0777", fi.Mode().Perm())
+	} else if fi.Mode().Perm() != 0o777 || fi.Mode()&os.ModeSticky == 0 {
+		t.Fatalf("shared-cache mode %v, want sticky 01777", fi.Mode())
 	}
 	slices.Sort(chowned)
 	slices.Sort(want)

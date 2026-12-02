@@ -143,29 +143,60 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 // installs/<tool>/<ver> dirs older than MiseMaxAge (default 30d)
 // until freed >= sz - MiseLowMark.
 func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
-	miseRoot, err := openSubRootNoSymlink(scRoot, "mise")
+	p.pruneVersionedToolRoot(ctx, scRoot, "mise", "installs",
+		cfg.MiseHighMark, cfg.MiseLowMark, cfg.MiseMaxAge, false, log)
+}
+
+// pruneProtoRoot protects proto/bin shims and versioned tool binaries from
+// 15d archive-mtime deletion: only proto/{cache,temp} age-prune at ToolMaxAge,
+// while proto/tools/<tool>/<ver> undergoes bounded GC at MiseMaxAge honoring
+// .last-used mtimes when present.
+func (p *Pruner) pruneProtoRoot(ctx context.Context, scRoot *os.Root, cfg Config, doSlowScan bool, log *slog.Logger) {
+	protoRoot, err := openSubRootNoSymlink(scRoot, "proto")
 	if err != nil {
 		return
 	}
-	defer func() { _ = miseRoot.Close() }()
-	sz := diskUsageRoot(ctx, miseRoot)
-	if ctx.Err() != nil || int64(sz) <= cfg.MiseHighMark {
+	for _, sub := range []string{"cache", "temp"} {
+		if subRoot, serr := openSubRootNoSymlink(protoRoot, sub); serr == nil {
+			deleted, dirs := p.deleteOldFilesRoot(ctx, subRoot, "proto/"+sub, cfg.ToolMaxAge, true, log)
+			if deleted > 0 {
+				p.unlinkEmptyDirsRoot(ctx, subRoot, "proto/"+sub, dirs, log)
+			}
+			_ = subRoot.Close()
+		}
+	}
+	_ = protoRoot.Close()
+	if !doSlowScan {
 		return
 	}
-	installsRoot, err := openSubRootNoSymlink(miseRoot, "installs")
+	p.pruneVersionedToolRoot(ctx, scRoot, "proto", "tools",
+		halfMark(cfg.MiseHighMark), halfMark(cfg.MiseLowMark), cfg.MiseMaxAge, true, log)
+}
+
+func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, log *slog.Logger) {
+	baseRoot, err := openSubRootNoSymlink(scRoot, bucket)
+	if err != nil {
+		return
+	}
+	defer func() { _ = baseRoot.Close() }()
+	sz := diskUsageRoot(ctx, baseRoot)
+	if ctx.Err() != nil || int64(sz) <= highMark {
+		return
+	}
+	installsRoot, err := openSubRootNoSymlink(baseRoot, subDir)
 	if err != nil {
 		return
 	}
 	defer func() { _ = installsRoot.Close() }()
 
 	now := p.cfg.Clock.Now()
-	type miseCandidate struct {
+	type toolCandidate struct {
 		tool    string
 		ver     string
 		size    int64
 		modTime time.Time
 	}
-	var candidates []miseCandidate
+	var candidates []toolCandidate
 	tools, err := fs.ReadDir(installsRoot.FS(), ".")
 	if err != nil {
 		return
@@ -192,30 +223,40 @@ func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config,
 					continue
 				}
 				info, ierr := ve.Info()
-				if ierr != nil || info.Mode()&os.ModeSymlink != 0 || now.Sub(info.ModTime()) <= cfg.MiseMaxAge {
+				if ierr != nil || info.Mode()&os.ModeSymlink != 0 {
 					continue
 				}
 				verRoot, oerr := openSubRootNoSymlink(toolRoot, ve.Name())
 				if oerr != nil {
 					continue
 				}
+				modTime := info.ModTime()
+				if checkLastUsed {
+					if luInfo, lerr := verRoot.Lstat(".last-used"); lerr == nil && luInfo.ModTime().After(modTime) {
+						modTime = luInfo.ModTime()
+					}
+				}
+				if now.Sub(modTime) <= maxAge {
+					_ = verRoot.Close()
+					continue
+				}
 				vsz := diskUsageRoot(ctx, verRoot)
 				_ = verRoot.Close()
-				candidates = append(candidates, miseCandidate{
+				candidates = append(candidates, toolCandidate{
 					tool:    te.Name(),
 					ver:     ve.Name(),
 					size:    int64(vsz),
-					modTime: info.ModTime(),
+					modTime: modTime,
 				})
 			}
 		}
 		_ = toolRoot.Close()
 	}
 
-	slices.SortFunc(candidates, func(a, b miseCandidate) int {
+	slices.SortFunc(candidates, func(a, b toolCandidate) int {
 		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
 	})
-	need := int64(sz) - cfg.MiseLowMark
+	need := int64(sz) - lowMark
 	var freed int64
 	var removed int
 	for _, c := range candidates {
@@ -233,12 +274,12 @@ func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config,
 			removed++
 			p.bytesFreed.Add(float64(c.size))
 		} else {
-			log.Warn("mise: version dir removal failed",
+			log.Warn(bucket+": version dir removal failed",
 				"tool", c.tool, "version", c.ver, "error", rerr)
 		}
 	}
 	if removed > 0 {
-		log.Info("mise trimmed",
+		log.Info(bucket+" trimmed",
 			"dirs", removed,
 			"beforeGiB", float64(sz)/(1<<30),
 			"freedGiB", float64(freed)/(1<<30))

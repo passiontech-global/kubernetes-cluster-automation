@@ -23,9 +23,15 @@ const (
 	// task containers maps to through the userns (uidMappings hostID:4294967294).
 	CacheOwner = 4294967294
 
-	// CachePerm is forced on shared-cache and its first-level entries so
+	// CachePerm is forced on shared-cache first-level entries so
 	// unprivileged jobs can write through the /shared-cache bind mount.
 	CachePerm os.FileMode = 0o777
+
+	// SharedRootPerm is forced on shared-cache and shared-cache/pr:
+	// world-writable so unprivileged jobs create cache buckets freely, with the
+	// sticky bit (0o1000) so Nx accepts /shared-cache/nx and /shared-cache/pr/nx
+	// as safe shared ancestors.
+	SharedRootPerm os.FileMode = 0o1777
 
 	// NxCachePerm is forced on shared-cache/nx and shared-cache/pr/nx:
 	// Nx refuses cache directories outside the workspace that are
