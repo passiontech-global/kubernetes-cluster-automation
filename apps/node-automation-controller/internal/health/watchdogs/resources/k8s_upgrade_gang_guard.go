@@ -106,7 +106,7 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	findings = append(findings, gitFindings...)
 
 	liveFirstSeen := map[string]bool{}
-	var pgErr, kwErr error
+	var pgErr, kwErr, kqErr error
 	if c.Dyn != nil {
 		var pgFindings []upgradeGangFinding
 		pgFindings, pgErr = c.scanPodGroups(ctx, log, now, liveFirstSeen)
@@ -127,6 +127,16 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 			})
 		}
 		findings = append(findings, kwFindings...)
+
+		var kqFindings []upgradeGangFinding
+		kqFindings, kqErr = c.scanKueueQueues(ctx, log, now, liveFirstSeen)
+		if kqErr != nil {
+			rep.InfraErr(kqErr)
+			rep.CarryLedgerWhere(&c.emitted, "kueue queue scan error", func(_ string, lv []string) bool {
+				return len(lv) > 1 && (lv[1] == "ClusterQueue" || lv[1] == "LocalQueue")
+			})
+		}
+		findings = append(findings, kqFindings...)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -137,6 +147,9 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 			return true
 		}
 		if kwErr != nil && strings.HasPrefix(k, "kueue/") {
+			return true
+		}
+		if kqErr != nil && strings.HasPrefix(k, "kueue-cohort/") {
 			return true
 		}
 		return false
@@ -284,9 +297,7 @@ func hasGitRepoVolume(volumes []corev1.Volume) bool {
 }
 
 func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, podGroupGVRs, func(lctx context.Context, g schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
-		return c.safeAllUnstructured(lctx, g)
-	})
+	items, gvr, err := kube.ListFirstGVR(ctx, podGroupGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			log.V(1).Info("PodGroup list skipped", "error", err)
@@ -323,9 +334,7 @@ func (c *k8sUpgradeGangGuardCheck) scanPodGroups(ctx context.Context, log logr.L
 }
 
 func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log logr.Logger, now time.Time, liveFirstSeen map[string]bool) ([]upgradeGangFinding, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, func(lctx context.Context, g schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
-		return c.safeAllUnstructured(lctx, g)
-	})
+	items, gvr, err := kube.ListFirstGVR(ctx, kueueWorkloadGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			log.V(1).Info("Kueue Workload list skipped", "error", err)
@@ -359,24 +368,6 @@ func (c *k8sUpgradeGangGuardCheck) scanKueueWorkloads(ctx context.Context, log l
 		})
 	}
 	return out, nil
-}
-
-// safeAllUnstructured wraps c.AllUnstructured so fake dynamic clients that panic
-// on unregistered GVRs map cleanly to NotFound (kube.IsCRDAbsent). Production
-// dynamic clients never panic and return real 404/NoMatch/403/5xx errors.
-func (c *k8sUpgradeGangGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
 }
 
 func (c *k8sUpgradeGangGuardCheck) gangAgedAtLeast(since time.Time, u *unstructured.Unstructured, prefix string, now time.Time, liveFirstSeen map[string]bool, log logr.Logger) bool {
@@ -462,8 +453,9 @@ func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, log logr.Logg
 			break
 		}
 		cooldownKey := "upgradegang." + f.ns + "." + f.kind + "." + f.name + "." + f.reason
+		eventNS := cmp.Or(f.ns, "kube-system")
 		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, upgradeGangEventCooldown, now, kube.WarningEvent{
-			Namespace: f.ns,
+			Namespace: eventNS,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,
 				Kind:       f.kind,

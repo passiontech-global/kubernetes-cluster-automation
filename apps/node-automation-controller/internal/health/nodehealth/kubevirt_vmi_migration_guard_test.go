@@ -1,0 +1,304 @@
+package nodehealth
+
+import (
+	"maps"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func kubevirtListKinds() map[schema.GroupVersionResource]string {
+	kinds := maps.Clone(testutil.DynListKinds())
+	kinds[kubevirtGVRVMI] = "VirtualMachineInstanceList"
+	kinds[kubevirtGVRVMIMigration] = "VirtualMachineInstanceMigrationList"
+	return kinds
+}
+
+func kubevirtMakeVMI(ns, name, nodeName, liveMigratable string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachineInstance",
+		"metadata": map[string]any{
+			"namespace": ns,
+			"name":      name,
+			"uid":       "vmi-" + ns + "-" + name,
+		},
+		"status": map[string]any{
+			"phase":    "Running",
+			"nodeName": nodeName,
+			"conditions": []any{map[string]any{
+				"type":   "LiveMigratable",
+				"status": liveMigratable,
+			}},
+		},
+	}}
+}
+
+func kubevirtMakeMigration(ns, name, vmiName, phase string, since time.Time) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubevirt.io/v1",
+		"kind":       "VirtualMachineInstanceMigration",
+		"metadata": map[string]any{
+			"namespace":         ns,
+			"name":              name,
+			"uid":               "mig-" + ns + "-" + name,
+			"creationTimestamp": since.Format(time.RFC3339),
+		},
+		"spec": map[string]any{
+			"vmiName": vmiName,
+		},
+		"status": map[string]any{
+			"phase": phase,
+			"phaseTransitionTimestamps": []any{map[string]any{
+				"phase":                    phase,
+				"phaseTransitionTimestamp": since.Format(time.RFC3339),
+			}},
+		},
+	}}
+}
+
+func TestKubeVirtVMIMigrationGuardStrictPresenceGate(t *testing.T) {
+	kubevirtDegradedGauge.Reset()
+	t.Cleanup(kubevirtDegradedGauge.Reset)
+
+	var nodeLists, podLists atomic.Int32
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		nodeLists.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		podLists.Add(1)
+		return false, nil, nil
+	})
+	dyn := testutil.NewFakeDyn(kubevirtListKinds())
+	dyn.PrependReactor("list", "virtualmachineinstances", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubevirt.io", Resource: "virtualmachineinstances"}, "")
+	})
+	dyn.PrependReactor("list", "virtualmachineinstancemigrations", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubevirt.io", Resource: "virtualmachineinstancemigrations"}, "")
+	})
+
+	p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
+	chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean Pass when KubeVirt absent, got %+v", res)
+	}
+	if nodeLists.Load() != 0 || podLists.Load() != 0 {
+		t.Fatalf("expected ZERO node/pod lists when KubeVirt absent, got nodes=%d pods=%d", nodeLists.Load(), podLists.Load())
+	}
+}
+
+func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
+	kubevirtDegradedGauge.Reset()
+	t.Cleanup(kubevirtDegradedGauge.Reset)
+	now := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+
+	cordonedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "virt-node-1"},
+		Spec:       corev1.NodeSpec{Unschedulable: true},
+	}
+	activeNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "virt-node-2"},
+	}
+	vmiBlocked := kubevirtMakeVMI("vms", "win-vm", "virt-node-1", "False")
+	vmiOK := kubevirtMakeVMI("vms", "linux-vm", "virt-node-2", "True")
+	migStuck := kubevirtMakeMigration("vms", "mig-stuck", "linux-vm", "Running", now.Add(-35*time.Minute))
+	migYoung := kubevirtMakeMigration("vms", "mig-young", "linux-vm", "Running", now.Add(-10*time.Minute))
+
+	handlerUnready := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kubevirt",
+			Name:      "virt-handler-n2",
+			UID:       "vh-2",
+			Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+		},
+		Spec: corev1.PodSpec{NodeName: "virt-node-2"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(cordonedNode, activeNode, handlerUnready)
+	dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmiBlocked, vmiOK, migStuck, migYoung)
+	p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
+	probetest.FreezeNow(p.Deps, now)
+	chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected FAIL, got %+v", res)
+	}
+	if strings.Contains(res.Why, "mig-young") {
+		t.Fatalf("young migration <=30m should not trigger: %s", res.Why)
+	}
+
+	for _, want := range []struct{ kind, ns, name, reason string }{
+		{"VirtualMachineInstanceMigration", "vms", "mig-stuck", kubevirtReasonMigrationStuck},
+		{"VirtualMachineInstance", "vms", "win-vm", kubevirtReasonVMIBlockingDrain},
+		{"Pod", "kubevirt", "virt-handler-n2", kubevirtReasonHandlerUnready},
+	} {
+		if g := probetest.FindMetric(t, "node_automation_kubevirt_migration_degraded", map[string]string{
+			"kind": want.kind, "namespace": want.ns, "name": want.name, "reason": want.reason,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected gauge=1 for %+v, got %v", want, g)
+		}
+	}
+
+	// Recover all -> Pass + pruned gauges.
+	_ = dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").Delete(ctx, "mig-stuck", metav1.DeleteOptions{})
+	_ = dyn.Resource(kubevirtGVRVMI).Namespace("vms").Delete(ctx, "win-vm", metav1.DeleteOptions{})
+	handlerUnready.Status.Conditions[0].Status = corev1.ConditionTrue
+	_, _ = cs.CoreV1().Pods("kubevirt").UpdateStatus(ctx, handlerUnready, metav1.UpdateOptions{})
+
+	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res2.Pass || res2.Infra != nil {
+		t.Fatalf("expected Pass after recovery, got %+v", res2)
+	}
+}
+
+func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
+	now := time.Date(2026, 12, 1, 19, 0, 0, 0, time.UTC)
+
+	t.Run("cancels stuck migration and bounces virt-handler while never deleting live VMI", func(t *testing.T) {
+		kubevirtDegradedGauge.Reset()
+		t.Cleanup(kubevirtDegradedGauge.Reset)
+		t.Setenv(kubevirtHealEnv, "true")
+
+		// Node is cordoned >45m ago so it does not trip maintenance hold, allowing
+		// drain-unblock / migration cancel testing while verifying live VMI is untouched.
+		oldCordoned := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "virt-node-1"},
+			Spec: corev1.NodeSpec{
+				Unschedulable: true,
+				Taints: []corev1.Taint{{
+					Key:       corev1.TaintNodeUnschedulable,
+					Effect:    corev1.TaintEffectNoSchedule,
+					TimeAdded: &metav1.Time{Time: now.Add(-2 * time.Hour)},
+				}},
+			},
+		}
+		vmiBlocked := kubevirtMakeVMI("vms", "win-vm", "virt-node-1", "False")
+		migStuck := kubevirtMakeMigration("vms", "mig-stuck", "win-vm", "PreparingTarget", now.Add(-40*time.Minute))
+		handlerUnready := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kubevirt",
+				Name:      "virt-handler-n1",
+				UID:       "vh-1",
+				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+			},
+			Spec: corev1.PodSpec{NodeName: "virt-node-1"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(oldCordoned, handlerUnready)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+
+		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmiBlocked, migStuck)
+		var vmiDeletes atomic.Int32
+		dyn.PrependReactor("delete", "virtualmachineinstances", func(ktesting.Action) (bool, runtime.Object, error) {
+			vmiDeletes.Add(1)
+			return false, nil, nil
+		})
+
+		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL verdict")
+		}
+		if vmiDeletes.Load() != 0 {
+			t.Fatalf("CRITICAL: live VirtualMachineInstance must NEVER be deleted, got %d deletes", vmiDeletes.Load())
+		}
+		// Migration CR must be cancelled (deleted).
+		migs, err := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(ctx, metav1.ListOptions{})
+		if err != nil || len(migs.Items) != 0 {
+			t.Fatalf("expected stuck migration CR deleted, got %d (err=%v)", len(migs.Items), err)
+		}
+		// Live VMI must still exist.
+		vmis, err := dyn.Resource(kubevirtGVRVMI).Namespace("vms").List(ctx, metav1.ListOptions{})
+		if err != nil || len(vmis.Items) != 1 {
+			t.Fatalf("expected live VMI preserved, got %d (err=%v)", len(vmis.Items), err)
+		}
+		if evicts.Load() != 1 {
+			t.Fatalf("expected 1 virt-handler eviction, got %d", evicts.Load())
+		}
+	})
+
+	t.Run("dry-run suppresses migration delete and virt-handler eviction", func(t *testing.T) {
+		kubevirtDegradedGauge.Reset()
+		t.Cleanup(kubevirtDegradedGauge.Reset)
+		t.Setenv(kubevirtHealEnv, "true")
+		heal.ConfigureDryRun(false, map[string]bool{CheckNameKubeVirtVMIMigrationGuard: true})
+		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "virt-node-2"}}
+		vmi := kubevirtMakeVMI("vms", "linux-vm", "virt-node-2", "True")
+		migStuck := kubevirtMakeMigration("vms", "mig-stuck", "linux-vm", "Running", now.Add(-40*time.Minute))
+		handlerUnready := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kubevirt",
+				Name:      "virt-handler-n2",
+				UID:       "vh-2",
+				Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+			},
+			Spec: corev1.PodSpec{NodeName: "virt-node-2"},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			},
+		}
+
+		cs := fake.NewSimpleClientset(node, handlerUnready)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi, migStuck)
+		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		if evicts.Load() != 0 {
+			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
+		}
+		migs, _ := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(ctx, metav1.ListOptions{})
+		if len(migs.Items) != 1 {
+			t.Fatalf("expected migration CR preserved under dry-run, got %d", len(migs.Items))
+		}
+	})
+}

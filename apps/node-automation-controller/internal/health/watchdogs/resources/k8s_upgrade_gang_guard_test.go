@@ -26,6 +26,10 @@ func gangListKinds() map[schema.GroupVersionResource]string {
 	kinds[gvrPodGroupV1Alpha2] = "PodGroupList"
 	kinds[gvrPodGroupV1Alpha1] = "PodGroupList"
 	kinds[gvrKueueWorkload] = "WorkloadList"
+	kinds[gvrKueueClusterQueueV1Beta2] = "ClusterQueueList"
+	kinds[gvrKueueClusterQueueV1Beta1] = "ClusterQueueList"
+	kinds[gvrKueueLocalQueueV1Beta2] = "LocalQueueList"
+	kinds[gvrKueueLocalQueueV1Beta1] = "LocalQueueList"
 	return kinds
 }
 
@@ -281,5 +285,99 @@ func TestK8sUpgradeGangGuardKueueV1Beta2PreferredAndV1Beta1Fallback(t *testing.T
 		"namespace": "ml", "kind": "Workload", "name": "wl-v1beta1", "reason": reasonKueueWorkloadStuck,
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected gauge=1 for v1beta1 fallback Workload, got %v", m)
+	}
+}
+
+func TestK8sUpgradeGangGuardKueueQueuesAndCohortStarvation(t *testing.T) {
+	base := time.Date(2026, 12, 1, 23, 0, 0, 0, time.UTC)
+	k8sUpgradeGangIssueGauge.Reset()
+	t.Cleanup(k8sUpgradeGangIssueGauge.Reset)
+
+	cqInactive := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-inactive", "uid": "cq-1"},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{"type": "Active", "status": "False"}},
+		},
+	}}
+	cqStarved := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "cq-starved", "uid": "cq-2"},
+		"spec":       map[string]any{"cohort": "gpu-cohort"},
+		"status": map[string]any{
+			"conditions":        []any{map[string]any{"type": "Active", "status": "True"}},
+			"pendingWorkloads":  int64(4),
+			"admittedWorkloads": int64(0),
+		},
+	}}
+	lqDangling := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "LocalQueue",
+		"metadata":   map[string]any{"namespace": "ml", "name": "lq-bad", "uid": "lq-1"},
+		"spec":       map[string]any{"clusterQueue": "deleted-cq"},
+	}}
+	lqOK := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "LocalQueue",
+		"metadata":   map[string]any{"namespace": "ml", "name": "lq-ok", "uid": "lq-2"},
+		"spec":       map[string]any{"clusterQueue": "cq-starved"},
+	}}
+
+	cs := fake.NewSimpleClientset()
+	dyn := testutil.NewFakeDyn(gangListKinds(), cqInactive, cqStarved, lqDangling, lqOK)
+	p := testProberDyn(cs, dyn)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p)
+
+	// Sweep 1 (T0): cq-inactive + lq-bad fire immediately; cq-starved arms firstSeen (needs >=30m).
+	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected FAIL on inactive CQ and dangling LQ, got %+v", res1)
+	}
+	if strings.Contains(res1.Why, "cq-starved") || strings.Contains(res1.Why, "lq-ok") {
+		t.Fatalf("cq-starved (<30m) and lq-ok must not fire at T0: %s", res1.Why)
+	}
+	for _, want := range []struct{ ns, kind, name, reason string }{
+		{"", "ClusterQueue", "cq-inactive", reasonKueueClusterQueueInactive},
+		{"ml", "LocalQueue", "lq-bad", reasonKueueLocalQueueMissingCQ},
+	} {
+		if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+			"namespace": want.ns, "kind": want.kind, "name": want.name, "reason": want.reason,
+		}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected gauge=1 for %+v, got %v", want, m)
+		}
+	}
+
+	// Sweep 2 (+31m): cohort starvation now >=30m -> fires!
+	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
+	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	if res2.Pass || !strings.Contains(res2.Why, "cq-starved") {
+		t.Fatalf("expected cq-starved cohort starvation after 31m, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_k8s_upgrade_gang_issue", map[string]string{
+		"namespace": "", "kind": "ClusterQueue", "name": "cq-starved", "reason": reasonKueueCohortStarvation,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected gauge=1 for cohort starvation, got %v", m)
+	}
+
+	// Verify v1beta1 fallback when v1beta2 ClusterQueue/LocalQueue returns 404.
+	cqV1B1 := cqInactive.DeepCopy()
+	cqV1B1.SetAPIVersion("kueue.x-k8s.io/v1beta1")
+	cqV1B1.SetName("cq-v1b1")
+	dyn2 := testutil.NewFakeDyn(gangListKinds(), cqV1B1)
+	dyn2.PrependReactor("list", "clusterqueues", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetResource().Version == "v1beta2" {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "clusterqueues"}, "")
+		}
+		return false, nil, nil
+	})
+	p2 := testProberDyn(fake.NewSimpleClientset(), dyn2)
+	probetest.FreezeNow(p2.Deps, base)
+	chk2 := probetest.MustCheck[*k8sUpgradeGangGuardCheck](t, p2)
+	res3 := probetest.RunCheck(ctx, p2.Deps, chk2)
+	if res3.Pass || !strings.Contains(res3.Why, "cq-v1b1") {
+		t.Fatalf("expected v1beta1 fallback ClusterQueue detection, got %+v", res3)
 	}
 }

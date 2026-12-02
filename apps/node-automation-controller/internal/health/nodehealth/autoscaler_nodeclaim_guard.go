@@ -81,7 +81,8 @@ func init() {
 		nodeClaimPoolSaturatedGauge,
 		nodeClaimConsolidationThrashGauge,
 		capiPausedForgottenGauge,
-		cloudNetworkQuotaExhaustedGauge)
+		cloudNetworkQuotaExhaustedGauge,
+		nodeClaimNodeClassDriftGauge)
 }
 
 type nodeClaimGuardCheck struct {
@@ -96,6 +97,7 @@ type nodeClaimGuardCheck struct {
 	emittedThrash     state.GaugeLedger[string]
 	emittedCAPIPaused state.GaugeLedger[string]
 	emittedCloudQuota state.GaugeLedger[string]
+	emittedNodeClass  state.GaugeLedger[string]
 	eventCooldown     state.CooldownSet
 }
 
@@ -123,12 +125,14 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	var rep probefw.SweepReport
 	var capiPausedRep probefw.SweepReport
 	var cloudQuotaRep probefw.SweepReport
+	var nodeClassRep probefw.SweepReport
 	liveFirstSeen := map[string]bool{}
 	var gcCandidates []nodeClaimGCCandidate
 	hasAutoscalerObjects := false
 	ncOK := false
 	machinesOK := false
 	var capiPausedFailedKinds map[string]bool
+	var nodeClassFailedKinds map[string]bool
 
 	if c.Dyn != nil {
 		var claims []unstructured.Unstructured
@@ -138,7 +142,9 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		hasPools := c.scanKarpenterNodePoolsAndThrash(ctx, log, now, claims, &rep)
 		var hasCAPIObjs bool
 		hasCAPIObjs, capiPausedFailedKinds = c.scanCAPIPausedForgotten(ctx, log, now, &rep, &capiPausedRep, liveFirstSeen)
-		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs
+		var hasNodeClassObjs bool
+		hasNodeClassObjs, nodeClassFailedKinds = c.scanKarpenterNodeClassAndDrift(ctx, log, now, claims, ncOK, &rep, &nodeClassRep, liveFirstSeen)
+		hasAutoscalerObjects = len(claims) > 0 || hasMachines || hasPools || hasCAPIObjs || hasNodeClassObjs
 	}
 	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
 	casOK := c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
@@ -147,17 +153,25 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 		if liveFirstSeen[k] {
 			return true
 		}
-		if !ncOK && strings.HasPrefix(k, "nc/") {
+		if !ncOK && (strings.HasPrefix(k, "nc/") || strings.HasPrefix(k, "nc-drift/")) {
 			return true
 		}
 		if !machinesOK && strings.HasPrefix(k, "machine/") {
 			return true
 		}
-		if c.Dyn == nil && strings.HasPrefix(k, "capi-paused/") {
+		if c.Dyn == nil && (strings.HasPrefix(k, "capi-paused/") || strings.HasPrefix(k, "nodeclass/") || strings.HasPrefix(k, "nodepool/")) {
 			return true
 		}
 		for kind := range capiPausedFailedKinds {
 			if strings.HasPrefix(k, "capi-paused/"+kind+"/") {
+				return true
+			}
+		}
+		for kind := range nodeClassFailedKinds {
+			if kind == "NodePool" && strings.HasPrefix(k, "nodepool/") {
+				return true
+			}
+			if strings.HasPrefix(k, "nodeclass/"+kind+"/") {
 				return true
 			}
 		}
@@ -173,23 +187,13 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	capiPausedRep.Close(&c.emittedCAPIPaused, capiPausedForgottenGauge.DeleteLabelValues)
 	cloudQuotaRep.Close(&c.emittedCloudQuota, cloudNetworkQuotaExhaustedGauge.DeleteLabelValues)
+	nodeClassRep.Close(&c.emittedNodeClass, nodeClaimNodeClassDriftGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, nodeClaimStuckGauge.DeleteLabelValues,
 		"autoscaler nodeclaim/machine issues: ", ", ")
 }
 
-func (c *nodeClaimGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
+func (c *nodeClaimGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) ([]unstructured.Unstructured, error) {
+	return c.SafeAllUnstructured(ctx, gvr)
 }
 
 func (c *nodeClaimGuardCheck) scanNodeClaims(
@@ -199,7 +203,7 @@ func (c *nodeClaimGuardCheck) scanNodeClaims(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) ([]nodeClaimGCCandidate, []unstructured.Unstructured, bool) {
-	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.safeAllUnstructured)
+	claims, gvr, err := kube.ListFirstGVR(ctx, kube.KarpenterNodeClaimGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil, true
@@ -263,7 +267,7 @@ func (c *nodeClaimGuardCheck) scanCAPIMachines(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (bool, bool) {
-	machines, err := c.safeAllUnstructured(ctx, kube.GVRCAPIMachine)
+	machines, err := c.SafeAllUnstructured(ctx, kube.GVRCAPIMachine)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return false, true
