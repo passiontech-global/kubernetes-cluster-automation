@@ -139,7 +139,7 @@ jobs:
           while IFS= read -r p; do
             case "$p" in
               "" ) continue ;;
-              mise.toml)
+              mise.toml|.github/workflows/*)
                 scan_hk=true; scan_jinja=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
               libs/hostkit/concourseauth/*.go)
                 scan_hk=true; scan_whd=true; scan_nac=true ;;

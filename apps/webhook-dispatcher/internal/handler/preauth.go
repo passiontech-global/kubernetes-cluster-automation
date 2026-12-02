@@ -91,13 +91,20 @@ func (h *Handler) effectiveMaxPreAuthPerIP() int {
 	return DefaultMaxPreAuthPerIP
 }
 
+func normalizeProxyPrefix(pfx netip.Prefix) netip.Prefix {
+	if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+		return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+	}
+	return pfx
+}
+
 func (h *Handler) isTrustedProxy(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap()
 	for _, pfx := range h.trustedProxyCIDRs {
-		if pfx.Contains(addr) {
+		if normalizeProxyPrefix(pfx).Contains(addr) {
 			return true
 		}
 	}
@@ -119,6 +126,9 @@ func parseClientAddr(raw string) (netip.Addr, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return netip.Addr{}, false
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = s[1 : len(s)-1]
 	}
 	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
 		return a.Unmap(), true

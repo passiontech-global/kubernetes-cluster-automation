@@ -94,3 +94,7 @@ func TestDiffSets(t *testing.T) {
 		t.Fatalf("stale = %v, want [c]", stale)
 	}
 }
+
+func TestGovulncheckMapping(t *testing.T) {
+	CheckGovulncheckMapping(t)
+}

@@ -81,13 +81,18 @@ func parseConsumerArms(text string) ([]consumerArm, string) {
 	return arms, ""
 }
 
-func readConsumerArms(t *testing.T, root string) []consumerArm {
+func readCIWorkflow(t *testing.T, root string) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(root, ciWorkflowRel))
 	if err != nil {
 		t.Fatalf("read %s: %v", ciWorkflowRel, err)
 	}
-	arms, errMsg := parseConsumerArms(string(raw))
+	return string(raw)
+}
+
+func readConsumerArms(t *testing.T, root string) []consumerArm {
+	t.Helper()
+	arms, errMsg := parseConsumerArms(readCIWorkflow(t, root))
 	if errMsg != "" {
 		t.Fatalf("%s in %s", errMsg, ciWorkflowRel)
 	}
@@ -217,11 +222,85 @@ func CheckMiseTomlConsumers(t *testing.T) {
 	}
 }
 
+func readDeclaredLibs(t *testing.T, root, rel string) map[string]bool {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	out := map[string]bool{}
+	for _, m := range pathEntryRe.FindAllStringSubmatch(string(raw), -1) {
+		out[strings.TrimSuffix(m[1], "/**")] = true
+	}
+	if len(out) == 0 {
+		t.Fatalf("no libs/ paths parsed from %s", rel)
+	}
+	return out
+}
+
+// CheckAppDockerDetectAgainstWorkflow asserts ci.yml's consumers()
+// agrees with release-<app>.yml's declared libs/ paths for one app,
+// avoiding redundant repo-wide `go list -deps` invocations in app tests.
+func CheckAppDockerDetectAgainstWorkflow(t *testing.T, app string) {
+	t.Helper()
+	root := RepoRoot(t)
+	declared := readDeclaredLibs(t, root, ".github/workflows/release-"+app+".yml")
+	arms := readConsumerArms(t, root)
+
+	check := func(probe, key string) {
+		t.Helper()
+		want := declared[key]
+		got := slices.Contains(consumersFor(arms, probe), app)
+		if got != want {
+			t.Errorf("ci.yml consumers(%q) includes %s = %v, want %v", probe, app, got, want)
+		}
+	}
+
+	for _, mf := range moduleFiles {
+		check(mf, mf)
+	}
+	for _, dir := range []string{"libs/hostkit", "libs/jinja"} {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				if dir == "libs/jinja" && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+					check(dir+"/"+e.Name(), "libs/jinja")
+				}
+				continue
+			}
+			lib := dir + "/" + e.Name()
+			key := lib
+			if dir == "libs/jinja" {
+				key = "libs/jinja"
+			}
+			check(lib+"/probe.go", key)
+		}
+	}
+}
+
+type rawCaseArm struct {
+	patterns []*regexp.Regexp
+	body     string
+}
+
 type koDetectArm struct {
 	patterns   []*regexp.Regexp
 	isContinue bool
 	nac        bool
 	wd         bool
+}
+
+type govulncheckArm struct {
+	patterns   []*regexp.Regexp
+	isContinue bool
+	hk         bool
+	jinja      bool
+	whd        bool
+	nac        bool
+	nha        bool
 }
 
 func bashCasePatternToRegex(pat string) (*regexp.Regexp, error) {
@@ -244,48 +323,42 @@ func bashCasePatternToRegex(pat string) (*regexp.Regexp, error) {
 	return regexp.Compile(b.String())
 }
 
-func parseKoDetectArms(text string) ([]koDetectArm, string) {
-	idIdx := strings.Index(text, "id: ko-detect")
-	if idIdx < 0 {
-		return nil, "id: ko-detect not found"
+func parseCaseBlock(text, anchor string) ([]rawCaseArm, string) {
+	idx := strings.Index(text, anchor)
+	if idx < 0 {
+		return nil, anchor + " not found"
 	}
-	sub := text[idIdx:]
+	sub := text[idx:]
 	caseIdx := strings.Index(sub, `case "$p" in`)
 	if caseIdx < 0 {
-		return nil, `case "$p" in not found under ko-detect`
+		return nil, `case "$p" in not found under ` + anchor
 	}
 	body := sub[caseIdx+len(`case "$p" in`):]
 	esacIdx := strings.Index(body, "esac")
 	if esacIdx < 0 {
-		return nil, "esac not found under ko-detect"
+		return nil, "esac not found under " + anchor
 	}
-	caseBody := body[:esacIdx]
 
-	var arms []koDetectArm
-	for rawArm := range strings.SplitSeq(caseBody, ";;") {
+	var arms []rawCaseArm
+	for rawArm := range strings.SplitSeq(body[:esacIdx], ";;") {
 		trimmed := strings.TrimSpace(rawArm)
 		if trimmed == "" {
 			continue
 		}
 		paren := strings.IndexByte(trimmed, ')')
 		if paren < 0 {
-			return nil, "malformed ko-detect case arm: " + trimmed
+			return nil, "malformed case arm under " + anchor + ": " + trimmed
 		}
-		patList := strings.TrimSpace(trimmed[:paren])
-		armBody := strings.TrimSpace(trimmed[paren+1:])
-
-		var arm koDetectArm
-		arm.isContinue = strings.Contains(armBody, "continue")
-		arm.nac = strings.Contains(armBody, "nac=true")
-		arm.wd = strings.Contains(armBody, "wd=true")
-		for p := range strings.SplitSeq(patList, "|") {
+		var arm rawCaseArm
+		arm.body = strings.TrimSpace(trimmed[paren+1:])
+		for p := range strings.SplitSeq(strings.TrimSpace(trimmed[:paren]), "|") {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
 			re, err := bashCasePatternToRegex(p)
 			if err != nil {
-				return nil, "compile ko-detect pattern " + p + ": " + err.Error()
+				return nil, "compile pattern " + p + ": " + err.Error()
 			}
 			arm.patterns = append(arm.patterns, re)
 		}
@@ -294,18 +367,51 @@ func parseKoDetectArms(text string) ([]koDetectArm, string) {
 		}
 	}
 	if len(arms) == 0 {
-		return nil, "no ko-detect case arms parsed"
+		return nil, "no case arms parsed under " + anchor
+	}
+	return arms, ""
+}
+
+func parseKoDetectArms(text string) ([]koDetectArm, string) {
+	rawArms, errMsg := parseCaseBlock(text, "id: ko-detect")
+	if errMsg != "" {
+		return nil, errMsg
+	}
+	arms := make([]koDetectArm, 0, len(rawArms))
+	for _, r := range rawArms {
+		arms = append(arms, koDetectArm{
+			patterns:   r.patterns,
+			isContinue: strings.Contains(r.body, "continue"),
+			nac:        strings.Contains(r.body, "nac=true"),
+			wd:         strings.Contains(r.body, "wd=true"),
+		})
+	}
+	return arms, ""
+}
+
+func parseGovulncheckArms(text string) ([]govulncheckArm, string) {
+	rawArms, errMsg := parseCaseBlock(text, "name: Run govulncheck")
+	if errMsg != "" {
+		return nil, errMsg
+	}
+	arms := make([]govulncheckArm, 0, len(rawArms))
+	for _, r := range rawArms {
+		arms = append(arms, govulncheckArm{
+			patterns:   r.patterns,
+			isContinue: strings.Contains(r.body, "continue"),
+			hk:         strings.Contains(r.body, "scan_hk=true"),
+			jinja:      strings.Contains(r.body, "scan_jinja=true"),
+			whd:        strings.Contains(r.body, "scan_whd=true"),
+			nac:        strings.Contains(r.body, "scan_nac=true"),
+			nha:        strings.Contains(r.body, "scan_nha=true"),
+		})
 	}
 	return arms, ""
 }
 
 func readKoDetectArms(t *testing.T, root string) []koDetectArm {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(root, ciWorkflowRel))
-	if err != nil {
-		t.Fatalf("read %s: %v", ciWorkflowRel, err)
-	}
-	arms, errMsg := parseKoDetectArms(string(raw))
+	arms, errMsg := parseKoDetectArms(readCIWorkflow(t, root))
 	if errMsg != "" {
 		t.Fatalf("%s in %s", errMsg, ciWorkflowRel)
 	}
@@ -336,28 +442,45 @@ func CheckKoDetect(t *testing.T) {
 	}
 	root := RepoRoot(t)
 	arms := readKoDetectArms(t, root)
-	nacLibs := appLibImports(t, root, "node-automation-controller")
-	wdLibs := appLibImports(t, root, "webhook-dispatcher")
+	verifyKoDetectApp(t, arms, root, "node-automation-controller", appLibImports(t, root, "node-automation-controller"))
+	verifyKoDetectApp(t, arms, root, "webhook-dispatcher", appLibImports(t, root, "webhook-dispatcher"))
+}
 
-	hasHostkit := func(libs map[string]bool) bool {
-		for lib := range libs {
-			if strings.HasPrefix(lib, "libs/hostkit/") {
-				return true
-			}
-		}
-		return false
+// CheckAppKoDetectAgainstWorkflow asserts ci.yml's ko-detect case
+// block agrees with release-<app>.yml's declared libs/ paths.
+func CheckAppKoDetectAgainstWorkflow(t *testing.T, app string) {
+	t.Helper()
+	root := RepoRoot(t)
+	arms := readKoDetectArms(t, root)
+	declared := readDeclaredLibs(t, root, ".github/workflows/release-"+app+".yml")
+	verifyKoDetectApp(t, arms, root, app, declared)
+}
+
+func verifyKoDetectApp(t *testing.T, arms []koDetectArm, root, app string, libs map[string]bool) {
+	t.Helper()
+	if app != "node-automation-controller" && app != "webhook-dispatcher" {
+		t.Fatalf("unsupported ko app %q", app)
 	}
-
-	assertKo := func(path string, wantNAC, wantWD bool) {
+	assertApp := func(path string, want bool) {
 		t.Helper()
-		gotNAC, gotWD := koDetectFor(arms, path)
-		if gotNAC != wantNAC || gotWD != wantWD {
-			t.Errorf("ko-detect(%q) = (nac=%v, wd=%v), want (nac=%v, wd=%v)",
-				path, gotNAC, gotWD, wantNAC, wantWD)
+		nac, wd := koDetectFor(arms, path)
+		got := nac
+		if app == "webhook-dispatcher" {
+			got = wd
+		}
+		if got != want {
+			t.Errorf("ko-detect(%q) %s = %v, want %v", path, app, got, want)
 		}
 	}
 
-	// Every libs/hostkit/* subdir on disk must match exact cmd deps.
+	hasHostkit := false
+	for lib := range libs {
+		if strings.HasPrefix(lib, "libs/hostkit/") {
+			hasHostkit = true
+			break
+		}
+	}
+
 	hkEntries, err := os.ReadDir(filepath.Join(root, "libs/hostkit"))
 	if err != nil {
 		t.Fatalf("read libs/hostkit: %v", err)
@@ -367,19 +490,15 @@ func CheckKoDetect(t *testing.T) {
 			continue
 		}
 		lib := "libs/hostkit/" + e.Name()
-		wantNAC := nacLibs[lib]
-		wantWD := wdLibs[lib]
-		assertKo(lib+"/probe.go", wantNAC, wantWD)
-		assertKo(lib+"/sub/probe.go", wantNAC, wantWD)
-		assertKo(lib+"/probe_test.go", false, false)
+		want := libs[lib]
+		assertApp(lib+"/probe.go", want)
+		assertApp(lib+"/sub/probe.go", want)
+		assertApp(lib+"/probe_test.go", false)
 	}
-
-	// libs/hostkit/go.{mod,sum} affect every hostkit consumer.
 	for _, mf := range moduleFiles {
-		assertKo(mf, hasHostkit(nacLibs), hasHostkit(wdLibs))
+		assertApp(mf, hasHostkit)
 	}
 
-	// libs/jinja is not imported by either ko-built app.
 	jinjaEntries, err := os.ReadDir(filepath.Join(root, "libs/jinja"))
 	if err != nil {
 		t.Fatalf("read libs/jinja: %v", err)
@@ -388,22 +507,86 @@ func CheckKoDetect(t *testing.T) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
-		assertKo("libs/jinja/"+e.Name(), nacLibs["libs/jinja"], wdLibs["libs/jinja"])
+		assertApp("libs/jinja/"+e.Name(), libs["libs/jinja"])
 	}
-	assertKo("libs/jinja/probe.go", nacLibs["libs/jinja"], wdLibs["libs/jinja"])
+	assertApp("libs/jinja/probe.go", libs["libs/jinja"])
 
-	// App subtrees, non-ko app, mise.toml, and ignored files (*.md, *_test.go).
-	assertKo("apps/node-automation-controller/cmd/manager/main.go", true, false)
-	assertKo("apps/node-automation-controller/go.mod", true, false)
-	assertKo("apps/node-automation-controller/cmd/manager/main_test.go", false, false)
-	assertKo("apps/node-automation-controller/docs/env.md", false, false)
+	for _, other := range appsUnderTest {
+		want := other == app
+		assertApp("apps/"+other+"/cmd/probe.go", want)
+		assertApp("apps/"+other+"/go.mod", want)
+		assertApp("apps/"+other+"/cmd/probe_test.go", false)
+		assertApp("apps/"+other+"/docs/env.md", false)
+	}
+	assertApp("mise.toml", true)
+	assertApp("README.md", false)
+}
 
-	assertKo("apps/webhook-dispatcher/cmd/dispatcher/main.go", false, true)
-	assertKo("apps/webhook-dispatcher/go.mod", false, true)
-	assertKo("apps/webhook-dispatcher/cmd/dispatcher/main_test.go", false, false)
-	assertKo("apps/webhook-dispatcher/docs/env.md", false, false)
+func govulncheckFor(arms []govulncheckArm, path string) (hk, jinja, whd, nac, nha bool) {
+	for _, arm := range arms {
+		for _, re := range arm.patterns {
+			if re.MatchString(path) {
+				if arm.isContinue {
+					return false, false, false, false, false
+				}
+				return arm.hk, arm.jinja, arm.whd, arm.nac, arm.nha
+			}
+		}
+	}
+	return false, false, false, false, false
+}
 
-	assertKo("apps/node-host-agent/cmd/agent/main.go", false, false)
-	assertKo("mise.toml", true, true)
-	assertKo("README.md", false, false)
+// CheckGovulncheckMapping asserts ci.yml's PR govulncheck case block
+// triggers scans for every module affected by a changed path, including
+// ci.yml/mise.toml edits, all app consumers of libs/hostkit/* and
+// libs/jinja, and test-only hostkit packages (envdoc, releaseglob).
+func CheckGovulncheckMapping(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("go toolchain not in PATH: %v", err)
+	}
+	root := RepoRoot(t)
+	arms, errMsg := parseGovulncheckArms(readCIWorkflow(t, root))
+	if errMsg != "" {
+		t.Fatalf("%s in %s", errMsg, ciWorkflowRel)
+	}
+	appLibs := map[string]map[string]bool{}
+	for _, app := range appsUnderTest {
+		appLibs[app] = appLibImports(t, root, app)
+	}
+	assertScan := func(path string, wantHK, wantJinja, wantWHD, wantNAC, wantNHA bool) {
+		t.Helper()
+		hk, jinja, whd, nac, nha := govulncheckFor(arms, path)
+		if hk != wantHK || jinja != wantJinja || whd != wantWHD || nac != wantNAC || nha != wantNHA {
+			t.Errorf("govulncheck(%q) = (hk=%v, jinja=%v, whd=%v, nac=%v, nha=%v), want (%v, %v, %v, %v, %v)",
+				path, hk, jinja, whd, nac, nha, wantHK, wantJinja, wantWHD, wantNAC, wantNHA)
+		}
+	}
+	assertScan("mise.toml", true, true, true, true, true)
+	assertScan(".github/workflows/ci.yml", true, true, true, true, true)
+	hkEntries, err := os.ReadDir(filepath.Join(root, "libs/hostkit"))
+	if err != nil {
+		t.Fatalf("read libs/hostkit: %v", err)
+	}
+	for _, e := range hkEntries {
+		if !e.IsDir() {
+			continue
+		}
+		lib := "libs/hostkit/" + e.Name()
+		whd, nac, nha := appLibs["webhook-dispatcher"][lib], appLibs["node-automation-controller"][lib], appLibs["node-host-agent"][lib]
+		assertScan(lib+"/probe.go", true, false, whd, nac, nha)
+		assertScan(lib+"/sub/probe.go", true, false, whd, nac, nha)
+	}
+	for _, mf := range moduleFiles {
+		assertScan(mf, true, false, true, true, true)
+	}
+	for _, p := range []string{"libs/jinja/probe.go", "libs/jinja/go.mod", "libs/jinja/go.sum"} {
+		assertScan(p, false, true,
+			appLibs["webhook-dispatcher"]["libs/jinja"],
+			appLibs["node-automation-controller"]["libs/jinja"],
+			appLibs["node-host-agent"]["libs/jinja"])
+	}
+	assertScan("apps/webhook-dispatcher/cmd/dispatcher/main.go", false, false, true, false, false)
+	assertScan("apps/node-automation-controller/cmd/manager/main.go", false, false, false, true, false)
+	assertScan("apps/node-host-agent/cmd/agent/main.go", false, false, false, false, true)
 }
