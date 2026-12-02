@@ -21,13 +21,35 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
-	t.Run("disabled_by_default_zero_http", func(t *testing.T) {
+	t.Run("env_defaults_true_and_opt_out_false", func(t *testing.T) {
+		cs := testutil.FakeKube()
+		def := ConfigFromEnv(EnvDeps{Client: cs})
+		if !def.SpotIMDSEnabled {
+			t.Fatal("expected SpotIMDSEnabled to default true when env is unset")
+		}
+
+		t.Setenv(envnames.EnvSpotIMDSEnabled, "false")
+		optOut := ConfigFromEnv(EnvDeps{Client: cs})
+		if optOut.SpotIMDSEnabled {
+			t.Fatal("expected SpotIMDSEnabled=false when NODE_HOST_AGENT_SPOT_IMDS_ENABLED=false")
+		}
+	})
+
+	t.Run("disabled_opt_out_zero_http", func(t *testing.T) {
+		t.Setenv(envnames.EnvSpotIMDSEnabled, "false")
+		cfg := ConfigFromEnv(EnvDeps{})
+		if cfg.SpotIMDSEnabled {
+			t.Fatal("expected SpotIMDSEnabled=false when opted out via env")
+		}
 		e := fixture(t)
 		var calls atomic.Int32
+		e.r.cfg.SpotIMDSEnabled = cfg.SpotIMDSEnabled
 		e.r.cfg.SpotIMDSProvider = "aws"
 		e.r.cfg.spotIMDSFetchFn = func(context.Context, *http.Request) (int, []byte, error) {
 			calls.Add(1)

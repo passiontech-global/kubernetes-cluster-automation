@@ -347,16 +347,22 @@ func TestPodCgroupPidsPressureDetectGaugeAndSafeEvict(t *testing.T) {
 	}
 }
 
-func TestPodCgroupPidsPressureGaugeBoundedToTenAndEnvDefaultsFalse(t *testing.T) {
+func TestPodCgroupPidsPressureGaugeBoundedToTenAndEnvDefaults(t *testing.T) {
 	cfg := wdeps.ConfigFromEnv(wdeps.EnvDeps{NodeName: "n1"})
-	if cfg.Runtime.CgroupThawEnabled || cfg.Runtime.PidsPressureEvictEnabled {
-		t.Fatal("expected CgroupThawEnabled and PidsPressureEvictEnabled to default false")
+	if !cfg.Runtime.CgroupThawEnabled {
+		t.Fatal("expected CgroupThawEnabled to default true")
 	}
-	t.Setenv(envnames.EnvCgroupThawEnabled, "true")
+	if cfg.Runtime.PidsPressureEvictEnabled {
+		t.Fatal("expected PidsPressureEvictEnabled to default false")
+	}
+	t.Setenv(envnames.EnvCgroupThawEnabled, "false")
 	t.Setenv(envnames.EnvPidsPressureEvictEnabled, "true")
 	cfg = wdeps.ConfigFromEnv(wdeps.EnvDeps{NodeName: "n1"})
-	if !cfg.Runtime.CgroupThawEnabled || !cfg.Runtime.PidsPressureEvictEnabled {
-		t.Fatal("expected EnvCgroupThawEnabled and EnvPidsPressureEvictEnabled env overrides to apply")
+	if cfg.Runtime.CgroupThawEnabled {
+		t.Fatal("expected EnvCgroupThawEnabled=\"false\" opt-out override to apply")
+	}
+	if !cfg.Runtime.PidsPressureEvictEnabled {
+		t.Fatal("expected EnvPidsPressureEvictEnabled=\"true\" env override to apply")
 	}
 
 	var pods []corev1.Pod

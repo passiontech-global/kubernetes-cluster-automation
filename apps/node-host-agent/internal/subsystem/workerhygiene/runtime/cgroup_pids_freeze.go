@@ -7,9 +7,9 @@
 // is absent, immediately no-ops. Maps pod/container cgroups onto live node
 // pods (e.PodByUID()), skipping Terminating and non-Running pods.
 //
-// Both detectors are detect-only by default:
-//   - EnvCgroupThawEnabled (false): opt-in writes "0" to cgroup.freeze behind
-//     HoldLocalAction + per-pod cooldown.
+// Remediation switches:
+//   - EnvCgroupThawEnabled (default true, opt-out with "false"): writes "0"
+//     to cgroup.freeze behind HoldLocalAction + per-pod cooldown.
 //   - EnvPidsPressureEvictEnabled (false): opt-in evicts non-system, non-mirror
 //     offending pods via PolicyV1().Evictions().Evict behind HoldLocalAction +
 //     per-pod cooldown + kubeutil.UIDDeleteOptions.

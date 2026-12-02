@@ -27,7 +27,8 @@ type RuntimeConfig struct {
 	// projected SA token expires in less than this many seconds
 	// gets a SATokenRotationStalled event + a resync nudge.
 	SATokenMinTTLSec int64
-	// Wave-13A opt-in remediation switches (detect-only by default).
+	// Wave-13A remediation switches: CgroupThawEnabled defaults true (opt-out
+	// with "false"); PidsPressureEvictEnabled remains opt-in (default false).
 	CgroupThawEnabled        bool
 	PidsPressureEvictEnabled bool
 }
@@ -59,7 +60,7 @@ func (r *RuntimeConfig) envKnobs(hostPath func(string) string) []envx.Knob {
 			hostPath("/run/systemd/sessions")),
 		envx.Int64Knob(envnames.EnvSATokenMinTTLSec, &r.SATokenMinTTLSec,
 			defaultSATokenMinTTLSec),
-		envx.BoolKnob(envnames.EnvCgroupThawEnabled, &r.CgroupThawEnabled, false),
+		envx.BoolKnob(envnames.EnvCgroupThawEnabled, &r.CgroupThawEnabled, true),
 		envx.BoolKnob(envnames.EnvPidsPressureEvictEnabled, &r.PidsPressureEvictEnabled, false),
 	}
 }

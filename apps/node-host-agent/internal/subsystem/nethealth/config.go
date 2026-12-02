@@ -60,7 +60,7 @@ const (
 	// (same contract as the ProcNetUDP{,6} defaults above).
 	defaultConntrackStatFile = "/proc/1/net/stat/nf_conntrack"
 	// defaultConntrackTableFile is the live conntrack tuple table
-	// used by the opt-in dead-pod UDP DNAT flush (falls back to
+	// used by the dead-pod UDP DNAT flush (falls back to
 	// `conntrack -L -p udp` when absent).
 	defaultConntrackTableFile = "/proc/1/net/nf_conntrack"
 )
@@ -107,14 +107,15 @@ type Config struct {
 	// Coord is the L1↔L3 node coordination handle (optional; nil in
 	// standalone/minimal tests).
 	Coord *nodecoord.Coord
-	// Client is the optional Kubernetes clientset used by opt-in
+	// Client is the optional Kubernetes clientset used by
 	// cluster-aware checks such as dead-pod UDP conntrack DNAT flush.
 	Client kubernetes.Interface
 	// ConntrackTableFile is /proc/1/net/nf_conntrack (falls back to
 	// `conntrack -L -p udp` when missing).
 	ConntrackTableFile string
-	// ConntrackDeadPodUDPFlush opts into targeted `conntrack -D -p udp
-	// --reply-src <dead-ip>` flushes for confirmed dead pod DNAT entries.
+	// ConntrackDeadPodUDPFlush enables targeted `conntrack -D -p udp
+	// --reply-src <dead-ip>` flushes for confirmed dead pod DNAT entries
+	// (default true via ConfigFromEnv; opt-out with "false").
 	ConntrackDeadPodUDPFlush bool
 	// ConntrackPodCIDRs supplements Node.Spec.PodCIDRs when identifying
 	// dead pod IPs no longer present in the apiserver Pod list.

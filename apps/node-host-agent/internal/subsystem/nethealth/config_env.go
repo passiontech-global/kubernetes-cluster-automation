@@ -59,9 +59,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 			d.PathJoin(defaultCiliumSocket)),
 		envx.StringKnob(envnames.EnvSysClassNet, &cfg.sysClassNet,
 			d.PathJoin(defaultSysClassNet)),
-		// Opt-in Wave-9 #1B dead-pod UDP conntrack DNAT flush.
+		// Wave-9 #1B dead-pod UDP conntrack DNAT flush (default true, opt-out with "false").
 		envx.BoolKnob(envnames.EnvConntrackDeadPodUDPFlush,
-			&cfg.ConntrackDeadPodUDPFlush, false),
+			&cfg.ConntrackDeadPodUDPFlush, true),
 		envx.ListKnob(envnames.EnvConntrackPodCIDRs, &cfg.ConntrackPodCIDRs),
 	})
 	return cfg

@@ -32,8 +32,14 @@ func conntrackDNATRow(origSrc, origDst, replySrc, replyDst string) string {
 }
 
 func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
-	t.Run("disabled by default (opt-in gate)", func(t *testing.T) {
+	t.Run("disabled when opted out", func(t *testing.T) {
+		t.Setenv(envnames.EnvConntrackDeadPodUDPFlush, "false")
+		envCfg := ConfigFromEnv(EnvDeps{})
+		if envCfg.ConntrackDeadPodUDPFlush {
+			t.Fatal("ConntrackDeadPodUDPFlush = true when opted out with \"false\"")
+		}
 		e := fixture(t, nil)
+		e.n.cfg.ConntrackDeadPodUDPFlush = envCfg.ConntrackDeadPodUDPFlush
 		cs := testutil.FakeKube(
 			&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
@@ -51,7 +57,7 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 		e.n.Cycle(context.Background())
 		e.n.Cycle(context.Background())
 		if e.host.Ran("--reply-src") {
-			t.Fatalf("dead-pod flush ran when opt-in disabled: %v", e.host.Cmds())
+			t.Fatalf("dead-pod flush ran when opted out: %v", e.host.Cmds())
 		}
 	})
 
@@ -195,14 +201,14 @@ func TestDeadPodUDPConntrackDNATFlush(t *testing.T) {
 
 	t.Run("ConfigFromEnv knobs", func(t *testing.T) {
 		def := ConfigFromEnv(EnvDeps{})
-		if def.ConntrackDeadPodUDPFlush {
-			t.Fatal("ConntrackDeadPodUDPFlush default = true, want false (opt-in)")
+		if !def.ConntrackDeadPodUDPFlush {
+			t.Fatal("ConntrackDeadPodUDPFlush default = false, want true")
 		}
-		t.Setenv(envnames.EnvConntrackDeadPodUDPFlush, "true")
+		t.Setenv(envnames.EnvConntrackDeadPodUDPFlush, "false")
 		t.Setenv(envnames.EnvConntrackPodCIDRs, "10.244.0.0/16, 10.245.0.0/16")
 		cfg := ConfigFromEnv(EnvDeps{})
-		if !cfg.ConntrackDeadPodUDPFlush {
-			t.Fatal("ConntrackDeadPodUDPFlush = false, want true")
+		if cfg.ConntrackDeadPodUDPFlush {
+			t.Fatal("ConntrackDeadPodUDPFlush = true, want false when opted out")
 		}
 		if len(cfg.ConntrackPodCIDRs) != 2 || cfg.ConntrackPodCIDRs[0] != "10.244.0.0/16" {
 			t.Fatalf("ConntrackPodCIDRs = %v", cfg.ConntrackPodCIDRs)

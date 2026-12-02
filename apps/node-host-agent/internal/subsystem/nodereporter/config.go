@@ -115,9 +115,9 @@ type Config struct {
 	ReadonlyTargets    []string // mountpoints watched for unexpected ro
 	ReadonlyFSTypes    []string // fstypes the ro check applies to
 
-	// --- Optional Cloud Spot IMDS termination poller (12B.6) ---
-	// Strictly presence-gated: disabled by default and never sends
-	// outbound HTTP on bare-metal nodes.
+	// --- Cloud Spot IMDS termination poller (12B.6) ---
+	// Strictly presence-gated: default true (opt-out with "false") and
+	// never sends outbound HTTP on bare-metal nodes.
 	SpotIMDSEnabled  bool
 	SpotIMDSProvider string // "", "aws", "gcp", "azure"
 	SpotIMDSDMIDir   string // defaults to <HostRoot>/sys/class/dmi/id

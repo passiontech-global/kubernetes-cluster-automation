@@ -25,11 +25,11 @@ const (
 	deadPodForbiddenBackoff       = 15 * time.Minute
 )
 
-// checkDeadPodUDPConntrackDNAT — Wave-9 #1B: opt-in targeted flush for UDP
-// conntrack DNAT entries whose reply-src matches a confirmed dead pod IP across
-// >= 2 consecutive cycles. Runs `conntrack -D -p udp --reply-src <dead-ip>`
-// with per-cycle cap, per-IP cooldown, and holdEmergencyHeal(ctx); never
-// flushes the whole table.
+// checkDeadPodUDPConntrackDNAT — Wave-9 #1B: default-on (opt-out with "false")
+// targeted flush for UDP conntrack DNAT entries whose reply-src matches a
+// confirmed dead pod IP across >= 2 consecutive cycles. Runs `conntrack -D -p
+// udp --reply-src <dead-ip>` with per-cycle cap, per-IP cooldown, and
+// holdEmergencyHeal(ctx); never flushes the whole table.
 func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 	n.state.PruneExpiredBudgets("last-conntrack-dead-pod-", 2*conntrackFlushCooldown)
 	if !n.cfg.ConntrackDeadPodUDPFlush || n.cfg.Client == nil {

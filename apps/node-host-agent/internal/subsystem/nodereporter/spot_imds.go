@@ -1,8 +1,7 @@
-// spot_imds.go — 12B.6 optional cloud Spot/Preemptible IMDS termination
-// poller.
+// spot_imds.go — 12B.6 cloud Spot/Preemptible IMDS termination poller.
 //
-// Strictly presence-gated: disabled by default (SpotIMDSEnabled=false)
-// and NEVER sends outbound HTTP on bare-metal nodes — even when opted in,
+// Strictly presence-gated: default true (opt-out with "false") via
+// EnvSpotIMDSEnabled, and NEVER sends outbound HTTP on bare-metal nodes —
 // it checks DMI vendor files first and only polls IMDS when a supported
 // cloud vendor (AWS/GCP/Azure) is detected or explicitly configured via
 // SpotIMDSProvider.
