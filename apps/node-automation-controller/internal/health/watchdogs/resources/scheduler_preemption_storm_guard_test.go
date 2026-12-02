@@ -75,7 +75,7 @@ func schedPreemptEvent(ns, evName, victimName, preemptorRef string, ts time.Time
 
 func schedPreemptGaugeVal(t *testing.T, ns, workload, reason string) (float64, bool) {
 	t.Helper()
-	return testutil.GaugeSeriesValue(t, "node_automation_scheduler_preemption_storm",
+	return testutil.GaugeSeriesValue(t, "node_automation_scheduler_preemption_storm_guard",
 		map[string]string{"namespace": ns, "workload": workload, "reason": reason})
 }
 

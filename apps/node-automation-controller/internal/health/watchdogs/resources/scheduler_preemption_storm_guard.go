@@ -12,7 +12,7 @@
 //     preemptions in window -> preemption_ping_pong).
 //   - Detects failed_preemption_loop: Pending pod still PodScheduled=False
 //     >= 10m after triggering >= 2 Preempted events.
-//   - Emits node_automation_scheduler_preemption_storm{namespace,workload,reason}
+//   - Emits node_automation_scheduler_preemption_storm_guard{namespace,workload,reason}
 //     and cooldown-deduped Warning Events (SchedulerPreemptionStorm).
 //
 // Remediation (detect-only by default):
@@ -71,7 +71,7 @@ const (
 )
 
 var schedPreemptStormGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "node_automation_scheduler_preemption_storm",
+	Name: "node_automation_scheduler_preemption_storm_guard",
 	Help: "1 while a workload triggers a scheduler preemption ping-pong (>=3 in 15m) or failed preemption loop (Pending >=10m after >=2 preemptions).",
 }, []string{"namespace", "workload", "reason"})
 
