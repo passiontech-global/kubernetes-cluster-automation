@@ -191,8 +191,10 @@ func TestDNSResolvCacheKeyedByPausePID(t *testing.T) {
 	if e.H.Series.PodDNSResolvOverflow != 1 {
 		t.Fatalf("overflow=%d want 1", e.H.Series.PodDNSResolvOverflow)
 	}
-	// New pause pid, healthy resolv.conf: the cache key changes so the
-	// stale overflow verdict is dropped on the next cycle.
+	// Old pause dies and a new pause pid starts with healthy resolv.conf:
+	// the cache key changes so the stale overflow verdict is dropped on
+	// the next cycle.
+	e.Live[907] = false
 	runDNS(t, e, p, wdepstest.UIDA, 908,
 		"nameserver 1.1.1.1\n", "nameserver 1.1.1.1\n", 1)
 	if e.H.Series.PodDNSResolvOverflow != 0 {

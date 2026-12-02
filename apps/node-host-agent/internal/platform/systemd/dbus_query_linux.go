@@ -250,10 +250,9 @@ func (b *dbusBackend) dbusExists(ctx context.Context, unit string) (bool, error)
 	return parseLoadStateWord(unit, propString(v)), nil
 }
 
-// dbusActiveAge mirrors ActiveAge: ActiveEnterTimestampMonotonic
-// (µs since boot) vs /proc/uptime — same clock family, same math.
-func (b *dbusBackend) dbusActiveAge(ctx context.Context, unit string,
-	procUptimeFile string) (time.Duration, error) {
+// dbusActiveEnterMonotonicUS reads ActiveEnterTimestampMonotonic
+// (µs since boot) over D-Bus without forking systemctl.
+func (b *dbusBackend) dbusActiveEnterMonotonicUS(ctx context.Context, unit string) (uint64, error) {
 	v, err := b.unitProp(ctx, unit, "ActiveEnterTimestampMonotonic")
 	if err != nil {
 		return 0, fmt.Errorf("dbus Get ActiveEnterTimestampMonotonic %s: %w",
@@ -263,6 +262,17 @@ func (b *dbusBackend) dbusActiveAge(ctx context.Context, unit string,
 	if !ok || monoUS == 0 {
 		return 0, fmt.Errorf("%s: unusable ActiveEnterTimestampMonotonic (not active)",
 			unit)
+	}
+	return monoUS, nil
+}
+
+// dbusActiveAge mirrors ActiveAge: ActiveEnterTimestampMonotonic
+// (µs since boot) vs /proc/uptime — same clock family, same math.
+func (b *dbusBackend) dbusActiveAge(ctx context.Context, unit string,
+	procUptimeFile string) (time.Duration, error) {
+	monoUS, err := b.dbusActiveEnterMonotonicUS(ctx, unit)
+	if err != nil {
+		return 0, err
 	}
 	return activeAgeFromMonoUS(unit, monoUS, procUptimeFile)
 }

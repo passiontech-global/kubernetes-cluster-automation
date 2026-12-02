@@ -460,3 +460,53 @@ func TestGPUPCIeLinkNoGPUNoOp(t *testing.T) {
 		t.Fatalf("expected no watchdog log written on clean no-GPU node, stat err=%v", err)
 	}
 }
+
+func TestGPUPCIeEvidenceWriteGatedOnChange(t *testing.T) {
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.r.deps.Clock.Set(func() time.Time { return now })
+
+	seedGPUPCI(t, f.deps.HostRoot, "0000:01:00.0", "0x10de", "0x030000", false)
+
+	f.r.updateGPUPCIe()
+	evPath := f.r.hwEvidencePath()
+	fi1, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatalf("stat hw-evidence after first fault: %v", err)
+	}
+
+	// Next 30s tick with identical unbound GPU must not rewrite hw-evidence.
+	now = now.Add(30 * time.Second)
+	f.r.updateGPUPCIe()
+	fi2, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(fi1, fi2) {
+		t.Fatal("unchanged GPU PCIe evidence rewrote hw-evidence on 30s tick")
+	}
+
+	// Changing evidence value (a second unbound GPU once PCI scan cache TTL
+	// elapses, well before hwAcuteEvidenceTTL/2) must persist immediately.
+	seedGPUPCI(t, f.deps.HostRoot, "0000:02:00.0", "0x10de", "0x030000", false)
+	now = now.Add(gpuPCIScanTTL + time.Second)
+	f.r.updateGPUPCIe()
+	fi3, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(fi2, fi3) {
+		t.Fatal("changed GPU PCIe evidence did not persist updated hw-evidence")
+	}
+
+	// Halfway to TTL with same evidence must refresh on disk so TTL cannot lapse.
+	now = now.Add(hwAcuteEvidenceTTL / 2)
+	f.r.updateGPUPCIe()
+	fi4, err := os.Stat(evPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(fi3, fi4) {
+		t.Fatal("TTL half-life refresh did not persist updated hw-evidence")
+	}
+}

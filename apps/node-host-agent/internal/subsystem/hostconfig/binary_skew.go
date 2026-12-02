@@ -11,8 +11,6 @@ package hostconfig
 import (
 	"math"
 	"os"
-	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -33,16 +31,8 @@ func (c *cyc) binaryNewerThanService(hostPath, unit string) bool {
 	if err != nil {
 		return false
 	}
-	out, err := c.r.run(c.ctx, "systemctl", "show", "-p",
-		"ActiveEnterTimestampMonotonic", "--value", unit)
-	if err != nil {
-		return false
-	}
-	monoUS, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
-	if err != nil || monoUS <= 0 || monoUS > math.MaxInt64/int64(time.Microsecond) {
-		// 0/"n/a"/empty = never activated this boot — nothing to
-		// compare against (an inactive unit execs the on-disk
-		// binary on its next start anyway).
+	monoUS, err := c.r.sysd().ActiveEnterMonotonicUS(c.ctx, unit)
+	if err != nil || monoUS == 0 || monoUS > uint64(math.MaxInt64/int64(time.Microsecond)) {
 		return false
 	}
 	monoDur := time.Duration(monoUS) * time.Microsecond

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,6 +76,27 @@ func (s Systemd) Active(ctx context.Context, unit string) (bool, error) {
 	}
 	return false, fmt.Errorf("systemctl is-active %s: unexpected output %q",
 		unit, strings.TrimSpace(out))
+}
+
+// ActiveEnterMonotonicUS returns the unit's ActiveEnterTimestampMonotonic
+// in microseconds since boot, preferring Client (D-Bus with CLI fallback)
+// and falling back to Runner when Client is nil.
+func (s Systemd) ActiveEnterMonotonicUS(ctx context.Context, unit string) (uint64, error) {
+	if s.Client != nil {
+		bctx, cancel := s.withBudget(ctx)
+		defer cancel()
+		return s.Client.ActiveEnterMonotonicUS(bctx, unit)
+	}
+	out, err := s.run(ctx, "show", "-p",
+		"ActiveEnterTimestampMonotonic", "--value", unit)
+	if err != nil {
+		return 0, err
+	}
+	monoUS, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil || monoUS <= 0 {
+		return 0, fmt.Errorf("%s: unusable ActiveEnterTimestampMonotonic %q", unit, strings.TrimSpace(out))
+	}
+	return uint64(monoUS), nil
 }
 
 // IsActive is Active with the error folded to false — a failing

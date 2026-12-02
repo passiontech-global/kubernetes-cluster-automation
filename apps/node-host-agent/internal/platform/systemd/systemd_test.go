@@ -209,6 +209,25 @@ func TestActiveAge(t *testing.T) {
 	}
 }
 
+func TestActiveEnterMonotonicUS(t *testing.T) {
+	f := newFake()
+	f.On("show -p ActiveEnterTimestampMonotonic --value k0sworker.service", "7000000000\n")
+	f.On("show -p ActiveEnterTimestampMonotonic --value dead.service", "0\n")
+	f.On("show -p ActiveEnterTimestampMonotonic --value bad.service", "n/a\n")
+	c := New(Config{HostRoot: "/", RunCmd: f.Run})
+	ctx := context.Background()
+	got, err := c.ActiveEnterMonotonicUS(ctx, "k0sworker.service")
+	if err != nil || got != 7000000000 {
+		t.Fatalf("ActiveEnterMonotonicUS = (%d, %v), want (7000000000, nil)", got, err)
+	}
+	if _, err := c.ActiveEnterMonotonicUS(ctx, "dead.service"); err == nil {
+		t.Fatal("zero monotonic timestamp want error")
+	}
+	if _, err := c.ActiveEnterMonotonicUS(ctx, "bad.service"); err == nil {
+		t.Fatal("unparseable monotonic timestamp want error")
+	}
+}
+
 func TestActionCommands(t *testing.T) {
 	f := newFake()
 	c := New(Config{HostRoot: "/", RunCmd: f.Run})

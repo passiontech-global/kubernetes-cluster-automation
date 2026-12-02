@@ -638,3 +638,49 @@ func TestNewLazyCAAfterGuardConfLands(t *testing.T) {
 		t.Fatal("refreshClient unnecessarily rebuilt client after probeClient")
 	}
 }
+
+func TestRefreshClientSystemCANoChurn(t *testing.T) {
+	p, err := New(Config{InsecureTLS: false, CAFile: filepath.Join(t.TempDir(), "absent.pem")},
+		prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.eff.caFile = ""
+	p.refreshClient()
+	initClient := p.client
+	if initClient == nil || p.caKey != "" {
+		t.Fatalf("initial system-CA client=%v key=%q", initClient, p.caKey)
+	}
+	p.refreshClient()
+	if p.client != initClient {
+		t.Fatal("refreshClient rebuilt TLS client for unchanged empty CA")
+	}
+
+	// Switch to custom CA, then back to empty (system CA), and verify
+	// subsequent cycles keep reusing the new system-CA client.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+	pemFile := filepath.Join(t.TempDir(), "ca.pem")
+	der := srv.TLS.Certificates[0].Certificate[0]
+	if err := os.WriteFile(pemFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.eff.caFile = pemFile
+	p.refreshClient()
+	if p.client == initClient || p.caKey == "" {
+		t.Fatal("expected custom CA client build")
+	}
+	customClient := p.client
+
+	p.eff.caFile = ""
+	p.refreshClient()
+	if p.client == customClient || p.caKey != "" || p.caStat != "" {
+		t.Fatalf("expected reset to system CA client, got same=%v caKey=%q caStat=%q",
+			p.client == customClient, p.caKey, p.caStat)
+	}
+	sysClient := p.client
+	p.refreshClient()
+	if p.client != sysClient {
+		t.Fatal("refreshClient rebuilt TLS client after returning to empty CA")
+	}
+}

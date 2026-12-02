@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -154,5 +156,59 @@ func TestBinaryNewerThanServiceSuspendDrift(t *testing.T) {
 	// monoNow error → fail-safe false.
 	if c := mk(0, errors.New("clock error"), daemonStartMono.Microseconds()); c.binaryNewerThanService("/usr/local/bin/fakebin", "fake.service") {
 		t.Fatal("monoNow error flagged stale")
+	}
+}
+
+func TestBinaryNewerThanServicePrefersSystemdClient(t *testing.T) {
+	nowMono, err := defaultMonoNow()
+	if err != nil || nowMono < 10*time.Minute {
+		t.Skipf("monotonic clock %v (%v) too small for backward offset", nowMono, err)
+	}
+	nowWall := time.Now()
+	daemonStartMono := nowMono - 5*time.Minute
+
+	root := t.TempDir()
+	binPath := filepath.Join(root, "usr", "local", "bin", "fakebin")
+	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binPath, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newMtime := nowWall.Add(-2 * time.Minute)
+	if err := os.Chtimes(binPath, newMtime, newMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen [][]string
+	sd := systemd.New(systemd.Config{
+		HostRoot: "/",
+		RunCmd: func(_ context.Context, argv []string) (string, error) {
+			seen = append(seen, argv)
+			return fmt.Sprintf("%d\n", daemonStartMono.Microseconds()), nil
+		},
+	})
+	defer sd.Close()
+
+	r := &Reconciler{
+		cfg: Config{
+			Runner: converge.DirectRunner{},
+			Base: subframe.Base{
+				HostRoot: root,
+				Systemd:  sd,
+				Clock:    timex.NewCell(func() time.Time { return nowWall }),
+			},
+		},
+	}
+	c := &cyc{
+		r:       r,
+		ctx:     context.Background(),
+		monoNow: func() (time.Duration, error) { return nowMono, nil },
+	}
+	if !c.binaryNewerThanService("/usr/local/bin/fakebin", "fake.service") {
+		t.Fatal("newer binary not detected via systemd.Client")
+	}
+	if len(seen) != 1 {
+		t.Fatalf("expected systemd.Client query once, got %v", seen)
 	}
 }

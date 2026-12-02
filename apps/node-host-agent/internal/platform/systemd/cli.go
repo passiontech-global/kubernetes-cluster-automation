@@ -120,13 +120,9 @@ func (c *Client) cliServiceState(ctx context.Context, unit string) string {
 	return strings.TrimSpace(out)
 }
 
-// cliActiveAge is the systemctl show -p
-// ActiveEnterTimestampMonotonic fallback for ActiveAge — the
-// formatted ActiveEnterTimestamp ("Sun 2026-01-04 10:11:12 UTC") is
-// NOT usable: its zone abbrev is the host's local zone, which
-// time.Parse resolves only when it happens to be a name Go knows —
-// a silent misparse under any non-UTC zone.
-func (c *Client) cliActiveAge(ctx context.Context, unit string) (time.Duration, error) {
+// cliActiveEnterMonotonicUS is the systemctl show -p
+// ActiveEnterTimestampMonotonic fallback for ActiveEnterMonotonicUS.
+func (c *Client) cliActiveEnterMonotonicUS(ctx context.Context, unit string) (uint64, error) {
 	out, err := c.systemctl(ctx, "show", "-p",
 		"ActiveEnterTimestampMonotonic", "--value", unit)
 	if err != nil {
@@ -140,7 +136,21 @@ func (c *Client) cliActiveAge(ctx context.Context, unit string) (time.Duration, 
 		return 0, fmt.Errorf("%s: unusable ActiveEnterTimestampMonotonic %q (not active)",
 			unit, ts)
 	}
-	return activeAgeFromMonoUS(unit, uint64(monoUS), c.procUptimeFile)
+	return uint64(monoUS), nil
+}
+
+// cliActiveAge is the systemctl show -p
+// ActiveEnterTimestampMonotonic fallback for ActiveAge — the
+// formatted ActiveEnterTimestamp ("Sun 2026-01-04 10:11:12 UTC") is
+// NOT usable: its zone abbrev is the host's local zone, which
+// time.Parse resolves only when it happens to be a name Go knows —
+// a silent misparse under any non-UTC zone.
+func (c *Client) cliActiveAge(ctx context.Context, unit string) (time.Duration, error) {
+	monoUS, err := c.cliActiveEnterMonotonicUS(ctx, unit)
+	if err != nil {
+		return 0, err
+	}
+	return activeAgeFromMonoUS(unit, monoUS, c.procUptimeFile)
 }
 
 // cliListUnits is the systemctl list-units --all --no-legend --plain

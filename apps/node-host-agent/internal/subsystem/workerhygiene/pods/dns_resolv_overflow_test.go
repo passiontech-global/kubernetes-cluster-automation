@@ -90,3 +90,71 @@ func TestDNSLoopbackHostAndPodBoth127_0_0_53(t *testing.T) {
 		t.Fatalf("expected 1 DNSLoopbackNameserver event, got %+v (err=%v)", evs.Items, err)
 	}
 }
+
+func TestDNSResolvDefersLoadTasksOnSkippedAndCachedPods(t *testing.T) {
+	completed := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "job-done", UID: "uid-done"},
+		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	pending := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web-pending", UID: "uid-pend"},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	running := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web-run", UID: "uid-run"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	e := fixture(t)
+	const pid = 4401
+	e.MkProc(t, pid, "S", "", "")
+	wdepstest.WriteFile(t, e.ResolvConf, "nameserver 10.0.0.1\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4401", "root", "etc", "resolv.conf"), "nameserver 10.96.0.10\n")
+
+	taskLoads := 0
+	chk := e.H.Check(wdeps.CheckDNS)
+
+	// Cycle 1: non-Running non-DNS pods must not trigger TasksOnce at all.
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{completed, pending},
+		TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+			taskLoads++
+			return nil, true
+		},
+	})
+	if taskLoads != 0 {
+		t.Fatalf("taskLoads = %d for completed/pending non-DNS pods, want 0", taskLoads)
+	}
+
+	// Cycle 2: cold Running pod triggers TasksOnce once and populates UID cache.
+	ceRun := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{completed, pending, running},
+		TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+			taskLoads++
+			return map[string][]wdeps.CtrTask{
+				"uid-run": {{Name: "pause", PID: pid, Live: true}},
+			}, true
+		},
+	}
+	chk.Run(context.Background(), ceRun)
+	if taskLoads != 1 {
+		t.Fatalf("taskLoads after cold Running pod = %d, want 1", taskLoads)
+	}
+
+	// Cycle 3: cached Running pod with live pause PID skips TasksOnce.
+	chk.Run(context.Background(), ceRun)
+	if taskLoads != 1 {
+		t.Fatalf("taskLoads after cached Running pod = %d, want 1", taskLoads)
+	}
+
+	// Cycle 4: once cached PID is no longer live, cache invalidates and TasksOnce runs again.
+	e.Live[pid] = false
+	chk.Run(context.Background(), ceRun)
+	if taskLoads != 2 {
+		t.Fatalf("taskLoads after dead cached PID = %d, want 2", taskLoads)
+	}
+}

@@ -66,8 +66,6 @@ tasks:
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
       - 'internal/subsystem/hostconfig/templates/**'
-      # golangci-lint resolves its config by walking up to the repo root.
-      - '/.golangci.yml'
 
   build:
     # -tags timetzdata embeds the IANA tz database (cmd/agent/tzdata.go)
@@ -75,9 +73,6 @@ tasks:
     # /usr/share/zoneinfo; the pod image builds without the tag.
     script: 'CGO_ENABLED=0 go build -tags timetzdata -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/node-host-agent ./cmd/agent'
     toolchains: 'system'
-    options:
-      # script contains an inline env assignment — must run via shell.
-      shell: true
     inputs:
       - '$VERSION'
       - 'cmd/**/*.go'
@@ -94,7 +89,7 @@ tasks:
       - '/libs/hostkit/go.mod'
       - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
-      - '!/libs/jinja/*_test.go'
+      - '!/libs/jinja/**/*_test.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
       - 'internal/subsystem/hostconfig/templates/**'
@@ -120,8 +115,6 @@ tasks:
     outputs:
       - 'ENV.md'
     options:
-      # runs a checked-in shell script — must go through the shell.
-      shell: true
       cache: false
 
   image-push:
@@ -143,6 +136,7 @@ tasks:
       docker buildx build --push $cache_args --build-arg "VERSION=${VERSION:-dev}" $args -f "$PWD/Dockerfile" "$PWD/../.."
     toolchains: 'system'
     inputs:
+      - '$VERSION'
       - '$TAGS'
       - '$KO_DOCKER_REPO'
       - 'cmd/**/*.go'
@@ -161,14 +155,12 @@ tasks:
       - '/libs/hostkit/go.mod'
       - '/libs/hostkit/go.sum'
       - '/libs/jinja/**/*.go'
-      - '!/libs/jinja/*_test.go'
+      - '!/libs/jinja/**/*_test.go'
       - '/libs/jinja/go.mod'
       - '/libs/jinja/go.sum'
       - 'internal/subsystem/hostconfig/templates/**'
       - '/mise.toml'
     options:
-      # script is a multi-line shell snippet — must run via shell.
-      shell: true
       cache: false
 
   # Thin composite kept for the release pipeline: release-app.yml runs

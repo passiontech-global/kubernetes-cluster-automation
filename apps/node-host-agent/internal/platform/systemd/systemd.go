@@ -357,6 +357,22 @@ func (c *Client) ActiveAge(ctx context.Context, unit string) (time.Duration, err
 	return c.cliActiveAge(ctx, unit)
 }
 
+// ActiveEnterMonotonicUS returns the unit's ActiveEnterTimestampMonotonic
+// in microseconds since boot — preferring D-Bus and falling back to
+// systemctl show when D-Bus is unavailable.
+func (c *Client) ActiveEnterMonotonicUS(ctx context.Context, unit string) (uint64, error) {
+	if c.dbus != nil {
+		monoUS, err := c.dbus.dbusActiveEnterMonotonicUS(ctx, unit)
+		if err == nil {
+			return monoUS, nil
+		}
+		if !c.dbusUnavailable(err) {
+			return 0, err
+		}
+	}
+	return c.cliActiveEnterMonotonicUS(ctx, unit)
+}
+
 // ActiveEnterUSec returns the unit's ActiveEnterTimestamp as µs
 // since the epoch — the D-Bus integer form, no locale-dependent
 // date parsing. D-Bus only: the systemctl CLI prints the formatted

@@ -120,6 +120,18 @@ func (r *Runner) scanGPUPCICached(allowZeroCache bool) (procfs.PCIScanResult, bo
 	return r.gpuPCI.cache.Scan(pciDir, now, allowZeroCache)
 }
 
+// noteGPUPCIeAcute persists GPU PCIe acute evidence only when the detail
+// changes or the in-memory timestamp is halfway to hwAcuteEvidenceTTL,
+// avoiding a full hw-evidence atomic write on every 30s tick.
+func (r *Runner) noteGPUPCIeAcute(class, detail string) {
+	detail = sanitizeAcuteDetail(detail)
+	now := r.deps.Clock.Now()
+	if prev, ok := r.hw.acute[class]; ok && prev.detail == detail && now.Sub(prev.at) < hwAcuteEvidenceTTL/2 {
+		return
+	}
+	r.hwNoteAcute(class, detail)
+}
+
 // updateGPUPCIe runs the sysfs census once per latch tick, feeds
 // the NVIDIA GPU-prefixed acute evidence classes (must run BEFORE
 // updateHardwareHealth so fresh stamps enter the acute map), and
@@ -152,7 +164,7 @@ func (r *Runner) updateGPUPCIe() {
 
 	// Unbound display functions — driver crash / refused bind.
 	if len(unbound) > 0 {
-		r.hwNoteAcute("gpu:pcie-unbound",
+		r.noteGPUPCIeAcute("gpu:pcie-unbound",
 			"NVIDIA PCIe function(s) present with no driver bound: "+
 				strings.Join(unbound, ","))
 	}
@@ -177,7 +189,7 @@ func (r *Runner) updateGPUPCIe() {
 		expected = r.deps.GPUExpectedCount
 	}
 	if live < expected {
-		r.hwNoteAcute("gpu:pcie-loss",
+		r.noteGPUPCIeAcute("gpu:pcie-loss",
 			fmt.Sprintf("NVIDIA display-class PCIe devices below "+
 				"expected: live=%d expected=%d (baseline=%d, configured=%d)",
 				live, expected, baseline, r.deps.GPUExpectedCount))

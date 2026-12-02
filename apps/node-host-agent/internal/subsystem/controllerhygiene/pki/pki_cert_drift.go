@@ -18,18 +18,15 @@ package pki
 import (
 	"context"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // SAPubMetric/SAPubPromFile — the sa-pub-key-fingerprint ServiceAccount signer-key
@@ -67,18 +64,12 @@ func (c *DriftCheck) emitSAPubFingerprint() {
 	c.d.WriteTextfileProm(SAPubPromFile, p.String())
 }
 
-type cachedLeafCert struct {
-	statKey string
-	cert    *x509.Certificate
-}
-
 // DriftCheck is the pki-cert-drift PKI reload drift detector as a
 // Check — stateless: per-pair streaks live in the
 // consecutive-cp-cert-stale-<i> counters.
 type DriftCheck struct {
 	d         *cdeps.Deps
-	certMu    sync.Mutex
-	certCache map[string]cachedLeafCert
+	certCache procfs.PinnedFileCache[*x509.Certificate]
 }
 
 // Name returns the check label / log context.
@@ -176,31 +167,13 @@ func CertNewerThan(disk, sock *x509.Certificate) bool {
 }
 
 func (c *DriftCheck) readLeafCertCached(path string) (*x509.Certificate, error) {
-	key, err := fsx.FileStatKey(path)
-	if err != nil {
-		c.certMu.Lock()
-		delete(c.certCache, path)
-		c.certMu.Unlock()
-		return nil, err
-	}
-	c.certMu.Lock()
-	if ent, ok := c.certCache[path]; ok && ent.statKey == key {
-		c.certMu.Unlock()
-		return ent.cert, nil
-	}
-	c.certMu.Unlock()
-
-	crt, err := readLeafCert(path)
-	if err != nil {
-		return nil, err
-	}
-	c.certMu.Lock()
-	if c.certCache == nil {
-		c.certCache = make(map[string]cachedLeafCert)
-	}
-	c.certCache[path] = cachedLeafCert{statKey: key, cert: crt}
-	c.certMu.Unlock()
-	return crt, nil
+	return c.certCache.Get(path, nil, func(data []byte) (*x509.Certificate, bool, error) {
+		crt, _, err := procfs.ParsePEMCertBundle(data)
+		if err != nil {
+			return nil, false, fmt.Errorf("no PEM certificate in %s", path)
+		}
+		return crt, true, nil
+	})
 }
 
 // readLeafCert parses the leaf certificate of a file: the first PEM
@@ -209,31 +182,13 @@ func (c *DriftCheck) readLeafCertCached(path string) (*x509.Certificate, error) 
 // intermediate would flag phantom drift. Falls back to the first
 // block when the file only holds CA certs.
 func readLeafCert(path string) (*x509.Certificate, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := procfs.ReadPinned(path)
 	if err != nil {
 		return nil, err
 	}
-	var first *x509.Certificate
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		crt, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		if first == nil {
-			first = crt
-		}
-		if !crt.IsCA {
-			return crt, nil
-		}
+	crt, _, err := procfs.ParsePEMCertBundle(data)
+	if err != nil {
+		return nil, fmt.Errorf("no PEM certificate in %s", path)
 	}
-	if first != nil {
-		return first, nil
-	}
-	return nil, fmt.Errorf("no PEM certificate in %s", path)
+	return crt, nil
 }

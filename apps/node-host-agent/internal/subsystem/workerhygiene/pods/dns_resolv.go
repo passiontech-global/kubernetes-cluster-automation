@@ -162,16 +162,18 @@ type resolvCacheKey struct {
 // resolv.conf overflow cache (Wave-3 #12a / Wave-5 P0), and loopback
 // DNS event dedup.
 type DNSResolvCheck struct {
-	d               *wdeps.Deps
-	fails           int
-	resolvCache     map[resolvCacheKey]resolvInspect
-	loopbackEvented map[string]bool
+	d                *wdeps.Deps
+	fails            int
+	resolvCache      map[resolvCacheKey]resolvInspect
+	resolvCacheByUID map[string]resolvCacheKey
+	loopbackEvented  map[string]bool
 }
 
 type resolvInspect struct {
-	overflow bool
-	detail   string
-	evented  bool
+	overflow  bool
+	detail    string
+	evented   bool
+	startTime string
 }
 
 // isLoopbackNS uses the IP's semantic loopback flag, not a hardcoded
@@ -309,6 +311,9 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.resolvCache == nil {
 		c.resolvCache = map[resolvCacheKey]resolvInspect{}
 	}
+	if c.resolvCacheByUID == nil {
+		c.resolvCacheByUID = map[string]resolvCacheKey{}
+	}
 	if c.loopbackEvented == nil {
 		c.loopbackEvented = map[string]bool{}
 	}
@@ -346,6 +351,87 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		p := &e.Pods[i]
 		uid := string(p.UID)
 		liveUIDs[uid] = true
+
+		pid := 0
+		needDNS := p.Status.Phase != corev1.PodSucceeded &&
+			p.Status.Phase != corev1.PodFailed &&
+			p.Namespace == "kube-system" &&
+			dnsPodRe.MatchString(p.Name) &&
+			p.DeletionTimestamp == nil &&
+			!p.Spec.HostNetwork
+
+		// 1. Wave-3 #12a: inspect resolv.conf limits for every Running
+		// pod (cached by UID + pausePID so a recreated sandbox is
+		// re-inspected). Probe the UID cache + PID liveness before calling
+		// loadTasks() so healthy cached workload pods never trigger a
+		// containerd Tasks() RPC. DNS DaemonSet pods still consult
+		// loadTasks() below so an unreadable task root aborts cleanly.
+		if p.Status.Phase == corev1.PodRunning {
+			var key resolvCacheKey
+			var entry resolvInspect
+			cached := false
+			if !needDNS {
+				if prev, ok := c.resolvCacheByUID[uid]; ok && c.d.PidLive(prev.pid) {
+					if prevEntry, ok := c.resolvCache[prev]; ok {
+						_, curStart, _ := c.d.Proc.Identity(prev.pid)
+						if prevEntry.startTime == "" || curStart == prevEntry.startTime {
+							key = prev
+							entry = prevEntry
+							cached = true
+							pid = prev.pid
+						}
+					}
+				}
+			}
+			if !cached {
+				taskMap, ok := loadTasks()
+				if !ok {
+					c.d.State.AppendLog(
+						"suspect: dns-resolv aborted — ctr task map incomplete, pause pids unverifiable")
+					c.d.CycleResult(wdeps.CheckDNS, "abort")
+					return
+				}
+				pid = pausePIDOf(taskMap[uid])
+				if pid != 0 {
+					key = resolvCacheKey{uid: uid, pid: pid}
+					if prevEntry, ok := c.resolvCache[key]; ok {
+						entry = prevEntry
+						cached = true
+					} else if ov, det, ok := checkResolvOverflow(c.d.Proc.File(pid, "root/etc/resolv.conf")); ok {
+						_, st, _ := c.d.Proc.Identity(pid)
+						entry = resolvInspect{overflow: ov, detail: det, startTime: st}
+						c.resolvCache[key] = entry
+						c.resolvCacheByUID[uid] = key
+						cached = true
+					}
+				}
+			}
+			if pid != 0 {
+				liveCacheKeys[key] = true
+				if cached && entry.overflow {
+					overflowCount++
+					if !entry.evented {
+						if c.d.Cfg.Client == nil {
+							entry.evented = true
+							c.resolvCache[key] = entry
+						} else if err := c.d.EmitPodEvent(ctx, p, "resolv-overflow", "PodDNSResolvOverflow",
+							fmt.Sprintf("pod /etc/resolv.conf exceeds glibc limits (%s)", entry.detail)); err == nil {
+							entry.evented = true
+							c.resolvCache[key] = entry
+							c.d.Actions.WithLabelValues(wdeps.CheckDNS, "resolv_overflow_event").Inc()
+						}
+					}
+				}
+			}
+		}
+
+		// 2. DNS DaemonSet pod drift + loopback guard (covers Running & CrashLoopBackOff).
+		if !needDNS {
+			continue
+		}
+		// Always resolve DNS pods via loadTasks() (memoized per cycle) so an
+		// incomplete/unreadable containerd task root aborts rather than trusting
+		// stale cache state.
 		taskMap, ok := loadTasks()
 		if !ok {
 			c.d.State.AppendLog(
@@ -353,53 +439,7 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			c.d.CycleResult(wdeps.CheckDNS, "abort")
 			return
 		}
-		pid := pausePIDOf(taskMap[uid])
-
-		// 1. Wave-3 #12a: inspect resolv.conf limits for every Running
-		// pod (cached by UID + pausePID so a recreated sandbox is
-		// re-inspected).
-		if p.Status.Phase == corev1.PodRunning && pid != 0 {
-			key := resolvCacheKey{uid: uid, pid: pid}
-			liveCacheKeys[key] = true
-			entry, cached := c.resolvCache[key]
-			if !cached {
-				if ov, det, ok := checkResolvOverflow(c.d.Proc.File(pid, "root/etc/resolv.conf")); ok {
-					entry = resolvInspect{overflow: ov, detail: det}
-					c.resolvCache[key] = entry
-					cached = true
-				}
-			}
-			if cached && entry.overflow {
-				overflowCount++
-				if !entry.evented {
-					if c.d.Cfg.Client == nil {
-						entry.evented = true
-						c.resolvCache[key] = entry
-					} else if err := c.d.EmitPodEvent(ctx, p, "resolv-overflow", "PodDNSResolvOverflow",
-						fmt.Sprintf("pod /etc/resolv.conf exceeds glibc limits (%s)", entry.detail)); err == nil {
-						entry.evented = true
-						c.resolvCache[key] = entry
-						c.d.Actions.WithLabelValues(wdeps.CheckDNS, "resolv_overflow_event").Inc()
-					}
-				}
-			}
-		}
-
-		// 2. DNS DaemonSet pod drift + loopback guard (covers Running & CrashLoopBackOff).
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed ||
-			p.Namespace != "kube-system" || !dnsPodRe.MatchString(p.Name) {
-			continue
-		}
-		// A pod being deleted is already on its way out — do not
-		// pile a pause SIGKILL on top of the termination.
-		if p.DeletionTimestamp != nil {
-			continue
-		}
-		// hostNetwork DNS pods share the host's resolv.conf by
-		// definition — a pod-vs-host diff is meaningless there.
-		if p.Spec.HostNetwork {
-			continue
-		}
+		pid = pausePIDOf(taskMap[uid])
 		if pid == 0 {
 			continue // no live pause task — can't see the pod's resolv.conf
 		}
@@ -485,6 +525,11 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	for key := range c.resolvCache {
 		if !liveUIDs[key.uid] || !liveCacheKeys[key] {
 			delete(c.resolvCache, key)
+		}
+	}
+	for uid, key := range c.resolvCacheByUID {
+		if !liveUIDs[uid] || !liveCacheKeys[key] {
+			delete(c.resolvCacheByUID, uid)
 		}
 	}
 	for uid := range c.loopbackEvented {

@@ -16,13 +16,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 // KubeconfigCertMinDays is the kubeconfig-cert-expiry warn window (plan: <14d).
@@ -51,7 +50,6 @@ func (c *KubeCertCheck) kubeconfigCertPaths() []string {
 }
 
 type cachedKubeCerts struct {
-	statKey  string
 	extStats map[string]string
 	certs    []*x509.Certificate
 }
@@ -62,8 +60,7 @@ type cachedKubeCerts struct {
 // ungated slot rather than holding its own dispatch-table entry.
 type KubeCertCheck struct {
 	d       *cdeps.Deps
-	kcMu    sync.Mutex
-	kcCache map[string]cachedKubeCerts
+	kcCache procfs.PinnedFileCache[cachedKubeCerts]
 }
 
 // Name returns the check label / log context.
@@ -123,60 +120,42 @@ func (c *KubeCertCheck) Run(_ context.Context) {
 }
 
 func (c *KubeCertCheck) kubeconfigClientCertsCached(path string) ([]*x509.Certificate, error) {
-	key, err := fsx.FileStatKey(path)
-	if err != nil {
-		c.kcMu.Lock()
-		delete(c.kcCache, path)
-		c.kcMu.Unlock()
-		return nil, err
-	}
-	c.kcMu.Lock()
-	ent, ok := c.kcCache[path]
-	c.kcMu.Unlock()
-	if ok && ent.statKey == key {
-		extMatch := true
+	valid := func(ent cachedKubeCerts) bool {
 		for extPath, extKey := range ent.extStats {
-			k, kerr := fsx.FileStatKey(extPath)
+			k, kerr := procfs.StatKey(extPath)
 			if extKey == "" {
 				if kerr == nil || !os.IsNotExist(kerr) {
-					extMatch = false
-					break
+					return false
 				}
 				continue
 			}
 			if kerr != nil || k != extKey {
-				extMatch = false
-				break
+				return false
 			}
 		}
-		if extMatch {
-			return ent.certs, nil
-		}
+		return true
 	}
-
-	certs, extStats, cacheable, err := kubeconfigClientCertsWithStats(path)
+	ent, err := c.kcCache.Get(path, valid, func(data []byte) (cachedKubeCerts, bool, error) {
+		certs, extStats, cacheable, err := kubeconfigClientCertsFromBytes(path, data)
+		if err != nil {
+			return cachedKubeCerts{}, false, err
+		}
+		return cachedKubeCerts{extStats: extStats, certs: certs}, cacheable, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if cacheable {
-		c.kcMu.Lock()
-		if c.kcCache == nil {
-			c.kcCache = make(map[string]cachedKubeCerts)
-		}
-		c.kcCache[path] = cachedKubeCerts{statKey: key, extStats: extStats, certs: certs}
-		c.kcMu.Unlock()
-	}
-	return certs, nil
+	return ent.certs, nil
 }
 
-// kubeconfigClientCertsWithStats extracts every embedded client certificate
-// from a kubeconfig: client-certificate-data fields (base64 PEM,
-// clientcmd-decoded) plus file-referenced client-certificate paths
-// resolved relative to the kubeconfig dir (loadCreds parity), and
-// returns stat keys for any external cert files referenced.
-// Unparseable files/certs are skipped, never fatal.
-func kubeconfigClientCertsWithStats(path string) ([]*x509.Certificate, map[string]string, bool, error) {
-	kc, err := clientcmd.LoadFromFile(path)
+// kubeconfigClientCertsFromBytes extracts every embedded client certificate
+// from a kubeconfig's FD-pinned bytes: client-certificate-data fields
+// (base64 PEM, clientcmd-decoded) plus file-referenced client-certificate
+// paths resolved relative to the kubeconfig dir (loadCreds parity),
+// reading each referenced file FD-pinned so its stat key and bytes come
+// from the same descriptor. Unparseable files/certs are skipped, never fatal.
+func kubeconfigClientCertsFromBytes(path string, data []byte) ([]*x509.Certificate, map[string]string, bool, error) {
+	kc, err := clientcmd.Load(data)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -190,8 +169,7 @@ func kubeconfigClientCertsWithStats(path string) ([]*x509.Certificate, map[strin
 			pemBytes = a.ClientCertificateData
 		case a.ClientCertificate != "":
 			extPath := cdeps.ResolveRel(path, a.ClientCertificate)
-			k, kerr := fsx.FileStatKey(extPath)
-			b, rerr := os.ReadFile(extPath)
+			b, k, rerr := procfs.ReadPinned(extPath)
 			if rerr != nil {
 				if os.IsNotExist(rerr) {
 					if extStats == nil {
@@ -203,14 +181,10 @@ func kubeconfigClientCertsWithStats(path string) ([]*x509.Certificate, map[strin
 				}
 				continue
 			}
-			if kerr != nil {
-				cacheable = false
-			} else {
-				if extStats == nil {
-					extStats = make(map[string]string)
-				}
-				extStats[extPath] = k
+			if extStats == nil {
+				extStats = make(map[string]string)
 			}
+			extStats[extPath] = k
 			pemBytes = b
 		default:
 			continue

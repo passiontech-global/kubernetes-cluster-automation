@@ -191,6 +191,9 @@ func TestDBusHelpersAndDisabledPaths(t *testing.T) {
 	if _, err := b.dbusActiveAge(ctx, "foo.service", "/proc/uptime"); !errors.Is(err, errDBusUnavailable) {
 		t.Fatalf("dbusActiveAge = %v", err)
 	}
+	if _, err := b.dbusActiveEnterMonotonicUS(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
+		t.Fatalf("dbusActiveEnterMonotonicUS = %v", err)
+	}
 	if _, err := b.dbusActiveEnterUSec(ctx, "foo.service"); !errors.Is(err, errDBusUnavailable) {
 		t.Fatalf("dbusActiveEnterUSec = %v", err)
 	}

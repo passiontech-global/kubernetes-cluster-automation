@@ -84,7 +84,14 @@ func (p *Prober) refreshClient() {
 		return
 	}
 	var statKey string
-	if p.eff.caFile != "" {
+	if p.eff.caFile == "" {
+		// System CA roots do not rotate per cycle; once initialized, keep
+		// the existing *http.Client/*http.Transport instead of allocating a
+		// fresh connection pool every 15s cycle.
+		if p.client != nil && p.caKey == "" {
+			return
+		}
+	} else {
 		// Stat-gate before caClient's read+PEM-parse+sha256: an
 		// unchanged (dev,ino,size,mtime) fingerprint proves the
 		// bundle can't have rotated — hostconfig writes CAs by
@@ -114,7 +121,7 @@ func (p *Prober) refreshClient() {
 		return
 	}
 	p.caStat = statKey
-	if key != p.caKey {
+	if p.client == nil || key != p.caKey {
 		if p.client != nil {
 			p.client.CloseIdleConnections() // drop the rotated client's pool
 		}

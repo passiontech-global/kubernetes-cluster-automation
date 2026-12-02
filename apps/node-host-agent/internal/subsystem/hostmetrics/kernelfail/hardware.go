@@ -88,12 +88,7 @@ type hwAcute struct {
 	detail string
 }
 
-// hwNoteAcute records one acute kmsg signature — the classifiers in
-// kmsg_rules.go dispatch into the note* wrappers below.
-func (r *Runner) hwNoteAcute(class, detail string) {
-	if r.hw.acute == nil {
-		r.hw.acute = map[string]hwAcute{}
-	}
+func sanitizeAcuteDetail(detail string) string {
 	if len(detail) > 200 {
 		i := 200
 		for i > 0 && !utf8.RuneStart(detail[i]) {
@@ -101,7 +96,16 @@ func (r *Runner) hwNoteAcute(class, detail string) {
 		}
 		detail = detail[:i]
 	}
-	detail = strings.ToValidUTF8(detail, "")
+	return strings.ToValidUTF8(detail, "")
+}
+
+// hwNoteAcute records one acute kmsg signature — the classifiers in
+// kmsg_rules.go dispatch into the note* wrappers below.
+func (r *Runner) hwNoteAcute(class, detail string) {
+	if r.hw.acute == nil {
+		r.hw.acute = map[string]hwAcute{}
+	}
+	detail = sanitizeAcuteDetail(detail)
 	r.hw.acute[class] = hwAcute{at: r.deps.Clock.Now(), detail: detail}
 	r.persistHwEvidence()
 }

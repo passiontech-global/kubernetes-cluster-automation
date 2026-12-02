@@ -185,6 +185,9 @@ func TestSystemdClientDelegation(t *testing.T) {
 		HostRoot: "/",
 		RunCmd: func(_ context.Context, argv []string) (string, error) {
 			seen = append(seen, slices.Clone(argv))
+			if len(argv) > 1 && argv[1] == "show" && slices.Contains(argv, "ActiveEnterTimestampMonotonic") {
+				return "42000000\n", nil
+			}
 			if len(argv) > 1 && (argv[1] == "is-active" || argv[1] == "show") {
 				return "active\n", nil
 			}
@@ -205,6 +208,9 @@ func TestSystemdClientDelegation(t *testing.T) {
 	}
 	if state := s.ServiceState(ctx, "u.service"); state != "active" {
 		t.Fatalf("ServiceState = %q, want active", state)
+	}
+	if mono, err := s.ActiveEnterMonotonicUS(ctx, "u.service"); err != nil || mono != 42000000 {
+		t.Fatalf("ActiveEnterMonotonicUS = (%d, %v), want (42000000, nil)", mono, err)
 	}
 	if err := s.EnableService(ctx, "u.service"); err != nil {
 		t.Fatalf("EnableService: %v", err)
@@ -228,6 +234,7 @@ func TestSystemdClientDelegation(t *testing.T) {
 		{"systemctl", "daemon-reload"},
 		{"systemctl", "is-active", "u.service"},
 		{"systemctl", "show", "u.service", "-p", "ActiveState", "--value"},
+		{"systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "u.service"},
 		{"systemctl", "enable", "u.service"},
 		{"systemctl", "start", "u.service"},
 		{"systemctl", "stop", "u.service"},

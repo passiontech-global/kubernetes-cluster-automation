@@ -10,18 +10,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
-	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -33,10 +31,9 @@ const (
 	kubeletCertDefaultMinDays = 14
 )
 
-var errNoPEMCert = errors.New("no PEM certificate in bundle")
+var errNoPEMCert = procfs.ErrNoPEMCert
 
 type cachedCertBundle struct {
-	statKey     string
 	leaf        *x509.Certificate
 	minNotAfter time.Time
 	err         error
@@ -47,8 +44,7 @@ type cachedCertBundle struct {
 type CertCheck struct {
 	d          *wdeps.Deps
 	DriftFails int
-	certMu     sync.Mutex
-	certCache  map[string]cachedCertBundle
+	certCache  procfs.PinnedFileCache[cachedCertBundle]
 }
 
 // Name returns the check label / WD_SIG key.
@@ -204,77 +200,15 @@ func (c *CertCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 }
 
 func (c *CertCheck) readCertBundleCached(path string) (*x509.Certificate, time.Time, error) {
-	key, err := fsx.FileStatKey(path)
-	if err != nil {
-		c.certMu.Lock()
-		delete(c.certCache, path)
-		c.certMu.Unlock()
+	ent, err := c.certCache.Get(path, nil, func(data []byte) (cachedCertBundle, bool, error) {
+		leaf, minNotAfter, parseErr := procfs.ParsePEMCertBundle(data)
+		cacheable := parseErr == nil || errors.Is(parseErr, errNoPEMCert)
+		return cachedCertBundle{leaf: leaf, minNotAfter: minNotAfter, err: parseErr}, cacheable, parseErr
+	})
+	if err != nil && !errors.Is(err, errNoPEMCert) {
 		return nil, time.Time{}, err
 	}
-	c.certMu.Lock()
-	if ent, ok := c.certCache[path]; ok && ent.statKey == key {
-		c.certMu.Unlock()
-		return ent.leaf, ent.minNotAfter, ent.err
-	}
-	c.certMu.Unlock()
-
-	leaf, minNotAfter, err := readCertBundle(path)
-	if err == nil || errors.Is(err, errNoPEMCert) {
-		c.certMu.Lock()
-		if c.certCache == nil {
-			c.certCache = make(map[string]cachedCertBundle)
-		}
-		c.certCache[path] = cachedCertBundle{
-			statKey:     key,
-			leaf:        leaf,
-			minNotAfter: minNotAfter,
-			err:         err,
-		}
-		c.certMu.Unlock()
-	}
-	return leaf, minNotAfter, err
-}
-
-// readCertBundle parses a PEM certificate bundle, returning the first
-// non-CA leaf cert (falling back to the first cert if only CAs exist)
-// and the earliest NotAfter across all certificates in the bundle.
-func readCertBundle(path string) (leaf *x509.Certificate, minNotAfter time.Time, err error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	var first *x509.Certificate
-	rest := data
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		crt, parseErr := x509.ParseCertificate(block.Bytes)
-		if parseErr != nil {
-			continue
-		}
-		if first == nil {
-			first = crt
-			minNotAfter = crt.NotAfter
-		} else if crt.NotAfter.Before(minNotAfter) {
-			minNotAfter = crt.NotAfter
-		}
-		if leaf == nil && !crt.IsCA {
-			leaf = crt
-		}
-	}
-	if first == nil {
-		return nil, time.Time{}, errNoPEMCert
-	}
-	if leaf == nil {
-		leaf = first
-	}
-	return leaf, minNotAfter, nil
+	return ent.leaf, ent.minNotAfter, ent.err
 }
 
 // serverCertDrift reports whether the on-disk serving leaf cert is
