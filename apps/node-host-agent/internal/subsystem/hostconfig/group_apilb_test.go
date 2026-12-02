@@ -780,3 +780,34 @@ func TestAPILBProbeReachableShapeSkips(t *testing.T) {
 		t.Fatalf("shape skips counted errors: %d", c.errs)
 	}
 }
+
+// TestAPILBExtraLanesStrictJinjaNoneDefined verifies that under strict Jinja2
+// (`none is defined == true`), extra lanes with null name or port are skipped.
+func TestAPILBExtraLanesStrictJinjaNoneDefined(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	tctx := c.tplCtx()
+	tctx["api_lb_probe_reachable"] = []any{}
+	tctx["api_lb_extra_lanes"] = []any{
+		map[string]any{"name": nil, "port": "8132"},
+		map[string]any{"name": "badport", "port": nil},
+		map[string]any{"name": "konnectivity", "port": "8132"},
+	}
+	outBytes, err := r.render("api-local-lb.haproxy.cfg.j2", tctx)
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	out := string(outBytes)
+	if strings.Contains(out, "frontend none_local") || strings.Contains(out, "frontend badport_local") {
+		t.Fatalf("null-field extra lane rendered into haproxy.cfg:\n%s", out)
+	}
+	if !strings.Contains(out, "frontend konnectivity_local") {
+		t.Fatalf("valid konnectivity extra lane missing from haproxy.cfg:\n%s", out)
+	}
+}

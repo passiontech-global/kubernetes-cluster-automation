@@ -118,12 +118,14 @@ type Reporter struct {
 	// (immutable for the OS boot lifetime); bootReconciled and
 	// rebootCleared avoid re-reading boot-id / npd-reboot-pending
 	// on every steady-state cycle once handled.
-	bootID            string
-	bootReconciled    bool
-	rebootCleared     bool
-	spotProviderFound bool
-	spotProvider      string
-	spotCoordUntil    time.Time
+	bootID               string
+	bootReconciled       bool
+	rebootCleared        bool
+	spotProviderFound    bool
+	spotProvider         string
+	spotCoordUntil       time.Time
+	spotConditionChecked bool
+	spotConditionTrue    bool
 }
 
 func (r *Reporter) hostBootID() string {

@@ -159,6 +159,12 @@ var conditionOrder = []string{
 	latchdefs.LatchSystemSliceOOMPressure,
 	latchdefs.LatchRDMAFabricDegraded,
 	latchdefs.LatchGPUFabricDegraded,
+	// Wave-13A self-healing wave — appended at the tail so the 81
+	// existing conditions keep their rendered order.
+	latchdefs.LatchStorageFabricDegraded,
+	latchdefs.LatchRAIDArrayDegraded,
+	latchdefs.LatchCgroupFrozenWedge,
+	latchdefs.LatchPodCgroupPidsPressure,
 }
 
 // staleConditionDef is WatchdogStale's def — the one condition whose
@@ -311,6 +317,8 @@ func (r *Reporter) syncConditions(ctx context.Context) error {
 	for _, c := range node.Status.Conditions {
 		live[c.Type] = c
 	}
+	r.spotConditionChecked = true
+	r.spotConditionTrue = live[nodecond.SpotTerminationPending].Status == corev1.ConditionTrue
 	now := metav1.NewTime(r.cfg.Clock.Now())
 
 	// Zero-churn gate: PATCH only when a Status or Reason differs —

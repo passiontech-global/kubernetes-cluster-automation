@@ -85,6 +85,12 @@ func New(d Deps) *Runner {
 	if d.SysInfiniBandDir == "" {
 		d.SysInfiniBandDir = filepath.Join(d.HostRoot, "sys", "class", "infiniband")
 	}
+	if d.SysISCSISessionDir == "" {
+		d.SysISCSISessionDir = filepath.Join(d.HostRoot, "sys", "class", "iscsi_session")
+	}
+	if d.SysNVMeDir == "" {
+		d.SysNVMeDir = filepath.Join(d.HostRoot, "sys", "class", "nvme")
+	}
 	if d.CPUThermalThrottleWindow <= 0 {
 		d.CPUThermalThrottleWindow = DefaultCPUThermalThrottleWindow
 	}
@@ -115,6 +121,9 @@ func New(d Deps) *Runner {
 	}
 	if d.NetstatFile == "" {
 		d.NetstatFile = filepath.Join(procRoot, "1", "net", "netstat")
+	}
+	if d.ProcMDStatFile == "" {
+		d.ProcMDStatFile = filepath.Join(procRoot, "mdstat")
 	}
 	if d.NetstackListenDropsSurge <= 0 {
 		d.NetstackListenDropsSurge = DefaultNetstackListenDropsSurge
@@ -188,6 +197,7 @@ func (r *Runner) Refresh(ctx context.Context) {
 	r.updateSystemSliceOOMPressure()
 	r.updateRDMAFabric()
 	r.updateGPUFabric(ctx)
+	r.updateStorageFabricAndRAID()
 }
 
 // Close releases the /dev/kmsg fd the session holds.

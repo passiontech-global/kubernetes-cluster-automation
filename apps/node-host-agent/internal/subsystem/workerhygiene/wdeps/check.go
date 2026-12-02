@@ -111,6 +111,10 @@ const (
 	// check labels keep their dispatch order.
 	CheckCtrSnapshotter = "containerd-snapshotter-wedged" // external proxy snapshotter socket/gRPC hang detector
 	CheckEphemeralBloat = "container-ephemeral-bloat"     // pressure-gated container log + overlayfs upperdir bloat detector
+
+	// Wave-13A self-healing guards — appended at the tail so existing
+	// check labels keep their dispatch order.
+	CheckCgroupPidsFreeze = "cgroup-pids-freeze" // cgroup v2 pod freeze wedge & pids.max fork-bomb guard
 )
 
 // CycleEnv is the per-cycle shared context Cycle hands to every

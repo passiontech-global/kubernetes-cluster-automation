@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
@@ -137,14 +138,14 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		}
 		var spotCond *corev1.NodeCondition
 		for i := range node.Status.Conditions {
-			if node.Status.Conditions[i].Type == spotTerminationConditionType {
+			if node.Status.Conditions[i].Type == nodecond.SpotTerminationPending {
 				spotCond = &node.Status.Conditions[i]
 				break
 			}
 		}
 		if spotCond == nil || spotCond.Status != corev1.ConditionTrue || spotCond.Reason != "SpotTerminationNotice" {
 			t.Fatalf("expected %s=True (Reason=SpotTerminationNotice) on nodes/status, got %+v",
-				spotTerminationConditionType, spotCond)
+				nodecond.SpotTerminationPending, spotCond)
 		}
 	})
 
@@ -163,7 +164,7 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 			if pa.GetSubresource() != "status" {
 				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, pa.GetName(), nil)
 			}
-			if rejectSpotPatch.Load() && bytes.Contains(pa.GetPatch(), []byte(spotTerminationConditionType)) {
+			if rejectSpotPatch.Load() && bytes.Contains(pa.GetPatch(), []byte(nodecond.SpotTerminationPending)) {
 				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes", Group: ""}, pa.GetName(), nil)
 			}
 			return false, nil, nil
@@ -188,13 +189,112 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		node := e.node(t)
 		found := false
 		for _, c := range node.Status.Conditions {
-			if c.Type == spotTerminationConditionType && c.Status == corev1.ConditionTrue {
+			if c.Type == nodecond.SpotTerminationPending && c.Status == corev1.ConditionTrue {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Fatalf("expected %s=True after retry cycle", spotTerminationConditionType)
+			t.Fatalf("expected %s=True after retry cycle", nodecond.SpotTerminationPending)
+		}
+	})
+
+	t.Run("cancelled_preemption_clears_condition_and_is_idempotent", func(t *testing.T) {
+		e := fixture(t)
+		e.r.cfg.SpotIMDSEnabled = true
+		e.r.cfg.SpotIMDSProvider = "gcp"
+		var imminent atomic.Bool
+		imminent.Store(true)
+		e.r.cfg.spotIMDSFetchFn = func(_ context.Context, _ *http.Request) (int, []byte, error) {
+			if imminent.Load() {
+				return http.StatusOK, []byte("TRUE\n"), nil
+			}
+			return http.StatusOK, []byte("FALSE\n"), nil
+		}
+
+		var spotPatches atomic.Int32
+		e.cs.PrependReactor("patch", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pa := action.(k8stesting.PatchAction)
+			if pa.GetSubresource() == "status" && bytes.Contains(pa.GetPatch(), []byte(nodecond.SpotTerminationPending)) {
+				spotPatches.Add(1)
+			}
+			return false, nil, nil
+		})
+
+		// Cycle 1: notice arrives -> True with LTT = T0.
+		t0 := e.now
+		e.cycle()
+		c1 := e.cond(t, nodecond.SpotTerminationPending)
+		if c1.Status != corev1.ConditionTrue || c1.Reason != "SpotTerminationNotice" {
+			t.Fatalf("cycle 1 cond = %+v, want True/SpotTerminationNotice", c1)
+		}
+		if !c1.LastTransitionTime.Time.Equal(t0) {
+			t.Fatalf("cycle 1 LTT = %v, want %v", c1.LastTransitionTime.Time, t0)
+		}
+		if got := spotPatches.Load(); got != 1 {
+			t.Fatalf("spotPatches after cycle 1 = %d, want 1", got)
+		}
+
+		// Cycle 2: still imminent past refresh window -> True preserved, LTT stays T0.
+		e.now = t0.Add(3 * time.Minute)
+		e.cycle()
+		c2 := e.cond(t, nodecond.SpotTerminationPending)
+		if c2.Status != corev1.ConditionTrue || !c2.LastTransitionTime.Time.Equal(t0) {
+			t.Fatalf("cycle 2 cond = %+v, want True with preserved LTT=%v", c2, t0)
+		}
+		if got := spotPatches.Load(); got != 2 {
+			t.Fatalf("spotPatches after refresh cycle 2 = %d, want 2", got)
+		}
+
+		// Cycle 3: notice cancelled -> True -> False, reason NoSpotTerminationNotice, LTT updated to T3.
+		imminent.Store(false)
+		t3 := t0.Add(4 * time.Minute)
+		e.now = t3
+		e.cycle()
+		c3 := e.cond(t, nodecond.SpotTerminationPending)
+		if c3.Status != corev1.ConditionFalse || c3.Reason != "NoSpotTerminationNotice" {
+			t.Fatalf("cycle 3 cond = %+v, want False/NoSpotTerminationNotice", c3)
+		}
+		if !c3.LastTransitionTime.Time.Equal(t3) {
+			t.Fatalf("cycle 3 LTT = %v, want updated %v on True->False", c3.LastTransitionTime.Time, t3)
+		}
+		if got := spotPatches.Load(); got != 3 {
+			t.Fatalf("spotPatches after clear cycle 3 = %d, want 3", got)
+		}
+
+		// Cycle 4 & 5: still not imminent -> idempotent (zero extra status patches).
+		e.now = t3.Add(30 * time.Second)
+		e.cycle()
+		e.now = t3.Add(60 * time.Second)
+		e.cycle()
+		if got := spotPatches.Load(); got != 3 {
+			t.Fatalf("spotPatches after idempotent cycles = %d, want 3 (no churn)", got)
+		}
+	})
+
+	t.Run("preexisting_true_on_node_cleared_after_restart", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{
+					Type:               nodecond.SpotTerminationPending,
+					Status:             corev1.ConditionTrue,
+					Reason:             "SpotTerminationNotice",
+					LastTransitionTime: metav1.NewTime(time.Unix(1700000000, 0)),
+				}},
+			},
+		}
+		e := fixture(t, node)
+		e.r.cfg.SpotIMDSEnabled = true
+		e.r.cfg.SpotIMDSProvider = "gcp"
+		e.r.cfg.spotIMDSFetchFn = func(_ context.Context, _ *http.Request) (int, []byte, error) {
+			return http.StatusOK, []byte("FALSE\n"), nil
+		}
+
+		e.cycle()
+		c := e.cond(t, nodecond.SpotTerminationPending)
+		if c.Status != corev1.ConditionFalse || c.Reason != "NoSpotTerminationNotice" {
+			t.Fatalf("expected pre-existing True to clear to False/NoSpotTerminationNotice, got %+v", c)
 		}
 	})
 }

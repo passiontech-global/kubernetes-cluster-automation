@@ -1100,6 +1100,26 @@ func TestWave5LatchEvents(t *testing.T) {
 			condType:      nodecond.GPUFabricDegraded,
 			defaultReason: "GPUFabricHealthy",
 		},
+		{
+			latch:         latchdefs.LatchStorageFabricDegraded,
+			condType:      nodecond.StorageFabricDegraded,
+			defaultReason: "StorageFabricHealthy",
+		},
+		{
+			latch:         latchdefs.LatchRAIDArrayDegraded,
+			condType:      nodecond.RAIDArrayDegraded,
+			defaultReason: "RAIDArraysHealthy",
+		},
+		{
+			latch:         latchdefs.LatchCgroupFrozenWedge,
+			condType:      nodecond.CgroupFrozenWedge,
+			defaultReason: "CgroupFreezeNormal",
+		},
+		{
+			latch:         latchdefs.LatchPodCgroupPidsPressure,
+			condType:      nodecond.PodCgroupPidsPressure,
+			defaultReason: "PodCgroupPidsNormal",
+		},
 	}
 
 	for _, tc := range cases {

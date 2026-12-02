@@ -83,7 +83,7 @@ backend api_local_back
 # mirror api_lb_backends voi suffix :6443 trong addr thay bang
 # :<lane.port>. DNAT <vip>:<lane.port> -> lane nay (api-local-dnat.nft).
 {% for lane in api_lb_extra_lanes | default([])
-   if lane.name is defined and lane.port is defined %}
+   if lane.name is defined and lane.name is not none and lane.port is defined and lane.port is not none %}
 frontend {{ lane.name }}_local
     bind 127.0.0.1:{{ lane.port }}
     mode tcp

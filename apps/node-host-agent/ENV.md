@@ -10,7 +10,7 @@ contract); call sites — `envx.*`/`envx.*Knob` declarations,
 bespoke `{Name: ...}` knob rows and `os.Getenv`/`getenv`
 calls in non-test `*.go` files — reference the const. The tables
 below group knobs by the package(s) referencing them, listing the
-source location of every reference in that package (243 knobs
+source location of every reference in that package (245 knobs
 referenced across 17 packages). The
 `NODE_HOST_AGENT_ENABLE_*` tri-state gates live in their own table:
 they come from the `Descriptor` registry, not a `config_env.go`.
@@ -262,7 +262,8 @@ subsystem has no env gate.
 
 - `NODE_HOST_AGENT_CALICO_FELIX_READY_URL` — `config_calico.go:32`
 - `NODE_HOST_AGENT_CALICO_ORPHAN_VETH_THRESHOLD` — `config_calico.go:33`
-- `NODE_HOST_AGENT_CGROUP_ROOT` — `config_runtime.go:53`
+- `NODE_HOST_AGENT_CGROUP_ROOT` — `config_runtime.go:56`
+- `NODE_HOST_AGENT_CGROUP_THAW_ENABLED` — `config_runtime.go:62`
 - `NODE_HOST_AGENT_CILIUM_ENVOY_ADMIN_URL` — `config_cilium.go:65`
 - `NODE_HOST_AGENT_CILIUM_IPAM_REAP_ENABLED` — `config_cilium.go:66`
 - `NODE_HOST_AGENT_CILIUM_SOCKET` — `config_cilium.go:62`
@@ -332,6 +333,7 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_NETFILTER_MAX_AGE` — `config_wave2.go:125`
 - `NODE_HOST_AGENT_ORPHAN_POD_VOLS_MIN_AGE` — `config_ctr.go:91`
 - `NODE_HOST_AGENT_ORPHAN_SNAPSHOT_PRUNE_ENABLED` — `config_disk.go:160`
+- `NODE_HOST_AGENT_PIDS_PRESSURE_EVICT_ENABLED` — `config_runtime.go:63`
 - `NODE_HOST_AGENT_PORT_CLOSE_WAIT_MAX` — `config_wave2.go:93`
 - `NODE_HOST_AGENT_PORT_DESTROY_SYN_SENT` — `config_wave2.go:83`
 - `NODE_HOST_AGENT_PORT_EVICT_RUNAWAY_POD` — `config_wave2.go:82`
@@ -344,8 +346,8 @@ subsystem has no env gate.
 - `NODE_HOST_AGENT_RUNC_HANG_CONFIRM_CYCLES` — `config_wave2.go:99`
 - `NODE_HOST_AGENT_RUNC_HANG_MAX_KILLS_PER_CYCLE` — `config_wave2.go:100`
 - `NODE_HOST_AGENT_SANDBOX_CTL_ROOT` — `config.go:233`
-- `NODE_HOST_AGENT_SA_TOKEN_MIN_TTL_S` — `config_runtime.go:57`
-- `NODE_HOST_AGENT_SYSTEMD_SESSIONS_DIR` — `config_runtime.go:55`
+- `NODE_HOST_AGENT_SA_TOKEN_MIN_TTL_S` — `config_runtime.go:60`
+- `NODE_HOST_AGENT_SYSTEMD_SESSIONS_DIR` — `config_runtime.go:58`
 - `NODE_HOST_AGENT_SYS_CLASS_NET` — `config.go:251`
 - `NODE_HOST_AGENT_UDP_STALE_DESTROY_ENABLED` — `config_wave3.go:36`
 - `NODE_HOST_AGENT_UDP_STALE_MAX_KILLS` — `config_wave3.go:38`

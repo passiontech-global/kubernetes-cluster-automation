@@ -171,6 +171,9 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 		latchdefs.LatchSystemSliceOOMPressure,
 		latchdefs.LatchRDMAFabricDegraded,
 		latchdefs.LatchGPUFabricDegraded,
+		// Wave-13A latches — block storage fabric and software RAID.
+		latchdefs.LatchStorageFabricDegraded,
+		latchdefs.LatchRAIDArrayDegraded,
 	} {
 		p := c.state.Path(name)
 		if fi, err := os.Stat(p); err == nil {

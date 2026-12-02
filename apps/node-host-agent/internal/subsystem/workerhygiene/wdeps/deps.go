@@ -241,4 +241,7 @@ type Deps struct {
 	// Wave-12 self-healing guards — Prometheus gauges registered on /metrics.
 	ContainerEphemeralBloatBytes     *prometheus.GaugeVec // top-offender bytes by (namespace, pod, container)
 	ContainerEphemeralBloatOffenders prometheus.Gauge     // count of (namespace, pod, container) entries above threshold
+	// Wave-13A self-healing guards — Prometheus gauges registered on /metrics.
+	CgroupFrozenWedgedPods     prometheus.Gauge     // Running non-Terminating pods with cgroup.freeze wedge
+	PodCgroupPidsPressureRatio *prometheus.GaugeVec // top pids.current/pids.max ratio by (namespace, pod, container)
 }

@@ -172,8 +172,8 @@ func TestKernelHungTasksEvidenceLatches(t *testing.T) {
 // latch keys, a present latch flips the condition True with the
 // problem reason, and a removed latch flips it back to False.
 func TestCiliumLatchConditions(t *testing.T) {
-	if len(conditionDefs) != 81 {
-		t.Fatalf("conditionDefs has %d defs, want 81 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 latch→condition surface)",
+	if len(conditionDefs) != 85 {
+		t.Fatalf("conditionDefs has %d defs, want 85 (50 prior + 5 self-healing wave + 4 wave-2 + 3 wave-3 + 5 wave-4 + 2 wave-5 + 1 wave-7 + 1 wave-8 + 2 wave-9 + 2 wave-10 + 1 wave-11 + 5 wave-12 + 4 wave-13A latch→condition surface)",
 			len(conditionDefs))
 	}
 	// The cilium pair sits before the inode-pressure + W21 tail —
@@ -509,6 +509,34 @@ func TestWave5LatchConditions(t *testing.T) {
 			defaultReason: "GPUFabricHealthy",
 			defaultMsg:    "GPU fabric manager service and GPU thermals within normal bounds",
 			problemReason: "GPUFabricDegradedDetected",
+		},
+		{
+			latch:         latchdefs.LatchStorageFabricDegraded,
+			condType:      nodecond.StorageFabricDegraded,
+			defaultReason: "StorageFabricHealthy",
+			defaultMsg:    "iSCSI and NVMe-oF storage fabric sessions healthy",
+			problemReason: "StorageFabricDegradedDetected",
+		},
+		{
+			latch:         latchdefs.LatchRAIDArrayDegraded,
+			condType:      nodecond.RAIDArrayDegraded,
+			defaultReason: "RAIDArraysHealthy",
+			defaultMsg:    "software RAID arrays healthy (/proc/mdstat)",
+			problemReason: "RAIDArrayDegradedDetected",
+		},
+		{
+			latch:         latchdefs.LatchCgroupFrozenWedge,
+			condType:      nodecond.CgroupFrozenWedge,
+			defaultReason: "CgroupFreezeNormal",
+			defaultMsg:    "no Running pod cgroup unexpectedly frozen",
+			problemReason: "CgroupFrozenWedgeDetected",
+		},
+		{
+			latch:         latchdefs.LatchPodCgroupPidsPressure,
+			condType:      nodecond.PodCgroupPidsPressure,
+			defaultReason: "PodCgroupPidsNormal",
+			defaultMsg:    "pod cgroup pids utilization below 90% of pids.max",
+			problemReason: "PodCgroupPidsPressureDetected",
 		},
 	}
 

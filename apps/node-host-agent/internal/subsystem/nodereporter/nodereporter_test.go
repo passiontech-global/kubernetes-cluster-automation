@@ -279,6 +279,11 @@ func TestAllConditionDefaults(t *testing.T) {
 		nodecond.SystemSliceOOMPressure:      {"SystemSliceMemoryHealthy", "system.slice k0s/kubelet/containerd units free of OOM kills and sustained high memory pressure"},
 		nodecond.RDMAFabricDegraded:          {"RDMAFabricHealthy", "InfiniBand/RDMA HCA ports active with no sustained link or error degradation"},
 		nodecond.GPUFabricDegraded:           {"GPUFabricHealthy", "GPU fabric manager service and GPU thermals within normal bounds"},
+		// wave-13A self-healing latch→condition surface.
+		nodecond.StorageFabricDegraded: {"StorageFabricHealthy", "iSCSI and NVMe-oF storage fabric sessions healthy"},
+		nodecond.RAIDArrayDegraded:     {"RAIDArraysHealthy", "software RAID arrays healthy (/proc/mdstat)"},
+		nodecond.CgroupFrozenWedge:     {"CgroupFreezeNormal", "no Running pod cgroup unexpectedly frozen"},
+		nodecond.PodCgroupPidsPressure: {"PodCgroupPidsNormal", "pod cgroup pids utilization below 90% of pids.max"},
 	}
 	conds := e.node(t).Status.Conditions
 	if len(conds) != len(want) {

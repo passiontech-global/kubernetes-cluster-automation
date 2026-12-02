@@ -243,6 +243,12 @@ const (
 	LatchSystemSliceOOMPressure      = "system-slice-oom-pressure"     // 12A.6 hostmetrics cgroup v2 system.slice oom_kill delta or sustained high pressure
 	LatchRDMAFabricDegraded          = "rdma-fabric-degraded"          // 12B.1 hostmetrics InfiniBand/RDMA HCA link or error degradation sustained >=5m
 	LatchGPUFabricDegraded           = "gpu-fabric-degraded"           // 12B.1 hostmetrics nvidia-fabricmanager unhealthy or GPU thermal throttling
+
+	// Wave-13A self-healing latches.
+	LatchStorageFabricDegraded = "storage-fabric-degraded"  // 13A.4 hostmetrics iSCSI/NVMe-oF session failed or wedged >=5m
+	LatchRAIDArrayDegraded     = "raid-array-degraded"      // 13A.4 hostmetrics /proc/mdstat degraded or failed RAID member
+	LatchCgroupFrozenWedge     = "cgroup-frozen-wedge"      // 13A.5 workerhygiene Running non-Terminating pod cgroup.freeze==1 >=2 cycles
+	LatchPodCgroupPidsPressure = "pod-cgroup-pids-pressure" // 13A.5 workerhygiene pod cgroup pids.current >= 90% of pids.max >=2 cycles
 )
 
 // LatchDef is one registry entry: the latch's <name> suffix, the
@@ -442,6 +448,12 @@ var LatchDefs = []LatchDef{
 	{Name: LatchSystemSliceOOMPressure, Owner: "hostmetrics"},
 	{Name: LatchRDMAFabricDegraded, Owner: "hostmetrics"},
 	{Name: LatchGPUFabricDegraded, Owner: "hostmetrics"},
+
+	// Wave-13A self-healing latches.
+	{Name: LatchStorageFabricDegraded, Owner: "hostmetrics"},
+	{Name: LatchRAIDArrayDegraded, Owner: "hostmetrics"},
+	{Name: LatchCgroupFrozenWedge, Owner: "workerhygiene"},
+	{Name: LatchPodCgroupPidsPressure, Owner: "workerhygiene"},
 
 	// apiprober
 	{Name: LatchAPIServerBackendStalePrefix, Owner: "apiprober", Prefix: true},

@@ -558,4 +558,29 @@ var CondDefs = map[string]CondDef{
 		DefaultMessage: "GPU fabric manager service and GPU thermals within normal bounds",
 		ProblemReason:  "GPUFabricDegradedDetected",
 	},
+	// --- wave-13A self-healing wave ---
+	LatchStorageFabricDegraded: {
+		Type:           "StorageFabricDegraded",
+		DefaultReason:  "StorageFabricHealthy",
+		DefaultMessage: "iSCSI and NVMe-oF storage fabric sessions healthy",
+		ProblemReason:  "StorageFabricDegradedDetected",
+	},
+	LatchRAIDArrayDegraded: {
+		Type:           "RAIDArrayDegraded",
+		DefaultReason:  "RAIDArraysHealthy",
+		DefaultMessage: "software RAID arrays healthy (/proc/mdstat)",
+		ProblemReason:  "RAIDArrayDegradedDetected",
+	},
+	LatchCgroupFrozenWedge: {
+		Type:           "CgroupFrozenWedge",
+		DefaultReason:  "CgroupFreezeNormal",
+		DefaultMessage: "no Running pod cgroup unexpectedly frozen",
+		ProblemReason:  "CgroupFrozenWedgeDetected",
+	},
+	LatchPodCgroupPidsPressure: {
+		Type:           "PodCgroupPidsPressure",
+		DefaultReason:  "PodCgroupPidsNormal",
+		DefaultMessage: "pod cgroup pids utilization below 90% of pids.max",
+		ProblemReason:  "PodCgroupPidsPressureDetected",
+	},
 }

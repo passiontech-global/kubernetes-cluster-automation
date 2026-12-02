@@ -12,7 +12,6 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,14 +23,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/httpx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 const (
-	spotIMDSTimeout              = 2 * time.Second
-	spotIMDSMaxBodyBytes         = 64 << 10
-	spotMaintenanceRefresh       = 2 * time.Minute
-	spotTerminationConditionType = "SpotTerminationPending"
-	spotAzureChassisAssetTag     = "7783-7084-3265-9085-8269-3286-77"
+	spotIMDSTimeout          = 2 * time.Second
+	spotIMDSMaxBodyBytes     = 64 << 10
+	spotMaintenanceRefresh   = 2 * time.Minute
+	spotAzureChassisAssetTag = "7783-7084-3265-9085-8269-3286-77"
 )
 
 var spotHTTPClient = &http.Client{
@@ -43,12 +42,12 @@ func defaultSpotIMDSFetch(ctx context.Context, req *http.Request) (int, []byte, 
 	cctx, cancel := context.WithTimeout(ctx, spotIMDSTimeout)
 	defer cancel()
 	req = req.Clone(cctx)
-	resp, err := spotHTTPClient.Do(req)
+	resp, err := spotHTTPClient.Do(req) //nolint:bodyclose // closed via httpx.DrainAndClose
 	if err != nil {
 		return 0, nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, rerr := io.ReadAll(io.LimitReader(resp.Body, spotIMDSMaxBodyBytes))
+	defer httpx.DrainAndClose(resp.Body, spotIMDSMaxBodyBytes)
+	body, _, rerr := httpx.ReadBounded(resp.Body, spotIMDSMaxBodyBytes)
 	if rerr != nil {
 		return resp.StatusCode, nil, rerr
 	}
@@ -122,6 +121,12 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	if !imminent {
 		r.spotTerminationGauge.Set(0)
 		r.spotCoordUntil = time.Time{}
+		if !r.spotConditionChecked || r.spotConditionTrue {
+			if r.clearSpotMaintenance(ctx) {
+				r.spotConditionChecked = true
+				r.spotConditionTrue = false
+			}
+		}
 		return
 	}
 
@@ -130,7 +135,10 @@ func (r *Reporter) pollSpotIMDS(ctx context.Context) {
 	if eerr := r.emitEvent(ctx, "SpotTerminationNotice", note, corev1.EventTypeWarning); eerr != nil {
 		logger().Warn("nodereporter: spot termination event emit failed", "error", eerr)
 	}
-	r.stampSpotMaintenance(ctx, note)
+	if r.stampSpotMaintenance(ctx, note) {
+		r.spotConditionChecked = true
+		r.spotConditionTrue = true
+	}
 }
 
 func (r *Reporter) querySpotTermination(ctx context.Context, provider string) (imminent bool, detail string, err error) {
@@ -257,16 +265,16 @@ func (r *Reporter) queryAzureSpotIMDS(ctx context.Context, base string) (bool, s
 // nodes/status patch and pods patch, never nodes metadata patch;
 // node-automation-controller's spot-termination-coord-guard observes the
 // condition and stamps AnnoClusterMaintenanceUntil).
-func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) {
+func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) bool {
 	now := r.cfg.Clock.Now()
 	if !r.spotCoordUntil.IsZero() && now.Before(r.spotCoordUntil) {
-		return
+		return true
 	}
 	transitionTime := metav1.NewTime(now)
 	if existing, gerr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
 		metav1.GetOptions{ResourceVersion: "0"}); gerr == nil {
 		for _, c := range existing.Status.Conditions {
-			if string(c.Type) == spotTerminationConditionType &&
+			if string(c.Type) == nodecond.SpotTerminationPending &&
 				c.Status == corev1.ConditionTrue &&
 				!c.LastTransitionTime.IsZero() {
 				transitionTime = c.LastTransitionTime
@@ -274,12 +282,47 @@ func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) {
 			}
 		}
 	}
+	if !r.patchSpotCondition(ctx, corev1.ConditionTrue, "SpotTerminationNotice", note, now, transitionTime) {
+		return false
+	}
+	r.spotCoordUntil = now.Add(spotMaintenanceRefresh)
+	return true
+}
+
+// clearSpotMaintenance clears SpotTerminationPending back to False on
+// nodes/status when IMDS reports no active termination notice so a cancelled
+// preemption or surviving node never remains locked in maintenance.
+func (r *Reporter) clearSpotMaintenance(ctx context.Context) bool {
+	existing, gerr := r.cfg.Client.CoreV1().Nodes().Get(ctx, r.cfg.NodeName,
+		metav1.GetOptions{ResourceVersion: "0"})
+	if gerr != nil {
+		logger().Warn("nodereporter: spot termination status clear GET failed",
+			"node", r.cfg.NodeName, "error", gerr)
+		return false
+	}
+	var cur *corev1.NodeCondition
+	for i := range existing.Status.Conditions {
+		if string(existing.Status.Conditions[i].Type) == nodecond.SpotTerminationPending {
+			cur = &existing.Status.Conditions[i]
+			break
+		}
+	}
+	if cur == nil || cur.Status != corev1.ConditionTrue {
+		return true
+	}
+	now := r.cfg.Clock.Now()
+	// Status is transitioning True -> False, so LastTransitionTime advances to now.
+	return r.patchSpotCondition(ctx, corev1.ConditionFalse, "NoSpotTerminationNotice",
+		"no active spot/preemptible termination notice", now, metav1.NewTime(now))
+}
+
+func (r *Reporter) patchSpotCondition(ctx context.Context, status corev1.ConditionStatus, reason, note string, now time.Time, transitionTime metav1.Time) bool {
 	patch, err := json.Marshal(map[string]any{
 		"status": map[string]any{
 			"conditions": []map[string]any{{
-				"type":               spotTerminationConditionType,
-				"status":             string(corev1.ConditionTrue),
-				"reason":             "SpotTerminationNotice",
+				"type":               nodecond.SpotTerminationPending,
+				"status":             string(status),
+				"reason":             reason,
 				"message":            note,
 				"lastHeartbeatTime":  now.UTC().Format(time.RFC3339),
 				"lastTransitionTime": transitionTime.UTC().Format(time.RFC3339),
@@ -287,13 +330,13 @@ func (r *Reporter) stampSpotMaintenance(ctx context.Context, note string) {
 		},
 	})
 	if err != nil {
-		return
+		return false
 	}
 	if _, err := r.cfg.Client.CoreV1().Nodes().Patch(ctx, r.cfg.NodeName,
 		types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status"); err != nil {
 		logger().Warn("nodereporter: spot termination status condition patch failed",
 			"node", r.cfg.NodeName, "error", err)
-		return
+		return false
 	}
-	r.spotCoordUntil = now.Add(spotMaintenanceRefresh)
+	return true
 }

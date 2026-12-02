@@ -236,6 +236,12 @@ type Deps struct {
 	GPUFabricThermalFn    func(ctx context.Context, devs []gpuPCIDevice) (throttled bool, detail string, ok bool)
 	GPUFabricUnitExistsFn func(ctx context.Context) bool
 
+	// Wave-13A additions: pure sysfs/procfs block storage fabric (iSCSI/NVMe-oF)
+	// and software RAID (/proc/mdstat) detectors.
+	SysISCSISessionDir string
+	SysNVMeDir         string
+	ProcMDStatFile     string
+
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
 	// defaultTickInterval.
@@ -341,4 +347,5 @@ type Runner struct {
 	sysSliceOOM       systemSliceOOMState
 	rdma              rdmaState
 	gpuFabric         gpuFabricState
+	storageFabric     storageFabricState
 }

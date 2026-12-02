@@ -142,4 +142,9 @@ const (
 	EnvCtrSnapshotterSockDir        = "NODE_HOST_AGENT_CTR_SNAPSHOTTER_SOCK_DIR"
 	EnvEphemeralBloatWatermark      = "NODE_HOST_AGENT_EPHEMERAL_BLOAT_WATERMARK"
 	EnvEphemeralBloatThresholdBytes = "NODE_HOST_AGENT_EPHEMERAL_BLOAT_THRESHOLD_BYTES"
+
+	// Wave-13A self-healing guards: opt-in remediation switches for
+	// cgroup.freeze wedge thawing and pod cgroup pids.max eviction.
+	EnvCgroupThawEnabled        = "NODE_HOST_AGENT_CGROUP_THAW_ENABLED"
+	EnvPidsPressureEvictEnabled = "NODE_HOST_AGENT_PIDS_PRESSURE_EVICT_ENABLED"
 )

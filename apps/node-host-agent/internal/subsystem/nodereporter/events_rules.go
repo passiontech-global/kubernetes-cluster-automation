@@ -240,6 +240,11 @@ var logRules = []logRule{
 	{nodecond.SystemSliceOOMPressure, latchdefs.StateEnterRe(latchdefs.LatchSystemSliceOOMPressure)},
 	{nodecond.RDMAFabricDegraded, latchdefs.StateEnterRe(latchdefs.LatchRDMAFabricDegraded)},
 	{nodecond.GPUFabricDegraded, latchdefs.StateEnterRe(latchdefs.LatchGPUFabricDegraded)},
+	// --- wave-13A self-healing latch→event surface ---
+	{nodecond.StorageFabricDegraded, latchdefs.StateEnterRe(latchdefs.LatchStorageFabricDegraded)},
+	{nodecond.RAIDArrayDegraded, latchdefs.StateEnterRe(latchdefs.LatchRAIDArrayDegraded)},
+	{nodecond.CgroupFrozenWedge, latchdefs.StateEnterRe(latchdefs.LatchCgroupFrozenWedge)},
+	{nodecond.PodCgroupPidsPressure, latchdefs.StateEnterRe(latchdefs.LatchPodCgroupPidsPressure)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
 }
@@ -290,4 +295,9 @@ var exitLogRules = []logRule{
 	{"SystemSliceMemoryHealthy", latchdefs.StateExitRe(latchdefs.LatchSystemSliceOOMPressure)},
 	{"RDMAFabricHealthy", latchdefs.StateExitRe(latchdefs.LatchRDMAFabricDegraded)},
 	{"GPUFabricHealthy", latchdefs.StateExitRe(latchdefs.LatchGPUFabricDegraded)},
+	// Wave-13A self-healing recovery events (DefaultReason spellings).
+	{"StorageFabricHealthy", latchdefs.StateExitRe(latchdefs.LatchStorageFabricDegraded)},
+	{"RAIDArraysHealthy", latchdefs.StateExitRe(latchdefs.LatchRAIDArrayDegraded)},
+	{"CgroupFreezeNormal", latchdefs.StateExitRe(latchdefs.LatchCgroupFrozenWedge)},
+	{"PodCgroupPidsNormal", latchdefs.StateExitRe(latchdefs.LatchPodCgroupPidsPressure)},
 }
