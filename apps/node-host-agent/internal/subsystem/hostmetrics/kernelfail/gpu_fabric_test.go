@@ -294,6 +294,9 @@ func TestGPUFabricDegradedPresenceGateAndRemediation(t *testing.T) {
 			if !strings.Contains(strings.Join(cmds, "\n"), "restart "+gpuFabricManagerUnit) {
 				t.Fatalf("expected restart when fabricmanager failed: %v", cmds)
 			}
+			if logBytes, rerr := os.ReadFile(f.deps.Store.LogFile); rerr != nil || !strings.Contains(string(logBytes), latchdefs.ActionEntryPrefix(latchdefs.LatchGPUFabricDegraded)) {
+				t.Fatalf("missing ActionEntryPrefix in log (err=%v):\n%s", rerr, logBytes)
+			}
 		}
 	})
 }

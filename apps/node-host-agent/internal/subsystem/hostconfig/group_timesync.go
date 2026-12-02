@@ -113,7 +113,10 @@ func (c *cyc) timesyncRTC() {
 	// Bake the now-synced time into the RTC as UTC — without this the
 	// corrected policy still leaves the old local-time value on disk
 	// until whenever the host next writes the RTC.
-	_, _ = r.run(ctx, "hwclock", "--systohc", "--utc")
+	if _, err := r.run(ctx, "hwclock", "--systohc", "--utc"); err != nil {
+		c.err("hostconfig: hwclock --systohc --utc failed", "error", err)
+		return
+	}
 	r.actions.WithLabelValues("timedatectl set-local-rtc 0").Inc()
 	logger().Info("hostconfig: RTC policy converged to UTC",
 		"was", "local")

@@ -304,9 +304,10 @@ func (p *Probe) emitProbe(res *Result) {
 	// The reaper counter is cumulative state — emitted every round
 	// (unlike the seen-gated gauges above, a skipped reap does not
 	// make the lifetime total any less true).
-	b.Gauge("node_agent_kine_pg_idle_in_tx_terminated_total",
-		"Stuck kine sessions terminated by the session reaper",
-		float64(p.d.M.IdleTermTotal))
+	b.HeaderType("node_agent_kine_pg_idle_in_tx_terminated_total",
+		"Stuck kine sessions terminated by the session reaper.",
+		"counter")
+	b.Line(fmt.Sprintf("node_agent_kine_pg_idle_in_tx_terminated_total %d", p.d.M.IdleTermTotal))
 	ts := float64(p.d.Cfg.Clock.Now().Unix())
 	b.Gauge("kine_db_probe_last_run_timestamp_seconds",
 		"Last probe run", ts)

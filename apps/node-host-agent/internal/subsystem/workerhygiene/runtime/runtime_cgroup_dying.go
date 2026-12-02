@@ -74,7 +74,7 @@ func cgroupStatDying(path string) (int64, bool, error) {
 }
 
 // Run executes one cgroup-dying round.
-func (c *CgroupDyingCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
+func (c *CgroupDyingCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckCgroupDying) {
 		return
 	}
@@ -128,7 +128,7 @@ func (c *CgroupDyingCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckCgroupDying, "ok")
 		return
 	}
-	c.reclaim(root, dying)
+	c.reclaim(ctx, root, dying)
 	c.d.CycleResult(wdeps.CheckCgroupDying, "ok")
 }
 
@@ -141,10 +141,10 @@ func (c *CgroupDyingCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 // absent on older kernels and drop_caches can EBUSY — neither
 // turns the cycle into a failure, and the budget was already
 // spent (rate_spend parity).
-func (c *CgroupDyingCheck) reclaim(root string, dying int64) {
+func (c *CgroupDyingCheck) reclaim(ctx context.Context, root string, dying int64) {
 	p := filepath.Join(c.d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
-	if err := os.WriteFile(p, []byte("2\n"), 0o644); err != nil {
-		if err2 := os.WriteFile(p, []byte("1\n"), 0o644); err2 != nil {
+	if err := c.d.WriteSysctl(ctx, p, "2\n"); err != nil {
+		if err2 := c.d.WriteSysctl(ctx, p, "1\n"); err2 != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: cgroup-dying-leak drop_caches writes failed: %v / %v",
 				err, err2))
@@ -154,7 +154,7 @@ func (c *CgroupDyingCheck) reclaim(root string, dying int64) {
 		filepath.Join(root, "memory.reclaim"),
 		filepath.Join(root, "kubepods.slice", "memory.reclaim"),
 	} {
-		if err := os.WriteFile(rec, []byte(cgroupReclaimBytes), 0o644); err != nil {
+		if err := c.d.WriteSysctl(ctx, rec, cgroupReclaimBytes); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: cgroup-dying-leak memory.reclaim write %s failed: %v",
 				rec, err))
@@ -178,7 +178,7 @@ func (c *CgroupDyingCheck) reclaim(root string, dying int64) {
 				continue
 			}
 			rec := filepath.Join(child, "memory.reclaim")
-			if err := os.WriteFile(rec, []byte(cgroupReclaimBytes), 0o644); err != nil {
+			if err := c.d.WriteSysctl(ctx, rec, cgroupReclaimBytes); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: cgroup-dying-leak memory.reclaim write %s failed: %v",
 					rec, err))

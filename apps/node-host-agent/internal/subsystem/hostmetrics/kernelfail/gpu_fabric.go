@@ -148,7 +148,8 @@ func (r *Runner) maybeRestartFabricManager(ctx context.Context) {
 		r.deps.Store.AppendLog(fmt.Sprintf("suspect: gpu-fabric restart %s failed: %v", gpuFabricManagerUnit, err))
 		return
 	}
-	r.deps.Store.AppendLog("ACTION: gpu-fabric restarted " + gpuFabricManagerUnit + " (inactive/failed)")
+	r.deps.Store.AppendLog(latchdefs.ActionEntryPrefix(latchdefs.LatchGPUFabricDegraded) +
+		"restarted " + gpuFabricManagerUnit + " (inactive/failed)")
 }
 
 func (r *Runner) readGPUFabricThermal(ctx context.Context, devs []gpuPCIDevice) (throttled bool, detail string, ok bool) {

@@ -7,6 +7,7 @@ package kdeps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -316,6 +318,9 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.Run == nil {
 		c.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+			if len(argv) == 0 {
+				return "", errors.New("kinedb: empty argv")
+			}
 			out, serr, err := hostexec.RunEnv(ctx, env, argv, stdin)
 			// stderr stays out of the returned output — the same
 			// split as etcdmaint's CmdRunner. A psql WARNING or a
@@ -349,10 +354,14 @@ func (c *Config) ApplyDefaults() error {
 // reads.
 func statfsFree(path string) (float64, error) {
 	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil || st.Blocks == 0 {
+	if err := unix.Statfs(path, &st); err != nil {
 		return 0, fmt.Errorf("statfs %s", path)
 	}
-	return float64(st.Bavail) / float64(st.Blocks), nil
+	u, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, fmt.Errorf("statfs %s", path)
+	}
+	return u.FreeRatio, nil
 }
 
 // detectRuntime chooses between podman and docker. When both are installed, an

@@ -121,6 +121,8 @@ func (d *Deps) RefreshWatchdogConf() {
 		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APILBServers...)
 	} else if len(wd.APIBackends) > 0 {
 		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APIBackends...)
+	} else {
+		d.Cfg.CCMLeaseLoss.Servers = nil
 	}
 	d.WdApplied = wd
 }

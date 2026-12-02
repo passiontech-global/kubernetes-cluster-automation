@@ -8,12 +8,13 @@
 package kernelfail
 
 import (
-	"os"
+	"context"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -155,16 +156,19 @@ func (r *Runner) noteClocksourceUnstable(msg string) {
 // the rate budget + ceiling — doubles nf_conntrack_max so the table
 // stops dropping packets. A failed sysctl write is a Warn, never
 // fatal (read-only /proc/sys in unprivileged pods just logs).
-func (r *Runner) noteConntrackFull() {
+func (r *Runner) noteConntrackFull(ctx context.Context) {
 	r.deps.Store.Incr(kmsgConntrackDropsFile)
-	r.maybeBumpConntrackMax()
+	r.maybeBumpConntrackMaxCtx(ctx)
 }
 
 // maybeBumpConntrackMax doubles ConntrackMaxFile when a table-full
-// record lands — rate-limited and ceiling-capped. The write targets
-// the sysctl path directly; containerized agents without a writable
-// /proc/sys get a Warn and move on.
+// record lands — rate-limited and ceiling-capped. Uses SysctlWriter
+// so containerized agents fall back via /proc/1/root or PID-1 nsenter.
 func (r *Runner) maybeBumpConntrackMax() {
+	r.maybeBumpConntrackMaxCtx(context.Background())
+}
+
+func (r *Runner) maybeBumpConntrackMaxCtx(ctx context.Context) {
 	// RateTrySpend not RateOK+RateSpend: check-and-spend must be one
 	// atomic budget decision — two callers racing the window could
 	// otherwise both pass RateOK and double-bump inside 30m. A
@@ -182,8 +186,12 @@ func (r *Runner) maybeBumpConntrackMax() {
 	if next > conntrackMaxCeiling {
 		next = conntrackMaxCeiling
 	}
-	if err := os.WriteFile(r.deps.ConntrackMaxFile,
-		[]byte(strconv.FormatUint(next, 10)+"\n"), 0o644); err != nil {
+	w := hostexec.SysctlWriter{
+		HostRoot:   r.deps.HostRoot,
+		ProcRoot:   r.deps.ProcRoot,
+		RunHostCmd: r.deps.RunHostCmd,
+	}
+	if err := w.Write(ctx, r.deps.ConntrackMaxFile, strconv.FormatUint(next, 10)+"\n"); err != nil {
 		logger().Warn("hostmetrics: nf_conntrack_max bump failed",
 			"path", r.deps.ConntrackMaxFile, "error", err)
 		return

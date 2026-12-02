@@ -93,5 +93,12 @@ func TestSystemSliceOOMPressurePresenceGateAndDetection(t *testing.T) {
 		if !f.r.deps.Store.Exists(latchdefs.LatchSystemSliceOOMPressure) {
 			t.Fatal("expected latch on 3rd consecutive high-delta tick")
 		}
+
+		// Absent cgroup v2 files exit held latch symmetrically.
+		f.r.deps.CgroupRoot = filepath.Join(t.TempDir(), "absent")
+		f.r.updateSystemSliceOOMPressure()
+		if f.r.deps.Store.Exists(latchdefs.LatchSystemSliceOOMPressure) {
+			t.Fatal("expected latch to exit when cgroup v2 files are absent")
+		}
 	})
 }

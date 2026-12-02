@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -296,14 +297,11 @@ func workDirUsedPct(cfg Config, dir string) (float64, bool) {
 	if err := cfg.statfs(dir, &st); err != nil {
 		return 0, false
 	}
-	var diskPct, inodePct float64
-	if st.Blocks > 0 && st.Bavail <= st.Blocks {
-		diskPct = float64(st.Blocks-st.Bavail) / float64(st.Blocks) * 100
+	u, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, false
 	}
-	if st.Files > 0 && st.Ffree <= st.Files {
-		inodePct = float64(st.Files-st.Ffree) / float64(st.Files) * 100
-	}
-	return max(diskPct, inodePct), true
+	return u.MaxUsedRatio * 100, true
 }
 
 func wipeWorkDir(ctx context.Context, cfg Config) error {

@@ -152,7 +152,11 @@ func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 
 // RmLease removes one lease — gRPC Leases.Delete first with
 // `k0s ctr -n k8s.io leases rm -- <id>` fallback.
+// Rejects empty, leading-'-', or control-char ids to block flag/arg injection.
 func (s *Ctr) RmLease(ctx context.Context, id string) error {
+	if id == "" || strings.HasPrefix(id, "-") || hasControlChars(id) {
+		return errors.New("wdeps: invalid lease id for ctr leases rm")
+	}
 	if c := s.grpcClient(); c != nil {
 		err := c.RmLease(ctx, id)
 		if err == nil || !s.shouldFallback(err) {
@@ -161,6 +165,15 @@ func (s *Ctr) RmLease(ctx context.Context, id string) error {
 	}
 	return s.Exec(ctx,
 		"k0s", "ctr", "-n", "k8s.io", "leases", "rm", "--", id)
+}
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // CtrSnapshot is one `k0s ctr -n k8s.io snapshots ls` row.

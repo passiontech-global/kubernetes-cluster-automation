@@ -48,10 +48,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sys/unix"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
@@ -217,13 +217,17 @@ func (s *Sweeper) Run(ctx context.Context) {
 }
 
 // usedBytes reports used bytes on the filesystem holding path via
-// syscall.Statfs — the same value `df -k` reports (blocks - bfree).
+// unix.Statfs — the same value `df -k` reports (blocks - bfree).
 func usedBytes(path string) (uint64, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
 		return 0, err
 	}
-	return (st.Blocks - st.Bfree) * uint64(st.Bsize), nil
+	u, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, nil
+	}
+	return u.UsedBytes, nil
 }
 
 // listPVDirs returns directory names under BaseDir starting with "pvc-"

@@ -120,6 +120,10 @@ func readMeminfo(d *wdeps.Deps) memInfo {
 // (and its drop-caches cadence) simply persists. Returns true while
 // the latch is held.
 func guardKernelSlabLeak(d *wdeps.Deps, m memInfo) bool {
+	return guardKernelSlabLeakCtx(context.Background(), d, m)
+}
+
+func guardKernelSlabLeakCtx(ctx context.Context, d *wdeps.Deps, m memInfo) bool {
 	// pagetables-memory-guard: PageTables/SecPageTables count toward the kernel-memory
 	// numerator — they are unreclaimable-by-drop_caches kernel memory
 	// like SUnreclaim, and a pagetable leak must trip the same latch.
@@ -150,7 +154,7 @@ func guardKernelSlabLeak(d *wdeps.Deps, m memInfo) bool {
 			ratio, m.slabUnrecKB, m.totalKB))
 	}
 	if d.State.RateTrySpend("last-slab-drop-caches", slabDropCachesInterval) {
-		dropKernelCaches(d)
+		dropKernelCachesCtx(ctx, d)
 	}
 	return true
 }
@@ -160,8 +164,12 @@ func guardKernelSlabLeak(d *wdeps.Deps, m memInfo) bool {
 // is logged suspect and never counted as an action — the budget
 // marker is already spent either way (rate_spend parity).
 func dropKernelCaches(d *wdeps.Deps) {
+	dropKernelCachesCtx(context.Background(), d)
+}
+
+func dropKernelCachesCtx(ctx context.Context, d *wdeps.Deps) {
 	p := filepath.Join(d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
-	if err := os.WriteFile(p, []byte("2\n"), 0o644); err != nil {
+	if err := d.WriteSysctl(ctx, p, "2\n"); err != nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: kernel-slab-leak drop_caches write %s failed: %v",
 			p, err))
@@ -194,6 +202,10 @@ func dentryStateUnused(d *wdeps.Deps) int64 {
 // reclaim gate stays shut. A missing dentry-state (non-Linux test
 // host, odd kernel) leaves the last value, never a fake 0.
 func guardNegativeDentry(d *wdeps.Deps, m memInfo) {
+	guardNegativeDentryCtx(context.Background(), d, m)
+}
+
+func guardNegativeDentryCtx(ctx context.Context, d *wdeps.Deps, m memInfo) {
 	n := dentryStateUnused(d)
 	if n < 0 {
 		return
@@ -212,7 +224,7 @@ func guardNegativeDentry(d *wdeps.Deps, m memInfo) {
 		return
 	}
 	p := filepath.Join(d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
-	if err := os.WriteFile(p, []byte("2\n"), 0o644); err != nil {
+	if err := d.WriteSysctl(ctx, p, "2\n"); err != nil {
 		d.State.AppendLog(fmt.Sprintf(
 			"suspect: negative-dentry drop_caches write %s failed: %v",
 			p, err))
@@ -305,11 +317,11 @@ func (c *PSIThrashCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	// cycle — its latch is this check's eviction circuit breaker,
 	// and it must arm even on kernels without PSI or while PSI is
 	// quiet (a kernel slab leak is a kernel problem, not a PSI one).
-	slabLeaking := guardKernelSlabLeak(c.d, m)
+	slabLeaking := guardKernelSlabLeakCtx(ctx, c.d, m)
 	// selfheal-alert-coverage: the negative-dentry reclaim rides the same readable-
 	// meminfo gate — it needs SReclaimable + MemAvailable, and a
 	// kernel without PSI still has dentries worth dropping.
-	guardNegativeDentry(c.d, m)
+	guardNegativeDentryCtx(ctx, c.d, m)
 	if !psiOK {
 		// PSI disabled on this kernel — the whole thrash check is
 		// dormant, but the slab guard above still evaluated.

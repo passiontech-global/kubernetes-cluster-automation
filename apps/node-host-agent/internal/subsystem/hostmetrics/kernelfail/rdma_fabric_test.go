@@ -86,6 +86,14 @@ func TestRDMAFabricDegradedPresenceGateAndSustainedWindow(t *testing.T) {
 		if f.r.deps.Store.Exists(latchdefs.LatchRDMAFabricDegraded) {
 			t.Fatal("expected latch to clear after 2 clean ticks")
 		}
+
+		// Hardware disappearing while latch is held exits symmetrically.
+		f.r.deps.Store.Enter(latchdefs.LatchRDMAFabricDegraded, "test-degraded")
+		f.r.deps.SysInfiniBandDir = filepath.Join(t.TempDir(), "gone")
+		f.r.updateRDMAFabric()
+		if f.r.deps.Store.Exists(latchdefs.LatchRDMAFabricDegraded) {
+			t.Fatal("expected latch to exit when RDMA hardware is absent")
+		}
 	})
 
 	t.Run("unused_uncabled_second_port_does_not_false_latch", func(t *testing.T) {

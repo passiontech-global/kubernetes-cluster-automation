@@ -61,14 +61,15 @@ func (d *Deps) RestartWithGates(ctx context.Context, s RestartGateSpec) (string,
 				s.HoldPrefix, int(s.Cooldown.Minutes())), d.Cfg.SuspectLogCadence)
 			return "cooldown", false
 		}
-		d.State.AppendLog(s.ActionLine)
 		if s.BeforeRestart != nil {
 			s.BeforeRestart()
 		}
 		if err := d.Restart(ctx, s.Unit); err != nil {
 			d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: restart %s failed: %v", s.Unit, err))
+			return "ok", false
 		}
+		d.State.AppendLog(s.ActionLine)
 		d.Actions.WithLabelValues(s.Check, s.ActionLabel).Inc()
 		return "ok", true
 	case ModeDryRun:

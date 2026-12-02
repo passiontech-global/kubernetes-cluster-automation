@@ -323,3 +323,26 @@ func TestHostStatfsSubprocess(t *testing.T) {
 		t.Fatal("expected error when HostExecFn is nil")
 	}
 }
+
+func TestCtrRmLeaseRejectsInvalidIDs(t *testing.T) {
+	e := fixture(t)
+	var called int
+	e.D.Cfg.Seams.Ctr.Exec = func(_ context.Context, _ ...string) error {
+		called++
+		return nil
+	}
+	for _, bad := range []string{"", "-force", "lease\nid", "lease\rid", "lease\x00id", "lease\x7fid"} {
+		if err := e.D.Cfg.Seams.Ctr.RmLease(context.Background(), bad); err == nil {
+			t.Fatalf("RmLease(%q) = nil, want validation error", bad)
+		}
+	}
+	if called != 0 {
+		t.Fatalf("Ctr.Exec called %d times on invalid lease ids", called)
+	}
+	if err := e.D.Cfg.Seams.Ctr.RmLease(context.Background(), "valid-lease-id"); err != nil {
+		t.Fatalf("RmLease(valid) err = %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("Ctr.Exec called %d times, want 1", called)
+	}
+}

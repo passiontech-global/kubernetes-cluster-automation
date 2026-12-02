@@ -172,7 +172,7 @@ func (c *CgroupThrottleCheck) checkVMAPressure(ctx context.Context, e *wdeps.Cyc
 			if newMax > ceiling {
 				newMax = ceiling
 			}
-			if werr := os.WriteFile(maxMapPath, []byte(fmt.Sprintf("%d\n", newMax)), 0o644); werr != nil {
+			if werr := c.d.WriteSysctl(ctx, maxMapPath, fmt.Sprintf("%d\n", newMax)); werr != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: vma-pressure raise vm.max_map_count %d->%d failed: %v",
 					maxMapCount, newMax, werr))

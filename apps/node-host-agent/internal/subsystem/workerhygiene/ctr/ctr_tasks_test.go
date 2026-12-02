@@ -548,3 +548,39 @@ func TestCtrTasksSandboxCtlRootUnreadableAbortsWithoutKillingShims(t *testing.T)
 		}
 	})
 }
+
+func TestCtrTasksLeftoverPIDUsesVerifiedKill(t *testing.T) {
+	e := fixture(t)
+	wid := "deadbeef" + strings.Repeat("3", 56)
+	wDir := filepath.Join(e.CtrDir, wid)
+	if err := os.MkdirAll(wDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(e.StateDir, "wedged-seen-"+wid),
+		fmt.Sprintf("%d\n", e.Now.Add(-10*time.Minute).Unix()))
+
+	// PID 9805: runtime process (runc) with full stat (valid Identity) -> verified SIGKILL.
+	e.MkProc(t, 9805, "S", "runc\x00--id\x00"+wid+"\x00", "")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9805", "stat"),
+		"9805 (runc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0\n")
+	e.Live[9805] = true
+
+	// Test direct KillPIDVerified rejection when stat starttime changed (PID reuse).
+	if err := e.H.KillPIDVerified(9805, syscall.SIGKILL, "runc", "99999"); err == nil {
+		t.Fatal("expected KillPIDVerified to refuse kill when starttime mismatched")
+	}
+
+	var killed []int
+	origKill := e.H.Cfg.Seams.Host.KillFn
+	e.H.Cfg.Seams.Host.KillFn = func(pid int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			killed = append(killed, pid)
+		}
+		return origKill(pid, sig)
+	}
+
+	e.H.Cycle(context.Background())
+	if len(killed) != 1 || killed[0] != 9805 {
+		t.Fatalf("expected verified kill for pid 9805, got %v", killed)
+	}
+}

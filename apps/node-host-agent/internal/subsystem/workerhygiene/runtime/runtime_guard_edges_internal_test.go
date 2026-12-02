@@ -718,6 +718,27 @@ func TestConntrackRunBranches(t *testing.T) {
 		!strings.Contains(rtLog(t, f4), "suspect: conntrack-tcp-liberal-guard write") {
 		t.Fatal("failed sysctl write must log suspect without counting")
 	}
+
+	// Pod mode (HostRoot != "/") falls back to HostExecFn (nsenter) when /proc/1/root absent.
+	d5, f5 := rtDeps(t)
+	d5.Cfg.HostRoot = "/host"
+	wdepstest.WriteFile(t, filepath.Join(d5.Cfg.SysClassNet, d5.Cfg.NebulaIface), "")
+	sysctl5 := filepath.Join(d5.Cfg.ProcRoot, "sys", "net", "netfilter",
+		"nf_conntrack_tcp_be_liberal")
+	wdepstest.WriteFile(t, sysctl5, "0\n")
+	var execCalls [][]string
+	d5.Cfg.Seams.Host.HostExecFn = func(_ context.Context, _ time.Duration, name string, args ...string) (string, error) {
+		execCalls = append(execCalls, append([]string{name}, args...))
+		return "", nil
+	}
+	NewConntrackLiberal(d5).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
+	if len(execCalls) != 1 || d5.ConntrackLiberalFixes != 1 ||
+		!strings.Contains(rtLog(t, f5), "ACTION: conntrack-tcp-liberal-guard set") {
+		t.Fatalf("pod-mode nsenter fallback failed: calls=%v fixes=%d", execCalls, d5.ConntrackLiberalFixes)
+	}
+	if readFileT(t, sysctl5) != "0" {
+		t.Fatalf("direct container sysctl mutated in pod mode")
+	}
 }
 
 // --- runtime_overlayfs_stale.go: pod-level failed-phase match ---

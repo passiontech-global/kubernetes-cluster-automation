@@ -6,6 +6,7 @@ package hostconfig
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -795,6 +796,17 @@ func TestEnsureSwapfileChmodAndFstabReadArms(t *testing.T) {
 		}
 		if got := hostRead(t, r, "/etc/fstab"); !strings.Contains(got, "/swapfile none swap sw 0 0\n") {
 			t.Fatalf("missing /etc/fstab not created: %q", got)
+		}
+	})
+
+	t.Run("overflow_mb_rejected", func(t *testing.T) {
+		r, _, c := swapFixture(t, "")
+		c.ensureSwapfile("/swapfile", math.MaxInt64/1048576+1, "10")
+		if c.errs == 0 {
+			t.Fatal("expected error on overflowing swapfile MB")
+		}
+		if hostExists(r, "/swapfile") {
+			t.Fatal("swapfile created despite overflowing MB")
 		}
 	})
 }

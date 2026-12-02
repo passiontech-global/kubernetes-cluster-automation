@@ -101,7 +101,7 @@ func (r *Runner) checkKernelDmesg(ctx context.Context) {
 	if st.sess == nil {
 		st.sess = r.newKmsgSession()
 	}
-	if r.drainKmsg(st) {
+	if r.drainKmsg(ctx, st) {
 		return
 	}
 	// Read/open failure — drop the session; the dmesg fallback
@@ -144,7 +144,7 @@ func (r *Runner) closeKMSSession(st *kernelScanState) {
 // by the tailer's kmsgDrainCap), classifies the new ones and
 // advances the cursor. Returns false when the device itself fails —
 // the caller falls back.
-func (r *Runner) drainKmsg(st *kernelScanState) bool {
+func (r *Runner) drainKmsg(ctx context.Context, st *kernelScanState) bool {
 	sess := st.sess
 	cur := r.readKmsgCursor()
 	bootID := r.kernelBootID()
@@ -198,7 +198,7 @@ func (r *Runner) drainKmsg(st *kernelScanState) bool {
 		if resume && (!rec.Parsed || rec.Seq <= minSeq) {
 			continue
 		}
-		r.classifyKernelLine(rec.Msg, st)
+		r.classifyKernelLine(ctx, rec.Msg, st)
 	}
 	r.endKmsgBatch(st)
 	// Advance the persisted position past everything consumed —

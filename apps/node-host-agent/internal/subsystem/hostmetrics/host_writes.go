@@ -17,12 +17,12 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
@@ -47,15 +47,23 @@ type writeState struct {
 	tried ledger.CooldownSet
 }
 
-// attemptHostWrite writes content to path unless the cooldown for
-// that path is still hot. Returns true when a write was attempted.
-func (c *Collector) attemptHostWrite(path string, content string) bool {
-	return c.attemptHostWriteCooldown(path, content, hostWriteRetryInterval)
+func (c *Collector) sysctlWriter() hostexec.SysctlWriter {
+	return hostexec.SysctlWriter{
+		HostRoot:   c.cfg.HostRoot,
+		ProcRoot:   c.cfg.ProcRoot,
+		RunHostCmd: c.cfg.runHostCmd,
+	}
 }
 
-func (c *Collector) attemptHostWriteCooldown(path, content string, cooldown time.Duration) bool {
+// attemptHostWrite writes content to path unless the cooldown for
+// that path is still hot. Returns true when a write was attempted.
+func (c *Collector) attemptHostWrite(ctx context.Context, path string, content string) bool {
+	return c.attemptHostWriteCooldown(ctx, path, content, hostWriteRetryInterval)
+}
+
+func (c *Collector) attemptHostWriteCooldown(ctx context.Context, path, content string, cooldown time.Duration) bool {
 	return c.attemptHostWriteFn(path, cooldown, func() error {
-		return os.WriteFile(path, []byte(content), 0o644)
+		return c.sysctlWriter().Write(ctx, path, content)
 	})
 }
 
@@ -84,8 +92,8 @@ func (c *Collector) reconcileHostWrites() {
 }
 
 func (c *Collector) reconcileHostWritesCtx(ctx context.Context) {
-	c.maybeRestoreClocksource()
-	c.maybeBumpAIOMax()
+	c.maybeRestoreClocksource(ctx)
+	c.maybeBumpAIOMax(ctx)
 	c.maybeProactiveCompactMemory(ctx)
 }
 
@@ -121,31 +129,7 @@ func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
 		return
 	}
 	writeFn := func() error {
-		if c.cfg.HostRoot != "/" {
-			procRoot := c.cfg.ProcRoot
-			if procRoot == "" {
-				procRoot = "/proc"
-			}
-			directPath := filepath.Join(procRoot, "1", "root", "proc", "sys", "vm", "compact_memory")
-			if f, err := os.OpenFile(directPath, os.O_WRONLY|os.O_TRUNC, 0); err == nil {
-				_, werr := f.WriteString("1")
-				if cerr := f.Close(); werr == nil {
-					werr = cerr
-				}
-				if werr == nil {
-					return nil
-				}
-			}
-			if c.cfg.runHostCmd != nil {
-				out, err := c.cfg.runHostCmd(ctx, "sh", "-c", "printf '%s' \"$1\" > \"$2\"",
-					"sh", "1", "/proc/sys/vm/compact_memory")
-				if err != nil && strings.TrimSpace(out) != "" {
-					return fmt.Errorf("%w (%s)", err, strings.TrimSpace(out))
-				}
-				return err
-			}
-		}
-		return os.WriteFile(c.cfg.CompactMemoryFile, []byte("1"), 0o644)
+		return c.sysctlWriter().Write(ctx, c.cfg.CompactMemoryFile, "1")
 	}
 	if c.attemptHostWriteFn(c.cfg.CompactMemoryFile, proactiveCompactCooldown, writeFn) {
 		msg := fmt.Sprintf("%sproactive-memory-compact triggered vm.compact_memory=1 (%s)",
@@ -161,7 +145,7 @@ func (c *Collector) maybeProactiveCompactMemory(ctx context.Context) {
 // kvm-clock — the lost-pvclock-vDSO drift shape (host
 // suspend/migration). Idempotent: the write is attempted at most
 // once per cooldown window.
-func (c *Collector) maybeRestoreClocksource() {
+func (c *Collector) maybeRestoreClocksource(ctx context.Context) {
 	curB, err := os.ReadFile(c.cfg.ClocksourceCurrentFile)
 	if err != nil {
 		return
@@ -181,7 +165,7 @@ func (c *Collector) maybeRestoreClocksource() {
 	if !available["kvm-clock"] {
 		return
 	}
-	if c.attemptHostWrite(c.cfg.ClocksourceCurrentFile, "kvm-clock\n") {
+	if c.attemptHostWrite(ctx, c.cfg.ClocksourceCurrentFile, "kvm-clock\n") {
 		logger().Warn("hostmetrics: clocksource drifted to "+current+
 			" — restored kvm-clock", "path", c.cfg.ClocksourceCurrentFile)
 	}
@@ -193,7 +177,7 @@ func (c *Collector) maybeRestoreClocksource() {
 // covers the gap until it runs). /proc/sys rejects atomic-rename
 // writes, so it goes through a plain truncating write — the same
 // semantics sysctl expects.
-func (c *Collector) maybeBumpAIOMax() {
+func (c *Collector) maybeBumpAIOMax(ctx context.Context) {
 	nr, nrOK := fsx.ReadUintFile(c.cfg.aioNrFile)
 	mx, mxOK := fsx.ReadUintFile(c.cfg.aioMaxFile)
 	if !nrOK || !mxOK || mx == 0 || mx >= aioMaxTarget ||
@@ -204,7 +188,7 @@ func (c *Collector) maybeBumpAIOMax() {
 	if bumped > aioMaxTarget {
 		bumped = aioMaxTarget
 	}
-	if c.attemptHostWrite(c.cfg.aioMaxFile, strconv.FormatUint(bumped, 10)) {
+	if c.attemptHostWrite(ctx, c.cfg.aioMaxFile, strconv.FormatUint(bumped, 10)) {
 		logger().Warn("hostmetrics: aio-max-nr bumped",
 			"from", mx, "to", bumped)
 	}

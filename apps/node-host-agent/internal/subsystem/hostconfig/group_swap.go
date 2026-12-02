@@ -6,6 +6,7 @@ package hostconfig
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -104,6 +105,10 @@ func (c *cyc) kineDBHost() bool {
 // deleted out from under the kernel.
 func (c *cyc) ensureSwapfile(path string, mb int64, sw string) {
 	r, ctx := c.r, c.ctx
+	if mb <= 0 || mb > math.MaxInt64/1048576 {
+		c.err("swap: invalid swapfile size MB", "path", path, "mb", mb)
+		return
+	}
 	wantBytes := mb * 1048576
 	dst := r.hp(path)
 	fi, statErr := os.Stat(dst)

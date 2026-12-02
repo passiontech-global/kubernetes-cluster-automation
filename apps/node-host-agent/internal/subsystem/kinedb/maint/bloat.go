@@ -20,6 +20,7 @@ package maint
 import (
 	"context"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 
@@ -48,9 +49,12 @@ const (
 )
 
 // indexBloatExcessive is the urgent-reindex gate — idx > 3x heap
-// AND > 1GiB.
+// AND > 1GiB, guarded against int64 multiplication overflow.
 func indexBloatExcessive(heap, idx int64) bool {
-	return idx > indexHeapBloatRatio*heap && idx > indexBloatMinBytes
+	if idx <= indexBloatMinBytes || heap < 0 || heap > math.MaxInt64/indexHeapBloatRatio {
+		return false
+	}
+	return idx > indexHeapBloatRatio*heap
 }
 
 // urgentReindex evaluates the post-storm gate and, when it trips,

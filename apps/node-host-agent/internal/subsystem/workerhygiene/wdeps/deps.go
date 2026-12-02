@@ -18,8 +18,12 @@
 package wdeps
 
 import (
+	"context"
+	"errors"
+
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -244,4 +248,23 @@ type Deps struct {
 	// Wave-13A self-healing guards — Prometheus gauges registered on /metrics.
 	CgroupFrozenWedgedPods     prometheus.Gauge     // Running non-Terminating pods with cgroup.freeze wedge
 	PodCgroupPidsPressureRatio *prometheus.GaugeVec // top pids.current/pids.max ratio by (namespace, pod, container)
+}
+
+// WriteSysctl writes a sysctl/sysfs/cgroup control file using the shared
+// SysctlWriter with PID-1 /proc/1/root and nsenter fallback.
+func (d *Deps) WriteSysctl(ctx context.Context, targetPath, value string) error {
+	var runCmd func(context.Context, ...string) (string, error)
+	if d.Cfg.Seams.Host.HostExecFn != nil {
+		runCmd = func(cctx context.Context, argv ...string) (string, error) {
+			if len(argv) == 0 {
+				return "", errors.New("workerhygiene: empty sysctl argv")
+			}
+			return d.Cfg.Seams.Host.HostExecFn(cctx, hostexec.DefaultTimeout, argv[0], argv[1:]...)
+		}
+	}
+	return (hostexec.SysctlWriter{
+		HostRoot:   d.Cfg.HostRoot,
+		ProcRoot:   d.Cfg.ProcRoot,
+		RunHostCmd: runCmd,
+	}).Write(ctx, targetPath, value)
 }

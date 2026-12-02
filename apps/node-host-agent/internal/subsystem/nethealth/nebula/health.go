@@ -214,16 +214,20 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 			n.State.SuspectLog(latchdefs.LatchNebulaIsolated,
 				"suspect: nebula unhealthy but cluster maintenance in progress — holding restart",
 				suspectLogCadence)
-		} else if n.NebulaRestart(ctx) {
-			n.State.AppendLog(fmt.Sprintf(latchdefs.ActionNebulaRestart+
-				"%s - %s (persisted %dx)", net, reason, *fails))
+		} else {
+			// Spend rate limit before/regardless of NebulaRestart outcome so a
+			// persistently failing restart cannot spam every cycle.
 			n.State.RateSpend("last-nebula-restart")
-			if dpFail {
-				n.incrDPRestartStreak()
-			} else {
-				n.resetDPRestartStreak()
+			if n.NebulaRestart(ctx) {
+				n.State.AppendLog(fmt.Sprintf(latchdefs.ActionNebulaRestart+
+					"%s - %s (persisted %dx)", net, reason, *fails))
+				if dpFail {
+					n.incrDPRestartStreak()
+				} else {
+					n.resetDPRestartStreak()
+				}
+				n.NebulaFails, n.NebulaDpFail = 0, 0
 			}
-			n.NebulaFails, n.NebulaDpFail = 0, 0
 		}
 	} else {
 		// Confirmed streak but the restart budget is spent — the

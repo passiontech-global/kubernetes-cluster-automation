@@ -134,7 +134,8 @@ func TestProbeCycleHygieneEmitsAllSeries(t *testing.T) {
 		"kine_db_wal_disk_ratio 0.01",
 		"kine_db_wal_archive_stale 0",
 		"kine_db_inactive_slot_retained_bytes 0",
-		// The reaper killed 2 backends this round.
+		// The reaper killed 2 backends this round (must emit TYPE counter, matching kdeps/metrics.go).
+		"# TYPE node_agent_kine_pg_idle_in_tx_terminated_total counter",
 		"node_agent_kine_pg_idle_in_tx_terminated_total 2",
 	} {
 		if !strings.Contains(content, want) {

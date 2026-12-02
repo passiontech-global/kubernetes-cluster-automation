@@ -88,13 +88,44 @@ func (c *cniReclaimEnv) writeIface(t *testing.T, iface, carrier string) {
 
 func (c *cniReclaimEnv) writeCiliumProc(t *testing.T, pid int) {
 	t.Helper()
+	c.writeProcEntry(t, pid, "cilium-agent", "0",
+		"0::/kubepods.slice/kubepods-burstable.slice/cri-containerd-cilium.scope\n",
+		"/usr/bin/cilium-agent", "net:[4026531992]")
+}
+
+func (c *cniReclaimEnv) writeProcEntry(t *testing.T, pid int, comm, uid, cgroup, exeTarget, netNS string) {
+	t.Helper()
+	pid1Net := filepath.Join(c.procRoot, "1", "ns", "net")
+	if _, err := os.Lstat(pid1Net); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(pid1Net), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("net:[4026531992]", pid1Net); err != nil {
+			t.Fatal(err)
+		}
+	}
 	pdir := filepath.Join(c.procRoot, fmt.Sprintf("%d", pid))
-	if err := os.MkdirAll(pdir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(pdir, "ns"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	testutil.WriteFile(t, filepath.Join(pdir, "comm"), "cilium-agent\n")
+	testutil.WriteFile(t, filepath.Join(pdir, "comm"), comm+"\n")
 	testutil.WriteFile(t, filepath.Join(pdir, "stat"),
-		fmt.Sprintf("%d (cilium-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0\n", pid))
+		fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0\n", pid, comm))
+	testutil.WriteFile(t, filepath.Join(pdir, "status"),
+		fmt.Sprintf("Name:\t%s\nUid:\t%s\t%s\t%s\t%s\n", comm, uid, uid, uid, uid))
+	testutil.WriteFile(t, filepath.Join(pdir, "cgroup"), cgroup)
+	if exeTarget != "" {
+		_ = os.Remove(filepath.Join(pdir, "exe"))
+		if err := os.Symlink(exeTarget, filepath.Join(pdir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if netNS != "" {
+		_ = os.Remove(filepath.Join(pdir, "ns", "net"))
+		if err := os.Symlink(netNS, filepath.Join(pdir, "ns", "net")); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestCNIReclaimGatedWithoutCiliumIfaces(t *testing.T) {
@@ -289,5 +320,38 @@ func TestCNIReclaimColdBootUptimeUnder10mDoesNotLatchOrKill(t *testing.T) {
 	}
 	if len(c.kills) != 0 {
 		t.Fatalf("cold boot direct check unexpectedly killed cilium-agent: %v", c.kills)
+	}
+}
+
+func TestCNIReclaimRejectsSpoofedCiliumAgentAndKillsVerifiedPID(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	// Remove default 4242 and plant lower-PID decoys plus verified PID 5000.
+	if err := os.RemoveAll(filepath.Join(c.procRoot, "4242")); err != nil {
+		t.Fatal(err)
+	}
+	// PID 100: non-root UID 1000.
+	c.writeProcEntry(t, 100, "cilium-agent", "1000",
+		"0::/kubepods.slice/pod1/ctr1\n", "/usr/bin/cilium-agent", "net:[4026531992]")
+	// PID 200: user.slice cgroup.
+	c.writeProcEntry(t, 200, "cilium-agent", "0",
+		"0::/user.slice/user-0.slice/session-1.scope\n", "/usr/bin/cilium-agent", "net:[4026531992]")
+	// PID 300: untrusted /tmp binary.
+	c.writeProcEntry(t, 300, "cilium-agent", "0",
+		"0::/kubepods.slice/pod2/ctr1\n", "/tmp/cilium-agent", "net:[4026531992]")
+	// PID 400: tenant pod network namespace (not host netns).
+	c.writeProcEntry(t, 400, "cilium-agent", "0",
+		"0::/kubepods.slice/pod3/ctr1\n", "/usr/bin/cilium-agent", "net:[4026539999]")
+	// PID 5000: real verified cilium-agent.
+	c.writeCiliumProc(t, 5000)
+
+	c.sd.On("show systemd-networkd.service -p MainPID --value", "100\n")
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	c.hostIP = ""
+	c.journal = "Reloading\ncilium_host: Lost carrier\n"
+	c.n.checkCNIInterfaceReclaimed(context.Background())
+
+	if len(c.kills) != 1 || c.kills[0] != 5000 {
+		t.Fatalf("kills = %v, want [5000] (decoys skipped)", c.kills)
 	}
 }

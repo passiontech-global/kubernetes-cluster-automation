@@ -319,3 +319,36 @@ func TestParseDiagAck(t *testing.T) {
 		t.Fatal("parseDiagAck(len>buf) = nil, want error")
 	}
 }
+
+func TestDiagAckStepMultiPacket(t *testing.T) {
+	// A non-terminal netlink message (neither NLMSG_ERROR nor NLMSG_DONE) must
+	// keep diagRecvLoop running (done=false).
+	nonTerm := make([]byte, 16)
+	binary.LittleEndian.PutUint32(nonTerm[0:], 16)
+	binary.LittleEndian.PutUint16(nonTerm[4:], unix.SOCK_DIAG_BY_FAMILY)
+
+	var destroyed bool
+	step := diagAckStep(&destroyed)
+	if done, err := step(nonTerm); err != nil || done {
+		t.Fatalf("step(non-terminal) = (%v, %v), want (false, nil)", done, err)
+	}
+
+	// Subsequent NLMSG_ERROR ACK completes the loop with destroyed=true.
+	ack := make([]byte, 20)
+	binary.LittleEndian.PutUint32(ack[0:], 20)
+	binary.LittleEndian.PutUint16(ack[4:], nlmsgError)
+	if done, err := step(ack); err != nil || !done || !destroyed {
+		t.Fatalf("step(ACK) = (%v, %v, destroyed=%v), want (true, nil, true)", done, err, destroyed)
+	}
+
+	// Subsequent ENOENT completes the loop with destroyed=false.
+	enoent := make([]byte, 20)
+	binary.LittleEndian.PutUint32(enoent[0:], 20)
+	binary.LittleEndian.PutUint16(enoent[4:], nlmsgError)
+	enoentErrno := -int32(unix.ENOENT)
+	binary.LittleEndian.PutUint32(enoent[16:], uint32(enoentErrno))
+	destroyed = true
+	if done, err := step(enoent); err != nil || !done || destroyed {
+		t.Fatalf("step(ENOENT) = (%v, %v, destroyed=%v), want (true, nil, false)", done, err, destroyed)
+	}
+}

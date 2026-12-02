@@ -24,7 +24,7 @@ type ConntrackLiberalCheck struct{ d *wdeps.Deps }
 func (c *ConntrackLiberalCheck) Name() string { return wdeps.CheckConntrackLiberal }
 
 // Run executes one conntrack-liberal round.
-func (c *ConntrackLiberalCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
+func (c *ConntrackLiberalCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 	if c.d.Gated(e, wdeps.CheckConntrackLiberal) {
 		return
 	}
@@ -54,7 +54,7 @@ func (c *ConntrackLiberalCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.CycleResult(wdeps.CheckConntrackLiberal, "ok")
 		return
 	}
-	if err := os.WriteFile(p, []byte("1\n"), 0o644); err != nil {
+	if err := c.d.WriteSysctl(ctx, p, "1\n"); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: conntrack-tcp-liberal-guard write %s failed: %v", p, err))
 		c.d.CycleResult(wdeps.CheckConntrackLiberal, "ok")

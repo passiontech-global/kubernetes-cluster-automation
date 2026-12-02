@@ -373,6 +373,12 @@ func TestWedgeRestartFailureWarns(t *testing.T) {
 	if h := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateRestart)); h == 0 {
 		t.Fatal("rate budget not spent on the failed attempt")
 	}
+	if strings.Contains(e.LogLines(), "ACTION: restarting k0scontroller") {
+		t.Fatalf("ACTION logged despite failed restart:\n%s", e.LogLines())
+	}
+	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckHub, "restart_controller")); v != 0 {
+		t.Fatalf("restart_controller action=%v want 0 on failed restart", v)
+	}
 }
 
 // --- deadFallback branches ---
@@ -439,6 +445,12 @@ func TestDeadFallbackRestartFailureWarns(t *testing.T) {
 	}
 	if e.RstN() != 0 {
 		t.Fatalf("fixture recorded a restart the stub rejected: %v", e.RstAt(0))
+	}
+	if strings.Contains(e.LogLines(), "ACTION: restarting k0scontroller") {
+		t.Fatalf("ACTION logged despite failed dead-fallback restart:\n%s", e.LogLines())
+	}
+	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(cdeps.CheckHub, "restart_controller")); v != 0 {
+		t.Fatalf("restart_controller action=%v want 0 on failed restart", v)
 	}
 }
 

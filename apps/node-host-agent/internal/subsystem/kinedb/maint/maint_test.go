@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1047,4 +1048,16 @@ func TestMaintTimeoutCleanupSurvivesExpiredParentCtx(t *testing.T) {
 			t.Fatalf("urgent-reindex reap: reaped=%v ctx.Err=%v", reaped, reapErr)
 		}
 	})
+}
+
+func TestIndexBloatExcessiveOverflowSafe(t *testing.T) {
+	if indexBloatExcessive(math.MaxInt64/2, 2<<30) {
+		t.Fatal("int64 overflow caused false bloat positive")
+	}
+	if indexBloatExcessive(-100, 2<<30) {
+		t.Fatal("negative heap must not trigger bloat")
+	}
+	if !indexBloatExcessive(1<<20, 2<<30) {
+		t.Fatal("expected excessive bloat for 2GiB index vs 1MiB heap")
+	}
 }

@@ -177,7 +177,7 @@ func (c *InotifyPressureCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	// Tier 1 — raise the sysctls while either ratio is past the
 	// bump line and its ceiling still has headroom.
-	c.maybeBumpSysctls(instCur, watchCur, instRatio, watchRatio)
+	c.maybeBumpSysctls(ctx, instCur, watchCur, instRatio, watchRatio)
 
 	// Tier 2 — the latch only arms once the pressured resource can
 	// no longer be raised: its current sysctl value already sits at
@@ -280,7 +280,7 @@ func (c *InotifyPressureCheck) watchCeiling() int64 {
 // maybeBumpSysctls doubles whichever pressured sysctl still has
 // ceiling headroom — one last-inotify-bump spend covers both writes
 // per cycle.
-func (c *InotifyPressureCheck) maybeBumpSysctls(instCur, watchCur int64,
+func (c *InotifyPressureCheck) maybeBumpSysctls(ctx context.Context, instCur, watchCur int64,
 	instRatio, watchRatio float64) {
 	instCeil := c.d.Cfg.Pressure.InotifyMaxInstancesCeiling
 	watchCeil := c.watchCeiling()
@@ -296,10 +296,10 @@ func (c *InotifyPressureCheck) maybeBumpSysctls(instCur, watchCur int64,
 		return
 	}
 	if needInst {
-		c.instFrozen = !c.bumpSysctl("max_user_instances", instCur, instCeil)
+		c.instFrozen = !c.bumpSysctl(ctx, "max_user_instances", instCur, instCeil)
 	}
 	if needWatch {
-		c.watchFrozen = !c.bumpSysctl("max_user_watches", watchCur, watchCeil)
+		c.watchFrozen = !c.bumpSysctl(ctx, "max_user_watches", watchCur, watchCeil)
 	}
 }
 
@@ -309,7 +309,7 @@ func (c *InotifyPressureCheck) maybeBumpSysctls(instCur, watchCur int64,
 // failed: the current value is then the EFFECTIVE ceiling (a
 // read-only /proc/sys can never be raised), which the tier-2 gate
 // honors via the frozen flags.
-func (c *InotifyPressureCheck) bumpSysctl(name string, cur, ceil int64) bool {
+func (c *InotifyPressureCheck) bumpSysctl(ctx context.Context, name string, cur, ceil int64) bool {
 	next := cur * 2
 	if next > ceil {
 		next = ceil
@@ -318,7 +318,7 @@ func (c *InotifyPressureCheck) bumpSysctl(name string, cur, ceil int64) bool {
 		return true // already at the cap — nothing to freeze
 	}
 	p := filepath.Join(c.d.Cfg.ProcRoot, "sys", "fs", "inotify", name)
-	if err := os.WriteFile(p, []byte(strconv.FormatInt(next, 10)+"\n"), 0o644); err != nil {
+	if err := c.d.WriteSysctl(ctx, p, strconv.FormatInt(next, 10)+"\n"); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: inotify-pressure-hygiene write %s=%d failed: %v", p, next, err))
 		return false

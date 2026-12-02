@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -117,27 +118,28 @@ func (d *Deps) WalkBudgeted(e *CycleEnv, root string) (total int64, truncated bo
 // when statfs fails or reports zero blocks.
 func (d *Deps) DiskUsageRatio(dir string) (float64, bool) {
 	var st unix.Statfs_t
-	if err := d.Cfg.Seams.Host.StatfsFn(dir, &st); err != nil ||
-		st.Blocks == 0 || st.Bavail > st.Blocks {
+	if err := d.Cfg.Seams.Host.StatfsFn(dir, &st); err != nil {
 		return 0, false
 	}
-	return float64(st.Blocks-st.Bavail) / float64(st.Blocks), true
+	u, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, false
+	}
+	return u.UsedRatio, true
 }
 
 // DiskMaxUsageRatio returns the worst of block usage and inode usage (0..1)
 // for dir via StatfsFn.
 func (d *Deps) DiskMaxUsageRatio(dir string) (float64, bool) {
 	var st unix.Statfs_t
-	if err := d.Cfg.Seams.Host.StatfsFn(dir, &st); err != nil || st.Blocks == 0 {
+	if err := d.Cfg.Seams.Host.StatfsFn(dir, &st); err != nil {
 		return 0, false
 	}
-	used := 1.0 - float64(st.Bavail)/float64(st.Blocks)
-	if st.Files > 0 && st.Ffree <= st.Files {
-		if iu := 1.0 - float64(st.Ffree)/float64(st.Files); iu > used {
-			used = iu
-		}
+	u, ok := procfs.StatfsUsage(st)
+	if !ok {
+		return 0, false
 	}
-	return used, true
+	return u.MaxUsedRatio, true
 }
 
 // DiskUsageAboveWatermark reports whether the filesystem holding dir is above

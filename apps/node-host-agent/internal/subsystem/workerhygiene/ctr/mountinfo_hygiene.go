@@ -356,7 +356,7 @@ func (c *MountinfoCheck) checkMountPressure(ctx context.Context, entries []wdeps
 		if newMax > ceiling {
 			newMax = ceiling
 		}
-		if err := os.WriteFile(mountMaxPath, []byte(fmt.Sprintf("%d\n", newMax)), 0o644); err != nil {
+		if err := c.d.WriteSysctl(ctx, mountMaxPath, fmt.Sprintf("%d\n", newMax)); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: mountinfo-hygiene raise fs.mount-max %d->%d failed: %v",
 				mountMax, newMax, err))

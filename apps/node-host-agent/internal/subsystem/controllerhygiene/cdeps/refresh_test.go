@@ -202,3 +202,21 @@ func TestRefreshWatchdogConfFreshDeps(t *testing.T) {
 		t.Fatalf("empty-derived knob did not move: SelfAPI=%q", d.Cfg.Hub.SelfAPI)
 	}
 }
+
+func TestRefreshWatchdogConfClearsCCMServersWhenRemoved(t *testing.T) {
+	rel := newReloader(t, "API_BACKENDS=10.0.0.1:6443 10.0.0.2:6443\n")
+	d := &Deps{Cfg: Config{WatchdogSrc: rel}}
+	d.RefreshWatchdogConf()
+	if len(d.Cfg.CCMLeaseLoss.Servers) == 0 {
+		t.Fatalf("initial CCMLeaseLoss.Servers empty, want populated")
+	}
+
+	// Reload with both API_LB_SERVERS and API_BACKENDS removed: must clear Servers.
+	if err := os.WriteFile(rel.Path, []byte("APISERVER_STALE_MIN_ERRS=10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.RefreshWatchdogConf()
+	if d.Cfg.CCMLeaseLoss.Servers != nil {
+		t.Fatalf("stale CCMLeaseLoss.Servers remained after reload: %v", d.Cfg.CCMLeaseLoss.Servers)
+	}
+}

@@ -212,7 +212,14 @@ func (c *CtrTasksCheck) cleanupWedgedTasksAndSandboxes(
 			}
 		}
 		for _, pid := range c.d.PidsWithCmdline(id, killablePIDs) {
-			if err := c.d.Cfg.Seams.Host.KillFn(pid, syscall.SIGKILL); err != nil {
+			comm, startTime, ok := c.d.Proc.Identity(pid)
+			if !ok {
+				c.d.State.AppendLog(fmt.Sprintf(
+					"suspect: kill leftover pid=%d holding task %.12s skipped - stat unreadable",
+					pid, id))
+				continue
+			}
+			if err := c.d.KillPIDVerified(pid, syscall.SIGKILL, comm, startTime); err != nil {
 				c.d.State.AppendLog(fmt.Sprintf(
 					"suspect: kill leftover pid=%d holding task %.12s failed: %v",
 					pid, id, err))

@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
 const (
@@ -261,12 +262,12 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 				switch d.kind {
 				case driftKindTHP:
 					directPath := filepath.Join(procRoot, "1", "root", "sys", "kernel", "mm", "transparent_hugepage", d.key)
-					if err := writeSysctlDirect(directPath, d.want); err == nil {
+					if err := hostexec.WriteSysctlDirect(directPath, d.want); err == nil {
 						r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
 						continue
 					}
 					if r.deps.HostRoot == "/" {
-						if err := writeSysctlDirect(d.sysfsPath, d.want); err == nil {
+						if err := hostexec.WriteSysctlDirect(d.sysfsPath, d.want); err == nil {
 							r.logKernelDriftAction(fmt.Sprintf("healed THP %s %s->%s", d.key, d.got, d.want))
 							continue
 						}
@@ -280,7 +281,7 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 				case driftKindRPFilter:
 					directPath := filepath.Join(procRoot, "1", "root", "proc", "sys", "net", "ipv4", "conf", d.key, "rp_filter")
 					kv := fmt.Sprintf("net.ipv4.conf.%s.rp_filter=%s", d.key, d.want)
-					if err := writeSysctlDirect(directPath, d.want); err == nil {
+					if err := hostexec.WriteSysctlDirect(directPath, d.want); err == nil {
 						r.logKernelDriftAction(fmt.Sprintf("healed %s (was %s)", kv, d.got))
 						continue
 					}
@@ -300,16 +301,4 @@ func (r *Runner) updateKernelDrift(ctx context.Context) {
 		latchName := latchdefs.LatchFilePrefix + latchdefs.LatchHostKernelDrift
 		r.ensureStateLatch(r.statePath(latchName), latchName, formatKernelDriftEvidence(drifts))
 	}
-}
-
-func writeSysctlDirect(path, val string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
-	}
-	_, werr := f.WriteString(val)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	return werr
 }

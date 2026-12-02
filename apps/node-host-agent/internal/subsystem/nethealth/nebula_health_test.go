@@ -932,21 +932,30 @@ func TestNebulaTxQueueLenAutoRaised(t *testing.T) {
 	}
 }
 
-func TestNebulaRestartFailureDoesNotSpendBudgetOrResetStreak(t *testing.T) {
+func TestNebulaRestartFailureSpendsBudgetAndPreservesStreak(t *testing.T) {
 	e := nebulaEnv(t, nil)
 	e.sd.FailOn("restart nebula@interdc", errors.New("systemd failed"))
 	testutil.WriteFile(t, e.procudp, "  sl  local_address rem_address   st\n") // socket missing
 
 	e.n.Cycle(context.Background())
 	e.n.Cycle(context.Background())
-	if _, err := os.Stat(filepath.Join(e.state, "last-nebula-restart")); err == nil {
-		t.Fatal("last-nebula-restart budget spent despite NebulaRestart failure")
+	if _, err := os.Stat(filepath.Join(e.state, "last-nebula-restart")); err != nil {
+		t.Fatalf("last-nebula-restart budget NOT spent on NebulaRestart failure: %v", err)
 	}
 	if strings.Contains(logLines(t, e), "ACTION: restarting nebula@interdc") {
 		t.Fatalf("ACTION logged despite NebulaRestart failure:\n%s", logLines(t, e))
 	}
 	if e.n.neb.NebulaFails == 0 {
 		t.Fatal("NebulaFails reset to 0 despite NebulaRestart failure")
+	}
+
+	// Next cycle inside cooldown must NOT spam another restart attempt.
+	before := len(e.sd.Cmds())
+	e.n.Cycle(context.Background())
+	for _, cmd := range e.sd.Cmds()[before:] {
+		if strings.Contains(strings.Join(cmd, " "), "restart nebula@interdc") {
+			t.Fatalf("NebulaRestart spammed inside cooldown after failed restart: %v", cmd)
+		}
 	}
 }
 

@@ -154,6 +154,21 @@ func TestDiskUsageAboveWatermark(t *testing.T) {
 			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
 		}
 	}
+
+	// Synthetic / btrfs-style Bavail > Blocks must clamp to 0 ratio (ok=true, never negative).
+	e.D.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
+		st.Blocks = 100
+		st.Bavail = 150
+		st.Files = 100
+		st.Ffree = 120
+		return nil
+	}
+	if r, ok := e.D.DiskUsageRatio("/var/lib/k0s"); !ok || r != 0 {
+		t.Fatalf("DiskUsageRatio(Bavail>Blocks) = (%v, %v), want (0, true)", r, ok)
+	}
+	if r, ok := e.D.DiskMaxUsageRatio("/var/lib/k0s"); !ok || r != 0 {
+		t.Fatalf("DiskMaxUsageRatio(Bavail>Blocks) = (%v, %v), want (0, true)", r, ok)
+	}
 }
 
 // TestPromTextfileDir — the K0sDataDir-derived drop dir; the

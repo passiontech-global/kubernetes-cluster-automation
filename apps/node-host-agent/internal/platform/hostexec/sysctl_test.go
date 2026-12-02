@@ -1,0 +1,122 @@
+package hostexec
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSysctlWriter_PodModeProc1AndNsenterFallback(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	hostRoot := filepath.Join(root, "host")
+	target := filepath.Join(procRoot, "sys", "vm", "drop_caches")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pod mode without /proc/1/root entry falls back to RunHostCmd and leaves
+	// container-view /proc/sys untouched.
+	var cmds [][]string
+	w := SysctlWriter{
+		HostRoot: hostRoot,
+		ProcRoot: procRoot,
+		RunHostCmd: func(_ context.Context, argv ...string) (string, error) {
+			cmds = append(cmds, append([]string(nil), argv...))
+			return "", nil
+		},
+	}
+	if err := w.Write(context.Background(), target, "2\n"); err != nil {
+		t.Fatalf("Write pod fallback err: %v", err)
+	}
+	if len(cmds) != 1 {
+		t.Fatalf("RunHostCmd calls = %d, want 1", len(cmds))
+	}
+	want := []string{"sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", "2\n", "/proc/sys/vm/drop_caches"}
+	if strings.Join(cmds[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("argv = %q, want %q", cmds[0], want)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "0\n" {
+		t.Fatalf("direct target mutated in pod mode: %q", got)
+	}
+
+	// 2. When /proc/1/root/... exists and is writable, it writes directly and skips RunHostCmd.
+	proc1 := filepath.Join(procRoot, "1", "root", "proc", "sys", "vm", "drop_caches")
+	if err := os.MkdirAll(filepath.Dir(proc1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(proc1, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(context.Background(), target, "2\n"); err != nil {
+		t.Fatalf("Write proc1 direct err: %v", err)
+	}
+	if len(cmds) != 1 {
+		t.Fatalf("RunHostCmd called despite writable /proc/1/root (%d calls)", len(cmds))
+	}
+	if got, _ := os.ReadFile(proc1); string(got) != "2\n" {
+		t.Fatalf("proc1 = %q, want %q", got, "2\n")
+	}
+
+	// 3. HostRoot-prefixed sysfs path maps to /sys/... in RunHostCmd.
+	sysTarget := filepath.Join(hostRoot, "sys", "devices", "system", "clocksource", "clocksource0", "current_clocksource")
+	if err := w.Write(context.Background(), sysTarget, "kvm-clock\n"); err != nil {
+		t.Fatalf("Write host sysfs err: %v", err)
+	}
+	if len(cmds) != 2 {
+		t.Fatalf("RunHostCmd calls = %d, want 2", len(cmds))
+	}
+	if cmds[1][5] != "/sys/devices/system/clocksource/clocksource0/current_clocksource" {
+		t.Fatalf("hostTarget = %q", cmds[1][5])
+	}
+}
+
+func TestSysctlWriter_StandaloneAndReadOnlyFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0444 does not block root")
+	}
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	target := filepath.Join(procRoot, "sys", "fs", "mount-max")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("100\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o644) })
+
+	var cmds [][]string
+	w := SysctlWriter{
+		HostRoot: "/",
+		ProcRoot: procRoot,
+		RunHostCmd: func(_ context.Context, argv ...string) (string, error) {
+			cmds = append(cmds, append([]string(nil), argv...))
+			return "", nil
+		},
+	}
+	if err := w.Write(context.Background(), target, "200\n"); err != nil {
+		t.Fatalf("Write read-only fallback err: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0][5] != "/proc/sys/fs/mount-max" {
+		t.Fatalf("fallback cmds = %v", cmds)
+	}
+
+	// Failed RunHostCmd returns formatted output error.
+	wErr := SysctlWriter{
+		HostRoot: filepath.Join(root, "host"),
+		ProcRoot: procRoot,
+		RunHostCmd: func(context.Context, ...string) (string, error) {
+			return "permission denied\n", errors.New("exit status 1")
+		},
+	}
+	if err := wErr.Write(context.Background(), target, "200\n"); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected stderr detail in error, got %v", err)
+	}
+}

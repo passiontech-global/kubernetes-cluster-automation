@@ -52,9 +52,13 @@ func (r *Runner) updateRDMAFabric() {
 	}
 	ents, err := os.ReadDir(ibDir)
 	if err != nil || len(ents) == 0 {
-		// Presence gate: absent or empty /sys/class/infiniband -> immediate no-op.
+		// Presence gate: absent or empty /sys/class/infiniband -> immediate no-op
+		// and symmetric latch exit when hardware is absent.
 		r.rdma.degradedSince = time.Time{}
 		r.rdma.cleanTicks = 0
+		if (err == nil || os.IsNotExist(err)) && r.deps.Store != nil {
+			r.deps.Store.Exit(latchdefs.LatchRDMAFabricDegraded, nil)
+		}
 		return
 	}
 
@@ -136,6 +140,9 @@ func (r *Runner) updateRDMAFabric() {
 	if portsScanned == 0 {
 		r.rdma.degradedSince = time.Time{}
 		r.rdma.cleanTicks = 0
+		if r.deps.Store != nil {
+			r.deps.Store.Exit(latchdefs.LatchRDMAFabricDegraded, nil)
+		}
 		return
 	}
 

@@ -150,7 +150,7 @@ func (r *Runner) drainDmesg(ctx context.Context, st *kernelScanState) {
 		if msg == "" {
 			continue
 		}
-		r.classifyKernelLine(msg, st)
+		r.classifyKernelLine(ctx, msg, st)
 	}
 	r.endKmsgBatch(st)
 }

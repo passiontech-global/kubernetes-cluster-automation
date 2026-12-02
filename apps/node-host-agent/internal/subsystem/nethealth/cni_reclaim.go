@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -140,6 +141,82 @@ func (n *NetHealth) checkCNIInterfaceReclaimed(ctx context.Context) {
 	n.cycles.WithLabelValues(checkCNIReclaim, "ok").Inc()
 }
 
+func findVerifiedCiliumAgentPID(pfs procfs.FS) int {
+	pids, err := pfs.PIDs()
+	if err != nil {
+		return 0
+	}
+	slices.Sort(pids)
+	hostNetNS, hasHostNetNS := readNetNS(pfs, 1)
+	for _, pid := range pids {
+		st, ok := pfs.Stat(pid)
+		if !ok || !st.HasComm || st.Comm != ciliumAgentComm {
+			continue
+		}
+		if len(st.Fields) > 0 && (st.Fields[0] == "Z" || st.Fields[0] == "X" || st.Fields[0] == "x") {
+			continue
+		}
+		ruid, euid, err := pfs.StatusUIDs(pid)
+		if err != nil || ruid != 0 || euid != 0 {
+			continue
+		}
+		if !isValidCiliumCgroup(pfs.File(pid, "cgroup")) {
+			continue
+		}
+		if !isValidCiliumExe(pfs.File(pid, "exe")) {
+			continue
+		}
+		if hasHostNetNS {
+			if pidNetNS, ok := readNetNS(pfs, pid); !ok || pidNetNS != hostNetNS {
+				continue
+			}
+		}
+		return pid
+	}
+	return 0
+}
+
+func isValidCiliumCgroup(cgroupPath string) bool {
+	data, err := os.ReadFile(cgroupPath)
+	if err != nil {
+		return false
+	}
+	cg := strings.TrimSpace(string(data))
+	if cg == "" || strings.Contains(cg, "user.slice") {
+		return false
+	}
+	return strings.Contains(cg, "kubepods") ||
+		strings.Contains(cg, "system.slice") ||
+		strings.Contains(cg, "k0sworker") ||
+		strings.Contains(cg, "k0scontroller")
+}
+
+func isValidCiliumExe(exePath string) bool {
+	target, err := os.Readlink(exePath)
+	if err != nil {
+		return false
+	}
+	target = strings.TrimSuffix(target, " (deleted)")
+	switch target {
+	case "/usr/bin/cilium-agent",
+		"/usr/local/bin/cilium-agent",
+		"/bin/cilium-agent",
+		"/usr/sbin/cilium-agent",
+		"/sbin/cilium-agent":
+		return true
+	default:
+		return false
+	}
+}
+
+func readNetNS(pfs procfs.FS, pid int) (string, bool) {
+	link, err := os.Readlink(pfs.File(pid, "ns", "net"))
+	if err != nil || link == "" {
+		return "", false
+	}
+	return link, true
+}
+
 func (n *NetHealth) recoverCiliumAgent(evidence string) {
 	procRoot := n.cfg.procRoot
 	if procRoot == "" {
@@ -150,10 +227,10 @@ func (n *NetHealth) recoverCiliumAgent(evidence string) {
 		killFn = syscall.Kill
 	}
 	pfs := procfs.New(procRoot)
-	pid := pfs.FindByComm(ciliumAgentComm)
+	pid := findVerifiedCiliumAgentPID(pfs)
 	if pid <= 0 {
 		n.state.AppendLog(fmt.Sprintf(
-			"suspect: cni-interface-reclaimed (%s) — no live cilium-agent pid to kill", evidence))
+			"suspect: cni-interface-reclaimed (%s) — no verified live cilium-agent pid to kill", evidence))
 		return
 	}
 	comm, startTime, ok := pfs.Identity(pid)

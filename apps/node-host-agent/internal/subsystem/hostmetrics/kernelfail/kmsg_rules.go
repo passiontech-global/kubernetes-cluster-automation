@@ -8,6 +8,7 @@
 package kernelfail
 
 import (
+	"context"
 	"regexp"
 	"strings"
 )
@@ -124,7 +125,7 @@ type oomKillCtx struct {
 // classifyKernelLine feeds one kernel message into the detectors.
 // Order matters: the oom-kill constraint line is captured as pending
 // context for the kill line that follows it.
-func (r *Runner) classifyKernelLine(msg string, st *kernelScanState) {
+func (r *Runner) classifyKernelLine(ctx context.Context, msg string, st *kernelScanState) {
 	switch {
 	case oomConstraintRe.MatchString(msg):
 		st.oomPending = parseOOMConstraint(msg)
@@ -133,7 +134,7 @@ func (r *Runner) classifyKernelLine(msg string, st *kernelScanState) {
 	case fsErrorRe.MatchString(msg):
 		r.noteKernelFsError(msg)
 	case conntrackFullRe.MatchString(msg):
-		r.noteConntrackFull()
+		r.noteConntrackFull(ctx)
 	case pageAllocFailRe.MatchString(msg):
 		r.notePageAllocFailure(msg)
 	case clocksourceUnstableRe.MatchString(msg):

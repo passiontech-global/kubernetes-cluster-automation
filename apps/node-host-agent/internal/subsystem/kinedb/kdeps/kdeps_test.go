@@ -826,3 +826,13 @@ func TestPGDataDFFallsBackToPrintenvPGDATA(t *testing.T) {
 		t.Fatalf("PGDataDF out=%q", out)
 	}
 }
+
+func TestApplyDefaultsRunEmptyArgv(t *testing.T) {
+	cfg := Config{GuardStateDir: t.TempDir()}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatalf("ApplyDefaults: %v", err)
+	}
+	if _, err := cfg.Run(context.Background(), nil, nil, ""); err == nil {
+		t.Fatal("expected error for empty argv")
+	}
+}

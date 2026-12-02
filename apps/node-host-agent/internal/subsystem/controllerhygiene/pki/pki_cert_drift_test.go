@@ -275,9 +275,12 @@ func TestDriftRunRestartFails(t *testing.T) {
 	if !e.HasState(cdeps.StatePKIReloadStale) {
 		t.Fatal("failed-restart episode lost its latch")
 	}
+	if n := e.CountLogLines("ACTION: restarting k0scontroller.service"); n != 0 {
+		t.Fatalf("ACTION logged despite failed restart:\n%s", e.LogLines())
+	}
 	if v := promtest.ToFloat64(e.H.Actions.WithLabelValues(
-		cdeps.CheckPKIDrift, "restart_unit")); v != 1 {
-		t.Fatalf("restart_unit counter=%v want 1 (attempt counts)", v)
+		cdeps.CheckPKIDrift, "restart_unit")); v != 0 {
+		t.Fatalf("restart_unit counter=%v want 0 on failed restart", v)
 	}
 	if e.H.State.RateOK(cdeps.FileRateRestart,
 		e.H.Cfg.PKIDrift.RestartInterval) {
@@ -378,5 +381,31 @@ func TestDriftRunNonControllerUnitKeepsPrivateBudget(t *testing.T) {
 	if !e.H.State.RateOK(cdeps.FileRateRestart,
 		e.H.Cfg.Sig13.MinRestart) {
 		t.Fatal("kine.service restart leaked into the shared controller budget")
+	}
+}
+
+func TestDriftRunInconclusivePreservesLatchAndStreak(t *testing.T) {
+	sock, _ := mintLeafPEM(t, 1, time.Now().Add(24*time.Hour))
+	_, diskPEM := mintLeafPEM(t, 2, time.Now().Add(48*time.Hour))
+	var sockErr error
+	e := driftEnv(t, sock, nil, diskPEM)
+	e.H.Cfg.TLSCertFn = func(context.Context, string) (*x509.Certificate, error) {
+		return sock, sockErr
+	}
+	// Seed active latch and partial streak=1 from a prior drifted cycle.
+	testutil.WriteFile(t, e.StateFile("cp-cert-reload-stale"), "1")
+	cdepstest.Check[*pki.DriftCheck](e.H, cdeps.CheckPKIDrift).Run(context.Background())
+	if got := e.H.State.Counter(cdeps.FileCtrPKIDriftPre + "0"); got != 1 {
+		t.Fatalf("pre-inconclusive streak = %d, want 1", got)
+	}
+
+	// Transient TLS dial error: inconclusive -> must preserve streak and latch.
+	sockErr = errors.New("dial: i/o timeout")
+	cdepstest.Check[*pki.DriftCheck](e.H, cdeps.CheckPKIDrift).Run(context.Background())
+	if got := e.H.State.Counter(cdeps.FileCtrPKIDriftPre + "0"); got != 1 {
+		t.Fatalf("streak counter = %d, want 1 (preserved on inconclusive dial error)", got)
+	}
+	if !e.HasState(cdeps.StatePKIReloadStale) {
+		t.Fatal("transient TLSCertFn error falsely exited state-cp-cert-reload-stale")
 	}
 }

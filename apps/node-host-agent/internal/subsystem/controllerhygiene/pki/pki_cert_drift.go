@@ -95,6 +95,7 @@ func (c *DriftCheck) Name() string { return cdeps.CheckPKIDrift }
 func (c *DriftCheck) Run(ctx context.Context) {
 	c.emitSAPubFingerprint()
 	anyDrift := false
+	anyInconclusive := false
 	for i, pair := range c.d.Cfg.PKIDrift.Pairs {
 		ctr := cdeps.FileCtrPKIDriftPre + strconv.Itoa(i)
 		disk, err := c.readLeafCertCached(pair.CertFile)
@@ -107,8 +108,9 @@ func (c *DriftCheck) Run(ctx context.Context) {
 		sock, err := c.d.Cfg.TLSCertFn(ctx, pair.Addr)
 		if err != nil {
 			// Socket down is someone else's check — the drift
-			// comparison is inconclusive, not evidence.
-			c.d.State.ResetCounter(ctr)
+			// comparison is inconclusive, not evidence; preserve the
+			// streak counter and avoid clearing an active latch.
+			anyInconclusive = true
 			continue
 		}
 		if !CertNewerThan(disk, sock) {
@@ -149,7 +151,7 @@ func (c *DriftCheck) Run(ctx context.Context) {
 			BeforeRestart: func() { c.d.State.ResetCounter(ctr) },
 		})
 	}
-	if !anyDrift {
+	if !anyDrift && !anyInconclusive {
 		c.d.StateExit(cdeps.StatePKIReloadStale)
 	}
 	c.d.Cycles.WithLabelValues(cdeps.CheckPKIDrift, "ok").Inc()

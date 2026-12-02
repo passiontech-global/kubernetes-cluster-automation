@@ -54,7 +54,7 @@ func (c *HostOOMCheck) Name() string { return wdeps.CheckHostOOM }
 // node_agent_host_oom_kills_total delta. Pod-cgroup kills never
 // reach the markers — hostmetrics already classified them out.
 func (c *HostOOMCheck) Run(ctx context.Context, _ *wdeps.CycleEnv) {
-	c.compactMemory()
+	c.compactMemoryCtx(ctx)
 	victim := strings.TrimSpace(wdeps.ReadSmallFile(c.d.Cfg.Host.OOMVictimFile))
 	fv := strings.Fields(victim)
 	if len(fv) < 2 {
@@ -114,6 +114,10 @@ func (c *HostOOMCheck) Run(ctx context.Context, _ *wdeps.CycleEnv) {
 // 30m compact forever off a single past episode; the next kmsg
 // sighting re-Enters it (Enter is idempotent).
 func (c *HostOOMCheck) compactMemory() {
+	c.compactMemoryCtx(context.Background())
+}
+
+func (c *HostOOMCheck) compactMemoryCtx(ctx context.Context) {
 	if !c.d.State.Exists(latchdefs.LatchPageAllocFailure) {
 		return
 	}
@@ -129,7 +133,7 @@ func (c *HostOOMCheck) compactMemory() {
 	// compaction can coalesce freed pages into high-order blocks.
 	if nrUnused := wdeps.DentryStateUnused(c.d.Cfg.ProcRoot); nrUnused > compactDropDentryThreshold {
 		dropPath := filepath.Join(c.d.Cfg.ProcRoot, "sys", "vm", "drop_caches")
-		if err := os.WriteFile(dropPath, []byte("2\n"), 0o644); err != nil {
+		if err := c.d.WriteSysctl(ctx, dropPath, "2\n"); err != nil {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: page-alloc-failure pre-compact drop_caches write %s failed (nr_unused=%d): %v",
 				dropPath, nrUnused, err))
@@ -140,7 +144,7 @@ func (c *HostOOMCheck) compactMemory() {
 			c.d.Actions.WithLabelValues(wdeps.CheckHostOOM, "drop_caches").Inc()
 		}
 	}
-	if err := os.WriteFile(target, []byte("1"), 0o644); err != nil {
+	if err := c.d.WriteSysctl(ctx, target, "1"); err != nil {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: page-alloc-failure compact_memory write failed: %v", err))
 		return

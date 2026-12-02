@@ -4,8 +4,11 @@
 package hostconfig
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
@@ -145,6 +148,22 @@ func TestTimesyncRTCConverged(t *testing.T) {
 	c.groupTimesync()
 	if n := len(sr.CallsMatching("timedatectl set-local-rtc 0")); n != 1 {
 		t.Fatalf("RTC fix repeated after convergence: %v", sr.CallsMatching("timedatectl"))
+	}
+}
+
+func TestTimesyncRTCHwclockFailureDoesNotCountAction(t *testing.T) {
+	c, r, sr := timesyncEnv(t, "", map[string]string{
+		"LocalRTC":        "yes",
+		"NTPSynchronized": "yes",
+	})
+	scriptRTC(t, sr, "yes", "yes")
+	sr.FailOn("hwclock --systohc --utc", errors.New("hwclock failed"))
+	c.groupTimesync()
+	if c.errs == 0 {
+		t.Fatal("expected c.errs > 0 when hwclock fails")
+	}
+	if got := promtest.ToFloat64(r.actions.WithLabelValues("timedatectl set-local-rtc 0")); got != 0 {
+		t.Fatalf("action metric incremented on hwclock failure: %v", got)
 	}
 }
 

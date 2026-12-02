@@ -307,9 +307,6 @@ func (c *HubCheck) fenceAndRestart(ctx context.Context, wreason string, gn int, 
 				c.d.Actions.WithLabelValues(cdeps.CheckHub, "fence_cooldown").Inc()
 				return
 			}
-			c.d.State.AppendLog(fmt.Sprintf(
-				"ACTION: restarting k0scontroller - apiserver-cache-wedged %s (%dx) %s solo=%v",
-				wreason, gn, peerNote, soloOK))
 			c.d.State.ResetCounter(cdeps.FileCtrGap)
 			// cp-component-restart: hung HTTP/2 watch streams can survive past the
 			// wedge decision and pin the apiserver's watch cache —
@@ -322,7 +319,11 @@ func (c *HubCheck) fenceAndRestart(ctx context.Context, wreason string, gn int, 
 			if err := c.d.Restart(ctx, c.d.Cfg.RestartUnit); err != nil {
 				c.d.State.AppendLogWarn(fmt.Sprintf(
 					"suspect: restart %s failed: %v", c.d.Cfg.RestartUnit, err))
+				return
 			}
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: restarting k0scontroller - apiserver-cache-wedged %s (%dx) %s solo=%v",
+				wreason, gn, peerNote, soloOK))
 			c.d.Actions.WithLabelValues(cdeps.CheckHub, "restart_controller").Inc()
 		case cdeps.ModeDryRun:
 			c.d.State.AppendLog(fmt.Sprintf(
@@ -401,14 +402,15 @@ func (c *HubCheck) deadFallback(ctx context.Context) {
 				int(c.d.Cfg.Sig13.MinRestart.Minutes())), c.d.Cfg.SuspectLogCadence)
 			return
 		}
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: restarting k0scontroller - apiserver unresponsive, kine db %s healthy (dead-fallback %dx)",
-			c.d.Cfg.Hub.KineDBProbe, dn))
 		c.d.State.ResetCounter(cdeps.FileCtrDead)
 		if err := c.d.Restart(ctx, c.d.Cfg.RestartUnit); err != nil {
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"suspect: restart %s failed: %v", c.d.Cfg.RestartUnit, err))
+			return
 		}
+		c.d.State.AppendLog(fmt.Sprintf(
+			"ACTION: restarting k0scontroller - apiserver unresponsive, kine db %s healthy (dead-fallback %dx)",
+			c.d.Cfg.Hub.KineDBProbe, dn))
 		c.d.Actions.WithLabelValues(cdeps.CheckHub, "restart_controller").Inc()
 	case cdeps.ModeDryRun:
 		c.d.State.AppendLog(fmt.Sprintf(

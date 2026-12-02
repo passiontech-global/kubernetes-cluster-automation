@@ -102,11 +102,15 @@ func (r *Runner) updateSystemSliceOOMPressure() {
 		}
 	}
 
-	// Presence gate: no cgroup v2 system.slice memory.events files present -> no-op.
+	// Presence gate: no cgroup v2 system.slice memory.events files present -> no-op
+	// and symmetric latch exit.
 	if present == 0 {
 		r.sysSliceOOM.highStreak = 0
 		r.sysSliceOOM.cleanTicks = 0
 		r.sysSliceOOM.oomHoldUntil = time.Time{}
+		if r.deps.Store != nil {
+			r.deps.Store.Exit(latchdefs.LatchSystemSliceOOMPressure, nil)
+		}
 		return
 	}
 

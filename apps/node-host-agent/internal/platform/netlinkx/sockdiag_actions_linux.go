@@ -122,14 +122,7 @@ func destroyByState(pid int, state uint8, minRetrans uint8,
 			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
 		}
 		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", func(b []byte) (bool, error) {
-			d, derr := parseDiagAck(b)
-			if derr != nil {
-				return true, derr
-			}
-			destroyed = d
-			return true, nil
-		}); err != nil {
+		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStep(&destroyed)); err != nil {
 			return killed, err
 		}
 		if destroyed {
@@ -218,14 +211,7 @@ func destroyListeners(port uint16) (int, error) {
 			return killed, fmt.Errorf("sock_diag destroy send: %w", err)
 		}
 		var destroyed bool
-		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", func(b []byte) (bool, error) {
-			d, derr := parseDiagAck(b)
-			if derr != nil {
-				return true, derr
-			}
-			destroyed = d
-			return true, nil
-		}); err != nil {
+		if err := diagRecvLoop(fd, buf, "sock_diag destroy recv", diagAckStep(&destroyed)); err != nil {
 			return killed, err
 		}
 		if destroyed {
@@ -254,6 +240,22 @@ func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sock
 	return done, err
 }
 
+// diagAckStep builds a diagRecvLoop callback that continues until an
+// actual NLMSG_ERROR (including ENOENT) or NLMSG_DONE ACK is parsed.
+func diagAckStep(destroyed *bool) func([]byte) (bool, error) {
+	return func(b []byte) (bool, error) {
+		d, done, derr := parseDiagAckDone(b)
+		if derr != nil {
+			return true, derr
+		}
+		if !done {
+			return false, nil
+		}
+		*destroyed = d
+		return true, nil
+	}
+}
+
 // parseDiagAck reads one destroy-phase reply: NLMSG_ERROR with a
 // negative errno is a real failure EXCEPT ENOENT — the kernel
 // answers ENOENT for a sockid that no longer exists, which is
@@ -261,14 +263,19 @@ func collectPortListeners(buf []byte, family uint8, port uint16, matches *[]sock
 // already-vanished socket in killed++. Anything else (ACK, DONE)
 // reports destroyed=done, err=nil.
 func parseDiagAck(buf []byte) (destroyed bool, err error) {
-	_, done, err := walkNLMsgs(buf, true, nil)
+	destroyed, _, err = parseDiagAckDone(buf)
+	return destroyed, err
+}
+
+func parseDiagAckDone(buf []byte) (destroyed bool, done bool, err error) {
+	_, done, err = walkNLMsgs(buf, true, nil)
 	if errors.Is(err, unix.ENOENT) {
-		return false, nil
+		return false, true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, true, err
 	}
-	return done, nil
+	return done, done, nil
 }
 
 // --- listener census: the `ss -lntu` replacement --------------------------
