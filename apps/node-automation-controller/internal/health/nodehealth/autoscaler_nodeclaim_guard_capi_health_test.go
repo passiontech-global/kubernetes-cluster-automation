@@ -1,11 +1,16 @@
 package nodehealth
 
 import (
+	"errors"
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -123,6 +128,64 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 			if a.GetVerb() != "list" && a.GetVerb() != "get" {
 				t.Fatalf("detect-only CAPI control guard performed mutating verb %s on %s", a.GetVerb(), a.GetResource().Resource)
 			}
+		}
+	})
+
+	t.Run("CarryPred isolates resolved MHC from KCP 403", func(t *testing.T) {
+		capiControlDegradedGauge.Reset()
+		ctx := t.Context()
+
+		mhcBlocked := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cluster.x-k8s.io/v1beta1",
+			"kind":       "MachineHealthCheck",
+			"metadata":   map[string]any{"namespace": "capi", "name": "workers-mhc", "uid": "mhc-iso"},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{
+					"type":               "RemediationAllowed",
+					"status":             "False",
+					"reason":             "TooManyUnhealthy",
+					"lastTransitionTime": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+				}},
+			},
+		}}
+		kcpHealthy := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "controlplane.cluster.x-k8s.io/v1beta1",
+			"kind":       "KubeadmControlPlane",
+			"metadata":   map[string]any{"namespace": "capi", "name": "cp-ok", "uid": "kcp-ok"},
+			"spec":       map[string]any{"replicas": int64(3)},
+			"status":     map[string]any{"readyReplicas": int64(3), "updatedReplicas": int64(3)},
+		}}
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), mhcBlocked, kcpHealthy)
+		var denyKCP bool
+		dyn.PrependReactor("list", "kubeadmcontrolplanes", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyKCP {
+				return true, nil, apierrors.NewForbidden(kube.GVRKubeadmControlPlane.GroupResource(), "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+
+		p := testProberDyn(fake.NewSimpleClientset(), dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatal("sweep 1 expected FAIL for blocked MHC")
+		}
+		if got := promtestutil.ToFloat64(capiControlDegradedGauge.WithLabelValues("MachineHealthCheck", "capi", "workers-mhc", capiReasonMHCBlocked)); got != 1 {
+			t.Fatalf("sweep 1 expected MHC gauge=1, got %v", got)
+		}
+
+		// Sweep 2: MHC recovers while KCP returns 403 -> resolved MHC tuple must clear.
+		if err := dyn.Tracker().Delete(kube.GVRCAPIMachineHealthCheck, "capi", "workers-mhc"); err != nil {
+			t.Fatalf("delete mhc: %v", err)
+		}
+		denyKCP = true
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res2.Pass {
+			t.Fatalf("sweep 2 expected PASS when MHC resolved and KCP 403s, got %+v", res2)
+		}
+		if got := promtestutil.ToFloat64(capiControlDegradedGauge.WithLabelValues("MachineHealthCheck", "capi", "workers-mhc", capiReasonMHCBlocked)); got != 0 {
+			t.Fatalf("expected resolved MHC gauge cleared (0), got %v", got)
 		}
 	})
 }

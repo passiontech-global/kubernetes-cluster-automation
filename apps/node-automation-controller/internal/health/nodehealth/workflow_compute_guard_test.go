@@ -1,6 +1,7 @@
 package nodehealth
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -239,6 +240,127 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		}
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("FlinkDeployment", "stream", "clickstream", wfCompReasonFlinkCheckpoint)); got != 1 {
 			t.Fatalf("expected %s=1, got %v", wfCompReasonFlinkCheckpoint, got)
+		}
+	})
+
+	t.Run("preserves spark and flink-tm firstSeen timers across AllPods errors", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		ctx := t.Context()
+		cur := now
+
+		sparkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "sparkoperator.k8s.io/v1beta2",
+			"kind":       "SparkApplication",
+			"metadata":   map[string]any{"namespace": "batch", "name": "etl-timer", "uid": "sp-t1"},
+			"status":     map[string]any{"applicationState": map[string]any{"state": "FAILED"}},
+		}}
+		flinkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "flink.apache.org/v1beta1",
+			"kind":       "FlinkDeployment",
+			"metadata":   map[string]any{"namespace": "stream", "name": "flink-timer", "uid": "fl-t1"},
+			"status":     map[string]any{"jobManagerDeploymentStatus": "ERROR"},
+		}}
+		sparkExec := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "batch", Name: "etl-timer-exec-1",
+				CreationTimestamp: metav1.NewTime(cur),
+				Labels:            map[string]string{"sparkoperator.k8s.io/app-name": "etl-timer", "spark-role": "executor"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		flinkTM := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "stream", Name: "flink-timer-tm-1",
+				CreationTimestamp: metav1.NewTime(cur),
+				Labels:            map[string]string{"app": "flink-timer", "component": "taskmanager"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		cs := fake.NewSimpleClientset(sparkExec, flinkTM)
+		var injectPodErr bool
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if injectPodErr {
+				return true, nil, apierrors.NewInternalError(errors.New("pod list transient error"))
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
+		p := probetest.NewCheckProber(cs, dyn, NewWorkflowComputeGuardCheck)
+		p.Cfg.HTTPContent.URL = ""
+		p.Now = func() time.Time { return cur }
+		chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
+
+		// Sweep 1 at t0: stamps firstSeen for spark/batch/etl-timer & flink-tm/stream/flink-timer.
+		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+			t.Fatalf("sweep 1 expected Pass while seeding firstSeen, got %+v", res)
+		}
+
+		// Sweep 2 at t0+5m: AllPods fails while CRDs succeed (anyBlocked=false).
+		cur = now.Add(5 * time.Minute)
+		injectPodErr = true
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Infra == nil {
+			t.Fatalf("sweep 2 expected Infra error when AllPods fails, got %+v", res2)
+		}
+
+		// Sweep 3 at t0+11m: AllPods recovers -> timers must NOT have been pruned on sweep 2.
+		cur = now.Add(11 * time.Minute)
+		injectPodErr = false
+		res3 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res3.Pass {
+			t.Fatalf("sweep 3 expected FAIL immediately from preserved firstSeen timers, got %+v", res3)
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("SparkApplication", "batch", "etl-timer", wfCompReasonSparkOrphan)); got != 1 {
+			t.Fatalf("expected spark orphan=1, got %v", got)
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("FlinkDeployment", "stream", "flink-timer", wfCompReasonFlinkOrphan)); got != 1 {
+			t.Fatalf("expected flink orphan=1, got %v", got)
+		}
+	})
+
+	t.Run("CarryPred isolates resolved Workflow from RayService 403", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		ctx := t.Context()
+
+		wfStuck := wfCompMakeArgoWF("argo", "stuck-archive", "Succeeded", now.Add(-30*time.Minute), true, wfCompArgoArchiveFinalizer)
+		rayHealthy := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "ray.io/v1",
+			"kind":       "RayService",
+			"metadata":   map[string]any{"namespace": "ml", "name": "serve-ok", "uid": "ray-ok"},
+			"status":     map[string]any{"serviceStatus": "Running"},
+		}}
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), wfStuck, rayHealthy)
+		var denyRay bool
+		dyn.PrependReactor("list", "rayservices", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyRay {
+				return true, nil, apierrors.NewForbidden(kube.GVRRayService.GroupResource(), "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewCheckProber(fake.NewSimpleClientset(), dyn, NewWorkflowComputeGuardCheck)
+		p.Cfg.HTTPContent.URL = ""
+		p.Now = func() time.Time { return now }
+		chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatal("sweep 1 expected FAIL for stuck Workflow")
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "stuck-archive", wfCompReasonArgoArchiveStuck)); got != 1 {
+			t.Fatalf("sweep 1 expected workflow gauge=1, got %v", got)
+		}
+
+		// Sweep 2: Workflow recovers while RayService returns 403 -> Workflow gauge must clear.
+		if err := dyn.Tracker().Delete(kube.GVRArgoWorkflow, "argo", "stuck-archive"); err != nil {
+			t.Fatalf("delete wf: %v", err)
+		}
+		denyRay = true
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res2.Pass {
+			t.Fatalf("sweep 2 must PASS when Workflow recovers and RayService 403s, got %+v", res2)
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "stuck-archive", wfCompReasonArgoArchiveStuck)); got != 0 {
+			t.Fatalf("expected resolved Workflow gauge cleared (0), got %v", got)
 		}
 	})
 }

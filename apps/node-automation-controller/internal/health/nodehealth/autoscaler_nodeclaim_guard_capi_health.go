@@ -65,6 +65,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
 		Ledger:     &c.emittedCAPIControl,
+		CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "MachineHealthCheck" },
 	})
 	if mhcBlocked {
 		failedKinds["MachineHealthCheck"] = true
@@ -99,6 +100,7 @@ func (c *nodeClaimGuardCheck) scanCAPIControlHealth(
 		Rep:        ctrlRep,
 		SummaryRep: summaryRep,
 		Ledger:     &c.emittedCAPIControl,
+		CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "KubeadmControlPlane" },
 	})
 	if kcpBlocked {
 		failedKinds["KubeadmControlPlane"] = true

@@ -395,6 +395,30 @@ func TestListOptionalCRD(t *testing.T) {
 		}
 	})
 
+	t.Run("CarryPred scopes carried ledger tuples", func(t *testing.T) {
+		dyn := testhelp.NewDynamicClient(item)
+		dyn.PrependReactor("list", "ciliumnetworkpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "", errors.New("denied"))
+		})
+		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}
+		var ledger state.GaugeLedger[string]
+		ledger.Reconcile(map[string][]string{
+			"k1": {"KindA", "k1"},
+			"k2": {"KindB", "k2"},
+		}, nil)
+		var rep, sum SweepReport
+		_, avail, blocked := d.ListOptionalCRD(t.Context(), logr.Discard(), gvr, OptionalCRDOpts{
+			Kind:       "CiliumNetworkPolicy",
+			Rep:        &rep,
+			SummaryRep: &sum,
+			Ledger:     &ledger,
+			CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "KindB" },
+		})
+		if avail || !blocked || len(sum.findings) != 1 || len(rep.current) != 1 || rep.current["k2"] == nil || rep.current["k1"] != nil {
+			t.Fatalf("CarryPred got avail=%v blocked=%v findings=%v current=%v", avail, blocked, sum.findings, rep.current)
+		}
+	})
+
 	t.Run("present CRD returns items", func(t *testing.T) {
 		dyn := testhelp.NewDynamicClient(item)
 		d := &Deps{CS: fake.NewSimpleClientset(), Dyn: dyn}

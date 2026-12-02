@@ -132,11 +132,17 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 			Kind:   "KafkaConnector",
 			Rep:    &rep,
 			Ledger: &c.emitted,
+			CarryPred: func(_ string, lv []string) bool {
+				return len(lv) >= 3 && (lv[2] == kafkaConnReasonConnectorFailed || lv[2] == kafkaConnReasonTaskFailed)
+			},
 		})
 		rebalances, _, rebBlocked = c.ListOptionalCRD(ctx, log, kube.GVRStrimziKafkaRebalance, probefw.OptionalCRDOpts{
 			Kind:   "KafkaRebalance",
 			Rep:    &rep,
 			Ledger: &c.emitted,
+			CarryPred: func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[2] == kafkaConnReasonRebalanceStuck
+			},
 		})
 	}
 

@@ -133,16 +133,16 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 	wfs, _, wfBlocked := c.ListOptionalCRD(ctx, log, kube.GVRArgoWorkflow, probefw.OptionalCRDOpts{
-		Kind: "Workflow", Rep: &rep, Ledger: &c.emitted,
+		Kind: "Workflow", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("Workflow"),
 	})
 	rays, _, rayBlocked := c.ListOptionalCRD(ctx, log, kube.GVRRayService, probefw.OptionalCRDOpts{
-		Kind: "RayService", Rep: &rep, Ledger: &c.emitted,
+		Kind: "RayService", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("RayService"),
 	})
 	sparks, _, sparkBlocked := c.ListOptionalCRD(ctx, log, kube.GVRSparkApplication, probefw.OptionalCRDOpts{
-		Kind: "SparkApplication", Rep: &rep, Ledger: &c.emitted,
+		Kind: "SparkApplication", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("SparkApplication"),
 	})
 	flinks, _, flinkBlocked := c.ListOptionalCRD(ctx, log, kube.GVRFlinkDeployment, probefw.OptionalCRDOpts{
-		Kind: "FlinkDeployment", Rep: &rep, Ledger: &c.emitted,
+		Kind: "FlinkDeployment", Rep: &rep, Ledger: &c.emitted, CarryPred: wfCompKindPred("FlinkDeployment"),
 	})
 
 	anyBlocked := wfBlocked || rayBlocked || sparkBlocked || flinkBlocked
@@ -192,7 +192,8 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
-		return liveFirstSeen[k] || anyBlocked
+		return liveFirstSeen[k] || anyBlocked ||
+			(!podsOK && (strings.HasPrefix(k, "spark/") || strings.HasPrefix(k, "flink-tm/")))
 	})
 
 	deduped := wfCompDedupAndSort(findings)
@@ -209,6 +210,12 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	return rep.Result(&c.emitted, wfCompDegradedGauge.DeleteLabelValues,
 		"workflow compute degraded: ", ", ")
+}
+
+func wfCompKindPred(kind string) func(string, []string) bool {
+	return func(_ string, lv []string) bool {
+		return len(lv) > 0 && lv[0] == kind
+	}
 }
 
 func (c *wfCompGuardCheck) evaluateArgoWorkflows(

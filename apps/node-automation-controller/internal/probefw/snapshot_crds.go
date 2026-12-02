@@ -186,6 +186,7 @@ type OptionalCRDOpts struct {
 	Rep        *SweepReport
 	SummaryRep *SweepReport // defaults to Rep when nil
 	Ledger     *state.GaugeLedger[string]
+	CarryPred  func(key string, lv []string) bool
 }
 
 // ListOptionalCRD lists an optional CRD via SafeAllUnstructured, uniformly
@@ -215,12 +216,12 @@ func (d *Deps) ListOptionalCRD(ctx context.Context, log logr.Logger,
 	if apierrors.IsForbidden(err) {
 		log.V(1).Info(kind+" list skipped (403)", "error", err)
 		if opts.Rep != nil && opts.Ledger != nil {
-			opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list forbidden (403)", summaryRep, nil)
+			opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list forbidden (403)", summaryRep, opts.CarryPred)
 		}
 		return nil, false, true
 	}
 	if opts.Rep != nil && opts.Ledger != nil {
-		opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list error", summaryRep, nil)
+		opts.Rep.CarryLedgerTo(opts.Ledger, kind+" list error", summaryRep, opts.CarryPred)
 	}
 	if summaryRep != nil {
 		summaryRep.InfraErr(fmt.Errorf("list %s: %w", gvr.Resource, err))

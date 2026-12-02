@@ -129,13 +129,11 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		log.V(1).Info("ResourceClaim list skipped (403)", "error", err)
 		rep.CarryLedger(&c.emitted, "resourceclaim list forbidden (403)")
 	case err != nil:
-		sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
 		return probefw.Result{Infra: fmt.Errorf("list resourceclaims: %w", err)}
 	case len(rawClaims) == 0:
 		c.firstSeen.Prune(func(string) bool { return false })
 	default:
 		if claimsErr := c.auditWedgedResourceClaims(ctx, log, now, minAge, rawClaims, &rep); claimsErr != nil {
-			sliceRep.Close(&c.sliceEmitted, draResourceSliceStaleGauge.DeleteLabelValues)
 			return probefw.Result{Infra: claimsErr}
 		}
 	}

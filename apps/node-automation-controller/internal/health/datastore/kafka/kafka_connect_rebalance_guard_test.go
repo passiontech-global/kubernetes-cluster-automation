@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -9,9 +10,12 @@ import (
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -252,6 +256,47 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 		}
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "payments-src", kafkaConnReasonPromTaskFailed)); got != 1 {
 			t.Fatalf("expected %s=1, got %v", kafkaConnReasonPromTaskFailed, got)
+		}
+	})
+
+	t.Run("CarryPred isolates resolved KafkaConnector from KafkaRebalance 403", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		ctx := t.Context()
+
+		connFailed := kafkaConnMakeConnector("kafka", "iso-conn", "FAILED", "boom", now.Add(-10*time.Minute))
+		rebHealthy := kafkaConnMakeRebalance("kafka", "iso-reb", "Ready", "True", now.Add(-10*time.Minute))
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), connFailed, rebHealthy)
+		var denyReb bool
+		dyn.PrependReactor("list", "kafkarebalances", func(ktesting.Action) (bool, runtime.Object, error) {
+			if denyReb {
+				return true, nil, apierrors.NewForbidden(kube.GVRStrimziKafkaRebalance.GroupResource(), "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		p := testProberDyn(fake.NewSimpleClientset(), dyn)
+		p.Cfg.HTTPContent.URL = ""
+		p.Now = func() time.Time { return now }
+		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatal("sweep 1 expected FAIL for failed KafkaConnector")
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "iso-conn", kafkaConnReasonConnectorFailed)); got != 1 {
+			t.Fatalf("sweep 1 expected connector_failed=1, got %v", got)
+		}
+
+		// Sweep 2: KafkaConnector recovers while KafkaRebalance 403s -> connector gauge must clear.
+		connOK := kafkaConnMakeConnector("kafka", "iso-conn", "RUNNING", "", now)
+		if err := dyn.Tracker().Update(kube.GVRStrimziKafkaConnector, connOK, "kafka"); err != nil {
+			t.Fatalf("update connector: %v", err)
+		}
+		denyReb = true
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res2.Pass {
+			t.Fatalf("sweep 2 expected PASS when KafkaConnector recovers and KafkaRebalance 403s, got %+v", res2)
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "iso-conn", kafkaConnReasonConnectorFailed)); got != 0 {
+			t.Fatalf("expected resolved KafkaConnector gauge cleared (0), got %v", got)
 		}
 	})
 }

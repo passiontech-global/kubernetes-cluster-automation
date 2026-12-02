@@ -1,6 +1,7 @@
 package nodehealth
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -185,6 +188,96 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().Pods("dra-system").Get(ctx, driverPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected unready DRA driver pod deleted, err=%v", err)
+		}
+	})
+
+	t.Run("transient ResourceClaim or Pod error preserves live slice metric", func(t *testing.T) {
+		draClaimWedgedGauge.Reset()
+		draResourceSliceStaleGauge.Reset()
+
+		ctx := t.Context()
+		liveNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-live-2"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "dra-system", Name: "gpu-driver"}}
+		driverPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "dra-system",
+				Name:      "gpu-driver-z9x",
+				UID:       "uid-drv-pod-hold",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "DaemonSet", Name: ds.Name, UID: "u-ds", Controller: ptr.To(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   liveNode.Name,
+				Containers: []corev1.Container{{Name: "driver", Image: "registry/dra-driver:v1"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(base.Add(-15 * time.Minute)),
+				}},
+			},
+		}
+		rs := makeTestResourceSlice("gpu-slice-hold", "uid-slice-hold", "gpu.example.com", liveNode.Name, base.Add(-time.Hour))
+		cs := fake.NewSimpleClientset(liveNode, ds, driverPod)
+		dyn := testutil.NewDynamicClient(rs)
+		p := testProberDyn(cs, dyn)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
+		chk.sliceRemediateEnabled = false
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatalf("sweep 1 expected FAIL for unready DRA driver pod, got %+v", res)
+		}
+		if g := probetest.FindMetric(t, "node_automation_dra_resourceslice_stale",
+			map[string]string{"driver": "gpu.example.com", "node": liveNode.Name, "reason": draSliceReasonDriverPod}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 1 expected driver_pod_not_ready metric=1, got %v", g)
+		}
+
+		// Sweep 2: transient ResourceClaim list error must return Infra WITHOUT deleting slice gauge.
+		var injectClaimErr = true
+		dyn.PrependReactor("list", "resourceclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+			if injectClaimErr {
+				return true, nil, apierrors.NewInternalError(errors.New("transient apiserver blip"))
+			}
+			return false, nil, nil
+		})
+		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res2.Infra == nil {
+			t.Fatalf("sweep 2 expected Infra error on ResourceClaim failure, got %+v", res2)
+		}
+		if g := probetest.FindMetric(t, "node_automation_dra_resourceslice_stale",
+			map[string]string{"driver": "gpu.example.com", "node": liveNode.Name, "reason": draSliceReasonDriverPod}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 2 must hold live slice metric across ResourceClaim error, got %v", g)
+		}
+
+		// Sweep 3: ResourceClaim exists and AllPods errors -> must also preserve live slice metric.
+		injectClaimErr = false
+		claim := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": resourcev1.SchemeGroupVersion.String(),
+			"kind":       "ResourceClaim",
+			"metadata":   map[string]any{"namespace": "default", "name": "rc-1"},
+		}}
+		if err := dyn.Tracker().Add(claim); err != nil {
+			t.Fatalf("add claim: %v", err)
+		}
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("pod list blip"))
+		})
+		res3 := probetest.RunCheck(ctx, p.Deps, chk)
+		if res3.Infra == nil {
+			t.Fatalf("sweep 3 expected Infra error on AllPods failure, got %+v", res3)
+		}
+		if g := probetest.FindMetric(t, "node_automation_dra_resourceslice_stale",
+			map[string]string{"driver": "gpu.example.com", "node": liveNode.Name, "reason": draSliceReasonDriverPod}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("sweep 3 must hold live slice metric across AllPods error, got %v", g)
 		}
 	})
 }
