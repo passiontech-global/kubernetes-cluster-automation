@@ -45,15 +45,10 @@ tasks:
       - '/libs/hostkit/**/*.go'
       - '/libs/hostkit/go.mod'
       - '/libs/hostkit/go.sum'
-      # golangci-lint resolves its config by walking up to the repo root.
-      - '/.golangci.yml'
 
   build:
     script: 'CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION:-dev}" -o bin/webhook-dispatcher ./cmd/dispatcher'
     toolchains: 'system'
-    options:
-      # script contains an inline env assignment — must run via shell.
-      shell: true
     inputs:
       - '$VERSION'
       - 'cmd/**/*.go'

@@ -93,3 +93,29 @@ func TestClientIPMalformedXFFAfterTrustedProxyFallsBack(t *testing.T) {
 		t.Fatalf("clientIP with CF-Connecting-IP = %q, want 198.51.100.77", got)
 	}
 }
+
+func TestClientIPFromXFFZeroAllocAndEdgeCases(t *testing.T) {
+	h := NewWithOptions(testSecret, &fakeBackend{}, Options{
+		TrustedProxyCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.0.0.0/8"),
+		},
+	})
+
+	xff := []string{"1.1.1.1, 203.0.113.5", "10.0.0.2, 10.0.0.3"}
+	allocs := testing.AllocsPerRun(100, func() {
+		ip, ok := h.clientIPFromXFF(xff)
+		if !ok || ip != netip.MustParseAddr("203.0.113.5") {
+			t.Fatalf("clientIPFromXFF = (%v, %v), want 203.0.113.5", ip, ok)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("clientIPFromXFF allocs = %v, want 0", allocs)
+	}
+
+	if ip, ok := h.clientIPFromXFF([]string{"", "   "}); ok || ip.IsValid() {
+		t.Fatalf("whitespace-only XFF = (%v, %v), want (invalid, false)", ip, ok)
+	}
+	if ip, ok := h.clientIPFromXFF([]string{"203.0.113.5, ", "10.0.0.2"}); ok || ip.IsValid() {
+		t.Fatalf("trailing empty hop XFF = (%v, %v), want (invalid, false)", ip, ok)
+	}
+}

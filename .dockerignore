@@ -22,6 +22,16 @@
 go.work*
 mise.toml
 .golangci.yml
+cliff.toml
+**/moon.yml
+**/Dockerfile
+**/.ko.yaml
+apps/*/internal/envdoc/
+apps/*/internal/releaseglob/
+apps/node-automation-controller/internal/healguard/
+libs/hostkit/envdoc/
+libs/hostkit/releaseglob/
+apps/node-host-agent/scripts/
 # Gitignored build outputs that must not leak into the build context
 # (a stale apps/node-host-agent/agent is ~47MB). These sit beside the
 # **/bin/ dirs already excluded above.

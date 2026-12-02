@@ -422,4 +422,9 @@ jobs:
         run: docker logout ghcr.io || true
 
       - name: Prune moon cache
-        run: moon clean --lifetime "3 days"
+        run: |
+          moon clean --lifetime "3 days"
+          if [ -d .moon/cache/golangci-lint ]; then
+            find .moon/cache/golangci-lint -type f -mtime +3 -delete
+            find .moon/cache/golangci-lint -type d -empty -delete
+          fi

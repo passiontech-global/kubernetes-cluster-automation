@@ -152,36 +152,40 @@ func parseClientAddr(raw string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// clientIPFromXFF walks X-Forwarded-For hops right-to-left, stripping
-// trusted proxy hops until the first untrusted client IP is reached.
-// An invalid or empty segment fails closed (returns false) so the
-// caller falls back to CF-Connecting-IP/peerAddr instead of bucketing
-// traffic onto a trusted proxy IP.
+// clientIPFromXFF walks X-Forwarded-For hops right-to-left without
+// allocating a hop slice, stripping trusted proxy hops until the first
+// untrusted client IP is reached. An invalid or empty segment fails
+// closed (returns false) so the caller falls back to
+// CF-Connecting-IP/peerAddr instead of bucketing traffic onto a
+// trusted proxy IP.
 func (h *Handler) clientIPFromXFF(values []string) (netip.Addr, bool) {
-	var hops []string
-	for _, v := range values {
+	var lastTrusted netip.Addr
+	haveTrusted := false
+	for vi := len(values) - 1; vi >= 0; vi-- {
+		v := values[vi]
 		if strings.TrimSpace(v) == "" {
 			continue
 		}
-		for part := range strings.SplitSeq(v, ",") {
-			hops = append(hops, part)
+		for {
+			comma := strings.LastIndexByte(v, ',')
+			hop := v
+			if comma >= 0 {
+				hop = v[comma+1:]
+			}
+			addr, ok := parseClientAddr(hop)
+			if !ok {
+				return netip.Addr{}, false
+			}
+			if !h.isTrustedProxy(addr) {
+				return addr, true
+			}
+			lastTrusted = addr
+			haveTrusted = true
+			if comma < 0 {
+				break
+			}
+			v = v[:comma]
 		}
-	}
-	if len(hops) == 0 {
-		return netip.Addr{}, false
-	}
-	var lastTrusted netip.Addr
-	haveTrusted := false
-	for i := len(hops) - 1; i >= 0; i-- {
-		addr, ok := parseClientAddr(hops[i])
-		if !ok {
-			return netip.Addr{}, false
-		}
-		if !h.isTrustedProxy(addr) {
-			return addr, true
-		}
-		lastTrusted = addr
-		haveTrusted = true
 	}
 	return lastTrusted, haveTrusted
 }

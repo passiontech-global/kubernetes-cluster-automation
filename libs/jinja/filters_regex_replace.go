@@ -105,77 +105,42 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		return replaceLinePrefixLiteralBounded(s, lit, repl)
 	}
 
-	const batchSize = 4096
 	var b strings.Builder
 	last := 0
 	var exp []byte
 	totalMatches := 0
+	writeMatch := func(m []int) error {
+		if b.Len()+(m[0]-last) > maxStringBytes {
+			return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+		}
+		b.WriteString(s[last:m[0]])
+		if !hasExpand {
+			if b.Len()+len(repl) > maxStringBytes {
+				return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+			}
+			b.WriteString(repl)
+		} else {
+			exp = re.ExpandString(exp[:0], repl, s, m)
+			if b.Len()+len(exp) > maxStringBytes {
+				return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+			}
+			b.Write(exp)
+		}
+		last = m[1]
+		return nil
+	}
 
 	switch mode {
 	case regexLeftFree:
 		b.Grow(min(len(s)+64, 64<<10))
-		pos := 0
-		prevMatchEnd := -1
-		for pos <= len(s) {
-			var batch [][]int
-			if hasExpand {
-				batch = re.FindAllStringSubmatchIndex(s[pos:], batchSize)
-			} else {
-				batch = re.FindAllStringIndex(s[pos:], batchSize)
+		if err := scanRegexBatches(re, s, hasExpand, func(m []int) error {
+			totalMatches++
+			if totalMatches > maxSeqElems {
+				return fmt.Errorf("regex_replace: match count exceeds %d", maxSeqElems)
 			}
-			if len(batch) == 0 {
-				break
-			}
-			startPos := pos
-			for i, m := range batch {
-				for k := range m {
-					if m[k] >= 0 {
-						m[k] += startPos
-					}
-				}
-				if i == 0 && m[1] == startPos && m[0] == prevMatchEnd {
-					continue
-				}
-				totalMatches++
-				if totalMatches > maxSeqElems {
-					return "", fmt.Errorf("regex_replace: match count exceeds %d", maxSeqElems)
-				}
-				if b.Len()+(m[0]-last) > maxStringBytes {
-					return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-				}
-				b.WriteString(s[last:m[0]])
-				if !hasExpand {
-					if b.Len()+len(repl) > maxStringBytes {
-						return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-					}
-					b.WriteString(repl)
-				} else {
-					exp = re.ExpandString(exp[:0], repl, s, m)
-					if b.Len()+len(exp) > maxStringBytes {
-						return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-					}
-					b.Write(exp)
-				}
-				last = m[1]
-			}
-			if len(batch) < batchSize {
-				break
-			}
-			lastM := batch[len(batch)-1]
-			prevMatchEnd = lastM[1]
-			if lastM[0] == lastM[1] {
-				if lastM[1] == len(s) {
-					pos = len(s) + 1
-				} else {
-					_, w := utf8.DecodeRuneInString(s[lastM[1]:])
-					if w <= 0 {
-						w = 1
-					}
-					pos = lastM[1] + w
-				}
-			} else {
-				pos = lastM[1]
-			}
+			return writeMatch(m)
+		}); err != nil {
+			return "", err
 		}
 	case regexLeftBegin:
 		b.Grow(min(len(s)+64, maxStringBytes))
@@ -186,23 +151,9 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 			m = re.FindStringIndex(s)
 		}
 		if m != nil {
-			if b.Len()+(m[0]-last) > maxStringBytes {
-				return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+			if err := writeMatch(m); err != nil {
+				return "", err
 			}
-			b.WriteString(s[last:m[0]])
-			if !hasExpand {
-				if b.Len()+len(repl) > maxStringBytes {
-					return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-				}
-				b.WriteString(repl)
-			} else {
-				exp = re.ExpandString(exp[:0], repl, s, m)
-				if b.Len()+len(exp) > maxStringBytes {
-					return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-				}
-				b.Write(exp)
-			}
-			last = m[1]
 		}
 	default:
 		var matches [][]int
@@ -216,23 +167,9 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		}
 		b.Grow(min(len(s)+64, maxStringBytes))
 		for _, m := range matches {
-			if b.Len()+(m[0]-last) > maxStringBytes {
-				return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+			if err := writeMatch(m); err != nil {
+				return "", err
 			}
-			b.WriteString(s[last:m[0]])
-			if !hasExpand {
-				if b.Len()+len(repl) > maxStringBytes {
-					return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-				}
-				b.WriteString(repl)
-			} else {
-				exp = re.ExpandString(exp[:0], repl, s, m)
-				if b.Len()+len(exp) > maxStringBytes {
-					return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-				}
-				b.Write(exp)
-			}
-			last = m[1]
 		}
 	}
 

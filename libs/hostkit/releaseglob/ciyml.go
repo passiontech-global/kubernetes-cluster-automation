@@ -587,6 +587,13 @@ func CheckGovulncheckMapping(t *testing.T) {
 			appLibs["node-host-agent"]["libs/jinja"])
 	}
 	assertScan("apps/webhook-dispatcher/cmd/dispatcher/main.go", false, false, true, false, false)
+	assertScan("apps/webhook-dispatcher/cmd/dispatcher/main_test.go", false, false, false, false, false)
 	assertScan("apps/node-automation-controller/cmd/manager/main.go", false, false, false, true, false)
+	assertScan("apps/node-automation-controller/internal/a/b/c/d/e/f.go", false, false, false, true, false)
+	assertScan("apps/node-automation-controller/cmd/manager/main_test.go", false, false, false, false, false)
 	assertScan("apps/node-host-agent/cmd/agent/main.go", false, false, false, false, true)
+	assertScan("apps/node-host-agent/internal/a/b/c/d/e/f.go", false, false, false, false, true)
+	assertScan("apps/node-host-agent/cmd/agent/main_test.go", false, false, false, false, false)
+	assertScan("libs/hostkit/envx/envx_test.go", false, false, false, false, false)
+	assertScan("libs/jinja/slice5a_fixes_test.go", false, false, false, false, false)
 }

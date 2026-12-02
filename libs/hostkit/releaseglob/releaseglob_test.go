@@ -98,3 +98,39 @@ func TestDiffSets(t *testing.T) {
 func TestGovulncheckMapping(t *testing.T) {
 	CheckGovulncheckMapping(t)
 }
+
+func TestParseGovulncheckArmsAndLookup(t *testing.T) {
+	sample := `
+      - name: Run govulncheck
+        run: |
+          case "$p" in
+            ""|*_test.go) continue ;;
+            apps/node-automation-controller/*.go|apps/node-automation-controller/go.mod)
+              scan_nac=true ;;
+            libs/hostkit/envdoc/*.go)
+              scan_hk=true ;;
+          esac
+`
+	arms, errMsg := parseGovulncheckArms(sample)
+	if errMsg != "" {
+		t.Fatalf("parseGovulncheckArms error: %s", errMsg)
+	}
+	cases := []struct {
+		path    string
+		wantHK  bool
+		wantNAC bool
+	}{
+		{"", false, false},
+		{"apps/node-automation-controller/internal/a/b/c/d/e/f_test.go", false, false},
+		{"apps/node-automation-controller/internal/a/b/c/d/e/f.go", false, true},
+		{"libs/hostkit/envdoc/range.go", true, false},
+		{"libs/hostkit/envdoc/range_test.go", false, false},
+	}
+	for _, tc := range cases {
+		hk, _, _, nac, _ := govulncheckFor(arms, tc.path)
+		if hk != tc.wantHK || nac != tc.wantNAC {
+			t.Errorf("govulncheckFor(%q) = (hk=%v, nac=%v), want (%v, %v)",
+				tc.path, hk, nac, tc.wantHK, tc.wantNAC)
+		}
+	}
+}

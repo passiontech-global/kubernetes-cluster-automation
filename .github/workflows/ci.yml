@@ -59,7 +59,9 @@ jobs:
       # .moon/cache holds moon's task cache + the per-project
       # golangci-lint caches (content-addressed, safe to share across
       # runs). Keyed on toolchain/config/manifest hashes so .go edits
-      # reuse the cache instead of churning GitHub Actions' 10 GB limit.
+      # reuse the cache instead of churning GitHub Actions' 10 GB limit;
+      # Prune steps below also evict stale golangci-lint entries older
+      # than 3 days (moon clean only prunes moon outputs).
       - name: Cache moon workspace cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -138,7 +140,7 @@ jobs:
           scan_hk=false scan_jinja=false scan_whd=false scan_nac=false scan_nha=false
           while IFS= read -r p; do
             case "$p" in
-              "" ) continue ;;
+              ""|*_test.go) continue ;;
               mise.toml|.github/workflows/*)
                 scan_hk=true; scan_jinja=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
               libs/hostkit/concourseauth/*.go)
@@ -149,15 +151,15 @@ jobs:
                 scan_hk=true; scan_nac=true; scan_nha=true ;;
               libs/hostkit/envdoc/*.go|libs/hostkit/releaseglob/*.go)
                 scan_hk=true ;;
-              libs/hostkit/go.mod|libs/hostkit/go.sum|libs/hostkit/*.go|libs/hostkit/*/*.go)
+              libs/hostkit/go.mod|libs/hostkit/go.sum|libs/hostkit/*.go)
                 scan_hk=true; scan_whd=true; scan_nac=true; scan_nha=true ;;
               libs/jinja/go.mod|libs/jinja/go.sum|libs/jinja/*.go)
                 scan_jinja=true; scan_nha=true ;;
-              apps/webhook-dispatcher/*.go|apps/webhook-dispatcher/*/*.go|apps/webhook-dispatcher/*/*/*.go|apps/webhook-dispatcher/go.mod|apps/webhook-dispatcher/go.sum)
+              apps/webhook-dispatcher/*.go|apps/webhook-dispatcher/go.mod|apps/webhook-dispatcher/go.sum)
                 scan_whd=true ;;
-              apps/node-automation-controller/*.go|apps/node-automation-controller/*/*.go|apps/node-automation-controller/*/*/*.go|apps/node-automation-controller/*/*/*/*.go|apps/node-automation-controller/*/*/*/*/*.go|apps/node-automation-controller/*/*/*/*/*/*.go|apps/node-automation-controller/go.mod|apps/node-automation-controller/go.sum)
+              apps/node-automation-controller/*.go|apps/node-automation-controller/go.mod|apps/node-automation-controller/go.sum)
                 scan_nac=true ;;
-              apps/node-host-agent/*.go|apps/node-host-agent/*/*.go|apps/node-host-agent/*/*/*.go|apps/node-host-agent/*/*/*/*.go|apps/node-host-agent/*/*/*/*/*.go|apps/node-host-agent/*/*/*/*/*/*.go|apps/node-host-agent/go.mod|apps/node-host-agent/go.sum)
+              apps/node-host-agent/*.go|apps/node-host-agent/go.mod|apps/node-host-agent/go.sum)
                 scan_nha=true ;;
             esac
           done <<< "$changed"
@@ -178,7 +180,12 @@ jobs:
           done
 
       - name: Prune moon cache
-        run: moon clean --lifetime "3 days"
+        run: |
+          moon clean --lifetime "3 days"
+          if [ -d .moon/cache/golangci-lint ]; then
+            find .moon/cache/golangci-lint -type f -mtime +3 -delete
+            find .moon/cache/golangci-lint -type d -empty -delete
+          fi
 
   lint-main:
     if: github.event_name == 'push' || github.event_name == 'schedule'
@@ -250,7 +257,12 @@ jobs:
           done
 
       - name: Prune moon cache
-        run: moon clean --lifetime "3 days"
+        run: |
+          moon clean --lifetime "3 days"
+          if [ -d .moon/cache/golangci-lint ]; then
+            find .moon/cache/golangci-lint -type f -mtime +3 -delete
+            find .moon/cache/golangci-lint -type d -empty -delete
+          fi
 
   # Resolve which app images a PR actually touches BEFORE the
   # docker-build matrix is evaluated (strategy.matrix cannot read a

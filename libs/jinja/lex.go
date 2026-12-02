@@ -41,7 +41,7 @@ type tok struct {
 }
 
 func lex(src string) ([]tok, error) {
-	var out []tok
+	out := make([]tok, 0, min(len(src)/2+2, 256))
 	i := 0
 	for i < len(src) {
 		c := src[i]

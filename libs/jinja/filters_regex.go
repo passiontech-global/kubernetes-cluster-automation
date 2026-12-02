@@ -197,6 +197,60 @@ func singleLiteralCapture(pat string) (string, bool) {
 	return s, true
 }
 
+// scanRegexBatches iterates non-overlapping matches of re across s in
+// bounded batches of 4096, mutating each match slice to absolute
+// byte offsets in s before passing it to onMatch. Only valid when re
+// has no left-context anchors (mode == regexLeftFree && !isEmpty).
+func scanRegexBatches(re *regexp.Regexp, s string, submatch bool, onMatch func(m []int) error) error {
+	const batchSize = 4096
+	pos := 0
+	prevMatchEnd := -1
+	for pos <= len(s) {
+		var batch [][]int
+		if submatch {
+			batch = re.FindAllStringSubmatchIndex(s[pos:], batchSize)
+		} else {
+			batch = re.FindAllStringIndex(s[pos:], batchSize)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		startPos := pos
+		for i, m := range batch {
+			for k := range m {
+				if m[k] >= 0 {
+					m[k] += startPos
+				}
+			}
+			if i == 0 && m[1] == startPos && m[0] == prevMatchEnd {
+				continue
+			}
+			if err := onMatch(m); err != nil {
+				return err
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
+		lastM := batch[len(batch)-1]
+		prevMatchEnd = lastM[1]
+		if lastM[0] == lastM[1] {
+			if prevMatchEnd == len(s) {
+				pos = len(s) + 1
+			} else {
+				_, w := utf8.DecodeRuneInString(s[prevMatchEnd:])
+				if w <= 0 {
+					w = 1
+				}
+				pos = prevMatchEnd + w
+			}
+		} else {
+			pos = prevMatchEnd
+		}
+	}
+	return nil
+}
+
 // regexFindallBounded evaluates |regex_findall while rejecting match counts >
 // maxSeqElems without allocating 1,000,001 per-match []string submatch slices.
 func regexFindallBounded(entry *regexEntry, s string) (*List, error) {
@@ -218,44 +272,16 @@ func regexFindallBounded(entry *regexEntry, s string) (*List, error) {
 			return &List{out}, nil
 		}
 		if mode == regexLeftFree && !isEmpty {
-			const batchSize = 4096
 			var out []any
-			pos := 0
-			prevMatchEnd := -1
-			for pos <= len(s) {
-				batch := re.FindAllStringIndex(s[pos:], batchSize)
-				if len(batch) == 0 {
-					break
+			err := scanRegexBatches(re, s, false, func(m []int) error {
+				if len(out) >= maxSeqElems {
+					return fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
 				}
-				startPos := pos
-				for i, m := range batch {
-					m0, m1 := m[0]+startPos, m[1]+startPos
-					if i == 0 && m1 == startPos && m0 == prevMatchEnd {
-						continue
-					}
-					if len(out) >= maxSeqElems {
-						return nil, fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
-					}
-					out = append(out, s[m0:m1])
-				}
-				if len(batch) < batchSize {
-					break
-				}
-				lastM := batch[len(batch)-1]
-				prevMatchEnd = lastM[1] + startPos
-				if lastM[0] == lastM[1] {
-					if prevMatchEnd == len(s) {
-						pos = len(s) + 1
-					} else {
-						_, w := utf8.DecodeRuneInString(s[prevMatchEnd:])
-						if w <= 0 {
-							w = 1
-						}
-						pos = prevMatchEnd + w
-					}
-				} else {
-					pos = prevMatchEnd
-				}
+				out = append(out, s[m[0]:m[1]])
+				return nil
+			})
+			if err != nil {
+				return nil, err
 			}
 			if len(out) == 0 {
 				return &List{}, nil
@@ -295,44 +321,16 @@ func regexFindallBounded(entry *regexEntry, s string) (*List, error) {
 	}
 
 	if mode == regexLeftFree && !isEmpty {
-		const batchSize = 4096
 		var out []any
-		pos := 0
-		prevMatchEnd := -1
-		for pos <= len(s) {
-			batch := re.FindAllStringSubmatchIndex(s[pos:], batchSize)
-			if len(batch) == 0 {
-				break
+		err := scanRegexBatches(re, s, true, func(m []int) error {
+			if len(out) >= maxSeqElems {
+				return fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
 			}
-			startPos := pos
-			for i, m := range batch {
-				m0, m1 := m[0]+startPos, m[1]+startPos
-				if i == 0 && m1 == startPos && m0 == prevMatchEnd {
-					continue
-				}
-				if len(out) >= maxSeqElems {
-					return nil, fmt.Errorf("regex_findall: match count exceeds %d", maxSeqElems)
-				}
-				out = appendSubmatchIndices(out, s, m, startPos)
-			}
-			if len(batch) < batchSize {
-				break
-			}
-			lastM := batch[len(batch)-1]
-			prevMatchEnd = lastM[1] + startPos
-			if lastM[0] == lastM[1] {
-				if prevMatchEnd == len(s) {
-					pos = len(s) + 1
-				} else {
-					_, w := utf8.DecodeRuneInString(s[prevMatchEnd:])
-					if w <= 0 {
-						w = 1
-					}
-					pos = prevMatchEnd + w
-				}
-			} else {
-				pos = prevMatchEnd
-			}
+			out = appendSubmatchIndices(out, s, m, 0)
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if len(out) == 0 {
 			return &List{}, nil

@@ -233,7 +233,10 @@ func pyRepr(v any) string {
 			b.WriteByte(quote)
 		default:
 			if c < 0x20 || c == 0x7f {
-				fmt.Fprintf(&b, `\x%02x`, c)
+				const hexDigits = "0123456789abcdef"
+				b.WriteString(`\x`)
+				b.WriteByte(hexDigits[c>>4])
+				b.WriteByte(hexDigits[c&0x0f])
 			} else {
 				b.WriteByte(c)
 			}
