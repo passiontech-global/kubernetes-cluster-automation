@@ -79,16 +79,6 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(nativeSidecarUnhealthyGauge)
 }
 
-type nativeSidecarOOMHit struct {
-	at    time.Time
-	count int32
-}
-
-type nativeSidecarOOMBaseline struct {
-	prevRestartCount int32
-	hits             []nativeSidecarOOMHit
-}
-
 type nativeSidecarFinding struct {
 	pod      *corev1.Pod
 	workload string
@@ -106,7 +96,7 @@ type nativeSidecarHealthGuardCheck struct {
 	termSince     state.FirstSeenLedger
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
-	baselines     map[string]*nativeSidecarOOMBaseline
+	baselines     map[string]*probefw.ContainerTerminationBaseline
 	origLimits    map[string]resource.Quantity
 }
 
@@ -116,7 +106,7 @@ func NewNativeSidecarHealthGuardCheck(d *probefw.Deps) probefw.Check {
 	return &nativeSidecarHealthGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate(nativeSidecarHealEnv, false),
-		baselines:   map[string]*nativeSidecarOOMBaseline{},
+		baselines:   map[string]*probefw.ContainerTerminationBaseline{},
 		origLimits:  map[string]resource.Quantity{},
 	}
 }
@@ -162,11 +152,7 @@ func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result 
 		}
 	}
 
-	for k := range c.baselines {
-		if !liveBaselines[k] {
-			delete(c.baselines, k)
-		}
-	}
+	probefw.PruneTerminationBaselines(c.baselines, liveBaselines)
 	for k := range c.origLimits {
 		if !liveBaselines[k] {
 			delete(c.origLimits, k)
@@ -233,7 +219,11 @@ func (c *nativeSidecarHealthGuardCheck) inspectPod(
 		// Track OOM history continuously while the pod is running.
 		oomCount := int32(0)
 		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
-			oomCount = c.observeSidecarOOM(pod, st, bKey, now)
+			oomCount = probefw.RecentContainerTerminations(c.baselines, pod, st, bKey, now, probefw.TerminationWindowOpts{
+				Window:        nativeSidecarOOMWindow,
+				SkewTolerance: nativeSidecarMaxSkewTolerance,
+				Reason:        "OOMKilled",
+			})
 		}
 
 		// (a) startup_wedge: native sidecar Started==false or Ready==false (or
@@ -457,85 +447,6 @@ func nativeSidecarTerminationSince(pod *corev1.Pod, allMainTerm bool, latestMain
 		}
 	}
 	return since
-}
-
-func nativeSidecarIsRecentOOM(st corev1.ContainerStatus, now time.Time) (time.Time, bool) {
-	term := st.LastTerminationState.Terminated
-	if term == nil || term.Reason != "OOMKilled" {
-		return time.Time{}, false
-	}
-	finished := term.FinishedAt.Time
-	if finished.IsZero() {
-		return time.Time{}, false
-	}
-	if finished.Sub(now) > nativeSidecarMaxSkewTolerance {
-		return time.Time{}, false
-	}
-	if kube.AgeAtLeast(finished, now, nativeSidecarOOMWindow) {
-		return time.Time{}, false
-	}
-	return finished, true
-}
-
-func (c *nativeSidecarHealthGuardCheck) observeSidecarOOM(
-	pod *corev1.Pod,
-	st corev1.ContainerStatus,
-	bKey string,
-	now time.Time,
-) int32 {
-	b, exists := c.baselines[bKey]
-	finishedAt, recentOOM := nativeSidecarIsRecentOOM(st, now)
-	isOOMTerm := st.LastTerminationState.Terminated != nil &&
-		st.LastTerminationState.Terminated.Reason == "OOMKilled"
-
-	if !exists {
-		b = &nativeSidecarOOMBaseline{prevRestartCount: st.RestartCount}
-		if isOOMTerm && st.RestartCount > 0 {
-			podYoung := !pod.CreationTimestamp.IsZero() &&
-				!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, nativeSidecarOOMWindow)
-			if recentOOM {
-				if podYoung {
-					b.hits = append(b.hits, nativeSidecarOOMHit{at: finishedAt, count: st.RestartCount})
-				} else {
-					b.hits = append(b.hits, nativeSidecarOOMHit{at: finishedAt, count: 1})
-				}
-			} else if podYoung && st.LastTerminationState.Terminated.FinishedAt.IsZero() {
-				b.hits = append(b.hits, nativeSidecarOOMHit{at: now, count: st.RestartCount})
-			}
-		}
-		c.baselines[bKey] = b
-	} else {
-		delta := st.RestartCount - b.prevRestartCount
-		if delta < 0 {
-			b.hits = nil
-			b.prevRestartCount = st.RestartCount
-		} else if delta > 0 {
-			b.prevRestartCount = st.RestartCount
-			if isOOMTerm {
-				term := st.LastTerminationState.Terminated
-				if term.FinishedAt.IsZero() {
-					b.hits = append(b.hits, nativeSidecarOOMHit{at: now, count: delta})
-				} else if recentOOM {
-					b.hits = append(b.hits, nativeSidecarOOMHit{at: finishedAt, count: delta})
-				}
-			}
-		}
-	}
-
-	kept := b.hits[:0]
-	var total int32
-	for _, h := range b.hits {
-		if kube.AgeAtLeast(h.at, now, nativeSidecarOOMWindow) {
-			continue
-		}
-		kept = append(kept, h)
-		total += h.count
-	}
-	b.hits = kept
-	if !isOOMTerm {
-		return 0
-	}
-	return total
 }
 
 func (c *nativeSidecarHealthGuardCheck) emitWarningEvent(

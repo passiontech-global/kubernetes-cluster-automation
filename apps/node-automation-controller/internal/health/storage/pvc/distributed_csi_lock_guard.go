@@ -35,8 +35,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -374,21 +372,6 @@ func distCSIClassifyNode(n *corev1.Node) string {
 	return distCSIOldNodeStateAlive
 }
 
-func (c *distCSILockGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
-}
-
 func (c *distCSILockGuardCheck) scanLonghornVolumes(
 	ctx context.Context,
 	log logr.Logger,
@@ -400,7 +383,7 @@ func (c *distCSILockGuardCheck) scanLonghornVolumes(
 	if c.Dyn == nil {
 		return false
 	}
-	vols, err := c.safeAllUnstructured(ctx, kube.GVRLonghornVolume)
+	vols, err := c.SafeAllUnstructured(ctx, kube.GVRLonghornVolume)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return false

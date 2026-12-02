@@ -65,7 +65,7 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 	crScanFailed := false
 	hasCephCR := false
 	if c.Dyn != nil {
-		clusters, err := c.safeAllUnstructured(ctx, distCSIGVRCephCluster)
+		clusters, err := c.SafeAllUnstructured(ctx, distCSIGVRCephCluster)
 		switch {
 		case err == nil:
 			hasCephCR = len(clusters) > 0

@@ -101,9 +101,9 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 	}
 
 	var pools []parsedLBPool
-	ciliumObjs, err := c.safeAllUnstructured(ctx, ciliumLBPoolV2GVR)
+	ciliumObjs, err := c.SafeAllUnstructured(ctx, ciliumLBPoolV2GVR)
 	if kube.IsCRDAbsent(err) {
-		ciliumObjs, err = c.safeAllUnstructured(ctx, ciliumLBPoolV2Alpha1GVR)
+		ciliumObjs, err = c.SafeAllUnstructured(ctx, ciliumLBPoolV2Alpha1GVR)
 	}
 	switch {
 	case kube.IsCRDAbsent(err):
@@ -121,7 +121,7 @@ func (c *serviceLBLifecycleGuardCheck) auditLBIPPools(
 		}
 	}
 
-	metallbObjs, err := c.safeAllUnstructured(ctx, metallbIPPoolGVR)
+	metallbObjs, err := c.SafeAllUnstructured(ctx, metallbIPPoolGVR)
 	switch {
 	case kube.IsCRDAbsent(err):
 	case apierrors.IsForbidden(err):

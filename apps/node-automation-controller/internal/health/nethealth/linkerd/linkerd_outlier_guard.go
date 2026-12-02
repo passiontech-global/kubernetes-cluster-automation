@@ -53,7 +53,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -284,43 +283,26 @@ func (p *linkerdOutlierGuardCheck) Run(ctx context.Context) probefw.Result {
 		return doneFresh()
 	}
 
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
-		return doneInconclusive()
-	}
 	// `rollout` MUST stay in the sum-by list: dropping it makes
 	// Prometheus collapse Rollout-owned series into unlabeled
 	// aggregates, so linkerdOutlierSamples never sees the label the
 	// rollout fallback reads — Argo Rollouts cohorts would silently
 	// lose outlier protection.
-	var (
-		rpsSeries, failSeries []promq.Sample
-		rpsErr, failErr       error
-	)
-	eg, qctx := errgroup.WithContext(ctx)
-	eg.SetLimit(2)
-	eg.Go(func() error {
-		rpsSeries, rpsErr = p.PromQuery(qctx,
-			`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound"}[5m]))`)
-		return rpsErr
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "rps", Query: `sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound"}[5m]))`},
+			{Name: "fail", Query: `sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound",classification="failure"}[5m]))`},
+		},
 	})
-	eg.Go(func() error {
-		failSeries, failErr = p.PromQuery(qctx,
-			`sum by (namespace, deployment, rollout, pod) (rate(response_total{direction="inbound",classification="failure"}[5m]))`)
-		return failErr
-	})
-	_ = eg.Wait()
-	if rpsErr != nil {
-		log.Info("WARN: linkerd outlier rps query failed — check inconclusive",
-			"error", rpsErr)
+	if !sw.OK() {
+		if sw.Err != nil {
+			log.Info("WARN: linkerd outlier query failed — check inconclusive",
+				"error", sw.Err)
+		}
 		return doneInconclusive()
 	}
-	if failErr != nil {
-		log.Info("WARN: linkerd outlier failure-ratio query failed — check inconclusive",
-			"error", failErr)
-		return doneInconclusive()
-	}
-	rps := linkerdOutlierSamples(rpsSeries)
-	fails := linkerdOutlierSamples(failSeries)
+	rps := linkerdOutlierSamples(sw.At(0).Samples)
+	fails := linkerdOutlierSamples(sw.At(1).Samples)
 
 	// Cohort index: (ns|deploy) -> the group's rps samples.
 	groups := map[string][]outlierSample{}

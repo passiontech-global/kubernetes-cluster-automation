@@ -123,24 +123,20 @@ func (p *apiserverRelistStormCheck) Run(ctx context.Context) probefw.Result {
 	p.eventHealed.PruneExpired(now, relistStormEventCooldown)
 	var rep probefw.SweepReport
 
-	watchers, werr := p.PromQuery(ctx, relistStormWatchersQuery)
-	p99, perr := p.PromQuery(ctx, relistStormListP99Query)
-	if werr != nil || perr != nil {
-		// Inconclusive, not clear — carry held tuples forward so a
-		// scrape flap cannot flap a live storm off (the shared
-		// emitted-gauge contract).
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-		}
-		if werr != nil {
-			rep.InfraErr(fmt.Errorf("relist storm watchers query: %w", werr))
-		}
-		if perr != nil {
-			rep.InfraErr(fmt.Errorf("relist storm LIST p99 query: %w", perr))
-		}
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "watchers", Query: relistStormWatchersQuery},
+			{Name: "list_p99", Query: relistStormListP99Query},
+		},
+		Report: &rep,
+		Ledger: &p.emitted,
+	})
+	if !sw.OK() {
 		return rep.Result(&p.emitted, apiserverRelistStormGauge.DeleteLabelValues,
 			"apiserver relist storm: ", ", ")
 	}
+	watchers := sw.At(0).Samples
+	p99 := sw.At(1).Samples
 
 	storm := sumSamples(watchers) > relistStormWatcherRate &&
 		sumSamples(p99) > relistStormListP99Seconds

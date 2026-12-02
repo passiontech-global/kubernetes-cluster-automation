@@ -19,12 +19,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -110,54 +108,30 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, etcdEventCooldown)
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus endpoint unavailable", "error", err)
-		if isPromCircuitOpen(err) {
-			return c.carryForwardResult(err)
-		}
-		return c.carryForwardResult(nil)
+	var rep probefw.SweepReport
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "db_total", Query: etcdDBTotalSizeQuery},
+			{Name: "db_in_use", Query: etcdDBInUseSizeQuery},
+			{Name: "quota", Query: etcdQuotaBackendQuery},
+			{Name: "wal_p99", Query: etcdWALFsyncP99Query},
+			{Name: "leader_changes", Query: etcdLeaderChanges15mQ},
+			{Name: "is_learner", Query: etcdIsLearnerQuery},
+		},
+		Report: &rep,
+		Ledger: &c.emitted,
+	})
+	if !sw.OK() {
+		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus unavailable", "error", sw.Err)
+		return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
+			"etcd cluster issue: ", ", ")
 	}
-
-	var (
-		totSamples, useSamples, quotaSamples []promq.Sample
-		walSamples, leaderSamples, lrSamples []promq.Sample
-		totErr, useErr, quotaErr             error
-		walErr, leaderErr, lrErr             error
-	)
-	var eg errgroup.Group
-	eg.SetLimit(6)
-	eg.Go(func() error {
-		totSamples, totErr = c.PromQuery(ctx, etcdDBTotalSizeQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		useSamples, useErr = c.PromQuery(ctx, etcdDBInUseSizeQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		quotaSamples, quotaErr = c.PromQuery(ctx, etcdQuotaBackendQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		walSamples, walErr = c.PromQuery(ctx, etcdWALFsyncP99Query)
-		return nil
-	})
-	eg.Go(func() error {
-		leaderSamples, leaderErr = c.PromQuery(ctx, etcdLeaderChanges15mQ)
-		return nil
-	})
-	eg.Go(func() error {
-		lrSamples, lrErr = c.PromQuery(ctx, etcdIsLearnerQuery)
-		return nil
-	})
-	_ = eg.Wait()
-
-	if qerr := cmp.Or(totErr, useErr, quotaErr, walErr, leaderErr, lrErr); qerr != nil {
-		log.V(1).Info("etcd-cluster-health-guard skipped: prometheus query unavailable",
-			"totErr", totErr, "useErr", useErr, "quotaErr", quotaErr,
-			"walErr", walErr, "leaderErr", leaderErr, "lrErr", lrErr)
-		return c.carryForwardResult(qerr)
-	}
+	totSamples := sw.At(0).Samples
+	useSamples := sw.At(1).Samples
+	quotaSamples := sw.At(2).Samples
+	walSamples := sw.At(3).Samples
+	leaderSamples := sw.At(4).Samples
+	lrSamples := sw.At(5).Samples
 
 	var findings []etcdIssueFinding
 	seenFinding := map[string]bool{}
@@ -263,7 +237,6 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	var rep probefw.SweepReport
 	for _, f := range findings {
 		tupleKey := f.cluster + "/" + f.member + "/" + f.reason
 		rep.Emit(etcdClusterIssueGauge, tupleKey,
@@ -275,17 +248,6 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
 		"etcd cluster issue: ", ", ")
-}
-
-func (c *etcdClusterHealthGuardCheck) carryForwardResult(err error) probefw.Result {
-	var rep probefw.SweepReport
-	rep.CarryAsInfra(&c.emitted, "prometheus unavailable", err)
-	return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
-		"etcd cluster issue: ", ", ")
-}
-
-func isPromCircuitOpen(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "prometheus circuit open")
 }
 
 func extractEtcdIdentity(s promq.Sample) (cluster, member string) {

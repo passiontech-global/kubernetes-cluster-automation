@@ -18,7 +18,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -114,26 +113,19 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, pvcAutoExpandEventCooldown)
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		log.V(1).Info("pvc-auto-expand skipped: prometheus endpoint unavailable", "error", err)
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "bytes", Query: pvcAutoExpandQuery, Optional: true},
+			{Name: "inodes", Query: pvcInodeExpandQuery, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		log.V(1).Info("pvc-auto-expand skipped: prometheus endpoint unavailable", "error", sw.Err)
 		return c.carryForwardResult()
 	}
 
-	var (
-		bytesSamples, inodeSamples []promq.Sample
-		bytesErr, inodeErr         error
-	)
-	var eg errgroup.Group
-	eg.SetLimit(2)
-	eg.Go(func() error {
-		bytesSamples, bytesErr = c.PromQuery(ctx, pvcAutoExpandQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		inodeSamples, inodeErr = c.PromQuery(ctx, pvcInodeExpandQuery)
-		return nil
-	})
-	_ = eg.Wait()
+	bytesSamples, bytesErr := sw.At(0).Samples, sw.At(0).Err
+	inodeSamples, inodeErr := sw.At(1).Samples, sw.At(1).Err
 
 	if bytesErr != nil && inodeErr != nil {
 		log.V(1).Info("pvc-auto-expand skipped: prometheus queries unavailable",

@@ -34,7 +34,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -186,31 +185,30 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	)
 	promConfigured := true
 	if hasClusterMesh || hasSPIRE {
-		if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
+		var queries []probefw.PromSweepQuery
+		if hasClusterMesh {
+			queries = append(queries, probefw.PromSweepQuery{Name: "remote", Query: mcTrustCiliumRemoteQuery, Optional: true})
+		}
+		if hasSPIRE {
+			queries = append(queries,
+				probefw.PromSweepQuery{Name: "spire_attest", Query: mcTrustSPIREAttestFailQuery, Optional: true},
+				probefw.PromSweepQuery{Name: "spire_up", Query: mcTrustSPIREServerDownQuery, Optional: true},
+			)
+		}
+		sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+		if sw.Skipped() {
 			promConfigured = false
-			remoteErr = epErr
-			spireAttestErr = epErr
-			spireUpErr = epErr
+			remoteErr, spireAttestErr, spireUpErr = sw.Err, sw.Err, sw.Err
 		} else {
-			var eg errgroup.Group
-			eg.SetLimit(3)
-			if hasClusterMesh {
-				eg.Go(func() error {
-					remoteSamples, remoteErr = c.PromQuery(ctx, mcTrustCiliumRemoteQuery)
-					return nil
-				})
+			if r, ok := sw.ByName("remote"); ok {
+				remoteSamples, remoteErr = r.Samples, r.Err
 			}
-			if hasSPIRE {
-				eg.Go(func() error {
-					spireAttestSample, spireAttestErr = c.PromQuery(ctx, mcTrustSPIREAttestFailQuery)
-					return nil
-				})
-				eg.Go(func() error {
-					spireUpSample, spireUpErr = c.PromQuery(ctx, mcTrustSPIREServerDownQuery)
-					return nil
-				})
+			if r, ok := sw.ByName("spire_attest"); ok {
+				spireAttestSample, spireAttestErr = r.Samples, r.Err
 			}
-			_ = eg.Wait()
+			if r, ok := sw.ByName("spire_up"); ok {
+				spireUpSample, spireUpErr = r.Samples, r.Err
+			}
 		}
 	}
 

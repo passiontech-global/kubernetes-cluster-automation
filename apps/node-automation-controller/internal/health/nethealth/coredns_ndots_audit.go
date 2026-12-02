@@ -48,21 +48,20 @@ func (p *coreDNSForwardSaturationCheck) auditNdotsAmplification(
 	log logr.Logger,
 	now time.Time,
 	rep *probefw.SweepReport,
+	ratioQ, qpsQ probefw.PromQueryResult,
 ) {
-	ratioSamples, ratioErr := p.PromQuery(ctx, coreDNSNXDOMAINRatioQuery)
-	qpsSamples, qpsErr := p.PromQuery(ctx, coreDNSQPSQuery)
-	if ratioErr != nil || qpsErr != nil {
-		err := ratioErr
+	if ratioQ.Err != nil || qpsQ.Err != nil {
+		err := ratioQ.Err
 		if err == nil {
-			err = qpsErr
+			err = qpsQ.Err
 		}
 		log.Info("WARN: coredns ndots audit PromQL query failed", "error", err)
 		rep.InfraErr(fmt.Errorf("coredns ndots audit query: %w", err))
 		return
 	}
 
-	ratio := sumSamples(ratioSamples)
-	qps := sumSamples(qpsSamples)
+	ratio := sumSamples(ratioQ.Samples)
+	qps := sumSamples(qpsQ.Samples)
 	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
 		ratio = 0
 	}

@@ -194,28 +194,13 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 		"sa token/cert lifecycle issues: ", ", ")
 }
 
-func (c *saTokenCertGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
-}
-
 func (c *saTokenCertGuardCheck) scanPodCertificateRequests(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
 	liveFirstSeen map[string]bool,
 ) ([]saTokenCertFinding, error) {
-	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, c.safeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, saTokenCertPCRGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil

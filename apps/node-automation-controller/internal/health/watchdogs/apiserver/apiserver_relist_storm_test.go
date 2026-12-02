@@ -9,7 +9,9 @@
 package apiserver
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
@@ -531,5 +534,60 @@ func TestRelistStormRefundsBudgetWhenPatchedZero(t *testing.T) {
 	}
 	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
 		t.Fatal("relist-storm suspend with patched==0 leaked fleet budget grant")
+	}
+}
+
+type relistRTFunc func(*http.Request) (*http.Response, error)
+
+func (f relistRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	pUnconf := testProber(fake.NewSimpleClientset())
+	pUnconf.Cfg.HTTPContent.URL = ""
+	chUnconf := relistStormCheck(t, pUnconf)
+	probetest.FreezeNow(pUnconf.Deps, base)
+	if res := chUnconf.Run(probetest.SweepCtx(ctx, chUnconf.Deps)); !res.Pass || res.Infra != nil {
+		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
+	}
+
+	// Active storm followed by errPromCircuitOpen -> carries gauge and sets InfraErr.
+	p := relistStormProber(t, fake.NewSimpleClientset(), 20, 9, []probetest.PromTestSample{{
+		Labels: map[string]string{"client": "c1", "resource": "pods"},
+		Value:  10,
+	}})
+	ch := relistStormCheck(t, p)
+	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
+	probetest.FreezeNow(p.Deps, base)
+	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+		t.Fatalf("expected storm FAIL, got %+v", res)
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: relistRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, ch.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctx, "up{r=\""+string(rune('a'+i))+"\"}")
+	}
+	res := ch.Run(sctx)
+	if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", res)
+	}
+	if !apiserverRelistStormGauge.DeleteLabelValues("c1", "pods") {
+		t.Fatal("expected carried relist storm gauge on circuit-open")
 	}
 }

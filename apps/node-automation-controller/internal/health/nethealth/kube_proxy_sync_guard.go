@@ -31,7 +31,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -199,25 +198,19 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	anyBounceQueryFailed := false
 	emittedSyncTuples := map[string]bool{}
 
-	if _, promErr := c.PromEndpointCtx(ctx); promErr != nil {
+	queries := make([]probefw.PromSweepQuery, len(kubeProxyQueries))
+	for i, q := range kubeProxyQueries {
+		queries[i] = probefw.PromSweepQuery{Name: q.reason, Query: q.query, Optional: true}
+	}
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+	if sw.Skipped() {
 		anyBounceQueryFailed = true
-		log.V(1).Info("kube-proxy-sync-guard promql unavailable, skipping sync queries", "error", promErr)
+		log.V(1).Info("kube-proxy-sync-guard promql unavailable, skipping sync queries", "error", sw.Err)
 		syncRep.CarryLedgerTo(&c.syncEmitted, "prometheus unavailable", &summaryRep, nil)
 	} else {
-		querySeries := make([][]promq.Sample, len(kubeProxyQueries))
-		queryErrs := make([]error, len(kubeProxyQueries))
-		var eg errgroup.Group
-		eg.SetLimit(len(kubeProxyQueries))
 		for i, q := range kubeProxyQueries {
-			eg.Go(func() error {
-				querySeries[i], queryErrs[i] = c.PromQuery(ctx, q.query)
-				return nil
-			})
-		}
-		_ = eg.Wait()
-
-		for i, q := range kubeProxyQueries {
-			if qerr := queryErrs[i]; qerr != nil {
+			qres := sw.At(i)
+			if qerr := qres.Err; qerr != nil {
 				if q.bounceable {
 					anyBounceQueryFailed = true
 				}
@@ -227,7 +220,7 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 				})
 				continue
 			}
-			samples := querySeries[i]
+			samples := qres.Samples
 			if q.reason == kubeProxyReasonSyncStale {
 				samples = kubeProxyFilterDualStackStale(samples, podByNSName, podByIP)
 			}

@@ -129,21 +129,6 @@ func (c *fluxImgGuardCheck) Run(ctx context.Context) probefw.Result {
 		"flux image automation issues: ", ", ")
 }
 
-func (c *fluxImgGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
-}
-
 func (c *fluxImgGuardCheck) scanImageRepositories(
 	ctx context.Context,
 	log logr.Logger,
@@ -152,7 +137,7 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 	liveFirstSeen map[string]bool,
 	liveRepos map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageRepositoryGVRs, c.safeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageRepositoryGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return
@@ -214,7 +199,7 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImagePolicyGVRs, c.safeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImagePolicyGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return
@@ -256,7 +241,7 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 	liveFirstSeen map[string]bool,
 	liveAutos map[string]bool,
 ) {
-	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageUpdateAutomationGVRs, c.safeAllUnstructured)
+	items, gvr, err := kube.ListFirstGVR(ctx, kube.FluxImageUpdateAutomationGVRs, c.SafeAllUnstructured)
 	if err != nil {
 		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
 			return

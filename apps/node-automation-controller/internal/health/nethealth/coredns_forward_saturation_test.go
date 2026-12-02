@@ -8,6 +8,8 @@ package nethealth
 
 import (
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -354,5 +357,59 @@ func TestCoreDNSFwdSatFluxGateOrderingRefundAndMarshalFailure(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, tc.run)
+	}
+}
+
+type fwdSatRTFunc func(*http.Request) (*http.Response, error)
+
+func (f fwdSatRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCoreDNSFwdSatPromUnconfiguredVsCircuitOpen(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	dUnconf := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	dUnconf.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(dUnconf, base)
+	chUnconf := &coreDNSForwardSaturationCheck{Deps: dUnconf, boostReplicas: 2}
+	if res := chUnconf.Run(probetest.SweepCtx(ctx, dUnconf)); !res.Pass || res.Infra != nil {
+		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
+	}
+
+	// Active saturation followed by errPromCircuitOpen -> carries gauge and sets InfraErr.
+	d := fwdSatDeps(t, 5.0, corednsDep(2))
+	ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
+	probetest.FreezeNow(d, base)
+	_ = ch.Run(probetest.SweepCtx(ctx, d))
+	probetest.FreezeNow(d, base.Add(coreDNSFwdSatMinAge+time.Second))
+	if res := ch.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		t.Fatalf("expected saturation FAIL after persistence window, got %+v", res)
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	d.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	d.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	d.HTTPClient = &http.Client{Transport: fwdSatRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, d)
+	for i := range 3 {
+		_, _ = d.PromQuery(sctx, "up{f=\""+string(rune('a'+i))+"\"}")
+	}
+	res := ch.Run(sctx)
+	if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", res)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_forward_saturation",
+		map[string]string{"namespace": "kube-system", "name": "coredns"}); !ok || v != 1 {
+		t.Fatalf("expected carried saturation gauge=1, got %v (ok=%v)", v, ok)
 	}
 }

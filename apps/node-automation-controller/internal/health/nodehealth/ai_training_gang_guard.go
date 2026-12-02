@@ -138,7 +138,7 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		{aiGangGVRRayCluster, "RayCluster"},
 	}
 	for _, sp := range specs {
-		items, err := c.safeAllUnstructured(ctx, sp.gvr)
+		items, err := c.SafeAllUnstructured(ctx, sp.gvr)
 		switch {
 		case kube.IsCRDAbsent(err):
 			absentCount++
@@ -248,21 +248,6 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	return rep.Result(&c.emitted, aiGangStallGauge.DeleteLabelValues,
 		"ai training gang deadlock: ", ", ")
-}
-
-func (c *aiGangGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
 }
 
 func aiGangIsInactive(kind string, obj *unstructured.Unstructured) bool {

@@ -66,16 +66,6 @@ var oomResizeInfraAllowlist = []string{
 	"flux-system",
 }
 
-type oomResizeHit struct {
-	at    time.Time
-	count int32
-}
-
-type oomResizeBaseline struct {
-	prevRestartCount int32
-	hits             []oomResizeHit
-}
-
 type oomResizeCandidate struct {
 	pod       *corev1.Pod
 	container string
@@ -89,7 +79,7 @@ type oomResizeGuardCheck struct {
 
 	emitted       state.GaugeLedger[string]
 	eventCooldown state.CooldownSet
-	baselines     map[string]*oomResizeBaseline
+	baselines     map[string]*probefw.ContainerTerminationBaseline
 	origLimits    map[string]resource.Quantity
 }
 
@@ -99,7 +89,7 @@ func NewOOMInplaceResizeGuardCheck(d *probefw.Deps) probefw.Check {
 	return &oomResizeGuardCheck{
 		Deps:        d,
 		healEnabled: envx.Gate("NODE_AUTOMATION_OOM_INPLACE_RESIZE_HEAL_ENABLED", false),
-		baselines:   map[string]*oomResizeBaseline{},
+		baselines:   map[string]*probefw.ContainerTerminationBaseline{},
 		origLimits:  map[string]resource.Quantity{},
 	}
 }
@@ -128,7 +118,11 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 			bKey := oomResizeBaselineKey(pod, cs.Name)
 			liveBaselines[bKey] = true
 
-			count := c.observeContainerOOM(pod, cs, bKey, now)
+			count := probefw.RecentContainerTerminations(c.baselines, pod, cs, bKey, now, probefw.TerminationWindowOpts{
+				Window:        oomResizeWindow,
+				SkewTolerance: oomResizeMaxSkewTolerance,
+				Reason:        "OOMKilled",
+			})
 			if count < oomResizeMinRestarts {
 				continue
 			}
@@ -147,11 +141,7 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	for k := range c.baselines {
-		if !liveBaselines[k] {
-			delete(c.baselines, k)
-		}
-	}
+	probefw.PruneTerminationBaselines(c.baselines, liveBaselines)
 	for k := range c.origLimits {
 		if !liveBaselines[k] {
 			delete(c.origLimits, k)
@@ -168,83 +158,6 @@ func (c *oomResizeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 func oomResizeBaselineKey(pod *corev1.Pod, container string) string {
 	return pod.Namespace + "/" + pod.Name + "/" + string(pod.UID) + "/" + container
-}
-
-func oomResizeIsRecentOOM(cs corev1.ContainerStatus, now time.Time) (time.Time, bool) {
-	term := cs.LastTerminationState.Terminated
-	if term == nil || term.Reason != "OOMKilled" {
-		return time.Time{}, false
-	}
-	finished := term.FinishedAt.Time
-	if finished.IsZero() {
-		return time.Time{}, false
-	}
-	if finished.Sub(now) > oomResizeMaxSkewTolerance {
-		return time.Time{}, false
-	}
-	if kube.AgeAtLeast(finished, now, oomResizeWindow) {
-		return time.Time{}, false
-	}
-	return finished, true
-}
-
-func (c *oomResizeGuardCheck) observeContainerOOM(
-	pod *corev1.Pod,
-	cs corev1.ContainerStatus,
-	bKey string,
-	now time.Time,
-) int32 {
-	st, exists := c.baselines[bKey]
-	finishedAt, recentOOM := oomResizeIsRecentOOM(cs, now)
-	isOOMTerm := cs.LastTerminationState.Terminated != nil &&
-		cs.LastTerminationState.Terminated.Reason == "OOMKilled"
-
-	if !exists {
-		st = &oomResizeBaseline{prevRestartCount: cs.RestartCount}
-		if recentOOM && cs.RestartCount > 0 {
-			// If pod itself is younger than 15m (non-zero CreationTimestamp),
-			// all RestartCount restarts occurred inside the 15m window.
-			if !pod.CreationTimestamp.IsZero() &&
-				!kube.AgeAtLeast(pod.CreationTimestamp.Time, now, oomResizeWindow) {
-				st.hits = append(st.hits, oomResizeHit{at: finishedAt, count: cs.RestartCount})
-			} else {
-				st.hits = append(st.hits, oomResizeHit{at: finishedAt, count: 1})
-			}
-		}
-		c.baselines[bKey] = st
-	} else {
-		delta := cs.RestartCount - st.prevRestartCount
-		if delta < 0 {
-			st.hits = nil
-			st.prevRestartCount = cs.RestartCount
-		} else if delta > 0 {
-			st.prevRestartCount = cs.RestartCount
-			if isOOMTerm {
-				term := cs.LastTerminationState.Terminated
-				if term.FinishedAt.IsZero() {
-					st.hits = append(st.hits, oomResizeHit{at: now, count: delta})
-				} else if recentOOM {
-					st.hits = append(st.hits, oomResizeHit{at: finishedAt, count: delta})
-				}
-			}
-		}
-	}
-
-	// Prune hits that aged out of the 15m sliding window.
-	kept := st.hits[:0]
-	var total int32
-	for _, h := range st.hits {
-		if kube.AgeAtLeast(h.at, now, oomResizeWindow) {
-			continue
-		}
-		kept = append(kept, h)
-		total += h.count
-	}
-	st.hits = kept
-	if !isOOMTerm {
-		return 0
-	}
-	return total
 }
 
 func (c *oomResizeGuardCheck) emitOOMWarningEvent(

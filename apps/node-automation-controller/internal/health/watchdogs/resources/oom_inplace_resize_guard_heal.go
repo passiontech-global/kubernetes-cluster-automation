@@ -47,11 +47,7 @@ func (c *oomResizeGuardCheck) applyResizeRelief(
 		log.Info("WARN: list nodes failed — oom inplace resize skipped", "error", err)
 		return
 	}
-	nodeByName := make(map[string]*corev1.Node, len(nodes))
-	for i := range nodes {
-		nodeByName[nodes[i].Name] = &nodes[i]
-	}
-	nodeUsedMem := probefw.NodeAllocatedResource(allPods, corev1.ResourceMemory)
+	nodeByName, nodeUsedMem := probefw.NewNodeResizeContext(nodes, allPods, corev1.ResourceMemory)
 
 	slices.SortFunc(eligible, func(a, b oomResizeCandidate) int {
 		if d := cmp.Compare(a.pod.Namespace, b.pod.Namespace); d != 0 {

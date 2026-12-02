@@ -30,7 +30,7 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	rolloutByKey map[string]*unstructured.Unstructured,
 	claimedCanarySvcs map[string]bool,
 ) ([]argoRollOrphanRouteCandidate, bool) {
-	routes, err := c.safeAllUnstructured(ctx, kube.GVRHTTPRoute)
+	routes, err := c.SafeAllUnstructured(ctx, kube.GVRHTTPRoute)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, false

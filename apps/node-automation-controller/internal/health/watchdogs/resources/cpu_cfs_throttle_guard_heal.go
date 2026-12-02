@@ -43,11 +43,7 @@ func (c *cpuCFSGuardCheck) applyResizeRelief(
 		log.Info("WARN: list nodes failed — cpu cfs inplace resize skipped", "error", err)
 		return
 	}
-	nodeByName := make(map[string]*corev1.Node, len(nodes))
-	for i := range nodes {
-		nodeByName[nodes[i].Name] = &nodes[i]
-	}
-	nodeUsedCPU := probefw.NodeAllocatedResource(allPods, corev1.ResourceCPU)
+	nodeByName, nodeUsedCPU := probefw.NewNodeResizeContext(nodes, allPods, corev1.ResourceCPU)
 
 	slices.SortFunc(eligible, func(a, b cpuCFSCandidate) int {
 		if d := cmp.Compare(a.pod.Namespace, b.pod.Namespace); d != 0 {

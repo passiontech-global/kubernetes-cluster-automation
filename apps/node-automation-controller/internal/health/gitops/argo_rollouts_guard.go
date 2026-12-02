@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -128,21 +127,6 @@ func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
 		"argo rollouts unhealthy: ", ", ")
 }
 
-func (c *argoRollGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
-}
-
 func (c *argoRollGuardCheck) scanRollouts(
 	ctx context.Context,
 	log logr.Logger,
@@ -150,7 +134,7 @@ func (c *argoRollGuardCheck) scanRollouts(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (map[string]*unstructured.Unstructured, map[string]bool, bool, bool) {
-	rollouts, err := c.safeAllUnstructured(ctx, kube.GVRArgoRollout)
+	rollouts, err := c.SafeAllUnstructured(ctx, kube.GVRArgoRollout)
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil, false, false

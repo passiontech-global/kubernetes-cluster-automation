@@ -8,6 +8,9 @@ package apiserver
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // stormDeps wires Deps to a fake Prometheus answering the three
@@ -451,5 +455,60 @@ func TestWriteStormReliefScanHeavyCadenceStartupStagger(t *testing.T) {
 	}
 	if listCalls == 0 || ch.reliefDue {
 		t.Fatalf("expected relief scan executed after HeavyScanInterval, listCalls=%d reliefDue=%v", listCalls, ch.reliefDue)
+	}
+}
+
+type writeRTFunc func(*http.Request) (*http.Response, error)
+
+func (f writeRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	dUnconf := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	dUnconf.Cfg.HTTPContent.URL = ""
+	probetest.FreezeNow(dUnconf, base)
+	chUnconf := stormCheck(dUnconf, false)
+	if res := chUnconf.Run(probetest.SweepCtx(ctx, dUnconf)); !res.Pass || res.Infra != nil {
+		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
+	}
+
+	// Active write storm followed by errPromCircuitOpen -> carries gauge and sets InfraErr.
+	d, _ := stormDeps(t, 50, 2.5, []probetest.PromTestSample{{
+		Labels: map[string]string{"client": "c1", "resource": "deployments"},
+		Value:  25,
+	}})
+	ch := stormCheck(d, false)
+	ch.seen.Seed("storm", base.Add(-writeStormMinAge-time.Minute))
+	probetest.FreezeNow(d, base)
+	if res := ch.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		t.Fatalf("expected write storm FAIL, got %+v", res)
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	d.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	d.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	d.HTTPClient = &http.Client{Transport: writeRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, d)
+	for i := range 3 {
+		_, _ = d.PromQuery(sctx, "up{w=\""+string(rune('a'+i))+"\"}")
+	}
+	res := ch.Run(sctx)
+	if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", res)
+	}
+	if !apiserverWriteStormGauge.DeleteLabelValues("c1", "deployments") {
+		t.Fatal("expected carried write storm gauge on circuit-open")
 	}
 }

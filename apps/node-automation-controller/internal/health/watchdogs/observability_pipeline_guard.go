@@ -24,7 +24,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -213,41 +212,42 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 	counters := obsCountersForBackend(backend)
 	headQuery, growthQuery := obsCardinalityQueries(backend)
 
-	// Phase 1 — issue all baseline queries concurrently (bounded 8):
-	// they are independent instant queries and the serial loop used to
-	// pay Prometheus round-trip latency inside one PerCheck budget.
-	// Evaluation stays serial below so metric series, log lines and
-	// Warning Events keep their declared order regardless of which
-	// query answered first.
-	type qres struct {
-		series []promq.Sample
-		err    error
+	// Phase 1 — issue all baseline queries concurrently via PromSweep
+	// (bounded 8): unconfigured Prometheus cleanly skips without InfraErr,
+	// while circuit-open carries held verdicts + signals InfraErr.
+	queries := make([]probefw.PromSweepQuery, 0, 3+len(counters))
+	queries = append(queries, probefw.PromSweepQuery{Name: "watchdog", Query: obsWatchdogQuery, Optional: true})
+	for _, q := range counters {
+		queries = append(queries, probefw.PromSweepQuery{Name: q.component, Query: q.query, Optional: true})
 	}
 	headIdx := 1 + len(counters)
 	growthIdx := 2 + len(counters)
-	results := make([]qres, 3+len(counters))
-	var g errgroup.Group
-	g.SetLimit(8)
-	fire := func(i int, query string) {
-		g.Go(func() error {
-			series, err := p.PromQuery(ctx, query)
-			results[i] = qres{series: series, err: err}
-			return nil
-		})
+	queries = append(queries,
+		probefw.PromSweepQuery{Name: "head_series", Query: headQuery, Optional: true},
+		probefw.PromSweepQuery{Name: "head_growth", Query: growthQuery, Optional: true},
+	)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: queries,
+		Report:  &rep,
+		Ledger:  &p.emitted,
+	})
+	if sw.Skipped() {
+		p.culpritEmitted.Begin()
+		for k, lv := range p.culpritEmitted.Last() {
+			p.culpritEmitted.Emit(k, lv...)
+		}
+		p.culpritEmitted.Prune(prometheusCardinalityCulpritGauge.DeleteLabelValues)
+		p.reconcileObsRings(ctx, log, &rep, p.Now())
+		return rep.Result(&p.emitted, obsPipelineDegradedGauge.DeleteLabelValues,
+			"observability pipeline degraded: ", ", ")
 	}
-	fire(0, obsWatchdogQuery)
-	for i, q := range counters {
-		fire(1+i, q.query)
-	}
-	fire(headIdx, headQuery)
-	fire(growthIdx, growthQuery)
-	_ = g.Wait()
+	results := sw.Results
 
 	// Phase 2 — evaluate in declared order.
 
 	// Dead-Man's-Switch — the always-firing Watchdog alert.
 	wd := results[0]
-	series, err := wd.series, wd.err
+	series, err := wd.Samples, wd.Err
 	switch {
 	case err != nil:
 		inconclusive = true
@@ -264,7 +264,7 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	for i, q := range counters {
-		series, err := results[1+i].series, results[1+i].err
+		series, err := results[1+i].Samples, results[1+i].Err
 		if err != nil {
 			inconclusive = true
 			log.Info("WARN: pipeline counter query failed — stage inconclusive",
@@ -287,8 +287,8 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 		p.degrade(ctx, log, &rep, backend, q.component, q.desc)
 	}
 	p.evalCardinality(ctx, log, &rep, backend, last, degraded, &inconclusive,
-		results[headIdx].series, results[headIdx].err,
-		results[growthIdx].series, results[growthIdx].err)
+		results[headIdx].Samples, results[headIdx].Err,
+		results[growthIdx].Samples, results[growthIdx].Err)
 	p.reconcileObsRings(ctx, log, &rep, p.Now())
 	if rawBackend == promq.BackendVictoriaMetrics {
 		p.reconcileVMAgentQueue(ctx, log, &rep, p.Now())

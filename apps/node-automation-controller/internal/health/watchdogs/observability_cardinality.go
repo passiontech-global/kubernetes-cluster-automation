@@ -160,8 +160,14 @@ func (p *observabilityPipelineCheck) evalCardinality(
 			p.emitCulpritSamples(scrapedSamples)
 		}
 	} else {
-		addedSamples, addedErr = p.PromQuery(ctx, obsCardinalitySeriesAddedQuery)
-		scrapedSamples, scrapedErr = p.PromQuery(ctx, obsCardinalitySamplesScrapedQuery)
+		attrSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+			Queries: []probefw.PromSweepQuery{
+				{Name: "series_added", Query: obsCardinalitySeriesAddedQuery, Optional: true},
+				{Name: "samples_scraped", Query: obsCardinalitySamplesScrapedQuery, Optional: true},
+			},
+		})
+		addedSamples, addedErr = attrSw.At(0).Samples, attrSw.At(0).Err
+		scrapedSamples, scrapedErr = attrSw.At(1).Samples, attrSw.At(1).Err
 		if addedErr != nil {
 			*inconclusive = true
 			log.Info("WARN: scrape_series_added attribution query failed", "error", addedErr)

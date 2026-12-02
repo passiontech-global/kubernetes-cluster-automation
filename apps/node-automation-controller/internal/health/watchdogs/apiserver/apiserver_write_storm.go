@@ -160,23 +160,20 @@ func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
 	p.eventHealed.PruneExpired(now, writeStormEventCooldown)
 	var rep probefw.SweepReport
 
-	rate, rerr := p.PromQuery(ctx, writeStormRateQuery)
-	p99, perr := p.PromQuery(ctx, writeStormP99Query)
-	if rerr != nil || perr != nil {
-		// Inconclusive, not clear — carry held tuples forward so a
-		// scrape flap cannot flap a live storm off.
-		for k, lv := range p.emitted.Last() {
-			rep.Carry(k, lv)
-		}
-		if rerr != nil {
-			rep.InfraErr(fmt.Errorf("write storm rate query: %w", rerr))
-		}
-		if perr != nil {
-			rep.InfraErr(fmt.Errorf("write storm p99 query: %w", perr))
-		}
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "rate", Query: writeStormRateQuery},
+			{Name: "p99", Query: writeStormP99Query},
+		},
+		Report: &rep,
+		Ledger: &p.emitted,
+	})
+	if !sw.OK() {
 		return rep.Result(&p.emitted, apiserverWriteStormGauge.DeleteLabelValues,
 			"apiserver write storm: ", ", ")
 	}
+	rate := sw.At(0).Samples
+	p99 := sw.At(1).Samples
 
 	storm := sumSamples(rate) > writeStormRate &&
 		sumSamples(p99) > writeStormP99Seconds

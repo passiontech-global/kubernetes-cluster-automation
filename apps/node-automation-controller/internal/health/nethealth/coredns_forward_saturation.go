@@ -119,8 +119,23 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 	p.ndotsEventCooldown.PruneExpired(now, coreDNSNdotsEventCooldown)
 	var rep probefw.SweepReport
 
-	p.evalForwardSaturation(ctx, log, now, &rep)
-	p.auditNdotsAmplification(ctx, log, now, &rep)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "rejects", Query: coreDNSFwdSatRejectsQuery, Optional: true},
+			{Name: "nxdomain_ratio", Query: coreDNSNXDOMAINRatioQuery, Optional: true},
+			{Name: "qps", Query: coreDNSQPSQuery, Optional: true},
+		},
+		Report: &rep,
+		Ledger: &p.emitted,
+	})
+	if sw.Skipped() {
+		return rep.Result(&p.emitted,
+			coreDNSForwardSaturationGauge.DeleteLabelValues,
+			"coredns forward saturation: ", ", ")
+	}
+
+	p.evalForwardSaturation(ctx, log, now, &rep, sw.At(0))
+	p.auditNdotsAmplification(ctx, log, now, &rep, sw.At(1), sw.At(2))
 
 	return rep.Result(&p.emitted,
 		coreDNSForwardSaturationGauge.DeleteLabelValues,
@@ -128,19 +143,18 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 }
 
 func (p *coreDNSForwardSaturationCheck) evalForwardSaturation(ctx context.Context,
-	log logr.Logger, now time.Time, rep *probefw.SweepReport) {
+	log logr.Logger, now time.Time, rep *probefw.SweepReport, q probefw.PromQueryResult) {
 
-	rejects, rerr := p.PromQuery(ctx, coreDNSFwdSatRejectsQuery)
-	if rerr != nil {
+	if q.Err != nil {
 		// Inconclusive, not clear — carry held tuples forward so a
 		// scrape flap cannot flap a live saturation off.
 		for k, lv := range p.emitted.Last() {
 			rep.Carry(k, lv)
 		}
-		rep.InfraErr(fmt.Errorf("coredns forward saturation query: %w", rerr))
+		rep.InfraErr(fmt.Errorf("coredns forward saturation query: %w", q.Err))
 		return
 	}
-	saturated := sumSamples(rejects) > 0
+	saturated := sumSamples(q.Samples) > 0
 	if !saturated {
 		p.seen.Forget("coredns")
 		return

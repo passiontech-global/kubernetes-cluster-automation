@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -16,7 +15,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -99,21 +97,6 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 	}
 }
 
-func (c *multiClusterMeshTrustGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
-}
-
 func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	ctx context.Context,
 	log logr.Logger,
@@ -126,7 +109,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	if c.Dyn == nil {
 		return false
 	}
-	bundles, err := c.safeAllUnstructured(ctx, mcTrustGVRTrustBundle)
+	bundles, err := c.SafeAllUnstructured(ctx, mcTrustGVRTrustBundle)
 	switch {
 	case kube.IsCRDAbsent(err):
 		return false
@@ -200,7 +183,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 	if c.Dyn == nil {
 		return false, false
 	}
-	ids, err := c.safeAllUnstructured(ctx, mcTrustGVRClusterSPIFFEID)
+	ids, err := c.SafeAllUnstructured(ctx, mcTrustGVRClusterSPIFFEID)
 	switch {
 	case kube.IsCRDAbsent(err):
 		return false, false

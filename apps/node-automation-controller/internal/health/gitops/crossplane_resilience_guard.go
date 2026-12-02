@@ -162,7 +162,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
 	var massRep, provRep, summaryRep probefw.SweepReport
-	providers, err := c.safeAllUnstructured(ctx, crossplaneGVRProvider)
+	providers, err := c.SafeAllUnstructured(ctx, crossplaneGVRProvider)
 	switch {
 	case kube.IsCRDAbsent(err):
 		c.firstSeen.Prune(func(string) bool { return false })
@@ -223,7 +223,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	// Scan ProviderRevisions for active unhealthy revisions.
 	revToProvider := map[string]string{}
-	revs, revErr := c.safeAllUnstructured(ctx, crossplaneGVRProviderRevision)
+	revs, revErr := c.SafeAllUnstructured(ctx, crossplaneGVRProviderRevision)
 	revScanFailed := revErr != nil && !kube.IsCRDAbsent(revErr)
 	if revScanFailed && !apierrors.IsForbidden(revErr) {
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providerrevisions: %w", revErr))
@@ -295,21 +295,6 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 	provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)
 	return summaryRep.Verdict("crossplane resilience degraded: ", ", ")
-}
-
-func (c *crossplaneResilienceGuardCheck) safeAllUnstructured(ctx context.Context, gvr schema.GroupVersionResource) (items []unstructured.Unstructured, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			msg := fmt.Sprint(r)
-			if strings.Contains(msg, "register") || strings.Contains(msg, "not found") {
-				items = nil
-				err = apierrors.NewNotFound(schema.GroupResource{Group: gvr.Group, Resource: gvr.Resource}, "")
-				return
-			}
-			panic(r)
-		}
-	}()
-	return c.AllUnstructured(ctx, gvr)
 }
 
 func (c *crossplaneResilienceGuardCheck) safeListEach(

@@ -711,3 +711,62 @@ func TestObservabilityPipelineAllDownNoProbeStorm(t *testing.T) {
 		}
 	})
 }
+
+type obsRTFunc func(*http.Request) (*http.Response, error)
+
+func (f obsRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestObservabilityPipelinePromUnconfiguredVsCircuitOpen(t *testing.T) {
+	// Unconfigured Prometheus -> clean skip without InfraErr.
+	cs := fake.NewSimpleClientset()
+	pUnconf := testProber(cs)
+	pUnconf.Cfg.HTTPContent.URL = ""
+	chkUnconf := probetest.MustCheck[*observabilityPipelineCheck](t, pUnconf)
+	if res := chkUnconf.Run(probetest.SweepCtx(ctx, chkUnconf.Deps)); !res.Pass || res.Infra != nil {
+		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
+	}
+
+	// Active degraded gauge followed by errPromCircuitOpen -> carries gauge + sets InfraErr.
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "Watchdog") {
+			return nil
+		}
+		if strings.Contains(query, "head_series") {
+			return []probetest.PromTestSample{{Value: 100}}
+		}
+		return nil
+	})
+	p := testProber(fake.NewSimpleClientset())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+		t.Fatalf("expected degraded FAIL when Watchdog missing, got %+v", res)
+	}
+
+	promq.InvalidateAutoDetectCache()
+	t.Cleanup(promq.InvalidateAutoDetectCache)
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
+	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
+	p.HTTPClient = &http.Client{Transport: obsRTFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/api/v1/query") {
+			return nil, errors.New("dial tcp: connection refused")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("OK")),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	for i := range 3 {
+		_, _ = p.PromQuery(sctx, "up{o=\""+string(rune('a'+i))+"\"}")
+	}
+	res := chk.Run(sctx)
+	if res.Pass || res.Infra == nil || !strings.Contains(res.Infra.Error(), "prometheus circuit open") {
+		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", res)
+	}
+	if !obsPipelineDegradedGauge.DeleteLabelValues("watchdog_heartbeat") {
+		t.Fatal("expected carried watchdog_heartbeat degraded gauge on circuit-open")
+	}
+}

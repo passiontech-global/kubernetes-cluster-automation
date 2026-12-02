@@ -37,7 +37,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -207,36 +206,26 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	// Query DCGM PromQL signals concurrently when Prometheus is configured.
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "throttle", Query: gpuDCGMClockThrottleQuery, Optional: true},
+			{Name: "remap", Query: gpuDCGMRowRemapQuery, Optional: true},
+			{Name: "util", Query: gpuDCGMGPUUtilQuery, Optional: true},
+			{Name: "fb", Query: gpuDCGMFBUsedQuery, Optional: true},
+		},
+	})
+	promConfigured := !sw.Unconfigured
 	var (
 		throttleSamples, remapSamples, utilSamples, fbSamples []promq.Sample
 		throttleErr, remapErr, utilErr, fbErr                 error
 	)
-	promConfigured := true
-	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
-		if !strings.Contains(epErr.Error(), "prometheus circuit open") {
-			promConfigured = false
-		}
-		throttleErr, remapErr, utilErr, fbErr = epErr, epErr, epErr, epErr
+	if sw.Skipped() {
+		throttleErr, remapErr, utilErr, fbErr = sw.Err, sw.Err, sw.Err, sw.Err
 	} else {
-		var eg errgroup.Group
-		eg.SetLimit(4)
-		eg.Go(func() error {
-			throttleSamples, throttleErr = c.PromQuery(ctx, gpuDCGMClockThrottleQuery)
-			return nil
-		})
-		eg.Go(func() error {
-			remapSamples, remapErr = c.PromQuery(ctx, gpuDCGMRowRemapQuery)
-			return nil
-		})
-		eg.Go(func() error {
-			utilSamples, utilErr = c.PromQuery(ctx, gpuDCGMGPUUtilQuery)
-			return nil
-		})
-		eg.Go(func() error {
-			fbSamples, fbErr = c.PromQuery(ctx, gpuDCGMFBUsedQuery)
-			return nil
-		})
-		_ = eg.Wait()
+		throttleSamples, throttleErr = sw.At(0).Samples, sw.At(0).Err
+		remapSamples, remapErr = sw.At(1).Samples, sw.At(1).Err
+		utilSamples, utilErr = sw.At(2).Samples, sw.At(2).Err
+		fbSamples, fbErr = sw.At(3).Samples, sw.At(3).Err
 	}
 
 	eventsEmitted := 0

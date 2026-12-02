@@ -18,7 +18,6 @@ package apiserver
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -26,7 +25,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -159,39 +157,20 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, apfQuarantineEventCooldown)
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		log.V(1).Info("apf-quarantine-breaker skipped: prometheus endpoint unavailable", "error", err)
-		if isPromCircuitOpen(err) {
-			return c.carryForwardResult(err)
-		}
-		return c.carryForwardResult(nil)
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "list_watch", Query: apfQuarantineListWatchQuery},
+			{Name: "resp_bytes", Query: apfQuarantineRespBytesQuery},
+			{Name: "rejected", Query: apfQuarantineRejectedQuery},
+		},
+	})
+	if !sw.OK() {
+		log.V(1).Info("apf-quarantine-breaker skipped: prometheus unavailable", "error", sw.Err)
+		return c.carryForwardResult(sw.Err)
 	}
-
-	var (
-		lwSamples, respSamples, rejSamples []promq.Sample
-		lwErr, respErr, rejErr             error
-	)
-	var eg errgroup.Group
-	eg.SetLimit(3)
-	eg.Go(func() error {
-		lwSamples, lwErr = c.PromQuery(ctx, apfQuarantineListWatchQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		respSamples, respErr = c.PromQuery(ctx, apfQuarantineRespBytesQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		rejSamples, rejErr = c.PromQuery(ctx, apfQuarantineRejectedQuery)
-		return nil
-	})
-	_ = eg.Wait()
-
-	if lwErr != nil || respErr != nil || rejErr != nil {
-		log.V(1).Info("apf-quarantine-breaker skipped: prometheus query unavailable",
-			"lwErr", lwErr, "respErr", respErr, "rejErr", rejErr)
-		return c.carryForwardResult(fmt.Errorf("prometheus query: %w", errors.Join(lwErr, respErr, rejErr)))
-	}
+	lwSamples := sw.At(0).Samples
+	respSamples := sw.At(1).Samples
+	rejSamples := sw.At(2).Samples
 
 	stats := c.aggregateStats(lwSamples, respSamples, rejSamples)
 
