@@ -1,0 +1,295 @@
+// scheduler_preemption_storm_guard_test.go — coverage for
+// scheduler-preemption-storm-guard (13A.3): no-events pass,
+// preemption_ping_pong detection, failed_preemption_loop detection,
+// opt-in Job suspend + TTL auto-resume, Deployment/system-ns never paused,
+// and dry-run suppression.
+package resources
+
+import (
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func schedPreemptOwnedPod(ns, name, kind, ownerName string, ownerUID types.UID, phase corev1.PodPhase, schedFalseSince *time.Time) *corev1.Pod {
+	var owners []metav1.OwnerReference
+	if kind != "" {
+		owners = []metav1.OwnerReference{{
+			Kind:       kind,
+			Name:       ownerName,
+			UID:        ownerUID,
+			Controller: ptr.To(true),
+		}}
+	}
+	var conds []corev1.PodCondition
+	if schedFalseSince != nil {
+		conds = append(conds, corev1.PodCondition{
+			Type:               corev1.PodScheduled,
+			Status:             corev1.ConditionFalse,
+			LastTransitionTime: metav1.NewTime(*schedFalseSince),
+		})
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       ns,
+			Name:            name,
+			UID:             types.UID("uid-" + name),
+			OwnerReferences: owners,
+		},
+		Status: corev1.PodStatus{
+			Phase:      phase,
+			Conditions: conds,
+		},
+	}
+}
+
+func schedPreemptEvent(ns, evName, victimName, preemptorRef string, ts time.Time, count int32) *corev1.Event {
+	return &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      evName,
+		},
+		Reason:        "Preempted",
+		Message:       "Preempted by pod " + preemptorRef + " on node worker-1",
+		LastTimestamp: metav1.NewTime(ts),
+		Count:         count,
+		InvolvedObject: corev1.ObjectReference{
+			Kind:      "Pod",
+			Namespace: ns,
+			Name:      victimName,
+		},
+	}
+}
+
+func schedPreemptGaugeVal(t *testing.T, ns, workload, reason string) (float64, bool) {
+	t.Helper()
+	return testutil.GaugeSeriesValue(t, "node_automation_scheduler_preemption_storm",
+		map[string]string{"namespace": ns, "workload": workload, "reason": reason})
+}
+
+func TestSchedulerPreemptionStormGuardNoEventsPass(t *testing.T) {
+	t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+	cs := fake.NewSimpleClientset(
+		schedPreemptOwnedPod("apps", "web-1", "ReplicaSet", "web-rs", "rs-1", corev1.PodRunning, nil),
+	)
+	p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+	chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected Pass=true with no Preempted events, got %+v", res)
+	}
+	for _, a := range cs.Actions() {
+		resName := a.GetResource().Resource
+		if resName != "events" && resName != "pods" {
+			t.Fatalf("expected only events+pods lists in default mode, got %v", a)
+		}
+	}
+}
+
+func TestSchedulerPreemptionStormGuardDetection(t *testing.T) {
+	base := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
+
+	t.Run("preemption_ping_pong detects >=3 preemptions in 15m window", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		vPod := schedPreemptOwnedPod("apps", "victim-0", "StatefulSet", "victim-sts", "sts-1", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("apps", "preemptor-pod-1", "Job", "burst-job", "job-1", corev1.PodPending, nil)
+
+		ev1 := schedPreemptEvent("apps", "ev-1", "victim-0", "apps/preemptor-pod-1", base.Add(-12*time.Minute), 1)
+		ev2 := schedPreemptEvent("apps", "ev-2", "victim-0", "apps/preemptor-pod-1", base.Add(-8*time.Minute), 1)
+		ev3 := schedPreemptEvent("apps", "ev-3", "victim-0", "apps/preemptor-pod-1", base.Add(-2*time.Minute), 1)
+		// Stale event outside 15m window for another pair should be ignored.
+		evOld := schedPreemptEvent("apps", "ev-old", "victim-0", "apps/other-pod", base.Add(-20*time.Minute), 5)
+
+		cs := fake.NewSimpleClientset(vPod, pPod, ev1, ev2, ev3, evOld)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected Fail on preemption_ping_pong")
+		}
+		if v, ok := schedPreemptGaugeVal(t, "apps", "burst-job", schedPreemptReasonPingPong); !ok || v != 1 {
+			t.Fatalf("expected preemption_ping_pong gauge=1, got (%v, %v)", v, ok)
+		}
+		evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		if len(evs.Items) != 1 || evs.Items[0].Reason != schedPreemptEventReason {
+			t.Fatalf("expected 1 %s Warning event, got %+v", schedPreemptEventReason, evs.Items)
+		}
+	})
+
+	t.Run("failed_preemption_loop detects Pending >=10m after >=2 preemptions", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		unschedSince := base.Add(-12 * time.Minute)
+		vPod := schedPreemptOwnedPod("apps", "victim-0", "ReplicaSet", "victim-rs", "rs-v", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("apps", "stuck-preemptor-0", "Job", "stuck-job", "job-s", corev1.PodPending, &unschedSince)
+
+		ev1 := schedPreemptEvent("apps", "ev-1", "victim-0", "apps/stuck-preemptor-0", base.Add(-11*time.Minute), 2)
+
+		cs := fake.NewSimpleClientset(vPod, pPod, ev1)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected Fail on failed_preemption_loop")
+		}
+		if v, ok := schedPreemptGaugeVal(t, "apps", "stuck-job", schedPreemptReasonFailedLoop); !ok || v != 1 {
+			t.Fatalf("expected failed_preemption_loop gauge=1, got (%v, %v)", v, ok)
+		}
+		if _, ok := schedPreemptGaugeVal(t, "apps", "stuck-job", schedPreemptReasonPingPong); ok {
+			t.Fatal("2 preemptions must not trigger preemption_ping_pong (requires >=3)")
+		}
+	})
+}
+
+func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
+	base := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+
+	t.Run("opt-in suspends Job with TTL annotation and auto-resumes on expiry", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+		t.Setenv("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", "true")
+
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "batch",
+				Name:      "hungry-job",
+				UID:       "job-uid-1",
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{},
+			},
+		}
+		vPod := schedPreemptOwnedPod("batch", "v-0", "ReplicaSet", "v-rs", "rs-1", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("batch", "hungry-job-abc", "Job", "hungry-job", "job-uid-1", corev1.PodPending, nil)
+		ev := schedPreemptEvent("batch", "ev-burst", "v-0", "batch/hungry-job-abc", base.Add(-2*time.Minute), 3)
+
+		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+
+		// Dry-run must NOT suspend Job.
+		_ = probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)
+		gotJob, _ := cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		if gotJob.Spec.Suspend != nil && *gotJob.Spec.Suspend {
+			t.Fatal("dry-run must NOT suspend Job")
+		}
+
+		// Live run suspends Job + stamps pause-until TTL.
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		gotJob, _ = cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		if gotJob.Spec.Suspend == nil || !*gotJob.Spec.Suspend {
+			t.Fatal("expected opt-in heal to set Job spec.suspend=true")
+		}
+		wantUntil := base.Add(schedPreemptPauseTTL).UTC().Format(time.RFC3339)
+		if gotJob.Annotations[schedPreemptAnnoPauseUntil] != wantUntil {
+			t.Fatalf("pause-until anno = %q, want %q", gotJob.Annotations[schedPreemptAnnoPauseUntil], wantUntil)
+		}
+
+		// Advance past TTL (+16m, events also expired) -> auto-resumes Job and clears TTL annotation.
+		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected Pass after storm events aged out, got %+v", res)
+		}
+		gotJob, _ = cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		if gotJob.Spec.Suspend == nil || *gotJob.Spec.Suspend {
+			t.Fatal("expected Job spec.suspend=false after TTL auto-resume")
+		}
+		if _, ok := gotJob.Annotations[schedPreemptAnnoPauseUntil]; ok {
+			t.Fatalf("expected %s annotation cleared on auto-resume", schedPreemptAnnoPauseUntil)
+		}
+	})
+
+	t.Run("Deployment, StatefulSet, and system namespaces are NEVER paused", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+		t.Setenv("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", "true")
+
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web-dep", UID: "dep-1"},
+		}
+		sysJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "sys-job", UID: "sys-job-1"},
+		}
+		vPod := schedPreemptOwnedPod("apps", "v-0", "ReplicaSet", "v-rs", "rs-v", corev1.PodRunning, nil)
+		depPod := schedPreemptOwnedPod("apps", "web-dep-rs-1", "ReplicaSet", "web-dep-rs", "rs-dep", corev1.PodPending, nil)
+		sysPod := schedPreemptOwnedPod("kube-system", "sys-job-0", "Job", "sys-job", "sys-job-1", corev1.PodPending, nil)
+
+		evDep := schedPreemptEvent("apps", "ev-dep", "v-0", "apps/web-dep-rs-1", base.Add(-2*time.Minute), 4)
+		evSys := schedPreemptEvent("kube-system", "ev-sys", "v-0", "kube-system/sys-job-0", base.Add(-2*time.Minute), 4)
+
+		cs := fake.NewSimpleClientset(dep, sysJob, vPod, depPod, sysPod, evDep, evSys)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+
+		_ = probetest.RunCheck(ctx, p.Deps, chk)
+
+		gotSysJob, _ := cs.BatchV1().Jobs("kube-system").Get(ctx, "sys-job", metav1.GetOptions{})
+		if gotSysJob.Spec.Suspend != nil && *gotSysJob.Spec.Suspend {
+			t.Fatal("system namespace Job must NEVER be paused")
+		}
+		for _, a := range cs.Actions() {
+			if a.GetVerb() == "patch" && a.GetResource().Resource == "deployments" {
+				t.Fatalf("Deployment must NEVER be patched/paused, got %v", a)
+			}
+			if a.GetVerb() == "patch" && a.GetResource().Resource == "statefulsets" {
+				t.Fatalf("StatefulSet must NEVER be patched/paused, got %v", a)
+			}
+		}
+	})
+
+	t.Run("detect-only by default and self-heal disabled annotation suppress Job pause", func(t *testing.T) {
+		t.Cleanup(func() { schedPreemptStormGauge.Reset() })
+
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "batch",
+				Name:        "optout-job",
+				UID:         "job-optout",
+				Annotations: map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled},
+			},
+		}
+		vPod := schedPreemptOwnedPod("batch", "v-0", "ReplicaSet", "v-rs", "rs-1", corev1.PodRunning, nil)
+		pPod := schedPreemptOwnedPod("batch", "optout-job-0", "Job", "optout-job", "job-optout", corev1.PodPending, nil)
+		ev := schedPreemptEvent("batch", "ev-1", "v-0", "batch/optout-job-0", base.Add(-2*time.Minute), 3)
+
+		// Default env (false) -> no patch.
+		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
+		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p.Deps, base)
+		_ = probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		got, _ := cs.BatchV1().Jobs("batch").Get(ctx, "optout-job", metav1.GetOptions{})
+		if got.Spec.Suspend != nil && *got.Spec.Suspend {
+			t.Fatal("default detect-only mode must NOT pause Job")
+		}
+
+		// Opt-in true but self-heal=disabled -> no patch.
+		t.Setenv("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", "true")
+		p2 := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
+		probetest.FreezeNow(p2.Deps, base)
+		_ = probetest.RunCheck(ctx, p2.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p2))
+		got, _ = cs.BatchV1().Jobs("batch").Get(ctx, "optout-job", metav1.GetOptions{})
+		if got.Spec.Suspend != nil && *got.Spec.Suspend {
+			t.Fatal("self-heal=disabled annotation must suppress Job pause")
+		}
+	})
+}

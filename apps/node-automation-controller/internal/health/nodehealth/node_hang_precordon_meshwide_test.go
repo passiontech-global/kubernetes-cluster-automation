@@ -191,3 +191,43 @@ func TestNodeHangSmallFleetRealLatchStillCordons(t *testing.T) {
 		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy was not cordoned")
 	}
 }
+
+// Fleet-wide StorageFabricDegraded (>=2 workers and >=50% of workers) skips
+// cordoning and auto-uncordons a worker previously precordoned solely for
+// StorageFabricDegraded so a shared SAN outage cannot cordon the whole cluster.
+func TestNodeHangFleetWideStorageFabricGuard(t *testing.T) {
+	condSF := corev1.NodeConditionType(nodecond.StorageFabricDegraded)
+	w1 := probetest.ReadyWorkerNode("w1", condSF, 10*time.Minute, true)
+	w1.Annotations = map[string]string{nodeHangPreCordonAnno: nodeHangPreCordonValue}
+	w2 := probetest.ReadyWorkerNode("w2", condSF, 10*time.Minute, false)
+	w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
+
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("fleet-wide StorageFabricDegraded with no other hang latch must pass: %+v", res)
+	}
+	for _, name := range []string{"w1", "w2"} {
+		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		if n.Spec.Unschedulable {
+			t.Fatalf("worker %s stayed unschedulable under fleet-wide SAN outage", name)
+		}
+	}
+}
+
+// Single-worker cluster (workers <= 1) skips StorageFabricDegraded precordoning.
+func TestNodeHangSingleWorkerStorageFabricGuard(t *testing.T) {
+	condSF := corev1.NodeConditionType(nodecond.StorageFabricDegraded)
+	w1 := probetest.ReadyWorkerNode("w1", condSF, 10*time.Minute, false)
+	cs := fake.NewSimpleClientset(w1)
+	p := testProberDyn(cs, probetest.OpDyn())
+	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	if !res.Pass {
+		t.Fatalf("single-worker StorageFabricDegraded must pass without cordoning: %+v", res)
+	}
+	got, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	if got.Spec.Unschedulable {
+		t.Fatal("single-worker fleet must not cordon on StorageFabricDegraded")
+	}
+}

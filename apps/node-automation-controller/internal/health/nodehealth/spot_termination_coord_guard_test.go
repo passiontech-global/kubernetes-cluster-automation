@@ -1,13 +1,18 @@
 package nodehealth
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -97,7 +102,11 @@ func TestSpotTerminationCoordGuardStampsMaintenanceAndRecovers(t *testing.T) {
 		},
 		Spec: corev1.NodeSpec{ProviderID: "azure:///subscriptions/s/vm-1"},
 		Status: corev1.NodeStatus{
-			Conditions: []corev1.NodeCondition{{Type: "SpotTerminationPending", Status: corev1.ConditionTrue}},
+			Conditions: []corev1.NodeCondition{{
+				Type:              nodecond.SpotTerminationPending,
+				Status:            corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.NewTime(base),
+			}},
 		},
 	}
 	// 3. Node with label node.kubernetes.io/spot-termination=true.
@@ -204,7 +213,11 @@ func TestSpotTerminationCoordGuardDryRun(t *testing.T) {
 			ProviderID: "aws:///us-east-1a/i-dry2",
 		},
 		Status: corev1.NodeStatus{
-			Conditions: []corev1.NodeCondition{{Type: "NodeTerminationPending", Status: corev1.ConditionTrue}},
+			Conditions: []corev1.NodeCondition{{
+				Type:              "NodeTerminationPending",
+				Status:            corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.NewTime(base),
+			}},
 		},
 	}
 
@@ -222,5 +235,142 @@ func TestSpotTerminationCoordGuardDryRun(t *testing.T) {
 		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != "" {
 			t.Fatalf("dry-run must NOT stamp %s on %s", nodecond.AnnoClusterMaintenanceUntil, name)
 		}
+	}
+}
+
+func TestSpotTerminationCoordGuardConditionFreshness(t *testing.T) {
+	base := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { spotTermActiveGauge.Reset() })
+
+	// Stale LastHeartbeatTime (>10m ago) must be ignored even if LastTransitionTime is recent.
+	nStaleHB := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-stale-hb", UID: types.UID("n-shb")},
+		Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-shb"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:               nodecond.SpotTerminationPending,
+				Status:             corev1.ConditionTrue,
+				LastHeartbeatTime:  metav1.NewTime(base.Add(-11 * time.Minute)),
+				LastTransitionTime: metav1.NewTime(base.Add(-1 * time.Minute)),
+			}},
+		},
+	}
+	// Zero timestamps must be treated as stale.
+	nZero := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-zero-ts", UID: types.UID("n-zts")},
+		Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-zts"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:   "NodeTerminationPending",
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	// Zero LastHeartbeatTime falls back to LastTransitionTime: stale (>10m) ignored.
+	nStaleTransition := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-stale-trans", UID: types.UID("n-str")},
+		Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-str"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:               "NodeTerminationPending",
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(base.Add(-12 * time.Minute)),
+			}},
+		},
+	}
+	// Fresh LastHeartbeatTime (<=10m) stamps maintenance annotation.
+	nFreshHB := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-fresh-hb", UID: types.UID("n-fhb")},
+		Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-fhb"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:              nodecond.SpotTerminationPending,
+				Status:            corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.NewTime(base.Add(-10 * time.Minute)),
+			}},
+		},
+	}
+	// Zero LastHeartbeatTime + fresh LastTransitionTime fallback (<=10m) stamps maintenance annotation.
+	nFreshTransition := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "aws-fresh-trans", UID: types.UID("n-ftr")},
+		Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-ftr"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{
+				Type:               "NodeTerminationPending",
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(base.Add(-4 * time.Minute)),
+			}},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(nStaleHB, nZero, nStaleTransition, nFreshHB, nFreshTransition)
+	p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
+	probetest.FreezeNow(p.Deps, base)
+	chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected Fail with nil Infra for fresh nodes, got %+v", res)
+	}
+	for _, staleName := range []string{"aws-stale-hb", "aws-zero-ts", "aws-stale-trans"} {
+		got, _ := cs.CoreV1().Nodes().Get(ctx, staleName, metav1.GetOptions{})
+		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != "" {
+			t.Fatalf("stale condition on %s must NOT stamp maintenance annotation", staleName)
+		}
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_spot_termination_active", map[string]string{"node": staleName}); ok {
+			t.Fatalf("stale condition on %s must NOT emit spot termination gauge", staleName)
+		}
+	}
+	wantStamp := base.Add(5 * time.Minute).UTC().Format(time.RFC3339)
+	for _, freshName := range []string{"aws-fresh-hb", "aws-fresh-trans"} {
+		got, _ := cs.CoreV1().Nodes().Get(ctx, freshName, metav1.GetOptions{})
+		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != wantStamp {
+			t.Fatalf("fresh condition on %s annotation = %q, want %q", freshName, got.Annotations[nodecond.AnnoClusterMaintenanceUntil], wantStamp)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_spot_termination_active", map[string]string{"node": freshName}); !ok || v != 1 {
+			t.Fatalf("fresh condition on %s gauge = (%v, %v), want (1, true)", freshName, v, ok)
+		}
+	}
+}
+
+func TestSpotTerminationCoordGuardAbsorbs403_404_409(t *testing.T) {
+	base := time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"403_forbidden", apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "aws-err", http.ErrNotSupported)},
+		{"404_not_found", apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, "aws-err")},
+		{"409_conflict", apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, "aws-err", http.ErrAbortHandler)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { spotTermActiveGauge.Reset() })
+			n := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "aws-err", UID: types.UID("n-err")},
+				Spec:       corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-err"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{
+						Type:              nodecond.SpotTerminationPending,
+						Status:            corev1.ConditionTrue,
+						LastHeartbeatTime: metav1.NewTime(base),
+					}},
+				},
+			}
+			cs := fake.NewSimpleClientset(n)
+			cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
+			probetest.FreezeNow(p.Deps, base)
+			chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+
+			res := probetest.RunCheck(ctx, p.Deps, chk)
+			if res.Infra != nil {
+				t.Fatalf("expected %s to be absorbed cleanly without InfraErr, got %v", tc.name, res.Infra)
+			}
+			if res.Pass {
+				t.Fatal("expected Fail reporting active spot termination even when patch absorbed")
+			}
+		})
 	}
 }

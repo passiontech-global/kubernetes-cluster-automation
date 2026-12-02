@@ -142,6 +142,13 @@ const (
 	// sustained pressure before workloads wedge on ENOSPC.
 	nodeThinPoolCordonAge = 5 * time.Minute
 
+	// storage-fabric-precordon — StorageFabricDegraded gets a 5-minute
+	// fuse: transient iSCSI/NVMe-oF reconnects clear within a couple of
+	// agent cycles, whereas a sustained fabric outage stalls block volume
+	// I/O on the affected worker, so the node is pre-cordoned after 5m
+	// (guarded fleet-wide against shared SAN outages).
+	nodeStorageFabricCordonAge = 5 * time.Minute
+
 	// node-overloaded-precordon — sustained NodeOverloaded gets a 15-minute
 	// fuse: transient CPU/IO/memory spikes clear on their own, whereas a
 	// worker overloaded for >=15m needs pre-cordon (and guarded stateless
@@ -209,6 +216,10 @@ var nodeNetworkMountHungConds = kube.CondTypes(nodecond.NetworkMountHungPreCordo
 // latch on its own 5-minute fuse (nodecond.ThinPoolPreCordonNames).
 var nodeThinPoolConds = kube.CondTypes(nodecond.ThinPoolPreCordonNames)
 
+// nodeStorageFabricConds is the storage-fabric degradation latch on
+// its own 5-minute fuse (nodecond.StorageFabricPreCordonNames).
+var nodeStorageFabricConds = kube.CondTypes(nodecond.StorageFabricPreCordonNames)
+
 // nodeOverloadedConds is the sustained PSI load latch on its own
 // 15-minute fuse (nodecond.NodeOverloadedPreCordonNames).
 var nodeOverloadedConds = kube.CondTypes(nodecond.NodeOverloadedPreCordonNames)
@@ -264,7 +275,11 @@ func init() {
 // >=50% of cluster capacity (exceeding nodeHangMaxCordonedRatio=0.35),
 // cause 2-node cordon/uncordon ping-pong, or strand local-PV StatefulSets
 // on restart. Real pre-reboot hang latches still cordon normally.
-func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded bool) (latch, stale string) {
+// When ignoreStorageFabric is true (single-worker fleet <=1 worker or
+// fleet-wide SAN outage with >=2 workers and >=50% of workers affected),
+// StorageFabricDegraded is skipped so a shared SAN outage cannot cordon
+// the whole cluster.
+func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) (latch, stale string) {
 	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
 		c := kube.NodeCondition(n, t)
 		if c == nil || c.Status != corev1.ConditionTrue ||
@@ -274,69 +289,42 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 		}
 		return c
 	}
-	for _, t := range nodeHangConds {
-		if ignoreNebulaIsolated && string(t) == nodecond.NebulaIsolated {
-			continue
-		}
-		if c := fused(t, nodeHangCondMinAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
+	checkBand := func(conds []corev1.NodeConditionType, fuse time.Duration, skipNebula bool) string {
+		for _, t := range conds {
+			if skipNebula && string(t) == nodecond.NebulaIsolated {
+				continue
 			}
-			if stale == "" {
-				stale = string(t)
-			}
-		}
-	}
-	for _, t := range nodeClockSkewConds {
-		if c := fused(t, nodeClockSkewCordonAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
-			}
-			if stale == "" {
-				stale = string(t)
-			}
-		}
-	}
-	for _, t := range nodeDiskPreFailConds {
-		if c := fused(t, nodeDiskPreFailCordonAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
-			}
-			if stale == "" {
-				stale = string(t)
-			}
-		}
-	}
-	for _, t := range nodeNetworkMountHungConds {
-		if c := fused(t, nodeNetworkMountHungCordonAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
-			}
-			if stale == "" {
-				stale = string(t)
-			}
-		}
-	}
-	for _, t := range nodeThinPoolConds {
-		if c := fused(t, nodeThinPoolCordonAge); c != nil {
-			if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-				return string(t), stale
-			}
-			if stale == "" {
-				stale = string(t)
-			}
-		}
-	}
-	if !ignoreNodeOverloaded {
-		for _, t := range nodeOverloadedConds {
-			if c := fused(t, nodeOverloadedCordonAge); c != nil {
+			if c := fused(t, fuse); c != nil {
 				if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
-					return string(t), stale
+					return string(t)
 				}
 				if stale == "" {
 					stale = string(t)
 				}
 			}
+		}
+		return ""
+	}
+	bands := []struct {
+		conds      []corev1.NodeConditionType
+		fuse       time.Duration
+		skip       bool
+		skipNebula bool
+	}{
+		{nodeHangConds, nodeHangCondMinAge, false, ignoreNebulaIsolated},
+		{nodeClockSkewConds, nodeClockSkewCordonAge, false, false},
+		{nodeDiskPreFailConds, nodeDiskPreFailCordonAge, false, false},
+		{nodeNetworkMountHungConds, nodeNetworkMountHungCordonAge, false, false},
+		{nodeThinPoolConds, nodeThinPoolCordonAge, false, false},
+		{nodeStorageFabricConds, nodeStorageFabricCordonAge, ignoreStorageFabric, false},
+		{nodeOverloadedConds, nodeOverloadedCordonAge, ignoreNodeOverloaded, false},
+	}
+	for _, b := range bands {
+		if b.skip {
+			continue
+		}
+		if match := checkBand(b.conds, b.fuse, b.skipNebula); match != "" {
+			return match, stale
 		}
 	}
 	return "", stale
@@ -350,42 +338,28 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 // conservative (a dead reporter can't prove the node recovered;
 // lifting the cordon on stale data would reschedule onto a node
 // that may still be hung).
-func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloaded bool) bool {
-	for _, t := range nodeHangConds {
-		if ignoreNebulaIsolated && string(t) == nodecond.NebulaIsolated {
+func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) bool {
+	bands := []struct {
+		conds      []corev1.NodeConditionType
+		skip       bool
+		skipNebula bool
+	}{
+		{nodeHangConds, false, ignoreNebulaIsolated},
+		{nodeClockSkewConds, false, false},
+		{nodeDiskPreFailConds, false, false},
+		{nodeNetworkMountHungConds, false, false},
+		{nodeThinPoolConds, false, false},
+		{nodeStorageFabricConds, ignoreStorageFabric, false},
+		{nodeOverloadedConds, ignoreNodeOverloaded, false},
+	}
+	for _, b := range bands {
+		if b.skip {
 			continue
 		}
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	for _, t := range nodeClockSkewConds {
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	for _, t := range nodeDiskPreFailConds {
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	for _, t := range nodeNetworkMountHungConds {
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	for _, t := range nodeThinPoolConds {
-		if c := kube.NodeCondition(n, t); c != nil &&
-			c.Status == corev1.ConditionTrue {
-			return true
-		}
-	}
-	if !ignoreNodeOverloaded {
-		for _, t := range nodeOverloadedConds {
+		for _, t := range b.conds {
+			if b.skipNebula && string(t) == nodecond.NebulaIsolated {
+				continue
+			}
 			if c := kube.NodeCondition(n, t); c != nil &&
 				c.Status == corev1.ConditionTrue {
 				return true
@@ -418,7 +392,7 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 	if err != nil {
 		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
 	}
-	workers, cordoned, nebulaIsolated, nodeOverloaded := 0, 0, 0, 0
+	workers, cordoned, nebulaIsolated, nodeOverloaded, storageFabric := 0, 0, 0, 0, 0
 	for i := range nodes {
 		n := &nodes[i]
 		if kube.IsControlPlane(n) {
@@ -432,6 +406,10 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil &&
 			c.Status == corev1.ConditionTrue {
 			nodeOverloaded++
+		}
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.StorageFabricDegraded)); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			storageFabric++
 		}
 	}
 	meshWideNebulaIsolated := nebulaIsolated >= 2 && nebulaIsolated*2 >= workers
@@ -449,6 +427,16 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 			"nodeOverloaded", nodeOverloaded, "workers", workers)
 	}
 	ignoreNodeOverloaded := smallFleetNodeOverloaded || fleetWideNodeOverloaded
+	smallFleetStorageFabric := workers <= 1
+	fleetWideStorageFabric := storageFabric >= 2 && storageFabric*2 >= workers
+	if fleetWideStorageFabric {
+		log.Info("fleet-wide StorageFabricDegraded — ignoring StorageFabricDegraded for node-hang-precordon",
+			"storageFabric", storageFabric, "workers", workers)
+	} else if smallFleetStorageFabric && storageFabric > 0 {
+		log.Info("single-worker fleet (<=1 worker) — ignoring StorageFabricDegraded for node-hang-precordon",
+			"storageFabric", storageFabric, "workers", workers)
+	}
+	ignoreStorageFabric := smallFleetStorageFabric || fleetWideStorageFabric
 	var rep probefw.SweepReport
 	var uncordon, staleStamp []string
 	// The full node census backs the counter-series carry-forward —
@@ -468,13 +456,13 @@ func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
 		// cordoned carry the stamp; everything else is left alone.
 		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
 			switch {
-			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, ignoreNodeOverloaded):
+			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric):
 				uncordon = append(uncordon, n.Name)
 			case !n.Spec.Unschedulable:
 				staleStamp = append(staleStamp, n.Name)
 			}
 		}
-		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, ignoreNodeOverloaded)
+		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric)
 		if stale != "" {
 			// Stale heartbeat = the condition's writer may be dead —
 			// the True value is not cordon evidence, but a dead

@@ -51,6 +51,7 @@ const (
 	spotTermMaintenanceTTL   = 5 * time.Minute
 	spotTermFreshMargin      = 1 * time.Minute
 	spotTermStampCooldown    = 5 * time.Minute
+	spotTermCondMaxAge       = 10 * time.Minute
 	spotTermEventCooldown    = 30 * time.Minute
 	spotTermEventCoordinated = "SpotTerminationCoordinated"
 )
@@ -58,7 +59,7 @@ const (
 var spotTermSignalKeys = []string{
 	"aws-node-termination-handler/spot-itn",
 	"node.kubernetes.io/spot-termination",
-	"SpotTerminationPending",
+	nodecond.SpotTerminationPending,
 	"NodeTerminationPending",
 }
 
@@ -114,7 +115,7 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		isCloud := spotTermIsCloudProviderID(n.Spec.ProviderID)
-		sig, hasSig := spotTermActiveSignal(n)
+		sig, hasSig := spotTermActiveSignal(n, now)
 		if isCloud || hasSig {
 			hasCloudNodes = true
 		}
@@ -130,7 +131,6 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 			"spot termination active: ", ", ")
 	}
 
-	nodesDirty := false
 	for _, tgt := range active {
 		n := tgt.node
 		rep.Emit(spotTermActiveGauge, n.Name, []string{n.Name},
@@ -166,6 +166,11 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 			return err
 		})
 		if perr != nil {
+			if apierrors.IsForbidden(perr) || apierrors.IsNotFound(perr) || apierrors.IsConflict(perr) {
+				log.V(1).Info("spot-termination-coord-guard patch skipped",
+					"node", n.Name, "error", perr)
+				continue
+			}
 			rep.InfraErr(fmt.Errorf("patch node %s maintenance annotation: %w", n.Name, perr))
 			continue
 		}
@@ -173,7 +178,6 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 
-		nodesDirty = true
 		probefw.MergeAnnoPatchLocally(ctx, n, patchBytes)
 		c.Heals.Stamp(healKey, now)
 		log.Info("ACTION: stamped cluster-maintenance-until for spot termination drain",
@@ -196,9 +200,6 @@ func (c *spotTermCoordGuardCheck) Run(ctx context.Context) probefw.Result {
 				ReportingInstance: c.Name,
 			})
 	}
-	if nodesDirty {
-		c.InvalidateNodes(ctx)
-	}
 
 	return rep.Result(&c.emitted, spotTermActiveGauge.DeleteLabelValues,
 		"spot termination active: ", ", ")
@@ -211,7 +212,7 @@ func spotTermIsCloudProviderID(providerID string) bool {
 		strings.HasPrefix(p, "azure://")
 }
 
-func spotTermActiveSignal(n *corev1.Node) (string, bool) {
+func spotTermActiveSignal(n *corev1.Node, now time.Time) (string, bool) {
 	for _, t := range n.Spec.Taints {
 		if spotTermMatchesKey(t.Key) {
 			return "taint:" + t.Key, true
@@ -222,12 +223,24 @@ func spotTermActiveSignal(n *corev1.Node) (string, bool) {
 			return "label:" + k, true
 		}
 	}
-	for _, cond := range n.Status.Conditions {
-		if cond.Status == corev1.ConditionTrue && spotTermMatchesKey(string(cond.Type)) {
+	for i := range n.Status.Conditions {
+		cond := &n.Status.Conditions[i]
+		if cond.Status == corev1.ConditionTrue && spotTermMatchesKey(string(cond.Type)) && spotTermCondFresh(cond, now) {
 			return "condition:" + string(cond.Type), true
 		}
 	}
 	return "", false
+}
+
+func spotTermCondFresh(cond *corev1.NodeCondition, now time.Time) bool {
+	ts := cond.LastHeartbeatTime.Time
+	if cond.LastHeartbeatTime.IsZero() {
+		ts = cond.LastTransitionTime.Time
+	}
+	if ts.IsZero() {
+		return false
+	}
+	return now.Sub(ts) <= spotTermCondMaxAge
 }
 
 func spotTermMatchesKey(key string) bool {

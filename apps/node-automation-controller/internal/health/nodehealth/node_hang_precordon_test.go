@@ -1392,3 +1392,108 @@ func TestCheckNodeHangThinPoolStaleHeartbeatAndHolds(t *testing.T) {
 		t.Fatal("uncordoned while StorageThinPoolPressure is still True")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// storage-fabric-precordon — StorageFabricDegraded rides a 5m fuse
+// ---------------------------------------------------------------------------
+
+func TestNodeHangStorageFabricNotInHangSetAndNonCordonWave13AConds(t *testing.T) {
+	condSF := corev1.NodeConditionType(nodecond.StorageFabricDegraded)
+	for _, c := range nodeHangConds {
+		if c == condSF {
+			t.Fatal("StorageFabricDegraded leaked into the 2m hang fuse set")
+		}
+	}
+	found := false
+	for _, c := range nodeStorageFabricConds {
+		if c == condSF {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("StorageFabricDegraded missing from nodeStorageFabricConds")
+	}
+
+	// Ensure RAIDArrayDegraded, CgroupFrozenWedge, and PodCgroupPidsPressure never precordon.
+	for _, nonCordon := range []string{
+		nodecond.RAIDArrayDegraded,
+		nodecond.CgroupFrozenWedge,
+		nodecond.PodCgroupPidsPressure,
+	} {
+		t.Run("no_precordon_"+nonCordon, func(t *testing.T) {
+			cs := fake.NewSimpleClientset(
+				probetest.ReadyWorkerNode("w-nc", corev1.NodeConditionType(nonCordon), 30*time.Minute, false),
+				probetest.ReadyWorkerNode("w-ok", "", 0, false),
+			)
+			p := testProberDyn(cs, probetest.OpDyn())
+			res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			if !res.Pass {
+				t.Fatalf("%s must not trigger precordon, got %+v", nonCordon, res)
+			}
+			got, _ := cs.CoreV1().Nodes().Get(ctx, "w-nc", metav1.GetOptions{})
+			if got.Spec.Unschedulable {
+				t.Fatalf("%s must NEVER precordon worker", nonCordon)
+			}
+		})
+	}
+}
+
+func TestCheckNodeHangStorageFabricCordonAndAutoUncordon(t *testing.T) {
+	testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-sf")
+	testutil.CleanupMetric(t, nodeHangUncordonsTotal, "w-sf")
+
+	condSF := corev1.NodeConditionType(nodecond.StorageFabricDegraded)
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w-sf", condSF, 6*time.Minute, false),
+		probetest.ReadyWorkerNode("w-sf-fresh", condSF, 3*time.Minute, false),
+		probetest.ReadyWorkerNode("w-ok-1", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok-2", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok-3", "", 0, false),
+	)
+	p := testProberDyn(cs, probetest.OpDyn())
+
+	// >=5m cordons + stamps; <5m does not cordon (2/5 < 50%, so SAN fleet guard does not trigger).
+	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		t.Fatal("sustained StorageFabricDegraded did not fail the check")
+	}
+	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf", metav1.GetOptions{})
+	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
+		t.Fatalf("sustained StorageFabricDegraded not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
+	}
+	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf-fresh", metav1.GetOptions{})
+	if fresh.Spec.Unschedulable {
+		t.Fatal("StorageFabricDegraded cordoned inside the 5m fuse window")
+	}
+
+	// Clearing StorageFabricDegraded to False auto-uncordons w-sf and removes the stamp.
+	for i := range old.Status.Conditions {
+		if old.Status.Conditions[i].Type == condSF {
+			old.Status.Conditions[i].Status = corev1.ConditionFalse
+			old.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now())
+			old.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
+		}
+	}
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, old, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Also clear w-sf-fresh so the sweep returns Pass.
+	fresh, _ = cs.CoreV1().Nodes().Get(ctx, "w-sf-fresh", metav1.GetOptions{})
+	for i := range fresh.Status.Conditions {
+		if fresh.Status.Conditions[i].Type == condSF {
+			fresh.Status.Conditions[i].Status = corev1.ConditionFalse
+		}
+	}
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
+
+	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		t.Fatalf("cleared StorageFabricDegraded must pass: %+v", res)
+	}
+	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf", metav1.GetOptions{})
+	if got.Spec.Unschedulable {
+		t.Fatal("node stayed cordoned after StorageFabricDegraded cleared")
+	}
+	if _, ok := got.Annotations[nodeHangPreCordonAnno]; ok {
+		t.Fatal("pre-cordon stamp not removed on auto-uncordon")
+	}
+}
