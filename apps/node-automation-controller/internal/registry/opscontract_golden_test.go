@@ -571,6 +571,10 @@ var goldenMetricFamilies = []string{
 	"node_automation_storage_version_migration_stalled",
 	"node_automation_pv_zone_affinity_stranded",
 	"node_automation_job_tracking_wedge",
+	// Wave 14B.1 standalone check metrics.
+	"node_automation_inference_pool_degraded",
+	"node_automation_kafka_connect_degraded",
+	"node_automation_workflow_compute_degraded",
 }
 
 // goldenAnnoKeys freezes every exported annotation/label/taint key

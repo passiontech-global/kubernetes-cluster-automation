@@ -226,6 +226,16 @@ var dynCRDGVKs = []schema.GroupVersionKind{
 	{Group: "controlplane.cluster.x-k8s.io", Version: "v1beta1", Kind: "KubeadmControlPlane"},
 	{Group: "storagemigration.k8s.io", Version: "v1beta1", Kind: "StorageVersionMigration"},
 	{Group: "storagemigration.k8s.io", Version: "v1alpha1", Kind: "StorageVersionMigration"},
+
+	// Wave 14B.1: InferencePool, Strimzi Kafka, Workflow/Compute.
+	{Group: "inference.networking.x-k8s.io", Version: "v1", Kind: "InferencePool"},
+	{Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Kind: "InferencePool"},
+	{Group: "kafka.strimzi.io", Version: "v1beta2", Kind: "KafkaConnector"},
+	{Group: "kafka.strimzi.io", Version: "v1beta2", Kind: "KafkaRebalance"},
+	{Group: "argoproj.io", Version: "v1alpha1", Kind: "Workflow"},
+	{Group: "ray.io", Version: "v1", Kind: "RayService"},
+	{Group: "sparkoperator.k8s.io", Version: "v1beta2", Kind: "SparkApplication"},
+	{Group: "flink.apache.org", Version: "v1beta1", Kind: "FlinkDeployment"},
 }
 
 // buildDynScheme assembles the scheme NewDynamicClient and DynScheme

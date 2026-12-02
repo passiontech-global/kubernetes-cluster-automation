@@ -456,4 +456,27 @@ var (
 		Group: "longhorn.io", Version: "v1beta2", Resource: "volumes"}
 	GVRStrimziKafka = schema.GroupVersionResource{
 		Group: "kafka.strimzi.io", Version: "v1beta2", Resource: "kafkas"}
+	GVRStrimziKafkaConnector = schema.GroupVersionResource{
+		Group: "kafka.strimzi.io", Version: "v1beta2", Resource: "kafkaconnectors"}
+	GVRStrimziKafkaRebalance = schema.GroupVersionResource{
+		Group: "kafka.strimzi.io", Version: "v1beta2", Resource: "kafkarebalances"}
+
+	// ---------------------------------------------------------------
+	// Wave 14B.1: InferencePool EPP, Argo Workflow, Ray, Spark, Flink.
+	// ---------------------------------------------------------------
+	GVRInferencePoolV1 = schema.GroupVersionResource{
+		Group: "inference.networking.x-k8s.io", Version: "v1", Resource: "inferencepools"}
+	GVRInferencePoolV1Alpha2 = schema.GroupVersionResource{
+		Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Resource: "inferencepools"}
+	InferencePoolGVRs = []schema.GroupVersionResource{
+		GVRInferencePoolV1, GVRInferencePoolV1Alpha2}
+
+	GVRArgoWorkflow = schema.GroupVersionResource{
+		Group: "argoproj.io", Version: "v1alpha1", Resource: "workflows"}
+	GVRRayService = schema.GroupVersionResource{
+		Group: "ray.io", Version: "v1", Resource: "rayservices"}
+	GVRSparkApplication = schema.GroupVersionResource{
+		Group: "sparkoperator.k8s.io", Version: "v1beta2", Resource: "sparkapplications"}
+	GVRFlinkDeployment = schema.GroupVersionResource{
+		Group: "flink.apache.org", Version: "v1beta1", Resource: "flinkdeployments"}
 )

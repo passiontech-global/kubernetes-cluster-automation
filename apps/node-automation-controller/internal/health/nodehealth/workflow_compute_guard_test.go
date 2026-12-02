@@ -1,0 +1,244 @@
+package nodehealth
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func wfCompMakeArgoWF(ns, name, phase string, finishedAt time.Time, hasTTL bool, finalizers ...string) *unstructured.Unstructured {
+	spec := map[string]any{}
+	if hasTTL {
+		spec["ttlStrategy"] = map[string]any{"secondsAfterCompletion": int64(3600)}
+	}
+	meta := map[string]any{
+		"namespace": ns,
+		"name":      name,
+		"uid":       "wf-" + ns + "-" + name,
+	}
+	if len(finalizers) > 0 {
+		raw := make([]any, 0, len(finalizers))
+		for _, fn := range finalizers {
+			raw = append(raw, fn)
+		}
+		meta["finalizers"] = raw
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Workflow",
+		"metadata":   meta,
+		"spec":       spec,
+		"status": map[string]any{
+			"phase":      phase,
+			"finishedAt": finishedAt.UTC().Format(time.RFC3339),
+		},
+	}}
+}
+
+func TestWorkflowComputeGuardPresenceGate(t *testing.T) {
+	wfCompDegradedGauge.Reset()
+	t.Cleanup(wfCompDegradedGauge.Reset)
+
+	var coreCalls atomic.Int32
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "*", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		coreCalls.Add(1)
+		return false, nil, nil
+	})
+	p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(testutil.DynListKinds()), NewWorkflowComputeGuardCheck)
+	chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass=true when no compute CRs exist, got %+v", res)
+	}
+	if coreCalls.Load() != 0 {
+		t.Fatalf("expected 0 core API calls under presence gate, got %d", coreCalls.Load())
+	}
+}
+
+func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
+	now := time.Now()
+
+	t.Run("detects namespace bloat >500, stuck archiving finalizer, and bounded UID-GC cap 10", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		t.Cleanup(wfCompDegradedGauge.Reset)
+
+		objs := make([]runtime.Object, 0, 505)
+		// 501 terminal workflows without ttlStrategy (13 aged >24h -> cap 10 deleted).
+		for i := range 501 {
+			fin := now.Add(-2 * time.Hour)
+			if i < 13 {
+				fin = now.Add(-30 * time.Hour)
+			}
+			objs = append(objs, wfCompMakeArgoWF("argo", fmt.Sprintf("wf-%03d", i), "Succeeded", fin, false))
+		}
+		// One terminating workflow stuck on archiving finalizer.
+		arch := wfCompMakeArgoWF("argo", "wf-arch-stuck", "Succeeded", now.Add(-time.Hour), false, wfCompArgoArchiveFinalizer)
+		_ = unstructured.SetNestedField(arch.Object, now.Add(-20*time.Minute).UTC().Format(time.RFC3339), "metadata", "deletionTimestamp")
+		objs = append(objs, arch)
+
+		// Dry-run suppresses GC.
+		heal.ConfigureDryRun(false, map[string]bool{CheckNameWorkflowComputeGuard: true})
+		t.Setenv(wfCompGCEnv, "true")
+		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
+		pDry := probetest.NewCheckProber(fake.NewSimpleClientset(), dynDry, NewWorkflowComputeGuardCheck)
+		probetest.FreezeNow(pDry.Deps, now)
+		res := probetest.RunCheck(ctx, pDry.Deps, probetest.MustCheck[*wfCompGuardCheck](t, pDry))
+		if res.Pass {
+			t.Fatal("expected FAIL on Argo bloat + aged + archiving stuck")
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "namespace-bloat", wfCompReasonArgoBloat)); got != 1 {
+			t.Fatalf("expected bloat gauge=1, got %v", got)
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "wf-arch-stuck", wfCompReasonArgoArchiveStuck)); got != 1 {
+			t.Fatalf("expected archiving stuck gauge=1, got %v", got)
+		}
+		listDry, _ := dynDry.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(ctx, metav1.ListOptions{})
+		if len(listDry.Items) != 502 {
+			t.Fatalf("dry-run must preserve all 502 workflows, got %d", len(listDry.Items))
+		}
+		heal.ConfigureDryRun(false, nil)
+
+		// Live GC deletes cap 10 oldest aged workflows, preserving archiving-finalizer workflows.
+		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
+		pLive := probetest.NewCheckProber(fake.NewSimpleClientset(), dynLive, NewWorkflowComputeGuardCheck)
+		probetest.FreezeNow(pLive.Deps, now)
+		_ = probetest.RunCheck(ctx, pLive.Deps, probetest.MustCheck[*wfCompGuardCheck](t, pLive))
+		listLive, _ := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(ctx, metav1.ListOptions{})
+		if len(listLive.Items) != 492 {
+			t.Fatalf("expected cap 10 workflows deleted (502 -> 492), got %d", len(listLive.Items))
+		}
+		if _, err := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").Get(ctx, "wf-arch-stuck", metav1.GetOptions{}); err != nil {
+			t.Fatalf("archiving-finalizer workflow must not be deleted: %v", err)
+		}
+	})
+}
+
+func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
+	now := time.Now()
+
+	t.Run("RayService stalled blue-green transition >=20m", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		t.Cleanup(wfCompDegradedGauge.Reset)
+
+		rs := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "ray.io/v1",
+			"kind":       "RayService",
+			"metadata":   map[string]any{"namespace": "ml", "name": "serve-llm", "uid": "ray-1"},
+			"status": map[string]any{
+				"serviceStatus":        "WaitForServeDeploymentReady",
+				"pendingServiceStatus": map[string]any{"rayClusterName": "serve-llm-green"},
+				"conditions": []any{
+					map[string]any{
+						"type":               "UpgradeInProgress",
+						"status":             "True",
+						"lastTransitionTime": now.Add(-25 * time.Minute).UTC().Format(time.RFC3339),
+					},
+				},
+			},
+		}}
+		p := probetest.NewCheckProber(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), rs), NewWorkflowComputeGuardCheck)
+		probetest.FreezeNow(p.Deps, now)
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*wfCompGuardCheck](t, p))
+		if res.Pass {
+			t.Fatal("expected FAIL on RayService transition >=20m")
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("RayService", "ml", "serve-llm", wfCompReasonRayStuck)); got != 1 {
+			t.Fatalf("expected %s=1, got %v", wfCompReasonRayStuck, got)
+		}
+	})
+
+	t.Run("Spark orphan executor and Flink orphan TM + checkpoint failures + opt-in GC", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		t.Cleanup(wfCompDegradedGauge.Reset)
+		t.Setenv(wfCompGCEnv, "true")
+
+		sparkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "sparkoperator.k8s.io/v1beta2",
+			"kind":       "SparkApplication",
+			"metadata":   map[string]any{"namespace": "batch", "name": "etl-job", "uid": "sp-1"},
+			"status": map[string]any{
+				"sparkApplicationId": "spark-123",
+				"terminationTime":    now.Add(-15 * time.Minute).UTC().Format(time.RFC3339),
+				"applicationState":   map[string]any{"state": "FAILED"},
+			},
+		}}
+		sparkExec := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "batch",
+				Name:              "etl-job-exec-1",
+				UID:               types.UID("uid-spark-exec-1"),
+				Labels:            map[string]string{"sparkoperator.k8s.io/app-name": "etl-job", "spark-role": "executor"},
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		flinkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "flink.apache.org/v1beta1",
+			"kind":       "FlinkDeployment",
+			"metadata":   map[string]any{"namespace": "stream", "name": "clickstream", "uid": "fl-1"},
+			"status": map[string]any{
+				"jobManagerDeploymentStatus": "ERROR",
+				"jobStatus":                  map[string]any{"state": "FAILED"},
+				"error":                      "Checkpoint failed 5 consecutive times",
+			},
+		}}
+		flinkTM := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "stream",
+				Name:              "clickstream-taskmanager-1",
+				UID:               types.UID("uid-flink-tm-1"),
+				Labels:            map[string]string{"app": "clickstream", "component": "taskmanager"},
+				CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"stream","job_name":"clickstream"},"value":[1700000000,"4"]}]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		cs := fake.NewSimpleClientset(sparkExec, flinkTM)
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
+		p := probetest.NewCheckProber(cs, dyn, NewWorkflowComputeGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		probetest.FreezeNow(p.Deps, now)
+
+		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*wfCompGuardCheck](t, p))
+		if res.Pass {
+			t.Fatal("expected FAIL on Spark orphan, Flink orphan, and Flink checkpoint failures")
+		}
+		if _, err := cs.CoreV1().Pods("batch").Get(ctx, "etl-job-exec-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected orphan Spark executor pod to be deleted, err=%v", err)
+		}
+		if _, err := cs.CoreV1().Pods("stream").Get(ctx, "clickstream-taskmanager-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected orphan Flink TM pod to be deleted, err=%v", err)
+		}
+		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("FlinkDeployment", "stream", "clickstream", wfCompReasonFlinkCheckpoint)); got != 1 {
+			t.Fatalf("expected %s=1, got %v", wfCompReasonFlinkCheckpoint, got)
+		}
+	})
+}

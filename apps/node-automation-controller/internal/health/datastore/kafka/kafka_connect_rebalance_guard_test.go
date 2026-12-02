@@ -1,0 +1,257 @@
+package kafka
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func kafkaConnMakeConnector(ns, name, connState, connTrace string, readySince time.Time, tasks ...map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kafka.strimzi.io/v1beta2",
+		"kind":       "KafkaConnector",
+		"metadata": map[string]any{
+			"namespace": ns,
+			"name":      name,
+			"uid":       "kc-" + ns + "-" + name,
+		},
+		"spec": map[string]any{},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"lastTransitionTime": readySince.UTC().Format(time.RFC3339),
+				},
+			},
+			"connectorStatus": map[string]any{
+				"connector": map[string]any{
+					"state": connState,
+					"trace": connTrace,
+				},
+				"tasks": func() []any {
+					out := make([]any, 0, len(tasks))
+					for _, tm := range tasks {
+						out = append(out, tm)
+					}
+					return out
+				}(),
+			},
+		},
+	}}
+}
+
+func kafkaConnMakeRebalance(ns, name, condType, condStatus string, since time.Time) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kafka.strimzi.io/v1beta2",
+		"kind":       "KafkaRebalance",
+		"metadata": map[string]any{
+			"namespace": ns,
+			"name":      name,
+			"uid":       "kr-" + ns + "-" + name,
+		},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               condType,
+					"status":             condStatus,
+					"lastTransitionTime": since.UTC().Format(time.RFC3339),
+					"message":            "waiting approval",
+				},
+			},
+		},
+	}}
+}
+
+func TestKafkaConnectRebalanceGuardPresenceGate(t *testing.T) {
+	kafkaConnDegradedGauge.Reset()
+	t.Cleanup(kafkaConnDegradedGauge.Reset)
+
+	var promHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		promHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	p := testProberDyn(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds()))
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+
+	res := probetest.RunCheck(ctx, p.Deps, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass=true when no KafkaConnector/Rebalance or Connect pods exist, got %+v", res)
+	}
+	if promHits.Load() != 0 {
+		t.Fatalf("expected 0 PromQL calls under presence gate, got %d", promHits.Load())
+	}
+}
+
+func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing.T) {
+	now := time.Now()
+
+	t.Run("permanent config and auth exceptions are excluded from detection and restart", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		t.Cleanup(kafkaConnDegradedGauge.Reset)
+		t.Setenv(kafkaConnRestartEnv, "true")
+
+		cfgErr := kafkaConnMakeConnector("kafka", "bad-cfg", "FAILED",
+			"org.apache.kafka.common.config.ConfigException: Missing required configuration",
+			now.Add(-20*time.Minute))
+		authErr := kafkaConnMakeConnector("kafka", "bad-auth", "RUNNING", "",
+			now.Add(-20*time.Minute),
+			map[string]any{"id": int64(0), "state": "FAILED", "trace": "org.apache.kafka.common.errors.AuthenticationException: bad token"})
+		authzErr := kafkaConnMakeConnector("kafka", "bad-authz", "RUNNING", "",
+			now.Add(-20*time.Minute),
+			map[string]any{"id": int64(1), "state": "FAILED", "trace": "org.apache.kafka.common.errors.AuthorizationException: ACL denied"})
+
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), cfgErr, authErr, authzErr)
+		p := testProberDyn(fake.NewSimpleClientset(), dyn)
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected Pass=true for permanent config/auth failures, got %+v", res)
+		}
+		gotObj, err := dyn.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "bad-auth", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := gotObj.GetAnnotations()[kafkaConnAnnoRestartTask]; ok {
+			t.Fatal("must not stamp restart annotation on permanent AuthenticationException")
+		}
+	})
+
+	t.Run("opt-in disabled vs enabled Strimzi restart-task annotation patch and dry-run", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		t.Cleanup(kafkaConnDegradedGauge.Reset)
+
+		transient := kafkaConnMakeConnector("kafka", "orders-sink", "RUNNING", "",
+			now.Add(-10*time.Minute),
+			map[string]any{"id": int64(2), "state": "FAILED", "trace": "org.apache.kafka.connect.errors.RetriableException: socket timeout"})
+
+		// Default disabled: detects & FAILs without patching annotation.
+		dynDis := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
+		pDis := testProberDyn(fake.NewSimpleClientset(), dynDis)
+		probetest.FreezeNow(pDis.Deps, now)
+		if res := probetest.RunCheck(ctx, pDis.Deps, probetest.MustCheck[*kafkaConnGuardCheck](t, pDis)); res.Pass {
+			t.Fatal("expected FAIL on transient task FAILED >=5m")
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "orders-sink", kafkaConnReasonTaskFailed)); got != 1 {
+			t.Fatalf("expected %s=1, got %v", kafkaConnReasonTaskFailed, got)
+		}
+		gotDis, _ := dynDis.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		if gotDis.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
+			t.Fatal("expected no restart annotation patch when opt-in disabled")
+		}
+
+		// Dry-run blocks patch even when enabled.
+		t.Setenv(kafkaConnRestartEnv, "true")
+		heal.ConfigureDryRun(false, map[string]bool{CheckNameKafkaConnectRebalanceGuard: true})
+		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
+		pDry := testProberDyn(fake.NewSimpleClientset(), dynDry)
+		probetest.FreezeNow(pDry.Deps, now)
+		_ = probetest.RunCheck(ctx, pDry.Deps, probetest.MustCheck[*kafkaConnGuardCheck](t, pDry))
+		gotDry, _ := dynDry.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		if gotDry.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
+			t.Fatal("expected no restart annotation patch under dry-run")
+		}
+		heal.ConfigureDryRun(false, nil)
+
+		// Enabled: patches strimzi.io/restart-task="2".
+		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
+		pLive := testProberDyn(fake.NewSimpleClientset(), dynLive)
+		probetest.FreezeNow(pLive.Deps, now)
+		chkLive := probetest.MustCheck[*kafkaConnGuardCheck](t, pLive)
+		if res := probetest.RunCheck(ctx, pLive.Deps, chkLive); res.Pass {
+			t.Fatal("expected FAIL on transient task FAILED >=5m")
+		}
+		gotLive, err := dynLive.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotLive.GetAnnotations()[kafkaConnAnnoRestartTask] != "2" {
+			t.Fatalf("expected %s=2, got %v", kafkaConnAnnoRestartTask, gotLive.GetAnnotations())
+		}
+	})
+}
+
+func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
+	now := time.Now()
+	_ = testProber(fake.NewSimpleClientset())
+
+	t.Run("KafkaRebalance PendingProposal <30m passes, >=30m fails", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		t.Cleanup(kafkaConnDegradedGauge.Reset)
+
+		freshReb := kafkaConnMakeRebalance("kafka", "rebal-fresh", "PendingProposal", "True", now.Add(-15*time.Minute))
+		staleReb := kafkaConnMakeRebalance("kafka", "rebal-stale", "Rebalancing", "True", now.Add(-35*time.Minute))
+
+		p := testProberDyn(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), freshReb, staleReb))
+		probetest.FreezeNow(p.Deps, now)
+		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+
+		res := probetest.RunCheck(ctx, p.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL for Rebalancing >=30m")
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "rebal-stale", kafkaConnReasonRebalanceStuck)); got != 1 {
+			t.Fatalf("expected stale rebalance gauge=1, got %v", got)
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "rebal-fresh", kafkaConnReasonRebalanceStuck)); got != 0 {
+			t.Fatalf("expected fresh rebalance (<30m) gauge=0, got %v", got)
+		}
+	})
+
+	t.Run("Connect Pod + PromQL kafka_connect_connector_task_status >=5m fails without CRDs", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		t.Cleanup(kafkaConnDegradedGauge.Reset)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"kafka","connector":"payments-src","task":"0","state":"failed"},"value":[1700000000,"1"]}]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		connectPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kafka",
+				Name:      "my-connect-cluster-0",
+				Labels:    map[string]string{"strimzi.io/kind": "KafkaConnect"},
+			},
+		}
+		cur := now
+		p := testProberDyn(fake.NewSimpleClientset(connectPod), testutil.NewFakeDyn(testutil.DynListKinds()))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		p.Now = func() time.Time { return cur }
+		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+
+		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+			t.Fatalf("sweep 1 should record firstSeen without failing immediately, got %+v", res)
+		}
+		cur = now.Add(6 * time.Minute)
+		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			t.Fatal("sweep 2 >=5m should FAIL on prom_task_failed")
+		}
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "payments-src", kafkaConnReasonPromTaskFailed)); got != 1 {
+			t.Fatalf("expected %s=1, got %v", kafkaConnReasonPromTaskFailed, got)
+		}
+	})
+}
