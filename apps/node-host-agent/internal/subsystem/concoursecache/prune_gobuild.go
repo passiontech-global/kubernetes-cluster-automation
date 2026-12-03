@@ -37,10 +37,10 @@ func (p *Pruner) pruneGoBuild(ctx context.Context, sc string, cfg Config, log *s
 		return
 	}
 	defer func() { _ = scRoot.Close() }()
-	p.pruneGoBuildRoot(ctx, scRoot, cfg, log)
+	p.pruneGoBuildRoot(ctx, scRoot, cfg, nil, log)
 }
 
-func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Config, walked map[string]uint64, log *slog.Logger) {
 	entries, err := fs.ReadDir(scRoot.FS(), ".")
 	if err != nil {
 		return
@@ -62,8 +62,12 @@ func (p *Pruner) pruneGoBuildRoot(ctx context.Context, scRoot *os.Root, cfg Conf
 		if err != nil {
 			continue
 		}
-		p.pruneGoBuildDirRoot(ctx, dirRoot, name, cfg, log)
+		sz, ok := p.pruneGoBuildDirRoot(ctx, dirRoot, name, cfg, log)
 		_ = dirRoot.Close()
+		if ok && walked != nil {
+			walked[name] = sz
+		}
+		p.reclaimSlab()
 	}
 }
 
@@ -131,8 +135,9 @@ func goBuildReferencedOutputRoot(dirRoot *os.Root, indexRel string) (string, boo
 // files older than GoBuildMaxAge are deleted while surviving entries
 // accumulate block disk usage (including directories) and size-trim
 // candidates; then if total usage exceeds GoBuildHighMark, oldest
-// files are trimmed until <= GoBuildLowMark.
-func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, bucket string, cfg Config, log *slog.Logger) {
+// files are trimmed until <= GoBuildLowMark. Returns surviving
+// allocated block bytes and ok=true when the walk finished uncancelled.
+func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, bucket string, cfg Config, log *slog.Logger) (uint64, bool) {
 	now := p.cfg.Clock.Now()
 	var ageDeleted, ageFailed int
 	var ageFreed int64
@@ -209,7 +214,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 	})
 
 	if ctx.Err() != nil {
-		return
+		return 0, false
 	}
 	// Fast path: when no "-d" output exceeds GoBuildMaxAge AND total
 	// usage is within GoBuildHighMark, no "-d" entry can be age-pruned
@@ -226,7 +231,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 			log.Warn("age prune removals failed",
 				"bucket", bucket, "files", ageFailed, "error", ageErr)
 		}
-		return
+		return sz, true
 	}
 
 	// Parse surviving index entries -> the set of "-d" outputs still
@@ -236,17 +241,17 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 	protected := make(map[string]struct{}, len(indexFiles))
 	for _, ip := range indexFiles {
 		if cerr := ctx.Err(); cerr != nil {
-			return
+			return 0, false
 		}
 		if dpath, ok := goBuildReferencedOutputRoot(dirRoot, ip); ok {
 			protected[dpath] = struct{}{}
 		}
 	}
 
-	var protectedBytes int64
+	var protectedBytes, lateAgeFreed int64
 	for _, df := range dataFiles {
 		if cerr := ctx.Err(); cerr != nil {
-			return
+			return 0, false
 		}
 		if _, ok := protected[df.path]; ok {
 			protectedBytes += df.size
@@ -256,6 +261,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 			if rerr := unlinkRootNoFollow(dirRoot, df.path, 0); rerr == nil {
 				ageDeleted++
 				ageFreed += df.size
+				lateAgeFreed += df.size
 			} else {
 				ageFailed++
 				ageErr = rerr
@@ -275,8 +281,11 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		log.Warn("age prune removals failed",
 			"bucket", bucket, "files", ageFailed, "error", ageErr)
 	}
-	if ctx.Err() != nil || int64(sz) <= cfg.GoBuildHighMark {
-		return
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	if int64(sz) <= cfg.GoBuildHighMark {
+		return sz - uint64(lateAgeFreed), true
 	}
 	slices.SortFunc(candidates, func(a, b cacheFile) int {
 		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
@@ -319,21 +328,25 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		"bucket", bucket,
 		"beforeGiB", float64(sz)/(1<<30),
 		"freedGiB", float64(freed)/(1<<30))
+	return sz - uint64(lateAgeFreed) - uint64(freed), true
 }
 
 // pruneGoModRoot runs bounded GC on go-mod when total usage exceeds
 // GoModHighMark (default 10 GiB), unlinking oldest files (older than
 // ccGoBuildGraceAge so active downloads stay safe) until GoModLowMark
 // is satisfied. Handles read-only GOMODCACHE directories via u+w.
-func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
 	goModRoot, err := openSubRootNoSymlink(scRoot, "go-mod")
 	if err != nil {
-		return
+		return 0, false
 	}
 	defer func() { _ = goModRoot.Close() }()
 	sz, files, dirs := diskUsageAndFilesRoot(ctx, goModRoot)
-	if ctx.Err() != nil || int64(sz) <= cfg.GoModHighMark {
-		return
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	if int64(sz) <= cfg.GoModHighMark {
+		return sz, true
 	}
 	sortCacheFilesByAge(files)
 	now := p.cfg.Clock.Now()
@@ -364,8 +377,9 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 			lastErr = err
 		}
 	}
+	surviving := sz - uint64(freed)
 	if deleted > 0 {
-		p.unlinkEmptyDirsRoot(ctx, goModRoot, "go-mod", dirs, log)
+		surviving -= p.unlinkEmptyDirBlocksRoot(ctx, goModRoot, "go-mod", dirs, log)
 		log.Info("go-mod trimmed",
 			"files", deleted,
 			"beforeGiB", float64(sz)/(1<<30),
@@ -374,4 +388,5 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 	if failed > 0 {
 		log.Warn("go-mod trim removals failed", "files", failed, "error", lastErr)
 	}
+	return surviving, true
 }

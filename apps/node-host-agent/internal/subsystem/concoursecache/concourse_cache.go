@@ -46,6 +46,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
@@ -90,7 +91,7 @@ const (
 	// pressure stays below SlowScanPressurePct, avoiding 500k-inode
 	// walks every 15m that inflate page-cache/dentry slab RAM.
 	ccSlowScanInterval    = time.Hour
-	ccSlowScanPressurePct = 60.0
+	ccSlowScanPressurePct = 75.0
 
 	// Filesystem-pressure thresholds (used percent) for the H3 early
 	// trigger — see Config.DiskHighPct/DiskCritPct.
@@ -154,7 +155,7 @@ type Config struct {
 	TrashMinAge   time.Duration // min age before deleting .trash-* (default 5s; <0 disables)
 
 	SlowScanInterval    time.Duration // heavy du/mise/go-mod cadence when disk calm (default 60m)
-	SlowScanPressurePct float64       // force heavy scan every sweep at/above this used % (default 60)
+	SlowScanPressurePct float64       // force heavy scan every sweep at/above this used % (default 75)
 
 	// DiskHighPct/DiskCritPct are used-percent thresholds on the
 	// filesystem holding a shared-cache — the H3 early trigger. The
@@ -175,6 +176,10 @@ type Config struct {
 	// statfsFn reads filesystem stats for the pressure check — seam
 	// for tests; nil → syscall.Statfs.
 	statfsFn func(path string, st *syscall.Statfs_t) error
+	// reclaimSlabFn trims this container's cgroup v2 reclaimable
+	// slab after heavy directory walks — seam for tests;
+	// nil → hostexec.ReclaimSelfCgroupSlab(DefaultSelfSlabThreshold, DefaultSelfSlabKeep).
+	reclaimSlabFn func()
 	// Clock supplies the current time — the shared timex.Cell seam; nil → system time.
 	Clock *timex.Cell
 }
@@ -272,6 +277,14 @@ func (c *Config) applyDefaults() {
 	}
 	if c.statfsFn == nil {
 		c.statfsFn = syscall.Statfs
+	}
+	if c.reclaimSlabFn == nil {
+		c.reclaimSlabFn = func() {
+			_, _ = hostexec.ReclaimSelfCgroupSlab(
+				hostexec.DefaultSelfSlabThreshold,
+				hostexec.DefaultSelfSlabKeep,
+			)
+		}
 	}
 	if c.Clock == nil {
 		c.Clock = timex.NewCell(nil)

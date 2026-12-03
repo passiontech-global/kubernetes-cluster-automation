@@ -17,6 +17,12 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 )
 
+func (p *Pruner) reclaimSlab() {
+	if p.cfg.reclaimSlabFn != nil {
+		p.cfg.reclaimSlabFn()
+	}
+}
+
 // Sweep runs one prune pass over every pvc-*/shared-cache under
 // openebsRoot and updates the Concourse PVC usage gauges
 // (baggageclaim, trash, shared-cache). The name check is the orphan
@@ -78,6 +84,7 @@ func (p *Pruner) Sweep(ctx context.Context, openebsRoot string) error {
 		p.markSlowScan(now)
 	}
 	p.setTrashBytesIfUnchanged(trashIndicatorTotal, genBefore)
+	p.reclaimSlab()
 	p.cycles.WithLabelValues("ok").Inc()
 	return nil
 }
@@ -154,10 +161,7 @@ func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcD
 
 	if hasSharedCache {
 		if scRoot, err := openSubRootNoSymlink(pvcRoot, concourse.SharedCacheName); err == nil {
-			p.pruneSharedCacheRoot(ctx, scRoot, filepath.Join(pvcDisplay, concourse.SharedCacheName), doSlowScan)
-			if doSlowScan {
-				sharedCacheBytes = diskUsageRoot(ctx, scRoot)
-			}
+			sharedCacheBytes = p.pruneSharedCacheRoot(ctx, scRoot, filepath.Join(pvcDisplay, concourse.SharedCacheName), doSlowScan)
 			_ = scRoot.Close()
 		}
 	}
@@ -208,27 +212,35 @@ func (p *Pruner) processConcoursePVC(ctx context.Context, pvcRoot *os.Root, pvcD
 			baggageclaimBytes += entryBlocks(info)
 		}
 	}
+	p.reclaimSlab()
 	return baggageclaimBytes, trashBytes, sharedCacheBytes
 }
 
-func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string, doSlowScan bool) {
+func (p *Pruner) pruneSharedCacheRoot(ctx context.Context, scRoot *os.Root, scDisplay string, doSlowScan bool) uint64 {
 	log := logger().With("subsystem", "concourse-cache", "cacheRoot", scDisplay)
 	p.enforcePermsRoot(scRoot, log)
 	eff := p.escalatedLimits(scDisplay, log)
 
-	p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, log)
-
-	// pr is a full partitioned shared-cache root (<shared>/pr/<bucket>)
-	// mirroring the mainline layout: run the same bucket-aware rules so
-	// pr/mise, pr/go-mod, and pr/ci-tool are never gutted by mtime pruning,
-	// pr/go-build* keeps -a/-d protection, pr/nx gets 0755, and pr/node-deps
-	// prunes whole dirs.
-	if prRoot, err := openSubRootNoSymlink(scRoot, "pr"); err == nil {
+	// Open pr before walking scRoot so diskUsageExceptRoot inside
+	// prunePartitionBucketsRoot knows whether "pr" will be summed by
+	// prRoot directly (when pr is a real directory) vs counted as an
+	// entry on scRoot (if pr is a symlink or file).
+	prRoot, prErr := openSubRootNoSymlink(scRoot, "pr")
+	if prRoot != nil {
 		defer func() { _ = prRoot.Close() }()
+	}
+	mainBytes := p.prunePartitionBucketsRoot(ctx, scRoot, eff, doSlowScan, prErr == nil, log)
+
+	var prBytes uint64
+	if prErr == nil {
 		prLog := log.With("partition", "pr")
 		p.enforcePermsRoot(prRoot, prLog)
-		p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, prLog)
+		prBytes = p.prunePartitionBucketsRoot(ctx, prRoot, prPartitionLimits(eff), doSlowScan, false, prLog)
 	}
+	if !doSlowScan {
+		return 0
+	}
+	return mainBytes + prBytes
 }
 
 func halfMark(v int64) int64 {
@@ -254,41 +266,74 @@ func prPartitionLimits(cfg Config) Config {
 	return cfg
 }
 
-func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan bool, log *slog.Logger) {
-	// go-build: stale entries + its own size cap.
-	p.pruneGoBuildRoot(ctx, root, eff, log)
-
-	// Artifact bus: 48h files + empty dirs, then the build <key> cap.
-	for _, b := range []string{"build", "coverage"} {
-		p.pruneAgeBucketRoot(ctx, root, b, eff.ArtifactMaxAge, true, log)
+func (p *Pruner) prunePartitionBucketsRoot(ctx context.Context, root *os.Root, eff Config, doSlowScan, skipPR bool, log *slog.Logger) uint64 {
+	var walked map[string]uint64
+	if doSlowScan {
+		walked = make(map[string]uint64, 24)
+		if skipPR {
+			walked["pr"] = 0
+		}
 	}
-	p.capTopLevelDirsRoot(ctx, root, "build",
-		eff.BuildHighMark, eff.BuildLowMark, false, log)
+	record := func(name string, sz uint64, ok bool) {
+		if doSlowScan && ok {
+			walked[name] = sz
+		}
+	}
+
+	// go-build: stale entries + its own size cap (reclaims slab per cache dir).
+	p.pruneGoBuildRoot(ctx, root, eff, walked, log)
+
+	// Artifact bus: 48h files + empty dirs, plus build <key> cap in one pass.
+	sz, ok := p.pruneAndCapTopLevelDirsRoot(ctx, root, "build",
+		eff.ArtifactMaxAge, eff.BuildHighMark, eff.BuildLowMark, log)
+	record("build", sz, ok)
+	sz, ok = p.pruneAgeBucketRoot(ctx, root, "coverage", eff.ArtifactMaxAge, true, doSlowScan, log)
+	record("coverage", sz, ok)
+	p.reclaimSlab()
 
 	// affected + ytt: 72h files, no dir cleanup.
 	for _, b := range []string{"affected", "ytt"} {
-		p.pruneAgeBucketRoot(ctx, root, b, eff.StaleMaxAge, false, log)
+		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.StaleMaxAge, false, doSlowScan, log)
+		record(b, sz, ok)
 	}
 	// nx + moon + turbo task-graph caches: 8d files + empty dirs;
-	// turbo is additionally size-capped (4GiB -> 2GiB).
-	for _, b := range []string{"nx", "moon", "turbo"} {
-		p.pruneAgeBucketRoot(ctx, root, b, eff.GraphMaxAge, true, log)
+	// turbo also enforces its 4GiB -> 2GiB file cap in one pass.
+	for _, b := range []string{"nx", "moon"} {
+		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.GraphMaxAge, true, doSlowScan, log)
+		record(b, sz, ok)
 	}
-	p.capBucketFilesRoot(ctx, root, "turbo",
-		eff.TurboHighMark, eff.TurboLowMark, log)
+	sz, ok = p.pruneAndCapBucketFilesRoot(ctx, root, "turbo",
+		eff.GraphMaxAge, eff.TurboHighMark, eff.TurboLowMark, log)
+	record("turbo", sz, ok)
+	p.reclaimSlab()
 
 	// Scanner/tool/package caches: 15d files + empty dirs.
 	for _, b := range []string{"trivy", "sonar", "golangci-lint",
 		"uv", "pip", "bin", "py-tools", "bun", "uv-tools",
 		"npm", "pnpm", "cargo"} {
-		p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, log)
+		sz, ok = p.pruneAgeBucketRoot(ctx, root, b, eff.ToolMaxAge, true, doSlowScan, log)
+		record(b, sz, ok)
 	}
-	p.pruneProtoRoot(ctx, root, eff, doSlowScan, log)
-	p.pruneNodeDepsRoot(ctx, root, eff, log)
-	if doSlowScan {
-		p.pruneMiseRoot(ctx, root, eff, log)
-		p.pruneGoModRoot(ctx, root, eff, log)
+	sz, ok = p.pruneProtoRoot(ctx, root, eff, doSlowScan, log)
+	record("proto", sz, ok)
+	p.reclaimSlab()
+
+	sz, ok = p.pruneNodeDepsRoot(ctx, root, eff, doSlowScan, log)
+	record("node-deps", sz, ok)
+	p.reclaimSlab()
+
+	if !doSlowScan {
+		return 0
 	}
+	sz, ok = p.pruneMiseRoot(ctx, root, eff, log)
+	record("mise", sz, ok)
+	p.reclaimSlab()
+
+	sz, ok = p.pruneGoModRoot(ctx, root, eff, log)
+	record("go-mod", sz, ok)
+	p.reclaimSlab()
+
+	return diskUsageExceptRoot(ctx, root, walked)
 }
 
 // fsPressure returns the used percent of the filesystem holding

@@ -97,6 +97,14 @@ type cacheFile struct {
 	modTime time.Time
 }
 
+// dirBlockInfo records a non-symlink directory's relative path and
+// allocated blocks so deepest-first empty-dir collapse can subtract
+// freed directory blocks without re-walking or re-statting.
+type dirBlockInfo struct {
+	path   string
+	blocks uint64
+}
+
 // entryBlocks is the du -sk contribution of one walked entry:
 // allocated blocks (st_blocks×512). A sparse file's st.Blocks is 0
 // and that is exactly what du counts for it — falling back to
@@ -247,9 +255,9 @@ func diskUsageAndTopDirsRoot(ctx context.Context, root *os.Root) (total uint64, 
 // diskUsageAndFilesRoot walks root once to return total allocated
 // blocks (same semantics as diskUsageRoot), all regular files (unsorted
 // — callers sort via sortCacheFilesByAge only when trimming), and all
-// non-symlink subdirectory paths in pre-order (for deepest-first empty
-// directory collapse).
-func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, files []cacheFile, dirs []string) {
+// non-symlink subdirectory entries in pre-order (for deepest-first
+// empty directory collapse).
+func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, files []cacheFile, dirs []dirBlockInfo) {
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -268,7 +276,7 @@ func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, fi
 		sz := entryBlocks(info)
 		total += sz
 		if rel != "." && d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
-			dirs = append(dirs, rel)
+			dirs = append(dirs, dirBlockInfo{path: rel, blocks: sz})
 			return nil
 		}
 		if !d.IsDir() && d.Type().IsRegular() {
@@ -281,6 +289,44 @@ func diskUsageAndFilesRoot(ctx context.Context, root *os.Root) (total uint64, fi
 		return nil
 	})
 	return total, files, dirs
+}
+
+// diskUsageExceptRoot sums allocated blocks under baseRoot while
+// reusing precomputed totals for depth-1 subdirectories present in
+// preWalked (e.g. proto/cache and proto/temp already walked during
+// age-pruning) instead of re-walking them.
+func diskUsageExceptRoot(ctx context.Context, baseRoot *os.Root, preWalked map[string]uint64) uint64 {
+	if len(preWalked) == 0 {
+		return diskUsageRoot(ctx, baseRoot)
+	}
+	var total uint64
+	if fi, err := baseRoot.Stat("."); err == nil {
+		total += entryBlocks(fi)
+	}
+	entries, err := fs.ReadDir(baseRoot.FS(), ".")
+	if err != nil {
+		return total
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return total
+		}
+		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
+			if pre, ok := preWalked[e.Name()]; ok {
+				total += pre
+				continue
+			}
+			if sub, serr := openSubRootNoSymlink(baseRoot, e.Name()); serr == nil {
+				total += diskUsageRoot(ctx, sub)
+				_ = sub.Close()
+				continue
+			}
+		}
+		if info, ierr := e.Info(); ierr == nil {
+			total += entryBlocks(info)
+		}
+	}
+	return total
 }
 
 func sortCacheFilesByAge(items []cacheFile) {

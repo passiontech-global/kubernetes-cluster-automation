@@ -154,6 +154,9 @@ func (c *Collector) walkLocalPVDirs() map[string]int64 {
 		out[e.Name()] = dirSizeBytes(
 			filepath.Join(c.cfg.OpenEBSLocalDir, e.Name()),
 			localPVMaxWalkEntries)
+		if c.cfg.reclaimSlabFn != nil {
+			c.cfg.reclaimSlabFn()
+		}
 	}
 	return out
 }

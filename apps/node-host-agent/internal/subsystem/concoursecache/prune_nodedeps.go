@@ -42,17 +42,17 @@ func (p *Pruner) pruneNodeDeps(ctx context.Context, sc string, cfg Config, log *
 		return
 	}
 	defer func() { _ = scRoot.Close() }()
-	p.pruneNodeDepsRoot(ctx, scRoot, cfg, log)
+	p.pruneNodeDepsRoot(ctx, scRoot, cfg, false, log)
 }
 
-func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
+func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Config, trackSize bool, log *slog.Logger) (uint64, bool) {
 	dirRoot, err := openSubRootNoSymlink(scRoot, "node-deps")
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Warn("node-deps: cannot list dir — skipped",
 				"bucket", filepath.Join(scRoot.Name(), "node-deps"), "error", err)
 		}
-		return
+		return 0, false
 	}
 	defer func() { _ = dirRoot.Close() }()
 	now := p.cfg.Clock.Now()
@@ -61,14 +61,19 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	if err != nil {
 		log.Warn("node-deps: cannot list dir — skipped",
 			"bucket", "node-deps", "error", err)
-		return
+		if trackSize {
+			if fi, serr := dirRoot.Stat("."); serr == nil {
+				return entryBlocks(fi), true
+			}
+		}
+		return 0, false
 	}
 
 	var nlocks, lockFailed, snapshotDirs int
 	var lockErr error
 	for _, e := range entries {
 		if ctx.Err() != nil {
-			return
+			return 0, false
 		}
 		if e.Type()&fs.ModeSymlink != 0 {
 			continue
@@ -133,59 +138,78 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	}
 
 	if snapshotDirs >= 2 {
-		p.capOpenTopLevelDirsRoot(ctx, dirRoot, "node-deps",
+		rem := p.capOpenTopLevelDirsRoot(ctx, dirRoot, "node-deps",
 			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		return rem, true
 	}
+	if !trackSize || ctx.Err() != nil {
+		return 0, false
+	}
+	return diskUsageRoot(ctx, dirRoot), true
 }
 
 // pruneMiseRoot runs bounded GC on mise when its total size exceeds
 // MiseHighMark (default 10 GiB), removing oldest unused
 // installs/<tool>/<ver> dirs older than MiseMaxAge (default 30d)
 // until freed >= sz - MiseLowMark.
-func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) {
-	p.pruneVersionedToolRoot(ctx, scRoot, "mise", "installs",
-		cfg.MiseHighMark, cfg.MiseLowMark, cfg.MiseMaxAge, false, log)
+func (p *Pruner) pruneMiseRoot(ctx context.Context, scRoot *os.Root, cfg Config, log *slog.Logger) (uint64, bool) {
+	return p.pruneVersionedToolRoot(ctx, scRoot, "mise", "installs",
+		cfg.MiseHighMark, cfg.MiseLowMark, cfg.MiseMaxAge, false, nil, log)
 }
 
 // pruneProtoRoot protects proto/bin shims and versioned tool binaries from
 // 15d archive-mtime deletion: only proto/{cache,temp} age-prune at ToolMaxAge,
 // while proto/tools/<tool>/<ver> undergoes bounded GC at MiseMaxAge honoring
 // .last-used mtimes when present.
-func (p *Pruner) pruneProtoRoot(ctx context.Context, scRoot *os.Root, cfg Config, doSlowScan bool, log *slog.Logger) {
+func (p *Pruner) pruneProtoRoot(ctx context.Context, scRoot *os.Root, cfg Config, doSlowScan bool, log *slog.Logger) (uint64, bool) {
 	protoRoot, err := openSubRootNoSymlink(scRoot, "proto")
 	if err != nil {
-		return
+		return 0, false
+	}
+	defer func() { _ = protoRoot.Close() }()
+	var preWalked map[string]uint64
+	if doSlowScan {
+		preWalked = make(map[string]uint64, 2)
 	}
 	for _, sub := range []string{"cache", "temp"} {
 		if subRoot, serr := openSubRootNoSymlink(protoRoot, sub); serr == nil {
-			deleted, dirs := p.deleteOldFilesRoot(ctx, subRoot, "proto/"+sub, cfg.ToolMaxAge, true, log)
-			if deleted > 0 {
-				p.unlinkEmptyDirsRoot(ctx, subRoot, "proto/"+sub, dirs, log)
-			}
+			subSz := p.pruneOpenAgeBucketRoot(ctx, subRoot, "proto/"+sub, cfg.ToolMaxAge, true, doSlowScan, log)
 			_ = subRoot.Close()
+			if doSlowScan && ctx.Err() == nil {
+				preWalked[sub] = subSz
+			}
 		}
 	}
-	_ = protoRoot.Close()
-	if !doSlowScan {
-		return
+	if !doSlowScan || ctx.Err() != nil {
+		return 0, false
 	}
-	p.pruneVersionedToolRoot(ctx, scRoot, "proto", "tools",
-		halfMark(cfg.MiseHighMark), halfMark(cfg.MiseLowMark), cfg.MiseMaxAge, true, log)
+	return p.pruneVersionedToolOpenRoot(ctx, protoRoot, "proto", "tools",
+		halfMark(cfg.MiseHighMark), halfMark(cfg.MiseLowMark), cfg.MiseMaxAge, true, preWalked, log)
 }
 
-func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, log *slog.Logger) {
+func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
 	baseRoot, err := openSubRootNoSymlink(scRoot, bucket)
 	if err != nil {
-		return
+		return 0, false
 	}
 	defer func() { _ = baseRoot.Close() }()
-	sz := diskUsageRoot(ctx, baseRoot)
-	if ctx.Err() != nil || int64(sz) <= highMark {
-		return
+	return p.pruneVersionedToolOpenRoot(ctx, baseRoot, bucket, subDir, highMark, lowMark, maxAge, checkLastUsed, preWalked, log)
+}
+
+func (p *Pruner) pruneVersionedToolOpenRoot(ctx context.Context, baseRoot *os.Root, bucket, subDir string, highMark, lowMark int64, maxAge time.Duration, checkLastUsed bool, preWalked map[string]uint64, log *slog.Logger) (uint64, bool) {
+	sz := diskUsageExceptRoot(ctx, baseRoot, preWalked)
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	if int64(sz) <= highMark {
+		return sz, true
 	}
 	installsRoot, err := openSubRootNoSymlink(baseRoot, subDir)
 	if err != nil {
-		return
+		return sz, true
 	}
 	defer func() { _ = installsRoot.Close() }()
 
@@ -199,11 +223,11 @@ func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bu
 	var candidates []toolCandidate
 	tools, err := fs.ReadDir(installsRoot.FS(), ".")
 	if err != nil {
-		return
+		return sz, true
 	}
 	for _, te := range tools {
 		if ctx.Err() != nil {
-			return
+			return 0, false
 		}
 		if !te.IsDir() || te.Type()&fs.ModeSymlink != 0 {
 			continue
@@ -217,7 +241,7 @@ func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bu
 			for _, ve := range vers {
 				if ctx.Err() != nil {
 					_ = toolRoot.Close()
-					return
+					return 0, false
 				}
 				if !ve.IsDir() || ve.Type()&fs.ModeSymlink != 0 {
 					continue
@@ -284,4 +308,5 @@ func (p *Pruner) pruneVersionedToolRoot(ctx context.Context, scRoot *os.Root, bu
 			"beforeGiB", float64(sz)/(1<<30),
 			"freedGiB", float64(freed)/(1<<30))
 	}
+	return sz - uint64(freed), true
 }

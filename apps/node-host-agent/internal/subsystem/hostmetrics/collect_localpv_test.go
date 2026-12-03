@@ -49,6 +49,42 @@ func TestLocalPVDirBytes(t *testing.T) {
 	}
 }
 
+func TestLocalPVWalkReclaimsSlabOnlyOnWalk(t *testing.T) {
+	cfg, _ := fixture(t)
+	root := t.TempDir()
+	cfg.OpenEBSLocalDir = root
+	cfg.LocalPVScanInterval = 15 * time.Minute
+	now := time.Now()
+	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	reclaims := 0
+	cfg.reclaimSlabFn = func() { reclaims++ }
+
+	for _, pvc := range []string{"pvc-111", "pvc-222"} {
+		if err := os.MkdirAll(filepath.Join(root, pvc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		testutil.WriteFile(t, filepath.Join(root, pvc, "data.bin"), strings.Repeat("a", 64))
+	}
+
+	c := New(cfg)
+	if got, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
+		map[string]string{"node": "node-a", "pvc_volume": "pvc-111"}); !ok || got != 64 {
+		t.Fatalf("pvc-111 bytes=%v ok=%v want 64", got, ok)
+	}
+	if reclaims != 2 {
+		t.Fatalf("reclaims after initial walk = %d, want 2 (once per pvc-*)", reclaims)
+	}
+
+	// Within cache window: no fresh walk, no extra slab reclaim.
+	if _, ok := metricValue(t, c, "node_host_agent_localpv_dir_bytes",
+		map[string]string{"node": "node-a", "pvc_volume": "pvc-222"}); !ok {
+		t.Fatal("missing pvc-222 metric")
+	}
+	if reclaims != 2 {
+		t.Fatalf("reclaims changed on cached scrape: got %d, want 2", reclaims)
+	}
+}
+
 // TestLocalPVDirBytesMissingRoot: an absent OpenEBS root emits no
 // series at all — "no local-path volumes" stays distinguishable
 // from "zero bytes".

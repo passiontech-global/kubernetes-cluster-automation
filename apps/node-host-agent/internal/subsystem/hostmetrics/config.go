@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/k0sconfig"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
@@ -275,6 +276,10 @@ type Config struct {
 	// hermetic ramEpochs enumeration testing (nil in production →
 	// c.state.RAMLatches when latchExistsFn is nil).
 	ramLatchesFn func() []string
+	// reclaimSlabFn trims this container's cgroup v2 reclaimable
+	// slab after heavy directory walks — seam for tests;
+	// nil → hostexec.ReclaimSelfCgroupSlab(DefaultSelfSlabThreshold, DefaultSelfSlabKeep).
+	reclaimSlabFn func()
 }
 
 func (c *Config) applyDefaults() {
@@ -531,5 +536,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.kmsgDevicePaths == nil {
 		c.kmsgDevicePaths = defaultKmsgDevicePaths
+	}
+	if c.reclaimSlabFn == nil {
+		c.reclaimSlabFn = func() {
+			_, _ = hostexec.ReclaimSelfCgroupSlab(
+				hostexec.DefaultSelfSlabThreshold,
+				hostexec.DefaultSelfSlabKeep,
+			)
+		}
 	}
 }
