@@ -34,16 +34,20 @@ type DocReport struct {
 	Missing        []string
 	Unresolved     []string
 	RawReads       []string
+	Stragglers     []string
+	DupDecls       []string
 }
 
 // Failures returns all failure messages across MissingAnchors, Missing,
-// Unresolved, and RawReads in deterministic order.
+// Unresolved, RawReads, Stragglers, and DupDecls in deterministic order.
 func (r DocReport) Failures() []string {
-	out := make([]string, 0, len(r.MissingAnchors)+len(r.Missing)+len(r.Unresolved)+len(r.RawReads))
+	out := make([]string, 0, len(r.MissingAnchors)+len(r.Missing)+len(r.Unresolved)+len(r.RawReads)+len(r.Stragglers)+len(r.DupDecls))
 	out = append(out, r.MissingAnchors...)
 	out = append(out, r.Missing...)
 	out = append(out, r.Unresolved...)
 	out = append(out, r.RawReads...)
+	out = append(out, r.Stragglers...)
+	out = append(out, r.DupDecls...)
 	return out
 }
 
@@ -100,6 +104,16 @@ func CheckDocCoverage(res Result, doc []byte, opts DocCheckOptions) DocReport {
 	for _, r := range res.RawReads {
 		rep.RawReads = append(rep.RawReads,
 			fmt.Sprintf("raw env read at %s — read the knob through an envx.* helper so envdoc coverage (and %s) applies", r, label))
+	}
+
+	for _, s := range res.Stragglers {
+		rep.Stragglers = append(rep.Stragglers,
+			fmt.Sprintf("raw contract literal at %s — reference the contract constant instead", s))
+	}
+
+	for _, d := range res.DupDecls {
+		rep.DupDecls = append(rep.DupDecls,
+			fmt.Sprintf("duplicate contract constant declaration at %s — declare env constants only in the contract package", d))
 	}
 
 	return rep

@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // bindPos identifies which side of a `for K, V := range X` a name
@@ -42,22 +45,28 @@ type rangeFrame struct {
 // package const table, the registry/envx directory flags, the
 // lexical declaration scopes, and the live range-binding stack.
 type fileScan struct {
-	fset         *token.FileSet
-	res          *Result
-	consts       map[string]string
-	envxNames    []string
-	envxDot      bool
-	osNames      []string
-	osDot        bool
-	inEnvx       bool
-	inRegistry   bool
-	allowRawOS   bool
-	helpers      map[string]bool
-	site         func(fset *token.FileSet, pos token.Pos) string
-	record       func(fset *token.FileSet, value string, pos token.Pos)
-	stack        []*rangeFrame
-	scopes       []map[string]bool
-	pendingKnobs map[*ast.CompositeLit]bool
+	fset               *token.FileSet
+	res                *Result
+	consts             map[string]string
+	envxNames          []string
+	envxDot            bool
+	osNames            []string
+	osDot              bool
+	inEnvx             bool
+	inRegistry         bool
+	allowRawOS         bool
+	helpers            map[string]bool
+	site               func(fset *token.FileSet, pos token.Pos) string
+	record             func(fset *token.FileSet, value string, pos token.Pos)
+	stack              []*rangeFrame
+	scopes             []map[string]bool
+	pendingKnobs       map[*ast.CompositeLit]bool
+	pkgDir             string
+	contract           Contract
+	contractImportPath string
+	contractNames      []string
+	contractConstPfx   string
+	contractRE         *regexp.Regexp
 }
 
 type visitFrame struct {
@@ -195,6 +204,16 @@ func (s *fileScan) inspect(n ast.Node) visitFrame {
 		}
 	case *ast.CallExpr:
 		s.scanCall(e)
+	case *ast.BasicLit:
+		if s.contractRE != nil && e.Kind == token.STRING {
+			if val, err := strconv.Unquote(e.Value); err == nil && s.contractRE.MatchString(val) {
+				s.res.Stragglers = append(s.res.Stragglers,
+					fmt.Sprintf("%s (%q)", s.site(s.fset, e.Pos()), val))
+				s.addPackageRef(s.pkgDir, val, e.Pos())
+			}
+		}
+	case *ast.SelectorExpr:
+		s.scanContractSelector(e)
 	case *ast.KeyValueExpr:
 		if s.inRegistry {
 			if key, ok := e.Key.(*ast.Ident); ok && key.Name == "GateEnv" {
@@ -203,6 +222,38 @@ func (s *fileScan) inspect(n ast.Node) visitFrame {
 		}
 	}
 	return frame
+}
+
+func (s *fileScan) resolveContractSelector(e *ast.SelectorExpr) (val string, isContractPkg bool, resolved bool) {
+	if s.contractImportPath == "" || len(s.contractNames) == 0 {
+		return "", false, false
+	}
+	recv, ok := e.X.(*ast.Ident)
+	if !ok || !slices.Contains(s.contractNames, recv.Name) || s.isLocalAt(recv.Name, e.Pos()) {
+		return "", false, false
+	}
+	v, ok := s.contract.ByConst[e.Sel.Name]
+	return v, true, ok
+}
+
+func (s *fileScan) scanContractSelector(e *ast.SelectorExpr) {
+	v, isContractPkg, resolved := s.resolveContractSelector(e)
+	if !isContractPkg {
+		return
+	}
+	sel := e.Sel.Name
+	if s.contractConstPfx != "" && !strings.HasPrefix(sel, s.contractConstPfx) {
+		return
+	}
+	if resolved {
+		s.record(s.fset, v, e.Pos())
+		return
+	}
+	if !s.contract.Declared[sel] {
+		recv := e.X.(*ast.Ident)
+		s.res.Unresolved = append(s.res.Unresolved,
+			fmt.Sprintf("%s (%s.%s)", s.site(s.fset, e.Pos()), recv.Name, sel))
+	}
 }
 
 // scanRange classifies a `for ... range X` binding: a composite
@@ -338,6 +389,12 @@ func (s *fileScan) scanRangeCover(elts []ast.Expr) (cover, dyn bool) {
 			} else {
 				dyn = true
 			}
+		case *ast.SelectorExpr:
+			if _, _, ok := s.resolveContractSelector(v); ok {
+				cover = true
+			} else {
+				dyn = true
+			}
 		case *ast.BinaryExpr, *ast.ParenExpr:
 			if _, ok := evalStaticStringExpr(v, s.resolvePkgConst); ok {
 				cover = true
@@ -374,6 +431,10 @@ func (s *fileScan) scanRangeElt(elt ast.Expr, pos token.Pos) {
 		}
 	case *ast.Ident:
 		if c, ok := s.resolvePkgConst(v); ok {
+			s.record(s.fset, c, pos)
+		}
+	case *ast.SelectorExpr:
+		if c, _, ok := s.resolveContractSelector(v); ok {
 			s.record(s.fset, c, pos)
 		}
 	case *ast.BinaryExpr, *ast.ParenExpr:
@@ -493,8 +554,12 @@ func (s *fileScan) addKey(expr ast.Expr, pos token.Pos) bool {
 			fmt.Sprintf("%s (%s)", s.site(s.fset, pos), k.Name))
 		return false
 	case *ast.SelectorExpr:
+		if v, _, ok := s.resolveContractSelector(k); ok {
+			s.record(s.fset, v, pos)
+			return true
+		}
 		// Selector (e.g. envnames.EnvFoo) — kept quiet when another
-		// package owns the constant table.
+		// package owns the constant table (or handled by scanContractSelector).
 		return false
 	default:
 		// Any other dynamic expression (CallExpr, IndexExpr, etc.)

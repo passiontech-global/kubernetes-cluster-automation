@@ -41,6 +41,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -87,6 +88,24 @@ type Options struct {
 	// slash-separated path relative to Root ("internal/envdoc") —
 	// return true to prune the walk there.
 	SkipDir func(rel string) bool
+	// ContractDir, when non-empty, points to the env-contract package
+	// directory (resolved relative to Root when relative, or absolute)
+	// parsed via CollectContract. Enables *ast.SelectorExpr resolution
+	// for constants imported from ContractImportPath.
+	ContractDir string
+	// ContractImportPath is the Go import path of ContractDir. Files
+	// importing it resolve <alias>.<Const> selector expressions through
+	// the parsed Contract (dot imports fail with an error).
+	ContractImportPath string
+	// ContractPrefix, when non-empty (e.g. "NODE_HOST_AGENT_"), enables
+	// straggler raw-literal and duplicate-const-declaration detection
+	// for string literals matching ^<ContractPrefix>[A-Z0-9_]+$ outside
+	// ContractDir (and filters CollectContract to that prefix).
+	ContractPrefix string
+	// ContractConstPrefix optionally overrides the required constant
+	// name prefix enforced by CollectContract (defaults to "Env" when
+	// ContractPrefix is non-empty).
+	ContractConstPrefix string
 }
 
 // Result is one ScanTree run's output.
@@ -103,6 +122,18 @@ type Result struct {
 	// os.Getenv/LookupEnv/ExpandEnv calls seen while AllowRawOS was
 	// false — each is an env read invisible to doc coverage.
 	RawReads []string
+	// Contract holds the parsed Contract when Options.ContractDir was set.
+	Contract Contract
+	// Stragglers lists `rel/file.go:line ("LITERAL")` sites where a raw
+	// literal matching Options.ContractPrefix appeared outside ContractDir.
+	Stragglers []string
+	// DupDecls lists `rel/file.go:line (ConstName)` sites where a const
+	// declaration outside ContractDir holds a ContractPrefix literal.
+	DupDecls []string
+	// PackageRefs groups every resolved reference by package dir
+	// ("cmd/agent", "internal/subsystem/hubsync") -> env var name ->
+	// base filename -> minimum line number referencing it in that file.
+	PackageRefs map[string]map[string]map[string]int
 }
 
 // ScanTree walks every directory under opts.Root (pruned by
@@ -111,19 +142,30 @@ type Result struct {
 // Every failure is returned as an error — a coverage scan that
 // quietly finds nothing is worse than no scan.
 func ScanTree(opts Options) (Result, error) {
-	res := Result{Referenced: map[string]string{}}
-	helpers, err := EnvxHelpers(opts.EnvxDir)
-	if err != nil {
-		return res, err
+	res := Result{
+		Referenced:  map[string]string{},
+		PackageRefs: map[string]map[string]map[string]int{},
+	}
+
+	var helpers map[string]bool
+	var err error
+	if opts.EnvxDir != "" || opts.ContractDir == "" {
+		helpers, err = EnvxHelpers(opts.EnvxDir)
+		if err != nil {
+			return res, err
+		}
 	}
 
 	rootAbs, err := filepath.Abs(opts.Root)
 	if err != nil {
 		return res, fmt.Errorf("envdoc: abs root %s: %w", opts.Root, err)
 	}
-	envxDirAbs, err := filepath.Abs(opts.EnvxDir)
-	if err != nil {
-		return res, fmt.Errorf("envdoc: abs envx dir %s: %w", opts.EnvxDir, err)
+	envxDirAbs := ""
+	if opts.EnvxDir != "" {
+		envxDirAbs, err = filepath.Abs(opts.EnvxDir)
+		if err != nil {
+			return res, fmt.Errorf("envdoc: abs envx dir %s: %w", opts.EnvxDir, err)
+		}
 	}
 	registryAbs := ""
 	if opts.RegistryDir != "" {
@@ -131,6 +173,23 @@ func ScanTree(opts Options) (Result, error) {
 			return res, fmt.Errorf("envdoc: abs registry dir %s: %w", opts.RegistryDir, err)
 		}
 	}
+
+	contractAbs := ""
+	constPrefix := opts.ContractConstPrefix
+	if constPrefix == "" && opts.ContractPrefix != "" {
+		constPrefix = "Env"
+	}
+	if opts.ContractDir != "" {
+		contractAbs, err = resolveDirRelativeOrAbs(rootAbs, opts.ContractDir)
+		if err != nil {
+			return res, fmt.Errorf("envdoc: abs contract dir %s: %w", opts.ContractDir, err)
+		}
+		res.Contract, err = CollectContract(contractAbs, opts.ContractPrefix, constPrefix)
+		if err != nil {
+			return res, err
+		}
+	}
+	contractRE := contractValueRegexp(opts.ContractPrefix)
 
 	// Collect every directory under Root — the module's whole Go
 	// surface (cmd/*, internal/*, …); *_test.go files and the
@@ -157,6 +216,7 @@ func ScanTree(opts Options) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("envdoc: walk %s: %w", rootAbs, err)
 	}
+	slices.Sort(dirs)
 
 	// site renders a position Root-relative so failure messages read
 	// like every other path in the repo.
@@ -169,16 +229,6 @@ func ScanTree(opts Options) (Result, error) {
 		return fmt.Sprintf("%s:%d", filepath.ToSlash(rel), p.Line)
 	}
 
-	record := func(fset *token.FileSet, value string, pos token.Pos) {
-		if !envNameRE.MatchString(value) {
-			return
-		}
-		if _, seen := res.Referenced[value]; seen {
-			return
-		}
-		res.Referenced[value] = site(fset, pos)
-	}
-
 	// One fileScan + rangeVisitor reused across the whole walk: the
 	// fields a dir/file changes are reset in place, and the visitor
 	// is one allocation for the run instead of one per AST node
@@ -187,15 +237,36 @@ func ScanTree(opts Options) (Result, error) {
 	// per-file state before, and the frame push/pop discipline is
 	// identical (see rangeVisitor).
 	scan := &fileScan{
-		res:        &res,
-		allowRawOS: opts.AllowRawOS,
-		helpers:    helpers,
-		site:       site,
-		record:     record,
+		res:                &res,
+		allowRawOS:         opts.AllowRawOS,
+		helpers:            helpers,
+		site:               site,
+		contract:           res.Contract,
+		contractImportPath: opts.ContractImportPath,
+		contractConstPfx:   constPrefix,
+		contractRE:         contractRE,
+	}
+	scan.record = func(fset *token.FileSet, value string, pos token.Pos) {
+		if !envNameRE.MatchString(value) {
+			return
+		}
+		scan.addPackageRef(scan.pkgDir, value, pos)
+		if _, seen := res.Referenced[value]; seen {
+			return
+		}
+		res.Referenced[value] = site(fset, pos)
 	}
 	visitor := &rangeVisitor{s: scan}
 
 	for _, dir := range dirs {
+		dirAbs, err := filepath.Abs(dir)
+		if err != nil {
+			return res, fmt.Errorf("envdoc: abs dir %s: %w", dir, err)
+		}
+		if contractAbs != "" && dirAbs == contractAbs {
+			continue
+		}
+
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return res, fmt.Errorf("envdoc: read dir %s: %w", dir, err)
@@ -203,16 +274,19 @@ func ScanTree(opts Options) (Result, error) {
 
 		fset := token.NewFileSet()
 		var files []*ast.File
+		var filePaths []string
 		for _, e := range entries {
 			name := e.Name()
 			if e.IsDir() || filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") {
 				continue
 			}
-			f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+			fullPath := filepath.Join(dir, name)
+			f, err := parser.ParseFile(fset, fullPath, nil, 0)
 			if err != nil {
-				return res, fmt.Errorf("envdoc: parse %s: %w", filepath.Join(dir, name), err)
+				return res, fmt.Errorf("envdoc: parse %s: %w", fullPath, err)
 			}
 			files = append(files, f)
+			filePaths = append(filePaths, fullPath)
 		}
 		if len(files) == 0 {
 			continue
@@ -220,16 +294,27 @@ func ScanTree(opts Options) (Result, error) {
 
 		scan.fset = fset
 		scan.consts = PackageStringConsts(files)
-		dirAbs, err := filepath.Abs(dir)
-		if err != nil {
-			return res, fmt.Errorf("envdoc: abs dir %s: %w", dir, err)
-		}
 		scan.inRegistry = registryAbs != "" && dirAbs == registryAbs
-		scan.inEnvx = dirAbs == envxDirAbs
+		scan.inEnvx = envxDirAbs != "" && dirAbs == envxDirAbs
+		relDir, err := filepath.Rel(rootAbs, dirAbs)
+		if err != nil {
+			relDir = dirAbs
+		}
+		scan.pkgDir = filepath.ToSlash(relDir)
 
-		for _, f := range files {
+		for idx, f := range files {
 			scan.envxNames, scan.envxDot = importLocalNames(f, EnvxImportPath)
 			scan.osNames, scan.osDot = importLocalNames(f, "os")
+			if opts.ContractImportPath != "" {
+				var contractDot bool
+				scan.contractNames, contractDot = importLocalNames(f, opts.ContractImportPath)
+				if contractDot {
+					return res, fmt.Errorf("envdoc: %s dot-imports %s — env consts must stay qualified so the coverage scan can see them", filePaths[idx], opts.ContractImportPath)
+				}
+			} else {
+				scan.contractNames = nil
+			}
+			scan.scanContractDupDecls(f)
 			// Reset the per-file walk state instead of re-allocating
 			// the scan (and a visitor per AST node) for every file —
 			// the stack slices are balanced-empty between walks, so a
