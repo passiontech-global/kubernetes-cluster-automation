@@ -50,7 +50,7 @@ func (f *fakeClock) Advance(d time.Duration) {
 
 func TestResourcesBuildsIndex(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -74,11 +74,11 @@ func TestResourcesBuildsIndex(t *testing.T) {
 
 func TestResourcesCachesUntilTTL(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:  stub.srv.URL,
 		Team:     "main",
 		IndexTTL: time.Hour,
-	}
+	})
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestResourcesCachesUntilTTL(t *testing.T) {
 func TestResourcesStaleFallback(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestResourcesStaleFallback(t *testing.T) {
 func TestResourcesFailedRefreshBacksOff(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestResourcesFailedRefreshBacksOff(t *testing.T) {
 func TestFetchIndexRetainsResourcesForFailedPipeline(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestFetchIndexRetainsResourcesForFailedPipeline(t *testing.T) {
 func TestFetchIndexDropsPipelineGoneFromList(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestFetchIndexDropsPipelineGoneFromList(t *testing.T) {
 func TestRefreshBypassesTTL(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	index, err := c.Resources(t.Context())
 	if err != nil || len(index) != 4 {
@@ -263,7 +263,7 @@ func TestRefreshThrottleOwnsItsClock(t *testing.T) {
 	// delivery needs the network, not the cached index.
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
@@ -291,7 +291,7 @@ func TestResourcesBackoffOwnsItsClock(t *testing.T) {
 	// Refresh's stamp for a whole extra TTL window.
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", now: clk.Now})
 
 	// Warm through Refresh: lastForceRefreshAt is fresh, lastAttemptAt
 	// stays zero.
@@ -321,7 +321,7 @@ func TestFetchIndexColdStartListingFailureErrors(t *testing.T) {
 	// the TTL window, silently dropping build triggers.
 	stub := newATCStub(t, stubRoutes())
 	stub.fail("/api/v1/teams/main/pipelines/p1/config", 500)
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour})
 
 	if _, err := c.Resources(t.Context()); err == nil {
 		t.Fatal("Resources want error — the index is incomplete")
@@ -361,7 +361,7 @@ func TestFetchIndexNewPipelineListingFailureServesStale(t *testing.T) {
 	// rather than caching an incomplete view.
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestFetchIndexNewPipelineListingFailureServesStale(t *testing.T) {
 
 func TestRefreshThrottled(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main"})
 
 	// The first Refresh always fetches (index never built).
 	if _, err := c.Refresh(t.Context()); err != nil {
@@ -404,7 +404,7 @@ func TestRefreshThrottled(t *testing.T) {
 func TestRefreshFailedAttemptBacksOff(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", now: clk.Now})
 
 	// Warm the index, then age the last forced-refresh attempt AND the
 	// fetch timestamp out of their throttle windows and break the ATC:
@@ -441,7 +441,7 @@ func TestEmptyIndexIsCached(t *testing.T) {
 		"/api/v1/teams/main/pipelines":           `[{"name":"p1"}]`,
 		"/api/v1/teams/main/pipelines/p1/config": `{"config":{"resources":[]}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -474,7 +474,7 @@ func TestResourcesConcurrentCallerServedStaleMidFetch(t *testing.T) {
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	defer closeRelease()
 	srv, entered, _ := slowATC(t, release, 2)
-	c := &Client{BaseURL: srv.URL, Team: "main", IndexTTL: time.Hour}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", IndexTTL: time.Hour})
 
 	// Warm index, then age the stamps so the next Resources must
 	// refetch (TTL expired) but the fetch itself blocks at the ATC.
@@ -535,7 +535,7 @@ func TestResourcesColdStartCallersShareOneFetch(t *testing.T) {
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	defer closeRelease()
 	srv, entered, pipelinesHits := slowATC(t, release, 1)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	const callers = 8
 	errs := make(chan error, callers)
@@ -585,7 +585,7 @@ func TestResourcesColdStartWaitRespectsContext(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	srv, entered, _ := slowATC(t, release, 1)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	go func() { _, _ = c.Resources(t.Context()) }()
 	waitInFlight(t, entered)
@@ -602,7 +602,7 @@ func TestRefreshConcurrentCallerJoinsInFlightFetch(t *testing.T) {
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	defer closeRelease()
 	srv, entered, pipelinesHits := slowATC(t, release, 1)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	first := make(chan error, 1)
 	go func() {
@@ -645,7 +645,7 @@ func TestRefreshManyConcurrentCallersSingleFetch(t *testing.T) {
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	defer closeRelease()
 	srv, entered, pipelinesHits := slowATC(t, release, 1)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	const callers = 4
 	errs := make(chan error, callers)
@@ -670,7 +670,7 @@ func TestRefreshManyConcurrentCallersSingleFetch(t *testing.T) {
 func TestFetchIndexPipeline404DropsGhosts(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", now: clk.Now})
 	// Seed the index so prevByPipeline carries p2's last-known
 	// resources into the next fetch.
 	if _, err := c.Resources(t.Context()); err != nil {
@@ -704,7 +704,7 @@ func TestFetchIndexUsesCallerSnapshotForCarryover(t *testing.T) {
 	// snapshot passed in, not from live client state — it now runs
 	// outside the mutex.
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main"})
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +750,7 @@ func TestFetchIndexManyPipelinesErrorsDoNotDeadlock(t *testing.T) {
 			stub.fail(path, http.StatusInternalServerError)
 		}
 	}
-	c := &Client{BaseURL: stub.srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main"})
 
 	done := make(chan error, 1)
 	go func() {
@@ -780,7 +780,7 @@ func TestIndexFreshnessMetrics(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	RegisterMetrics(reg)
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	errBefore := testutil.ToFloat64(indexFetchErrorsTotal)
 
@@ -878,7 +878,7 @@ func TestResourcesCallerCancelNotAnATCFailure(t *testing.T) {
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(srv.Close)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	errBefore := testutil.ToFloat64(indexFetchErrorsTotal)
 	park()
@@ -973,7 +973,7 @@ func TestColdStartWaiterSurfacesFlightError(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
-	c := &Client{BaseURL: srv.URL, Team: "main", NegCacheTTL: 5 * time.Second}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", NegCacheTTL: 5 * time.Second})
 
 	errBefore := testutil.ToFloat64(indexFetchErrorsTotal)
 	errs := make(chan error, 2)
@@ -1028,8 +1028,8 @@ func TestFetchIndexInstancedPipeline(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p",
-		WebhookToken: "tok"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p",
+		WebhookToken: "tok"})
 	index, err := c.Resources(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1087,7 +1087,7 @@ func TestFetchIndexSkipsArchived(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"})
 	index, err := c.Resources(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1129,7 +1129,7 @@ func TestResourcesColdStartJoinerDeadlineFallback(t *testing.T) {
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	defer closeRelease()
 	srv, entered, _ := slowATC(t, release, 1)
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 
 	go func() { _, _ = c.Resources(t.Context()) }()
 	waitInFlight(t, entered)
@@ -1144,7 +1144,7 @@ func TestResourcesColdStartJoinerDeadlineFallback(t *testing.T) {
 func TestEnsureIndexAndRefreshIndex(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Hour, now: clk.Now})
 
 	if err := c.EnsureIndex(t.Context()); err != nil {
 		t.Fatalf("EnsureIndex: %v", err)
@@ -1171,7 +1171,7 @@ func TestRunFetchPanicRecoversAndUnblocksWaiters(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var pipelineCalls atomic.Int32
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL: "http://atc.example",
 		Team:    "main",
 		now:     clk.Now,
@@ -1205,7 +1205,7 @@ func TestRunFetchPanicRecoversAndUnblocksWaiters(t *testing.T) {
 				}, nil
 			}),
 		},
-	}
+	})
 
 	leaderErr := make(chan error, 1)
 	go func() {
@@ -1266,7 +1266,7 @@ func TestRunFetchPanicRecoversAndUnblocksWaiters(t *testing.T) {
 func TestRefreshPanicRecovers(t *testing.T) {
 	clk := newFakeClock()
 	var pipelineCalls atomic.Int32
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:  "http://atc.example",
 		Team:     "main",
 		IndexTTL: time.Hour,
@@ -1299,7 +1299,7 @@ func TestRefreshPanicRecovers(t *testing.T) {
 				}, nil
 			}),
 		},
-	}
+	})
 
 	if err := c.EnsureIndex(t.Context()); err != nil {
 		t.Fatalf("initial EnsureIndex: %v", err)
@@ -1328,7 +1328,7 @@ func TestFetchIndexIncrementalRefreshByLastUpdated(t *testing.T) {
 		"/api/v1/teams/main/pipelines/p_empty/config": `{"config":{"resources":[{"name":"tick","type":"time","source":{"interval":"1m"}}]}}`,
 	})
 	clk := newFakeClock()
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now})
 
 	// 1. Cold start fetches /config for all 4 pipelines.
 	idx1, err := c.Resources(t.Context())
@@ -1459,7 +1459,7 @@ func TestFetchIndexSameSecondLastUpdatedNotSkipped(t *testing.T) {
 		"/api/v1/teams/main/pipelines":           `[{"name":"p1","last_updated":1000}]`,
 		"/api/v1/teams/main/pipelines/p1/config": p1Body,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now})
 
 	// Cold start at t=1000 fetches p1/config (last_updated=1000).
 	if _, err := c.Resources(t.Context()); err != nil {
@@ -1503,7 +1503,7 @@ func TestFetchIndexPeriodicFullSweep(t *testing.T) {
 		"/api/v1/teams/main/pipelines":           `[{"name":"p1","last_updated":100}]`,
 		"/api/v1/teams/main/pipelines/p1/config": p1Body,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatalf("initial Resources err = %v", err)
@@ -1542,7 +1542,7 @@ func TestRefreshJoiningIncrementalFlightStillForcesConfigFetch(t *testing.T) {
 	releaseInc := make(chan struct{})
 	var blockInc atomic.Bool
 
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:            "http://atc.example",
 		Team:               "main",
 		IndexTTL:           time.Minute,
@@ -1586,7 +1586,7 @@ func TestRefreshJoiningIncrementalFlightStillForcesConfigFetch(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
 			}),
 		},
-	}
+	})
 
 	// 1. Warm the index at t=5000 (cold start = full /config fetch).
 	if err := c.EnsureIndex(t.Context()); err != nil {
@@ -1646,7 +1646,7 @@ func TestFetchIndexAllToFetchFailedWithSkippedPipelineErrors(t *testing.T) {
 		"/api/v1/teams/main/pipelines/p2/config": p2Body,
 		"/api/v1/teams/main/pipelines/p3/config": `{"config":{"resources":[{"name":"r3","type":"git","source":{"uri":"https://github.com/org/p3"}}]}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatalf("initial Resources err = %v", err)
@@ -1696,7 +1696,7 @@ func TestZeroRepoPipelineWithPriorScan500DoesNotAbortRefresh(t *testing.T) {
 		"/api/v1/teams/main/pipelines/p-git/config":   p2Body,
 		"/api/v1/teams/main/pipelines/p-empty/config": `{"config":{"resources":[{"name":"tick","type":"time","source":{"interval":"1h"}}]}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", IndexTTL: time.Minute, now: clk.Now})
 
 	if _, err := c.Resources(t.Context()); err != nil {
 		t.Fatalf("initial Resources err = %v", err)
@@ -1754,7 +1754,7 @@ func TestFetchIndexWorkerPanicRecovers(t *testing.T) {
 
 	var panicAll atomic.Bool
 	panicAll.Store(true)
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL: "http://atc.example",
 		Team:    "main",
 		HTTP: &http.Client{
@@ -1781,7 +1781,7 @@ func TestFetchIndexWorkerPanicRecovers(t *testing.T) {
 				}, nil
 			}),
 		},
-	}
+	})
 
 	done := make(chan error, 1)
 	go func() {

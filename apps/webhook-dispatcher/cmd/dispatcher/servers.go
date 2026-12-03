@@ -205,8 +205,8 @@ func serveAndShutdownWithPprof(ctx context.Context, publicSrv, internalSrv, ppro
 	// Fan-outs are done (or abandoned) — drop the keep-alive
 	// connections the ATC client pooled during dispatch so the process
 	// exits without lingering sockets.
-	if client != nil && client.HTTP != nil {
-		client.HTTP.CloseIdleConnections()
+	if client != nil {
+		client.CloseIdleConnections()
 	}
 	return exitErr
 }

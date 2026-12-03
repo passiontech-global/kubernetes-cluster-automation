@@ -87,7 +87,7 @@ func TestMintExpiresInClamp(t *testing.T) {
 			defer srv.Close()
 
 			clk := newFakeClock()
-			c := &Client{BaseURL: srv.URL, User: "u", Password: "p", now: clk.Now}
+			c := mustNewClient(t, Config{BaseURL: srv.URL, User: "u", Password: "p", now: clk.Now})
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
 			if _, err := c.authorize(t.Context(), req); err != nil {
 				t.Fatal(err)
@@ -189,14 +189,14 @@ func TestCheckWebhookCrossOriginRedirectBlocked(t *testing.T) {
 	}))
 	defer atc.Close()
 
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:      atc.URL,
 		Team:         "main",
 		WebhookToken: "secret",
 		HTTP: &http.Client{
 			CheckRedirect: SameOriginRedirectPolicy(atc.URL),
 		},
-	}
+	})
 	code, err := c.CheckWebhook(t.Context(), Resource{Pipeline: "p", Name: "r"})
 	if code != 0 || err == nil {
 		t.Fatalf("CheckWebhook=(%d, %v), want (0, cross-origin error)", code, err)
@@ -221,14 +221,14 @@ func TestCheckWebhookSameOriginRedirectFollowed(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:      srv.URL,
 		Team:         "main",
 		WebhookToken: "secret",
 		HTTP: &http.Client{
 			CheckRedirect: SameOriginRedirectPolicy(srv.URL),
 		},
-	}
+	})
 	code, err := c.CheckWebhook(context.Background(), Resource{Pipeline: "p", Name: "r"})
 	if err != nil {
 		t.Fatal(err)
@@ -243,11 +243,11 @@ func TestCheckWebhookErrorDoesNotLeakToken(t *testing.T) {
 		func(http.ResponseWriter, *http.Request) {}))
 	srv.Close() // force a transport error on the next request
 
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:      srv.URL,
 		Team:         "main",
 		WebhookToken: "tok-secret-9",
-	}
+	})
 	_, err := c.CheckWebhook(t.Context(), Resource{
 		Pipeline: "p1", Name: "r",
 	})
@@ -267,11 +267,11 @@ func TestCheckWebhookErrorDoesNotLeakToken(t *testing.T) {
 
 func TestCheckWebhookPostsToken(t *testing.T) {
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:      stub.srv.URL,
 		Team:         "main",
 		WebhookToken: "tok-123",
-	}
+	})
 	status, err := c.CheckWebhook(t.Context(), Resource{
 		Pipeline: "p1", Name: "repo-git", Type: "git", Repo: "org/repo",
 	})
@@ -301,7 +301,7 @@ func TestGetJSONSendsBasicAuth(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "admin", Password: "pw"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "admin", Password: "pw"})
 	var out []any
 	if err := c.getJSON(t.Context(), "/x", &out); err != nil {
 		t.Fatal(err)
@@ -347,7 +347,7 @@ func TestGetJSONBearerAuth(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"})
 	var out []struct {
 		Name string `json:"name"`
 	}
@@ -412,7 +412,7 @@ func TestGetJSONDrains401RetryBodyForKeepAliveReuse(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p"})
 	var out struct {
 		OK bool `json:"ok"`
 	}
@@ -458,7 +458,7 @@ func TestAuthOIDCDecodeRemainsStrict(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+			c := mustNewClient(t, Config{BaseURL: srv.URL, User: "u", Password: "p"})
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
 			_, err := c.authorize(t.Context(), req)
 			if err == nil {
@@ -519,13 +519,13 @@ func TestBearerModeTreatsToken404And405AsTransient(t *testing.T) {
 			defer srv.Close()
 
 			clk := newFakeClock()
-			c := &Client{
+			c := mustNewClient(t, Config{
 				BaseURL:  srv.URL,
 				Team:     "main",
 				User:     "u",
 				Password: "p",
 				now:      clk.Now,
-			}
+			})
 
 			var out struct {
 				OK bool `json:"ok"`
@@ -630,7 +630,7 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 		defer srv.Close()
 
 		clk := newFakeClock()
-		c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: clk.Now}
+		c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: clk.Now})
 		var out struct {
 			OK bool `json:"ok"`
 		}
@@ -693,7 +693,7 @@ func TestBasicFallbackRecoversToAutoOn401WithBackoff(t *testing.T) {
 		defer srv.Close()
 
 		clk := newFakeClock()
-		c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: clk.Now}
+		c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: clk.Now})
 		var out struct {
 			OK bool `json:"ok"`
 		}
@@ -754,7 +754,7 @@ func TestAuthMintPanicRecoversAndUnblocksWaiters(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int32
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:  "http://atc.example",
 		User:     "u",
 		Password: "p",
@@ -773,7 +773,7 @@ func TestAuthMintPanicRecoversAndUnblocksWaiters(t *testing.T) {
 				}, nil
 			}),
 		},
-	}
+	})
 
 	leaderErr := make(chan error, 1)
 	go func() {
@@ -829,7 +829,7 @@ func TestMintOversizedBodyRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, User: "u", Password: "p"})
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
 	_, err := c.authorize(t.Context(), req)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
@@ -854,7 +854,7 @@ func TestMint404WithOversizedBodyStillFallsBack(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, User: "u", Password: "p"})
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", nil)
 	tok, err := c.authorize(t.Context(), req)
 	if err != nil || tok != "" || c.authPtr.Load().Mode() != concourseauth.ModeBasic {
@@ -902,7 +902,7 @@ func TestAuthRefreshAtClampsNegativeHalfTTL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: nowFn}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main", User: "u", Password: "p", now: nowFn})
 	var out struct {
 		OK bool `json:"ok"`
 	}

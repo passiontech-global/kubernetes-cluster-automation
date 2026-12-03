@@ -13,12 +13,22 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func mustNewClient(tb testing.TB, cfg Config) *Client {
+	tb.Helper()
+	c, err := NewClient(cfg)
+	if err != nil {
+		tb.Fatalf("NewClient(%+v): %v", cfg, err)
+	}
+	return c
+}
 
 // atcStub fakes the index endpoints and records check-webhook calls
 // plus per-path hit counts. All mutable state is mutex-guarded —
@@ -172,7 +182,7 @@ func TestGetJSONNon2xx(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer srv.Close()
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 	var out []any
 	if err := c.getJSON(t.Context(), "/x", &out); err == nil {
 		t.Fatal("getJSON(401) want error")
@@ -195,7 +205,7 @@ func TestGetJSONBodyOverCapFails(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 	var out []any
 	if err := c.getJSON(t.Context(), "/x", &out); err == nil {
 		t.Fatal("getJSON over-cap body want error")
@@ -212,7 +222,7 @@ func TestGetJSONDecodes2xxBody(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"n":2}`))
 	}))
 	defer srv.Close()
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 	var out struct {
 		OK bool `json:"ok"`
 		N  int  `json:"n"`
@@ -314,11 +324,11 @@ func TestGetJSONDrainsBodyForKeepAliveReuse(t *testing.T) {
 	baseTR := &http.Transport{}
 	defer baseTR.CloseIdleConnections()
 	rt := &drainTrackingTransport{base: baseTR}
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL: srv.URL,
 		Team:    "main",
 		HTTP:    &http.Client{Transport: rt},
-	}
+	})
 	var out struct {
 		OK bool `json:"ok"`
 	}
@@ -372,7 +382,7 @@ func TestGetJSONToleratesInvalidUTF8AndDuplicateKeys(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{BaseURL: srv.URL, Team: "main"}
+	c := mustNewClient(t, Config{BaseURL: srv.URL, Team: "main"})
 	var out []struct {
 		Name string `json:"name"`
 	}
@@ -392,15 +402,63 @@ func TestSafeBaseURL(t *testing.T) {
 	}{
 		{"plain", "https://ci.example.com", "https://ci.example.com"},
 		{"strips_userinfo", "https://user:secret@ci.example.com/path", "https://ci.example.com/path"},
-		{"invalid_url", "://bad-url", "://bad-url"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Client{BaseURL: tc.base}
+			c := mustNewClient(t, Config{BaseURL: tc.base})
 			if got := c.SafeBaseURL(); got != tc.want {
 				t.Fatalf("SafeBaseURL() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+	if got := stripBaseURLUserinfo("://bad-url"); got != "://bad-url" {
+		t.Fatalf("stripBaseURLUserinfo(invalid) = %q, want %q", got, "://bad-url")
+	}
+}
+
+func TestNewClientValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"empty_base_url", Config{}},
+		{"whitespace_base_url", Config{BaseURL: "   "}},
+		{"invalid_url", Config{BaseURL: "://bad-url"}},
+		{"non_http_scheme", Config{BaseURL: "ftp://ci.example.com"}},
+		{"missing_host", Config{BaseURL: "https:///path"}},
+		{"query_in_base_url", Config{BaseURL: "https://ci.example.com?foo=bar"}},
+		{"fragment_in_base_url", Config{BaseURL: "https://ci.example.com#frag"}},
+		{"negative_index_ttl", Config{BaseURL: "https://ci.example.com", IndexTTL: -time.Second}},
+		{"negative_min_refresh", Config{BaseURL: "https://ci.example.com", MinRefreshInterval: -time.Second}},
+		{"negative_neg_cache_ttl", Config{BaseURL: "https://ci.example.com", NegCacheTTL: -time.Second}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if c, err := NewClient(tc.cfg); err == nil {
+				t.Fatalf("NewClient(%+v) = %+v, want error", tc.cfg, c)
+			}
+		})
+	}
+}
+
+func TestNewClientCopiesConfigValue(t *testing.T) {
+	cfg := Config{
+		BaseURL:      "https://ci.example.com",
+		Team:         "main",
+		WebhookToken: "tok",
+	}
+	c := mustNewClient(t, cfg)
+	cfg.BaseURL = "https://other.example.com"
+	cfg.Team = "other"
+	cfg.WebhookToken = "other-tok"
+	if got := c.SafeBaseURL(); got != "https://ci.example.com" {
+		t.Fatalf("SafeBaseURL() mutated to %q", got)
+	}
+	if got := c.Team(); got != "main" {
+		t.Fatalf("Team() mutated to %q", got)
+	}
+	if got := c.webhookTokenQuery(); got != "?webhook_token=tok" {
+		t.Fatalf("webhookTokenQuery() mutated to %q", got)
 	}
 }
 
@@ -443,14 +501,14 @@ func TestSafeBaseURLStripsUserinfoInRequests(t *testing.T) {
 		return srv.Client().Transport.RoundTrip(r)
 	})
 
-	c := &Client{
+	c := mustNewClient(t, Config{
 		BaseURL:      baseWithUserinfo + "/",
 		Team:         "main",
 		User:         "u",
 		Password:     "p",
 		WebhookToken: "whtok",
 		HTTP:         &http.Client{Transport: rt},
-	}
+	})
 
 	var out []any
 	if err := c.getJSON(t.Context(), "/api/v1/teams/main/pipelines", &out); err != nil {
@@ -470,7 +528,7 @@ func TestSafeBaseURLStripsUserinfoInRequests(t *testing.T) {
 	}
 }
 
-func TestClientURLCacheMutatedBeforeFirstCall(t *testing.T) {
+func TestNewClientURLNormalizationAndEscaping(t *testing.T) {
 	t.Parallel()
 	var gotPath, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -489,14 +547,18 @@ func TestClientURLCacheMutatedBeforeFirstCall(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Mutate fields after zero-value construction, before first method call.
-	c := &Client{}
-	c.BaseURL = strings.Replace(srv.URL, "http://", "http://u:p@", 1) + "//"
-	c.Team = "team one"
-	c.WebhookToken = "tok+1=2"
+	baseWithUser := strings.Replace(srv.URL, "http://", "http://u:p@", 1) + "//"
+	c := mustNewClient(t, Config{
+		BaseURL:      "  " + baseWithUser + "  ",
+		Team:         "team one",
+		WebhookToken: "tok+1=2",
+	})
 
 	if got, want := c.SafeBaseURL(), srv.URL+"//"; got != want {
 		t.Fatalf("SafeBaseURL() = %q, want %q", got, want)
+	}
+	if got, want := c.Team(), "team one"; got != want {
+		t.Fatalf("Team() = %q, want %q", got, want)
 	}
 	if got, want := c.apiPath("pipelines"), "/api/v1/teams/team%20one/pipelines"; got != want {
 		t.Fatalf("apiPath = %q, want %q", got, want)
@@ -511,10 +573,14 @@ func TestClientURLCacheMutatedBeforeFirstCall(t *testing.T) {
 	if wantQuery := "webhook_token=tok%2B1%3D2"; gotQuery != wantQuery {
 		t.Fatalf("CheckWebhook query = %q, want %q", gotQuery, wantQuery)
 	}
+	u, err := url.Parse(c.SafeBaseURL())
+	if err != nil || u.User != nil {
+		t.Fatalf("SafeBaseURL still contains userinfo or invalid URL: %q err=%v", c.SafeBaseURL(), err)
+	}
 }
 
 func TestClientHTTPClientFallbackHasNonZeroTimeout(t *testing.T) {
-	c := &Client{}
+	c := mustNewClient(t, Config{BaseURL: "http://concourse.test"})
 	hc := c.httpClient()
 	if hc == nil || hc == http.DefaultClient {
 		t.Fatalf("httpClient() returned nil or http.DefaultClient")

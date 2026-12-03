@@ -21,10 +21,10 @@ func (c *Client) ensureAuth() *concourseauth.TokenSource {
 		safe := c.trimmedBaseURL()
 		c.authPtr.Store(concourseauth.NewTokenSource(concourseauth.Config{
 			BaseURL:    safe,
-			User:       c.User,
-			Password:   c.Password,
+			User:       c.cfg.User,
+			Password:   c.cfg.Password,
 			HTTPClient: c.httpClient(),
-			Now:        c.now,
+			Now:        c.cfg.now,
 			Logger:     logger(),
 		}))
 	})

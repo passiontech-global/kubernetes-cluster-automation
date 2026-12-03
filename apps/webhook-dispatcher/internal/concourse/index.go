@@ -49,8 +49,8 @@ const fetchFlightBudget = 30 * time.Second
 // negative-cache and refresh windows together instead of racing the
 // wall clock.
 func (c *Client) clock() time.Time {
-	if c.now != nil {
-		return c.now()
+	if c.cfg.now != nil {
+		return c.cfg.now()
 	}
 	return time.Now()
 }
@@ -92,7 +92,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 			indexFetchErrorsTotal.Inc()
 			c.mu.Unlock()
 			logger().Error("concourse index fetch panicked",
-				"concourse_url", c.safeBaseURL(), "team", c.Team, "panic", r)
+				"concourse_url", c.safeBaseURL(), "team", c.cfg.Team, "panic", r)
 		}
 	}()
 	fetchStart := c.clock()
@@ -113,7 +113,7 @@ func (c *Client) runFetch(callerCtx context.Context, flight *fetchFlight,
 		indexFetchErrorsTotal.Inc()
 		if c.index != nil {
 			logger().Warn("resource index refresh failed — serving stale",
-				"concourse_url", c.safeBaseURL(), "team", c.Team,
+				"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
 				"error", err)
 		}
 	} else {

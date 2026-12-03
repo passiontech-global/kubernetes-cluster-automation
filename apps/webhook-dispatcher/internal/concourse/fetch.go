@@ -198,7 +198,7 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 							lost[i] = p.Name
 						}
 						logger().Warn("pipeline resource listing failed — keeping last-known resources",
-							"concourse_url", c.safeBaseURL(), "team", c.Team,
+							"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
 							"pipeline", p.Name, "error", err)
 						continue
 					}
@@ -275,7 +275,7 @@ func (c *Client) fetchIndexWithState(ctx context.Context,
 		}
 	}
 	logger().Info("resource index refreshed",
-		"concourse_url", c.safeBaseURL(), "team", c.Team,
+		"concourse_url", c.safeBaseURL(), "team", c.cfg.Team,
 		"pipelines", len(pipelines), "pipelines_fetched", len(toFetch),
 		"resources", len(index),
 		"duration", c.clock().Sub(start).Round(time.Millisecond))

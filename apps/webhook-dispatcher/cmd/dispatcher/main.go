@@ -100,7 +100,7 @@ func run(ctx context.Context, args []string) error {
 	transport.MaxIdleConns = 64
 	transport.MaxConnsPerHost = 32
 
-	client := &concourse.Client{
+	client, err := concourse.NewClient(concourse.Config{
 		BaseURL:      cfg.ConcourseURL,
 		Team:         cfg.ConcourseTeam,
 		User:         cfg.ConcourseUser,
@@ -115,6 +115,10 @@ func run(ctx context.Context, args []string) error {
 			Transport:     transport,
 		},
 		IndexTTL: time.Minute,
+	})
+	if err != nil {
+		logger().Error("initializing concourse client", "error", err)
+		return err
 	}
 
 	wh := handler.NewWithOptions(cfg.WebhookSecret, client, handler.Options{
@@ -141,7 +145,7 @@ func run(ctx context.Context, args []string) error {
 		"metrics_addr", internalSrv.Addr(),
 		"internal_routes", "GET /metrics",
 		"pprof_addr", pprofBound,
-		"concourse_url", client.SafeBaseURL(), "concourse_team", client.Team)
+		"concourse_url", client.SafeBaseURL(), "concourse_team", client.Team())
 
 	if pprofSrv == nil {
 		return serveAndShutdownWithPprof(ctx, publicSrv, internalSrv, nil, wh, &ready, client)

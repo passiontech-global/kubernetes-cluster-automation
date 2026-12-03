@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -41,8 +42,8 @@ type Resource struct {
 	InstanceVarsQuery string
 }
 
-// Client talks to a single Concourse ATC team.
-type Client struct {
+// Config holds the immutable configuration for a Concourse ATC Client.
+type Config struct {
 	BaseURL      string // e.g. http://concourse-web:8080
 	Team         string
 	User         string // basic auth, parsed from LOCAL_USERS
@@ -68,6 +69,26 @@ type Client struct {
 	// rebuilds at a flapping ATC. The shared error is returned
 	// instead for this window. Zero -> 3 seconds.
 	NegCacheTTL time.Duration
+
+	// now is the internal clock — nil means time.Now. Seam for the
+	// index tests: they advance it instead of sleeping across real
+	// TTL/backoff windows. Production code leaves it nil.
+	now func() time.Time
+}
+
+// Client talks to a single Concourse ATC team. Construct via NewClient;
+// its configuration is immutable after construction, isolated from the
+// runtime cache and synchronization state below.
+type Client struct {
+	cfg Config
+
+	// Precomputed URL prefixes derived from cfg in NewClient so
+	// CheckWebhook and getJSON never re-parse BaseURL or re-escape
+	// Team/WebhookToken per call.
+	cachedSafeBaseURL string
+	cachedTrimmedBase string
+	cachedTeamPrefix  string
+	cachedTokenQuery  string
 
 	// mu guards the index cache fields below. It is a RWMutex so the
 	// per-delivery Match read path takes only RLock — webhook volume
@@ -125,20 +146,47 @@ type Client struct {
 	// index mutex (or observe a half-built state).
 	authOnce sync.Once
 	authPtr  atomic.Pointer[concourseauth.TokenSource]
+}
 
-	// urlOnce caches normalized/escaped URL prefixes derived from
-	// BaseURL, Team, and WebhookToken so CheckWebhook and getJSON do
-	// not re-parse BaseURL or re-escape Team/WebhookToken per call.
-	urlOnce           sync.Once
-	cachedSafeBaseURL string
-	cachedTrimmedBase string
-	cachedTeamPrefix  string
-	cachedTokenQuery  string
+// NewClient validates cfg and returns a Client with an immutable copy
+// of the configuration and precomputed, credential-stripped URL prefixes.
+func NewClient(cfg Config) (*Client, error) {
+	base := strings.TrimSpace(cfg.BaseURL)
+	if base == "" {
+		return nil, errors.New("concourse: BaseURL is required")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, fmt.Errorf("concourse: invalid BaseURL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("concourse: BaseURL must use http or https scheme, got %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("concourse: BaseURL must include a host")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+		return nil, errors.New("concourse: BaseURL must not include query parameters or a fragment")
+	}
+	if cfg.IndexTTL < 0 {
+		return nil, fmt.Errorf("concourse: IndexTTL must not be negative (%v)", cfg.IndexTTL)
+	}
+	if cfg.MinRefreshInterval < 0 {
+		return nil, fmt.Errorf("concourse: MinRefreshInterval must not be negative (%v)", cfg.MinRefreshInterval)
+	}
+	if cfg.NegCacheTTL < 0 {
+		return nil, fmt.Errorf("concourse: NegCacheTTL must not be negative (%v)", cfg.NegCacheTTL)
+	}
 
-	// now is the internal clock — nil means time.Now. Seam for the
-	// index tests: they advance it instead of sleeping across real
-	// TTL/backoff windows. Production code leaves it nil.
-	now func() time.Time
+	cfg.BaseURL = base
+	safe := stripBaseURLUserinfo(base)
+	return &Client{
+		cfg:               cfg,
+		cachedSafeBaseURL: safe,
+		cachedTrimmedBase: strings.TrimRight(safe, "/"),
+		cachedTeamPrefix:  "/api/v1/teams/" + url.PathEscape(cfg.Team) + "/",
+		cachedTokenQuery:  "?webhook_token=" + url.QueryEscape(cfg.WebhookToken),
+	}, nil
 }
 
 // statusError carries the HTTP status of a failed ATC call so callers
@@ -160,16 +208,12 @@ func stripURLError(err error) error {
 	return httpx.StripURLError(err)
 }
 
-func (c *Client) initURLCache() {
-	safe := c.BaseURL
-	if u, err := url.Parse(c.BaseURL); err == nil && u.User != nil {
+func stripBaseURLUserinfo(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
 		u.User = nil
-		safe = u.String()
+		return u.String()
 	}
-	c.cachedSafeBaseURL = safe
-	c.cachedTrimmedBase = strings.TrimRight(safe, "/")
-	c.cachedTeamPrefix = "/api/v1/teams/" + url.PathEscape(c.Team) + "/"
-	c.cachedTokenQuery = "?webhook_token=" + url.QueryEscape(c.WebhookToken)
+	return raw
 }
 
 // SafeBaseURL renders BaseURL with any userinfo stripped — a Concourse
@@ -177,19 +221,30 @@ func (c *Client) initURLCache() {
 // value is logged on startup and every index refresh/failure. Logs
 // must never see them.
 func (c *Client) SafeBaseURL() string {
-	c.urlOnce.Do(c.initURLCache)
 	return c.cachedSafeBaseURL
+}
+
+// Team returns the configured Concourse ATC team name.
+func (c *Client) Team() string {
+	return c.cfg.Team
+}
+
+// CloseIdleConnections closes idle connections on the client's
+// configured HTTP transport, if any.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.cfg.HTTP == nil {
+		return
+	}
+	c.cfg.HTTP.CloseIdleConnections()
 }
 
 func (c *Client) safeBaseURL() string { return c.SafeBaseURL() }
 
 func (c *Client) trimmedBaseURL() string {
-	c.urlOnce.Do(c.initURLCache)
 	return c.cachedTrimmedBase
 }
 
 func (c *Client) webhookTokenQuery() string {
-	c.urlOnce.Do(c.initURLCache)
 	return c.cachedTokenQuery
 }
 
@@ -209,29 +264,29 @@ var defaultHTTPClient = &http.Client{
 }
 
 func (c *Client) httpClient() *http.Client {
-	if c.HTTP != nil {
-		return c.HTTP
+	if c.cfg.HTTP != nil {
+		return c.cfg.HTTP
 	}
 	return defaultHTTPClient
 }
 
 func (c *Client) ttl() time.Duration {
-	if c.IndexTTL > 0 {
-		return c.IndexTTL
+	if c.cfg.IndexTTL > 0 {
+		return c.cfg.IndexTTL
 	}
 	return time.Minute
 }
 
 func (c *Client) minRefreshInterval() time.Duration {
-	if c.MinRefreshInterval > 0 {
-		return c.MinRefreshInterval
+	if c.cfg.MinRefreshInterval > 0 {
+		return c.cfg.MinRefreshInterval
 	}
 	return 30 * time.Second
 }
 
 func (c *Client) negCacheTTL() time.Duration {
-	if c.NegCacheTTL > 0 {
-		return c.NegCacheTTL
+	if c.cfg.NegCacheTTL > 0 {
+		return c.cfg.NegCacheTTL
 	}
 	return 3 * time.Second
 }
@@ -278,7 +333,6 @@ func (c *Client) CheckWebhook(ctx context.Context, r Resource) (int, error) {
 const maxDrainBytes = 64 << 10
 
 func (c *Client) apiPath(p string) string {
-	c.urlOnce.Do(c.initURLCache)
 	return c.cachedTeamPrefix + p
 }
 

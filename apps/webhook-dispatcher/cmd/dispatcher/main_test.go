@@ -499,12 +499,18 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
 		var ready atomic.Bool
 		wh := handler.New("secret", noopBackend{})
-		client := &concourse.Client{HTTP: &http.Client{}}
+		client, err := concourse.NewClient(concourse.Config{
+			BaseURL: "http://concourse.test",
+			HTTP:    &http.Client{},
+		})
+		if err != nil {
+			t.Fatalf("concourse.NewClient: %v", err)
+		}
 
 		boom := errors.New("accept failed")
 		intSrv.errCh <- boom
 
-		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
+		err = serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
 			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}
@@ -533,12 +539,18 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
 		var ready atomic.Bool
 		wh := handler.New("secret", noopBackend{})
-		client := &concourse.Client{HTTP: &http.Client{}}
+		client, err := concourse.NewClient(concourse.Config{
+			BaseURL: "http://concourse.test",
+			HTTP:    &http.Client{},
+		})
+		if err != nil {
+			t.Fatalf("concourse.NewClient: %v", err)
+		}
 
 		boom := errors.New("public accept failed")
 		pub.errCh <- boom
 
-		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
+		err = serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
 			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}
@@ -567,12 +579,18 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		intSrv := &stubListenerServer{errCh: make(chan error, 1)}
 		var ready atomic.Bool
 		wh := handler.New("secret", noopBackend{})
-		client := &concourse.Client{HTTP: &http.Client{}}
+		client, err := concourse.NewClient(concourse.Config{
+			BaseURL: "http://concourse.test",
+			HTTP:    &http.Client{},
+		})
+		if err != nil {
+			t.Fatalf("concourse.NewClient: %v", err)
+		}
 
 		boom := errors.New("metrics failed")
 		intSrv.errCh <- boom
 
-		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
+		err = serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
 			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}

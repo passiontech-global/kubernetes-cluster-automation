@@ -205,7 +205,7 @@ func TestFetchIndexUsesConfigEndpointWhenResourcesOmitsSource(t *testing.T) {
 			]
 		}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -232,7 +232,7 @@ func TestFetchIndexToleratesNonStringSourceFields(t *testing.T) {
 			{"name":"real-git","type":"git","source":{"uri":"https://github.com/org/repo"}}
 		]}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -263,7 +263,7 @@ func TestSourceDecodeToleratesUnknownFields(t *testing.T) {
 				"interval":"1h","days":["sunday"]}}
 		]}}`,
 	})
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -327,7 +327,7 @@ func TestMatchMatchesLinearScan(t *testing.T) {
 	// per fetch publish is an optimization over the old per-delivery
 	// scan, not a behavior change.
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -380,7 +380,7 @@ func TestReturnedIndexAndMatchesAreCopies(t *testing.T) {
 	// the client's shared snapshot (other deliveries match against
 	// it under load).
 	stub := newATCStub(t, stubRoutes())
-	c := &Client{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"}
+	c := mustNewClient(t, Config{BaseURL: stub.srv.URL, Team: "main", User: "u", Password: "p"})
 
 	index, err := c.Resources(t.Context())
 	if err != nil {
@@ -500,7 +500,13 @@ func benchmarkIndex() []Resource {
 // benchmarkClient publishes index directly — the benchmark measures
 // the serving-side lookup, not the fetch.
 func benchmarkClient(index []Resource) *Client {
-	return &Client{index: index, lookup: newLookup(index)}
+	c, err := NewClient(Config{BaseURL: "http://concourse.test", Team: "main"})
+	if err != nil {
+		panic(err)
+	}
+	c.index = index
+	c.lookup = newLookup(index)
+	return c
 }
 
 // BenchmarkMatch drives the per-delivery fan-out lookup over the
