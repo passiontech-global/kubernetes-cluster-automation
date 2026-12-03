@@ -48,7 +48,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			continue
 		}
 		healKey := CheckNameGPUFleetStragglerGuard + "/taint/" + nodeName
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, gpuStragglerTaintCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: gpuStragglerTaintCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			continue
@@ -106,7 +106,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			heal.RecordTargetHealthy(CheckNameGPUFleetStragglerGuard, n.Name)
 			continue
 		}
-		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, CheckNameGPUFleetStragglerGuard+"/untaint/"+n.Name, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: CheckNameGPUFleetStragglerGuard + "/untaint/" + n.Name, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			continue
@@ -301,7 +301,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
 		}
-		deleted := c.DeletePodHeal(ctx, log, CheckNameGPUFleetStragglerGuard, targetKey, pod, gpuStragglerZombieCooldown, now)
+		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameGPUFleetStragglerGuard, TargetKey: targetKey, Pod: pod, Cooldown: gpuStragglerZombieCooldown, Now: now})
 		if !deleted {
 			heal.RefundTarget(CheckNameGPUFleetStragglerGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {

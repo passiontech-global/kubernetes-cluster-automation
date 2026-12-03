@@ -936,7 +936,7 @@ func TestCELPolicyPatch403And404GracefulSkip(t *testing.T) {
 			if afterErrs := queueErrCount(t, g.Queue); afterErrs != beforeErrs {
 				t.Fatalf("queueErrCount incremented on %s: %v -> %v", tc.name, beforeErrs, afterErrs)
 			}
-			if proceed, _ := heal.AllowedV(ctx, logf.FromContext(ctx), nil, cs, g.Dyn, nil, "check-refund", 0, *now); !proceed {
+			if proceed, _ := heal.Allowed(ctx, logf.FromContext(ctx), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "check-refund", Now: *now}); !proceed {
 				t.Fatalf("expected heal budget grant to be refunded on %s", tc.name)
 			}
 			n := countGaugeSeries(metrics.CELPolicyCriticalNSExposed, KindValidatingPolicy, "vap-crit-skip")
@@ -982,7 +982,7 @@ func TestCELPolicyPatch403And404GracefulSkip(t *testing.T) {
 			if afterErrs := queueErrCount(t, g.Queue); afterErrs != beforeErrs {
 				t.Fatalf("queueErrCount incremented on %s: %v -> %v", tc.name, beforeErrs, afterErrs)
 			}
-			if proceed, _ := heal.AllowedV(ctx, logf.FromContext(ctx), nil, cs, g.Dyn, nil, "check-refund", 0, *now); !proceed {
+			if proceed, _ := heal.Allowed(ctx, logf.FromContext(ctx), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "check-refund", Now: *now}); !proceed {
 				t.Fatalf("expected heal budget grant to be refunded on %s", tc.name)
 			}
 			if n := countGaugeSeries(metrics.CELPolicyCircuitBroken, KindValidatingPolicy, "vap-trip-skip"); n != 0 {
@@ -1020,7 +1020,7 @@ func TestCELPolicyPatch403And404GracefulSkip(t *testing.T) {
 			if afterErrs := queueErrCount(t, g.Queue); afterErrs != beforeErrs {
 				t.Fatalf("queueErrCount incremented on %s: %v -> %v", tc.name, beforeErrs, afterErrs)
 			}
-			if proceed, _ := heal.AllowedV(ctx, logf.FromContext(ctx), nil, cs, g.Dyn, nil, "check-refund", 0, *now); !proceed {
+			if proceed, _ := heal.Allowed(ctx, logf.FromContext(ctx), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "check-refund", Now: *now}); !proceed {
 				t.Fatalf("expected heal budget grant to be refunded on %s", tc.name)
 			}
 			n := countGaugeSeries(metrics.CELPolicyCircuitBroken, KindValidatingPolicy, "vap-restore-skip")
@@ -1062,7 +1062,7 @@ func TestCELPolicyPatch403And404GracefulSkip(t *testing.T) {
 		if afterErrs := queueErrCount(t, g.Queue); afterErrs != beforeErrs {
 			t.Fatalf("queueErrCount incremented on reassert 404: %v -> %v", beforeErrs, afterErrs)
 		}
-		if proceed, _ := heal.AllowedV(ctx, logf.FromContext(ctx), nil, cs, g.Dyn, nil, "check-refund", 0, *now); !proceed {
+		if proceed, _ := heal.Allowed(ctx, logf.FromContext(ctx), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "check-refund", Now: *now}); !proceed {
 			t.Fatal("expected heal budget grant to be refunded on reassert 404")
 		}
 		if n := countGaugeSeries(metrics.CELPolicyCircuitBroken, KindValidatingPolicy, "vap-reassert-404"); n != 0 {

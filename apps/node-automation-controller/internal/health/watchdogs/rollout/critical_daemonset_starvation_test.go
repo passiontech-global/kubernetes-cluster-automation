@@ -212,7 +212,7 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 	}
 	heal.ConfigureDryRun(false, nil)
 
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("critical-ds compat-label patch with patched==0 leaked fleet budget grant")
 	}
 

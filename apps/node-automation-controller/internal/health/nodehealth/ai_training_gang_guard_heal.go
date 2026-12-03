@@ -86,7 +86,7 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 	for _, cand := range candidates {
 		pod := cand.pod
 		healKey := probefw.SelfHealKey(CheckNameAITrainingGangGuard, cand.gangKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, aiGangEvictCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: aiGangEvictCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

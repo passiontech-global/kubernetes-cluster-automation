@@ -156,5 +156,5 @@ func (c *nativeSidecarHealthGuardCheck) tryBounceControllerPod(
 	if metav1.GetControllerOf(pod) == nil {
 		return false
 	}
-	return c.DeletePodHeal(ctx, log, CheckNameNativeSidecarHealthGuard, kube.PodControllerKey(pod), pod, nativeSidecarCooldown, now)
+	return c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameNativeSidecarHealthGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: nativeSidecarCooldown, Now: now})
 }

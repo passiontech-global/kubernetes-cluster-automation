@@ -798,7 +798,7 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 
 		_ = p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
 
-		if proceed, unverifiable := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); unverifiable || !proceed {
+		if proceed, unverifiable := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
 			t.Fatalf("expected fleet heal grant refunded after all-403 finalizer strip (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})

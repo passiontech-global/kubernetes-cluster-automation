@@ -490,7 +490,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameDistributedCSILockGuard, "csi-rbdplugin/"+cand.targetNode)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, distCSIHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: distCSIHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

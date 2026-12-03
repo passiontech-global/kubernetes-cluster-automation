@@ -59,8 +59,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		if w.heals.CooledDown(key, pdbReliefCooldown, now) {
 			return
 		}
-		proceed, unverifiable := heal.AllowedUpgradeOnly(ctx, log, w.maintenance,
-			w.cs, w.dyn, "pdb/"+key, now)
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Verdict: w.maintenance, CS: w.cs, Dyn: w.dyn, Key: "pdb/" + key, Now: now})
 		switch {
 		case unverifiable:
 			metrics.IncError(w.queue)
@@ -87,8 +86,7 @@ func (w *pdbDeadlockWatchdog) relieveCordonedBlockWithPods(ctx context.Context,
 		return
 	}
 	key := pdb.Namespace + "/" + pdb.Name + "/" + pod.Name
-	proceed, unverifiable := heal.AllowedClusterWideOnly(ctx, log, w.maintenance,
-		w.cs, w.dyn, &w.heals, key, pdbReliefCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Verdict: w.maintenance, CS: w.cs, Dyn: w.dyn, Heals: &w.heals, Key: key, Cooldown: pdbReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
 		metrics.IncError(w.queue)

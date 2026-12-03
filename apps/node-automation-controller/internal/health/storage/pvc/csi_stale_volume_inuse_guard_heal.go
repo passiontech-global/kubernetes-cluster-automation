@@ -57,7 +57,7 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameCSIStaleVolumeInUseGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, csiStaleVolumeHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: csiStaleVolumeHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			c.IncError(ctx)

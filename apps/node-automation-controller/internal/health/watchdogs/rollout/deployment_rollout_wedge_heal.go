@@ -108,8 +108,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		if len(toZero) > 0 {
 			ck2 := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge,
 				ns+"/"+name+"/rs-zero")
-			proceed2, unverifiable2 := p.HealAllowed(ctx, log, &p.nudgeHeals,
-				ck2, rolloutWedgeRSZeroCooldown, now)
+			proceed2, unverifiable2 := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.nudgeHeals, Key: ck2, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
 			if unverifiable2 {
 				p.IncError(ctx)
 				return false, nil
@@ -180,9 +179,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	// gate allows. The wider-of in-RAM+annotation window keeps a
 	// restarted operator honest.
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, ns+"/"+name)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.nudgeHeals, d, kube.AnnoLastDeploymentUnstick, ck,
-		rolloutWedgeNudgeCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: d, AnnoKey: kube.AnnoLastDeploymentUnstick, Heals: &p.nudgeHeals, Key: ck, Cooldown: rolloutWedgeNudgeCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return false, nil
@@ -471,8 +468,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge,
 		d.Namespace+"/"+d.Name+"/antiaffinity-scale")
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.antiAffinityHeals,
-		ck, rolloutWedgeRSZeroCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.antiAffinityHeals, Key: ck, Cooldown: rolloutWedgeRSZeroCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return false

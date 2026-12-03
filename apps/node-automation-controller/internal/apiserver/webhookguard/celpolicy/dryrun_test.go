@@ -95,7 +95,7 @@ func TestCELCircuitBreaker404DoesNotDoubleRefundBudget(t *testing.T) {
 			snap := makeSnap(dctx, g)
 
 			// Consume 1 sibling grant at the exact same `now`.
-			ok, unverifiable := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "sibling-grant", 0, *now)
+			ok, unverifiable := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "sibling-grant", Now: *now})
 			if !ok || unverifiable {
 				t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 			}
@@ -115,8 +115,8 @@ func TestCELCircuitBreaker404DoesNotDoubleRefundBudget(t *testing.T) {
 			}
 
 			// Exactly 1 grant must remain free (max=2 minus sibling=1); a double-refund would have popped sibling's grant and allowed 2 more.
-			ok1, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-1", 0, *now)
-			ok2, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-2", 0, *now)
+			ok1, _ := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "probe-1", Now: *now})
+			ok2, _ := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "probe-2", Now: *now})
 			if !ok1 || ok2 {
 				t.Fatalf("budget grants after 404: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 			}
@@ -150,7 +150,7 @@ func TestCELCriticalNS404DoesNotDoubleRefundBudget(t *testing.T) {
 
 	dctx := heal.WithModule(t.Context(), "webhook-guard")
 	snap := makeSnap(dctx, g)
-	ok, unverifiable := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "sibling-grant", 0, *now)
+	ok, unverifiable := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "sibling-grant", Now: *now})
 	if !ok || unverifiable {
 		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 	}
@@ -158,8 +158,8 @@ func TestCELCriticalNS404DoesNotDoubleRefundBudget(t *testing.T) {
 	census := loadValidatingPolicies(dctx, g)
 	s.sweepCriticalNS(dctx, snap, []*kindCensus{&census})
 
-	ok1, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-1", 0, *now)
-	ok2, _ := heal.AllowedV(dctx, logr.Discard(), nil, cs, g.Dyn, nil, "probe-2", 0, *now)
+	ok1, _ := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "probe-1", Now: *now})
+	ok2, _ := heal.Allowed(dctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: g.Dyn, Key: "probe-2", Now: *now})
 	if !ok1 || ok2 {
 		t.Fatalf("budget grants after criticalNS 404: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 	}

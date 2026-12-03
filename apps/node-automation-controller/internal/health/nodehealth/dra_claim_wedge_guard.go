@@ -406,7 +406,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 ) bool {
 	claimKey := claim.Namespace + "/" + claim.Name
 	ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "status/"+claimKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, draClaimHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return false
@@ -530,7 +530,7 @@ func (c *draClaimWedgeGuardCheck) maybeBounceDRADriverPod(
 		}
 		ctrl := metav1.GetControllerOf(pod)
 		targetKey := "driver/" + pod.Namespace + "/" + ctrl.Name + "/" + nodeName
-		if c.DeletePodHealOnNode(ctx, log, CheckNameDRAClaimWedgeGuard, targetKey, pod, draClaimHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			*bounces++
 		}
 	}

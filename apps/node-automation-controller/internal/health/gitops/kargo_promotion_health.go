@@ -228,9 +228,7 @@ func kargoPhaseStuck(phase string) bool {
 func (p *kargoPromotionHealthCheck) maybeRefreshKargoWarehouse(ctx context.Context,
 	log logr.Logger, wh *unstructured.Unstructured, key string, now time.Time) {
 
-	proceed, unverifiable := p.HealAllowedUpgradeOnlyPersisted(ctx, log,
-		&p.warehouseRefreshHealed, wh, kube.AnnoLastKargoRefresh, key,
-		kargoWarehouseRefreshCool, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: wh, AnnoKey: kube.AnnoLastKargoRefresh, Heals: &p.warehouseRefreshHealed, Key: key, Cooldown: kargoWarehouseRefreshCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

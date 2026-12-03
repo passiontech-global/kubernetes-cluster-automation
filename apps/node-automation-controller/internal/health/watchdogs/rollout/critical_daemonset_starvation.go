@@ -322,8 +322,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			continue // nothing to heal — no grant spent
 		}
 		ck := probefw.SelfHealKey(CheckNameCriticalDSStarvation, key)
-		proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-			ck, criticalDSHealCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: criticalDSHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			p.IncError(ctx)

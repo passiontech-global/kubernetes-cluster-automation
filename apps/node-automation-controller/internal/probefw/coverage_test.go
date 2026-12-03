@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
 )
@@ -65,20 +66,20 @@ func TestHealAllowedVariantsAndDeletePodHealScoped(t *testing.T) {
 	ctx := WithSweepSnapshot(context.Background(), d)
 
 	var ledger state.CooldownSet
-	if proceed, unver := d.HealAllowedOnNode(ctx, logr.Discard(), &ledger, "k1", "worker-1", time.Hour, now); !proceed || unver {
+	if proceed, unver := d.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeNode, NodeName: "worker-1", Heals: &ledger, Key: "k1", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("HealAllowedOnNode = (%v,%v), want (true,false)", proceed, unver)
 	}
-	if proceed, unver := d.HealAllowedUpgradeOnly(ctx, logr.Discard(), "k2", now); !proceed || unver {
+	if proceed, unver := d.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: "k2", Now: now}); !proceed || unver {
 		t.Fatalf("HealAllowedUpgradeOnly = (%v,%v), want (true,false)", proceed, unver)
 	}
-	if proceed, unver := d.HealAllowedUpgradeOnlyPersisted(ctx, logr.Discard(), &ledger, obj, "passiontech.dev/last-nudge", "k3", time.Hour, now); !proceed || unver {
+	if proceed, unver := d.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: "passiontech.dev/last-nudge", Heals: &ledger, Key: "k3", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("HealAllowedUpgradeOnlyPersisted = (%v,%v), want (true,false)", proceed, unver)
 	}
 
-	if !d.DeletePodHealScoped(ctx, logr.Discard(), "chk", "ds-pod", dsPod, time.Minute, now) {
+	if !d.DeletePodHeal(ctx, logr.Discard(), PodHealOpts{Check: "chk", TargetKey: "ds-pod", Pod: dsPod, Cooldown: time.Minute, Now: now, Scope: ScopeForPodOwner(dsPod)}) {
 		t.Fatal("DeletePodHealScoped(DaemonSet) returned false")
 	}
-	if !d.DeletePodHealScoped(ctx, logr.Discard(), "chk", "dep-pod", depPod, time.Minute, now) {
+	if !d.DeletePodHeal(ctx, logr.Discard(), PodHealOpts{Check: "chk", TargetKey: "dep-pod", Pod: depPod, Cooldown: time.Minute, Now: now, Scope: ScopeForPodOwner(depPod)}) {
 		t.Fatal("DeletePodHealScoped(non-DaemonSet) returned false")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "ds-pod", metav1.GetOptions{}); !apierrors.IsNotFound(err) {

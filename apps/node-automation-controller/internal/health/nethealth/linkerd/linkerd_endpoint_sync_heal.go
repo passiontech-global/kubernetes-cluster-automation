@@ -136,9 +136,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 		return
 	}
 
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.linkerdDesyncHealed, svc, linkerdDestHealAnno, svcKey,
-		linkerdDestHealEscalation[fails], now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: svc, AnnoKey: linkerdDestHealAnno, Heals: &p.linkerdDesyncHealed, Key: svcKey, Cooldown: linkerdDestHealEscalation[fails], Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

@@ -342,7 +342,7 @@ func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testi
 		_ = probetest.RunCheck(dryCtx, d, chk)
 
 		// Dry-run suppressed PLC creation; fleet budget grant of 1 MUST be refunded.
-		proceed, _ := d.HealAllowed(context.Background(), logr.Discard(), nil, "verify-refund", time.Minute, base.Add(2*time.Minute))
+		proceed, _ := d.HealAllowed(context.Background(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: base.Add(2 * time.Minute)})
 		if !proceed {
 			t.Fatal("expected fleet budget grant refunded after dry-run suppression in apfQuarantineGate")
 		}

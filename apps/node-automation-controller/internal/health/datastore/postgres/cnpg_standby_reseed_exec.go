@@ -23,8 +23,7 @@ func (p *postgresWALArchiveGuardCheck) executeCNPGStandbyReseed(
 
 	ns, clusterName := cand.cr.GetNamespace(), cand.cr.GetName()
 	key := probefw.SelfHealKey(CheckNamePostgresWALArchiveGuard, "cnpg-reseed/"+ns+"/"+clusterName)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log, &p.Heals,
-		cand.cr, kube.AnnoLastCNPGReseed, key, cnpgStandbyReseedCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: cand.cr, AnnoKey: kube.AnnoLastCNPGReseed, Heals: &p.Heals, Key: key, Cooldown: cnpgStandbyReseedCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

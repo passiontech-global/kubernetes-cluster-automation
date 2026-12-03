@@ -305,19 +305,16 @@ func TestDeletePodHealRefundsOnQuorumDenial(t *testing.T) {
 	sctx := WithSweepSnapshot(t.Context())
 	now := time.Now()
 
-	if !d.DeletePodHeal(sctx, logr.Discard(), "check-a", "t1", &p1,
-		time.Hour, now) {
+	if !d.DeletePodHeal(sctx, logr.Discard(), PodHealOpts{Check: "check-a", TargetKey: "t1", Pod: &p1, Cooldown: time.Hour, Now: now}) {
 		t.Fatal("first heal should deliver")
 	}
-	if d.DeletePodHeal(sctx, logr.Discard(), "check-b", "t2", &p2,
-		time.Hour, now) {
+	if d.DeletePodHeal(sctx, logr.Discard(), PodHealOpts{Check: "check-b", TargetKey: "t2", Pod: &p2, Cooldown: time.Hour, Now: now}) {
 		t.Fatal("second same-owner heal must defer at the quorum guard")
 	}
 	// The deferred heal's grant went back: with budget=2 and one
 	// grant genuinely spent, a third gate still proceeds. Without
 	// the refund the window would read 2/2 and deny.
-	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(),
-		nil, "selfheal/check-c/t3", 0, now)
+	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "selfheal/check-c/t3", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("post-deferral gate = (%v,%v), want (true,false) — "+
 			"the deferred heal's grant was not refunded", proceed, unverifiable)
@@ -352,8 +349,7 @@ func TestBounceOperatorPodRefundsOnceOnAllDeferred(t *testing.T) {
 	}
 	// The gate's grant was refunded exactly once: the next gate
 	// proceeds (without the refund the single grant stays spent).
-	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(),
-		nil, "selfheal/other/t", 0, now)
+	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "selfheal/other/t", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("post-bounce gate = (%v,%v), want (true,false) — "+
 			"the all-deferred bounce did not refund its grant",
@@ -390,8 +386,7 @@ func TestBounceOperatorPodDeliveredKeepsGrant(t *testing.T) {
 	if deleted != 1 {
 		t.Fatalf("deleted = %d, want 1", deleted)
 	}
-	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(),
-		nil, "selfheal/other/t", 0, now)
+	proceed, unverifiable := d.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "selfheal/other/t", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("post-delivery gate = (%v,%v), want (false,false) — "+
 			"a delivered heal refunded its grant", proceed, unverifiable)

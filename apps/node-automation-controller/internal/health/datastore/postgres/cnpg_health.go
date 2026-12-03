@@ -342,8 +342,7 @@ func (p *postgresWALArchiveGuardCheck) checkCNPGFencedInstances(
 			}
 			key := probefw.SelfHealKey(
 				CheckNamePostgresWALArchiveGuard, "cnpg-unfence/"+fk)
-			proceed, unverifiable := p.HealAllowed(ctx, log,
-				&p.Heals, key, cnpgUnfenceCooldown, now)
+			proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: key, Cooldown: cnpgUnfenceCooldown, Now: now})
 			if unverifiable {
 				p.IncError(ctx)
 				continue

@@ -271,7 +271,7 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 		podKey := target.Namespace + "/" + target.Name
 
 		ck := probefw.SelfHealKey(CheckNamePVCResizeStallGuard, pvcKey)
-		proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, ck, pvcResizeBounceCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: pvcResizeBounceCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			return

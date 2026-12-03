@@ -190,8 +190,7 @@ func (n *externalSecretNudge) nudge(ctx context.Context, recovered, anyReady boo
 		// heal-budget grant is consumed). Unverifiable is
 		// fail-closed per ES, same tolerated-failure accounting as
 		// the patch below.
-		proceed, unverifiable := heal.AllowedUpgradeOnly(ctx, log,
-			n.verdict, n.cs, n.dyn, key, now)
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Verdict: n.verdict, CS: n.cs, Dyn: n.dyn, Key: key, Now: now})
 		if unverifiable {
 			metrics.IncError(n.queue)
 			continue

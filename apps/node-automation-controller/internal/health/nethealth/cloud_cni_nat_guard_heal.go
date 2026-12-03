@@ -49,7 +49,7 @@ func (c *cloudCNINATGuardCheck) maybeBounceAWSNode(
 				"pod", pod.Namespace+"/"+pod.Name, "node", nodeName, "reason", reason)
 			continue
 		}
-		if c.DeletePodHealOnNode(ctx, log, CheckNameCloudCNINATGuard, targetKey, pod, cloudCNIHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudCNINATGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudCNIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			return
 		}
 		heal.RefundTarget(CheckNameCloudCNINATGuard, targetKey, now)
@@ -145,7 +145,7 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				continue
 			}
 			healKey := probefw.SelfHealKey(CheckNameCloudCNINATGuard, "taint/"+n.Name)
-			proceed, unverifiable := c.HealAllowedOnNode(ctx, log, &c.Heals, healKey, n.Name, cloudCNITaintCooldown, now)
+			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: n.Name, Heals: &c.Heals, Key: healKey, Cooldown: cloudCNITaintCooldown, Now: now})
 			if unverifiable {
 				c.IncError(ctx)
 				return

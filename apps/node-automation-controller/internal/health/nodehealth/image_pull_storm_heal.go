@@ -167,7 +167,7 @@ func (p *imagePullStormCheck) recoverTransientImagePullBackOff(
 		}
 
 		ck := probefw.SelfHealKey(CheckNameImagePullStorm, kube.PodControllerKey(pod))
-		proceed, unverifiable := p.HealAllowed(ctx, log, &p.recoveryHeals, ck, imagePullRecoveryCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Cooldown: imagePullRecoveryCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			return
@@ -392,7 +392,7 @@ func (p *imagePullStormCheck) patchDeploymentPause429(
 		ck = probefw.SelfHealKey(CheckNameImagePullStorm, fluxKey)
 		pausedAtVal = now.UTC().Format(time.RFC3339)
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.recoveryHeals, ck, 0, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.recoveryHeals, Key: ck, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

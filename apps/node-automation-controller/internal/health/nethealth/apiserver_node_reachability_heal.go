@@ -198,8 +198,7 @@ func (c *apiserverNodeReachabilityCheck) evictWebhookBackends(
 		if pod == nil || !webhookBackendEvictable(pod) {
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, CheckNameApiserverNodeReachability,
-			kube.PodControllerKey(pod), pod, darkHealCool, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameApiserverNodeReachability, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: darkHealCool, Now: now}) {
 			deleted++
 			rep.Find(fmt.Sprintf(
 				"ACTION: deleted webhook backend %s on apiserver-dark node %s (%s)",

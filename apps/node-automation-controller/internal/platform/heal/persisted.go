@@ -14,13 +14,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
@@ -111,105 +107,4 @@ func StampPersistedMulti(ctx context.Context, obj metav1.Object,
 		ledger.Stamp(ledgerKey, now)
 	}
 	return nil
-}
-
-// AllowedVPersisted is AllowedV with the cooldown gate widened to
-// the persisted stamp — the preamble the "persisted cooldown →
-// mutex → act → stamp" heals hand-roll (watchdogs'
-// healOperatorLeader, datastore's dragonfly heals, gitops'
-// kustomization nudge, externalsecretnudge's connect bounce): the
-// cooldown is the wider of the in-RAM ledger stamp AND the object's
-// persisted annotation (PersistedCooledDown), and only after it
-// clears does the maintenance mutex + heal budget evaluate.
-//
-// A nil obj (or empty annoKey — nothing to read off the object)
-// collapses to plain AllowedV: the ledger-only cooldown plus the
-// mutex, byte-identical verdicts. This is the leaseOptional
-// operator's shape — no Lease object means no annotation half, so
-// the gate degrades to the in-RAM ledger without changing the
-// mutex contract.
-//
-// obj must be a literal nil or a non-nil metav1.Object — a typed nil
-// pointer (*appsv1.StatefulSet)(nil) wrapped in the interface would
-// panic inside AnnoTime, same as every PersistedCooledDown caller
-// today. Callers with an optionally-absent object keep the
-// `var obj metav1.Object; if x != nil { obj = x }` fold
-// healOperatorLeader uses.
-//
-// v, cs, dyn, heals, key, cooldown and now carry AllowedV's contract
-// unchanged (nil heals skips the in-RAM half, nil v means no
-// memoization, unverifiable=true is fail-closed and the CALLER
-// IncErrors its queue).
-func AllowedVPersisted(ctx context.Context, log logr.Logger,
-	v *maintenance.Verdict, cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, obj metav1.Object, annoKey, key string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	if obj == nil || annoKey == "" {
-		return AllowedV(ctx, log, v, cs, dyn, heals, key, cooldown, now)
-	}
-	if PersistedCooledDown(ctx, heals, obj, annoKey, key, cooldown, now) {
-		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
-		return false, false
-	}
-	if ObjectSelfHealMode(ctx, obj) != "" {
-		checkDryRunAt(ctx, cs, obj, "heal", now)
-		return false, false
-	}
-	// The ledger half is already checked — pass a nil heals so
-	// AllowedV runs only its mutex + budget gates.
-	return AllowedV(ctx, log, v, cs, dyn, nil, key, cooldown, now)
-}
-
-// AllowedOnNodePersisted is AllowedOnNode with the cooldown widened
-// to the persisted stamp — the node-scoped sibling of
-// AllowedVPersisted for heals that bounce ONE node's DaemonSet pods
-// and persist their cooldown on the pod/object itself: the wider-of
-// in-RAM+annotation window runs first, then the node-scoped
-// maintenance Scope and the heal budget. A nil obj/empty annoKey
-// collapses to plain AllowedOnNode with the in-RAM heals ledger.
-func AllowedOnNodePersisted(ctx context.Context, log logr.Logger,
-	v *maintenance.Verdict, cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, obj metav1.Object, annoKey, key, nodeName string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	if obj == nil || annoKey == "" {
-		return AllowedOnNode(ctx, log, v, cs, dyn, heals, key, nodeName, cooldown, now)
-	}
-	if PersistedCooledDown(ctx, heals, obj, annoKey, key, cooldown, now) {
-		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
-		return false, false
-	}
-	if ObjectSelfHealMode(ctx, obj) != "" {
-		checkDryRunAt(ctx, cs, obj, "heal", now)
-		return false, false
-	}
-	return AllowedOnNode(ctx, log, v, cs, dyn, nil, key, nodeName, 0, now)
-}
-
-// AllowedUpgradeOnlyPersisted is AllowedUpgradeOnly with the
-// cooldown widened to the persisted stamp — for the annotation-only
-// nudges that stamp their own cooldown on the target object. The
-// wider-of window runs first, then the cluster-wide-only maintenance
-// Scope; node-scoped holds and the heal budget never apply (the
-// nudge writes metadata, not pods). A nil obj/empty annoKey
-// collapses to the in-RAM heals ledger followed by AllowedUpgradeOnly.
-func AllowedUpgradeOnlyPersisted(ctx context.Context, log logr.Logger,
-	v *maintenance.Verdict, cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, obj metav1.Object, annoKey, key string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	if obj == nil || annoKey == "" {
-		if heals != nil && heals.CooledDown(key, cooldown, now) {
-			log.Info("skip heal: inside cooldown", "target", key)
-			return false, false
-		}
-		return AllowedUpgradeOnly(ctx, log, v, cs, dyn, key, now)
-	}
-	if PersistedCooledDown(ctx, heals, obj, annoKey, key, cooldown, now) {
-		log.Info("skip heal: persisted stamp inside cooldown", "target", key)
-		return false, false
-	}
-	if ObjectSelfHealMode(ctx, obj) != "" {
-		checkDryRunAt(ctx, cs, obj, "heal", now)
-		return false, false
-	}
-	return AllowedUpgradeOnly(ctx, log, v, cs, dyn, key, now)
 }

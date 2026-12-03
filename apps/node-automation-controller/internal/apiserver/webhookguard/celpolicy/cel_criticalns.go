@@ -77,7 +77,7 @@ func (s *Sweeper) sweepCriticalNS(ctx context.Context, snap *guardstate.Snapshot
 			}
 
 			gateKey := "cel_criticalns/" + p.key()
-			proceed, unverifiable := heal.AllowedV(ctx, log, g.Verdict, g.CS, g.Dyn, &s.heals, gateKey, 0, now)
+			proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now})
 			if unverifiable {
 				metrics.IncError(g.Queue)
 			}

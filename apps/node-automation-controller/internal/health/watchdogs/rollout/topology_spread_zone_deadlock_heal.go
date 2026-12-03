@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -157,8 +158,7 @@ func (c *topologySpreadZoneDeadlockCheck) applyTopologyPatch(
 	now time.Time,
 ) {
 	wKey := ns + "/" + kind + "/" + name
-	proceed, unverifiable := c.HealAllowedClusterWideOnly(ctx, logf.FromContext(ctx),
-		&c.healCooldowns, wKey, topologyPatchCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, logf.FromContext(ctx), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &c.healCooldowns, Key: wKey, Cooldown: topologyPatchCooldown, Now: now})
 	if !proceed {
 		if unverifiable {
 			infraErr := fmt.Errorf("maintenance mutex unverifiable — %s %s deferred", verb, strings.ToLower(kind))

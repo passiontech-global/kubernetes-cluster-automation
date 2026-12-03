@@ -313,7 +313,7 @@ func (c *podTerminatingSigkillGuardCheck) maybeForceDeleteStuckTerminatingPods(
 		}
 
 		ck := probefw.SelfHealKey(CheckNamePodTerminatingSigkillGuard, f.pod.Namespace+"/"+f.pod.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, podTerminatingHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			c.IncError(ctx)

@@ -443,7 +443,7 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 	for _, pod := range candidates {
 		targetKey := kube.PodControllerKey(pod)
 		selfHealKey := probefw.SelfHealKey(CheckNameSATokenCertLifecycleGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, selfHealKey, saTokenCertBounceCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: selfHealKey, Cooldown: saTokenCertBounceCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

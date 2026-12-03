@@ -319,8 +319,7 @@ func (a *veleroBackupAuditor) maybeRetryFailedBackup(ctx context.Context,
 
 	now := a.now.Now()
 	cooldownKey := "backup-retry/" + schedKey
-	proceed, unverifiable := heal.AllowedV(ctx, log, a.verdict, a.cs, a.dyn,
-		&a.backupRetried, cooldownKey, a.backupRetryCooldown(), now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: a.verdict, CS: a.cs, Dyn: a.dyn, Heals: &a.backupRetried, Key: cooldownKey, Cooldown: a.backupRetryCooldown(), Now: now})
 	switch {
 	case unverifiable:
 		metrics.IncError(a.queue)

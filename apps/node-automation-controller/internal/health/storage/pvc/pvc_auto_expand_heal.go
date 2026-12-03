@@ -99,7 +99,7 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, pvcAutoExpandCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: pvcAutoExpandCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

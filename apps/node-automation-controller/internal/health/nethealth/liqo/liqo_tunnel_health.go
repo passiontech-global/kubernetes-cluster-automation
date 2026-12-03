@@ -433,8 +433,7 @@ func (p *liqoTunnelHealthCheck) bounceLiqoGateways(ctx context.Context,
 				"peer", f.peer, "reason", f.reason, "namespace", f.ns)
 			continue
 		}
-		p.DeletePodHeal(ctx, log, CheckNameLiqoTunnelHealth,
-			"peer/"+f.peer, target, liqoGatewayHealCool, now)
+		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameLiqoTunnelHealth, TargetKey: "peer/" + f.peer, Pod: target, Cooldown: liqoGatewayHealCool, Now: now})
 	}
 	return nil
 }

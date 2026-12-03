@@ -325,7 +325,7 @@ func (c *ciliumEgressGWGuardCheck) healWedgedAgents(
 		pod := cand.pod
 		podKey := pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, ciliumEgressGWHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: ciliumEgressGWHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

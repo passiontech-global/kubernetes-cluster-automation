@@ -37,7 +37,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	})
 
 	groupKey := "pause/" + grp.provider + "/" + grp.kind
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.pauseCooldown, groupKey, crossplanePauseCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.pauseCooldown, Key: groupKey, Cooldown: crossplanePauseCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return
@@ -202,7 +202,7 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
 		}
-		deleted := c.DeletePodHeal(ctx, log, CheckNameCrossplaneResilienceGuard, targetKey, pod, crossplaneHealCooldown, now)
+		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCrossplaneResilienceGuard, TargetKey: targetKey, Pod: pod, Cooldown: crossplaneHealCooldown, Now: now})
 		if !deleted {
 			heal.RefundTarget(CheckNameCrossplaneResilienceGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {

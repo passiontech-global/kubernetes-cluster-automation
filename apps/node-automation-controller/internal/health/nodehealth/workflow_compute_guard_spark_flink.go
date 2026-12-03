@@ -303,7 +303,7 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 
 		targetKey := "pod/" + pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameWorkflowComputeGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, wfCompGCCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: wfCompGCCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

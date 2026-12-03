@@ -448,8 +448,7 @@ func (g *apfQuarantineGate) acquire(ctx context.Context, log logr.Logger, target
 		return g.granted
 	}
 	g.checked = true
-	proceed, unverifiable := g.check.HealAllowed(ctx, log, nil,
-		probefw.SelfHealKey(CheckNameAPFQuarantineBreaker, target), 0, g.now)
+	proceed, unverifiable := g.check.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPFQuarantineBreaker, target), Now: g.now})
 	if unverifiable {
 		g.check.IncError(ctx)
 		return false

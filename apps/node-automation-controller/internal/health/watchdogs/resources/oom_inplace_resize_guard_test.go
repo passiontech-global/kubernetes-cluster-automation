@@ -362,7 +362,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 				probetest.VerifySweep(sctx)
 				probetest.AssertCounterDelta(t, p.Deps.Name, before, 0)
 
-				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), nil, "other", time.Minute, base); !proceed {
+				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
 					t.Fatalf("%s did not refund fleet budget grant", tc.name)
 				}
 			})

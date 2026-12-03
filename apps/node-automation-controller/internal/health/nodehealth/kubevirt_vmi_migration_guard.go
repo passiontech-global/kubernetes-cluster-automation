@@ -487,7 +487,7 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 	}
 	targetKey := "mig/" + mig.GetNamespace() + "/" + mig.GetName()
 	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, kubevirtHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kubevirtHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return
@@ -539,7 +539,7 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 	}
 	targetKey := "handler/" + pod.Namespace + "/" + pod.Name
 	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, kubevirtHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kubevirtHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return

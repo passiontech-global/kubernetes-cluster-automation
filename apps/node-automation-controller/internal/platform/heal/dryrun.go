@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"maps"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -35,7 +34,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 const (
@@ -74,57 +72,66 @@ type DryRunSignal struct {
 	Obj    metav1.Object
 }
 
-var (
-	defaultDryRunConfig atomic.Pointer[dryRunConfig]
-	dryRunHook          atomic.Pointer[func(DryRunSignal)]
-	dryRunEventCS       atomic.Pointer[kubernetes.Interface]
-	dryRunEventLimiter  state.CooldownSet
-)
-
-// ConfigureDryRun installs the process-global dry-run module allowlist
-// resolved from NODE_AUTOMATION_DRY_RUN_MODULES. Passing all=false and an
-// empty modules map clears dry-run mode.
-func ConfigureDryRun(all bool, modules map[string]bool) {
-	dryRunEventLimiter.Prune(func(string, time.Time) bool { return false })
+// ConfigureDryRun installs the dry-run module allowlist on p.
+func (p *Policy) ConfigureDryRun(all bool, modules map[string]bool) {
+	p.dryRunEventLimiter.Prune(func(string, time.Time) bool { return false })
 	if !all && len(modules) == 0 {
-		defaultDryRunConfig.Store(nil)
+		p.dryRunConfig.Store(nil)
 		return
 	}
-	defaultDryRunConfig.Store(&dryRunConfig{
+	p.dryRunConfig.Store(&dryRunConfig{
 		all:     all,
 		modules: maps.Clone(modules),
 	})
 }
 
-// SetDryRunHook installs the callback invoked whenever a mutation is
-// suppressed by dry-run or passiontech.dev/self-heal (metrics counter).
+// ConfigureDryRun installs the process-global dry-run module allowlist
+// on DefaultPolicy().
+func ConfigureDryRun(all bool, modules map[string]bool) {
+	defaultPolicy.ConfigureDryRun(all, modules)
+}
+
+// SetDryRunHook installs the dry-run callback on p.
+func (p *Policy) SetDryRunHook(fn func(DryRunSignal)) {
+	if fn == nil {
+		p.dryRunHook.Store(nil)
+		return
+	}
+	p.dryRunHook.Store(&fn)
+}
+
+// SetDryRunHook installs the callback on DefaultPolicy() invoked whenever a
+// mutation is suppressed by dry-run or passiontech.dev/self-heal.
 func SetDryRunHook(fn func(DryRunSignal)) {
-	if fn == nil {
-		dryRunHook.Store(nil)
-		return
-	}
-	dryRunHook.Store(&fn)
+	defaultPolicy.SetDryRunHook(fn)
 }
 
-// SetDryRunHookIfUnset installs fn only if no dry-run hook is currently
-// installed, allowing probefw to wire metrics in unit tests without
-// clobbering boot-time wiring.
+// SetDryRunHookIfUnset installs fn on p only if no dry-run hook is currently installed.
+func (p *Policy) SetDryRunHookIfUnset(fn func(DryRunSignal)) {
+	if fn == nil {
+		return
+	}
+	p.dryRunHook.CompareAndSwap(nil, &fn)
+}
+
+// SetDryRunHookIfUnset installs fn on DefaultPolicy() only if no dry-run hook
+// is currently installed.
 func SetDryRunHookIfUnset(fn func(DryRunSignal)) {
-	if fn == nil {
-		return
-	}
-	dryRunHook.CompareAndSwap(nil, &fn)
+	defaultPolicy.SetDryRunHookIfUnset(fn)
 }
 
-// SetDryRunEventCS installs the fallback Kubernetes clientset used to
-// emit dry-run Events when a caller does not pass cs directly (e.g.
-// StampPersisted patch closures).
-func SetDryRunEventCS(cs kubernetes.Interface) {
+// SetDryRunEventCS installs the fallback Kubernetes clientset on p.
+func (p *Policy) SetDryRunEventCS(cs kubernetes.Interface) {
 	if cs == nil {
-		dryRunEventCS.Store(nil)
+		p.dryRunEventCS.Store(nil)
 		return
 	}
-	dryRunEventCS.Store(&cs)
+	p.dryRunEventCS.Store(&cs)
+}
+
+// SetDryRunEventCS installs the fallback Kubernetes clientset on DefaultPolicy().
+func SetDryRunEventCS(cs kubernetes.Interface) {
+	defaultPolicy.SetDryRunEventCS(cs)
 }
 
 // WithModule attaches the active module/check name to ctx so central heal
@@ -168,10 +175,9 @@ func ModuleFromContext(ctx context.Context) string {
 	return st.module
 }
 
-// IsDryRunModule reports whether module is covered by
-// NODE_AUTOMATION_DRY_RUN_MODULES.
-func IsDryRunModule(module string) bool {
-	cfg := defaultDryRunConfig.Load()
+// IsDryRunModule reports whether module is covered by p's dry-run config.
+func (p *Policy) IsDryRunModule(module string) bool {
+	cfg := p.dryRunConfig.Load()
 	if cfg == nil {
 		return false
 	}
@@ -181,19 +187,30 @@ func IsDryRunModule(module string) bool {
 	return module != "" && cfg.modules[module]
 }
 
-// IsDryRunContext reports whether ctx is executing under dry-run mode
-// (either forced by a parent sweep or matching the context's module).
-func IsDryRunContext(ctx context.Context) bool {
+// IsDryRunModule reports whether module is covered by
+// NODE_AUTOMATION_DRY_RUN_MODULES on DefaultPolicy().
+func IsDryRunModule(module string) bool {
+	return defaultPolicy.IsDryRunModule(module)
+}
+
+// IsDryRunContext reports whether ctx is executing under dry-run mode on p.
+func (p *Policy) IsDryRunContext(ctx context.Context) bool {
 	if ctx != nil {
 		if st, ok := ctx.Value(dryRunCtxKey{}).(dryRunCtxState); ok {
 			if st.forceDryRun {
 				return true
 			}
-			return IsDryRunModule(st.module)
+			return p.IsDryRunModule(st.module)
 		}
 	}
-	cfg := defaultDryRunConfig.Load()
+	cfg := p.dryRunConfig.Load()
 	return cfg != nil && cfg.all
+}
+
+// IsDryRunContext reports whether ctx is executing under dry-run mode
+// (using ResolvePolicy(ctx, nil)).
+func IsDryRunContext(ctx context.Context) bool {
+	return ResolvePolicy(ctx, nil).IsDryRunContext(ctx)
 }
 
 // ObjectSelfHealMode returns "audit" or "disabled" when obj carries
@@ -211,33 +228,36 @@ func ObjectSelfHealMode(ctx context.Context, obj metav1.Object) string {
 }
 
 // DryRunReason returns the suppression reason ("audit", "disabled", or
-// "dry-run") and true if either obj's passiontech.dev/self-heal annotation
-// or ctx's dry-run module state suppresses mutations.
-func DryRunReason(ctx context.Context, obj metav1.Object) (string, bool) {
+// "dry-run") and true under p.
+func (p *Policy) DryRunReason(ctx context.Context, obj metav1.Object) (string, bool) {
 	if mode := ObjectSelfHealMode(ctx, obj); mode != "" {
 		return mode, true
 	}
-	if IsDryRunContext(ctx) {
+	if p.IsDryRunContext(ctx) {
 		return "dry-run", true
 	}
 	return "", false
 }
 
+// DryRunReason returns the suppression reason ("audit", "disabled", or
+// "dry-run") and true if either obj's passiontech.dev/self-heal annotation
+// or ctx's dry-run module state suppresses mutations.
+func DryRunReason(ctx context.Context, obj metav1.Object) (string, bool) {
+	return ResolvePolicy(ctx, nil).DryRunReason(ctx, obj)
+}
+
 // CheckDryRun enforces NODE_AUTOMATION_DRY_RUN_MODULES and
-// passiontech.dev/self-heal ("audit"/"disabled"). When active, it logs the
-// suppressed action, invokes the dry-run metric hook, emits a Normal k8s
-// Event via cs (falling back to SetDryRunEventCS if cs is nil), and
-// returns true so the caller skips the mutation.
+// passiontech.dev/self-heal ("audit"/"disabled").
 func CheckDryRun(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string) bool {
 	return CheckDryRunAt(ctx, cs, obj, action, time.Now())
 }
 
-// CheckDryRunAt is CheckDryRun using an injected clock instant for
-// Event timestamps and duplicate-Event rate-limiting.
-func CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
+// CheckDryRunAt checks dry-run enforcement under p using now for Event
+// timestamps and rate-limiting.
+func (p *Policy) CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string, now time.Time) bool {
-	reason, active := DryRunReason(ctx, obj)
+	reason, active := p.DryRunReason(ctx, obj)
 	if !active {
 		return false
 	}
@@ -255,7 +275,7 @@ func CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	logf.FromContext(ctx).Info("DRY-RUN: self-heal mutation suppressed",
 		"module", module, "action", action, "reason", reason, "target", target)
 
-	if fn := dryRunHook.Load(); fn != nil && *fn != nil {
+	if fn := p.dryRunHook.Load(); fn != nil && *fn != nil {
 		(*fn)(DryRunSignal{
 			Module: module,
 			Action: action,
@@ -264,13 +284,20 @@ func CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
 			Obj:    obj,
 		})
 	}
-	emitDryRunEvent(ctx, cs, obj, module, action, reason, target, now)
+	p.emitDryRunEvent(ctx, cs, obj, module, action, reason, target, now)
 	return true
+}
+
+// CheckDryRunAt is CheckDryRun using an injected clock instant for
+// Event timestamps and duplicate-Event rate-limiting.
+func CheckDryRunAt(ctx context.Context, cs kubernetes.Interface,
+	obj metav1.Object, action string, now time.Time) bool {
+	return ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, cs, obj, action, now)
 }
 
 func checkDryRunAt(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, action string, now time.Time) bool {
-	return CheckDryRunAt(ctx, cs, obj, action, now)
+	return ResolvePolicy(ctx, nil).CheckDryRunAt(ctx, cs, obj, action, now)
 }
 
 func dryRunTarget(obj metav1.Object) string {
@@ -283,19 +310,19 @@ func dryRunTarget(obj metav1.Object) string {
 	return obj.GetName()
 }
 
-func emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
+func (p *Policy) emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 	obj metav1.Object, module, action, reason, target string, now time.Time) {
 	if cs == nil {
-		if p := dryRunEventCS.Load(); p != nil {
-			cs = *p
+		if fallback := p.dryRunEventCS.Load(); fallback != nil {
+			cs = *fallback
 		}
 	}
 	if cs == nil {
 		return
 	}
-	dryRunEventLimiter.PruneExpired(now, dryRunEventCooldown)
+	p.dryRunEventLimiter.PruneExpired(now, dryRunEventCooldown)
 	eventKey := module + "\x00" + action + "\x00" + target
-	if dryRunEventLimiter.CooledDown(eventKey, dryRunEventCooldown, now) {
+	if p.dryRunEventLimiter.CooledDown(eventKey, dryRunEventCooldown, now) {
 		return
 	}
 	ns := "default"
@@ -332,7 +359,7 @@ func emitDryRunEvent(ctx context.Context, cs kubernetes.Interface,
 			"module", module, "action", action, "target", target, "error", err)
 		return
 	}
-	dryRunEventLimiter.Stamp(eventKey, now)
+	p.dryRunEventLimiter.Stamp(eventKey, now)
 }
 
 func inferTypedGVK(obj metav1.Object) (apiVersion, kind string) {

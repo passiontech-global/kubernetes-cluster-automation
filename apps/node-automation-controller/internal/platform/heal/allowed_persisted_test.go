@@ -38,9 +38,7 @@ func TestAllowedVPersistedStampDefersBeforeMutex(t *testing.T) {
 	obj := allowedPersistedObj()
 	var ledger state.CooldownSet
 
-	proceed, unverifiable := AllowedVPersisted(t.Context(),
-		logr.Discard(), nil, fake.NewSimpleClientset(), nil,
-		&ledger, obj, "passiontech.dev/last-heal", "k", time.Hour, now)
+	proceed, unverifiable := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: fake.NewSimpleClientset(), Dyn: nil, Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("AllowedVPersisted = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -57,9 +55,7 @@ func TestAllowedVPersistedLedgerHalfDefers(t *testing.T) {
 	var ledger state.CooldownSet
 	ledger.Stamp("k", now.Add(-time.Minute))
 
-	proceed, unverifiable := AllowedVPersisted(t.Context(),
-		logr.Discard(), nil, fake.NewSimpleClientset(), nil,
-		&ledger, obj, "passiontech.dev/last-heal", "k", time.Hour, now)
+	proceed, unverifiable := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: fake.NewSimpleClientset(), Dyn: nil, Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("AllowedVPersisted = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -76,26 +72,20 @@ func TestAllowedVPersistedNilObjFoldsToAllowedV(t *testing.T) {
 
 	var cooled state.CooldownSet
 	cooled.Stamp("k", now.Add(-time.Minute))
-	if proceed, unver := AllowedVPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &cooled, nil,
-		"passiontech.dev/last-heal", "k", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &cooled, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("cooled ledger via nil obj = (%v,%v), want (false,false)",
 			proceed, unver)
 	}
 	// An empty annoKey is the same fold — nothing to read off the
 	// object — even with the object present.
-	if proceed, unver := AllowedVPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &cooled, allowedPersistedObj(),
-		"", "k", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: allowedPersistedObj(), AnnoKey: "", Verdict: nil, CS: cs, Dyn: nil, Heals: &cooled, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("empty annoKey = (%v,%v), want (false,false)",
 			proceed, unver)
 	}
 	// Clear ledger: the gate falls through to the mutex, whose nil
 	// dyn evaluation is unverifiable — the AllowedV verdict pair.
 	var fresh state.CooldownSet
-	if proceed, unver := AllowedVPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &fresh, nil,
-		"passiontech.dev/last-heal", "k", time.Hour, now); proceed || !unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &fresh, Key: "k", Cooldown: time.Hour, Now: now}); proceed || !unver {
 		t.Fatalf("clear ledger via nil obj = (%v,%v), want (false,true)",
 			proceed, unver)
 	}
@@ -111,10 +101,7 @@ func TestAllowedVPersistedClearGateProceeds(t *testing.T) {
 		now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
 	var ledger state.CooldownSet
 
-	proceed, unverifiable := AllowedVPersisted(t.Context(),
-		logr.Discard(), &maintenance.Verdict{}, fake.NewSimpleClientset(),
-		testhelp.NewDynamicClient(), &ledger, obj,
-		"passiontech.dev/last-heal", "k", time.Hour, now)
+	proceed, unverifiable := Allowed(t.Context(), logr.Discard(), GateOpts{Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: &maintenance.Verdict{}, CS: fake.NewSimpleClientset(), Dyn: testhelp.NewDynamicClient(), Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("AllowedVPersisted = (%v,%v), want (true,false)",
 			proceed, unverifiable)
@@ -129,32 +116,20 @@ func TestAllowedOnNodePersistedAndUpgradeOnlyPersisted(t *testing.T) {
 	var ledger state.CooldownSet
 
 	// Inside persisted cooldown -> blocked without calling maintenance check.
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), &maintenance.Verdict{}, fake.NewSimpleClientset(),
-		nil, &ledger, obj, "passiontech.dev/last-heal", "k", "node-1",
-		time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: &maintenance.Verdict{}, CS: fake.NewSimpleClientset(), Dyn: nil, Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted inside cooldown = (%v,%v), want (false,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), &maintenance.Verdict{}, fake.NewSimpleClientset(),
-		nil, &ledger, obj, "passiontech.dev/last-heal", "k",
-		time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: &maintenance.Verdict{}, CS: fake.NewSimpleClientset(), Dyn: nil, Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted inside cooldown = (%v,%v), want (false,false)", proceed, unver)
 	}
 
 	// Expired persisted stamp -> falls through to AllowedOnNode / AllowedUpgradeOnly.
 	obj.Annotations["passiontech.dev/last-heal"] =
 		now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), &maintenance.Verdict{}, fake.NewSimpleClientset(),
-		testhelp.NewDynamicClient(), &ledger, obj, "passiontech.dev/last-heal", "k", "node-1",
-		time.Hour, now); !proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: &maintenance.Verdict{}, CS: fake.NewSimpleClientset(), Dyn: testhelp.NewDynamicClient(), Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted expired = (%v,%v), want (true,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), &maintenance.Verdict{}, fake.NewSimpleClientset(),
-		testhelp.NewDynamicClient(), &ledger, obj, "passiontech.dev/last-heal", "k",
-		time.Hour, now); !proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: &maintenance.Verdict{}, CS: fake.NewSimpleClientset(), Dyn: testhelp.NewDynamicClient(), Heals: &ledger, Key: "k", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted expired = (%v,%v), want (true,false)", proceed, unver)
 	}
 }
@@ -173,64 +148,44 @@ func TestAllowedOnNodeAndUpgradeOnlyPersistedNilObjEnforcesHeals(t *testing.T) {
 	warm.Stamp("k", now.Add(-time.Minute))
 
 	// Warm heals + obj == nil -> (false, false) even with dyn == nil.
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, nil,
-		"passiontech.dev/last-heal", "k", "node-1", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted(nil obj, warm) = (%v,%v), want (false,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, nil,
-		"passiontech.dev/last-heal", "k", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(nil obj, warm) = (%v,%v), want (false,false)", proceed, unver)
 	}
 
 	// Warm heals + empty annoKey with non-nil obj -> (false, false).
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, obj,
-		"", "k", "node-1", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: obj, AnnoKey: "", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted(empty annoKey, warm) = (%v,%v), want (false,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, obj,
-		"", "k", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: "", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(empty annoKey, warm) = (%v,%v), want (false,false)", proceed, unver)
 	}
 
 	// Warm heals + expired annotation -> (false, false).
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, obj,
-		"passiontech.dev/last-heal", "k", "node-1", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted(warm + expired anno) = (%v,%v), want (false,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &warm, obj,
-		"passiontech.dev/last-heal", "k", time.Hour, now); proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &warm, Key: "k", Cooldown: time.Hour, Now: now}); proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(warm + expired anno) = (%v,%v), want (false,false)", proceed, unver)
 	}
 
 	// Clear heals + obj == nil -> reaches mutex: dyn==nil -> (false,true),
 	// clear dyn -> (true,false).
 	var clear state.CooldownSet
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &clear, nil,
-		"passiontech.dev/last-heal", "k", "node-1", time.Hour, now); proceed || !unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &clear, Key: "k", Cooldown: time.Hour, Now: now}); proceed || !unver {
 		t.Fatalf("AllowedOnNodePersisted(nil obj, clear, nil dyn) = (%v,%v), want (false,true)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), nil, cs, nil, &clear, nil,
-		"passiontech.dev/last-heal", "k", time.Hour, now); proceed || !unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: nil, Heals: &clear, Key: "k", Cooldown: time.Hour, Now: now}); proceed || !unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(nil obj, clear, nil dyn) = (%v,%v), want (false,true)", proceed, unver)
 	}
 
 	dyn := testhelp.NewDynamicClient()
-	if proceed, unver := AllowedOnNodePersisted(t.Context(),
-		logr.Discard(), nil, cs, dyn, &clear, nil,
-		"passiontech.dev/last-heal", "k", "node-1", time.Hour, now); !proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "node-1", Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: dyn, Heals: &clear, Key: "k", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("AllowedOnNodePersisted(nil obj, clear, ok dyn) = (%v,%v), want (true,false)", proceed, unver)
 	}
-	if proceed, unver := AllowedUpgradeOnlyPersisted(t.Context(),
-		logr.Discard(), nil, cs, dyn, &clear, nil,
-		"passiontech.dev/last-heal", "k", time.Hour, now); !proceed || unver {
+	if proceed, unver := Allowed(t.Context(), logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Obj: nil, AnnoKey: "passiontech.dev/last-heal", Verdict: nil, CS: cs, Dyn: dyn, Heals: &clear, Key: "k", Cooldown: time.Hour, Now: now}); !proceed || unver {
 		t.Fatalf("AllowedUpgradeOnlyPersisted(nil obj, clear, ok dyn) = (%v,%v), want (true,false)", proceed, unver)
 	}
 }

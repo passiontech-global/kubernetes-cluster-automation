@@ -107,9 +107,7 @@ func (a *certDriftAuditor) maybeRolloutWorkload(ctx context.Context, log interfa
 	}
 
 	lgr := logf.FromContext(ctx)
-	proceed, unverifiable := heal.AllowedVPersisted(ctx, lgr, a.verdict, a.cs, a.dyn,
-		&a.liveDriftRolloutHeals, obj, kube.AnnoLastCertDriftRollout, wKey,
-		liveDriftRolloutCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, lgr, heal.GateOpts{Obj: obj, AnnoKey: kube.AnnoLastCertDriftRollout, Verdict: a.verdict, CS: a.cs, Dyn: a.dyn, Heals: &a.liveDriftRolloutHeals, Key: wKey, Cooldown: liveDriftRolloutCooldown, Now: now})
 	if !proceed {
 		if unverifiable {
 			metrics.IncError(a.queue)

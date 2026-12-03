@@ -79,8 +79,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 	// IncErrors the queue).
 	ck := probefw.SelfHealKey(CheckNameLinkerdOutlierGuard,
 		kube.PodControllerKey(pod))
-	proceed, unverifiable := p.HealAllowed(ctx, log,
-		&p.Heals, ck, linkerdOutlierHealCool, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: linkerdOutlierHealCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

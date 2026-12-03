@@ -335,8 +335,7 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 		// enforces the same bound across sweeps.
 	}
 	healKey := probefw.SelfHealKey(CheckNameStatefulSetRolloutUnstick, stsKey)
-	proceed, unverifiable := p.HealAllowedClusterWideOnly(ctx, log, &p.Heals,
-		healKey, stsUnstickHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: stsUnstickHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		// Tolerated sub-failure: the sweep continues and the run

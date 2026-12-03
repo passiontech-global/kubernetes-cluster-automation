@@ -1,5 +1,5 @@
-// heal_gates.go — shared self-heal cooldown, maintenance-mutex gate,
-// RequireDyn, EvictPodV, and DeletePodHeal helpers for probefw checks.
+// heal_gates.go — unified self-heal gate (HealAllowed), RequireDyn,
+// EvictPodV, and PodHealOpts/DeletePodHeal helpers for probefw checks.
 // Split from helpers.go.
 package probefw
 
@@ -22,11 +22,7 @@ import (
 
 // SelfHealKey composes the shared heal-ledger key —
 // "selfheal/<check>/<target>" — DeletePodHeal stamps on
-// Deps.Heals. Four domain checks hand-compose the same format for
-// their non-pod-delete heals (keda rescue, wedged-namespace
-// finalizer sweep, cilium IPAM reap, linkerd template re-roll) so
-// the keyspace stays unified: a heal under any spelling honors the
-// same cooldown stamp.
+// Deps.Heals.
 func SelfHealKey(check, target string) string {
 	return "selfheal/" + check + "/" + target
 }
@@ -38,10 +34,6 @@ func SelfHealKey(check, target string) string {
 // description and the error stays byte-identical to the hand-rolled
 // strings ("no dynamic client — <what> unverifiable"; what="" yields
 // the bare "no dynamic client").
-//
-//	if r := d.RequireDyn("scylla health check"); r != nil {
-//		return *r
-//	}
 func (d *Deps) RequireDyn(what string) *Result {
 	if d.Dyn != nil {
 		return nil
@@ -69,93 +61,25 @@ func (m maintSnapshot) DaemonSets(ctx context.Context) ([]appsv1.DaemonSet, erro
 	return m.d.AllDaemonSets(ctx)
 }
 
-// HealAllowed is the shared preamble every check's heal gate runs
-// before picking its target: the per-target cooldown on heals (a nil
-// ledger skips it, matching heal.AllowedV's nil-heals contract),
-// then the maintenance mutex plus the global heal budget — one
-// maintenance-mutex evaluation per Verdict TTL across ALL checks in
-// the sweep (the memo lives on the sweep snapshot's local Verdict),
-// instead of three API reads per target per check.
-func (d *Deps) HealAllowed(ctx context.Context, log logr.Logger,
-	heals *state.CooldownSet, key string, cooldown time.Duration,
-	now time.Time) (proceed, unverifiable bool) {
+// HealAllowed runs the unified self-heal gate (cooldown or wider-of
+// RAM+annotation cooldown, maintenance-mutex scope, and optional fleet
+// heal budget) against the sweep-scoped maintenance verdict and Deps.Policy.
+func (d *Deps) HealAllowed(ctx context.Context, log logr.Logger, opts heal.GateOpts) (proceed, unverifiable bool) {
 	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedV(ctx, log, v, d.CS, d.Dyn,
-		heals, key, cooldown, now)
-}
-
-// HealAllowedPersisted is HealAllowed with the cooldown widened to
-// the target's persisted stamp: heal.AllowedVPersisted running on the
-// sweep-local (or Deps-level outside a sweep) memoized verdict —
-// same cooldown → mutex → budget order, the wider-of
-// in-RAM+annotation window, and one maintenance-mutex evaluation per
-// Verdict TTL across the whole sweep (never per target). The caller
-// stamps the annotation itself, only after a delivered action; a nil
-// obj/empty annoKey collapses to HealAllowed.
-func (d *Deps) HealAllowedPersisted(ctx context.Context, log logr.Logger,
-	heals *state.CooldownSet, obj metav1.Object, annoKey, key string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedVPersisted(ctx, log, v, d.CS, d.Dyn,
-		heals, obj, annoKey, key, cooldown, now)
-}
-
-// HealAllowedOnNode is HealAllowed's node-scoped sibling for heals
-// that touch ONE node's DaemonSet pods: the maintenance Scope
-// defers only on a cluster-wide hold or a hold naming nodeName —
-// a drain scoped to a different node does not block the bounce.
-// Cooldown/budget gates are unchanged; there is no persisted
-// variant on Deps — callers needing the wider-of window call
-// heal.AllowedOnNodePersisted through their own verdict.
-func (d *Deps) HealAllowedOnNode(ctx context.Context, log logr.Logger,
-	heals *state.CooldownSet, key, nodeName string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedOnNode(ctx, log, v, d.CS, d.Dyn,
-		heals, key, nodeName, cooldown, now)
-}
-
-// HealAllowedClusterWideOnly is HealAllowed's cluster-wide-only
-// sibling for drain-unblock heals (pod deletes that exist to finish
-// a cordon drain — rollout unstickers, zombie cleanup): the
-// maintenance Scope defers ONLY on a cluster-wide hold, so an
-// actively-cordoned node — itself a node-scoped hold under
-// AllowedV — cannot deadlock the heal that exists to unblock it.
-// Cooldown/budget gates are unchanged; pair the actuation with
-// heal.RefundGrant on a clean (false, nil) deferral exactly like
-// DeletePodHeal does.
-func (d *Deps) HealAllowedClusterWideOnly(ctx context.Context, log logr.Logger,
-	heals *state.CooldownSet, key string, cooldown time.Duration,
-	now time.Time) (proceed, unverifiable bool) {
-	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedClusterWideOnly(ctx, log, v, d.CS, d.Dyn,
-		heals, key, cooldown, now)
-}
-
-// HealAllowedUpgradeOnly gates the annotation-only nudges: it
-// defers ONLY on a cluster-wide maintenance hold — a node-scoped
-// drain does not block a metadata write, and no heal-budget grant
-// is consumed.
-func (d *Deps) HealAllowedUpgradeOnly(ctx context.Context, log logr.Logger,
-	key string, now time.Time) (proceed, unverifiable bool) {
-	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedUpgradeOnly(ctx, log, v, d.CS, d.Dyn,
-		key, now)
-}
-
-// HealAllowedUpgradeOnlyPersisted is HealAllowedUpgradeOnly with the
-// cooldown widened to the target's persisted stamp — the gate every
-// annotation-only nudge (Flux requestedAt stamps, ArgoCD sync
-// requests, Kargo promotion stamps, force-sync annotations) runs:
-// wider-of in-RAM+annotation cooldown first, then ONLY the
-// cluster-wide maintenance Scope. Node-scoped drains do not defer a
-// metadata write and no heal-budget grant is consumed.
-func (d *Deps) HealAllowedUpgradeOnlyPersisted(ctx context.Context, log logr.Logger,
-	heals *state.CooldownSet, obj metav1.Object, annoKey, key string,
-	cooldown time.Duration, now time.Time) (proceed, unverifiable bool) {
-	ctx, v := d.sweepHealGate(ctx)
-	return heal.AllowedUpgradeOnlyPersisted(ctx, log, v, d.CS, d.Dyn,
-		heals, obj, annoKey, key, cooldown, now)
+	opts.Verdict = v
+	if opts.CS == nil {
+		opts.CS = d.CS
+	}
+	if opts.Dyn == nil {
+		opts.Dyn = d.Dyn
+	}
+	if opts.Now.IsZero() {
+		opts.Now = d.Now()
+	}
+	if opts.Policy == nil {
+		opts.Policy = d.Policy
+	}
+	return heal.Allowed(ctx, log, opts)
 }
 
 // sweepHealGate resolves the ctx and Verdict for a heal gate: inside
@@ -166,6 +90,9 @@ func (d *Deps) HealAllowedUpgradeOnlyPersisted(ctx context.Context, log logr.Log
 // Outside a sweep, it leaves ctx unmodified (live reads) and uses
 // d.Maintenance (or d.verdictFallback when nil).
 func (d *Deps) sweepHealGate(ctx context.Context) (context.Context, *maintenance.Verdict) {
+	if d.Policy != nil {
+		ctx = heal.WithPolicy(ctx, d.Policy)
+	}
 	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok {
 		return maintenance.WithMaintenanceSnapshot(ctx, maintSnapshot{d}), &s.verdict
 	}
@@ -189,28 +116,54 @@ func (d *Deps) EvictPodV(ctx context.Context, log logr.Logger,
 	return proceed, unverifiable, evicted, refused, err
 }
 
-// DeletePodHeal is the pod-delete heal shape the self-healing checks
-// share — this body was the reference internal/platform/heal was
-// extracted from, so it now delegates: heal.AllowedV runs the
-// per-target cooldown on the shared heals ledger plus the
-// maintenance mutex (fail closed on unverifiable), heal.DeletePod
-// does the UID-preconditioned delete and stamps the ledger only on
-// delivery, and the shared ControlPlanePodHealsTotal counter stays
-// under the check name here (heal never touches metrics).
-//
-// The bool return reports whether a delete was actually DELIVERED —
-// callers whose bookkeeping must not run on a denied/failed heal
-// (agentHealed flags, "healed" result reasons) gate on it; cooldown
-// gates, mutex refusals and the sweep overlay's quorum reservation
-// all return false. Callers that don't care may ignore it.
-func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
-	checkName, targetKey string, pod *corev1.Pod,
-	cooldown time.Duration, now time.Time) bool {
+// ScopeForPodOwner returns heal.ScopeNode when pod is controller-owned by
+// a DaemonSet (so a drain on another node does not block bouncing it) and
+// heal.ScopeAny for Deployment/StatefulSet/other workloads.
+func ScopeForPodOwner(pod *corev1.Pod) heal.MaintenanceScope {
+	if pod != nil {
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
+			return heal.ScopeNode
+		}
+	}
+	return heal.ScopeAny
+}
 
-	ctx = heal.WithModuleIfUnset(ctx, checkName)
-	key := SelfHealKey(checkName, targetKey)
-	proceed, unverifiable := d.HealAllowed(ctx, log,
-		&d.Heals, key, cooldown, now)
+// PodHealOpts configures Deps.DeletePodHeal.
+type PodHealOpts struct {
+	Check     string
+	TargetKey string
+	Pod       *corev1.Pod
+	Cooldown  time.Duration
+	Now       time.Time
+	Scope     heal.MaintenanceScope
+}
+
+// DeletePodHeal is the unified pod-delete heal helper: evaluates HealAllowed
+// with opts.Scope (using Pod.Spec.NodeName when Scope == heal.ScopeNode),
+// runs UID-preconditioned heal.DeletePod, refunds the budget grant on clean
+// deferral, tombstones the pod in SharedCensus, and records metrics/logs.
+func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealOpts) bool {
+	now := opts.Now
+	if now.IsZero() {
+		now = d.Now()
+	}
+	ctx = heal.WithModuleIfUnset(ctx, opts.Check)
+	if d.Policy != nil {
+		ctx = heal.WithPolicy(ctx, d.Policy)
+	}
+	key := SelfHealKey(opts.Check, opts.TargetKey)
+	nodeName := ""
+	if opts.Scope == heal.ScopeNode && opts.Pod != nil {
+		nodeName = opts.Pod.Spec.NodeName
+	}
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+		Scope:    opts.Scope,
+		NodeName: nodeName,
+		Heals:    &d.Heals,
+		Key:      key,
+		Cooldown: opts.Cooldown,
+		Now:      now,
+	})
 	if unverifiable {
 		d.IncError(ctx)
 		return false
@@ -218,100 +171,22 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger,
 	if !proceed {
 		return false
 	}
-	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, pod, now)
+	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, opts.Pod, now)
 	if err != nil {
 		d.IncError(ctx)
 		log.Error(err, "heal pod delete failed",
-			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
+			"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
 		return false
 	}
 	if !deleted {
-		// Clean deferral — the L1 hold or the sweep overlay's
-		// quorum reservation denied the delete before any mutation
-		// ran, so the grant HealAllowed consumed bought no heal:
-		// hand it back, exactly once, at this gate. An err!=nil
-		// outcome above keeps the grant (an attempted delete that
-		// failed spent a cheap token — budget.go contract).
-		heal.RefundGrant(now)
-		// The sweep overlay's quorum reservation denied the delete —
-		// a sibling check already spent this workload's one-
-		// disruption slot this sweep. Deferral, not a heal: no
-		// tombstone, no metric, no ledger stamp (DeletePod only
-		// stamps on delivery); the next sweep retries.
+		heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
-			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
+			"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
 		return false
 	}
-	// The pod census the next check reads must not contain the pod
-	// this delete just removed — heal.DeletePod already dropped the
-	// O(1) UID tombstone on the sweep overlay (AllPods filters it on
-	// every later read), the InvalidatePods cluster-wide re-LIST
-	// this used to pay per heal is gone.
-	d.Census.MarkPodDeleted(pod.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(checkName).Inc()
+	d.Census.MarkPodDeleted(opts.Pod.UID)
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
 	log.Info("DELETE: pod heal — forcing pod restart",
-		"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
+		"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
 	return true
-}
-
-// DeletePodHealOnNode is DeletePodHeal's node-scoped sibling for
-// DaemonSet pod bounces: the maintenance gate defers only on a
-// cluster-wide hold or a hold naming pod.Spec.NodeName — a drain
-// scoped to a different node does not block this pod's restart.
-// Cooldown, budget, delete and metric contracts are identical.
-func (d *Deps) DeletePodHealOnNode(ctx context.Context, log logr.Logger,
-	checkName, targetKey string, pod *corev1.Pod,
-	cooldown time.Duration, now time.Time) bool {
-
-	ctx = heal.WithModuleIfUnset(ctx, checkName)
-	key := SelfHealKey(checkName, targetKey)
-	proceed, unverifiable := d.HealAllowedOnNode(ctx, log,
-		&d.Heals, key, pod.Spec.NodeName, cooldown, now)
-	if unverifiable {
-		d.IncError(ctx)
-		return false
-	}
-	if !proceed {
-		return false
-	}
-	deleted, err := heal.DeletePod(ctx, d.CS, &d.Heals, key, pod, now)
-	if err != nil {
-		d.IncError(ctx)
-		log.Error(err, "heal pod delete failed",
-			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
-		return false
-	}
-	if !deleted {
-		heal.RefundGrant(now)
-		log.Info("DEFER: workload disruption already reserved this sweep",
-			"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
-		return false
-	}
-	d.Census.MarkPodDeleted(pod.UID)
-	metrics.ControlPlanePodHealsTotal.WithLabelValues(checkName).Inc()
-	log.Info("DELETE: pod heal — forcing pod restart",
-		"check", checkName, "pod", pod.Namespace+"/"+pod.Name)
-	return true
-}
-
-// DeletePodHealScoped is the owner-aware dispatcher for heals whose
-// pod population mixes DaemonSet agents with Deployment/StatefulSet
-// workloads: a DaemonSet-owned pod bounces under the node-scoped
-// hold (DeletePodHealOnNode — a drain of another node must not
-// block it), everything else gates cluster-wide (DeletePodHeal).
-// AllowedOnNode is only sound for DS pods: a Deployment replica's
-// Spec.NodeName says nothing about where its SIBLINGS run, so a
-// drain of worker-1 must never green-light deleting the last
-// healthy replica sitting on worker-2.
-func (d *Deps) DeletePodHealScoped(ctx context.Context, log logr.Logger,
-	checkName, targetKey string, pod *corev1.Pod,
-	cooldown time.Duration, now time.Time) bool {
-
-	if ctrl := metav1.GetControllerOf(pod); ctrl != nil &&
-		ctrl.Kind == "DaemonSet" {
-		return d.DeletePodHealOnNode(ctx, log, checkName, targetKey,
-			pod, cooldown, now)
-	}
-	return d.DeletePodHeal(ctx, log, checkName, targetKey, pod,
-		cooldown, now)
 }

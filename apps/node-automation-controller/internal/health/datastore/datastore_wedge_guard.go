@@ -377,7 +377,7 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameDatastoreWedgeGuard)
 	epKey := ep.ns + "/" + ep.svcName
 	healKey := probefw.SelfHealKey(CheckNameDatastoreWedgeGuard, "es-unblock/"+epKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, dsWedgeESUnblockCool, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: dsWedgeESUnblockCool, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return

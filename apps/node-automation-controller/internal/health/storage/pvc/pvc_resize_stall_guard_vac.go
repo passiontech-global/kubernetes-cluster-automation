@@ -144,7 +144,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 	ck := probefw.SelfHealKey(CheckNamePVCResizeStallGuard, targetKey)
 	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCResizeStallGuard)
 
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, ck, pvcModifyResizerBounceCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: pvcModifyResizerBounceCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

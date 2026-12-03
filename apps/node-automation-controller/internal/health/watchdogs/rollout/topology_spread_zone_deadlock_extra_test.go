@@ -562,7 +562,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			if !kube.TryReserveWorkloadKey(sctx2, pc.wKey) {
 				t.Fatalf("FluxPatchGate denial leaked workload key %q", pc.wKey)
 			}
-			if proceed, _ := chk.HealAllowedClusterWideOnly(sctx2, logr.Discard(), nil, "sibling", time.Minute, now.Add(time.Minute)); !proceed {
+			if proceed, _ := chk.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now.Add(time.Minute)}); !proceed {
 				t.Fatal("FluxPatchGate denial did not refund budget grant")
 			}
 		})
@@ -595,7 +595,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			if patches != 0 {
 				t.Fatalf("pre-reserved workload got patched: patches=%d", patches)
 			}
-			if proceed, _ := chk.HealAllowedClusterWideOnly(sctx, logr.Discard(), nil, "sibling", time.Minute, now); !proceed {
+			if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
 				t.Fatal("TryReserveWorkloadKey denial did not refund budget grant")
 			}
 
@@ -659,7 +659,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				if !kube.TryReserveWorkloadKey(sctx, wKey) {
 					t.Fatalf("!ok path leaked workload key %q", wKey)
 				}
-				if proceed, _ := chk.HealAllowedClusterWideOnly(sctx, logr.Discard(), nil, "sibling", time.Minute, now); !proceed {
+				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "sibling", Cooldown: time.Minute, Now: now}); !proceed {
 					t.Fatal("!ok path did not refund budget grant")
 				}
 			})
@@ -917,7 +917,7 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					chk.healCooldowns.Stamp(wKey, base.Add(-5*time.Minute))
 				}
 				if tc.exhaustBudget {
-					if proceed, _ := chk.HealAllowedClusterWideOnly(sctx, logr.Discard(), nil, "other/Deployment/sib", time.Minute, base); !proceed {
+					if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
 						t.Fatal("failed to pre-spend heal budget")
 					}
 				}
@@ -1393,7 +1393,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 				chk.healCooldowns.Stamp("apps/StatefulSet/db", base.Add(-5*time.Minute))
 			}
 			if tc.exhaustBudget {
-				if proceed, _ := chk.HealAllowedClusterWideOnly(sctx, logr.Discard(), nil, "other/Deployment/sib", time.Minute, base); !proceed {
+				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Key: "other/Deployment/sib", Cooldown: time.Minute, Now: base}); !proceed {
 					t.Fatal("failed to pre-spend heal budget")
 				}
 			}

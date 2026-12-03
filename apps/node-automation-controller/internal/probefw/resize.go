@@ -446,7 +446,16 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	neededDelta := quantityAmount(newLimit, opts.Resource) - quantityAmount(curLimit, opts.Resource)
 
 	ctx = heal.WithModuleIfUnset(ctx, opts.CheckName)
-	proceed, unverifiable := d.HealAllowed(ctx, log, opts.Heals, opts.HealKey, opts.Cooldown, opts.Now)
+	pol := heal.ResolvePolicy(ctx, d.Policy)
+	if d.Policy != nil {
+		ctx = heal.WithPolicy(ctx, d.Policy)
+	}
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+		Heals:    opts.Heals,
+		Key:      opts.HealKey,
+		Cooldown: opts.Cooldown,
+		Now:      opts.Now,
+	})
 	if unverifiable {
 		d.IncError(ctx)
 		return ResizeUnverifiable, curLimit, newLimit, origLimit, nil
@@ -456,8 +465,8 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 	}
 
 	targetKey := kube.PodControllerKey(pod)
-	if allowed, reason := heal.TryAcquireTarget(opts.CheckName, targetKey, opts.Now); !allowed {
-		heal.RefundGrant(opts.Now)
+	if allowed, reason := pol.TryAcquireTarget(opts.CheckName, targetKey, opts.Now); !allowed {
+		pol.RefundGrant(opts.Now)
 		log.Info("DEFER: inplace-resize target circuit open",
 			"check", opts.CheckName, "pod", podKey, "target", targetKey, "reason", reason)
 		return ResizeSkipped, curLimit, newLimit, origLimit, nil
@@ -467,8 +476,8 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 		curReq.Cmp(newLimit) > 0
 	patchBytes, berr := BuildResizePatch(opts.Container, opts.InitContainer, opts.Resource, newLimit, includeReq)
 	if berr != nil {
-		heal.RefundTarget(opts.CheckName, targetKey, opts.Now)
-		heal.RefundGrant(opts.Now)
+		pol.RefundTarget(opts.CheckName, targetKey, opts.Now)
+		pol.RefundGrant(opts.Now)
 		d.IncError(ctx)
 		return ResizeFailed, curLimit, newLimit, origLimit, berr
 	}
@@ -481,6 +490,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 		BudgetGranted: true,
 		TargetModule:  opts.CheckName,
 		TargetKey:     targetKey,
+		Policy:        pol,
 	}, func(pctx context.Context) error {
 		_, perr := d.CS.CoreV1().Pods(pod.Namespace).Patch(
 			pctx, pod.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "resize",
@@ -493,8 +503,8 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 			// 422/MethodNotSupported still need target+budget refund.
 			if !apierrors.IsForbidden(patchErr) && !apierrors.IsNotFound(patchErr) &&
 				!apierrors.IsConflict(patchErr) && !apierrors.IsAlreadyExists(patchErr) {
-				heal.RefundTarget(opts.CheckName, targetKey, opts.Now)
-				heal.RefundGrant(opts.Now)
+				pol.RefundTarget(opts.CheckName, targetKey, opts.Now)
+				pol.RefundGrant(opts.Now)
 			}
 			return ResizeUnsupportedOrGone, curLimit, newLimit, origLimit, patchErr
 		}

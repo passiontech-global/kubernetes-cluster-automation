@@ -250,8 +250,7 @@ func (j *failedJobsJanitor) healOrphanedRuns(ctx context.Context) error {
 			reason = liveReason
 		}
 
-		proceed, unverifiable := heal.AllowedV(ctx, log, j.verdict, j.cs, j.dyn,
-			&j.orphanHeals, ledgerKey, orphanedRunCooldown, now)
+		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: j.verdict, CS: j.cs, Dyn: j.dyn, Heals: &j.orphanHeals, Key: ledgerKey, Cooldown: orphanedRunCooldown, Now: now})
 		if unverifiable {
 			metrics.IncError(j.queue)
 			continue

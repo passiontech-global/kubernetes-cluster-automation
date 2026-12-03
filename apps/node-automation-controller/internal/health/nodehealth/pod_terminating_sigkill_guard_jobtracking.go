@@ -265,7 +265,7 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 			break
 		}
 		ck := probefw.SelfHealKey(CheckNamePodTerminatingSigkillGuard, "jobtracking/"+f.ns+"/"+f.name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, podTerminatingHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podTerminatingHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

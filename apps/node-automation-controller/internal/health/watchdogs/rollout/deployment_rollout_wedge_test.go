@@ -857,7 +857,7 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": chk.Deps.Name}); m != nil && m.GetCounter().GetValue() != 0 {
 			t.Fatalf("403 RS Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
-		if proceed, unverifiable := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); unverifiable || !proceed {
+		if proceed, unverifiable := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
 			t.Fatalf("403 RS Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})

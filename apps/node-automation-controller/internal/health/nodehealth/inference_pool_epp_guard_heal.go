@@ -62,7 +62,7 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameInferencePoolEPPGuard, cand.targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, infEPPHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: infEPPHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

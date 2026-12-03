@@ -25,185 +25,108 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
-// AllowedV runs the shared preamble every pod-kill heal repeats
-// before picking its target: per-key cooldown on the heals ledger,
-// then the maintenance mutex (kube.MaintenanceActive — fail closed:
-// unverifiable counts as held). Returns proceed=true when the caller
-// may proceed to target selection + delete.
-//
-// The second return distinguishes WHY a defer happened:
-// unverifiable=true means the maintenance check itself errored —
-// the caller IncErrors its own queue (this package never touches
-// metrics, so the signal would otherwise be lost). Cooldown and
-// held-mutex defers are normal operation and return (false, false).
-// The defer reason is logged here with the heal's key; callers log
-// only their own ACTION/defer wording.
-//
-// v is the shared maintenance verdict: loops that run the preamble
-// once per target pass the module's Verdict field so the whole sweep
-// pays a single mutex evaluation instead of three API reads per pod.
-// A nil v means "no memoization" — the mutex evaluates fresh every
-// call (the one-shot-heal shape).
-//
-// A nil heals pointer skips the cooldown check entirely — heals
-// that persist their stamp on the object itself (the passiontech.dev/last-*
-// annotations read via kube.AnnoTime, see persisted.go) pass nil and
-// keep only the mutex gate.
-func AllowedV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
-	cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, key string, cooldown time.Duration,
-	now time.Time) (proceed bool, unverifiable bool) {
+// MaintenanceScope selects which maintenance-mutex holds defer a heal.
+type MaintenanceScope uint8
 
-	if heals != nil && heals.CooledDown(key, cooldown, now) {
-		log.Info("skip heal: inside cooldown", "target", key)
-		return false, false
-	}
-	if v == nil {
-		// No memoization — a throwaway zero Verdict evaluates fresh
-		// (an unstamped verdict is always expired).
-		v = &maintenance.Verdict{}
-	}
-	held, why, err := v.Active(ctx, cs, dyn, now)
-	if err != nil {
-		log.Info("WARN: maintenance check unverifiable — "+
-			"heal deferred (fail closed)", "target", key, "error", err)
-		return false, true
-	}
-	if held {
-		log.Info("maintenance in progress — heal deferred",
-			"target", key, "why", why)
-		return false, false
-	}
-	// The global heal budget is the last gate: a grant is consumed
-	// only once cooldown AND mutex already passed, so a spent window
-	// defers heals that would otherwise have fired — fail closed,
-	// exactly like a held mutex (see budget.go for why the aggregate
-	// ceiling exists and why the deny is (false,false), not
-	// unverifiable: an exhausted budget is normal operation, not a
-	// check the caller should IncError). The grant this gate hands
-	// out is refunded by the GATE OWNER — exactly once, and only
-	// when no delete/patch mutation executed (see RefundGrant in
-	// budget.go). Low-level helpers like DeletePod/EvictPod cannot
-	// refund: they cannot tell whether the caller paid a grant at
-	// all, so refunding inside them double-credits batch-gated
-	// callers.
-	if !budgetGate(now) {
-		log.Info("heal budget exhausted — heal deferred",
-			"target", key)
-		return false, false
-	}
-	return true, false
+const (
+	// ScopeAny defers on any active maintenance hold (cluster-wide or any node).
+	ScopeAny MaintenanceScope = iota
+	// ScopeNode defers on a cluster-wide hold or a hold naming NodeName.
+	ScopeNode
+	// ScopeClusterWideOnly defers only on a cluster-wide hold.
+	ScopeClusterWideOnly
+)
+
+// GateOpts configures the unified heal preflight check Allowed:
+// optional wider-of RAM+annotation cooldown (when Obj != nil && AnnoKey != ""),
+// optional object self-heal dry-run check, maintenance-mutex Scope evaluation,
+// and optional fleet Budget gate (unless SkipBudget is true).
+type GateOpts struct {
+	Scope      MaintenanceScope
+	NodeName   string
+	Obj        metav1.Object
+	AnnoKey    string
+	Heals      *state.CooldownSet
+	Key        string
+	Cooldown   time.Duration
+	SkipBudget bool
+
+	Verdict *maintenance.Verdict
+	CS      kubernetes.Interface
+	Dyn     dynamic.Interface
+	Now     time.Time
+	Policy  *Policy
 }
 
-// AllowedOnNode is AllowedV's node-scoped sibling for heals that
-// touch ONE node's DaemonSet pods (per-node agent bounces): it
-// defers while the maintenance Scope covers THAT node — a
-// cluster-wide hold or a hold naming nodeName blocks, but a drain
-// scoped to a DIFFERENT node does not. The per-key cooldown and
-// heal-budget gates are unchanged (nil heals = no cooldown, same
-// as AllowedV).
-func AllowedOnNode(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
-	cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, key, nodeName string,
-	cooldown time.Duration, now time.Time) (proceed bool, unverifiable bool) {
+// Allowed runs the unified heal preamble: per-key (or wider-of persisted)
+// cooldown check, maintenance-mutex scope evaluation (fail closed on error),
+// and optional fleet heal budget gate.
+func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool, unverifiable bool) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	pol := ResolvePolicy(ctx, opts.Policy)
 
-	if heals != nil && heals.CooledDown(key, cooldown, now) {
-		log.Info("skip heal: inside cooldown", "target", key)
+	if opts.Obj != nil && opts.AnnoKey != "" {
+		if PersistedCooledDown(ctx, opts.Heals, opts.Obj, opts.AnnoKey, opts.Key, opts.Cooldown, now) {
+			log.Info("skip heal: persisted stamp inside cooldown", "target", opts.Key)
+			return false, false
+		}
+		if ObjectSelfHealMode(ctx, opts.Obj) != "" {
+			pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, "heal", now)
+			return false, false
+		}
+	} else if opts.Heals != nil && opts.Heals.CooledDown(opts.Key, opts.Cooldown, now) {
+		log.Info("skip heal: inside cooldown", "target", opts.Key)
 		return false, false
 	}
+
+	v := opts.Verdict
 	if v == nil {
 		v = &maintenance.Verdict{}
 	}
-	scope, err := v.Scope(ctx, cs, dyn, now)
-	if err != nil {
-		log.Info("WARN: maintenance check unverifiable — "+
-			"heal deferred (fail closed)", "target", key, "error", err)
-		return false, true
+	switch opts.Scope {
+	case ScopeNode:
+		scope, err := v.Scope(ctx, opts.CS, opts.Dyn, now)
+		if err != nil {
+			log.Info("WARN: maintenance check unverifiable — "+
+				"heal deferred (fail closed)", "target", opts.Key, "error", err)
+			return false, true
+		}
+		if scope.ClusterWide || (opts.NodeName != "" && scope.Nodes[opts.NodeName]) {
+			log.Info("maintenance in progress — heal deferred",
+				"target", opts.Key, "node", opts.NodeName, "why", scope.Why)
+			return false, false
+		}
+	case ScopeClusterWideOnly:
+		scope, err := v.Scope(ctx, opts.CS, opts.Dyn, now)
+		if err != nil {
+			log.Info("WARN: maintenance check unverifiable — "+
+				"heal deferred (fail closed)", "target", opts.Key, "error", err)
+			return false, true
+		}
+		if scope.ClusterWide {
+			log.Info("cluster-wide maintenance in progress — heal deferred",
+				"target", opts.Key, "why", scope.Why)
+			return false, false
+		}
+	default:
+		held, why, err := v.Active(ctx, opts.CS, opts.Dyn, now)
+		if err != nil {
+			log.Info("WARN: maintenance check unverifiable — "+
+				"heal deferred (fail closed)", "target", opts.Key, "error", err)
+			return false, true
+		}
+		if held {
+			log.Info("maintenance in progress — heal deferred",
+				"target", opts.Key, "why", why)
+			return false, false
+		}
 	}
-	if scope.ClusterWide || scope.Nodes[nodeName] {
-		log.Info("maintenance in progress — heal deferred",
-			"target", key, "node", nodeName, "why", scope.Why)
-		return false, false
-	}
-	if !budgetGate(now) {
-		log.Info("heal budget exhausted — heal deferred",
-			"target", key)
-		return false, false
-	}
-	return true, false
-}
 
-// AllowedClusterWideOnly is AllowedV's cluster-wide-only sibling for
-// drain-unblock heals — the pod deletes that exist to FINISH a cordon
-// drain (PDB deadlock relief, DaemonSet/StatefulSet rollout unstick,
-// CronJob Forbid zombie cleanup). AllowedV's mutex defers on ANY
-// held signal, and an actively-cordoned node (< NodeCordonActiveMaxAge)
-// is itself a held signal — so under the classic mutex these heals
-// are dead code for exactly the 45-minute window they exist to fix:
-// the cordon creates the wedge, the wedge needs the heal inside the
-// cordon's own active window.
-//
-// This gate inverts that: the maintenance Scope defers ONLY on a
-// cluster-wide hold (autopilot Plan, unscoped kured lock, unresolvable
-// medik8s CR) — node-scoped holds, including the cordoned node the
-// heal targets, do NOT block. A node drain is not a reason to leave a
-// wedged pod pinning maxUnavailable; the heal IS the drain's unblock
-// path, bounded by the same per-key cooldown, UID precondition, L1
-// hold, quorum reservation and heal-budget grant as AllowedV (the
-// RefundGrant contract is identical: the gate owner hands the grant
-// back exactly once when no mutation executed).
-func AllowedClusterWideOnly(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
-	cs kubernetes.Interface, dyn dynamic.Interface,
-	heals *state.CooldownSet, key string, cooldown time.Duration,
-	now time.Time) (proceed bool, unverifiable bool) {
-
-	if heals != nil && heals.CooledDown(key, cooldown, now) {
-		log.Info("skip heal: inside cooldown", "target", key)
-		return false, false
-	}
-	if v == nil {
-		v = &maintenance.Verdict{}
-	}
-	scope, err := v.Scope(ctx, cs, dyn, now)
-	if err != nil {
-		log.Info("WARN: maintenance check unverifiable — "+
-			"heal deferred (fail closed)", "target", key, "error", err)
-		return false, true
-	}
-	if scope.ClusterWide {
-		log.Info("cluster-wide maintenance in progress — heal deferred",
-			"target", key, "why", scope.Why)
-		return false, false
-	}
-	if !budgetGate(now) {
-		log.Info("heal budget exhausted — heal deferred",
-			"target", key)
-		return false, false
-	}
-	return true, false
-}
-
-// AllowedUpgradeOnly gates the annotation-only nudges (Flux
-// source/kustomization stamps): a metadata write disrupts no pod,
-// so it defers ONLY on a cluster-wide hold — a node-scoped drain
-// does not block it, and it consumes no heal-budget grant (the
-// budget bounds destructive pod action, not annotation writes).
-func AllowedUpgradeOnly(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
-	cs kubernetes.Interface, dyn dynamic.Interface,
-	key string, now time.Time) (proceed bool, unverifiable bool) {
-
-	if v == nil {
-		v = &maintenance.Verdict{}
-	}
-	scope, err := v.Scope(ctx, cs, dyn, now)
-	if err != nil {
-		log.Info("WARN: maintenance check unverifiable — "+
-			"heal deferred (fail closed)", "target", key, "error", err)
-		return false, true
-	}
-	if scope.ClusterWide {
-		log.Info("cluster-wide maintenance in progress — heal deferred",
-			"target", key, "why", scope.Why)
+	if !opts.SkipBudget && !pol.budgetGate(now) {
+		log.Info("heal budget exhausted — heal deferred", "target", opts.Key)
 		return false, false
 	}
 	return true, false
@@ -504,8 +427,15 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 	pod *corev1.Pod, now time.Time) (proceed, unverifiable bool,
 	evicted, refused bool, err error) {
 
-	proceed, unverifiable = AllowedV(ctx, log, v, cs, dyn,
-		heals, key, cooldown, now)
+	proceed, unverifiable = Allowed(ctx, log, GateOpts{
+		Verdict:  v,
+		CS:       cs,
+		Dyn:      dyn,
+		Heals:    heals,
+		Key:      key,
+		Cooldown: cooldown,
+		Now:      now,
+	})
 	if !proceed {
 		return proceed, unverifiable, false, false, nil
 	}
@@ -515,8 +445,8 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 		// goes back so a PDB-hung (or L1-held, or quorum-denied)
 		// target cannot starve the rest of the fleet. Exactly once:
 		// EvictPod itself never refunds, so this is the single
-		// hand-back for the grant AllowedV consumed above.
-		budgetRefund(now)
+		// hand-back for the grant Allowed consumed above.
+		ResolvePolicy(ctx, nil).RefundGrant(now)
 	}
 	return proceed, unverifiable, evicted, refused, err
 }
@@ -577,5 +507,11 @@ func OldestRunningPod(pods []corev1.Pod, prefixes ...string) *corev1.Pod {
 func Gate(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 	cs kubernetes.Interface, dyn dynamic.Interface,
 	key string, now time.Time) (proceed, unverifiable bool) {
-	return AllowedV(ctx, log, v, cs, dyn, nil, key, 0, now)
+	return Allowed(ctx, log, GateOpts{
+		Verdict: v,
+		CS:      cs,
+		Dyn:     dyn,
+		Key:     key,
+		Now:     now,
+	})
 }

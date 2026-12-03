@@ -174,8 +174,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 
 		cjKey := cj.Namespace + "/" + cj.Name
 		healKey := probefw.SelfHealKey(CheckNameCronJobAllowRunawayGuard, cjKey)
-		proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-			healKey, cjAllowHealCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: cjAllowHealCooldown, Now: now})
 		switch {
 		case unverifiable:
 			p.IncError(ctx)

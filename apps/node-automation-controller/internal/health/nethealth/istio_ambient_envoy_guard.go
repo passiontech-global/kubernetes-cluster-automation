@@ -270,8 +270,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 				"node", nodeName, "reason", reason)
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, CheckNameIstioAmbientEnvoyGuard, nodeName,
-			cniPod, istioAmbientHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameIstioAmbientEnvoyGuard, TargetKey: nodeName, Pod: cniPod, Cooldown: istioAmbientHealCooldown, Now: now}) {
 			healed++
 			log.Info("ACTION: bounced istio-cni-node pod after sustained ambient probe drops",
 				"node", nodeName, "pod", cniPod.Namespace+"/"+cniPod.Name)

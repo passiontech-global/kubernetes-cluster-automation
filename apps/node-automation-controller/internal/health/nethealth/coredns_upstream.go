@@ -231,8 +231,7 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 			}
 			hk := probefw.SelfHealKey(CheckNameCoreDNSUpstream, target)
 			before, _ := p.Heals.Last(hk)
-			p.DeletePodHealScoped(ctx, log, CheckNameCoreDNSUpstream,
-				target, pod, coreDNSUpstreamHealCool, now)
+			p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCoreDNSUpstream, TargetKey: target, Pod: pod, Cooldown: coreDNSUpstreamHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
 			if stamp, ok := p.Heals.Last(hk); ok && stamp.After(before) {
 				healed = true
 			}
@@ -361,8 +360,7 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 			}
 			hk := probefw.SelfHealKey(CheckNameCoreDNSUpstream, target)
 			before, _ := p.Heals.Last(hk)
-			p.DeletePodHealScoped(ctx, log, CheckNameCoreDNSUpstream,
-				target, pod, coreDNSUpstreamHealCool, now)
+			p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCoreDNSUpstream, TargetKey: target, Pod: pod, Cooldown: coreDNSUpstreamHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
 			if stamp, ok := p.Heals.Last(hk); ok && stamp.After(before) {
 				healed = true
 			}

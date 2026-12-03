@@ -275,7 +275,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			break
 		}
 		ck := probefw.SelfHealKey(CheckNameDRAClaimWedgeGuard, "slice-delete/"+f.slice.Name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.sliceHeals, ck, draClaimHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.sliceHeals, Key: ck, Cooldown: draClaimHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return
@@ -330,7 +330,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			continue
 		}
 		targetKey := "slice-driver/" + f.pod.Namespace + "/" + ctrl.Name + "/" + f.node
-		if c.DeletePodHealOnNode(ctx, log, CheckNameDRAClaimWedgeGuard, targetKey, f.pod, draClaimHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameDRAClaimWedgeGuard, TargetKey: targetKey, Pod: f.pod, Cooldown: draClaimHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			bouncedNodes[f.node] = true
 			bounces++
 		}

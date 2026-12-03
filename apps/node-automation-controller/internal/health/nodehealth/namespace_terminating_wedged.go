@@ -215,8 +215,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 	// Finalizer stripping is a live-object mutation — it rides the
 	// same maintenance mutex + heal budget every destructive sweep
 	// does (fail closed: unverifiable counts as held).
-	proceed, unverifiable := p.HealAllowed(ctx, log,
-		&p.Heals, ck, nsFinalizerSweepCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: nsFinalizerSweepCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

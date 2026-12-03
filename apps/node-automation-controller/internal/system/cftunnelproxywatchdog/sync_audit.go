@@ -131,8 +131,7 @@ func (w *cfTunnelProxyWatchdog) healSustainedSyncError(
 
 	if w.syncHealMode == "resync" {
 		if w.dyn != nil {
-			proceed, unverifiable := heal.AllowedUpgradeOnly(ctx, log, w.verdict,
-				w.cs, w.dyn, w.namespace, now)
+			proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Verdict: w.verdict, CS: w.cs, Dyn: w.dyn, Key: w.namespace, Now: now})
 			if unverifiable {
 				metrics.IncError(w.queue)
 				return

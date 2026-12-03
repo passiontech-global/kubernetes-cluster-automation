@@ -338,8 +338,7 @@ func (p *hpaScalingGuardCheck) maybeBounceMetricsServer(ctx context.Context,
 		return strings.Compare(a.Name, b.Name)
 	})
 	target := unready[0]
-	p.DeletePodHeal(ctx, log, CheckNameHPAScalingGuard,
-		kube.PodControllerKey(target), target, hpaMSBounceCooldown, now)
+	p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameHPAScalingGuard, TargetKey: kube.PodControllerKey(target), Pod: target, Cooldown: hpaMSBounceCooldown, Now: now})
 }
 
 // emitHPAEvent fires ONE deduped Warning event per window naming

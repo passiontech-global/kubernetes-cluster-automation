@@ -680,7 +680,7 @@ func TestCNPGUnfencePatchConflictAndNotFoundRefundGrant(t *testing.T) {
 				t.Fatalf("conflict/404 must break per-cluster loop after 1 patch, got %d", patchCalls)
 			}
 			// Check whether the single budget grant at `at` is available again.
-			proceed, unverifiable := chk.HealAllowed(ctx, logr.Discard(), nil, "probe-budget", time.Minute, at)
+			proceed, unverifiable := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: at})
 			if unverifiable {
 				t.Fatal("unexpected unverifiable gate")
 			}

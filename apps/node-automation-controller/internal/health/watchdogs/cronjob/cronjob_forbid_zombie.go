@@ -362,8 +362,7 @@ func (p *cjForbidZombieCheck) clearGhostActiveRef(ctx context.Context,
 	if p.Heals.CooledDown(healKey, cjForbidHealCooldown, now) {
 		return
 	}
-	proceed, unverifiable := p.HealAllowedUpgradeOnly(ctx, log,
-		healKey, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)
@@ -474,8 +473,7 @@ func (p *cjForbidZombieCheck) deleteStalledJob(ctx context.Context,
 	}
 	key := cj.Namespace + "/" + cj.Name
 	healKey := probefw.SelfHealKey(CheckNameCronJobForbidZombie, key)
-	proceed, unverifiable := p.HealAllowedClusterWideOnly(ctx, log, &p.Heals,
-		healKey, cjForbidHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: cjForbidHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

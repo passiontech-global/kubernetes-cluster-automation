@@ -259,7 +259,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 	pvc := cand.pvc
 	pvcKey := pvc.Namespace + "/" + pvc.Name
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "orphan-sts-pvc/"+pvcKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.orphanSTSHeals, ck, orphanSTSPVCCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.orphanSTSHeals, Key: ck, Cooldown: orphanSTSPVCCooldown, Now: now})
 	switch {
 	case unverifiable:
 		c.IncError(ctx)

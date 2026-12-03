@@ -79,9 +79,7 @@ func (p *fluxKustomizationHealthCheck) maybeNudgeKustomization(ctx context.Conte
 	// stamp a previous patch — ours or `flux reconcile`'s — left; only
 	// after it clears do the maintenance mutex + global heal budget
 	// evaluate (fail closed), on the Deps-wide memoized verdict.
-	proceed, unverifiable := p.HealAllowedUpgradeOnlyPersisted(ctx, log,
-		&p.reconcileHealed, kust,
-		kube.AnnoFluxRequestedAt, ck, fluxKustHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: kust, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.reconcileHealed, Key: ck, Cooldown: fluxKustHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return
@@ -154,9 +152,7 @@ func (p *fluxKustomizationHealthCheck) nudgeFluxSourceArtifact(ctx context.Conte
 	}
 	ck := probefw.SelfHealKey(CheckNameFluxKustomizationHealth,
 		"source/"+kind+"/"+ns+"/"+name)
-	proceed, unverifiable := p.HealAllowedUpgradeOnlyPersisted(ctx, log,
-		&p.sourceNudgeHealed, src,
-		kube.AnnoFluxRequestedAt, ck, fluxKustHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: src, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.sourceNudgeHealed, Key: ck, Cooldown: fluxKustHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

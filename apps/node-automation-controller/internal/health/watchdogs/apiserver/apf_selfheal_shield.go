@@ -433,8 +433,7 @@ func (g *apfSweepGate) acquire(ctx context.Context, log logr.Logger, target stri
 		return g.deniedReason
 	}
 	g.checked = true
-	proceed, unverifiable := g.check.HealAllowed(ctx, log, nil,
-		probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), 0, g.now)
+	proceed, unverifiable := g.check.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPFSelfHealShield, target), Now: g.now})
 	switch {
 	case unverifiable:
 		g.check.IncError(ctx)

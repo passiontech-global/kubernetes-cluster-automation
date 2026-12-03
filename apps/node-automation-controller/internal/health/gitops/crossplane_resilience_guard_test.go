@@ -365,7 +365,7 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 		}
 		// Budget grant must have been refunded because dry-run suppressed the write.
 		heal.ConfigureDryRun(false, nil)
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, now)
+		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet heal budget grant refunded after dry-run suppression")
 		}
@@ -478,7 +478,7 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 			t.Fatal("expected live-2 to be paused")
 		}
 		// Budget of 1 must remain spent because CR #2 executed a write.
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-spent", time.Minute, now)
+		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: now})
 		if proceed {
 			t.Fatal("expected fleet budget to remain consumed after CR #2 succeeded")
 		}
@@ -514,7 +514,7 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
 
 		// Budget must be refunded once when every CR returned 404.
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, now)
+		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet budget refunded once when all CRs returned 404")
 		}

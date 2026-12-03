@@ -241,9 +241,7 @@ func (p *fluxHRRetriesCheck) maybePatchHRRetry(ctx context.Context, log logr.Log
 	gvr schema.GroupVersionResource, hr *unstructured.Unstructured,
 	key string, now time.Time) {
 	ck := probefw.SelfHealKey(CheckNameFluxHRRetries, key)
-	proceed, unverifiable := p.HealAllowedUpgradeOnlyPersisted(ctx, log,
-		&p.hrRetryHealed, hr, kube.AnnoFluxRequestedAt, ck,
-		fluxHRHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: hr, AnnoKey: kube.AnnoFluxRequestedAt, Heals: &p.hrRetryHealed, Key: ck, Cooldown: fluxHRHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

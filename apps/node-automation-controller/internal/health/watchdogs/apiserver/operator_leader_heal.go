@@ -125,9 +125,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 	if lease != nil {
 		leaseObj = lease
 	}
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.opHealed, leaseObj, operatorHealAnno,
-		podKey, operatorHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: leaseObj, AnnoKey: operatorHealAnno, Heals: &p.opHealed, Key: podKey, Cooldown: operatorHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

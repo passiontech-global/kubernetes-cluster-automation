@@ -35,7 +35,6 @@ package heal
 import (
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -87,39 +86,14 @@ type fluxConflictLoop struct {
 	hits map[string][]time.Time // key → ascending stamp window
 }
 
-// defaultFluxConflicts is the process-global loop the gate consults;
-// nil (ConfigureFluxConflictLoop(0, 0) / never configured) leaves
-// the gate inert.
-var defaultFluxConflicts atomic.Pointer[fluxConflictLoop]
-
-// fluxConflictHook fires once per loop-denied patch — the bridge that
-// lets internal/metrics count conflicts without platform importing
-// the metrics package (depguard: platform is a leaf). cmd/manager
-// wires it at boot; unset is a no-op.
-var fluxConflictHook atomic.Pointer[func(FluxConflictSignal)]
-
-// ConfigureFluxConflictLoop installs the process-global loop: max
-// repeats per window per object before a patch site skips. max <= 0
-// or window <= 0 clears it (the knob's documented "off" value).
+// ConfigureFluxConflictLoop installs the process-global loop on DefaultPolicy().
 func ConfigureFluxConflictLoop(max int, window time.Duration) {
-	if max <= 0 || window <= 0 {
-		defaultFluxConflicts.Store(nil)
-		return
-	}
-	defaultFluxConflicts.Store(&fluxConflictLoop{
-		max: max, window: window,
-		hits: map[string][]time.Time{},
-	})
+	defaultPolicy.ConfigureFluxConflictLoop(max, window)
 }
 
-// SetFluxConflictHook registers fn to run once per loop-denied patch.
-// Passing nil clears it. Boot-time wiring only.
+// SetFluxConflictHook registers fn to run once per loop-denied patch on DefaultPolicy().
 func SetFluxConflictHook(fn func(FluxConflictSignal)) {
-	if fn == nil {
-		fluxConflictHook.Store(nil)
-		return
-	}
-	fluxConflictHook.Store(&fn)
+	defaultPolicy.SetFluxConflictHook(fn)
 }
 
 // FluxManagerOf returns the Flux GitOps manager present in obj's
@@ -137,55 +111,10 @@ func FluxManagerOf(obj metav1.Object) string {
 	return ""
 }
 
-// FluxPatchGate decides whether a desired-state heal patch may write
-// obj: proceed=true when no Flux manager owns fields on the object,
-// or when this key's in-window repeat count is still below the loop
-// threshold. At the threshold the patch is the ping-pong half of a
-// Heal-Revert Loop — proceed=false SKIPS the write (the conflict is
-// reported, never fought) and the hook fires.
-//
-// The sighting is recorded ONLY on an allowed patch: a denied call
-// must not re-arm the window. Recording on denial was the lockout
-// bug — every skipped sweep appended a fresh stamp, so the 30m
-// window never drained and the object stayed gated forever instead
-// of releasing one window after Flux stopped reverting. With
-// record-on-allow the count decays: max stamps inside window →
-// deny without stamping → window expires → allow again.
-//
-// kind is the patch site's kind spelling for the signal ("webhook
-// config", "csv", ...); key the site's stable object key. now comes
-// from the caller's clock seam, like every heal gate.
-//
-// Emergency writes — the webhookguard Fail->Ignore bootstrap flip —
-// do NOT call this gate at all: a Git-owned webhook config on a
-// cluster that cannot boot is not a drift fight, and gating it would
-// deadlock bring-up (Git cannot fix drift on a cluster it locks out
-// of existence).
-func FluxPatchGate(kind string, obj metav1.Object, key string,
-	now time.Time) bool {
-
-	loop := defaultFluxConflicts.Load()
-	if loop == nil {
-		return true // knob off — gate inert, behavior unchanged
-	}
-	manager := FluxManagerOf(obj)
-	if manager == "" {
-		loop.forget(key) // not Git-owned — drop any stale loop history
-		return true
-	}
-	// Check-and-record under a single lock: this call would be sighting
-	// #(count+1) — deny when it reaches the threshold, leaving the window
-	// untouched (max=3 denies the third repeat).
-	if !loop.allow(key, now) {
-		if fn := fluxConflictHook.Load(); fn != nil && *fn != nil {
-			(*fn)(FluxConflictSignal{
-				Kind: kind, Namespace: obj.GetNamespace(),
-				Name: obj.GetName(), Manager: manager, Key: key,
-			})
-		}
-		return false
-	}
-	return true
+// FluxPatchGate decides whether a desired-state heal patch may write obj
+// under DefaultPolicy().
+func FluxPatchGate(kind string, obj metav1.Object, key string, now time.Time) bool {
+	return defaultPolicy.FluxPatchGate(kind, obj, key, now)
 }
 
 // allow atomically checks whether key has room in its sliding window and,

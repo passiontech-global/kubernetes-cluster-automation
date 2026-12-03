@@ -41,8 +41,7 @@ func (p *argoCDAppStuckCheck) refreshArgoCDApp(ctx context.Context,
 
 	ck := probefw.SelfHealKey(CheckNameArgoCDAppStuck,
 		"refresh/"+app.GetNamespace()+"/"+app.GetName())
-	proceed, unverifiable := p.HealAllowedUpgradeOnlyPersisted(ctx, log, &p.Heals,
-		app, argoCDRefreshHealAnno, ck, argocdRefreshCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: app, AnnoKey: argoCDRefreshHealAnno, Heals: &p.Heals, Key: ck, Cooldown: argocdRefreshCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return
@@ -143,8 +142,7 @@ func (p *argoCDAppStuckCheck) restartArgoCDRepoServer(ctx context.Context,
 	// replacement pod the restart spawns inherits the 30m window
 	// instead of re-arming it under a fresh pod name
 	// (kube.PodControllerKey).
-	p.DeletePodHeal(ctx, log, CheckNameArgoCDAppStuck,
-		kube.PodControllerKey(oldest), oldest, argocdRepoServerCool, now)
+	p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameArgoCDAppStuck, TargetKey: kube.PodControllerKey(oldest), Pod: oldest, Cooldown: argocdRepoServerCool, Now: now})
 }
 
 // oldestRepoServerPod returns the oldest non-terminating

@@ -337,7 +337,7 @@ func (c *fluxImgGuardCheck) suspendLoopingAutomation(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameFluxImageAutomationGuard)
 	ns, name := obj.GetNamespace(), obj.GetName()
 	healKey := probefw.SelfHealKey(CheckNameFluxImageAutomationGuard, "suspend/"+ns+"/"+name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, fluxImgSuspendCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: fluxImgSuspendCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return
@@ -394,7 +394,7 @@ func (c *fluxImgGuardCheck) nudgeImageRepository(
 	healKey := probefw.SelfHealKey(CheckNameFluxImageAutomationGuard, "nudge/"+ns+"/"+name)
 	// HealAllowedUpgradeOnlyPersisted checks maintenance scope without consuming
 	// a fleet budget grant, so BudgetGranted stays false on heal.PatchObject.
-	proceed, unverifiable := c.HealAllowedUpgradeOnlyPersisted(ctx, log, &c.Heals, obj, kube.AnnoLastFluxImageRepoNudge, healKey, fluxImgNudgeCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: obj, AnnoKey: kube.AnnoLastFluxImageRepoNudge, Heals: &c.Heals, Key: healKey, Cooldown: fluxImgNudgeCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return false

@@ -301,8 +301,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 	}
 	ns, name := u.GetNamespace(), u.GetName()
 	ck := probefw.SelfHealKey(CheckNameGitOpsMassPruneGuard, "suspend/"+ns+"/"+name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.suspendHealed,
-		ck, gitopsMassPruneSuspendCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.suspendHealed, Key: ck, Cooldown: gitopsMassPruneSuspendCooldown, Now: now})
 	switch {
 	case unverifiable:
 		c.IncError(ctx)

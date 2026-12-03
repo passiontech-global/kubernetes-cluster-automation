@@ -532,7 +532,7 @@ func TestRelistStormRefundsBudgetWhenPatchedZero(t *testing.T) {
 	if got.Spec.Suspend != nil && *got.Spec.Suspend {
 		t.Fatal("dry-run must not suspend CronJob")
 	}
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("relist-storm suspend with patched==0 leaked fleet budget grant")
 	}
 }

@@ -473,7 +473,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		if patched != 0 {
 			t.Fatalf("live Pods.Get race must abort patch, got %d patches", patched)
 		}
-		if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), nil, "after-race-refund", time.Minute, now); !proceed {
+		if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "after-race-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("aborted Pods.Get race did not refund heal budget grant")
 		}
 	})
@@ -521,7 +521,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		_ = chk404.Run(sctx404)
 		probetest.VerifySweep(sctx404)
 		probetest.AssertCounterDelta(t, p404.Deps.Name, beforeErr, 0)
-		if proceed, _ := chk404.HealAllowed(sctx404, logr.Discard(), nil, "after-404-refund", time.Minute, now); !proceed {
+		if proceed, _ := chk404.HealAllowed(sctx404, logr.Discard(), heal.GateOpts{Key: "after-404-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("404 on /status patch did not refund heal budget grant")
 		}
 
@@ -541,7 +541,7 @@ func TestDRAClaimWedgeGuardRemediation(t *testing.T) {
 		_ = chk409.Run(sctx409)
 		probetest.VerifySweep(sctx409)
 		probetest.AssertCounterDelta(t, p409.Deps.Name, before409, 0)
-		if proceed, _ := chk409.HealAllowed(sctx409, logr.Discard(), nil, "after-409-refund", time.Minute, now); !proceed {
+		if proceed, _ := chk409.HealAllowed(sctx409, logr.Discard(), heal.GateOpts{Key: "after-409-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("409 on /status patch did not refund heal budget grant")
 		}
 	})

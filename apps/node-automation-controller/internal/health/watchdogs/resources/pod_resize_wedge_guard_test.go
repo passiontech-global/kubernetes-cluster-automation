@@ -561,7 +561,7 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		_ = chk2.Run(sctx2)
 		probetest.VerifySweep(sctx2)
 		probetest.AssertCounterDelta(t, p2.Deps.Name, before, 0)
-		if proceed, _ := chk2.HealAllowed(sctx2, logr.Discard(), nil, "other", time.Minute, base); !proceed {
+		if proceed, _ := chk2.HealAllowed(sctx2, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
 			t.Fatal("404 NotFound did not refund fleet budget grant")
 		}
 
@@ -589,7 +589,7 @@ func TestPodResizeWedgeGuardEviction(t *testing.T) {
 		if len(*ev3) != 0 {
 			t.Fatalf("open target breaker did not block eviction: %v", *ev3)
 		}
-		if proceed, _ := chk3.HealAllowed(sctx3, logr.Discard(), nil, "other-after-brk", time.Minute, base); !proceed {
+		if proceed, _ := chk3.HealAllowed(sctx3, logr.Discard(), heal.GateOpts{Key: "other-after-brk", Cooldown: time.Minute, Now: base}); !proceed {
 			t.Fatal("open target breaker did not refund fleet budget grant")
 		}
 	})

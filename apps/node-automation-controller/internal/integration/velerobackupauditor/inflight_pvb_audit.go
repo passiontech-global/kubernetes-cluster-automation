@@ -288,8 +288,7 @@ func (a *veleroBackupAuditor) cleanWedgedTransfer(ctx context.Context,
 	// cooldown key is the node-agent's node — the same key the
 	// caller stamped under.
 	nodeKey := "node-agent/" + pvbNode(obj)
-	proceed, unverifiable := heal.AllowedOnNode(ctx, log, a.verdict, a.cs, a.dyn,
-		&a.pvbHealed, nodeKey, pvbNode(obj), veleroPVBCleanupCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeNode, NodeName: pvbNode(obj), Verdict: a.verdict, CS: a.cs, Dyn: a.dyn, Heals: &a.pvbHealed, Key: nodeKey, Cooldown: veleroPVBCleanupCooldown, Now: now})
 	switch {
 	case unverifiable:
 		metrics.IncError(a.queue)

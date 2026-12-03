@@ -241,7 +241,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	oldPod *corev1.Pod,
 ) {
 	ck := probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "rwo/"+oldPod.Namespace+"/"+depName)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.rwoHeals, ck, rwoDeadlockHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.rwoHeals, Key: ck, Cooldown: rwoDeadlockHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		c.IncError(ctx)

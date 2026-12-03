@@ -97,8 +97,13 @@ func (d *Deps) SafePodDelete(ctx context.Context, log logr.Logger,
 			"minReadySiblings", minReadySiblings)
 		return
 	}
-	d.DeletePodHeal(ctx, log, checkName, kube.PodControllerKey(pod),
-		pod, cooldown, now)
+	d.DeletePodHeal(ctx, log, PodHealOpts{
+		Check:     checkName,
+		TargetKey: kube.PodControllerKey(pod),
+		Pod:       pod,
+		Cooldown:  cooldown,
+		Now:       now,
+	})
 }
 
 // BounceOperatorPod is the operator-bounce skeleton: the shared heal
@@ -168,8 +173,12 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 	if len(targets) == 0 {
 		return 0
 	}
-	proceed, unverifiable := d.HealAllowed(ctx, log, heals, key,
-		cooldown, now)
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+		Heals:    heals,
+		Key:      key,
+		Cooldown: cooldown,
+		Now:      now,
+	})
 	if unverifiable {
 		d.IncError(ctx)
 		return 0
@@ -212,7 +221,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 		// HealAllowed consumed bought no heal. Exactly once for the
 		// whole bounce: the per-target deletes share the one grant,
 		// so a per-skip refund would over-credit the window.
-		heal.RefundGrant(now)
+		heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
 	}
 	return deleted
 }
@@ -266,6 +275,7 @@ func (d *Deps) PatchWorkloadAndStamp(ctx context.Context, log logr.Logger, opts 
 		Heals:           opts.Heals,
 		HealKey:         opts.HealKey,
 		StampAnno:       opts.StampAnno,
+		Policy:          d.Policy,
 		PatchFn: func(pctx context.Context) error {
 			return patchTypedWorkload(pctx, d.CS, opts.Kind, opts.Namespace, opts.Name, patchType, opts.Payload)
 		},

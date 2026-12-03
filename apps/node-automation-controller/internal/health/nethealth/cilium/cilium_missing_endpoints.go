@@ -18,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -249,8 +250,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// denied, cooled-down or failed heal leaves the wedge
 		// live, and marking the node healed would suppress the
 		// per-pod deletes that are the remaining remedy.
-		if p.DeletePodHealOnNode(ctx, log, CheckNameCiliumMissingEndpoints,
-			"agent/"+node, agent, ciliumCEPHealCool, now) {
+		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: "agent/" + node, Pod: agent, Cooldown: ciliumCEPHealCool, Now: now, Scope: heal.ScopeNode}) {
 			agentHealed[node] = true
 		}
 	}
@@ -269,8 +269,7 @@ func (p *ciliumMissingEndpointsCheck) Run(ctx context.Context) probefw.Result {
 		// The cooldown keys on the pod's controller — the recreated
 		// pod carries a fresh suffix, so a "<ns>/<pod>" key lets the
 		// same workload's re-heal fire every sweep.
-		p.DeletePodHealScoped(ctx, log, CheckNameCiliumMissingEndpoints,
-			kube.PodControllerKey(pod), pod, ciliumCEPHealCool, now)
+		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumMissingEndpoints, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: ciliumCEPHealCool, Now: now, Scope: probefw.ScopeForPodOwner(pod)})
 	}
 	for _, pod := range confirmed {
 		rep.Find(pod.Namespace + "/" + pod.Name + "@" + pod.Spec.NodeName)

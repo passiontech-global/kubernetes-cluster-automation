@@ -59,7 +59,7 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameAIInferenceLWSGuard, cand.lwsKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, aiInfHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: aiInfHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

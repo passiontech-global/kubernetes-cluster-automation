@@ -367,7 +367,7 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 	}
 	podKey := pod.Namespace + "/" + pod.Name
 	ck := probefw.SelfHealKey(CheckNameVolumeSnapshotLifecycleGuard, kube.PodControllerKey(pod))
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, volumeSnapshotControllerCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: volumeSnapshotControllerCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return

@@ -193,8 +193,7 @@ func (p *controllerLeaseGuardCheck) checkKSMWedged(ctx context.Context,
 		// ReplicaSet/StatefulSet key survives pod replacement —
 		// kube.PodControllerKey), so the replacement pod the bounce
 		// spawns cannot re-arm a fresh heal window under a new name.
-		p.DeletePodHeal(ctx, log, CheckNameControllerLeaseGuard,
-			kube.PodControllerKey(pod), pod, ksmPodHealCooldown, now)
+		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameControllerLeaseGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: ksmPodHealCooldown, Now: now})
 	}
 	p.wedgeSeen.Prune(func(k string) bool { return wedgeLive[k] })
 	// The scan clock only tracks pods the log channel could still

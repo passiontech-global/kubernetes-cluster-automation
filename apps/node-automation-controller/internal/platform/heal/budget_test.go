@@ -61,14 +61,12 @@ func TestAllowedVBudgetExhaustedDefers(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	now := time.Now()
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs,
-		planAwareDyn(), nil, "k", 0, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("first heal = (%v,%v), want (true,false)",
 			proceed, unverifiable)
 	}
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil, cs,
-		planAwareDyn(), nil, "k2", 0, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k2", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("budget-exhausted heal = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -80,8 +78,7 @@ func TestAllowedVBudgetExhaustedDefers(t *testing.T) {
 	// defers before the gate is even consulted.
 	var cooled bool
 	SetBudgetExhaustedHook(func() { cooled = true })
-	proceed, _ = AllowedV(ctx, logr.Discard(), nil, cs,
-		planAwareDyn(), nil, "k3", 0, now)
+	proceed, _ = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k3", Now: now})
 	if proceed || !cooled {
 		t.Fatalf("still-exhausted heal = (%v, hook=%v)", proceed, cooled)
 	}
@@ -93,8 +90,7 @@ func TestAllowedVNoBudgetIsInert(t *testing.T) {
 	resetBudget(t)
 	cs := fake.NewSimpleClientset()
 	for i := 0; i < 3; i++ {
-		proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs,
-			planAwareDyn(), nil, "k", 0, time.Now())
+		proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k", Now: time.Now()})
 		if !proceed || unverifiable {
 			t.Fatalf("call %d = (%v,%v) with no budget, want (true,false)",
 				i, proceed, unverifiable)
@@ -207,7 +203,7 @@ func TestEvictPodVRefusalRefundsGrant(t *testing.T) {
 	}
 	// Both grants were refunded: exactly ONE slot is free again — the
 	// window is restored, not over-credited.
-	b := defaultBudget.Load()
+	b := defaultPolicy.budget.Load()
 	if b == nil {
 		t.Fatal("budget not configured")
 	}
@@ -255,8 +251,7 @@ func TestEvictPodVRefusalThenDeliveryAccounting(t *testing.T) {
 	}
 	// The delivered grant stays spent — a third key defers (fail
 	// closed, no error owed).
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil,
-		delivering, planAwareDyn(), nil, "k3", 0, now.Add(2*time.Minute))
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: delivering, Dyn: planAwareDyn(), Key: "k3", Now: now.Add(2 * time.Minute)})
 	if proceed || unverifiable {
 		t.Fatalf("post-delivery grant = (%v,%v), want (false,false) — delivered heal must keep its grant",
 			proceed, unverifiable)
@@ -617,8 +612,7 @@ func TestDeletePodDeferralNeverRefunds(t *testing.T) {
 	dyn := planAwareDyn()
 	now := time.Now()
 
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate", 0, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("first gate = (%v,%v), want (true,false)", proceed, unverifiable)
 	}
@@ -636,8 +630,7 @@ func TestDeletePodDeferralNeverRefunds(t *testing.T) {
 			deleted, err)
 	}
 	// The helper must NOT have refunded: the window is still full.
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate3", 0, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate3", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("post-deferral gate = (%v,%v), want (false,false) — "+
 			"the helper refunded a grant it does not own", proceed, unverifiable)
@@ -653,8 +646,7 @@ func TestEvictPodDeferralNeverRefunds(t *testing.T) {
 	dyn := planAwareDyn()
 	now := time.Now()
 
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate", 0, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("first gate = (%v,%v), want (true,false)", proceed, unverifiable)
 	}
@@ -668,8 +660,7 @@ func TestEvictPodDeferralNeverRefunds(t *testing.T) {
 		t.Fatalf("EvictPod = (%v,%v,%v), want quorum deferral (false,true,nil)",
 			evicted, refused, err)
 	}
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate3", 0, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate3", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("post-deferral gate = (%v,%v), want (false,false) — "+
 			"the helper refunded a grant it does not own", proceed, unverifiable)
@@ -689,8 +680,7 @@ func TestGateOwnerRefundExactlyOnce(t *testing.T) {
 	dyn := planAwareDyn()
 	now := time.Now()
 
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate", 0, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("first gate = (%v,%v), want (true,false)", proceed, unverifiable)
 	}
@@ -699,16 +689,14 @@ func TestGateOwnerRefundExactlyOnce(t *testing.T) {
 	RefundGrant(now)
 	RefundGrant(now) // a second call must be inert, not over-credit
 
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate2", 0, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate2", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("post-refund gate = (%v,%v), want (true,false)",
 			proceed, unverifiable)
 	}
 	// And the window holds the cap: the double refund did not
 	// conjure a second slot.
-	proceed, unverifiable = AllowedV(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "gate3", 0, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "gate3", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("over-refunded gate = (%v,%v), want (false,false)",
 			proceed, unverifiable)

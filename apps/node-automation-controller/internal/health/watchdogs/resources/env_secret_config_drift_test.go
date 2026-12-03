@@ -548,7 +548,7 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": d.Name}); m != nil && m.GetCounter().GetValue() != 0 {
 			t.Fatalf("403 Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
-		if proceed, unverifiable := d.HealAllowed(ctx, logr.Discard(), nil, "after", 0, at); unverifiable || !proceed {
+		if proceed, unverifiable := d.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: at}); unverifiable || !proceed {
 			t.Fatalf("403 Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})

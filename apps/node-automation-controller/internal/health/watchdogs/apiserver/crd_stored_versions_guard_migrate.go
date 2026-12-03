@@ -42,8 +42,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			continue
 		}
 
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.migrateCooldown,
-			cand.name, crdStoredVerMigrateCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.migrateCooldown, Key: cand.name, Cooldown: crdStoredVerMigrateCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			break

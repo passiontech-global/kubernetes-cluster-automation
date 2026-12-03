@@ -361,8 +361,7 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 	}
 	p.bouncedTargets[targetKey] = true
 	healKey := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, targetKey)
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-		healKey, kyvernoURBounceCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: kyvernoURBounceCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

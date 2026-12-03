@@ -150,7 +150,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	kind, ns, name, action string, now time.Time,
 ) bool {
 	healKey := probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, kind+"/"+ns+"/"+name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedPreemptHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: schedPreemptHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return false

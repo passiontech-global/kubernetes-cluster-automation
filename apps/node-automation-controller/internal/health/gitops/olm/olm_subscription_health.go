@@ -261,8 +261,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 	// maintenance mutex (memoized on the Deps-wide verdict), fail
 	// closed on unverifiable.
 	key := kube.PodControllerKey(target)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.olmHealed, obj, olmHealAnno, key, olmHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: obj, AnnoKey: olmHealAnno, Heals: &p.olmHealed, Key: key, Cooldown: olmHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

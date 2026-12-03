@@ -395,7 +395,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 			t.Fatalf("expected 1 CR list attempt, got %d", crLists.Load())
 		}
 		// Fleet budget of 1 must have been refunded on 403 CR list.
-		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "sibling-key", time.Minute, base); !ok {
+		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
 			t.Fatal("expected fleet budget grant to be refunded on 403 CR list skip")
 		}
 	})
@@ -429,7 +429,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
 
 		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "sibling-key", time.Minute, base); ok {
+		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); ok {
 			t.Fatal("failed CR patch must spend fleet budget grant, not refund it")
 		}
 
@@ -602,7 +602,7 @@ func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
 			if chk.migrateCooldown.CooledDown("foos.example.com", crdStoredVerMigrateCooldown, base) {
 				t.Fatal("expected migrateCooldown NOT stamped when /status returned 404/409 with patchedCount==0")
 			}
-			if ok, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "sibling-key", time.Minute, base); !ok {
+			if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
 				t.Fatal("expected fleet budget grant refunded on 404/409 /status patch when patchedCount==0")
 			}
 

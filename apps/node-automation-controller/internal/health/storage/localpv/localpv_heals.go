@@ -40,9 +40,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		if p.localPVHealed.CooledDown(pvcKey, localPVEphemeralHealCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log,
-			&p.localPVHealed, pvcKey,
-			localPVEphemeralHealCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.localPVHealed, Key: pvcKey, Cooldown: localPVEphemeralHealCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			continue

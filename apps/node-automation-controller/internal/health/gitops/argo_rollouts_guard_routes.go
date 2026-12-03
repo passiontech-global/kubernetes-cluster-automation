@@ -318,7 +318,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 		rt := cand.route
 		ns, name := rt.GetNamespace(), rt.GetName()
 		healKey := probefw.SelfHealKey(CheckNameArgoRolloutsGuard, "httproute/"+ns+"/"+name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, argoRollHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: argoRollHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

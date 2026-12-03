@@ -43,7 +43,7 @@ func TestRunMutationRefundsBudgetAndTargetBreaker(t *testing.T) {
 		ConfigureBudget(1, time.Minute)
 		ConfigureTargetBreaker(1, time.Hour)
 		ConfigureFluxConflictLoop(2, 10*time.Minute)
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("failed to acquire initial budget grant")
 		}
 		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
@@ -53,7 +53,7 @@ func TestRunMutationRefundsBudgetAndTargetBreaker(t *testing.T) {
 
 	assertBothRefunded := func(t *testing.T) {
 		t.Helper()
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant was not refunded")
 		}
 		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
@@ -63,7 +63,7 @@ func TestRunMutationRefundsBudgetAndTargetBreaker(t *testing.T) {
 
 	assertNeitherRefunded := func(t *testing.T) {
 		t.Helper()
-		if budgetGate(now) {
+		if defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant was unexpectedly refunded")
 		}
 		if ok, _ := TryAcquireTarget(mod, targetKey, now); ok {
@@ -186,7 +186,7 @@ func TestRunMutationRefundsBudgetAndTargetBreaker(t *testing.T) {
 		if executed || !errors.Is(err, errConflict) {
 			t.Fatalf("PatchObject = (%v, %v), want (false, %v)", executed, err, errConflict)
 		}
-		if budgetGate(now) {
+		if defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant must not be refunded when BudgetGranted=false")
 		}
 		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
@@ -255,7 +255,7 @@ func TestWorkloadPatchAndStamp(t *testing.T) {
 		var heals state.CooldownSet
 		dep := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "web", UID: "u1"}}
 		sctx := kube.WithSweepOverlay(t.Context())
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budgetGate")
 		}
 		res := WorkloadPatchAndStamp(sctx, WorkloadPatchOpts{
@@ -319,7 +319,7 @@ func TestWorkloadPatchAndStamp(t *testing.T) {
 		if !kube.TryReserveWorkloadKey(sctx, "apps/Deployment/web3") {
 			t.Fatal("pre-reserve failed")
 		}
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budgetGate")
 		}
 		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {
@@ -340,7 +340,7 @@ func TestWorkloadPatchAndStamp(t *testing.T) {
 		if called || res.Patched || res.Attempted || res.SkipReason != "workload_key" {
 			t.Fatalf("unexpected res = %+v (called=%v)", res, called)
 		}
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("expected budget grant refunded")
 		}
 		if ok, reason := TryAcquireTarget(mod, targetKey, now); !ok {

@@ -369,7 +369,7 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, vipBGPHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: vipBGPHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

@@ -389,8 +389,7 @@ func TestRestartStalePod(t *testing.T) {
 			// Consume 1 grant upfront via AllowedV when budget is configured
 			// so restartStalePod runs under the exact HealAllowed -> restartStalePod contract.
 			if tc.configureBudget {
-				proceed, unverifiable := heal.AllowedV(runCtx, logr.Discard(), p.Maintenance,
-					p.CS, p.Dyn, nil, "pre-grant", time.Minute, now)
+				proceed, unverifiable := heal.Allowed(runCtx, logr.Discard(), heal.GateOpts{Verdict: p.Maintenance, CS: p.CS, Dyn: p.Dyn, Key: "pre-grant", Cooldown: time.Minute, Now: now})
 				if !proceed || unverifiable {
 					t.Fatalf("pre-grant AllowedV failed: proceed=%v unverifiable=%v", proceed, unverifiable)
 				}
@@ -443,8 +442,7 @@ func TestRestartStalePod(t *testing.T) {
 			}
 
 			if tc.configureBudget {
-				postProceed, _ := heal.AllowedV(runCtx, logr.Discard(), p.Maintenance,
-					p.CS, p.Dyn, nil, "post-check", time.Minute, now.Add(time.Second))
+				postProceed, _ := heal.Allowed(runCtx, logr.Discard(), heal.GateOpts{Verdict: p.Maintenance, CS: p.CS, Dyn: p.Dyn, Key: "post-check", Cooldown: time.Minute, Now: now.Add(time.Second)})
 				if postProceed != tc.wantGrantRefunded {
 					t.Fatalf("post-check AllowedV = %v (budget refunded), want %v", postProceed, tc.wantGrantRefunded)
 				}
@@ -519,7 +517,7 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 				probetest.FreezeNow(p.Deps, now)
 				chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
 				// Spend the sole grant upfront.
-				if ok, _ := heal.AllowedV(ctx, logr.Discard(), p.Maintenance, p.CS, p.Dyn, nil, "spent", time.Minute, now); !ok {
+				if ok, _ := heal.Allowed(ctx, logr.Discard(), heal.GateOpts{Verdict: p.Maintenance, CS: p.CS, Dyn: p.Dyn, Key: "spent", Cooldown: time.Minute, Now: now}); !ok {
 					t.Fatal("failed to spend initial budget grant")
 				}
 				return p, chk, pod, []corev1.Pod{*pod}, cs

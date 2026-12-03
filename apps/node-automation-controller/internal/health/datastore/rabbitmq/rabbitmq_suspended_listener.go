@@ -259,8 +259,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 				"pod", key)
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log,
-			&p.rbHealed, key, rabbitHealCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.rbHealed, Key: key, Cooldown: rabbitHealCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			continue

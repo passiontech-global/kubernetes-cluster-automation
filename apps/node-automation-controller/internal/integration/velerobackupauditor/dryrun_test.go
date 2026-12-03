@@ -114,15 +114,15 @@ func TestVeleroRetryBackupConflictDoesNotDoubleRefundBudget(t *testing.T) {
 		now: shared.NewClock(func() time.Time { return now }),
 	}
 
-	ok, unverifiable := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "sibling-grant", 0, now)
+	ok, unverifiable := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "sibling-grant", Now: now})
 	if !ok || unverifiable {
 		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 	}
 
 	a.maybeRetryFailedBackup(t.Context(), sched, failedBackup, "velero", "nightly", nil, map[string]bool{}, logr.Discard())
 
-	ok1, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-1", 0, now)
-	ok2, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-2", 0, now)
+	ok1, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "probe-1", Now: now})
+	ok2, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "probe-2", Now: now})
 	if !ok1 || ok2 {
 		t.Fatalf("budget grants after AlreadyExists create failure: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 	}
@@ -179,7 +179,7 @@ func TestVeleroCleanWedgedTransferBudgetRefundSemantics(t *testing.T) {
 				})
 			}
 
-			ok, unverifiable := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "sibling-grant", 0, now)
+			ok, unverifiable := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "sibling-grant", Now: now})
 			if !ok || unverifiable {
 				t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 			}
@@ -193,8 +193,8 @@ func TestVeleroCleanWedgedTransferBudgetRefundSemantics(t *testing.T) {
 				t.Fatalf("cleanWedgedTransfer = (%v,%v), want (false,false)", acted, bounced)
 			}
 
-			ok1, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-1", 0, now)
-			ok2, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, dyn, nil, "probe-2", 0, now)
+			ok1, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "probe-1", Now: now})
+			ok2, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: dyn, Key: "probe-2", Now: now})
 			if !ok1 || ok2 {
 				t.Fatalf("budget grants after %s: ok1=%v ok2=%v, want ok1=true ok2=false", tc.name, ok1, ok2)
 			}

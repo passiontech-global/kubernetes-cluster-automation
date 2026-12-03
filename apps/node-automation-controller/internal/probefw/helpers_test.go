@@ -28,6 +28,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/testhelp"
@@ -503,9 +504,7 @@ func TestDeletePodHealDeletesAndStamps(t *testing.T) {
 	d := &Deps{Name: "test-queue", CS: cs, Dyn: testhelp.NewDynamicClient()}
 	now := time.Now()
 
-	d.DeletePodHeal(t.Context(), logr.Discard(),
-		"mesh-watchdog", "linkerd/linkerd-destination-abc",
-		pod, time.Hour, now)
+	d.DeletePodHeal(t.Context(), logr.Discard(), PodHealOpts{Check: "mesh-watchdog", TargetKey: "linkerd/linkerd-destination-abc", Pod: pod, Cooldown: time.Hour, Now: now})
 
 	if _, err := cs.CoreV1().Pods(pod.Namespace).
 		Get(t.Context(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -527,9 +526,7 @@ func TestDeletePodHealHonorsCooldown(t *testing.T) {
 	d.Heals.Stamp(SelfHealKey("mesh-watchdog", "linkerd/linkerd-destination-abc"),
 		now.Add(-time.Minute))
 
-	d.DeletePodHeal(t.Context(), logr.Discard(),
-		"mesh-watchdog", "linkerd/linkerd-destination-abc",
-		pod, time.Hour, now)
+	d.DeletePodHeal(t.Context(), logr.Discard(), PodHealOpts{Check: "mesh-watchdog", TargetKey: "linkerd/linkerd-destination-abc", Pod: pod, Cooldown: time.Hour, Now: now})
 
 	if _, err := cs.CoreV1().Pods(pod.Namespace).
 		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
@@ -544,9 +541,7 @@ func TestDeletePodHealFailsClosedWhenUnverifiable(t *testing.T) {
 	// the heal must defer rather than delete blind.
 	d := &Deps{Name: "test-queue", CS: cs}
 
-	d.DeletePodHeal(t.Context(), logr.Discard(),
-		"mesh-watchdog", "linkerd/linkerd-destination-abc",
-		pod, time.Hour, time.Now())
+	d.DeletePodHeal(t.Context(), logr.Discard(), PodHealOpts{Check: "mesh-watchdog", TargetKey: "linkerd/linkerd-destination-abc", Pod: pod, Cooldown: time.Hour, Now: time.Now()})
 
 	if _, err := cs.CoreV1().Pods(pod.Namespace).
 		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
@@ -564,9 +559,7 @@ func TestDeletePodHealFailedDeleteLeavesNoStamp(t *testing.T) {
 	d := &Deps{Name: "test-queue", CS: cs, Dyn: testhelp.NewDynamicClient()}
 	now := time.Now()
 
-	d.DeletePodHeal(t.Context(), logr.Discard(),
-		"mesh-watchdog", "linkerd/linkerd-destination-abc",
-		pod, time.Hour, now)
+	d.DeletePodHeal(t.Context(), logr.Discard(), PodHealOpts{Check: "mesh-watchdog", TargetKey: "linkerd/linkerd-destination-abc", Pod: pod, Cooldown: time.Hour, Now: now})
 
 	// A failed delete must NOT stamp the ledger — stamping would let
 	// one transient error suppress the heal for the whole window.
@@ -655,10 +648,7 @@ func TestHealAllowedPersisted(t *testing.T) {
 
 	t.Run("no stamps proceeds", func(t *testing.T) {
 		d := newDeps(fake.NewSimpleClientset())
-		proceed, unverifiable := d.HealAllowedPersisted(ctx, log,
-			&d.Heals, objWith(now.Add(-time.Hour)),
-			"passiontech.dev/last-heal", "selfheal/check/target",
-			time.Hour, now)
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: objWith(now.Add(-time.Hour)), AnnoKey: "passiontech.dev/last-heal", Heals: &d.Heals, Key: "selfheal/check/target", Cooldown: time.Hour, Now: now})
 		if !proceed || unverifiable {
 			t.Fatalf("clear cooldown = (%v,%v), want (true,false)", proceed, unverifiable)
 		}
@@ -666,10 +656,7 @@ func TestHealAllowedPersisted(t *testing.T) {
 
 	t.Run("fresh persisted stamp defers", func(t *testing.T) {
 		d := newDeps(fake.NewSimpleClientset())
-		proceed, unverifiable := d.HealAllowedPersisted(ctx, log,
-			&d.Heals, objWith(now.Add(-time.Minute)),
-			"passiontech.dev/last-heal", "selfheal/check/target",
-			time.Hour, now)
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: objWith(now.Add(-time.Minute)), AnnoKey: "passiontech.dev/last-heal", Heals: &d.Heals, Key: "selfheal/check/target", Cooldown: time.Hour, Now: now})
 		if proceed || unverifiable {
 			t.Fatalf("persisted stamp inside window = (%v,%v), want (false,false)",
 				proceed, unverifiable)
@@ -679,10 +666,7 @@ func TestHealAllowedPersisted(t *testing.T) {
 	t.Run("ledger stamp defers with stale annotation", func(t *testing.T) {
 		d := newDeps(fake.NewSimpleClientset())
 		d.Heals.Stamp("selfheal/check/target", now.Add(-time.Minute))
-		proceed, _ := d.HealAllowedPersisted(ctx, log,
-			&d.Heals, objWith(now.Add(-2*time.Hour)),
-			"passiontech.dev/last-heal", "selfheal/check/target",
-			time.Hour, now)
+		proceed, _ := d.HealAllowed(ctx, log, heal.GateOpts{Obj: objWith(now.Add(-2 * time.Hour)), AnnoKey: "passiontech.dev/last-heal", Heals: &d.Heals, Key: "selfheal/check/target", Cooldown: time.Hour, Now: now})
 		if proceed {
 			t.Fatal("in-RAM stamp inside window did not defer")
 		}
@@ -691,9 +675,7 @@ func TestHealAllowedPersisted(t *testing.T) {
 	t.Run("nil object collapses to ledger+mutex", func(t *testing.T) {
 		d := newDeps(fake.NewSimpleClientset())
 		d.Heals.Stamp("selfheal/check/target", now.Add(-time.Minute))
-		proceed, unverifiable := d.HealAllowedPersisted(ctx, log,
-			&d.Heals, nil, "", "selfheal/check/target",
-			time.Hour, now)
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: nil, AnnoKey: "", Heals: &d.Heals, Key: "selfheal/check/target", Cooldown: time.Hour, Now: now})
 		if proceed || unverifiable {
 			t.Fatalf("nil obj + ledger stamp = (%v,%v), want (false,false)",
 				proceed, unverifiable)
@@ -705,10 +687,7 @@ func TestHealAllowedPersisted(t *testing.T) {
 		// gate must report it, never read "cannot verify" as clear.
 		d := &Deps{Name: "test-queue",
 			CS: fake.NewSimpleClientset()}
-		proceed, unverifiable := d.HealAllowedPersisted(ctx, log,
-			&d.Heals, objWith(now.Add(-time.Hour)),
-			"passiontech.dev/last-heal", "selfheal/check/target",
-			time.Hour, now)
+		proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Obj: objWith(now.Add(-time.Hour)), AnnoKey: "passiontech.dev/last-heal", Heals: &d.Heals, Key: "selfheal/check/target", Cooldown: time.Hour, Now: now})
 		if proceed || !unverifiable {
 			t.Fatalf("unverifiable mutex = (%v,%v), want (false,true)",
 				proceed, unverifiable)
@@ -751,7 +730,7 @@ func TestSweepVerdictDoesNotPoisonGlobalMaintenance(t *testing.T) {
 
 	// Inside the sweep, HealAllowed reads the frozen clear census via
 	// the sweep-local Verdict and proceeds.
-	proceed, unverifiable := d.HealAllowed(sweepCtx, logr.Discard(), nil, "k", time.Minute, now)
+	proceed, unverifiable := d.HealAllowed(sweepCtx, logr.Discard(), heal.GateOpts{Key: "k", Cooldown: time.Minute, Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("sweep HealAllowed = (%v,%v), want (true,false) on frozen clear census",
 			proceed, unverifiable)

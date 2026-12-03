@@ -37,6 +37,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -389,9 +390,7 @@ func (c *mountedSecretReloadGuardCheck) reloadWorkload(
 	}
 	key := w.kind + "/" + w.ns + "/" + w.name
 	ck := probefw.SelfHealKey(CheckNameMountedSecretReloadGuard, key)
-	proceed, unverifiable := c.HealAllowedPersisted(ctx, log,
-		&c.reloadHeals, w.obj, annoLastMountedSecretReload, ck,
-		mountedSecretReloadCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: annoLastMountedSecretReload, Heals: &c.reloadHeals, Key: ck, Cooldown: mountedSecretReloadCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return false, false

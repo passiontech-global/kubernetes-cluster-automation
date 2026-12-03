@@ -336,7 +336,7 @@ func TestAPFSelfHealShieldSharedGrantAndRaceRefunds(t *testing.T) {
 		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("FlowSchema not created under shared 1-grant budget: %v", err)
 		}
-		if proceed, _ := p.HealAllowed(ctx, logr.Discard(), nil, "after", 0, now); proceed {
+		if proceed, _ := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: now}); proceed {
 			t.Fatal("expected single budget grant to be consumed after creating both objects")
 		}
 	})
@@ -426,7 +426,7 @@ func TestAPFSelfHealShieldSharedGrantAndRaceRefunds(t *testing.T) {
 			probetest.FreezeNow(p.Deps, now)
 			_ = p.Run(probetest.SweepCtx(ctx, p.Deps))
 
-			gotSlot, unverifiable := p.HealAllowed(ctx, logr.Discard(), nil, "post", 0, now)
+			gotSlot, unverifiable := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "post", Now: now})
 			if unverifiable || gotSlot != tc.wantRefund {
 				t.Fatalf("post-sweep budget slot = (avail=%v, unv=%v), want (avail=%v, unv=false)", gotSlot, unverifiable, tc.wantRefund)
 			}

@@ -299,7 +299,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKMSSecretMigrator)
 	healKey := probefw.SelfHealKey(CheckNameKMSSecretMigrator, "batch")
-	proceed, unverifiable := c.HealAllowed(ctx, log, nil, healKey, 0, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: healKey, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return

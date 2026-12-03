@@ -418,7 +418,7 @@ func TestCPUStealDryRunSuppressesTaintAndRefundsGrant(t *testing.T) {
 	if len(signals) != 1 || signals[0].Module != CheckNameCPUStealTaintSync {
 		t.Fatalf("expected 1 cpu-steal dry-run signal, got %+v", signals)
 	}
-	if proceed, _ := p.HealAllowed(ctx, logr.Discard(), &chk.Heals, "after-dry-run", time.Minute, now); !proceed {
+	if proceed, _ := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Heals: &chk.Heals, Key: "after-dry-run", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("dry-run cpu-steal taint must refund fleet heal budget grant")
 	}
 }

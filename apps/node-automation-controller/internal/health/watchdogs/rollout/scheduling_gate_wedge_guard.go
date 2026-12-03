@@ -196,7 +196,7 @@ func (c *schedulingGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log
 
 		podKey := pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameSchedulingGateWedgeGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, schedulingGateHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: schedulingGateHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			break

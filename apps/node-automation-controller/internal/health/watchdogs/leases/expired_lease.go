@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // Expired lease + running pods — the wedged-elector signature + heal
@@ -140,6 +141,5 @@ func (p *controllerLeaseGuardCheck) healStaleLeaseController(
 			"pod", oldest.Namespace+"/"+oldest.Name)
 		return
 	}
-	p.DeletePodHeal(ctx, log, CheckNameControllerLeaseGuard,
-		lease.Namespace+"/"+lease.Name, oldest, leasePodHealCooldown, now)
+	p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameControllerLeaseGuard, TargetKey: lease.Namespace + "/" + lease.Name, Pod: oldest, Cooldown: leasePodHealCooldown, Now: now})
 }

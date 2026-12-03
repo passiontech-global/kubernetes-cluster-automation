@@ -180,7 +180,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 				continue
 			}
 			healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "ring-forget/"+seenKey)
-			proceed, unverifiable := p.HealAllowed(ctx, log, &p.ringHeals, healKey, obsRingForgetCooldown, now)
+			proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.ringHeals, Key: healKey, Cooldown: obsRingForgetCooldown, Now: now})
 			if unverifiable {
 				p.IncError(ctx)
 				continue

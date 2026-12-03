@@ -71,9 +71,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			continue
 		}
 		key := plan.GetNamespace() + "/" + plan.GetName()
-		proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-			&p.plansApproved, plan, olmInstallPlanApproveAnno, key,
-			olmInstallPlanApproveCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: plan, AnnoKey: olmInstallPlanApproveAnno, Heals: &p.plansApproved, Key: key, Cooldown: olmInstallPlanApproveCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			continue

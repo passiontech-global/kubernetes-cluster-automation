@@ -101,8 +101,7 @@ func (h *rabbitHealPass) tryHeal(ctx context.Context, pod *corev1.Pod) {
 	}
 	hk := probefw.SelfHealKey(CheckNameRabbitMQQuorum, ck)
 	before, _ := h.p.Heals.Last(hk)
-	h.p.DeletePodHeal(ctx, h.log, CheckNameRabbitMQQuorum,
-		ck, pod, rabbitQuorumHealCool, h.now)
+	h.p.DeletePodHeal(ctx, h.log, probefw.PodHealOpts{Check: CheckNameRabbitMQQuorum, TargetKey: ck, Pod: pod, Cooldown: rabbitQuorumHealCool, Now: h.now})
 	if stamp, ok := h.p.Heals.Last(hk); ok && stamp.After(before) {
 		h.healedCluster[ck] = true
 		// Only discount a pod the census counted Ready

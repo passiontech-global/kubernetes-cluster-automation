@@ -69,7 +69,7 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 		}
 		targetKey := ns + "/" + name
 		healKey := probefw.SelfHealKey(CheckNameKafkaConnectRebalanceGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, kafkaConnHealCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kafkaConnHealCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

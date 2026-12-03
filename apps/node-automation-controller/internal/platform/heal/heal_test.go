@@ -71,8 +71,7 @@ func TestAllowedCooledDownShortCircuits(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs, nil,
-		&heals, "k", 5*time.Minute, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: nil, Heals: &heals, Key: "k", Cooldown: 5 * time.Minute, Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("cooled-down AllowedV = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -85,8 +84,7 @@ func TestAllowedCooledDownShortCircuits(t *testing.T) {
 // nil dyn is unverifiable by contract (see the next test).
 func TestAllowedMaintenanceHeld(t *testing.T) {
 	cs := fake.NewSimpleClientset(cordonedNow("w1"))
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs,
-		planAwareDyn(), &state.CooldownSet{}, "k", time.Minute, time.Now())
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Heals: &state.CooldownSet{}, Key: "k", Cooldown: time.Minute, Now: time.Now()})
 	if proceed || unverifiable {
 		t.Fatalf("held AllowedV = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -97,8 +95,7 @@ func TestAllowedMaintenanceHeld(t *testing.T) {
 // fails closed AND flags it — the caller IncErrors on this path.
 func TestAllowedUnverifiableFailsClosed(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs, nil,
-		&state.CooldownSet{}, "k", time.Minute, time.Now())
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: nil, Heals: &state.CooldownSet{}, Key: "k", Cooldown: time.Minute, Now: time.Now()})
 	if proceed || !unverifiable {
 		t.Fatalf("unverifiable AllowedV = (%v,%v), want (false,true)",
 			proceed, unverifiable)
@@ -108,8 +105,7 @@ func TestAllowedUnverifiableFailsClosed(t *testing.T) {
 // Clear maintenance + no cooldown = proceed.
 func TestAllowedProceeds(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	proceed, unverifiable := AllowedV(ctx, logr.Discard(), nil, cs,
-		planAwareDyn(), &state.CooldownSet{}, "k", time.Minute, time.Now())
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Heals: &state.CooldownSet{}, Key: "k", Cooldown: time.Minute, Now: time.Now()})
 	if !proceed || unverifiable {
 		t.Fatalf("clear AllowedV = (%v,%v), want (true,false)",
 			proceed, unverifiable)
@@ -120,8 +116,7 @@ func TestAllowedProceeds(t *testing.T) {
 // cooled proceeds when the mutex is clear.
 func TestAllowedNilHealsSkipsCooldown(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	proceed, _ := AllowedV(ctx, logr.Discard(), nil, cs, planAwareDyn(),
-		nil, "k", time.Hour, time.Now())
+	proceed, _ := Allowed(ctx, logr.Discard(), GateOpts{Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k", Cooldown: time.Hour, Now: time.Now()})
 	if !proceed {
 		t.Fatal("nil heals blocked the heal")
 	}
@@ -141,8 +136,7 @@ func TestAllowedVSharedVerdictMemoizes(t *testing.T) {
 	var v maintenance.Verdict
 	now := time.Now()
 	for i := 0; i < 2; i++ {
-		proceed, unverifiable := AllowedV(ctx, logr.Discard(), &v, cs,
-			planAwareDyn(), &state.CooldownSet{}, "k", time.Minute, now)
+		proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Verdict: &v, CS: cs, Dyn: planAwareDyn(), Heals: &state.CooldownSet{}, Key: "k", Cooldown: time.Minute, Now: now})
 		if !proceed || unverifiable {
 			t.Fatalf("call %d = (%v,%v), want (true,false)", i, proceed, unverifiable)
 		}
@@ -589,16 +583,14 @@ func TestAllowedOnNodeScope(t *testing.T) {
 	now := time.Now()
 
 	// The held node defers — normal operation, no IncError owed.
-	proceed, unverifiable := AllowedOnNode(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "k", "w1", time.Minute, now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "w1", Verdict: nil, CS: cs, Dyn: dyn, Key: "k", Cooldown: time.Minute, Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("held-node AllowedOnNode = (%v,%v), want (false,false)",
 			proceed, unverifiable)
 	}
 	// A DIFFERENT node proceeds — the drain is scoped, not
 	// cluster-wide.
-	proceed, unverifiable = AllowedOnNode(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "k", "w2", time.Minute, now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "w2", Verdict: nil, CS: cs, Dyn: dyn, Key: "k", Cooldown: time.Minute, Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("other-node AllowedOnNode = (%v,%v), want (true,false)",
 			proceed, unverifiable)
@@ -609,8 +601,7 @@ func TestAllowedOnNodeClusterWideDefers(t *testing.T) {
 	resetBudget(t)
 	cs := fake.NewSimpleClientset()
 	dyn := planAwareDyn(clusterWidePlan())
-	proceed, unverifiable := AllowedOnNode(ctx, logr.Discard(), nil,
-		cs, dyn, nil, "k", "w1", time.Minute, time.Now())
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeNode, NodeName: "w1", Verdict: nil, CS: cs, Dyn: dyn, Key: "k", Cooldown: time.Minute, Now: time.Now()})
 	if proceed || unverifiable {
 		t.Fatalf("cluster-wide AllowedOnNode = (%v,%v), want (false,false)",
 			proceed, unverifiable)
@@ -623,23 +614,19 @@ func TestAllowedUpgradeOnlyScope(t *testing.T) {
 
 	// Node-scoped hold does NOT block an annotation-only nudge.
 	cs := fake.NewSimpleClientset(cordonedNow("w1"))
-	proceed, unverifiable := AllowedUpgradeOnly(ctx, logr.Discard(),
-		nil, cs, planAwareDyn(), "k", now)
+	proceed, unverifiable := Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Verdict: nil, CS: cs, Dyn: planAwareDyn(), Key: "k", Now: now})
 	if !proceed || unverifiable {
 		t.Fatalf("node-scoped AllowedUpgradeOnly = (%v,%v), want (true,false)",
 			proceed, unverifiable)
 	}
 	// Cluster-wide hold DOES.
-	proceed, unverifiable = AllowedUpgradeOnly(ctx, logr.Discard(),
-		nil, fake.NewSimpleClientset(), planAwareDyn(clusterWidePlan()),
-		"k", now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Verdict: nil, CS: fake.NewSimpleClientset(), Dyn: planAwareDyn(clusterWidePlan()), Key: "k", Now: now})
 	if proceed || unverifiable {
 		t.Fatalf("cluster-wide AllowedUpgradeOnly = (%v,%v), want (false,false)",
 			proceed, unverifiable)
 	}
 	// Unverifiable fails closed like every gate.
-	proceed, unverifiable = AllowedUpgradeOnly(ctx, logr.Discard(),
-		nil, fake.NewSimpleClientset(), nil, "k", now)
+	proceed, unverifiable = Allowed(ctx, logr.Discard(), GateOpts{Scope: ScopeClusterWideOnly, SkipBudget: true, Verdict: nil, CS: fake.NewSimpleClientset(), Dyn: nil, Key: "k", Now: now})
 	if proceed || !unverifiable {
 		t.Fatalf("unverifiable AllowedUpgradeOnly = (%v,%v), want (false,true)",
 			proceed, unverifiable)
@@ -868,7 +855,7 @@ func TestEvictPodReleasesDisruptionOnAPIRefusalsAndPreservesDeferred(t *testing.
 				t.Fatalf("EvictPodV = (%v,%v,%v,%v,%v), want (true,false,false,true,nil)",
 					proceed, unver, evicted, refused, err)
 			}
-			b := defaultBudget.Load()
+			b := defaultPolicy.budget.Load()
 			b.mu.Lock()
 			used := len(b.grants)
 			b.mu.Unlock()

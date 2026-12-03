@@ -437,8 +437,7 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		return
 	}
 	healKey := probefw.SelfHealKey(CheckNameDaemonSetRolloutWedge, dsKey)
-	proceed, unverifiable := p.HealAllowedClusterWideOnly(ctx, log, &p.Heals,
-		healKey, dsWedgeHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.Heals, Key: healKey, Cooldown: dsWedgeHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

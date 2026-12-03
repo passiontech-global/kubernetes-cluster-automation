@@ -440,7 +440,7 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		probetest.FreezeNow(p403.Deps, base.Add(11*time.Minute))
 		_ = probetest.RunCheck(ctx, chk403.Deps, chk403)
 
-		proceed, _ := chk403.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, base.Add(11*time.Minute))
+		proceed, _ := chk403.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: base.Add(11 * time.Minute)})
 		if !proceed {
 			t.Fatal("expected fleet budget refunded when patched == 0 (all patches returned 403)")
 		}
@@ -470,7 +470,7 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		_ = probetest.RunCheck(ctx, chk500.Deps, chk500)
 
 		probetest.AssertCounterDelta(t, p500.Name, beforeErrs, 1)
-		if proceed, _ := chk500.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-spent", time.Minute, t2); proceed {
+		if proceed, _ := chk500.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: t2}); proceed {
 			t.Fatal("real 500 API error must NOT refund fleet budget grant")
 		}
 	})

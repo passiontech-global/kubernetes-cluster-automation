@@ -68,7 +68,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 				continue
 			}
 			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-deploy/"+dep.Namespace+"/"+dep.Name)
-			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
+			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: nodeClaimAntiThrashCooldown, Now: now})
 			if unverifiable {
 				c.IncError(ctx)
 				return
@@ -138,7 +138,7 @@ func (c *nodeClaimGuardCheck) applyAntiThrashStamps(
 				continue
 			}
 			healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-nodepool/"+np.GetName())
-			proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimAntiThrashCooldown, now)
+			proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: nodeClaimAntiThrashCooldown, Now: now})
 			if unverifiable {
 				c.IncError(ctx)
 				return
@@ -225,8 +225,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		if !ok || now.Before(until) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-pod/"+p.Namespace+"/"+p.Name), 0, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-pod/"+p.Namespace+"/"+p.Name), Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return
@@ -294,8 +293,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		if !ok || now.Before(until) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-deploy/"+dep.Namespace+"/"+dep.Name), 0, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-deploy/"+dep.Namespace+"/"+dep.Name), Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return
@@ -362,8 +360,7 @@ func (c *nodeClaimGuardCheck) reconcileAntiThrashRemovals(
 		if !ok || now.Before(until) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-nodepool/"+np.GetName()), 0, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "antithrash-clear-nodepool/"+np.GetName()), Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

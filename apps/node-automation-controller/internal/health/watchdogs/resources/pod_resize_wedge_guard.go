@@ -215,7 +215,7 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 		}
 		podKey := pod.Namespace + "/" + pod.Name
 		ck := probefw.SelfHealKey(CheckNamePodResizeWedgeGuard, kube.PodControllerKey(pod))
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, podResizeEvictCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podResizeEvictCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			break

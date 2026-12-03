@@ -467,7 +467,7 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatalf("ControlPlanePodHealsTotal delta = %v, want 0", afterHeals-beforeHeals)
 		}
 
-		if proceed, _ := chk429.HealAllowed(sctx429, logr.Discard(), nil, "after-429-refund", time.Minute, now); !proceed {
+		if proceed, _ := chk429.HealAllowed(sctx429, logr.Discard(), heal.GateOpts{Key: "after-429-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("PDB 429 did not refund heal budget grant")
 		}
 	})
@@ -636,7 +636,7 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatal("403 Forbidden eviction must release workload disruption slot")
 		}
 		probetest.VerifySweep(sctx1)
-		if proceed, _ := chk.HealAllowed(sctx1, logr.Discard(), nil, "after-403-refund", time.Minute, now); !proceed {
+		if proceed, _ := chk.HealAllowed(sctx1, logr.Discard(), heal.GateOpts{Key: "after-403-refund", Cooldown: time.Minute, Now: now}); !proceed {
 			t.Fatal("403 Forbidden eviction must refund heal budget grant")
 		}
 		// Re-arm budget consumed by the assertion above before testing retry eviction.

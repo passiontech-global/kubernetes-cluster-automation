@@ -501,7 +501,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		if c.nudgeCooldown.CooledDown(healKey, vaultSyncNudgeCooldown, now) {
 			continue
 		}
-		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, healKey, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

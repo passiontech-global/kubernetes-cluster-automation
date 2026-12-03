@@ -92,7 +92,7 @@ func (c *ssaWarCheck) maybeApplyPause(
 
 	targetKey := w.ns + "/" + w.kind + "/" + w.name
 	healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "pause/"+targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, ssaWarHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: ssaWarHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return
@@ -166,7 +166,7 @@ func (c *ssaWarCheck) clearExpiredPauses(
 
 		targetKey := w.ns + "/" + w.kind + "/" + w.name
 		healKey := probefw.SelfHealKey(CheckNameSSAFieldManagerWarGuard, "clear/"+targetKey)
-		proceed, unverifiable := c.HealAllowedUpgradeOnly(ctx, log, healKey, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: healKey, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

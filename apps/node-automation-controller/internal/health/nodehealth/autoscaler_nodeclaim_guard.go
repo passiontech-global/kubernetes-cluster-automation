@@ -422,7 +422,7 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 		}
 		nc := cand.obj
 		healKey := probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, nc.GetName())
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, nodeClaimGCCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: nodeClaimGCCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

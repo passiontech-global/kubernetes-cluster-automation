@@ -78,7 +78,7 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameLivenessProbeCascadeGuard)
 	healKey := probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, w.ns+"/"+w.kind+"/"+w.name)
-	proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, healKey, livenessCascadeHealCooldown, now)
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: livenessCascadeHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
 		return
@@ -179,7 +179,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 			continue
 		}
 
-		proceed, unverifiable := c.HealAllowed(ctx, log, nil, probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), 0, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameLivenessProbeCascadeGuard, "restore/"+wk), Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

@@ -66,8 +66,7 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 	if p.Heals.CooledDown(ck, linkerdOpaqueHealCool, now) {
 		return
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log,
-		&p.Heals, ck, linkerdOpaqueHealCool, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: linkerdOpaqueHealCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

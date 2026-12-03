@@ -395,7 +395,7 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 	_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
 	heal.ConfigureDryRun(false, nil)
 
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), nil, "verify-budget", time.Minute, now); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("write-storm suspend with patched==0 leaked fleet budget grant")
 	}
 

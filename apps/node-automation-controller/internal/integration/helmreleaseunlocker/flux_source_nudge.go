@@ -177,9 +177,7 @@ func (u *helmReleaseUnlocker) nudgeSource(ctx context.Context,
 	// closed, the same posture every annotation nudge runs under.
 	// Unverifiable IncErrors the queue — the signal must reach the
 	// alert path.
-	proceed, unverifiable := heal.AllowedUpgradeOnlyPersisted(ctx, log, u.verdict,
-		u.cs, u.dyn, nil, src, fluxLastNudgeAnno, key,
-		sourceNudgeCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Obj: src, AnnoKey: fluxLastNudgeAnno, Verdict: u.verdict, CS: u.cs, Dyn: u.dyn, Key: key, Cooldown: sourceNudgeCooldown, Now: now})
 	if unverifiable {
 		metrics.IncError(u.queue)
 		log.Error(errors.New("maintenance check unverifiable"),

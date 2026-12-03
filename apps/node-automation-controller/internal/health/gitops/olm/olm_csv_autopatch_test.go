@@ -624,7 +624,7 @@ func TestAutoPatchOperatorCSVsRefundsBudgetOnForbiddenAndDryRun(t *testing.T) {
 	chk := probetest.MustCheck[*olmHealthCheck](t, p)
 
 	chk.autoPatchOperatorCSVs(ctx, logr.Discard(), base)
-	if proceed, _ := chk.HealAllowed(ctx, logr.Discard(), nil, "verify-budget", time.Minute, base); !proceed {
+	if proceed, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: base}); !proceed {
 		t.Fatal("403 Forbidden on CSV autopatch leaked fleet budget grant")
 	}
 }

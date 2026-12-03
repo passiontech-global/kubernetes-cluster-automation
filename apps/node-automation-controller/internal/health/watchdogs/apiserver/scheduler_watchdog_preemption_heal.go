@@ -75,7 +75,7 @@ func (p *schedulerWatchdogCheck) suspendPreemptingJob(
 	job *batchv1.Job,
 ) {
 	healKey := probefw.SelfHealKey(CheckNameSchedulerWatchdog, "preemption-job/"+job.Namespace+"/"+job.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, healKey, schedulerPreemptionHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return
@@ -162,7 +162,7 @@ func (p *schedulerWatchdogCheck) trimPreemptingDeployment(
 	}
 
 	healKey := probefw.SelfHealKey(CheckNameSchedulerWatchdog, "preemption-deploy/"+dep.Namespace+"/"+dep.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, healKey, schedulerPreemptionHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: schedulerPreemptionHealCooldown, Now: now})
 	if unverifiable {
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		p.IncError(ctx)
@@ -306,8 +306,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 			continue
 		}
 
-		proceed, unverifiable := p.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), 0, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-job/"+job.Namespace+"/"+job.Name), Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			return
@@ -428,8 +427,7 @@ func (p *schedulerWatchdogCheck) reconcilePreemptionRestores(
 		if !kube.TryReserveWorkloadKey(ctx, key) {
 			continue
 		}
-		proceed, unverifiable := p.HealAllowed(ctx, log, nil,
-			probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), 0, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameSchedulerWatchdog, "restore-deploy/"+dep.Namespace+"/"+dep.Name), Now: now})
 		if unverifiable {
 			kube.ReleaseWorkloadKey(ctx, key)
 			p.IncError(ctx)

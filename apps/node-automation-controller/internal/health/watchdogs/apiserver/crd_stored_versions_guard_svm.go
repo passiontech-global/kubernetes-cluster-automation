@@ -255,7 +255,7 @@ func (c *crdStoredVerCheck) maybeRetryFailedSVMs(
 		}
 		name := f.obj.GetName()
 		ck := probefw.SelfHealKey(CheckNameCRDStoredVersionsGuard, "svm/"+name)
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.svmRetryCooldown, ck, svmRetryCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.svmRetryCooldown, Key: ck, Cooldown: svmRetryCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

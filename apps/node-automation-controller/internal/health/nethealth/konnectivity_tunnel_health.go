@@ -29,6 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -369,8 +370,7 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 				continue
 			}
 			targetKey := kube.PodControllerKey(pod) + "/" + pod.Spec.NodeName
-			if p.DeletePodHealOnNode(ctx, log, CheckNameKonnectivityTunnelHealth,
-				targetKey, pod, konnHealCool, now) {
+			if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameKonnectivityTunnelHealth, TargetKey: targetKey, Pod: pod, Cooldown: konnHealCool, Now: now, Scope: heal.ScopeNode}) {
 				healedThisSweep++
 			}
 			continue
@@ -402,8 +402,7 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 		// not re-heal inside the window, while a different node's
 		// agent keeps its independent key.
 		targetKey := kube.PodControllerKey(pod) + "/" + pod.Spec.NodeName
-		if p.DeletePodHealOnNode(ctx, log, CheckNameKonnectivityTunnelHealth,
-			targetKey, pod, konnHealCool, now) {
+		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameKonnectivityTunnelHealth, TargetKey: targetKey, Pod: pod, Cooldown: konnHealCool, Now: now, Scope: heal.ScopeNode}) {
 			healedThisSweep++
 		}
 	}
@@ -429,8 +428,7 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 			continue
 		}
 		targetKey := kube.PodControllerKey(pod) + "/" + pod.Spec.NodeName
-		if p.DeletePodHealOnNode(ctx, log, CheckNameKonnectivityTunnelHealth,
-			targetKey, pod, konnHealCool, now) {
+		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameKonnectivityTunnelHealth, TargetKey: targetKey, Pod: pod, Cooldown: konnHealCool, Now: now, Scope: heal.ScopeNode}) {
 			healedThisSweep++
 		}
 	}

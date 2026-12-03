@@ -321,8 +321,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 		// suspend for the whole window.
 		return
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-		ck, writeStormReliefCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: writeStormReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)
@@ -405,8 +404,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 	if len(targets) == 0 {
 		return allOK
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
-		probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), 0, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "flux-restore"), Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

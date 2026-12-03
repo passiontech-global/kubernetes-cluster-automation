@@ -232,8 +232,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	// shared maintenance mutex + heal budget like every other
 	// destructive-adjacent act (fail closed on unverifiable).
 	ck := probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "boost")
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-		ck, coreDNSFwdSatBoostWindow, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: coreDNSFwdSatBoostWindow, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

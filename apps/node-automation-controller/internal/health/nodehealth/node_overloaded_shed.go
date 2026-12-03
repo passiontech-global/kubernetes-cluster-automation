@@ -259,8 +259,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 			// (autopilot Plan, unscoped kured lock, unresolvable medik8s CR)
 			// and enforces the global heal budget + 10m per-node cooldown
 			// without deadlocking on the precordon we just placed on this node.
-			proceed, unverifiable := p.HealAllowedClusterWideOnly(ctx, log,
-				&p.overloadShedCooldown, node.Name, nodeOverloadedShedCooldown, now)
+			proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.overloadShedCooldown, Key: node.Name, Cooldown: nodeOverloadedShedCooldown, Now: now})
 			if unverifiable {
 				p.IncError(ctx)
 				return

@@ -629,7 +629,7 @@ func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testin
 	_ = probetest.RunCheck(ctx, p.Deps, chk)
 
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, t2); !proceed {
+	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: t2}); !proceed {
 		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
 	}
 }

@@ -429,7 +429,7 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-ai-gang-403"}); m != nil && m.GetCounter().GetValue() != 0 {
 		t.Fatalf("403 Forbidden eviction must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 	}
-	if proceed, unverifiable := d3.HealAllowed(ctx, logr.Discard(), nil, "probe-budget", time.Minute, base); !proceed || unverifiable {
+	if proceed, unverifiable := d3.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: base}); !proceed || unverifiable {
 		t.Fatalf("403 Forbidden eviction must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 	}
 	if allowed, reason := heal.TryAcquireTarget(CheckNameAITrainingGangGuard, "ml/PyTorchJob/forbidden-pt", base); !allowed {

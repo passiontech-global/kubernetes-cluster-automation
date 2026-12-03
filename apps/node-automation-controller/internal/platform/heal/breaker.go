@@ -8,7 +8,6 @@ package heal
 import (
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -267,114 +266,42 @@ func (b *TargetBreaker) Refund(module, targetKey string, now time.Time) {
 	}
 }
 
-// defaultTargetBreaker is the process-wide breaker the module sweeps
-// consult; nil (unconfigured or limit<=0) disables the gate — the
-// same opt-in contract as defaultBudget. Boot-time write, read per
-// call; atomic keeps the race detector honest.
-var defaultTargetBreaker atomic.Pointer[TargetBreaker]
-
-// defaultBreakerHooksMu serializes updates to defaultTargetOpenHook,
-// defaultTargetForgetHook, and defaultTargetBreaker so hook registration
-// and ConfigureTargetBreaker can run in any boot order without dropping hooks.
-var (
-	defaultBreakerHooksMu   sync.Mutex
-	defaultTargetOpenHook   func(module, target, reason string)
-	defaultTargetForgetHook func(module, target string)
-)
-
 // ConfigureTargetBreaker installs the process-global per-target
-// breaker: limit grants per (module,targetKey) per window. limit <= 0
-// or window <= 0 clears the breaker and any registered global hooks
-// (the gate compiles away). Reconfiguring with positive limit/window
-// preserves any already-registered open/forget hooks.
+// breaker on DefaultPolicy().
 func ConfigureTargetBreaker(limit int, window time.Duration) {
-	defaultBreakerHooksMu.Lock()
-	defer defaultBreakerHooksMu.Unlock()
-	if limit <= 0 || window <= 0 {
-		defaultTargetOpenHook = nil
-		defaultTargetForgetHook = nil
-		defaultTargetBreaker.Store(nil)
-		return
-	}
-	b := NewTargetBreaker(limit, window)
-	if defaultTargetOpenHook != nil {
-		b.SetOpenHook(defaultTargetOpenHook)
-	}
-	if defaultTargetForgetHook != nil {
-		b.SetForgetHook(defaultTargetForgetHook)
-	}
-	defaultTargetBreaker.Store(b)
+	defaultPolicy.ConfigureTargetBreaker(limit, window)
 }
 
 // SetTargetCircuitOpenHook registers fn to run once per breaker open
-// transition (see TargetBreaker.SetOpenHook). Safe in any boot order:
-// attaches to the active breaker if configured and is preserved across
-// positive ConfigureTargetBreaker reconfigurations.
+// transition on DefaultPolicy().
 func SetTargetCircuitOpenHook(fn func(module, target, reason string)) {
-	defaultBreakerHooksMu.Lock()
-	defer defaultBreakerHooksMu.Unlock()
-	defaultTargetOpenHook = fn
-	if b := defaultTargetBreaker.Load(); b != nil {
-		b.SetOpenHook(fn)
-	}
+	defaultPolicy.SetTargetCircuitOpenHook(fn)
 }
 
 // SetTargetCircuitForgetHook registers fn to run once per breaker
-// forget (see TargetBreaker.SetForgetHook) — the prune bridge
-// cmd/manager wires so HealTargetCircuitBrokenTotal series die with
-// the target's breaker state. Safe in any boot order: attaches to
-// the active breaker if configured and is preserved across positive
-// ConfigureTargetBreaker reconfigurations.
+// forget on DefaultPolicy().
 func SetTargetCircuitForgetHook(fn func(module, target string)) {
-	defaultBreakerHooksMu.Lock()
-	defer defaultBreakerHooksMu.Unlock()
-	defaultTargetForgetHook = fn
-	if b := defaultTargetBreaker.Load(); b != nil {
-		b.SetForgetHook(fn)
-	}
+	defaultPolicy.SetTargetCircuitForgetHook(fn)
 }
 
-// TryAcquireTarget is the sweep-facing entry: consult the
-// process-global breaker for one (module,targetKey) grant. No breaker
-// configured is the inert gate — every request proceeds.
+// TryAcquireTarget consults DefaultPolicy()'s breaker for one (module,targetKey) grant.
 func TryAcquireTarget(module, targetKey string, now time.Time) (bool, string) {
-	if b := defaultTargetBreaker.Load(); b != nil {
-		return b.TryAcquireTarget(module, targetKey, now)
-	}
-	return true, ""
+	return defaultPolicy.TryAcquireTarget(module, targetKey, now)
 }
 
-// RecordTargetHealthy clears the (module,targetKey) history on the
-// process-global breaker. No-op while no breaker is configured.
+// RecordTargetHealthy clears (module,targetKey) history on DefaultPolicy()'s breaker.
 func RecordTargetHealthy(module, targetKey string) {
-	if b := defaultTargetBreaker.Load(); b != nil {
-		b.RecordTargetHealthy(module, targetKey)
-	}
+	defaultPolicy.RecordTargetHealthy(module, targetKey)
 }
 
-// RefundTarget hands back one grant TryAcquireTarget consumed at now
-// for (module,targetKey) on the process-global breaker. No-op while no
-// breaker is configured.
+// RefundTarget hands back one grant TryAcquireTarget consumed at now on DefaultPolicy().
 func RefundTarget(module, targetKey string, now time.Time) {
-	if b := defaultTargetBreaker.Load(); b != nil {
-		b.Refund(module, targetKey, now)
-	}
+	defaultPolicy.RefundTarget(module, targetKey, now)
 }
 
 // WithTargetBreaker acquires a per-(module, targetKey) grant via
-// TryAcquireTarget before invoking fn. If the target circuit is open it
-// returns (false, reason, nil) without calling fn. When fn returns
-// keepGrant=false, RefundTarget returns the acquired grant.
+// TryAcquireTarget before invoking fn.
 func WithTargetBreaker(module, targetKey string, now time.Time,
 	fn func() (keepGrant bool, err error)) (allowed bool, reason string, err error) {
-
-	allowed, reason = TryAcquireTarget(module, targetKey, now)
-	if !allowed {
-		return false, reason, nil
-	}
-	keepGrant, err := fn()
-	if !keepGrant {
-		RefundTarget(module, targetKey, now)
-	}
-	return true, "", err
+	return defaultPolicy.WithTargetBreaker(module, targetKey, now, fn)
 }

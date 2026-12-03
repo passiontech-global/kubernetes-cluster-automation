@@ -475,7 +475,7 @@ func TestSSAWarGuardClearExpiredPausesBypassesTargetBreakerAndNodeDrain(t *testi
 	}
 	// Fleet pod-kill budget(1) must remain unconsumed by TTL pause clear.
 	dBudget := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	if proceed, _ := dBudget.HealAllowed(ctx, logr.Discard(), nil, "other-check/k", 0, base); !proceed {
+	if proceed, _ := dBudget.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "other-check/k", Now: base}); !proceed {
 		t.Fatal("clearExpiredPauses must not consume fleet pod-kill budget")
 	}
 }

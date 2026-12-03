@@ -215,7 +215,7 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 		targetKey := "ephemeral-bloat/" + kube.PodControllerKey(pod)
 		ck := probefw.SelfHealKey(CheckNameImageResilienceAuditor, targetKey)
 
-		proceed, unverifiable := c.HealAllowed(ctx, log, &c.Heals, ck, ghostEphemeralEvictCooldown, now)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: ghostEphemeralEvictCooldown, Now: now})
 		if unverifiable {
 			c.IncError(ctx)
 			return

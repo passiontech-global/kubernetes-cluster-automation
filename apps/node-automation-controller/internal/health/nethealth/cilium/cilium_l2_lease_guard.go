@@ -308,8 +308,7 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 
 	key := probefw.SelfHealKey(CheckNameCiliumL2LeaseGuard,
 		"lease/"+lease.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, key,
-		ciliumL2LeaseHealCool, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: key, Cooldown: ciliumL2LeaseHealCool, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return false

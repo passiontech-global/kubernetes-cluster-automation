@@ -117,7 +117,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 			t.Fatalf("signals = %+v", signals)
 		}
 		// Budget grant must have been refunded so a non-dry-run target can still proceed.
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant was not refunded after dry-run eviction suppression")
 		}
 	})
@@ -150,7 +150,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		}
 
 		signals = nil
-		proceed, unver := AllowedVPersisted(ctx, logr.Discard(), nil, cs, dyn, nil, dep, kube.AnnoLastDeploymentUnstick, "k", time.Hour, now)
+		proceed, unver := Allowed(ctx, logr.Discard(), GateOpts{Obj: dep, AnnoKey: kube.AnnoLastDeploymentUnstick, Verdict: nil, CS: cs, Dyn: dyn, Key: "k", Cooldown: time.Hour, Now: now})
 		if proceed || unver {
 			t.Fatalf("AllowedVPersisted = (%v,%v), want (false,false)", proceed, unver)
 		}
@@ -264,7 +264,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		ctx := WithModule(t.Context(), "mutate-mod")
 
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("expected initial budget grant")
 		}
 		var ran atomic.Bool
@@ -278,7 +278,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 			t.Fatalf("PatchObject suppressed = (%v,%v,ran=%v), want (false,nil,false)", executed, err, ran.Load())
 		}
 		// Budget must have been refunded on suppression, and refunded again on 403 Forbidden.
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant not refunded after dry-run suppression")
 		}
 		depActive := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api2", UID: "u-api2"}}
@@ -290,7 +290,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		if err == nil || executed {
 			t.Fatalf("DeleteObject on 403 = (%v,%v), want (false,err)", executed, err)
 		}
-		if !budgetGate(now) {
+		if !defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant not refunded after 403 Forbidden")
 		}
 
@@ -302,7 +302,7 @@ func TestDryRunSuppressesPodMutationsAndEmitsEvent(t *testing.T) {
 		if err != nil || !executed {
 			t.Fatalf("CreateObject active = (%v,%v), want (true,nil)", executed, err)
 		}
-		if budgetGate(now) {
+		if defaultPolicy.budgetGate(now) {
 			t.Fatal("budget grant should remain spent after successful mutation")
 		}
 	})

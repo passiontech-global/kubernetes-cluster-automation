@@ -133,9 +133,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		// re-asserting the bundle) waits out the window — an OLM
 		// upgrade is exactly when the mutex/budget protection is for.
 		key := csv.GetNamespace() + "/" + csv.GetName()
-		proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-			&p.csvPatched, csv, olmCSVPatchHealAnno, key,
-			olmCSVPatchCooldown, now)
+		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: csv, AnnoKey: olmCSVPatchHealAnno, Heals: &p.csvPatched, Key: key, Cooldown: olmCSVPatchCooldown, Now: now})
 		if unverifiable {
 			p.IncError(ctx)
 			continue

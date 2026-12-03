@@ -449,7 +449,7 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 				"pod", podKey, "node", cand.node, "reason", reason)
 			continue
 		}
-		if c.DeletePodHealOnNode(ctx, log, CheckNameCloudWorkloadIdentityGuard, targetKey, pod, cloudWIHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudWorkloadIdentityGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudWIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			return
 		}
 		heal.RefundTarget(CheckNameCloudWorkloadIdentityGuard, targetKey, now)

@@ -1,0 +1,247 @@
+// policy.go — injectable Policy bundle encapsulating process-global heal
+// policy state (Budget, TargetBreaker, FluxConflictLoop, DryRunConfig)
+// so tests can isolate policy state per test case and run with t.Parallel(),
+// while production code shares DefaultPolicy() wired at boot.
+package heal
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+)
+
+type policyCtxKey struct{}
+
+// Policy encapsulates the configurable heal policy state: fleet heal budget,
+// per-target circuit breaker, Flux SSA conflict-loop detector, and dry-run
+// configuration/event rate-limiter.
+//
+// A nil *Policy falls back to DefaultPolicy() through ResolvePolicy. Tests
+// construct isolated instances with NewPolicy() and inject them via
+// GateOpts.Policy, MutationOpts.Policy, probefw.Deps.Policy, or WithPolicy.
+type Policy struct {
+	budget          atomic.Pointer[Budget]
+	budgetExhausted atomic.Pointer[func()]
+
+	breakerMu     sync.Mutex
+	breaker       atomic.Pointer[TargetBreaker]
+	breakerOpen   func(module, target, reason string)
+	breakerForget func(module, target string)
+
+	fluxConflicts atomic.Pointer[fluxConflictLoop]
+	fluxHook      atomic.Pointer[func(FluxConflictSignal)]
+
+	dryRunConfig       atomic.Pointer[dryRunConfig]
+	dryRunHook         atomic.Pointer[func(DryRunSignal)]
+	dryRunEventCS      atomic.Pointer[kubernetes.Interface]
+	dryRunEventLimiter state.CooldownSet
+}
+
+var defaultPolicy Policy
+
+// NewPolicy returns an isolated empty Policy with no budget, target breaker,
+// Flux conflict loop, or dry-run allowlist configured.
+func NewPolicy() *Policy {
+	return &Policy{}
+}
+
+// DefaultPolicy returns the process-wide Policy wired at boot.
+func DefaultPolicy() *Policy {
+	return &defaultPolicy
+}
+
+// WithPolicy attaches p to ctx so heal gates and mutations running under ctx
+// resolve p via ResolvePolicy without mutating process-wide globals.
+func WithPolicy(ctx context.Context, p *Policy) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, policyCtxKey{}, p)
+}
+
+// PolicyFromContext returns the *Policy attached to ctx via WithPolicy, or nil.
+func PolicyFromContext(ctx context.Context) *Policy {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(policyCtxKey{}).(*Policy)
+	return p
+}
+
+// ResolvePolicy returns explicit when non-nil, else the ctx-carried Policy,
+// else DefaultPolicy().
+func ResolvePolicy(ctx context.Context, explicit *Policy) *Policy {
+	if explicit != nil {
+		return explicit
+	}
+	if p := PolicyFromContext(ctx); p != nil {
+		return p
+	}
+	return &defaultPolicy
+}
+
+// ConfigureBudget installs a sliding-window fleet heal limiter on p.
+// max <= 0 or window <= 0 clears it.
+func (p *Policy) ConfigureBudget(max int, window time.Duration) {
+	if max <= 0 || window <= 0 {
+		p.budget.Store(nil)
+		return
+	}
+	p.budget.Store(NewBudget(max, window))
+}
+
+// SetBudgetExhaustedHook registers fn to run once per budget-denied grant on p.
+func (p *Policy) SetBudgetExhaustedHook(fn func()) {
+	p.budgetExhausted.Store(&fn)
+}
+
+func (p *Policy) budgetGate(now time.Time) bool {
+	b := p.budget.Load()
+	if b == nil {
+		return true
+	}
+	if b.Allow(now) {
+		return true
+	}
+	if h := p.budgetExhausted.Load(); h != nil && *h != nil {
+		(*h)()
+	}
+	return false
+}
+
+// RefundGrant hands one grant back to p's budget at now.
+func (p *Policy) RefundGrant(now time.Time) {
+	if b := p.budget.Load(); b != nil {
+		b.Refund(now)
+	}
+}
+
+// ConfigureTargetBreaker installs a per-(module,targetKey) circuit breaker on p.
+func (p *Policy) ConfigureTargetBreaker(limit int, window time.Duration) {
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	if limit <= 0 || window <= 0 {
+		p.breakerOpen = nil
+		p.breakerForget = nil
+		p.breaker.Store(nil)
+		return
+	}
+	b := NewTargetBreaker(limit, window)
+	if p.breakerOpen != nil {
+		b.SetOpenHook(p.breakerOpen)
+	}
+	if p.breakerForget != nil {
+		b.SetForgetHook(p.breakerForget)
+	}
+	p.breaker.Store(b)
+}
+
+// SetTargetCircuitOpenHook registers fn to run once per open transition on p.
+func (p *Policy) SetTargetCircuitOpenHook(fn func(module, target, reason string)) {
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	p.breakerOpen = fn
+	if b := p.breaker.Load(); b != nil {
+		b.SetOpenHook(fn)
+	}
+}
+
+// SetTargetCircuitForgetHook registers fn to run once per forget on p.
+func (p *Policy) SetTargetCircuitForgetHook(fn func(module, target string)) {
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	p.breakerForget = fn
+	if b := p.breaker.Load(); b != nil {
+		b.SetForgetHook(fn)
+	}
+}
+
+// TryAcquireTarget checks/records a target breaker grant on p.
+func (p *Policy) TryAcquireTarget(module, targetKey string, now time.Time) (bool, string) {
+	if b := p.breaker.Load(); b != nil {
+		return b.TryAcquireTarget(module, targetKey, now)
+	}
+	return true, ""
+}
+
+// RecordTargetHealthy clears target history on p's breaker.
+func (p *Policy) RecordTargetHealthy(module, targetKey string) {
+	if b := p.breaker.Load(); b != nil {
+		b.RecordTargetHealthy(module, targetKey)
+	}
+}
+
+// RefundTarget hands back one target breaker grant at now on p.
+func (p *Policy) RefundTarget(module, targetKey string, now time.Time) {
+	if b := p.breaker.Load(); b != nil {
+		b.Refund(module, targetKey, now)
+	}
+}
+
+// WithTargetBreaker acquires a target grant on p, runs fn, and refunds when keepGrant=false.
+func (p *Policy) WithTargetBreaker(module, targetKey string, now time.Time,
+	fn func() (keepGrant bool, err error)) (allowed bool, reason string, err error) {
+	allowed, reason = p.TryAcquireTarget(module, targetKey, now)
+	if !allowed {
+		return false, reason, nil
+	}
+	keepGrant, err := fn()
+	if !keepGrant {
+		p.RefundTarget(module, targetKey, now)
+	}
+	return true, "", err
+}
+
+// ConfigureFluxConflictLoop installs the Flux SSA conflict loop detector on p.
+func (p *Policy) ConfigureFluxConflictLoop(max int, window time.Duration) {
+	if max <= 0 || window <= 0 {
+		p.fluxConflicts.Store(nil)
+		return
+	}
+	p.fluxConflicts.Store(&fluxConflictLoop{
+		max:    max,
+		window: window,
+		hits:   map[string][]time.Time{},
+	})
+}
+
+// SetFluxConflictHook registers fn to run once per Flux conflict denial on p.
+func (p *Policy) SetFluxConflictHook(fn func(FluxConflictSignal)) {
+	if fn == nil {
+		p.fluxHook.Store(nil)
+		return
+	}
+	p.fluxHook.Store(&fn)
+}
+
+// FluxPatchGate evaluates whether a desired-state heal patch may write obj under p.
+func (p *Policy) FluxPatchGate(kind string, obj metav1.Object, key string, now time.Time) bool {
+	loop := p.fluxConflicts.Load()
+	if loop == nil {
+		return true
+	}
+	manager := FluxManagerOf(obj)
+	if manager == "" {
+		loop.forget(key)
+		return true
+	}
+	if !loop.allow(key, now) {
+		if fn := p.fluxHook.Load(); fn != nil && *fn != nil {
+			(*fn)(FluxConflictSignal{
+				Kind: kind, Namespace: obj.GetNamespace(),
+				Name: obj.GetName(), Manager: manager, Key: key,
+			})
+		}
+		return false
+	}
+	return true
+}

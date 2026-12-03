@@ -99,14 +99,14 @@ func TestApiserverDarkPatch409DoesNotDoubleRefundSiblingBudget(t *testing.T) {
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, now)
 
 	// Consume 1 sibling grant at the exact same `now` before the dark taint fails with 409.
-	ok, unverifiable := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, p.Dyn, nil, "sibling-grant", 0, now)
+	ok, unverifiable := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: p.Dyn, Key: "sibling-grant", Now: now})
 	if !ok || unverifiable {
 		t.Fatalf("sibling grant failed: (%v,%v)", ok, unverifiable)
 	}
 	check.Run(probetest.SweepCtx(t.Context(), check.Deps))
 
-	ok1, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, p.Dyn, nil, "probe-1", 0, now)
-	ok2, _ := heal.AllowedV(t.Context(), logr.Discard(), nil, cs, p.Dyn, nil, "probe-2", 0, now)
+	ok1, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: p.Dyn, Key: "probe-1", Now: now})
+	ok2, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: p.Dyn, Key: "probe-2", Now: now})
 	if !ok1 || ok2 {
 		t.Fatalf("budget grants after 409 taint failure: ok1=%v ok2=%v, want ok1=true ok2=false (double refund popped sibling grant)", ok1, ok2)
 	}

@@ -232,8 +232,7 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 		// a Deployment recreates the agent pod under a fresh random
 		// suffix, and a "ns/pod" key would let the replacement pod
 		// bypass the 30m delete cooldown on its very first spin.
-		p.DeletePodHeal(ctx, log, CheckNameArgoCDAgentSpin,
-			"agent/"+kube.PodControllerKey(pod), pod, argocdAgentCool, now)
+		p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameArgoCDAgentSpin, TargetKey: "agent/" + kube.PodControllerKey(pod), Pod: pod, Cooldown: argocdAgentCool, Now: now})
 	}
 	p.seen.Prune(func(k string) bool { return live[k] })
 	// The log-scan clock only tracks pods still in the candidate

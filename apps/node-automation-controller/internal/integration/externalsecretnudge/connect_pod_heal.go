@@ -125,8 +125,7 @@ func (n *externalSecretNudge) maybeHealConnect(ctx context.Context,
 	// Cordon/drain/kured or an in-flight upgrade defers the bounce,
 	// and "cannot verify" (unverifiable) skips it AND IncErrors the
 	// queue.
-	proceed, unverifiable := heal.AllowedVPersisted(ctx, log, n.verdict, n.cs, n.dyn,
-		&n.connectHeals, nil, "", esConnectPodPrefix, esConnectHealCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Obj: nil, AnnoKey: "", Verdict: n.verdict, CS: n.cs, Dyn: n.dyn, Heals: &n.connectHeals, Key: esConnectPodPrefix, Cooldown: esConnectHealCooldown, Now: now})
 	switch {
 	case unverifiable:
 		metrics.IncError(n.queue)

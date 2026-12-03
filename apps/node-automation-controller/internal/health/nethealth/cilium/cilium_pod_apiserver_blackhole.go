@@ -35,6 +35,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -119,8 +120,7 @@ func (p *ciliumDatapathMapCheck) checkPodAPIServerBlackhole(
 				"node", nodeName, "pod", agent.Name)
 			continue
 		}
-		if p.DeletePodHealOnNode(ctx, log, CheckNameCiliumDatapathMapGuard,
-			"pod-apiserver-blackhole/"+nodeName, agent, ciliumPodAPIServerHealCool, now) {
+		if p.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCiliumDatapathMapGuard, TargetKey: "pod-apiserver-blackhole/" + nodeName, Pod: agent, Cooldown: ciliumPodAPIServerHealCool, Now: now, Scope: heal.ScopeNode}) {
 			break // cap 1 agent restart per sweep
 		}
 	}

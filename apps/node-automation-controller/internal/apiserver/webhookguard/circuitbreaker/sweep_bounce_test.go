@@ -347,8 +347,7 @@ func TestWebhookCircuitBreakerRefusedBounceRefundsBudget(t *testing.T) {
 	denials := 0
 	heal.SetBudgetExhaustedHook(func() { denials++ })
 	t.Cleanup(func() { heal.SetBudgetExhaustedHook(nil) })
-	heal.AllowedV(ctx, logr.Discard(), nil, cs, wgDyn(), nil, "other-key",
-		0, now.Add(time.Minute))
+	heal.Allowed(ctx, logr.Discard(), heal.GateOpts{Verdict: nil, CS: cs, Dyn: wgDyn(), Key: "other-key", Now: now.Add(time.Minute)})
 	if denials != 1 {
 		t.Fatalf("delivered bounce kept no grant: denials = %d, want 1", denials)
 	}

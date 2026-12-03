@@ -73,8 +73,7 @@ func (s *natsSweep) bounceWedged(ctx context.Context) {
 		ck := kube.PodControllerKey(pod)
 		hk := probefw.SelfHealKey(CheckNameNatsJetstreamHealth, ck)
 		before, _ := s.p.Heals.Last(hk)
-		s.p.DeletePodHeal(ctx, s.log, CheckNameNatsJetstreamHealth,
-			ck, pod, natsHealCool, s.now)
+		s.p.DeletePodHeal(ctx, s.log, probefw.PodHealOpts{Check: CheckNameNatsJetstreamHealth, TargetKey: ck, Pod: pod, Cooldown: natsHealCool, Now: s.now})
 		if stamp, ok := s.p.Heals.Last(hk); ok && stamp.After(before) {
 			healed = true
 		}

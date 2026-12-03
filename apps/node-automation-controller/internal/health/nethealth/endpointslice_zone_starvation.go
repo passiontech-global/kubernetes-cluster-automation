@@ -266,8 +266,7 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 		return
 	}
 	key := probefw.SelfHealKey(CheckNameEndpointSliceZoneStarvation, "topology-mode-strip:"+svc.Namespace+"/"+svc.Name)
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals, key,
-		topologyModeStripCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: key, Cooldown: topologyModeStripCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

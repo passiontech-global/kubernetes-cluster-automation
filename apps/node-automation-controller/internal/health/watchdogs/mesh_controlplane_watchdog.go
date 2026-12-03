@@ -315,8 +315,7 @@ func (p *meshControlPlaneCheck) healNamedPod(ctx context.Context, log logr.Logge
 		return
 	}
 	p.gateEvals++
-	proceed, unverifiable := p.HealAllowed(ctx, log,
-		&p.Heals, component, cooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: component, Cooldown: cooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

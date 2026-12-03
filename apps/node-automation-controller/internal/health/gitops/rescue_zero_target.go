@@ -121,8 +121,7 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 	// Build concrete cooldown key once kind is known when template uses {kind}.
 	cooldownTarget := strings.ReplaceAll(opts.cooldownKey, "{kind}", kind)
 	ck := probefw.SelfHealKey(opts.checkName, cooldownTarget)
-	proceed, unverifiable := d.HealAllowed(ctx, log,
-		&d.Heals, ck, opts.cooldown, now)
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{Heals: &d.Heals, Key: ck, Cooldown: opts.cooldown, Now: now})
 	if unverifiable {
 		d.IncError(ctx)
 		return false

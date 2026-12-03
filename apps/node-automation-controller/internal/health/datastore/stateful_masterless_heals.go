@@ -114,9 +114,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 	// healOperatorLeader (operator-workqueue-watchdog).
 	stsKey := sig.sts.Namespace + "/" + sig.sts.Name
 	key := kube.PodControllerKey(target)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.drHealed, sig.sts, dragonflyHealAnno, key,
-		dragonflyHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyHealAnno, Heals: &p.drHealed, Key: key, Cooldown: dragonflyHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return
@@ -329,9 +327,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 	// persisted cooldown with the mutex, on the Deps-wide memoized
 	// verdict): never kill a stateful pod mid-drain/upgrade; "cannot
 	// verify" fails closed like every other caller.
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.drPodHealed, sig.sts, dragonflyPodHealAnno,
-		stsKey, dragonflyPodHealCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: sig.sts, AnnoKey: dragonflyPodHealAnno, Heals: &p.drPodHealed, Key: stsKey, Cooldown: dragonflyPodHealCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return

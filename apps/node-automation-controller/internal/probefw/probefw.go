@@ -139,6 +139,11 @@ type Deps struct {
 	Maintenance     *maintenance.Verdict
 	verdictFallback maintenance.Verdict
 
+	// Policy optionally injects an isolated heal.Policy (budget, target
+	// breaker, Flux conflict loop, dry-run config) for parallel tests;
+	// nil falls back to heal.DefaultPolicy().
+	Policy *heal.Policy
+
 	// Prom is the shared Prometheus instant-query client the
 	// metrics-backed checks run through PromQuery; Timeout bounds
 	// each query below the check's own deadline.

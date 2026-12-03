@@ -282,8 +282,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 		// suppress the next storm's real suspend for the window.
 		return
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, &p.Heals,
-		ck, relistStormReliefCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: relistStormReliefCooldown, Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)
@@ -368,8 +367,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	if len(targets) == 0 {
 		return true
 	}
-	proceed, unverifiable := p.HealAllowed(ctx, log, nil,
-		probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), 0, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Key: probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "cronjob-restore"), Now: now})
 	switch {
 	case unverifiable:
 		p.IncError(ctx)

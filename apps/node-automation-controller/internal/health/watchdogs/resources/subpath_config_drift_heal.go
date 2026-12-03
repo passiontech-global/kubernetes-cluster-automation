@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
@@ -103,9 +104,7 @@ func (p *subpathConfigDriftCheck) reloadWorkload(ctx context.Context,
 		return false, false
 	}
 	ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, key)
-	proceed, unverifiable := p.HealAllowedPersisted(ctx, log,
-		&p.reloadHeals, w.obj, kube.AnnoLastSubPathReload, ck,
-		subPathReloadCooldown, now)
+	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: w.obj, AnnoKey: kube.AnnoLastSubPathReload, Heals: &p.reloadHeals, Key: ck, Cooldown: subPathReloadCooldown, Now: now})
 	if unverifiable {
 		p.IncError(ctx)
 		return false, false

@@ -131,8 +131,7 @@ func (a *veleroBackupAuditor) reinitStaleRepo(ctx context.Context,
 	log := logf.FromContext(ctx)
 	now := a.now.Now()
 	key := "backuprepository/" + ns + "/" + name
-	proceed, unverifiable := heal.AllowedV(ctx, log, a.verdict, a.cs,
-		a.dyn, &a.repoHealed, key, veleroRepoHealedCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: a.verdict, CS: a.cs, Dyn: a.dyn, Heals: &a.repoHealed, Key: key, Cooldown: veleroRepoHealedCooldown, Now: now})
 	switch {
 	case unverifiable:
 		metrics.IncError(a.queue)

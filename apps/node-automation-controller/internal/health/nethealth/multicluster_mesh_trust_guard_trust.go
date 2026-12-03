@@ -85,7 +85,7 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 			continue
 		}
 
-		deleted := c.DeletePodHeal(ctx, log, CheckNameMultiClusterMeshTrustGuard, targetKey, pod, mcTrustHealCooldown, now)
+		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameMultiClusterMeshTrustGuard, TargetKey: targetKey, Pod: pod, Cooldown: mcTrustHealCooldown, Now: now})
 		if !deleted {
 			heal.RefundTarget(CheckNameMultiClusterMeshTrustGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {

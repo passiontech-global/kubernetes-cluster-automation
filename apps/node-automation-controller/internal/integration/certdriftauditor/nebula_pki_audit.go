@@ -87,9 +87,7 @@ func (a *certDriftAuditor) auditNebulaPKI(ctx context.Context) error {
 		return nil
 	}
 
-	proceed, unverifiable := heal.AllowedVPersisted(ctx, log, a.verdict, a.cs, a.dyn,
-		&a.nebulaRotatorHeals, liveCJ, kube.AnnoLastNebulaRotatorTrigger,
-		ledgerKey, nebulaRotatorCooldown, now)
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Obj: liveCJ, AnnoKey: kube.AnnoLastNebulaRotatorTrigger, Verdict: a.verdict, CS: a.cs, Dyn: a.dyn, Heals: &a.nebulaRotatorHeals, Key: ledgerKey, Cooldown: nebulaRotatorCooldown, Now: now})
 	if unverifiable {
 		metrics.IncError(a.queue)
 		return nil

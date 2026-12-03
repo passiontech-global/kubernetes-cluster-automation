@@ -179,8 +179,7 @@ func (c *readinessGateWedgeGuardCheck) healOptedInPods(ctx context.Context, log 
 		if !strings.EqualFold(strings.TrimSpace(kube.EffectiveAnno(ctx, pod, readinessGateHealAnno)), "true") {
 			continue
 		}
-		if c.DeletePodHeal(ctx, log, CheckNameReadinessGateWedgeGuard,
-			kube.PodControllerKey(pod), pod, readinessGateHealCooldown, now) {
+		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameReadinessGateWedgeGuard, TargetKey: kube.PodControllerKey(pod), Pod: pod, Cooldown: readinessGateHealCooldown, Now: now}) {
 			healed++
 		}
 	}

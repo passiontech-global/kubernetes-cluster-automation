@@ -177,7 +177,7 @@ func TestKMSSecretMigratorConflictRefundsBudgetAndSkipsIncError(t *testing.T) {
 	_ = probetest.RunCheck(ctx, p.Deps, chk)
 
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), nil, "verify-refund", time.Minute, now); !proceed {
+	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("409 Conflict on secret patch must refund fleet budget grant")
 	}
 }

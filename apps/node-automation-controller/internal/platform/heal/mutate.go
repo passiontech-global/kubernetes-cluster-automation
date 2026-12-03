@@ -43,6 +43,9 @@ type MutationOpts struct {
 	// API responses (403/404/409/AlreadyExists).
 	TargetModule string
 	TargetKey    string
+	// Policy optionally injects an isolated heal Policy; nil resolves
+	// from ctx or DefaultPolicy().
+	Policy *Policy
 }
 
 // PatchObject runs patchFn after checking dry-run/self-heal and optional
@@ -80,29 +83,30 @@ func runMutation(ctx context.Context, opts MutationOpts, fn func(context.Context
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if CheckDryRunAt(ctx, opts.CS, opts.Obj, opts.Action, now) {
-		refundMutationGrants(opts, now)
+	pol := ResolvePolicy(ctx, opts.Policy)
+	if pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, opts.Action, now) {
+		refundMutationGrants(pol, opts, now)
 		return false, nil
 	}
-	if opts.FluxKind != "" && !FluxPatchGate(opts.FluxKind, opts.Obj, opts.FluxKey, now) {
-		refundMutationGrants(opts, now)
+	if opts.FluxKind != "" && !pol.FluxPatchGate(opts.FluxKind, opts.Obj, opts.FluxKey, now) {
+		refundMutationGrants(pol, opts, now)
 		return false, nil
 	}
 	if err := fn(ctx); err != nil {
 		if isNonExecutedAPIError(err) {
-			refundMutationGrants(opts, now)
+			refundMutationGrants(pol, opts, now)
 		}
 		return false, err
 	}
 	return true, nil
 }
 
-func refundMutationGrants(opts MutationOpts, now time.Time) {
+func refundMutationGrants(pol *Policy, opts MutationOpts, now time.Time) {
 	if opts.BudgetGranted {
-		budgetRefund(now)
+		pol.RefundGrant(now)
 	}
 	if opts.TargetModule != "" && opts.TargetKey != "" {
-		RefundTarget(opts.TargetModule, opts.TargetKey, now)
+		pol.RefundTarget(opts.TargetModule, opts.TargetKey, now)
 	}
 }
 
@@ -135,6 +139,7 @@ type WorkloadPatchOpts struct {
 	HealKey         string
 	StampAnno       string
 	StampFn         func(ctx context.Context, data []byte) error
+	Policy          *Policy
 }
 
 // WorkloadPatchResult summarizes the outcome of WorkloadPatchAndStamp.
@@ -154,22 +159,28 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 	if now.IsZero() {
 		now = time.Now()
 	}
+	pol := ResolvePolicy(ctx, opts.Policy)
+	if opts.Policy != nil {
+		ctx = WithPolicy(ctx, opts.Policy)
+	}
 	if opts.WorkloadKey != "" && !kube.TryReserveWorkloadKey(ctx, opts.WorkloadKey) {
-		refundMutationGrants(MutationOpts{
+		refundMutationGrants(pol, MutationOpts{
 			BudgetGranted: opts.BudgetGranted,
 			TargetModule:  opts.TargetModule,
 			TargetKey:     opts.TargetKey,
+			Policy:        pol,
 		}, now)
 		return WorkloadPatchResult{SkipReason: "workload_key"}
 	}
-	if opts.FluxGateKey != "" && !FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
+	if opts.FluxGateKey != "" && !pol.FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
 		if opts.WorkloadKey != "" {
 			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
 		}
-		refundMutationGrants(MutationOpts{
+		refundMutationGrants(pol, MutationOpts{
 			BudgetGranted: opts.BudgetGranted,
 			TargetModule:  opts.TargetModule,
 			TargetKey:     opts.TargetKey,
+			Policy:        pol,
 		}, now)
 		return WorkloadPatchResult{SkipReason: "flux_gate"}
 	}
@@ -185,6 +196,7 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		BudgetGranted: opts.BudgetGranted,
 		TargetModule:  opts.TargetModule,
 		TargetKey:     opts.TargetKey,
+		Policy:        pol,
 	}, opts.PatchFn)
 	if perr != nil {
 		if opts.WorkloadKey != "" {
