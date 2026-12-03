@@ -150,12 +150,9 @@ func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "event")
-	if p.eventHealed.CooledDown(ck, subPathEventCooldown, now) {
-		return
-	}
-	msg := fmt.Sprintf("subpath config drift: %d workload(s) (%s)",
-		len(findings), findings[0])
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, subPathEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "subpath-config-drift-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -163,16 +160,8 @@ func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "SubPathConfigDrift",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: subpath drift event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: SubPathConfigDrift", "detail", msg)
+		Reason: "SubPathConfigDrift",
+		Note: fmt.Sprintf("subpath config drift: %d workload(s) (%s)",
+			len(findings), findings[0]),
+	})
 }

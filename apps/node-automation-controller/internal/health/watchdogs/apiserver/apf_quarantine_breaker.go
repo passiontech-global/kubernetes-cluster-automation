@@ -155,7 +155,7 @@ func (s *apfSAStats) isStorm() bool {
 func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, apfQuarantineEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, apfQuarantineEventCooldown, apfQuarantineMaxEventsSweep, cmp.Or(c.Name, CheckNameAPFQuarantineBreaker), now)
 
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -195,17 +195,16 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.key(), b.key())
 	})
 
-	emittedEvents := 0
 	for _, st := range stormTargets {
 		k := st.key()
 		stormRep.Emit(apfQuarantineStormGauge, k, []string{st.namespace, st.sa},
 			fmt.Sprintf("%s (lw=%.1f/s,bytes=%.0fB/s,rej=%.2f/s,streak=%d)",
 				k, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k)))
 
-		if emittedEvents < apfQuarantineMaxEventsSweep {
+		if !em.Capped() {
 			note := fmt.Sprintf("ServiceAccount %s/%s triggered APF quarantine storm (list/watch=%.1f req/s, resp=%.0f B/s, rejected=%.2f req/s, streak=%d)",
 				st.namespace, st.sa, st.listWatchRate, st.respBytesRate, st.rejectedRate, c.streaks.Count(k))
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, "storm:"+k, apfQuarantineEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, "storm:"+k, kube.WarningEvent{
 				Namespace: apfQuarantineEventNamespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -213,12 +212,9 @@ func (c *apfQuarantineBreakerCheck) Run(ctx context.Context) probefw.Result {
 					Namespace:  st.namespace,
 					Name:       st.sa,
 				},
-				Reason:            apfQuarantineEventReason,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameAPFQuarantineBreaker),
-			}) {
-				emittedEvents++
-			}
+				Reason: apfQuarantineEventReason,
+				Note:   note,
+			})
 		}
 	}
 

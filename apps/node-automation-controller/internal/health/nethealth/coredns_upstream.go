@@ -126,11 +126,6 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 			"coredns/node-local-dns upstream failures: ", ", ")
 	}
 
-	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
-		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", epErr)
-		return p.corednsReadinessFallback(ctx, log, now)
-	}
-
 	// sum by (namespace, pod) — NOT sum by (pod): bare pod names
 	// collide across namespaces (two clusters' kube-system/coredns-*
 	// aside, node-local-dns DaemonSets exist per-node but named
@@ -139,12 +134,29 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	// series into one value AND leaves s.Metric["namespace"] empty —
 	// the record() below then flags "unknown/<name>" and the heal
 	// resolves the wrong namespace's pod.
-	healthSeries, errH := p.PromQuery(ctx,
-		`(sum by (namespace, pod) (rate(coredns_proxy_healthcheck_failures_total{proxy_name="forward"}[5m])) or `+
-			`sum by (namespace, pod) (rate(coredns_forward_healthcheck_failures_total[5m]))) > 0.5`)
-	servfailSeries, errS := p.PromQuery(ctx,
-		`sum by (namespace, pod) (rate(coredns_dns_responses_total{rcode="SERVFAIL"}[5m]))`+
-			` / clamp_min(sum by (namespace, pod) (rate(coredns_dns_responses_total[5m])), 1) > 0.15`)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{
+				Name: "healthcheck_failures",
+				Query: `(sum by (namespace, pod) (rate(coredns_proxy_healthcheck_failures_total{proxy_name="forward"}[5m])) or ` +
+					`sum by (namespace, pod) (rate(coredns_forward_healthcheck_failures_total[5m]))) > 0.5`,
+				Optional: true,
+			},
+			{
+				Name: "servfail_ratio",
+				Query: `sum by (namespace, pod) (rate(coredns_dns_responses_total{rcode="SERVFAIL"}[5m]))` +
+					` / clamp_min(sum by (namespace, pod) (rate(coredns_dns_responses_total[5m])), 1) > 0.15`,
+				Optional: true,
+			},
+		},
+		Limit: 1,
+	})
+	if sw.Skipped() {
+		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", sw.Err)
+		return p.corednsReadinessFallback(ctx, log, now)
+	}
+	healthSeries, errH := sw.At(0).Samples, sw.At(0).Err
+	servfailSeries, errS := sw.At(1).Samples, sw.At(1).Err
 	if errH != nil {
 		log.Info("WARN: coredns healthcheck-failure query failed", "error", errH)
 	}
@@ -171,14 +183,14 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 		flagged[ns+"/"+podName] = detail
 	}
 	for _, s := range healthSeries {
-		if name := s.Label("pod", "pod_name"); name != "" {
-			record(name, s.Metric["namespace"],
+		if name := s.Pod(); name != "" {
+			record(name, s.Namespace(),
 				fmt.Sprintf("healthcheck_failures=%.2f", s.Value))
 		}
 	}
 	for _, s := range servfailSeries {
-		if name := s.Label("pod", "pod_name"); name != "" {
-			record(name, s.Metric["namespace"],
+		if name := s.Pod(); name != "" {
+			record(name, s.Namespace(),
 				fmt.Sprintf("servfail_ratio=%.2f", s.Value))
 		}
 	}

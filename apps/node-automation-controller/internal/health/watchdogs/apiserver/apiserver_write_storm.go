@@ -197,12 +197,15 @@ func (p *apiserverWriteStormCheck) Run(ctx context.Context) probefw.Result {
 	// Storm proven — name the offenders. The topk query is
 	// best-effort: a failure still leaves the storm reported under
 	// a "-/-" pair rather than dropping the signal.
-	top, terr := p.PromQuery(ctx, writeStormTopQuery)
-	if terr != nil {
+	topSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "top_talkers", Query: writeStormTopQuery}},
+	})
+	if !topSw.OK() && !topSw.Unconfigured {
 		log.Info("WARN: write storm top-talker query failed — offenders unnamed",
-			"error", terr)
-		rep.InfraErr(fmt.Errorf("write storm top-talker query: %w", terr))
+			"error", topSw.Err)
+		rep.InfraErr(fmt.Errorf("write storm top-talker query: %w", topSw.Err))
 	}
+	top := topSw.At(0).Samples
 	emitted := false
 	for _, s := range top {
 		client := s.Label("client")
@@ -245,16 +248,15 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 	log logr.Logger, top []promq.Sample, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameAPIServerWriteStorm, "event")
-	if p.eventHealed.CooledDown(ck, writeStormEventCooldown, now) {
-		return
-	}
 	msg := "apiserver write storm: PUT/PATCH/CREATE rate + write p99 sustained"
 	if len(top) > 0 {
 		s := top[0]
 		msg = fmt.Sprintf("apiserver write storm: top write offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "apiserver-write-storm-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -262,18 +264,9 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "APIServerWriteStorm",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: write storm event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: APIServerWriteStorm", "detail", msg)
+		Reason: "APIServerWriteStorm",
+		Note:   msg,
+	})
 }
 
 // fluxWriteStormExemptNS are the namespaces whose Flux objects the

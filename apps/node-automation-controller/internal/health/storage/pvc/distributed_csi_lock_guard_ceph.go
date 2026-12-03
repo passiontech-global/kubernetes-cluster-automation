@@ -119,31 +119,35 @@ func (c *distCSILockGuardCheck) scanCephClusterHealth(
 		return crScanFailed
 	}
 
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: distCSICephReasonPGInactive, Query: `ceph_pg_inactive > 0`, Optional: true},
+			{Name: distCSICephReasonOSDNearfull, Query: `ceph_osd_utilization > 0.85`, Optional: true},
+			{Name: distCSICephReasonMDSHungClients, Query: `ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`, Optional: true},
+		},
+	})
 	var promPGDegraded, promOSDDegraded, promMDSDegraded bool
-	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
+	if sw.Skipped() {
 		promPGDegraded = true
 		promOSDDegraded = true
 		promMDSDegraded = true
-		log.V(1).Info("Ceph PromQL skipped — prometheus unavailable", "error", epErr)
+		log.V(1).Info("Ceph PromQL skipped — prometheus unavailable", "error", sw.Err)
 	} else {
-		promPGDegraded = c.scanCephPromQuery(ctx, log,
-			`ceph_pg_inactive > 0`,
+		promPGDegraded = collectCephPromSamples(log, sw.At(0),
 			func(s promq.Sample) bool { return s.Value > 0 },
 			defaultNS, defaultCluster, distCSICephReasonPGInactive,
 			func(ns, cluster string, v float64) string {
 				return fmt.Sprintf("CephCluster %s/%s has %.0f inactive PGs", ns, cluster, v)
 			}, findings)
 
-		promOSDDegraded = c.scanCephPromQuery(ctx, log,
-			`ceph_osd_utilization > 0.85`,
+		promOSDDegraded = collectCephPromSamples(log, sw.At(1),
 			func(s promq.Sample) bool { return s.Value > distCSICephOSDUtilMax },
 			defaultNS, defaultCluster, distCSICephReasonOSDNearfull,
 			func(ns, cluster string, v float64) string {
 				return fmt.Sprintf("CephCluster %s/%s OSD utilization %.1f%% (>85%%)", ns, cluster, v*100)
 			}, findings)
 
-		promMDSDegraded = c.scanCephPromQuery(ctx, log,
-			`ceph_mds_slow_requests > 0 or ceph_mds_client_hung > 0 or ceph_health_detail{name=~"MDS_CLIENT.*|MDS_SLOW_REQUEST.*"} > 0`,
+		promMDSDegraded = collectCephPromSamples(log, sw.At(2),
 			func(s promq.Sample) bool { return s.Value > 0 },
 			defaultNS, defaultCluster, distCSICephReasonMDSHungClients,
 			func(ns, cluster string, v float64) string {
@@ -232,30 +236,28 @@ func hasCephHungMDSDetail(obj map[string]any) bool {
 	return false
 }
 
-func (c *distCSILockGuardCheck) scanCephPromQuery(
-	ctx context.Context,
+func collectCephPromSamples(
 	log logr.Logger,
-	query string,
+	res probefw.PromQueryResult,
 	match func(promq.Sample) bool,
 	defaultNS, defaultCluster, reason string,
 	detailFn func(ns, cluster string, val float64) string,
 	findings map[string]cephDegradedFinding,
 ) bool {
-	series, err := c.PromQuery(ctx, query)
-	if err != nil {
+	if res.Err != nil {
 		log.Info("WARN: Ceph PromQL query failed — signal inconclusive",
-			"reason", reason, "error", err)
+			"reason", reason, "error", res.Err)
 		return true
 	}
 	maxByCluster := make(map[string]struct {
 		ns, cluster string
 		val         float64
 	})
-	for _, s := range series {
+	for _, s := range res.Samples {
 		if !match(s) {
 			continue
 		}
-		ns := cmp.Or(s.Label("namespace"), defaultNS, "rook-ceph")
+		ns := cmp.Or(s.Namespace(), defaultNS, "rook-ceph")
 		cluster := cmp.Or(s.Label("ceph_cluster", "rook_cluster", "cluster"), defaultCluster, "rook-ceph")
 		k := ns + "/" + cluster
 		if cur, ok := maxByCluster[k]; !ok || s.Value > cur.val {

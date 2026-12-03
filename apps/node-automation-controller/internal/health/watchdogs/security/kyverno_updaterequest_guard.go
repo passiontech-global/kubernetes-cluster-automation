@@ -400,11 +400,9 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 	log logr.Logger, ns string, findings []string, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, "event/"+ns)
-	if p.eventCooldown.CooledDown(ck, kyvernoUREventCooldown, now) {
-		return
-	}
-	msg := "kyverno UpdateRequests stuck: " + strings.Join(findings, ", ")
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, 0, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      kube.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
@@ -412,18 +410,9 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       ns,
 		},
-		Reason:            kyvernoUREventReason,
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: kyverno updaterequest event create failed (RBAC?)",
-			"namespace", ns, "error", err)
-		return
-	}
-	p.eventCooldown.Stamp(ck, now)
-	log.Info("EVENT: KyvernoUpdateRequestStuck", "namespace", ns, "detail", msg)
+		Reason: kyvernoUREventReason,
+		Note:   "kyverno UpdateRequests stuck: " + strings.Join(findings, ", "),
+	})
 }
 
 func oldestRunningPodMatching(pods []corev1.Pod, ns, prefix string) *corev1.Pod {

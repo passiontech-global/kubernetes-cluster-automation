@@ -370,17 +370,20 @@ func (c *netpolLockoutCheck) netpolLockoutListCiliumPolicies(
 }
 
 func (c *netpolLockoutCheck) netpolLockoutQueryPolicyDrops(ctx context.Context, log logr.Logger) map[string]float64 {
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "policy_drops", Query: netpolLockoutPromDropQuery}},
+	})
+	if sw.Skipped() {
 		return nil
 	}
-	samples, err := c.PromQuery(ctx, netpolLockoutPromDropQuery)
-	if err != nil {
-		log.V(1).Info("cilium policy drop PromQL correlation skipped", "error", err)
+	if !sw.OK() {
+		log.V(1).Info("cilium policy drop PromQL correlation skipped", "error", sw.Err)
 		return nil
 	}
+	samples := sw.At(0).Samples
 	out := make(map[string]float64, len(samples))
 	for _, s := range samples {
-		ns := s.Label("namespace")
+		ns := s.Namespace()
 		if ns != "" && s.Value > 0 {
 			out[ns] += s.Value
 		}

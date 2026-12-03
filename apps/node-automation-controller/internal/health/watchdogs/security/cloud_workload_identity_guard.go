@@ -36,6 +36,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -108,7 +109,7 @@ func NewCloudWorkloadIdentityGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, cloudWIEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, cloudWIEventCooldown, cloudWIMaxEventsSweep, cmp.Or(c.Name, CheckNameCloudWorkloadIdentityGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []cloudWIFinding
@@ -145,25 +146,23 @@ func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Resul
 		findings, bounceCandidates = c.scanNodeConditions(ctx, log, now, nodes, proxyPodsByNode, liveFirstSeen, findings, bounceCandidates)
 	}
 
-	promOK := true
-	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
-		promOK = false
-		log.V(1).Info("cloud-workload-identity-guard: prometheus unconfigured — skipping STS throttle query", "error", epErr)
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unconfigured", func(_ string, lv []string) bool {
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "sts_throttle", Query: cloudWISTSThrottlePromQL}},
+		Report:  &rep,
+		Ledger:  &c.emitted,
+		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == cloudWIReasonSTSThrottling
-		})
+		},
+		UnconfiguredReason: "prometheus unconfigured",
+		QueryErrorReason:   "prometheus unavailable",
+	})
+	promOK := sw.OK()
+	if promOK {
+		findings = append(findings, c.scanSTSThrottling(log, now, sw.At(0).Samples, liveFirstSeen)...)
+	} else if sw.Unconfigured {
+		log.V(1).Info("cloud-workload-identity-guard: prometheus unconfigured — skipping STS throttle query")
 	} else {
-		stsFindings, promErr := c.scanSTSThrottling(ctx, log, now, liveFirstSeen)
-		if promErr != nil {
-			promOK = false
-			log.V(1).Info("cloud-workload-identity-guard: prometheus query failed", "error", promErr)
-			rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
-				return len(lv) > 2 && lv[2] == cloudWIReasonSTSThrottling
-			})
-			rep.InfraErr(promErr)
-		} else {
-			findings = append(findings, stsFindings...)
-		}
+		log.V(1).Info("cloud-workload-identity-guard: prometheus query failed", "error", sw.Err)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -192,12 +191,11 @@ func (c *cloudWorkloadIdentityGuardCheck) Run(ctx context.Context) probefw.Resul
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	eventsSent := 0
 	for _, f := range findings {
 		key := f.component + "/" + f.node + "/" + f.reason
 		rep.Emit(cloudWIDegradedGauge, key, []string{f.component, f.node, f.reason}, f.detail)
-		if eventsSent < cloudWIMaxEventsSweep && c.emitWarning(ctx, log, now, f) {
-			eventsSent++
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
 		}
 	}
 
@@ -355,22 +353,18 @@ func (c *cloudWorkloadIdentityGuardCheck) scanNodeConditions(
 }
 
 func (c *cloudWorkloadIdentityGuardCheck) scanSTSThrottling(
-	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	samples []promq.Sample,
 	liveFirstSeen map[string]bool,
-) ([]cloudWIFinding, error) {
-	samples, err := c.PromQuery(ctx, cloudWISTSThrottlePromQL)
-	if err != nil {
-		return nil, fmt.Errorf("promql sts throttle: %w", err)
-	}
+) []cloudWIFinding {
 	var out []cloudWIFinding
 	seenNode := map[string]bool{}
 	for _, s := range samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			continue
 		}
-		node := cmp.Or(strings.TrimSpace(s.Label("node", "instance")), "cluster")
+		node := cmp.Or(strings.TrimSpace(s.Node()), strings.TrimSpace(s.Label("instance")), "cluster")
 		if seenNode[node] {
 			continue
 		}
@@ -393,22 +387,20 @@ func (c *cloudWorkloadIdentityGuardCheck) scanSTSThrottling(
 			},
 		})
 	}
-	return out, nil
+	return out
 }
 
 func (c *cloudWorkloadIdentityGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	f cloudWIFinding,
 ) bool {
 	cdKey := "cloudwi." + f.component + "." + f.node + "." + f.reason
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, cloudWIEventCooldown, now, kube.WarningEvent{
-		Namespace:         cmp.Or(f.ns, metav1.NamespaceSystem),
-		Regarding:         f.regarding,
-		Reason:            cloudWIEventReason,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameCloudWorkloadIdentityGuard),
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
+		Namespace: cmp.Or(f.ns, metav1.NamespaceSystem),
+		Regarding: f.regarding,
+		Reason:    cloudWIEventReason,
+		Note:      f.detail,
 	})
 }
 

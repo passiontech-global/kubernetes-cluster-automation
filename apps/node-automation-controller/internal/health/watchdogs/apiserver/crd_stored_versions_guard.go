@@ -111,7 +111,7 @@ type crdStoredVerFinding struct {
 func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, crdStoredVerEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, 0, c.Name, now)
 	c.migrateCooldown.PruneExpired(now, crdStoredVerMigrateCooldown)
 	c.svmRetryCooldown.PruneExpired(now, svmRetryCooldown)
 
@@ -137,7 +137,7 @@ func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 			summaryRep.Find(fmt.Sprintf("%s(%s; stored=%s)",
 				finding.name, strings.Join(finding.reasons, "+"), strings.Join(finding.stored, ",")))
 
-			c.crdStoredVerEmitEvent(ctx, log, now, &summary.meta, finding)
+			c.crdStoredVerEmitEvent(ctx, em, &summary.meta, finding)
 
 			if finding.canMigrate && c.crdStoredVerShouldMigrate(ctx, &summary.meta) {
 				candidates = append(candidates, finding)

@@ -133,29 +133,35 @@ func (p *ciliumNodeIPAMExhaustionCheck) Run(ctx context.Context) probefw.Result 
 	availProm := map[string]float64{}
 	promOK := false
 	if ciliumClusterPresent(ctx, p.Deps) {
-		if _, epErr := p.PromEndpointCtx(ctx); epErr == nil {
-			if usedSeries, qerr := p.PromQuery(ctx,
-				`cilium_operator_ipam_used_ips`); qerr == nil && len(usedSeries) > 0 {
-				if availSeries, aerr := p.PromQuery(ctx,
-					`cilium_operator_ipam_available_ips`); aerr == nil {
-					promOK = true
-					for _, s := range usedSeries {
-						if node := s.Label("target_node", "node",
-							"kubernetes_node"); node != "" {
-							usedProm[node] = s.Value
-						}
-					}
-					for _, s := range availSeries {
-						if node := s.Label("target_node", "node",
-							"kubernetes_node"); node != "" {
-							availProm[node] = s.Value
-						}
-					}
+		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+			Queries: []probefw.PromSweepQuery{
+				{Name: "used", Query: `cilium_operator_ipam_used_ips`},
+				{Name: "avail", Query: `cilium_operator_ipam_available_ips`},
+			},
+		})
+		if sw.OK() && len(sw.At(0).Samples) > 0 {
+			promOK = true
+			for _, s := range sw.At(0).Samples {
+				node := s.Label("target_node")
+				if node == "" {
+					node = s.Node()
 				}
-			} else if qerr != nil {
-				log.Info("WARN: cilium_operator_ipam_used_ips query failed — pod-count fallback",
-					"error", qerr)
+				if node != "" {
+					usedProm[node] = s.Value
+				}
 			}
+			for _, s := range sw.At(1).Samples {
+				node := s.Label("target_node")
+				if node == "" {
+					node = s.Node()
+				}
+				if node != "" {
+					availProm[node] = s.Value
+				}
+			}
+		} else if !sw.Skipped() && sw.Err != nil {
+			log.Info("WARN: cilium_operator_ipam_* query failed — pod-count fallback",
+				"error", sw.Err)
 		}
 	}
 

@@ -11,12 +11,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // linkerdH2StormMarkers are the proxy-log signatures of an HTTP/2
@@ -136,59 +134,51 @@ type logSignals struct {
 func (p *linkerdH2StreamGuardCheck) linkerdSuspectPods(
 	ctx context.Context, log logr.Logger) map[string]bool {
 
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
-		return nil
-	}
 	// Family presence: any live tcp_close_total series proves the
 	// linkerd scrape pipeline is up — count() keeps the probe to a
 	// single sample regardless of fleet size.
-	presence, err := p.PromQuery(ctx, `count(tcp_close_total)`)
-	if err != nil || len(presence) == 0 || presence[0].Value <= 0 {
-		log.Info("linkerd-h2-stream-guard: linkerd metrics family absent — full log scan",
-			"error", err)
+	presSW := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "presence", Query: `count(tcp_close_total)`}},
+	})
+	if presSW.Skipped() {
 		return nil
 	}
-	queries := []string{
-		`sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{container="linkerd-proxy"}[30m])) > 0`,
-		`sum by (namespace, pod) (increase(tcp_close_total{error!=""}[30m])) > 0`,
-		// HTTP/H2 failure signal: response_total's failure
-		// classification is the proxy-observed request error the
-		// close/restart counters never see (a wedged h2 stream
-		// keeps the TCP connection open AND the pod Running).
-		`sum by (namespace, pod) (increase(response_total{classification="failure"}[30m])) > 0`,
+	presence := presSW.At(0).Samples
+	if !presSW.OK() || len(presence) == 0 || presence[0].Value <= 0 {
+		log.Info("linkerd-h2-stream-guard: linkerd metrics family absent — full log scan",
+			"error", presSW.Err)
+		return nil
 	}
-	results := make([][]promq.Sample, len(queries))
-	errs := make([]error, len(queries))
-	var eg errgroup.Group
-	eg.SetLimit(len(queries))
-	for i, q := range queries {
-		eg.Go(func() error {
-			results[i], errs[i] = p.PromQuery(ctx, q)
-			return nil
-		})
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "restarts", Query: `sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{container="linkerd-proxy"}[30m])) > 0`, Optional: true},
+			{Name: "tcp_close", Query: `sum by (namespace, pod) (increase(tcp_close_total{error!=""}[30m])) > 0`, Optional: true},
+			// HTTP/H2 failure signal: response_total's failure
+			// classification is the proxy-observed request error the
+			// close/restart counters never see (a wedged h2 stream
+			// keeps the TCP connection open AND the pod Running).
+			{Name: "h2_fail", Query: `sum by (namespace, pod) (increase(response_total{classification="failure"}[30m])) > 0`, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		return nil
 	}
-	_ = eg.Wait()
 
 	suspect := map[string]bool{}
-	conclusive := true
-	for i := range queries {
-		if errs[i] != nil {
-			conclusive = false
-			continue
+	for _, res := range sw.Results {
+		if res.Err != nil {
+			return nil
 		}
-		for _, s := range results[i] {
+		for _, s := range res.Samples {
 			if s.Value <= 0 {
 				continue
 			}
-			ns, pod := s.Label("namespace"), s.Label("pod", "pod_name")
+			ns, pod := s.Namespace(), s.Pod()
 			if ns == "" || pod == "" {
 				continue
 			}
 			suspect[ns+"/"+pod] = true
 		}
-	}
-	if !conclusive {
-		return nil
 	}
 	log.Info("linkerd-h2-stream-guard: prometheus prefilter narrowed the log scan",
 		"suspects", len(suspect))

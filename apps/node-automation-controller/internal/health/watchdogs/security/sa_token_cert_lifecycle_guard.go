@@ -41,6 +41,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
@@ -108,7 +109,7 @@ func NewSATokenCertLifecycleGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, saTokenCertEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, saTokenCertEventCooldown, saTokenCertMaxEventsSweep, cmp.Or(c.Name, CheckNameSATokenCertLifecycleGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []saTokenCertFinding
@@ -130,28 +131,26 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
-	promOK := true
-	var affectedSAs []types.NamespacedName
-	if _, epErr := c.PromEndpointCtx(ctx); epErr != nil {
-		promOK = false
-		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query", "error", epErr)
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unconfigured", func(_ string, lv []string) bool {
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "sa_401", Query: saTokenCert401PromQueryString}},
+		Report:  &rep,
+		Ledger:  &c.emitted,
+		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
-		})
-	} else {
+		},
+		UnconfiguredReason: "prometheus unconfigured",
+		QueryErrorReason:   "prometheus unavailable",
+	})
+	promOK := sw.OK()
+	var affectedSAs []types.NamespacedName
+	if promOK {
 		var saFindings []saTokenCertFinding
-		var promErr error
-		saFindings, affectedSAs, promErr = c.scanSA401Traps(ctx, log, now, liveFirstSeen)
-		if promErr != nil {
-			promOK = false
-			log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", promErr)
-			rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
-				return len(lv) > 2 && lv[2] == saTokenCertReason401Trap
-			})
-			rep.InfraErr(promErr)
-		} else {
-			findings = append(findings, saFindings...)
-		}
+		saFindings, affectedSAs = c.scanSA401Traps(log, now, sw.At(0).Samples, liveFirstSeen)
+		findings = append(findings, saFindings...)
+	} else if sw.Unconfigured {
+		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus endpoint not configured — skipping 401 query")
+	} else {
+		log.V(1).Info("sa-token-cert-lifecycle-guard: prometheus query unavailable", "error", sw.Err)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -177,12 +176,11 @@ func (c *saTokenCertGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	eventsSent := 0
 	for _, f := range findings {
 		tupleKey := f.ns + "/" + f.name + "/" + f.reason
 		rep.Emit(saTokenCertIssueGauge, tupleKey, []string{f.ns, f.name, f.reason}, f.detail)
-		if eventsSent < saTokenCertMaxEventsSweep && c.emitWarning(ctx, log, now, f) {
-			eventsSent++
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
 		}
 	}
 
@@ -296,16 +294,11 @@ func saTokenCertEvalPCR(obj *unstructured.Unstructured) saTokenCertPCRStatus {
 }
 
 func (c *saTokenCertGuardCheck) scanSA401Traps(
-	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	samples []promq.Sample,
 	liveFirstSeen map[string]bool,
-) ([]saTokenCertFinding, []types.NamespacedName, error) {
-	samples, err := c.PromQuery(ctx, saTokenCert401PromQueryString)
-	if err != nil {
-		return nil, nil, fmt.Errorf("promql sa 401 trap: %w", err)
-	}
-
+) ([]saTokenCertFinding, []types.NamespacedName) {
 	var out []saTokenCertFinding
 	var affected []types.NamespacedName
 	seenSA := map[types.NamespacedName]bool{}
@@ -346,7 +339,7 @@ func (c *saTokenCertGuardCheck) scanSA401Traps(
 			},
 		})
 	}
-	return out, affected, nil
+	return out, affected
 }
 
 func saTokenCertParseSAUser(user string) (ns, sa string, ok bool) {
@@ -364,17 +357,15 @@ func saTokenCertParseSAUser(user string) (ns, sa string, ok bool) {
 
 func (c *saTokenCertGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	f saTokenCertFinding,
 ) bool {
 	cdKey := "satokencert." + f.ns + "." + f.name + "." + f.reason
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, saTokenCertEventCooldown, now, kube.WarningEvent{
-		Namespace:         f.ns,
-		Regarding:         f.regarding,
-		Reason:            f.eventTitle,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameSATokenCertLifecycleGuard),
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
+		Namespace: f.ns,
+		Regarding: f.regarding,
+		Reason:    f.eventTitle,
+		Note:      f.detail,
 	})
 }
 

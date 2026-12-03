@@ -120,7 +120,7 @@ type autoscalerRunawayFinding struct {
 func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, autoscalerEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, autoscalerEventCooldown, autoscalerMaxEventsPerSweep, cmp.Or(c.Name, CheckNameAutoscalerRunawayBreaker), now)
 
 	var rep probefw.SweepReport
 
@@ -284,7 +284,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 		})
 	}
 
-	c.emitRunawayEvents(ctx, log, now, findings)
+	c.emitRunawayEvents(ctx, em, findings)
 	c.maybePauseRunawayDeployments(ctx, log, now, findings)
 
 	return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,

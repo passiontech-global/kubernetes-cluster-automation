@@ -3,7 +3,6 @@
 package gitops
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -24,15 +23,11 @@ import (
 
 func (c *autoscalerRunawayBreakerCheck) emitRunawayEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	findings []autoscalerRunawayFinding,
 ) {
-	emitted := 0
 	for _, f := range findings {
-		if emitted >= autoscalerMaxEventsPerSweep {
-			log.Info("SKIP rest: autoscaler-runaway-breaker event cap reached",
-				"cap", autoscalerMaxEventsPerSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "runaway." + f.ref.ns + "." + f.ref.kind + "." + f.ref.name
@@ -41,7 +36,7 @@ func (c *autoscalerRunawayBreakerCheck) emitRunawayEvents(
 			f.ref.kind, f.ref.ns, f.ref.name, f.ref.scaler,
 			f.minDesired, f.desired, autoscalerSurgeWindow,
 			f.readyPods, f.desired, f.failingPods, f.totalPods)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, autoscalerEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.ref.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,
@@ -50,12 +45,9 @@ func (c *autoscalerRunawayBreakerCheck) emitRunawayEvents(
 				Name:       f.ref.name,
 				UID:        f.uid,
 			},
-			Reason:            autoscalerEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerRunawayBreaker),
-		}) {
-			emitted++
-		}
+			Reason: autoscalerEventReason,
+			Note:   note,
+		})
 	}
 }
 

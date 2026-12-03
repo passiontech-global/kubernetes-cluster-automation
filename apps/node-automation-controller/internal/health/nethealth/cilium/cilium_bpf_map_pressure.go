@@ -8,6 +8,7 @@ package cilium
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -78,7 +79,16 @@ func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
 				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
 	}
-	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
+	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` +
+		strconv.FormatFloat(threshold, 'f', -1, 64)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "bpf_map_pressure", Query: query}},
+	})
+	if sw.Skipped() {
+		epErr := sw.Err
+		if epErr == nil {
+			epErr = errors.New("prometheus unconfigured")
+		}
 		log.Info("WARN: cilium bpf map pressure endpoint unavailable — check inconclusive",
 			"error", epErr)
 		rep.InfraErr(fmt.Errorf("cilium bpf map pressure endpoint: %w", epErr))
@@ -89,22 +99,22 @@ func (p *ciliumBPFMapPressureCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("cilium_bpf_map_pressure>%s: ",
 				strconv.FormatFloat(threshold, 'f', -1, 64)), ", ")
 	}
-	query := `max by (node, map_name) (cilium_bpf_map_pressure) > ` +
-		strconv.FormatFloat(threshold, 'f', -1, 64)
-	series, err := p.PromQuery(ctx, query)
-	if err != nil {
+	if !sw.OK() {
 		log.Info("WARN: cilium bpf map pressure query failed — check inconclusive",
-			"error", err)
+			"error", sw.Err)
 		// Inconclusive, not clean: carry the held series AND report
 		// the infra error — Pass:true here would claim healthy while
 		// a red gauge stays live.
-		rep.InfraErr(fmt.Errorf("cilium bpf map pressure query: %w", err))
+		rep.InfraErr(fmt.Errorf("cilium bpf map pressure query: %w", sw.Err))
 		for k, lv := range p.emitted.Last() {
 			rep.Carry(k, lv)
 		}
 	} else {
-		for _, s := range series {
-			node := s.Label("node", "kubernetes_node", "instance")
+		for _, s := range sw.At(0).Samples {
+			node := s.Node()
+			if node == "" {
+				node = s.Label("instance")
+			}
 			mapName := s.Metric["map_name"]
 			if node == "" || mapName == "" {
 				continue

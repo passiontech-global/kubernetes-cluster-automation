@@ -19,6 +19,7 @@ package nethealth
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -282,35 +283,45 @@ func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc
 	srcInc = map[string]bool{}
 	syncStale = map[string]bool{}
 
-	if _, perr := c.PromEndpointCtx(ctx); perr != nil {
-		return regInc, srcInc, syncStale, perr
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "registry_err", Query: extDNSRegistryErrQuery, Optional: true},
+			{Name: "source_err", Query: extDNSSourceErrQuery, Optional: true},
+			{Name: "sync_stale", Query: extDNSSyncStaleQuery, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		if sw.Err != nil {
+			return regInc, srcInc, syncStale, sw.Err
+		}
+		return regInc, srcInc, syncStale, errors.New("prometheus unconfigured")
 	}
 
 	var firstErr error
-	if samples, qerr := c.PromQuery(ctx, extDNSRegistryErrQuery); qerr != nil {
-		firstErr = qerr
+	if r := sw.At(0); r.Err != nil {
+		firstErr = r.Err
 	} else {
-		extDNSDetectCounterIncrease(samples, c.prevRegistryErrs, regInc)
+		extDNSDetectCounterIncrease(r.Samples, c.prevRegistryErrs, regInc)
 	}
 
-	if samples, qerr := c.PromQuery(ctx, extDNSSourceErrQuery); qerr != nil {
+	if r := sw.At(1); r.Err != nil {
 		if firstErr == nil {
-			firstErr = qerr
+			firstErr = r.Err
 		}
 	} else {
-		extDNSDetectCounterIncrease(samples, c.prevSourceErrs, srcInc)
+		extDNSDetectCounterIncrease(r.Samples, c.prevSourceErrs, srcInc)
 	}
 
-	if samples, qerr := c.PromQuery(ctx, extDNSSyncStaleQuery); qerr != nil {
+	if r := sw.At(2); r.Err != nil {
 		if firstErr == nil {
-			firstErr = qerr
+			firstErr = r.Err
 		}
 	} else {
-		for _, s := range samples {
+		for _, s := range r.Samples {
 			if math.IsNaN(s.Value) || s.Value <= 0 {
 				continue
 			}
-			if k := extDNSSampleKey(s.Metric); k != "" {
+			if k := extDNSSampleKey(s); k != "" {
 				syncStale[k] = true
 			}
 		}
@@ -319,12 +330,9 @@ func (c *extDNSGuardCheck) queryPromSignals(ctx context.Context) (regInc, srcInc
 	return regInc, srcInc, syncStale, firstErr
 }
 
-func extDNSSampleKey(m map[string]string) string {
-	ns := m["namespace"]
-	pod := m["pod"]
-	if pod == "" {
-		pod = m["exported_pod"]
-	}
+func extDNSSampleKey(s promq.Sample) string {
+	ns := s.Namespace()
+	pod := s.Pod()
 	if ns != "" && pod != "" {
 		return ns + "/" + pod
 	}
@@ -358,7 +366,7 @@ func extDNSDetectCounterIncrease(samples []promq.Sample, prev map[string]float64
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
 			continue
 		}
-		k := extDNSSampleKey(s.Metric)
+		k := extDNSSampleKey(s)
 		if k == "" {
 			continue
 		}

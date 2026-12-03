@@ -163,7 +163,7 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 	massRep *probefw.SweepReport,
 	provRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) (allFailed bool, failedProviders map[string]bool) {
 	if c.managedCadence.StaggerKey == "" {
 		c.managedCadence.StaggerKey = CheckNameCrossplaneResilienceGuard
@@ -286,11 +286,9 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 		detail := authStormProviders[prov]
 		provRep.Flag(crossplaneProviderDegradedGauge, prov+"/"+crossplaneReasonAuthStorm, []string{prov, crossplaneReasonAuthStorm})
 		summaryRep.Find(fmt.Sprintf("Provider/%s %s (%s)", prov, crossplaneReasonAuthStorm, detail))
-		if *eventsEmitted < crossplaneMaxEvents {
+		if !em.Capped() {
 			if pObj := providerByName[prov]; pObj != nil {
-				if c.emitProviderWarning(ctx, log, now, pObj, prov, crossplaneReasonAuthStorm, detail) {
-					*eventsEmitted++
-				}
+				c.emitProviderWarning(ctx, em, pObj, prov, crossplaneReasonAuthStorm, detail)
 			}
 		}
 	}
@@ -313,15 +311,13 @@ func (c *crossplaneResilienceGuardCheck) scanManagedCRs(
 		massRep.Flag(crossplaneMassDeleteGauge, tupleKey, []string{grp.provider, grp.kind})
 		summaryRep.Find(fmt.Sprintf("%s/%s mass-delete (%d deleting)", grp.provider, grp.kind, grp.deletingCount))
 
-		if *eventsEmitted < crossplaneMaxEvents {
+		if !em.Capped() {
 			refObj := grp.firstDeleting
 			if pObj := providerByName[grp.provider]; pObj != nil {
 				refObj = pObj
 			}
 			if refObj != nil {
-				if c.emitMassDeleteWarning(ctx, log, now, refObj, grp.provider, grp.kind, grp.deletingCount) {
-					*eventsEmitted++
-				}
+				c.emitMassDeleteWarning(ctx, em, refObj, grp.provider, grp.kind, grp.deletingCount)
 			}
 		}
 

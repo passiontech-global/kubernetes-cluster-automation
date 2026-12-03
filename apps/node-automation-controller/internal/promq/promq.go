@@ -57,6 +57,26 @@ func (s Sample) Label(keys ...string) string {
 	return ""
 }
 
+// Pod returns the pod label using common Kubernetes/Prometheus spellings.
+func (s Sample) Pod() string {
+	return s.Label("pod", "exported_pod", "pod_name")
+}
+
+// Container returns the container label using common spellings.
+func (s Sample) Container() string {
+	return s.Label("container", "exported_container", "container_name")
+}
+
+// Node returns the node label using common Kubernetes/exporter spellings.
+func (s Sample) Node() string {
+	return s.Label("node", "kubernetes_node", "Hostname", "hostname")
+}
+
+// Namespace returns the namespace label using common spellings.
+func (s Sample) Namespace() string {
+	return s.Label("namespace", "exported_namespace")
+}
+
 // Client issues instant queries. HTTP defaults to
 // http.DefaultClient; Timeout bounds each query below the caller's
 // ctx (0 = no extra deadline).

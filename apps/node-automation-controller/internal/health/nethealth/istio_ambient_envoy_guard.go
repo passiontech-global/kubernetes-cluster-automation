@@ -288,13 +288,6 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 	podByNSName map[string]*corev1.Pod,
 	rep *probefw.SweepReport,
 ) {
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
-			return len(lv) >= 4 && lv[3] == istioAmbientReasonXDSReject
-		})
-		return
-	}
-
 	type xdsTarget struct {
 		component string
 		query     string
@@ -315,28 +308,46 @@ func (c *istioAmbientEnvoyGuardCheck) auditXDSRejects(
 			defaultNS: "istio-system",
 		})
 	}
+	if len(targets) == 0 {
+		return
+	}
+
+	queries := make([]probefw.PromSweepQuery, len(targets))
+	for i, t := range targets {
+		queries[i] = probefw.PromSweepQuery{Name: t.component, Query: t.query, Optional: true}
+	}
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+	if sw.Skipped() {
+		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
+			return len(lv) >= 4 && lv[3] == istioAmbientReasonXDSReject
+		})
+		return
+	}
 
 	liveXDS := make(map[string]bool)
 	var failedComponents []string
-	for _, t := range targets {
-		samples, err := c.PromQuery(ctx, t.query)
-		if err != nil {
+	for i, t := range targets {
+		res := sw.At(i)
+		if res.Err != nil {
 			failedComponents = append(failedComponents, t.component)
 			rep.CarryLedgerWhere(&c.emitted, "prometheus xds query failed", func(_ string, lv []string) bool {
 				return len(lv) >= 4 && lv[0] == t.component && lv[3] == istioAmbientReasonXDSReject
 			})
-			rep.InfraErr(fmt.Errorf("prometheus %s xds reject query: %w", t.component, err))
+			rep.InfraErr(fmt.Errorf("prometheus %s xds reject query: %w", t.component, res.Err))
 			continue
 		}
-		for _, s := range samples {
+		for _, s := range res.Samples {
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 				continue
 			}
-			ns := s.Label("namespace", "exported_namespace")
+			ns := s.Namespace()
 			if ns == "" {
 				ns = t.defaultNS
 			}
-			target := s.Label("pod", "gateway", "service", "instance")
+			target := s.Pod()
+			if target == "" {
+				target = s.Label("gateway", "service", "instance")
+			}
 			if target == "" {
 				target = t.component
 			}

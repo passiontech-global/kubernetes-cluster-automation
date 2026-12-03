@@ -139,7 +139,7 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameGPUFleetStragglerGuard)
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, gpuStragglerEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, gpuStragglerEventCooldown, gpuStragglerMaxEvents, cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard), now)
 
 	var stragglerRep, zombieRep, summaryRep probefw.SweepReport
 
@@ -228,7 +228,6 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 		fbSamples, fbErr = sw.At(3).Samples, sw.At(3).Err
 	}
 
-	eventsEmitted := 0
 	stragglerReasons := map[string]map[string]string{} // node -> reason -> detail
 	addStraggler := func(node, reason, detail string) {
 		if stragglerReasons[node] == nil {
@@ -340,10 +339,8 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 			tupleKey := nodeName + "/" + r
 			stragglerRep.Flag(gpuStragglerNodeGauge, tupleKey, []string{nodeName, r})
 			summaryRep.Find(detail)
-			if eventsEmitted < gpuStragglerMaxEvents {
-				if c.emitNodeStragglerWarning(ctx, log, now, nodeByName[nodeName], nodeName, r, detail) {
-					eventsEmitted++
-				}
+			if !em.Capped() {
+				c.emitNodeStragglerWarning(ctx, em, nodeByName[nodeName], nodeName, r, detail)
 			}
 		}
 	}
@@ -357,7 +354,7 @@ func (c *gpuFleetStragglerGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.evaluateZombieGPUWorkloads(
 		ctx, log, now, gpuPods, gpuPodsByNode, promConfigured,
 		utilSamples, utilErr, fbSamples, fbErr,
-		&zombieRep, &summaryRep, &eventsEmitted,
+		&zombieRep, &summaryRep, em,
 	)
 
 	stragglerRep.Close(&c.stragglerEmitted, gpuStragglerNodeGauge.DeleteLabelValues)

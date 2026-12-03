@@ -158,12 +158,15 @@ func (p *apiserverRelistStormCheck) Run(ctx context.Context) probefw.Result {
 	// Storm proven — name the offenders. The topk query is
 	// best-effort: a failure still leaves the storm reported under
 	// a "-" pair rather than dropping the signal.
-	top, terr := p.PromQuery(ctx, relistStormTopTalkersQuery)
-	if terr != nil {
+	topSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "top_talkers", Query: relistStormTopTalkersQuery}},
+	})
+	if !topSw.OK() && !topSw.Unconfigured {
 		log.Info("WARN: relist storm top-talker query failed — offenders unnamed",
-			"error", terr)
-		rep.InfraErr(fmt.Errorf("relist storm top-talker query: %w", terr))
+			"error", topSw.Err)
+		rep.InfraErr(fmt.Errorf("relist storm top-talker query: %w", topSw.Err))
 	}
+	top := topSw.At(0).Samples
 	emitted := false
 	for _, s := range top {
 		client := s.Label("client")
@@ -206,16 +209,15 @@ func (p *apiserverRelistStormCheck) emitRelistStormEvent(ctx context.Context,
 	log logr.Logger, top []promq.Sample, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameAPIServerRelistStorm, "event")
-	if p.eventHealed.CooledDown(ck, relistStormEventCooldown, now) {
-		return
-	}
 	msg := "apiserver relist storm: watcher churn + LIST p99 >5s sustained"
 	if len(top) > 0 {
 		s := top[0]
 		msg = fmt.Sprintf("apiserver relist storm: top LIST offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "apiserver-relist-storm-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -223,18 +225,9 @@ func (p *apiserverRelistStormCheck) emitRelistStormEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "APIServerRelistStorm",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: relist storm event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: APIServerRelistStorm", "detail", msg)
+		Reason: "APIServerRelistStorm",
+		Note:   msg,
+	})
 }
 
 // suspendOptedInCronJobs flips spec.suspend=true on every CronJob

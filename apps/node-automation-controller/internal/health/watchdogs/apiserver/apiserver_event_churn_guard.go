@@ -154,13 +154,15 @@ func (p *apiserverEventChurnGuardCheck) Run(ctx context.Context) probefw.Result 
 	}
 	flooderRep.Close(&p.flooderEmitted, eventChurnFlooderGauge.DeleteLabelValues)
 
-	samples, promErr := p.PromQuery(ctx, eventChurnWriteQuery)
-	if promErr != nil {
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "event_write_churn", Query: eventChurnWriteQuery}},
+	})
+	if !sw.OK() {
 		log.V(1).Info("apiserver-event-churn-guard: PromQL write-churn query unavailable",
-			"error", promErr)
+			"error", sw.Err)
 		writeRep.CarryLedgerTo(&p.writeEmitted, "prometheus unavailable", &rep, nil)
 	} else {
-		for _, s := range samples {
+		for _, s := range sw.At(0).Samples {
 			if s.Value < eventChurnWriteRateThreshold {
 				continue
 			}
@@ -429,14 +431,13 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameAPIServerEventChurnGuard, "event")
-	if p.eventCooldown.CooledDown(ck, eventChurnEventCooldown, now) {
-		return
-	}
 	msg := "apiserver event churn: " + strings.Join(findings, "; ")
 	if len(msg) > 1024 {
 		msg = msg[:1021] + "..."
 	}
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -444,18 +445,9 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            eventChurnEventReason,
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: apiserver event churn event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventCooldown.Stamp(ck, now)
-	log.Info("EVENT: APIServerEventChurn", "detail", msg)
+		Reason: eventChurnEventReason,
+		Note:   msg,
+	})
 }
 
 func eventTotalHits(e *corev1.Event) int {

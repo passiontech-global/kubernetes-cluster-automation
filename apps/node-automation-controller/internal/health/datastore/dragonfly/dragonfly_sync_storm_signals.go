@@ -10,6 +10,7 @@ package dragonfly
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -43,37 +44,44 @@ type dragonflyStormEvidence struct {
 func (p *dragonflyReplicaSyncStormCheck) collectStormEvidence(
 	ctx context.Context, log logr.Logger) (dragonflyStormEvidence, error) {
 	var ev dragonflyStormEvidence
-	linkSeries, err := p.PromQuery(ctx,
-		`(dragonfly_master_link_status == 0) or (redis_master_link_status == 0)`)
-	if err != nil {
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "link", Query: `(dragonfly_master_link_status == 0) or (redis_master_link_status == 0)`},
+			{Name: "storm", Query: `(increase(dragonfly_sync_full[15m]) >= 3) or (changes(redis_connected_slaves[15m]) >= 3)`, Optional: true},
+		},
+	})
+	if !sw.OK() {
+		err := sw.Err
+		if err == nil {
+			err = errors.New("prometheus unconfigured")
+		}
 		log.Info("WARN: dragonfly master-link query failed — check inconclusive",
 			"error", err)
 		return ev, err
 	}
-	ev.linkSeries = linkSeries
+	ev.linkSeries = sw.At(0).Samples
 
-	stormSeries, err := p.PromQuery(ctx,
-		`(increase(dragonfly_sync_full[15m]) >= 3) or (changes(redis_connected_slaves[15m]) >= 3)`)
 	ev.stormNS = map[string]bool{}
 	ev.stormPods = map[string]bool{}
-	if err != nil {
+	stormRes := sw.At(1)
+	if stormRes.Err != nil {
 		log.Info("WARN: dragonfly sync-storm query failed — storm unconfirmed",
-			"error", err)
-		return ev, nil
-	}
-	ev.stormActive = len(stormSeries) > 0
-	for _, s := range stormSeries {
-		ns := s.Label("namespace")
-		if ns == "" {
-			// Series WITHOUT a namespace label are DROPPED
-			// (fail-closed): treating them as cluster-wide evidence
-			// would let one unscoped series restart replicas in
-			// every namespace.
-			continue
-		}
-		ev.stormNS[ns] = true
-		if pn := s.Label("pod", "pod_name"); pn != "" {
-			ev.stormPods[ns+"/"+pn] = true
+			"error", stormRes.Err)
+	} else {
+		ev.stormActive = len(stormRes.Samples) > 0
+		for _, s := range stormRes.Samples {
+			ns := s.Namespace()
+			if ns == "" {
+				// Series WITHOUT a namespace label are DROPPED
+				// (fail-closed): treating them as cluster-wide evidence
+				// would let one unscoped series restart replicas in
+				// every namespace.
+				continue
+			}
+			ev.stormNS[ns] = true
+			if pn := s.Pod(); pn != "" {
+				ev.stormPods[ns+"/"+pn] = true
+			}
 		}
 	}
 	return ev, nil

@@ -257,12 +257,9 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "event")
-	if p.eventHealed.CooledDown(ck, rolloutWedgeEventCooldown, now) {
-		return
-	}
-	msg := fmt.Sprintf("deployment rollout wedge: %d deployment(s) (%s)",
-		len(findings), findings[0])
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "deployment-rollout-wedge-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -270,18 +267,10 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "DeploymentRolloutWedged",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: rollout wedge event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: DeploymentRolloutWedged", "detail", msg)
+		Reason: "DeploymentRolloutWedged",
+		Note: fmt.Sprintf("deployment rollout wedge: %d deployment(s) (%s)",
+			len(findings), findings[0]),
+	})
 }
 
 func sortedRSCensus(rsList []rsCensusRow) []rsCensusRow {

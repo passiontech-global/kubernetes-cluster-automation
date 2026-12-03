@@ -3,7 +3,6 @@
 package apiserver
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -22,15 +21,14 @@ import (
 
 func (c *ssaWarCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	f ssaWarFinding,
 ) bool {
 	w := f.workload
 	cdKey := "ssawar." + w.ns + "." + w.kind + "." + w.name
 	note := fmt.Sprintf("SSA field-manager war on %s %s/%s (managers=%s): %s",
 		w.kind, w.ns, w.name, f.managers, f.detail)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, ssaWarEventCooldown, now, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
 		Namespace: w.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apps/v1",
@@ -39,9 +37,8 @@ func (c *ssaWarCheck) emitWarning(
 			Name:       w.name,
 			UID:        w.uid,
 		},
-		Reason:            ssaWarEventReason,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameSSAFieldManagerWarGuard),
+		Reason: ssaWarEventReason,
+		Note:   note,
 	})
 }
 

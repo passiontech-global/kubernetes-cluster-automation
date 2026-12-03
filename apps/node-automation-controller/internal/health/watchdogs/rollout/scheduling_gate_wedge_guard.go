@@ -82,7 +82,7 @@ type schedulingGateFinding struct {
 func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, schedulingGateEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, schedulingGateEventCooldown, schedulingGateMaxEventsSweep, cmp.Or(c.Name, CheckNameSchedulingGateWedgeGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -141,7 +141,7 @@ func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result 
 		return cmp.Compare(a.pod.Name, b.pod.Name)
 	})
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	if c.healEnabled && len(findings) > 0 {
 		c.healOptedInPods(ctx, log, now, findings)
@@ -151,18 +151,15 @@ func (c *schedulingGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result 
 		"scheduling gate wedged: ", ", ")
 }
 
-func (c *schedulingGateWedgeGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []schedulingGateFinding) {
-	emitted := 0
+func (c *schedulingGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []schedulingGateFinding) {
 	for _, f := range findings {
-		if emitted >= schedulingGateMaxEventsSweep {
-			log.Info("SKIP rest: scheduling-gate-wedge-guard event cap reached",
-				"cap", schedulingGateMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "schedgate." + f.pod.Namespace + "." + f.pod.Name
 		note := fmt.Sprintf("Pod %s/%s stuck Pending for >=%s due to schedulingGates [%s]",
 			f.pod.Namespace, f.pod.Name, schedulingGateMinAge, strings.Join(f.gates, ", "))
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, schedulingGateEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -171,12 +168,9 @@ func (c *schedulingGateWedgeGuardCheck) emitEvents(ctx context.Context, log logr
 				Name:       f.pod.Name,
 				UID:        f.pod.UID,
 			},
-			Reason:            schedulingGateEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameSchedulingGateWedgeGuard),
-		}) {
-			emitted++
-		}
+			Reason: schedulingGateEventReason,
+			Note:   note,
+		})
 	}
 }
 

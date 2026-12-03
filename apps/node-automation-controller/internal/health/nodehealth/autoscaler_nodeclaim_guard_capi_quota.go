@@ -249,26 +249,22 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	}
 	slices.Sort(keys)
 
-	eventsEmitted := 0
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, nodeClaimEventCooldown, nodeClaimCloudQuotaMaxBatchEmit, cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard), now)
 	for _, k := range keys {
 		h := hits[k]
 		quotaRep.Flag(cloudNetworkQuotaExhaustedGauge, k, []string{h.ns, h.kind, h.name, h.reason})
 		rep.Find(fmt.Sprintf("cloud quota %s on %s %s/%s", h.reason, h.kind, h.ns, h.name))
 
-		if eventsEmitted >= nodeClaimCloudQuotaMaxBatchEmit {
+		if em.Capped() {
 			continue
 		}
 		cdKey := "cloudquota." + h.ns + "." + h.kind + "." + h.name + "." + h.reason
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nodeClaimEventCooldown, now, kube.WarningEvent{
-			Namespace:         h.ns,
-			Regarding:         h.regarding,
-			Reason:            nodeClaimCloudQuotaEventReason,
-			Note:              fmt.Sprintf("Cloud network quota exhaustion (%s) on %s %s/%s: %s", h.reason, h.kind, h.ns, h.name, h.note),
-			ReportingInstance: cmp.Or(c.Name, CheckNameAutoscalerNodeClaimGuard),
-			Now:               now,
-		}) {
-			eventsEmitted++
-		}
+		em.Emit(ctx, cdKey, kube.WarningEvent{
+			Namespace: h.ns,
+			Regarding: h.regarding,
+			Reason:    nodeClaimCloudQuotaEventReason,
+			Note:      fmt.Sprintf("Cloud network quota exhaustion (%s) on %s %s/%s: %s", h.reason, h.kind, h.ns, h.name, h.note),
+		})
 	}
 }
 

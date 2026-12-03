@@ -41,6 +41,37 @@ func TestSampleLabel(t *testing.T) {
 	}
 }
 
+func TestSampleStandardLabels(t *testing.T) {
+	s := Sample{Metric: map[string]string{
+		"exported_pod":       "p-exp",
+		"pod":                "p-main",
+		"container_name":     "c-old",
+		"kubernetes_node":    "n-k8s",
+		"exported_namespace": "ns-exp",
+	}}
+	if got := s.Pod(); got != "p-main" {
+		t.Fatalf("Pod() = %q, want p-main", got)
+	}
+	if got := (Sample{Metric: map[string]string{"pod_name": "p-legacy"}}).Pod(); got != "p-legacy" {
+		t.Fatalf("Pod() fallback = %q, want p-legacy", got)
+	}
+	if got := s.Container(); got != "c-old" {
+		t.Fatalf("Container() = %q, want c-old", got)
+	}
+	if got := s.Node(); got != "n-k8s" {
+		t.Fatalf("Node() = %q, want n-k8s", got)
+	}
+	if got := (Sample{Metric: map[string]string{"Hostname": "h1"}}).Node(); got != "h1" {
+		t.Fatalf("Node() Hostname = %q, want h1", got)
+	}
+	if got := s.Namespace(); got != "ns-exp" {
+		t.Fatalf("Namespace() = %q, want ns-exp", got)
+	}
+	if got := (Sample{Metric: map[string]string{"namespace": "ns-main", "exported_namespace": "ns-exp"}}).Namespace(); got != "ns-main" {
+		t.Fatalf("Namespace() precedence = %q, want ns-main", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // ResolveEndpoint — override wins verbatim; else scheme://host +
 // /api/v1/query is carved out of the health-probe URL.

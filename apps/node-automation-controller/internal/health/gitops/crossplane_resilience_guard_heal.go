@@ -239,15 +239,14 @@ func crossplanePodMatchesProvider(p *corev1.Pod, provider string, revToProvider 
 
 func (c *crossplaneResilienceGuardCheck) emitProviderWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	obj *unstructured.Unstructured,
 	provider, reason, detail string,
 ) bool {
 	eventNS := cmp.Or(obj.GetNamespace(), "crossplane-system")
 	cdKey := "crossplane.provider." + provider + "." + reason
 	note := fmt.Sprintf("Crossplane provider %s degraded (%s: %s)", provider, reason, detail)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, crossplaneEventCooldown, now, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: obj.GetAPIVersion(),
@@ -256,16 +255,14 @@ func (c *crossplaneResilienceGuardCheck) emitProviderWarning(
 			Name:       obj.GetName(),
 			UID:        obj.GetUID(),
 		},
-		Reason:            crossplaneEventProviderDegraded,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard),
+		Reason: crossplaneEventProviderDegraded,
+		Note:   note,
 	})
 }
 
 func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	obj *unstructured.Unstructured,
 	provider, kind string,
 	deletingCount int,
@@ -274,7 +271,7 @@ func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 	cdKey := "crossplane.massdelete." + provider + "." + kind
 	note := fmt.Sprintf("Crossplane mass-delete cascade detected: %d %s CRs for provider %s deleting with deletionPolicy != Orphan",
 		deletingCount, kind, provider)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, crossplaneEventCooldown, now, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
 		Namespace: eventNS,
 		Regarding: corev1.ObjectReference{
 			APIVersion: obj.GetAPIVersion(),
@@ -283,8 +280,7 @@ func (c *crossplaneResilienceGuardCheck) emitMassDeleteWarning(
 			Name:       obj.GetName(),
 			UID:        obj.GetUID(),
 		},
-		Reason:            crossplaneEventMassDelete,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard),
+		Reason: crossplaneEventMassDelete,
+		Note:   note,
 	})
 }

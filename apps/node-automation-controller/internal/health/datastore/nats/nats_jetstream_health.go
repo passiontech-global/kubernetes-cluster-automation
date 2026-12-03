@@ -191,14 +191,7 @@ func (p *natsJetstreamHealthCheck) Run(ctx context.Context) probefw.Result {
 
 	var rep probefw.SweepReport
 	s := newNatsSweep(p, log, now, census, &rep)
-	if _, err := p.PromEndpointCtx(ctx); err == nil {
-		s.promSignals(ctx)
-	} else {
-		// No Prometheus endpoint — every prom-derived signal is
-		// unverifiable this sweep; carry last sweep's series and
-		// first-seen clocks rather than reading the gap as recovery.
-		s.promDegraded = true
-	}
+	s.promSignals(ctx)
 	s.logScan(ctx)
 	s.applyPersistence()
 	s.emitPodFindings()

@@ -105,14 +105,14 @@ type headlessPublishFinding struct {
 func (c *serviceEndpointsHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, svcEndpointsEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, svcEndpointsEventCooldown, svcEndpointsMaxEventsSweep, cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard), now)
 
 	var epRep, stsRep, summaryRep probefw.SweepReport
 
 	epFindings := c.scanEndpointsOverCapacity(ctx, log, &epRep, &summaryRep)
 	stsFindings := c.scanStatefulSetHeadlessServices(ctx, log, &stsRep, &summaryRep)
 
-	c.emitHygieneEvents(ctx, log, now, epFindings, stsFindings)
+	c.emitHygieneEvents(ctx, em, epFindings, stsFindings)
 
 	epRep.Close(&c.epEmitted, endpointsOverCapacityGauge.DeleteLabelValues)
 	stsRep.Close(&c.stsEmitted, headlessPublishNotReadyGauge.DeleteLabelValues)
@@ -308,23 +308,19 @@ func countSTSNotReadyPods(sts *appsv1.StatefulSet, owned []*corev1.Pod, podsKnow
 
 func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	epFindings []endpointsOverCapFinding,
 	stsFindings []headlessPublishFinding,
 ) {
-	emitted := 0
 	for _, f := range epFindings {
-		if emitted >= svcEndpointsMaxEventsSweep {
-			log.Info("SKIP rest: service-endpoints-hygiene-guard event cap reached",
-				"cap", svcEndpointsMaxEventsSweep)
+		if em.Capped() {
 			return
 		}
 		cooldownKey := "epcap." + f.ns + "." + f.name
 		note := fmt.Sprintf(
 			"Endpoints %s/%s has %d total addresses (threshold=%d, %s=%q) — EndpointSlice migration/sharding needed",
 			f.ns, f.name, f.totalAddrs, endpointsMaxAddresses, endpointsOverCapacityAnno, f.overCapVal)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcEndpointsEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -333,18 +329,13 @@ func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 				Name:       f.name,
 				UID:        f.uid,
 			},
-			Reason:            svcEndpointsEventOverCap,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard),
-		}) {
-			emitted++
-		}
+			Reason: svcEndpointsEventOverCap,
+			Note:   note,
+		})
 	}
 
 	for _, f := range stsFindings {
-		if emitted >= svcEndpointsMaxEventsSweep {
-			log.Info("SKIP rest: service-endpoints-hygiene-guard event cap reached",
-				"cap", svcEndpointsMaxEventsSweep)
+		if em.Capped() {
 			return
 		}
 		cooldownKey := "headless." + f.ns + "." + f.stsName + "." + f.svcName + "." + f.severity
@@ -355,7 +346,7 @@ func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 		note := fmt.Sprintf(
 			"[%s] StatefulSet %s/%s references headless Service %s with publishNotReadyAddresses=false (notReady=%d/%d pods)",
 			sevLabel, f.ns, f.stsName, f.svcName, f.notReady, f.total)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcEndpointsEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "apps/v1",
@@ -364,11 +355,8 @@ func (c *serviceEndpointsHygieneGuardCheck) emitHygieneEvents(
 				Name:       f.stsName,
 				UID:        f.stsUID,
 			},
-			Reason:            svcEndpointsEventHeadless,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameServiceEndpointsHygieneGuard),
-		}) {
-			emitted++
-		}
+			Reason: svcEndpointsEventHeadless,
+			Note:   note,
+		})
 	}
 }

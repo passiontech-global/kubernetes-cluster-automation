@@ -118,7 +118,7 @@ func NewAITrainingGangGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, aiGangEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, aiGangEventCooldown, aiGangMaxEventsSweep, cmp.Or(c.Name, CheckNameAITrainingGangGuard), now)
 
 	if r := c.RequireDyn("ai training gang guard"); r != nil {
 		return *r
@@ -231,14 +231,13 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.cr.name, b.cr.name)
 	})
 
-	eventsSent := 0
 	for _, f := range findings {
 		cr := f.cr
 		tupleKey := cr.ns + "/" + cr.kind + "/" + cr.name + "/" + f.reason
 		rep.Emit(aiGangStallGauge, tupleKey,
 			[]string{cr.ns, cr.kind, cr.name, f.reason}, f.detail)
-		if eventsSent < aiGangMaxEventsSweep && c.emitWarning(ctx, log, now, f) {
-			eventsSent++
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
 		}
 	}
 

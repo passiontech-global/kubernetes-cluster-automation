@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -117,7 +118,7 @@ func NewSSAFieldManagerWarGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, ssaWarEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, ssaWarEventCooldown, ssaWarMaxEventsSweep, cmp.Or(c.Name, CheckNameSSAFieldManagerWarGuard), now)
 
 	var rep probefw.SweepReport
 	deps, depErr := c.AllDeployments(ctx)
@@ -185,14 +186,13 @@ func (c *ssaWarCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.workload.name, b.workload.name)
 	})
 
-	eventsSent := 0
 	for _, f := range findings {
 		w := f.workload
 		tupleKey := w.ns + "/" + w.kind + "/" + w.name + "/" + f.managers
 		rep.Emit(ssaWarGauge, tupleKey,
 			[]string{w.ns, w.kind, w.name, f.managers}, f.detail)
-		if eventsSent < ssaWarMaxEventsSweep && c.emitWarning(ctx, log, now, f) {
-			eventsSent++
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
 		}
 	}
 

@@ -148,15 +148,22 @@ func (p *observabilityPipelineCheck) evalCardinality(
 	var addedErr, scrapedErr error
 	if backend == promq.BackendVictoriaMetrics {
 		// vmagent exports scrape_samples_scraped (not scrape_series_added).
-		scrapedSamples, scrapedErr = p.PromQuery(ctx, obsCardinalitySamplesScrapedQuery)
-		if scrapedErr != nil {
+		attrSw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+			Queries: []probefw.PromSweepQuery{
+				{Name: "samples_scraped", Query: obsCardinalitySamplesScrapedQuery},
+			},
+		})
+		if !attrSw.OK() {
 			*inconclusive = true
-			log.Info("WARN: scrape_samples_scraped attribution query failed", "error", scrapedErr)
-			rep.InfraErr(scrapedErr)
+			log.Info("WARN: scrape_samples_scraped attribution query failed", "error", attrSw.Err)
+			if attrSw.Err != nil {
+				rep.InfraErr(attrSw.Err)
+			}
 			for k, lv := range p.culpritEmitted.Last() {
 				p.culpritEmitted.Emit(k, lv...)
 			}
 		} else {
+			scrapedSamples = attrSw.At(0).Samples
 			p.emitCulpritSamples(scrapedSamples)
 		}
 	} else {

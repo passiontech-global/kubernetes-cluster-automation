@@ -122,7 +122,7 @@ type serviceLBFinding struct {
 func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, svcLBEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, svcLBEventCooldown, svcLBMaxEventsPerSweep, cmp.Or(c.Name, CheckNameServiceLBLifecycleGuard), now)
 
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
@@ -247,7 +247,7 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 		summaryRep.Find(fmt.Sprintf("%s/%s/%s (%s)", f.ns, f.kind, f.name, f.reason))
 	}
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	c.auditVIPConflicts(ctx, log, now, staticVIPs, &vipRep, &summaryRep)
 	c.auditLBIPPools(ctx, log, now, allocatedIPSet, &poolWarnRep, &poolFailRep, &summaryRep)
@@ -259,16 +259,13 @@ func (c *serviceLBLifecycleGuardCheck) Run(ctx context.Context) probefw.Result {
 	return summaryRep.Verdict("service/ingress lb lifecycle stuck: ", ", ")
 }
 
-func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []serviceLBFinding) {
-	emitted := 0
+func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []serviceLBFinding) {
 	for _, f := range findings {
-		if emitted >= svcLBMaxEventsPerSweep {
-			log.Info("SKIP rest: service-lb-lifecycle-guard event cap reached",
-				"cap", svcLBMaxEventsPerSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "svclb." + f.ns + "." + f.kind + "." + f.name + "." + f.reason
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, svcLBEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.ns,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,
@@ -277,12 +274,9 @@ func (c *serviceLBLifecycleGuardCheck) emitEvents(ctx context.Context, log logr.
 				Name:       f.name,
 				UID:        f.uid,
 			},
-			Reason:            svcLBEventReason,
-			Note:              f.detail,
-			ReportingInstance: cmp.Or(c.Name, CheckNameServiceLBLifecycleGuard),
-		}) {
-			emitted++
-		}
+			Reason: svcLBEventReason,
+			Note:   f.detail,
+		})
 	}
 }
 

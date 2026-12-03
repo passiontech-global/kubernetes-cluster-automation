@@ -79,17 +79,34 @@ func (s *natsSweep) addReason(key, reason string, emitNow bool) {
 // disables its own signal — a Prometheus outage must not blind the
 // pod paths.
 func (s *natsSweep) promSignals(ctx context.Context) {
+	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "js_disabled", Query: `nats_jetstream_server_jetstream_disabled > 0`, Optional: true},
+			{Name: "meta_count", Query: `count by (namespace) (nats_jetstream_meta_leader)`, Optional: true},
+			{Name: "meta_sum", Query: `sum by (namespace) (nats_jetstream_meta_leader)`, Optional: true},
+			{Name: "stream_leader", Query: `nats_jetstream_stream_leader`, Optional: true},
+			{Name: "ack_pending", Query: `nats_consumer_num_ack_pending`, Optional: true},
+			{Name: "ack_max", Query: `nats_consumer_max_ack_pending`, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		// No Prometheus endpoint — every prom-derived signal is
+		// unverifiable this sweep; carry last sweep's series and
+		// first-seen clocks rather than reading the gap as recovery.
+		s.promDegraded = true
+		return
+	}
+
 	// (a) JetStream disabled on a RUNNING member — the binary is up,
 	// core NATS serves, JetStream never came online.
-	if disabled, err := s.p.PromQuery(ctx,
-		`nats_jetstream_server_jetstream_disabled > 0`); err != nil {
+	if res := sw.At(0); res.Err != nil {
 		s.log.Info("WARN: nats jetstream-disabled query failed — signal skipped",
-			"error", err)
+			"error", res.Err)
 		s.promDegraded = true
 	} else {
-		for _, series := range disabled {
-			podName := series.Label("pod", "pod_name")
-			pod := s.census.resolvePod(series.Label("namespace"), podName)
+		for _, series := range res.Samples {
+			podName := series.Pod()
+			pod := s.census.resolvePod(series.Namespace(), podName)
 			if pod == nil || pod.DeletionTimestamp != nil {
 				continue // stale series or a non-member — not ours
 			}
@@ -104,21 +121,18 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 	// `and` form never matches: a ==0 comparison produces an empty
 	// vector on the leader side, and PromQL `and` intersects it
 	// away).
-	counts, errC := s.p.PromQuery(ctx,
-		`count by (namespace) (nats_jetstream_meta_leader)`)
-	sums, errS := s.p.PromQuery(ctx,
-		`sum by (namespace) (nats_jetstream_meta_leader)`)
-	if errC != nil || errS != nil {
+	countsRes, sumsRes := sw.At(1), sw.At(2)
+	if countsRes.Err != nil || sumsRes.Err != nil {
 		s.log.Info("WARN: nats meta-leader queries failed — leaderless signal skipped",
-			"countErr", errC, "sumErr", errS)
+			"countErr", countsRes.Err, "sumErr", sumsRes.Err)
 		s.promDegraded = true
 	} else {
 		sumByNS := map[string]float64{}
-		for _, series := range sums {
-			sumByNS[series.Label("namespace")] = series.Value
+		for _, series := range sumsRes.Samples {
+			sumByNS[series.Namespace()] = series.Value
 		}
-		for _, series := range counts {
-			ns := series.Label("namespace")
+		for _, series := range countsRes.Samples {
+			ns := series.Namespace()
 			if ns == "" || !s.census.namespaces[ns] || series.Value <= 0 {
 				continue
 			}
@@ -141,10 +155,9 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 	// Emitted at namespace scope (pod="") so healthy followers are never
 	// bounced; pod-local stream_leaderless bounces remain driven by
 	// natsLogMarkers ("stream has no leader" / "group has no leader").
-	streamSeries, errSL := s.p.PromQuery(ctx, `nats_jetstream_stream_leader`)
-	if errSL != nil {
+	if streamRes := sw.At(3); streamRes.Err != nil {
 		s.log.Info("WARN: nats stream-leader query failed — stream-leaderless signal skipped",
-			"error", errSL)
+			"error", streamRes.Err)
 		s.promDegraded = true
 	} else {
 		type streamTally struct {
@@ -153,8 +166,8 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 			sum    float64
 		}
 		byNSStream := map[string]map[string]*streamTally{}
-		for _, series := range streamSeries {
-			ns := series.Label("namespace")
+		for _, series := range streamRes.Samples {
+			ns := series.Namespace()
 			if ns == "" || !s.census.namespaces[ns] {
 				continue
 			}
@@ -210,34 +223,33 @@ func (s *natsSweep) promSignals(ctx context.Context) {
 	// positive max_ack_pending — every consumer flow-control stops
 	// while nothing crashes. Joined client-side on the consumer
 	// identity labels both counters share.
-	pending, errP := s.p.PromQuery(ctx, `nats_consumer_num_ack_pending`)
-	maxPend, errM := s.p.PromQuery(ctx, `nats_consumer_max_ack_pending`)
-	if errP != nil || errM != nil {
+	pendRes, maxRes := sw.At(4), sw.At(5)
+	if pendRes.Err != nil || maxRes.Err != nil {
 		s.log.Info("WARN: nats consumer ack-floor queries failed — signal skipped",
-			"pendingErr", errP, "maxErr", errM)
+			"pendingErr", pendRes.Err, "maxErr", maxRes.Err)
 		s.promDegraded = true
 		return
 	}
 	maxByKey := map[string]float64{}
-	for _, series := range maxPend {
-		maxByKey[series.Label("namespace")+"/"+series.Label("pod", "pod_name")+"/"+
+	for _, series := range maxRes.Samples {
+		maxByKey[series.Namespace()+"/"+series.Pod()+"/"+
 			series.Label("nats_stream_name", "stream_name", "stream")+"/"+
 			series.Label("nats_consumer_name", "consumer_name", "consumer")] = series.Value
 	}
-	for _, series := range pending {
-		key := series.Label("namespace") + "/" + series.Label("pod", "pod_name") + "/" +
+	for _, series := range pendRes.Samples {
+		key := series.Namespace() + "/" + series.Pod() + "/" +
 			series.Label("nats_stream_name", "stream_name", "stream") + "/" +
 			series.Label("nats_consumer_name", "consumer_name", "consumer")
 		max := maxByKey[key]
 		if max <= 0 || series.Value < max {
 			continue
 		}
-		ns := series.Label("namespace")
+		ns := series.Namespace()
 		if !s.census.namespaces[ns] {
 			continue // stale series from a namespace with no NATS
 			// StatefulSet — same guard the sibling branches apply
 		}
-		podName := series.Label("pod", "pod_name")
+		podName := series.Pod()
 		pod := s.census.resolvePod(ns, podName)
 		lvPod := ""
 		if pod != nil {

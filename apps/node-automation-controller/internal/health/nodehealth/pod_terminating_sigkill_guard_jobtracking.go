@@ -71,6 +71,7 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	em *kube.EventEmitter,
 	pods []corev1.Pod,
 	jtRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
@@ -179,15 +180,14 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 		return cmp.Compare(a.name, b.name)
 	})
 
-	events := 0
 	var stripCands []jobTrackingFinding
 	for _, f := range findings {
 		tupleKey := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
 		jtRep.Flag(jobTrackingWedgeGauge, tupleKey, []string{f.ns, f.kind, f.name, f.reason})
 		summaryRep.Find(fmt.Sprintf("%s:%s/%s(%s)", f.reason, f.ns, f.name, f.detail))
-		if events < podTerminatingMaxEventsPerSweep {
+		if !em.Capped() {
 			cdKey := "jobtrack." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, podTerminatingEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: f.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: f.apiVer,
@@ -196,13 +196,9 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 					Name:       f.name,
 					UID:        f.uid,
 				},
-				Reason:            jobTrackingEventReason,
-				Note:              fmt.Sprintf("%s %s/%s: %s", f.kind, f.ns, f.name, f.detail),
-				ReportingInstance: cmp.Or(c.Name, CheckNamePodTerminatingSigkillGuard),
-				Now:               now,
-			}) {
-				events++
-			}
+				Reason: jobTrackingEventReason,
+				Note:   fmt.Sprintf("%s %s/%s: %s", f.kind, f.ns, f.name, f.detail),
+			})
 		}
 
 		if f.reason == jobTrackingReasonOrphan && f.pod != nil {

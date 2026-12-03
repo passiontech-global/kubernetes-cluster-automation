@@ -19,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -76,7 +75,7 @@ func NewRootCADriftGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, rootCAEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, rootCAEventCooldown, rootCAMaxEventsSweep, cmp.Or(c.Name, CheckNameRootCADriftGuard), now)
 	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
 	}
@@ -149,7 +148,6 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 			return cmp.Compare(a.Name, b.Name)
 		})
 
-		eventsSent := 0
 		seenKeep := map[string]bool{}
 		for i := range nsList {
 			ns := &nsList[i]
@@ -195,8 +193,21 @@ func (c *rootCADriftCheck) Run(ctx context.Context) probefw.Result {
 			}
 			rep.Emit(rootCADriftGauge, tupleKey, []string{ns.Name, reason}, detail)
 
-			if eventsSent < rootCAMaxEventsSweep && c.rootCAEmitWarning(ctx, log, now, ns, reason, detail) {
-				eventsSent++
+			if !em.Capped() {
+				cooldownKey := "root-ca." + ns.Name + "." + reason
+				note := fmt.Sprintf("Namespace %s has drifted %s ConfigMap compared to %s/%s: %s",
+					ns.Name, rootCAConfigMapName, rootCAReferenceNS, rootCAConfigMapName, detail)
+				em.Emit(ctx, cooldownKey, kube.WarningEvent{
+					Namespace: ns.Name,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Namespace",
+						Name:       ns.Name,
+						UID:        ns.UID,
+					},
+					Reason: rootCAEventReason,
+					Note:   note,
+				})
 			}
 		}
 		c.driftSeen.Prune(func(k string) bool { return seenKeep[k] })
@@ -217,30 +228,4 @@ func rootCACarryOnErr(ledger *state.GaugeLedger[string], err error) probefw.Resu
 func rootCAHashSHA256(trimmed string) string {
 	sum := sha256.Sum256([]byte(trimmed))
 	return hex.EncodeToString(sum[:])
-}
-
-func (c *rootCADriftCheck) rootCAEmitWarning(
-	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	ns *corev1.Namespace,
-	reason string,
-	detail string,
-) bool {
-	cooldownKey := "root-ca." + ns.Name + "." + reason
-	note := fmt.Sprintf("Namespace %s has drifted %s ConfigMap compared to %s/%s: %s",
-		ns.Name, rootCAConfigMapName, rootCAReferenceNS, rootCAConfigMapName, detail)
-
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, rootCAEventCooldown, now, kube.WarningEvent{
-		Namespace: ns.Name,
-		Regarding: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Namespace",
-			Name:       ns.Name,
-			UID:        ns.UID,
-		},
-		Reason:            rootCAEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
-	})
 }

@@ -365,23 +365,26 @@ func zoneGrayWorkerDegraded(n *corev1.Node, np zoneGrayNodePods, promErr bool) b
 }
 
 func (c *zoneGrayFailureGuardCheck) zoneGrayPromNodeErrors(ctx context.Context, log logr.Logger) map[string]bool {
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		return nil
-	}
 	qctx, cancel := context.WithTimeout(ctx, zoneGrayPromQueryTimeout)
 	defer cancel()
-	samples, err := c.PromQuery(qctx, zoneGrayPromQuery)
-	if err != nil {
-		log.V(1).Info("zone-gray-failure PromQL node error query unavailable — continuing without Prom signal",
-			"error", err)
+	sw := probefw.PromSweep(qctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "zone_gray", Query: zoneGrayPromQuery}},
+	})
+	if sw.Skipped() {
 		return nil
 	}
+	if !sw.OK() {
+		log.V(1).Info("zone-gray-failure PromQL node error query unavailable — continuing without Prom signal",
+			"error", sw.Err)
+		return nil
+	}
+	samples := sw.At(0).Samples
 	if len(samples) == 0 {
 		return nil
 	}
 	out := map[string]bool{}
 	for _, s := range samples {
-		nodeName := s.Label("node")
+		nodeName := s.Node()
 		if nodeName == "" || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			continue
 		}

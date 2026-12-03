@@ -11,7 +11,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -20,7 +19,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 // perconaQuorumCheck is the percona-cluster-quorum Percona cluster quorum watchdog.
@@ -258,13 +256,7 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 	wsrepThis := map[string]string{} // fresh wsrep emits this sweep
 	carriedWsrep := map[string]string{}
 	wsrepOK := true
-	if !hasPXC {
-		// Strict presence-gate: skip Galera wsrep PromQL queries when no
-		// PerconaXtraDBCluster CRs exist in the cluster.
-	} else if _, err := p.PromEndpointCtx(ctx); err != nil {
-		wsrepOK = false
-		carryWsrep(carriedWsrep)
-	} else {
+	if hasPXC {
 		wsrepQueries := []struct{ query, detail string }{
 			{`mysql_global_status_wsrep_cluster_status != 1`,
 				"wsrep_cluster_status!=Primary"},
@@ -274,39 +266,38 @@ func (p *perconaQuorumCheck) Run(ctx context.Context) probefw.Result {
 				perconaWsrepLocalStateDonor),
 				"wsrep_local_state=Donor/Desynced>=30m"},
 		}
-		results := make([][]promq.Sample, len(wsrepQueries))
-		errs := make([]error, len(wsrepQueries))
-		var eg errgroup.Group
-		eg.SetLimit(len(wsrepQueries))
+		queries := make([]probefw.PromSweepQuery, len(wsrepQueries))
 		for i, q := range wsrepQueries {
-			eg.Go(func() error {
-				results[i], errs[i] = p.PromQuery(ctx, q.query)
-				return nil
-			})
+			queries[i] = probefw.PromSweepQuery{Name: q.detail, Query: q.query, Optional: true}
 		}
-		_ = eg.Wait()
-		for i, q := range wsrepQueries {
-			series, qerr := results[i], errs[i]
-			if qerr != nil {
-				wsrepOK = false
-				log.Info("WARN: wsrep query failed — Galera evidence incomplete",
-					"error", qerr)
-				carryWsrep(carriedWsrep)
-				continue
-			}
-			for _, s := range series {
-				name := s.Label("wsrep_cluster_name", "cluster", "pod", "instance")
-				if name == "" {
-					name = "-"
+		sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{Queries: queries})
+		if sw.Skipped() {
+			wsrepOK = false
+			carryWsrep(carriedWsrep)
+		} else {
+			for i, q := range wsrepQueries {
+				res := sw.At(i)
+				if res.Err != nil {
+					wsrepOK = false
+					log.Info("WARN: wsrep query failed — Galera evidence incomplete",
+						"error", res.Err)
+					carryWsrep(carriedWsrep)
+					continue
 				}
-				ns := s.Label("namespace")
-				// Ledger key is the LABEL TUPLE, not the
-				// signature — see the degraded branch above.
-				key := "PerconaXtraDBCluster/" + ns + "/" + name
-				detail := fmt.Sprintf("%s/%s %s", ns, name, q.detail)
-				rep.Emit(perconaClusterDegradedGauge, key,
-					[]string{"PerconaXtraDBCluster", ns, name}, detail)
-				wsrepThis[key] = detail
+				for _, s := range res.Samples {
+					name := s.Label("wsrep_cluster_name", "cluster", "pod", "instance")
+					if name == "" {
+						name = "-"
+					}
+					ns := s.Namespace()
+					// Ledger key is the LABEL TUPLE, not the
+					// signature — see the degraded branch above.
+					key := "PerconaXtraDBCluster/" + ns + "/" + name
+					detail := fmt.Sprintf("%s/%s %s", ns, name, q.detail)
+					rep.Emit(perconaClusterDegradedGauge, key,
+						[]string{"PerconaXtraDBCluster", ns, name}, detail)
+					wsrepThis[key] = detail
+				}
 			}
 		}
 	}

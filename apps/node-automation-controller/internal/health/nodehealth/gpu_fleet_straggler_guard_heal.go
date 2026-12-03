@@ -150,7 +150,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 	fbErr error,
 	zombieRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) {
 	if len(gpuPods) == 0 {
 		c.zombieFirstSeen.Prune(func(string) bool { return false })
@@ -258,11 +258,11 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 		summaryRep.Find(fmt.Sprintf("zombie GPU workload %s/%s on %s (>=%s util=0)",
 			pod.Namespace, workload, nodeName, gpuStragglerZombieMinAge))
 
-		if *eventsEmitted < gpuStragglerMaxEvents {
+		if !em.Capped() {
 			cdKey := "gpuzombie." + pod.Namespace + "." + pod.Name
 			note := fmt.Sprintf("Pod %s/%s (workload=%s) on node %s held GPU with 0%% utilization and unchanged FB memory for >=%s",
 				pod.Namespace, pod.Name, workload, nodeName, gpuStragglerZombieMinAge)
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, gpuStragglerEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: pod.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -271,12 +271,9 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 					Name:       pod.Name,
 					UID:        pod.UID,
 				},
-				Reason:            gpuStragglerEventZombie,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: gpuStragglerEventZombie,
+				Note:   note,
+			})
 		}
 
 		if c.zombieEvictEnabled && gpuZombieReapOptIn(ctx, pod, nsOptIn) {
@@ -391,8 +388,7 @@ func gpuResolveBoundedWorkload(pod *corev1.Pod, rsOwners map[string]metav1.Owner
 
 func (c *gpuFleetStragglerGuardCheck) emitNodeStragglerWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	node *corev1.Node,
 	nodeName, reason, detail string,
 ) bool {
@@ -405,11 +401,10 @@ func (c *gpuFleetStragglerGuardCheck) emitNodeStragglerWarning(
 	if node != nil {
 		ref.UID = node.UID
 	}
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, gpuStragglerEventCooldown, now, kube.WarningEvent{
-		Namespace:         "default",
-		Regarding:         ref,
-		Reason:            gpuStragglerEventNode,
-		Note:              detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameGPUFleetStragglerGuard),
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
+		Namespace: "default",
+		Regarding: ref,
+		Reason:    gpuStragglerEventNode,
+		Note:      detail,
 	})
 }

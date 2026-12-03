@@ -92,7 +92,7 @@ type clusterHygieneFinding struct {
 func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, clusterHygieneEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, clusterHygieneEventCooldown, clusterHygieneMaxEventsSweep, cmp.Or(c.Name, CheckNameClusterHygieneGuard), now)
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -199,7 +199,7 @@ func (c *clusterHygieneGuardCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("%s (%s)", f.target, f.reason))
 	}
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	if c.gcEnabled && len(findings) > 0 {
 		c.gcTerminalDebugPods(ctx, log, now, findings)
@@ -248,24 +248,18 @@ func hygieneHasMaintenanceMarker(ctx context.Context, n *corev1.Node) bool {
 	return false
 }
 
-func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []clusterHygieneFinding) {
-	emitted := 0
+func (c *clusterHygieneGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []clusterHygieneFinding) {
 	for _, f := range findings {
-		if emitted >= clusterHygieneMaxEventsSweep {
-			log.Info("SKIP rest: cluster-hygiene-guard event cap reached",
-				"cap", clusterHygieneMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "hygiene." + f.reason + "." + f.target
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, clusterHygieneEventCooldown, now, kube.WarningEvent{
-			Namespace:         f.namespace,
-			Regarding:         f.regarding,
-			Reason:            clusterHygieneEventReason,
-			Note:              f.detail,
-			ReportingInstance: cmp.Or(c.Name, CheckNameClusterHygieneGuard),
-		}) {
-			emitted++
-		}
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+			Namespace: f.namespace,
+			Regarding: f.regarding,
+			Reason:    clusterHygieneEventReason,
+			Note:      f.detail,
+		})
 	}
 }
 

@@ -197,21 +197,25 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 		return rep.Result(&p.emitted, konnAgentHalfOpenGauge.DeleteLabelValues,
 			"konnectivity-agent pods with half-open tunnels: ", ", ")
 	}
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
-		return carry("konnectivity prometheus endpoint unavailable", err)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "open_conns", Query: `konnectivity_network_proxy_agent_open_server_connections`},
+			{Name: "srv_backend", Query: `konnectivity_network_proxy_server_ready_backend_connections`, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		return carry("konnectivity prometheus endpoint unavailable", sw.Err)
 	}
-	series, err := p.PromQuery(ctx,
-		`konnectivity_network_proxy_agent_open_server_connections`)
-	if err != nil {
+	if !sw.OK() {
 		// An unreachable Prometheus is inconclusive, not a clean
 		// bill — warn and pass rather than fail the sweep on a
 		// monitoring outage (the coredns/rabbitmq posture), but the
 		// previously-firing tuples still carry forward.
-		return carry("konnectivity agent connections query failed", err)
+		return carry("konnectivity agent connections query failed", sw.Err)
 	}
 	conns := map[string]float64{}
-	for _, s := range series {
-		if podName := s.Label("pod", "pod_name"); podName != "" {
+	for _, s := range sw.At(0).Samples {
+		if podName := s.Pod(); podName != "" {
 			conns[podName] = s.Value
 		}
 	}
@@ -247,12 +251,11 @@ func (p *konnectivityTunnelHealthCheck) Run(ctx context.Context) probefw.Result 
 	// result fails open (no imbalance signal) so the half-open path stays
 	// unaffected on clusters without server metrics.
 	serverImbalance := false
-	if srvSeries, serr := p.PromQuery(ctx,
-		`konnectivity_network_proxy_server_ready_backend_connections`); serr != nil {
+	if srvRes := sw.At(1); srvRes.Err != nil {
 		log.V(1).Info("konnectivity server backend connections query failed — skipping imbalance check",
-			"error", serr)
+			"error", srvRes.Err)
 	} else {
-		serverImbalance = hasServerBackendImbalance(srvSeries)
+		serverImbalance = hasServerBackendImbalance(srvRes.Samples)
 	}
 
 	// Cheap exit first: with no series below the expected count and no

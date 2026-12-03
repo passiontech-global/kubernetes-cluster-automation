@@ -92,7 +92,7 @@ type danglingRefEventTarget struct {
 func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, danglingRefsEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, danglingRefsEventCooldown, danglingRefsMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadDanglingRefsGuard), now)
 	if c.cadence.Cycles == 0 && c.cadence.Interval == 0 {
 		c.cadence.Cycles = probefw.HeavyScanCycles
 	}
@@ -193,17 +193,14 @@ func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result
 			return cmp.Compare(a.refKind, b.refKind)
 		})
 
-		emittedEvents := 0
 		for _, ev := range events {
-			if emittedEvents >= danglingRefsMaxEventsSweep {
-				log.Info("SKIP rest: workload-dangling-refs-guard event cap reached",
-					"cap", danglingRefsMaxEventsSweep)
+			if em.Capped() {
 				break
 			}
 			cooldownKey := "danglingref." + ev.w.ns + "." + ev.w.kind + "." + ev.w.name + "." + ev.refKind
 			note := fmt.Sprintf("%s %s/%s references missing %s [%s]",
 				ev.w.kind, ev.w.ns, ev.w.name, ev.refKind, strings.Join(ev.missing, ", "))
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, danglingRefsEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cooldownKey, kube.WarningEvent{
 				Namespace: ev.w.ns,
 				Regarding: corev1.ObjectReference{
 					APIVersion: ev.w.apiVersion,
@@ -212,12 +209,9 @@ func (c *workloadDanglingRefsGuardCheck) Run(ctx context.Context) probefw.Result
 					Name:       ev.w.name,
 					UID:        ev.w.uid,
 				},
-				Reason:            danglingRefsEventReason,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameWorkloadDanglingRefsGuard),
-			}) {
-				emittedEvents++
-			}
+				Reason: danglingRefsEventReason,
+				Note:   note,
+			})
 		}
 
 		return rep.Result(&c.emitted, workloadDanglingRefGauge.DeleteLabelValues,

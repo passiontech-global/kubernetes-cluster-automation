@@ -115,7 +115,7 @@ func (c *workloadGracefulShutdownAuditorCheck) Run(ctx context.Context) probefw.
 
 func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now time.Time) probefw.Result {
 	log := logf.FromContext(ctx)
-	c.eventCooldown.PruneExpired(now, gracefulShutdownEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, gracefulShutdownEventCooldown, gracefulShutdownMaxEvents, cmp.Or(c.Name, CheckNameWorkloadGracefulShutdownAuditor), now)
 
 	var rep probefw.SweepReport
 
@@ -303,16 +303,11 @@ func (c *workloadGracefulShutdownAuditorCheck) runAudit(ctx context.Context, now
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	eventsEmitted := 0
 	for _, f := range findings {
-		if eventsEmitted >= gracefulShutdownMaxEvents {
-			log.Info("SKIP rest: workload-graceful-shutdown-auditor event cap reached",
-				"cap", gracefulShutdownMaxEvents)
+		if em.Capped() {
 			break
 		}
-		if c.emitWarningEvent(ctx, log, now, f) {
-			eventsEmitted++
-		}
+		c.emitWarningEvent(ctx, em, f)
 	}
 
 	return rep.Result(&c.emitted, gracefulShutdownHazardGauge.DeleteLabelValues,

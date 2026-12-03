@@ -117,13 +117,28 @@ func rabbitPromFindings(ctx context.Context, d *probefw.Deps,
 	if len(c.members) == 0 && len(c.downscaled) == 0 {
 		return map[string]map[string]bool{}, false
 	}
-	if _, err := d.PromEndpointCtx(ctx); err != nil {
+	alarmSpecs := []struct{ q, reason string }{
+		{`rabbitmq_alarms_file_descriptor_limit == 1`, "fd_limit_alarm"},
+		{`rabbitmq_alarms_memory_used_watermark == 1`, "memory_watermark_alarm"},
+		{`rabbitmq_alarms_free_disk_space_watermark == 1`, "disk_watermark_alarm"},
+		{`erlang_vm_dist_node_state != 3`, "mnesia_partition"},
+	}
+	queries := make([]probefw.PromSweepQuery, 0, len(alarmSpecs)+2)
+	for _, sp := range alarmSpecs {
+		queries = append(queries, probefw.PromSweepQuery{Name: sp.reason, Query: sp.q, Optional: true})
+	}
+	queries = append(queries,
+		probefw.PromSweepQuery{Name: "raft_role", Query: `rabbitmq_raft_role`, Optional: true},
+		probefw.PromSweepQuery{Name: "raft_term", Query: `max by (namespace, pod) (rabbitmq_raft_term)`, Optional: true},
+	)
+	sw := probefw.PromSweep(ctx, d, probefw.PromSweepOpts{Queries: queries})
+	if sw.Skipped() {
 		return map[string]map[string]bool{}, true
 	}
 	degraded := false
-	findings := rabbitAlarmFindings(ctx, d, log, c, &degraded)
-	rabbitLeaderlessFindings(ctx, d, log, c, findings, &degraded)
-	rabbitSkewFindings(ctx, d, log, c, findings, &degraded)
+	findings := rabbitAlarmFindings(log, c, alarmSpecs, sw, &degraded)
+	rabbitLeaderlessFindings(log, c, sw.At(len(alarmSpecs)), findings, &degraded)
+	rabbitSkewFindings(log, c, sw.At(len(alarmSpecs)+1), findings, &degraded)
 	return findings, degraded
 }
 
@@ -138,33 +153,27 @@ func rabbitSeriesClusterID(s promq.Sample) string {
 	return "-"
 }
 
-// rabbitAlarmFindings runs the four watermark / dist-partition
+// rabbitAlarmFindings processes the four watermark / dist-partition
 // instant queries and seeds the findings map.
-func rabbitAlarmFindings(ctx context.Context, d *probefw.Deps,
-	log logr.Logger, c *rabbitCensus, degraded *bool) map[string]map[string]bool {
-	type sig struct{ q, reason string }
-	queries := []sig{
-		{`rabbitmq_alarms_file_descriptor_limit == 1`, "fd_limit_alarm"},
-		{`rabbitmq_alarms_memory_used_watermark == 1`, "memory_watermark_alarm"},
-		{`rabbitmq_alarms_free_disk_space_watermark == 1`, "disk_watermark_alarm"},
-		{`erlang_vm_dist_node_state != 3`, "mnesia_partition"},
-	}
+func rabbitAlarmFindings(log logr.Logger, c *rabbitCensus,
+	alarmSpecs []struct{ q, reason string }, sw probefw.PromSweepResult,
+	degraded *bool) map[string]map[string]bool {
 	findings := map[string]map[string]bool{} // "ns/pod" -> reasons
-	for _, q := range queries {
-		series, err := d.PromQuery(ctx, q.q)
-		if err != nil {
+	for i, q := range alarmSpecs {
+		res := sw.At(i)
+		if res.Err != nil {
 			log.Info("WARN: rabbitmq prom query failed — signal skipped",
-				"query", q.q, "error", err)
+				"query", q.q, "error", res.Err)
 			*degraded = true
 			continue
 		}
-		for _, s := range series {
-			podName := s.Label("pod", "pod_name")
+		for _, s := range res.Samples {
+			podName := s.Pod()
 			// Fail-closed: a series without a namespace label cannot
 			// be attributed — a bare pod name is ambiguous across
 			// namespaces, and guessing would heal the wrong cluster's
 			// pod on a name collision.
-			ns := s.Metric["namespace"]
+			ns := s.Namespace()
 			if ns == "" {
 				continue
 			}
@@ -201,28 +210,27 @@ func rabbitAlarmFindings(ctx context.Context, d *probefw.Deps,
 // form never matches: a ==0 comparison produces an empty vector on
 // the leader side, and PromQL `and` intersects it away) — same
 // shape as the NATS meta-leaderless check.
-func rabbitLeaderlessFindings(ctx context.Context, d *probefw.Deps,
-	log logr.Logger, c *rabbitCensus, findings map[string]map[string]bool,
+func rabbitLeaderlessFindings(log logr.Logger, c *rabbitCensus,
+	res probefw.PromQueryResult, findings map[string]map[string]bool,
 	degraded *bool) {
 	// One raw rabbitmq_raft_role read replaces the old count-by +
 	// sum-by pair (same metric family): the client aggregates both
 	// per (namespace,pod) — count = series seen, sum = role values
 	// summed. A member whose series exist but sum to 0 holds no
 	// queue leadership.
-	series, err := d.PromQuery(ctx, `rabbitmq_raft_role`)
-	if err != nil {
+	if res.Err != nil {
 		log.Info("WARN: rabbitmq raft-role query failed — quorum_leaderless signal skipped",
-			"error", err)
+			"error", res.Err)
 		*degraded = true
 		return
 	}
 	countByPod := map[string]float64{}
 	sumByPod := map[string]float64{}
-	for _, s := range series {
-		podName := s.Label("pod", "pod_name")
+	for _, s := range res.Samples {
+		podName := s.Pod()
 		// Fail-closed like the alarm loop: no namespace label →
 		// unattributable series, never resolved by bare pod name.
-		ns := s.Metric["namespace"]
+		ns := s.Namespace()
 		if ns == "" || podName == "" {
 			continue
 		}
@@ -250,14 +258,12 @@ func rabbitLeaderlessFindings(ctx context.Context, d *probefw.Deps,
 // highest term by >= 2 missed >= 2 elections — its WAL view is far
 // behind the cluster's, and its queue replicas cannot vote
 // meaningfully.
-func rabbitSkewFindings(ctx context.Context, d *probefw.Deps,
-	log logr.Logger, c *rabbitCensus, findings map[string]map[string]bool,
+func rabbitSkewFindings(log logr.Logger, c *rabbitCensus,
+	res probefw.PromQueryResult, findings map[string]map[string]bool,
 	degraded *bool) {
-	terms, errT := d.PromQuery(ctx,
-		`max by (namespace, pod) (rabbitmq_raft_term)`)
-	if errT != nil {
+	if res.Err != nil {
 		log.Info("WARN: rabbitmq raft-term query failed — quorum_skew signal skipped",
-			"error", errT)
+			"error", res.Err)
 		*degraded = true
 		return
 	}
@@ -270,9 +276,9 @@ func rabbitSkewFindings(ctx context.Context, d *probefw.Deps,
 	// back to the namespace bucket (fail-safe, may over-flag) rather
 	// than being skipped silently.
 	maxTermByCluster := map[string]float64{}
-	for _, s := range terms {
-		podName := s.Label("pod", "pod_name")
-		ns := s.Metric["namespace"]
+	for _, s := range res.Samples {
+		podName := s.Pod()
+		ns := s.Namespace()
 		pod := c.resolvePod(ns, podName)
 		if ns == "" && pod != nil {
 			ns = pod.Namespace
@@ -287,9 +293,9 @@ func rabbitSkewFindings(ctx context.Context, d *probefw.Deps,
 			maxTermByCluster[ck] = s.Value
 		}
 	}
-	for _, s := range terms {
-		podName := s.Label("pod", "pod_name")
-		ns := s.Metric["namespace"]
+	for _, s := range res.Samples {
+		podName := s.Pod()
+		ns := s.Namespace()
 		pod := c.resolvePod(ns, podName)
 		if ns == "" && pod != nil {
 			ns = pod.Namespace

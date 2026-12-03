@@ -91,7 +91,7 @@ type upgradeGangFinding struct {
 func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, upgradeGangEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, upgradeGangEventCooldown, upgradeGangMaxEventsSweep, cmp.Or(c.Name, CheckNameK8sUpgradeGangGuard), now)
 
 	var rep probefw.SweepReport
 	var findings []upgradeGangFinding
@@ -180,7 +180,7 @@ func (c *k8sUpgradeGangGuardCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("%s/%s/%s (%s)", f.ns, f.kind, f.name, f.reason))
 	}
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	return rep.Result(&c.emitted, k8sUpgradeGangIssueGauge.DeleteLabelValues,
 		"k8s upgrade/gang issue: ", ", ")
@@ -449,17 +449,14 @@ func isKueueWorkloadStuck(u *unstructured.Unstructured) (bool, time.Time, string
 	return stuck, since, detail
 }
 
-func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []upgradeGangFinding) {
-	emitted := 0
+func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []upgradeGangFinding) {
 	for _, f := range findings {
-		if emitted >= upgradeGangMaxEventsSweep {
-			log.Info("SKIP rest: k8s-upgrade-gang-guard event cap reached",
-				"cap", upgradeGangMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "upgradegang." + f.ns + "." + f.kind + "." + f.name + "." + f.reason
 		eventNS := cmp.Or(f.ns, "kube-system")
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, upgradeGangEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: eventNS,
 			Regarding: corev1.ObjectReference{
 				APIVersion: f.apiVersion,
@@ -468,11 +465,8 @@ func (c *k8sUpgradeGangGuardCheck) emitEvents(ctx context.Context, log logr.Logg
 				Name:       f.name,
 				UID:        f.uid,
 			},
-			Reason:            upgradeGangEventReason,
-			Note:              f.detail,
-			ReportingInstance: cmp.Or(c.Name, CheckNameK8sUpgradeGangGuard),
-		}) {
-			emitted++
-		}
+			Reason: upgradeGangEventReason,
+			Note:   f.detail,
+		})
 	}
 }

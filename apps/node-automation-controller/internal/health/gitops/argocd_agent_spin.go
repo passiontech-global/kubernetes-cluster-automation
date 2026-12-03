@@ -174,11 +174,14 @@ func (p *argoCDAgentSpinCheck) Run(ctx context.Context) probefw.Result {
 	// The CPU channel's instant query runs ONCE per sweep — querying
 	// inside the pod loop would stamp N identical PromQL evaluations
 	// for the same series set.
-	series, cpuErr := p.PromQuery(ctx, argocdAgentCPUQuery)
-	cpuOK := cpuErr == nil
-	if cpuErr != nil {
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "argocd_agent_cpu", Query: argocdAgentCPUQuery}},
+	})
+	series := sw.At(0).Samples
+	cpuOK := sw.OK()
+	if !cpuOK {
 		log.Info("WARN: argocd-agent spin — cpu channel unavailable",
-			"error", cpuErr)
+			"error", sw.Err)
 	}
 	for _, pod := range candidatePods {
 		key := pod.Namespace + "/" + pod.Name

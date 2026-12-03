@@ -158,7 +158,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	}
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, crossplaneEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, crossplaneEventCooldown, crossplaneMaxEvents, cmp.Or(c.Name, CheckNameCrossplaneResilienceGuard), now)
 	c.pauseCooldown.PruneExpired(now, crossplanePauseCooldown)
 
 	var massRep, provRep, summaryRep probefw.SweepReport
@@ -199,7 +199,6 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	liveFirstSeen := map[string]bool{}
 	degradedProviders := map[string]string{} // provider -> reason
-	eventsEmitted := 0
 
 	for _, name := range providerNames {
 		p := providerByName[name]
@@ -212,10 +211,8 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 				crossplaneRecordProviderDegraded(degradedProviders, name, reason)
 				provRep.Flag(crossplaneProviderDegradedGauge, name+"/"+reason, []string{name, reason})
 				summaryRep.Find(fmt.Sprintf("Provider/%s %s (%s)", name, reason, detail))
-				if eventsEmitted < crossplaneMaxEvents {
-					if c.emitProviderWarning(ctx, log, now, p, name, reason, detail) {
-						eventsEmitted++
-					}
+				if !em.Capped() {
+					c.emitProviderWarning(ctx, em, p, name, reason, detail)
 				}
 			}
 		}
@@ -252,14 +249,12 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 						crossplaneRecordProviderDegraded(degradedProviders, targetProv, reason)
 						provRep.Flag(crossplaneProviderDegradedGauge, targetProv+"/"+reason, []string{targetProv, reason})
 						summaryRep.Find(fmt.Sprintf("ProviderRevision/%s (%s: %s)", rev.GetName(), reason, detail))
-						if eventsEmitted < crossplaneMaxEvents {
+						if !em.Capped() {
 							refObj := rev
 							if pObj := providerByName[targetProv]; pObj != nil {
 								refObj = pObj
 							}
-							if c.emitProviderWarning(ctx, log, now, refObj, targetProv, reason, detail) {
-								eventsEmitted++
-							}
+							c.emitProviderWarning(ctx, em, refObj, targetProv, reason, detail)
 						}
 					}
 				}
@@ -269,7 +264,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 
 	// Discover and scan Managed CRs for mass-delete cascades and auth-storm conditions.
 	mrAllFailed, failedMRAuthProviders := c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
-		liveFirstSeen, &massRep, &provRep, &summaryRep, &eventsEmitted)
+		liveFirstSeen, &massRep, &provRep, &summaryRep, em)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {

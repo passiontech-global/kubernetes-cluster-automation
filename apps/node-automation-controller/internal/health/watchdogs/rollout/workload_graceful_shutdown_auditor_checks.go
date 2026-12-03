@@ -12,12 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func gracefulShutdownMissingPreStop(spec corev1.PodSpec) (string, bool) {
@@ -249,14 +247,13 @@ func gracefulShutdownResolveEventWorkload(
 
 func (c *workloadGracefulShutdownAuditorCheck) emitWarningEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	f gracefulShutdownFinding,
 ) bool {
 	cdKey := "gracefulshutdown." + f.wl.ns + "." + f.wl.name + "." + f.reason
 	note := fmt.Sprintf("%s %s/%s graceful-shutdown hazard (%s): %s",
 		f.wl.kind, f.wl.ns, f.wl.name, f.reason, f.detail)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, gracefulShutdownEventCooldown, now, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
 		Namespace: f.wl.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.wl.apiVersion,
@@ -265,8 +262,7 @@ func (c *workloadGracefulShutdownAuditorCheck) emitWarningEvent(
 			Name:       f.wl.name,
 			UID:        f.wl.uid,
 		},
-		Reason:            gracefulShutdownEventReason,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameWorkloadGracefulShutdownAuditor),
+		Reason: gracefulShutdownEventReason,
+		Note:   note,
 	})
 }

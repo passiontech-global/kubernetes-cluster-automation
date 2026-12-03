@@ -21,7 +21,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -106,7 +105,7 @@ type etcdIssueFinding struct {
 func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, etcdEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, etcdEventCooldown, etcdMaxEventsSweep, cmp.Or(c.Name, CheckNameEtcdClusterHealthGuard), now)
 
 	var rep probefw.SweepReport
 	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
@@ -244,7 +243,7 @@ func (c *etcdClusterHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 			fmt.Sprintf("%s/%s (%s: %s)", f.cluster, f.member, f.reason, f.detail))
 	}
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	return rep.Result(&c.emitted, etcdClusterIssueGauge.DeleteLabelValues,
 		"etcd cluster issue: ", ", ")
@@ -256,29 +255,23 @@ func extractEtcdIdentity(s promq.Sample) (cluster, member string) {
 	return cluster, member
 }
 
-func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []etcdIssueFinding) {
-	emitted := 0
+func (c *etcdClusterHealthGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []etcdIssueFinding) {
 	for _, f := range findings {
-		if emitted >= etcdMaxEventsSweep {
-			log.Info("SKIP rest: etcd-cluster-health-guard event cap reached",
-				"cap", etcdMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "etcd." + f.cluster + "." + f.member + "." + f.reason
 		note := fmt.Sprintf("etcd cluster %q member %q %s: %s",
 			f.cluster, f.member, f.reason, f.detail)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, etcdEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: etcdEventNamespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",
 				Name:       etcdEventNamespace,
 			},
-			Reason:            etcdEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameEtcdClusterHealthGuard),
-		}) {
-			emitted++
-		}
+			Reason: etcdEventReason,
+			Note:   note,
+		})
 	}
 }

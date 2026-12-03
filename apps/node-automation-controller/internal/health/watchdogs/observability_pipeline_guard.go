@@ -315,12 +315,15 @@ func (p *observabilityPipelineCheck) Run(ctx context.Context) probefw.Result {
 func (p *observabilityPipelineCheck) vmScrapeFailuresTenantOnly(
 	ctx context.Context, log logr.Logger,
 ) bool {
-	downSeries, err := p.PromQuery(ctx, obsVMDownTargetsByNSQuery)
-	if err != nil {
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "down_targets", Query: obsVMDownTargetsByNSQuery}},
+	})
+	if !sw.OK() {
 		log.V(1).Info("vmagent_scrapes_failed tenant-only check query failed — failing closed",
-			"error", err)
+			"error", sw.Err)
 		return false
 	}
+	downSeries := sw.At(0).Samples
 	if len(downSeries) == 0 {
 		return false
 	}
@@ -340,7 +343,7 @@ func (p *observabilityPipelineCheck) vmScrapeFailuresTenantOnly(
 	seen := make(map[string]struct{}, len(downSeries))
 	var tenantNames []string
 	for _, s := range downSeries {
-		ns := s.Label("namespace")
+		ns := s.Namespace()
 		if ns == "" || !tenantNS[ns] {
 			return false
 		}

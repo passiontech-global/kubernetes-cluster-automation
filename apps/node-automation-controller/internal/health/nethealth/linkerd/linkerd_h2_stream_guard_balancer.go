@@ -16,7 +16,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -246,44 +245,40 @@ func (p *linkerdH2StreamGuardCheck) carryBalancerEmitted(
 func (p *linkerdH2StreamGuardCheck) queryBalancerSeries(
 	ctx context.Context, log logr.Logger) (pending, ready, failfast []promq.Sample, ok bool) {
 
-	var pendingErr, readyErr, failErr error
-	var eg errgroup.Group
-	eg.SetLimit(3)
-	eg.Go(func() error {
-		pending, pendingErr = p.PromQuery(ctx, linkerdBalancerPendingQuery)
-		return nil
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "pending", Query: linkerdBalancerPendingQuery, Optional: true},
+			{Name: "ready", Query: linkerdBalancerReadyQuery, Optional: true},
+			{Name: "failfast", Query: linkerdBalancerFailfastQ, Optional: true},
+		},
 	})
-	eg.Go(func() error {
-		ready, readyErr = p.PromQuery(ctx, linkerdBalancerReadyQuery)
-		return nil
-	})
-	eg.Go(func() error {
-		failfast, failErr = p.PromQuery(ctx, linkerdBalancerFailfastQ)
-		return nil
-	})
-	_ = eg.Wait()
-	if pendingErr != nil {
+	if sw.Skipped() {
+		log.Info("WARN: linkerd balancer PromQL skipped — prometheus unavailable", "error", sw.Err)
+		return nil, nil, nil, false
+	}
+	pRes, rRes, fRes := sw.At(0), sw.At(1), sw.At(2)
+	if pRes.Err != nil {
 		log.Info("WARN: linkerd balancer pending-endpoints query failed — wedge signal skipped",
-			"error", pendingErr)
+			"error", pRes.Err)
 		return nil, nil, nil, false
 	}
-	if readyErr != nil {
+	if rRes.Err != nil {
 		log.Info("WARN: linkerd balancer ready-endpoints query failed — wedge signal skipped",
-			"error", readyErr)
+			"error", rRes.Err)
 		return nil, nil, nil, false
 	}
-	if failErr != nil {
+	if fRes.Err != nil {
 		log.Info("WARN: linkerd balancer queue-gate-shut query failed — fail-fast fallback skipped",
-			"error", failErr)
-		failfast = nil
+			"error", fRes.Err)
+		return pRes.Samples, rRes.Samples, nil, true
 	}
-	return pending, ready, failfast, true
+	return pRes.Samples, rRes.Samples, fRes.Samples, true
 }
 
 func buildReadyByTarget(readySeries []promq.Sample) map[string]float64 {
 	readyByTarget := map[string]float64{}
 	for _, s := range readySeries {
-		ns, podName := s.Label("namespace"), s.Label("pod")
+		ns, podName := s.Namespace(), s.Pod()
 		if ns == "" || podName == "" {
 			continue
 		}
@@ -303,7 +298,7 @@ func collectBalancerCandidates(pending, failfast []promq.Sample) map[string]bala
 			if s.Value <= 0 {
 				continue
 			}
-			ns, podName := s.Label("namespace"), s.Label("pod")
+			ns, podName := s.Namespace(), s.Pod()
 			if ns == "" || podName == "" {
 				continue
 			}

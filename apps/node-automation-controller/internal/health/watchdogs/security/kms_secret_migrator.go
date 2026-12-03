@@ -104,7 +104,7 @@ type kmsMigPendingSecret struct {
 func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, kmsMigEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, kmsMigEventCooldown, kmsMigMaxEventsPerSweep, cmp.Or(c.Name, CheckNameKMSSecretMigrator), now)
 	if c.cadence.Interval <= 0 && c.cadence.Cycles == 0 {
 		c.cadence.Interval = probefw.HeavyScanInterval
 	}
@@ -113,11 +113,11 @@ func (c *kmsSecretMigratorCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	return c.cadence.RunIn(ctx, now, func() probefw.Result {
-		return c.runScan(ctx, log, now)
+		return c.runScan(ctx, log, now, em)
 	})
 }
 
-func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, now time.Time) probefw.Result {
+func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, em *kube.EventEmitter) probefw.Result {
 	var progressRep, pendingRep, summaryRep probefw.SweepReport
 
 	nsTargets := map[string]string{}
@@ -244,7 +244,7 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 		summaryRep.Find(fmt.Sprintf("%s (%d unmigrated for key=%s)", pair[0], cnt, pair[1]))
 	}
 
-	c.emitPendingEvents(ctx, log, now, pending)
+	c.emitPendingEvents(ctx, em, pending)
 
 	if c.healEnabled {
 		c.reencryptBatch(ctx, log, now, pending)
@@ -257,14 +257,12 @@ func (c *kmsSecretMigratorCheck) runScan(ctx context.Context, log logr.Logger, n
 
 func (c *kmsSecretMigratorCheck) emitPendingEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	pending []kmsMigPendingSecret,
 ) {
 	emittedNS := map[string]bool{}
-	sent := 0
 	for i := range pending {
-		if sent >= kmsMigMaxEventsPerSweep {
+		if em.Capped() {
 			break
 		}
 		sec := &pending[i].meta
@@ -273,7 +271,7 @@ func (c *kmsSecretMigratorCheck) emitPendingEvents(
 		}
 		emittedNS[sec.Namespace] = true
 		cdKey := "kmsmig." + sec.Namespace + "." + pending[i].targetKey
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kmsMigEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cdKey, kube.WarningEvent{
 			Namespace: sec.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -282,12 +280,9 @@ func (c *kmsSecretMigratorCheck) emitPendingEvents(
 				Name:       sec.Name,
 				UID:        sec.UID,
 			},
-			Reason:            kmsMigEventReason,
-			Note:              fmt.Sprintf("Namespace %s has Secrets pending KMSv2 KEK re-encryption for key %q (first=%s)", sec.Namespace, pending[i].targetKey, sec.Name),
-			ReportingInstance: c.Name,
-		}) {
-			sent++
-		}
+			Reason: kmsMigEventReason,
+			Note:   fmt.Sprintf("Namespace %s has Secrets pending KMSv2 KEK re-encryption for key %q (first=%s)", sec.Namespace, pending[i].targetKey, sec.Name),
+		})
 	}
 }
 

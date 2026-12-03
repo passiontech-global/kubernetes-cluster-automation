@@ -400,11 +400,14 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 	ctx context.Context, log logr.Logger, rep *probefw.SweepReport, now time.Time) {
 
 	p.vmQueueHeals.PruneExpired(now, obsVMAgentEvictCooldown)
-	samples, err := p.PromQuery(ctx, obsVMAgentPendingPromQL)
-	if err != nil {
-		log.V(1).Info("vmagent persistentqueue PromQL query failed — skipping", "error", err)
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "vmagent_pending", Query: obsVMAgentPendingPromQL}},
+	})
+	if !sw.OK() {
+		log.V(1).Info("vmagent persistentqueue PromQL query failed — skipping", "error", sw.Err)
 		return
 	}
+	samples := sw.At(0).Samples
 	if len(samples) == 0 {
 		p.vmQueueSeen.Prune(func(string) bool { return false })
 		return
@@ -425,11 +428,11 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 		if s.Value <= 0 {
 			continue
 		}
-		ns := s.Label("namespace")
+		ns := s.Namespace()
 		if ns == "" {
 			ns = obsVMEventNS
 		}
-		podName := s.Label("pod")
+		podName := s.Pod()
 		pod := findVMAgentPod(pods, ns, podName)
 		if pod == nil {
 			continue

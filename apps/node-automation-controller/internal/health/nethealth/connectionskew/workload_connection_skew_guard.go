@@ -121,14 +121,17 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 		return done()
 	}
 
-	if _, err := p.PromEndpointCtx(ctx); err != nil {
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "conn_skew", Query: connSkewQuery}},
+	})
+	if sw.Skipped() {
 		return doneInconclusive()
 	}
-	samples, err := p.PromQuery(ctx, connSkewQuery)
-	if err != nil {
-		log.Info("WARN: connection-skew query failed — check inconclusive", "error", err)
+	if !sw.OK() {
+		log.Info("WARN: connection-skew query failed — check inconclusive", "error", sw.Err)
 		return doneInconclusive()
 	}
+	samples := sw.At(0).Samples
 	if len(samples) == 0 {
 		// Recording rule absent or cluster idle — gracefully pass and clear ledger.
 		return doneFresh()
@@ -154,9 +157,9 @@ func (p *workloadConnectionSkewGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 	groups := map[string]*depGroup{}
 	for _, s := range samples {
-		ns := s.Label("namespace")
+		ns := s.Namespace()
 		deploy := s.Label("deployment")
-		podName := s.Label("pod")
+		podName := s.Pod()
 		if ns == "" || deploy == "" || podName == "" ||
 			math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
 			continue

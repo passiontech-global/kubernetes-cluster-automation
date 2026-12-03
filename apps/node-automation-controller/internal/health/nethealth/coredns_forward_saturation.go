@@ -177,10 +177,9 @@ func (p *coreDNSForwardSaturationCheck) emitSaturationEvent(ctx context.Context,
 	log logr.Logger, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameCoreDNSForwardSaturation, "event")
-	if p.eventHealed.CooledDown(ck, coreDNSFwdSatEventCooldown, now) {
-		return
-	}
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, coreDNSFwdSatEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "coredns-forward-saturation-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -189,18 +188,9 @@ func (p *coreDNSForwardSaturationCheck) emitSaturationEvent(ctx context.Context,
 			Namespace:  "kube-system",
 			Name:       "coredns",
 		},
-		Reason:            "CoreDNSForwardSaturation",
-		Note:              "coredns forward max_concurrent rejects sustained — replica boost window stamped",
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: coredns saturation event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: CoreDNSForwardSaturation")
+		Reason: "CoreDNSForwardSaturation",
+		Note:   "coredns forward max_concurrent rejects sustained — replica boost window stamped",
+	})
 }
 
 // boostCoreDNS stamps AnnoCoreDNSBoostUntil (now+boost window) and

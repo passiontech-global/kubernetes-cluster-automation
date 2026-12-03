@@ -161,20 +161,22 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 		return
 	}
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "pvc_free", Query: dsWedgePVCFreeRatioQuery}},
+	})
+	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
 		return
 	}
-
-	pvcSamples, err := c.PromQuery(ctx, dsWedgePVCFreeRatioQuery)
-	if err != nil {
+	if !sw.OK() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus pvc query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
 		return
 	}
+	pvcSamples := sw.At(0).Samples
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -435,7 +437,20 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 		return
 	}
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
+	var queries []probefw.PromSweepQuery
+	if hasKafka {
+		queries = append(queries, probefw.PromSweepQuery{Name: "kafka_urp", Query: dsWedgeKafkaURPQuery, Optional: true})
+	} else {
+		c.kafkaFirstSeen.Prune(func(string) bool { return false })
+	}
+	if hasValkey {
+		queries = append(queries,
+			probefw.PromSweepQuery{Name: "slot_pfail_fail", Query: dsWedgeValkeyFailQuery, Optional: true},
+			probefw.PromSweepQuery{Name: "slot_migrating_importing", Query: dsWedgeValkeyMigrateQuery, Optional: true},
+		)
+	}
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 0 && ((hasKafka && lv[0] == "kafka") || (hasValkey && lv[0] == "valkey"))
 		})
@@ -444,12 +459,13 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 
 	if hasKafka {
 		// Kafka / Strimzi UnderReplicatedPartitions > 0 sustained >=15m with Ready brokers.
-		kafkaSamples, kErr := c.PromQuery(ctx, dsWedgeKafkaURPQuery)
-		if kErr != nil {
+		kRes, _ := sw.ByName("kafka_urp")
+		if kRes.Err != nil {
 			rep.CarryLedgerWhere(&c.emitted, "prometheus kafka query failed", func(_ string, lv []string) bool {
 				return len(lv) > 0 && lv[0] == "kafka"
 			})
 		} else {
+			kafkaSamples := kRes.Samples
 			liveKafka := map[string]bool{}
 			if len(kafkaSamples) > 0 {
 				pods, perr := c.AllPods(ctx)
@@ -467,10 +483,10 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 					if math.IsNaN(s.Value) || s.Value <= 0 {
 						continue
 					}
-					ns := s.Metric["namespace"]
-					target := s.Metric["cluster"]
+					ns := s.Namespace()
+					target := s.Label("cluster")
 					if target == "" {
-						target = s.Metric["pod"]
+						target = s.Pod()
 					}
 					if target == "" {
 						target = "kafka"
@@ -505,14 +521,14 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 			}
 			c.kafkaFirstSeen.Prune(func(k string) bool { return liveKafka[k] })
 		}
-	} else {
-		c.kafkaFirstSeen.Prune(func(string) bool { return false })
 	}
 
 	if hasValkey {
 		// Valkey / Redis Cluster PFAIL/FAIL or MIGRATING/IMPORTING slots.
-		c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyFailQuery, "slot_pfail_fail", rep)
-		c.checkValkeyQuery(ctx, log, now, dsWedgeValkeyMigrateQuery, "slot_migrating_importing", rep)
+		for _, reason := range []string{"slot_pfail_fail", "slot_migrating_importing"} {
+			vRes, _ := sw.ByName(reason)
+			c.recordValkeyResult(ctx, log, now, vRes, reason, rep)
+		}
 	}
 }
 

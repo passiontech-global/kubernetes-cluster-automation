@@ -148,7 +148,7 @@ func NewKubeProxySyncGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, kubeProxyEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, kubeProxyEventCooldown, kubeProxyMaxEvents, cmp.Or(c.Name, CheckNameKubeProxySyncGuard), now)
 
 	var syncRep, nftRep, summaryRep probefw.SweepReport
 
@@ -193,7 +193,6 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		return probefw.Result{Pass: true}
 	}
 
-	eventsEmitted := 0
 	bounceNodes := map[string]bool{}
 	anyBounceQueryFailed := false
 	emittedSyncTuples := map[string]bool{}
@@ -240,10 +239,8 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 					emittedSyncTuples[tupleKey] = true
 					syncRep.Flag(kubeProxySyncDegradedGauge, tupleKey, []string{nodeName, q.reason})
 					summaryRep.Find(fmt.Sprintf("node %s (%s)", nodeName, q.reason))
-					if eventsEmitted < kubeProxyMaxEvents {
-						if c.emitSyncWarningEvent(ctx, log, now, nodeName, q.reason, s.Value, podByNode[nodeName]) {
-							eventsEmitted++
-						}
+					if !em.Capped() {
+						c.emitSyncWarningEvent(ctx, em, nodeName, q.reason, s.Value, podByNode[nodeName])
 					}
 				}
 				if q.bounceable && nodeName != "unknown" {
@@ -276,7 +273,7 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	// Audit Services for >128-char nftables rule comments (kubernetes#139515).
-	c.auditNFTComments(ctx, log, now, &nftRep, &summaryRep, &eventsEmitted)
+	c.auditNFTComments(ctx, em, &nftRep, &summaryRep)
 
 	// Default-ON safe heal: bounce at most 1 wedged kube-proxy DaemonSet pod
 	// on a Ready node after >=2 consecutive sweeps of stale/failed sync.
@@ -402,11 +399,9 @@ func kubeProxyTargetKey(pod *corev1.Pod, nodeName string) string {
 
 func (c *kubeProxySyncGuardCheck) auditNFTComments(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	nftRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
 ) {
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
@@ -442,11 +437,11 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 		nftRep.Flag(kubeProxyNFTCommentRiskGauge, key, []string{svc.Namespace, svc.Name})
 		summaryRep.Find(fmt.Sprintf("%s (nft_comment_len=%d>%d)", key, len(r.comment), kubeProxyNFTCommentMaxLen))
 
-		if *eventsEmitted < kubeProxyMaxEvents {
+		if !em.Capped() {
 			cdKey := "kubeproxy.nftcomment." + svc.Namespace + "." + svc.Name
 			note := fmt.Sprintf("Service %s/%s generates nftables comment %q (%d chars > %d) risking kube-proxy truncation failure (kubernetes#139515)",
 				svc.Namespace, svc.Name, r.comment, len(r.comment), kubeProxyNFTCommentMaxLen)
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kubeProxyEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: svc.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -455,12 +450,9 @@ func (c *kubeProxySyncGuardCheck) auditNFTComments(
 					Name:       svc.Name,
 					UID:        svc.UID,
 				},
-				Reason:            kubeProxyEventNFTCommentRisk,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameKubeProxySyncGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: kubeProxyEventNFTCommentRisk,
+				Note:   note,
+			})
 		}
 	}
 }
@@ -485,8 +477,7 @@ func kubeProxyServiceExceedsNFTComment(svc *corev1.Service) (string, bool) {
 
 func (c *kubeProxySyncGuardCheck) emitSyncWarningEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	nodeName string,
 	reason string,
 	val float64,
@@ -510,12 +501,11 @@ func (c *kubeProxySyncGuardCheck) emitSyncWarningEvent(
 		}
 	}
 	note := fmt.Sprintf("kube-proxy sync degraded on node %s (%s, value=%.2f)", nodeName, reason, val)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, kubeProxyEventCooldown, now, kube.WarningEvent{
-		Namespace:         eventNS,
-		Regarding:         regarding,
-		Reason:            kubeProxyEventSyncDegraded,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameKubeProxySyncGuard),
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
+		Namespace: eventNS,
+		Regarding: regarding,
+		Reason:    kubeProxyEventSyncDegraded,
+		Note:      note,
 	})
 }
 

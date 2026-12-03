@@ -350,12 +350,9 @@ func (p *hpaScalingGuardCheck) emitHPAEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameHPAScalingGuard, "event")
-	if p.eventHealed.CooledDown(ck, hpaUnhealthyMinAge, now) {
-		return
-	}
-	msg := fmt.Sprintf("hpa scaling guard: %d hpa(s) stuck (%s)",
-		len(findings), findings[0])
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, hpaUnhealthyMinAge, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "hpa-scaling-guard-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -363,18 +360,10 @@ func (p *hpaScalingGuardCheck) emitHPAEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "HPAScalingStuck",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: hpa guard event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: HPAScalingStuck", "detail", msg)
+		Reason: "HPAScalingStuck",
+		Note: fmt.Sprintf("hpa scaling guard: %d hpa(s) stuck (%s)",
+			len(findings), findings[0]),
+	})
 }
 
 func (p *hpaScalingGuardCheck) checkHPAMaxSaturated(

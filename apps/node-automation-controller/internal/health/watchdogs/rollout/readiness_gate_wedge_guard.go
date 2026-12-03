@@ -78,7 +78,7 @@ type readinessGateFinding struct {
 func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, readinessGateEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, readinessGateEventCooldown, readinessGateMaxEventsSweep, cmp.Or(c.Name, CheckNameReadinessGateWedgeGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -121,7 +121,7 @@ func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.gate, b.gate)
 	})
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	if c.healEnabled && len(findings) > 0 {
 		c.healOptedInPods(ctx, log, now, findings)
@@ -131,18 +131,15 @@ func (c *readinessGateWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		"readiness gate wedged: ", ", ")
 }
 
-func (c *readinessGateWedgeGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []readinessGateFinding) {
-	emitted := 0
+func (c *readinessGateWedgeGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []readinessGateFinding) {
 	for _, f := range findings {
-		if emitted >= readinessGateMaxEventsSweep {
-			log.Info("SKIP rest: readiness-gate-wedge-guard event cap reached",
-				"cap", readinessGateMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "readinessgate." + f.pod.Namespace + "." + f.pod.Name + "." + f.gate
 		note := fmt.Sprintf("Pod %s/%s has ContainersReady=True but Ready=False due to unsatisfied readinessGate %q for >=%s",
 			f.pod.Namespace, f.pod.Name, f.gate, readinessGateMinAge)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, readinessGateEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -151,12 +148,9 @@ func (c *readinessGateWedgeGuardCheck) emitEvents(ctx context.Context, log logr.
 				Name:       f.pod.Name,
 				UID:        f.pod.UID,
 			},
-			Reason:            readinessGateEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameReadinessGateWedgeGuard),
-		}) {
-			emitted++
-		}
+			Reason: readinessGateEventReason,
+			Note:   note,
+		})
 	}
 }
 

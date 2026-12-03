@@ -392,15 +392,14 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameCriticalDSStarvation, "event")
-	if p.eventHealed.CooledDown(ck, criticalDSEventCooldown, now) {
-		return
-	}
 	msg := "critical daemonset starvation: " + findings[0]
 	if len(findings) > 1 {
 		msg = fmt.Sprintf("critical daemonset starvation: %d daemonsets (%s, +%d more)",
 			len(findings), findings[0], len(findings)-1)
 	}
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, criticalDSEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "critical-ds-starvation-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -408,16 +407,7 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            "CriticalDaemonSetStarvation",
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: critical DS starvation event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: CriticalDaemonSetStarvation", "detail", msg)
+		Reason: "CriticalDaemonSetStarvation",
+		Note:   msg,
+	})
 }

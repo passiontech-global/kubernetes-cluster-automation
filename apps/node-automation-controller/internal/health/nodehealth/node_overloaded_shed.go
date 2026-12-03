@@ -304,19 +304,22 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 func (p *nodeHangCheck) overloadPodCPUMilli(ctx context.Context, log logr.Logger) map[string]float64 {
 	qctx, cancel := context.WithTimeout(ctx, overloadPodCPUQueryTimeout)
 	defer cancel()
-	samples, err := p.PromQuery(qctx, overloadPodCPUQuery)
-	if err != nil {
+	sw := probefw.PromSweep(qctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "overload_pod_cpu", Query: overloadPodCPUQuery}},
+	})
+	if !sw.OK() {
 		log.V(1).Info("overload shed live CPU query unavailable — falling back to pod CPU requests",
-			"error", err)
+			"error", sw.Err)
 		return nil
 	}
+	samples := sw.At(0).Samples
 	if len(samples) == 0 {
 		return nil
 	}
 	out := make(map[string]float64, len(samples))
 	for _, s := range samples {
-		ns := s.Label("namespace")
-		podName := s.Label("pod")
+		ns := s.Namespace()
+		podName := s.Pod()
 		if ns == "" || podName == "" || s.Value <= 0 || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) {
 			continue
 		}

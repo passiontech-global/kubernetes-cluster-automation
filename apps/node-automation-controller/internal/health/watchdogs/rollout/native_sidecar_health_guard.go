@@ -114,7 +114,7 @@ func NewNativeSidecarHealthGuardCheck(d *probefw.Deps) probefw.Check {
 func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, nativeSidecarEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, nativeSidecarEventCooldown, nativeSidecarMaxEvents, cmp.Or(c.Name, CheckNameNativeSidecarHealthGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -174,16 +174,25 @@ func (c *nativeSidecarHealthGuardCheck) Run(ctx context.Context) probefw.Result 
 		return cmp.Compare(a.reason, b.reason)
 	})
 
-	eventsEmitted := 0
 	for _, f := range findings {
-		if eventsEmitted >= nativeSidecarMaxEvents {
-			log.Info("SKIP rest: native-sidecar-health-guard event cap reached",
-				"cap", nativeSidecarMaxEvents)
+		if em.Capped() {
 			break
 		}
-		if c.emitWarningEvent(ctx, log, now, f) {
-			eventsEmitted++
-		}
+		cdKey := "nativesidecar." + f.pod.Namespace + "." + f.pod.Name + "." + f.sidecar + "." + f.reason
+		note := fmt.Sprintf("Pod %s/%s (workload %s) native sidecar %q unhealthy (%s): %s",
+			f.pod.Namespace, f.pod.Name, f.workload, f.sidecar, f.reason, f.detail)
+		em.Emit(ctx, cdKey, kube.WarningEvent{
+			Namespace: f.pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  f.pod.Namespace,
+				Name:       f.pod.Name,
+				UID:        f.pod.UID,
+			},
+			Reason: nativeSidecarEventReason,
+			Note:   note,
+		})
 	}
 
 	if c.healEnabled && len(findings) > 0 {
@@ -423,28 +432,4 @@ func nativeSidecarTerminationSince(pod *corev1.Pod, allMainTerm bool, latestMain
 		}
 	}
 	return since
-}
-
-func (c *nativeSidecarHealthGuardCheck) emitWarningEvent(
-	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
-	f nativeSidecarFinding,
-) bool {
-	cdKey := "nativesidecar." + f.pod.Namespace + "." + f.pod.Name + "." + f.sidecar + "." + f.reason
-	note := fmt.Sprintf("Pod %s/%s (workload %s) native sidecar %q unhealthy (%s): %s",
-		f.pod.Namespace, f.pod.Name, f.workload, f.sidecar, f.reason, f.detail)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, nativeSidecarEventCooldown, now, kube.WarningEvent{
-		Namespace: f.pod.Namespace,
-		Regarding: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Pod",
-			Namespace:  f.pod.Namespace,
-			Name:       f.pod.Name,
-			UID:        f.pod.UID,
-		},
-		Reason:            nativeSidecarEventReason,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameNativeSidecarHealthGuard),
-	})
 }

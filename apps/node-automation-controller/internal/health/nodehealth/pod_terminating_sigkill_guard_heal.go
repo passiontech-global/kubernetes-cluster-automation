@@ -4,7 +4,6 @@
 package nodehealth
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -219,16 +218,12 @@ func isStatefulSetPod(pod *corev1.Pod) bool {
 
 func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	termFindings []podTerminatingFinding,
 	sigkillFindings []podSigkillFinding,
 ) {
-	emitted := 0
 	for _, f := range termFindings {
-		if emitted >= podTerminatingMaxEventsPerSweep {
-			log.Info("SKIP rest: pod-terminating-sigkill-guard event cap reached",
-				"cap", podTerminatingMaxEventsPerSweep)
+		if em.Capped() {
 			return
 		}
 		cooldownKey := "termstuck." + f.pod.Namespace + "." + f.pod.Name
@@ -236,7 +231,7 @@ func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 			"Pod %s/%s stuck Terminating %s past grace period on Ready node %s (PodTeardownWedged=%v, attachedVol=%v, storageFinalizer=%v, finalizers=%v)",
 			f.pod.Namespace, f.pod.Name, f.pastGrace.Truncate(time.Second), f.node.Name,
 			f.teardownWedged, f.attachedVol, f.storageFin, f.pod.Finalizers)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, podTerminatingEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -245,25 +240,20 @@ func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 				Name:       f.pod.Name,
 				UID:        f.pod.UID,
 			},
-			Reason:            podTerminatingEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNamePodTerminatingSigkillGuard),
-		}) {
-			emitted++
-		}
+			Reason: podTerminatingEventReason,
+			Note:   note,
+		})
 	}
 
 	for _, f := range sigkillFindings {
-		if emitted >= podTerminatingMaxEventsPerSweep {
-			log.Info("SKIP rest: pod-terminating-sigkill-guard event cap reached",
-				"cap", podTerminatingMaxEventsPerSweep)
+		if em.Capped() {
 			return
 		}
 		cooldownKey := "sigkill137." + f.pod.Namespace + "." + f.pod.Name + "." + f.container
 		note := fmt.Sprintf(
 			"Container %s in Pod %s/%s exited with non-OOM SIGKILL (exitCode=137, reason=%s, graceExhausted=%v, runDuration=%s)",
 			f.container, f.pod.Namespace, f.pod.Name, f.reason, f.graceExhausted, f.runDuration.Truncate(time.Second))
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, podTerminatingEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: f.pod.Namespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -272,12 +262,9 @@ func (c *podTerminatingSigkillGuardCheck) emitTerminatingAndSigkillEvents(
 				Name:       f.pod.Name,
 				UID:        f.pod.UID,
 			},
-			Reason:            podSigkillEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNamePodTerminatingSigkillGuard),
-		}) {
-			emitted++
-		}
+			Reason: podSigkillEventReason,
+			Note:   note,
+		})
 	}
 }
 

@@ -104,7 +104,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	liveTrustFS map[string]bool,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) bool {
 	if c.Dyn == nil {
 		return false
@@ -148,11 +148,11 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 		trustRep.Flag(mcTrustBundleUnhealthyGauge, tupleKey, []string{"Bundle", b.GetName(), mcTrustReasonBundleNotSynced})
 		summaryRep.Find(fmt.Sprintf("trust Bundle/%s Synced=False >=%s (%s)", b.GetName(), mcTrustSustainMinAge, cond.Reason))
 
-		if *eventsEmitted < mcTrustMaxEvents {
+		if !em.Capped() {
 			cdKey := "mctrust.bundle." + b.GetName()
 			note := fmt.Sprintf("trust-manager Bundle %s Synced=False for >=%s (reason=%s: %s)",
 				b.GetName(), mcTrustSustainMinAge, cond.Reason, cond.Message)
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mcTrustEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: "default",
 				Regarding: corev1.ObjectReference{
 					APIVersion: mcTrustGVRTrustBundle.GroupVersion().String(),
@@ -160,12 +160,9 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 					Name:       b.GetName(),
 					UID:        b.GetUID(),
 				},
-				Reason:            mcTrustEventBundle,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: mcTrustEventBundle,
+				Note:   note,
+			})
 		}
 	}
 	return false
@@ -178,7 +175,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 	liveTrustFS map[string]bool,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) (crdPresent, scanFailed bool) {
 	if c.Dyn == nil {
 		return false, false
@@ -222,10 +219,10 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 		trustRep.Flag(mcTrustBundleUnhealthyGauge, tupleKey, []string{"ClusterSPIFFEID", sp.GetName(), mcTrustReasonSPIFFEIDUnhealthy})
 		summaryRep.Find(fmt.Sprintf("ClusterSPIFFEID/%s unhealthy (%s)", sp.GetName(), detail))
 
-		if *eventsEmitted < mcTrustMaxEvents {
+		if !em.Capped() {
 			cdKey := "mctrust.spiffeid." + sp.GetName()
 			note := fmt.Sprintf("SPIRE ClusterSPIFFEID %s unhealthy for >=%s (%s)", sp.GetName(), mcTrustSustainMinAge, detail)
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mcTrustEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: "default",
 				Regarding: corev1.ObjectReference{
 					APIVersion: mcTrustGVRClusterSPIFFEID.GroupVersion().String(),
@@ -233,12 +230,9 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 					Name:       sp.GetName(),
 					UID:        sp.GetUID(),
 				},
-				Reason:            mcTrustEventBundle,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: mcTrustEventBundle,
+				Note:   note,
+			})
 		}
 	}
 	return true, false
@@ -269,7 +263,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateSPIREProm(
 	upErr error,
 	trustRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) {
 	type spireQuery struct {
 		samples []promq.Sample
@@ -339,21 +333,18 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateSPIREProm(
 			msg := q.detail(name, matched[name])
 			summaryRep.Find(msg)
 
-			if *eventsEmitted < mcTrustMaxEvents {
+			if !em.Capped() {
 				cdKey := "mctrust.spire." + name + "." + q.reason
-				if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mcTrustEventCooldown, now, kube.WarningEvent{
+				em.Emit(ctx, cdKey, kube.WarningEvent{
 					Namespace: "default",
 					Regarding: corev1.ObjectReference{
 						APIVersion: "v1",
 						Kind:       "Namespace",
 						Name:       "spire",
 					},
-					Reason:            mcTrustEventBundle,
-					Note:              msg,
-					ReportingInstance: cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard),
-				}) {
-					*eventsEmitted++
-				}
+					Reason: mcTrustEventBundle,
+					Note:   msg,
+				})
 			}
 		}
 	}

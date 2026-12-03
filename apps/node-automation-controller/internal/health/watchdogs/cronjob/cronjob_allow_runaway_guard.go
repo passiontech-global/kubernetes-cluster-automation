@@ -85,7 +85,8 @@ func NewCronJobAllowRunawayGuard(d *probefw.Deps) probefw.Check {
 func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
-	p.eventCooldown.PruneExpired(now, cjAllowEventCooldown)
+	em := kube.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
 	var rep probefw.SweepReport
 
 	cjList, err := p.AllCronJobs(ctx)
@@ -113,7 +114,7 @@ func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 
 		rep.Flag(cjAllowRunawayGauge, key, []string{cj.Namespace, cj.Name})
 		rep.Find(fmt.Sprintf("%s (active=%d)", key, len(cj.Status.Active)))
-		p.emitAllowRunawayEvent(ctx, log, cj, now)
+		p.emitAllowRunawayEvent(ctx, em, cj, now)
 
 		annos := kube.EffectiveAnnos(ctx, cj)
 		if p.killRunaway || strings.EqualFold(strings.TrimSpace(annos[annoCronJobAllowKillRunaway]), "true") {
@@ -287,16 +288,13 @@ func cjAllowJobStart(job *batchv1.Job) time.Time {
 }
 
 func (p *cjAllowRunawayGuardCheck) emitAllowRunawayEvent(ctx context.Context,
-	log logr.Logger, cj *batchv1.CronJob, now time.Time) {
+	em *kube.EventEmitter, cj *batchv1.CronJob, now time.Time) {
 
 	key := cj.Namespace + "/" + cj.Name
 	ck := probefw.SelfHealKey(CheckNameCronJobAllowRunawayGuard, "event/"+key)
-	if p.eventCooldown.CooledDown(ck, cjAllowEventCooldown, now) {
-		return
-	}
 	msg := fmt.Sprintf("AllowConcurrent CronJob %s has %d active Jobs without activeDeadlineSeconds",
 		key, len(cj.Status.Active))
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      kube.TruncatedEventName("cronjob-allow-runaway."+cj.Name, key, now),
 		Namespace: cj.Namespace,
 		Regarding: corev1.ObjectReference{
@@ -306,16 +304,7 @@ func (p *cjAllowRunawayGuardCheck) emitAllowRunawayEvent(ctx context.Context,
 			Name:       cj.Name,
 			UID:        cj.UID,
 		},
-		Reason:            cjAllowEventReason,
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: cronjob allow runaway event create failed (RBAC?)",
-			"cronjob", key, "error", err)
-		return
-	}
-	p.eventCooldown.Stamp(ck, now)
-	log.Info("EVENT: CronJobAllowRunaway", "cronjob", key, "active", len(cj.Status.Active))
+		Reason: cjAllowEventReason,
+		Note:   msg,
+	})
 }

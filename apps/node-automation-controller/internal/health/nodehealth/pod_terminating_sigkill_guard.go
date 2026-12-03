@@ -119,7 +119,7 @@ type podSigkillFinding struct {
 func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, podTerminatingEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, podTerminatingEventCooldown, podTerminatingMaxEventsPerSweep, cmp.Or(c.Name, CheckNamePodTerminatingSigkillGuard), now)
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -258,13 +258,13 @@ func (c *podTerminatingSigkillGuardCheck) Run(ctx context.Context) probefw.Resul
 		summaryRep.Find(detail)
 	}
 
-	c.emitTerminatingAndSigkillEvents(ctx, log, now, termFindings, sigkillFindings)
+	c.emitTerminatingAndSigkillEvents(ctx, em, termFindings, sigkillFindings)
 
 	if c.cleanupEnabled && len(termFindings) > 0 {
 		c.maybeForceDeleteStuckTerminatingPods(ctx, log, now, termFindings)
 	}
 
-	c.scanJobTrackingAndIndexedDeadlocks(ctx, log, now, pods, &jobTrackingRep, &summaryRep)
+	c.scanJobTrackingAndIndexedDeadlocks(ctx, log, now, em, pods, &jobTrackingRep, &summaryRep)
 
 	termRep.Close(&c.termEmitted, podTerminatingStuckGauge.DeleteLabelValues)
 	sigkillRep.Close(&c.sigkillEmitted, podNonOOMSigkillGauge.DeleteLabelValues)

@@ -113,35 +113,30 @@ func (c *cpuCFSGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.eventCooldown.PruneExpired(now, cpuCFSEventCooldown)
 
 	var rep probefw.SweepReport
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus endpoint unavailable", "error", err)
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "cfs_throttle", Query: cpuCFSThrottlePromQL}},
+	})
+	if sw.Skipped() {
+		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus endpoint unavailable", "error", sw.Err)
 		rep.CarryLedger(&c.emitted, "prometheus unavailable")
 		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
 			"cpu cfs throttling sustained: ", ", ")
 	}
-
-	samples, err := c.PromQuery(ctx, cpuCFSThrottlePromQL)
-	if err != nil {
-		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus query failed", "error", err)
+	if !sw.OK() {
+		log.V(1).Info("cpu-cfs-throttle-guard skipped: prometheus query failed", "error", sw.Err)
 		rep.CarryLedger(&c.emitted, "prometheus query failed")
 		return rep.Result(&c.emitted, cpuCFSThrottledGauge.DeleteLabelValues,
 			"cpu cfs throttling sustained: ", ", ")
 	}
 
 	var hits []cpuCFSSample
-	for _, s := range samples {
+	for _, s := range sw.At(0).Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= cpuCFSMinRatio {
 			continue
 		}
-		ns := s.Metric["namespace"]
-		podName := s.Metric["pod"]
-		if podName == "" {
-			podName = s.Metric["pod_name"]
-		}
-		container := s.Metric["container"]
-		if container == "" {
-			container = s.Metric["container_name"]
-		}
+		ns := s.Namespace()
+		podName := s.Pod()
+		container := s.Container()
 		if ns == "" || podName == "" || container == "" || container == "POD" {
 			continue
 		}

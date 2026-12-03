@@ -29,23 +29,11 @@ func EmitWarningDeduped(
 	now time.Time,
 	we kube.WarningEvent,
 ) bool {
-	if cd != nil && cd.CooledDown(cooldownKey, cooldown, now) {
-		return false
-	}
-	if we.Name == "" {
-		we.Name = kube.TruncatedEventName(cooldownKey, cooldownKey, now)
-	}
-	if we.Now.IsZero() {
-		we.Now = now
-	}
-	if err := kube.EmitWarningEvent(ctx, cs, we); err != nil {
-		log.Info("WARN: "+we.Reason+" event create failed (RBAC?)",
-			"key", cooldownKey, "error", err)
-		return false
-	}
-	if cd != nil {
-		cd.Stamp(cooldownKey, now)
-	}
-	log.Info("EVENT: "+we.Reason, "key", cooldownKey)
-	return true
+	return (&kube.EventEmitter{
+		CS:       cs,
+		Log:      log,
+		Cooldown: cd,
+		Window:   cooldown,
+		Now:      now,
+	}).Emit(ctx, cooldownKey, we)
 }

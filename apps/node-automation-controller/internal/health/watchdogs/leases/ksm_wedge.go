@@ -315,25 +315,25 @@ func ksmLogTailWedge(ctx context.Context, cs kubernetes.Interface,
 func (p *controllerLeaseGuardCheck) ksmReflectorErrorIncrease(
 	ctx context.Context, pod *corev1.Pod) (float64, error) {
 
-	if _, epErr := p.PromEndpointCtx(ctx); epErr != nil {
-		if strings.Contains(epErr.Error(), "prometheus circuit open") {
-			return 0, epErr
-		}
-		return 0, nil
-	}
 	// Each side defaults to vector(0): bare `sum + sum` yields an
 	// EMPTY vector when only one of the two error counters exists
 	// (PromQL arithmetic drops absent operands) — e.g. a wedge that
 	// only ever produced watch errors would sum to nothing and the
 	// signal would never fire.
-	samples, err := p.PromQuery(ctx, fmt.Sprintf(
+	q := fmt.Sprintf(
 		`(sum(increase(kube_state_metrics_list_total{result="error",pod=%s}[10m])) or vector(0)) + (sum(increase(kube_state_metrics_watch_total{result="error",pod=%s}[10m])) or vector(0))`,
-		strconv.Quote(pod.Name), strconv.Quote(pod.Name)))
-	if err != nil {
-		return 0, err
+		strconv.Quote(pod.Name), strconv.Quote(pod.Name))
+	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{{Name: "ksm_reflector_err", Query: q}},
+	})
+	if sw.Unconfigured {
+		return 0, nil
+	}
+	if !sw.OK() {
+		return 0, sw.Err
 	}
 	total := 0.0
-	for _, s := range samples {
+	for _, s := range sw.At(0).Samples {
 		total += s.Value
 	}
 	return total, nil

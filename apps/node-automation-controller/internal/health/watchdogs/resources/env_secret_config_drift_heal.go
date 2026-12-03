@@ -314,12 +314,9 @@ func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameEnvSecretConfigDrift, "event")
-	if p.eventHealed.CooledDown(ck, envDriftEventCooldown, now) {
-		return
-	}
-	msg := fmt.Sprintf("env/secret config drift: %d workload(s) (%s)",
-		len(findings), findings[0])
-	if err := kube.EmitWarningEvent(ctx, p.CS, kube.WarningEvent{
+	em := kube.NewEventEmitter(p.CS, log, &p.eventHealed, envDriftEventCooldown, 0, p.Name, now)
+	em.OnError = func() { p.IncError(ctx) }
+	em.Emit(ctx, ck, kube.WarningEvent{
 		Name:      "env-secret-config-drift-" + now.Format("20060102-150405"),
 		Namespace: "kube-system",
 		Regarding: corev1.ObjectReference{
@@ -327,16 +324,8 @@ func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,
 			Kind:       "Namespace",
 			Name:       "kube-system",
 		},
-		Reason:            envDriftEventReason,
-		Note:              msg,
-		ReportingInstance: p.Name,
-		Now:               now,
-	}); err != nil {
-		p.IncError(ctx)
-		log.Info("WARN: env/secret config drift event create failed (RBAC?)",
-			"error", err)
-		return
-	}
-	p.eventHealed.Stamp(ck, now)
-	log.Info("EVENT: EnvSecretConfigDrift", "detail", msg)
+		Reason: envDriftEventReason,
+		Note: fmt.Sprintf("env/secret config drift: %d workload(s) (%s)",
+			len(findings), findings[0]),
+	})
 }

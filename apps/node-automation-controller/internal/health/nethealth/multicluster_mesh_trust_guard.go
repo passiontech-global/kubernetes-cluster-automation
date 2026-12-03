@@ -135,10 +135,9 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameMultiClusterMeshTrustGuard)
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, mcTrustEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, mcTrustEventCooldown, mcTrustMaxEvents, cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard), now)
 
 	var meshRep, trustRep, summaryRep probefw.SweepReport
-	eventsEmitted := 0
 	liveRemoteFS := map[string]bool{}
 	liveTrustFS := map[string]bool{}
 
@@ -167,9 +166,9 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	// Scan kube-system clustermesh-apiserver-* TLS secrets (<14d expiry) and
 	// trust-manager/SPIRE CRDs BEFORE firing any PromQL queries so clusters
 	// without ClusterMesh or SPIRE pay zero PromQL calls.
-	meshSecretsPresent := c.scanClusterMeshSecrets(ctx, log, now, &meshRep, &summaryRep, &eventsEmitted)
-	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
-	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, &eventsEmitted)
+	meshSecretsPresent := c.scanClusterMeshSecrets(ctx, log, now, &meshRep, &summaryRep, em)
+	bundleScanFailed := c.scanTrustBundles(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, em)
+	spireCRDPresent, spiffeScanFailed := c.scanClusterSPIFFEIDs(ctx, log, now, liveTrustFS, &trustRep, &summaryRep, em)
 
 	hasClusterMesh := len(meshPods) > 0 || meshSecretsPresent
 	hasSPIRE := spirePodsExist || spireCRDPresent
@@ -217,7 +216,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 
 	remoteSyncDegraded := c.evaluateClusterMeshRemote(
 		ctx, log, now, hasClusterMesh, promConfigured,
-		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, &eventsEmitted,
+		remoteSamples, remoteErr, liveRemoteFS, &meshRep, &summaryRep, em,
 	)
 	if promConfigured && remoteErr == nil {
 		c.remoteFirstSeen.Prune(func(k string) bool { return liveRemoteFS[k] })
@@ -234,7 +233,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 	c.evaluateSPIREProm(
 		ctx, log, now, hasSPIRE, promConfigured,
 		spireAttestSample, spireAttestErr, spireUpSample, spireUpErr,
-		&trustRep, &summaryRep, &eventsEmitted,
+		&trustRep, &summaryRep, em,
 	)
 	c.trustFirstSeen.Prune(func(k string) bool {
 		if bundleScanFailed && strings.HasPrefix(k, "Bundle/") {
@@ -280,7 +279,7 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 	now time.Time,
 	meshRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) bool {
 	secrets, err := kube.ListAll(ctx, metav1.ListOptions{
 		Limit:           probefw.HealthListPageSize,
@@ -333,11 +332,11 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 		summaryRep.Find(fmt.Sprintf("clustermesh secret %s/%s cert expiring (%s)",
 			s.Namespace, s.Name, soonest.UTC().Format(time.RFC3339)))
 
-		if *eventsEmitted < mcTrustMaxEvents {
+		if !em.Capped() {
 			cdKey := "mctrust.secret." + s.Namespace + "." + s.Name
 			note := fmt.Sprintf("Cilium ClusterMesh TLS Secret %s/%s expires at %s (<%dd)",
 				s.Namespace, s.Name, soonest.UTC().Format(time.RFC3339), int(mcTrustCertExpiryWindow/(24*time.Hour)))
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mcTrustEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: s.Namespace,
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
@@ -346,12 +345,9 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterMeshSecrets(
 					Name:       s.Name,
 					UID:        s.UID,
 				},
-				Reason:            mcTrustEventClusterMesh,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: mcTrustEventClusterMesh,
+				Note:   note,
+			})
 		}
 	}
 	return true
@@ -430,7 +426,7 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 	liveRemoteFS map[string]bool,
 	meshRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
-	eventsEmitted *int,
+	em *kube.EventEmitter,
 ) bool {
 	if !promConfigured || promErr != nil {
 		if !hasClusterMesh || !promConfigured {
@@ -495,22 +491,19 @@ func (c *multiClusterMeshTrustGuardCheck) evaluateClusterMeshRemote(
 		meshRep.Flag(mcTrustClusterMeshDegradedGauge, tupleKey, []string{clusterName, mcTrustReasonRemoteDisconnected})
 		summaryRep.Find(fmt.Sprintf("clustermesh remote cluster %s disconnected >=%s", clusterName, mcTrustSustainMinAge))
 
-		if *eventsEmitted < mcTrustMaxEvents {
+		if !em.Capped() {
 			cdKey := "mctrust.remote." + clusterName
 			note := fmt.Sprintf("Cilium ClusterMesh remote cluster %s disconnected for >=%s", clusterName, mcTrustSustainMinAge)
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, mcTrustEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Namespace: "kube-system",
 				Regarding: corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Namespace",
 					Name:       "kube-system",
 				},
-				Reason:            mcTrustEventClusterMesh,
-				Note:              note,
-				ReportingInstance: cmp.Or(c.Name, CheckNameMultiClusterMeshTrustGuard),
-			}) {
-				*eventsEmitted++
-			}
+				Reason: mcTrustEventClusterMesh,
+				Note:   note,
+			})
 		}
 	}
 	return anySustained

@@ -97,7 +97,15 @@ func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
 		return
 	}
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
+	var queries []probefw.PromSweepQuery
+	if hasRedis {
+		queries = append(queries, probefw.PromSweepQuery{Name: "redis", Query: dsWedgeRedisMisconfQuery, Optional: true})
+	}
+	if hasClickHouse {
+		queries = append(queries, probefw.PromSweepQuery{Name: "clickhouse", Query: dsWedgeClickHouseQuery, Optional: true})
+	}
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: queries})
+	if sw.Skipped() {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus unavailable", func(_ string, lv []string) bool {
 			return len(lv) > 3 && ((hasRedis && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf) ||
 				(hasClickHouse && lv[0] == "clickhouse"))
@@ -106,32 +114,34 @@ func (c *dsWedgeGuardCheck) checkRedisPersistenceAndClickHouse(
 	}
 
 	if hasRedis {
-		c.checkRedisBgsaveMisconf(ctx, log, now, rep)
+		res, _ := sw.ByName("redis")
+		c.recordRedisBgsaveMisconf(ctx, log, now, res, rep)
 	}
 	if hasClickHouse {
-		c.checkClickHouseReadonly(ctx, log, now, rep)
+		res, _ := sw.ByName("clickhouse")
+		c.recordClickHouseReadonly(ctx, log, now, res, rep)
 	}
 }
 
-func (c *dsWedgeGuardCheck) checkRedisBgsaveMisconf(
+func (c *dsWedgeGuardCheck) recordRedisBgsaveMisconf(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	res probefw.PromQueryResult,
 	rep *probefw.SweepReport,
 ) {
-	samples, err := c.PromQuery(ctx, dsWedgeRedisMisconfQuery)
-	if err != nil {
+	if res.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus redis/valkey misconf query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == dsWedgeReasonBgsaveMisconf
 		})
 		return
 	}
-	for _, s := range samples {
+	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value != 0 {
 			continue
 		}
-		ns := cmp.Or(s.Metric["namespace"], "default")
-		target := cmp.Or(s.Metric["cluster"], s.Metric["service"], s.Metric["pod"], s.Metric["instance"], "valkey")
+		ns := cmp.Or(s.Namespace(), "default")
+		target := cmp.Or(s.Label("cluster", "service"), s.Pod(), s.Label("instance"), "valkey")
 		metricName := s.Metric["__name__"]
 
 		key := "valkey/" + ns + "/" + target + "/" + dsWedgeReasonBgsaveMisconf
@@ -154,20 +164,20 @@ func (c *dsWedgeGuardCheck) checkRedisBgsaveMisconf(
 	}
 }
 
-func (c *dsWedgeGuardCheck) checkClickHouseReadonly(
+func (c *dsWedgeGuardCheck) recordClickHouseReadonly(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	res probefw.PromQueryResult,
 	rep *probefw.SweepReport,
 ) {
-	samples, err := c.PromQuery(ctx, dsWedgeClickHouseQuery)
-	if err != nil {
+	if res.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus clickhouse query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "clickhouse"
 		})
 		return
 	}
-	for _, s := range samples {
+	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 			continue
 		}
@@ -175,8 +185,8 @@ func (c *dsWedgeGuardCheck) checkClickHouseReadonly(
 		if strings.Contains(s.Metric["__name__"], "ReadonlyReplica") {
 			reason = dsWedgeReasonReadonlyReplica
 		}
-		ns := cmp.Or(s.Metric["namespace"], "default")
-		target := cmp.Or(s.Metric["cluster"], s.Metric["chi"], s.Metric["service"], s.Metric["pod"], s.Metric["instance"], "clickhouse")
+		ns := cmp.Or(s.Namespace(), "default")
+		target := cmp.Or(s.Label("cluster", "chi", "service"), s.Pod(), s.Label("instance"), "clickhouse")
 
 		key := "clickhouse/" + ns + "/" + target + "/" + reason
 		rep.Emit(dsWedgeGauge, key,
@@ -268,26 +278,26 @@ func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (h
 	return hasKafka, hasValkey
 }
 
-func (c *dsWedgeGuardCheck) checkValkeyQuery(
+func (c *dsWedgeGuardCheck) recordValkeyResult(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
-	query, reason string,
+	res probefw.PromQueryResult,
+	reason string,
 	rep *probefw.SweepReport,
 ) {
-	samples, err := c.PromQuery(ctx, query)
-	if err != nil {
+	if res.Err != nil {
 		rep.CarryLedgerWhere(&c.emitted, "prometheus valkey query failed", func(_ string, lv []string) bool {
 			return len(lv) > 3 && lv[0] == "valkey" && lv[3] == reason
 		})
 		return
 	}
-	for _, s := range samples {
+	for _, s := range res.Samples {
 		if math.IsNaN(s.Value) || s.Value <= 0 {
 			continue
 		}
-		ns := cmp.Or(s.Metric["namespace"], "default")
-		target := cmp.Or(s.Metric["cluster"], s.Metric["service"], s.Metric["pod"], "valkey")
+		ns := cmp.Or(s.Namespace(), "default")
+		target := cmp.Or(s.Label("cluster", "service"), s.Pod(), "valkey")
 		key := "valkey/" + ns + "/" + target + "/" + reason
 		rep.Emit(dsWedgeGauge, key,
 			[]string{"valkey", ns, target, reason},

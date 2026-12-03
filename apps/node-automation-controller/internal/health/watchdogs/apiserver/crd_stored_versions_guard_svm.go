@@ -165,26 +165,23 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 		return cmp.Compare(a.obj.GetName(), b.obj.GetName())
 	})
 
-	events := 0
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, svmMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCRDStoredVersionsGuard), now)
 	for _, f := range findings {
 		tupleKey := f.obj.GetName() + "/" + f.resource + "/" + f.reason
 		svmRep.Flag(svmStalledGauge, tupleKey, []string{f.obj.GetName(), f.resource, f.reason})
 		summaryRep.Find(fmt.Sprintf("svm:%s(resource=%s,reason=%s)", f.obj.GetName(), f.resource, f.reason))
-		if events < svmMaxEventsPerSweep {
+		if !em.Capped() {
 			cdKey := "svm." + f.obj.GetName() + "." + f.reason
-			if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, crdStoredVerEventCooldown, now, kube.WarningEvent{
+			em.Emit(ctx, cdKey, kube.WarningEvent{
 				Regarding: corev1.ObjectReference{
 					APIVersion: activeGVR.GroupVersion().String(),
 					Kind:       "StorageVersionMigration",
 					Name:       f.obj.GetName(),
 					UID:        f.obj.GetUID(),
 				},
-				Reason:            svmEventReason,
-				Note:              fmt.Sprintf("StorageVersionMigration %s (resource=%s) stalled (%s): %s", f.obj.GetName(), f.resource, f.reason, f.detail),
-				ReportingInstance: cmp.Or(c.Name, CheckNameCRDStoredVersionsGuard),
-			}) {
-				events++
-			}
+				Reason: svmEventReason,
+				Note:   fmt.Sprintf("StorageVersionMigration %s (resource=%s) stalled (%s): %s", f.obj.GetName(), f.resource, f.reason, f.detail),
+			})
 		}
 	}
 

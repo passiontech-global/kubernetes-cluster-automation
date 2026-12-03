@@ -19,9 +19,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -29,7 +27,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 )
 
 const (
@@ -85,44 +82,22 @@ type admissionTokenFinding struct {
 func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, admissionTokenEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionTokenEventCooldown, admissionTokenMaxEventsSweep, cmp.Or(c.Name, CheckNameAPIServerAdmissionTokenGuard), now)
 
-	if _, err := c.PromEndpointCtx(ctx); err != nil {
-		log.V(1).Info("apiserver-admission-token-guard skipped: prometheus endpoint unavailable", "error", err)
-		return c.carryForwardResult()
-	}
-
-	var (
-		webhookSamples, tokenSamples, apfSamples []promq.Sample
-		werr, terr, aerr                         error
-	)
-	eg, qctx := errgroup.WithContext(ctx)
-	eg.SetLimit(3)
-	eg.Go(func() error {
-		webhookSamples, werr = c.PromQuery(qctx, admissionWebhookP99Query)
-		return werr
+	sw := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "webhook_p99", Query: admissionWebhookP99Query},
+			{Name: "token_burst", Query: tokenRequestBurstQuery},
+			{Name: "apf_rejected", Query: apfRejectedQuery},
+		},
 	})
-	eg.Go(func() error {
-		tokenSamples, terr = c.PromQuery(qctx, tokenRequestBurstQuery)
-		return terr
-	})
-	eg.Go(func() error {
-		apfSamples, aerr = c.PromQuery(qctx, apfRejectedQuery)
-		return aerr
-	})
-	_ = eg.Wait()
-	if werr != nil {
-		log.V(1).Info("apiserver-admission-token-guard skipped: webhook latency query unavailable", "error", werr)
+	if !sw.OK() {
+		log.V(1).Info("apiserver-admission-token-guard skipped: prometheus unavailable", "error", sw.Err)
 		return c.carryForwardResult()
 	}
-	if terr != nil {
-		log.V(1).Info("apiserver-admission-token-guard skipped: token request query unavailable", "error", terr)
-		return c.carryForwardResult()
-	}
-	if aerr != nil {
-		log.V(1).Info("apiserver-admission-token-guard skipped: apf rejected query unavailable", "error", aerr)
-		return c.carryForwardResult()
-	}
+	webhookSamples := sw.At(0).Samples
+	tokenSamples := sw.At(1).Samples
+	apfSamples := sw.At(2).Samples
 
 	var raw []admissionTokenFinding
 	seenRaw := map[string]bool{}
@@ -185,7 +160,7 @@ func (c *apiserverAdmissionTokenGuardCheck) Run(ctx context.Context) probefw.Res
 		return cmp.Compare(a.target, b.target)
 	})
 
-	c.emitEvents(ctx, log, now, findings)
+	c.emitEvents(ctx, em, findings)
 
 	return rep.Result(&c.emitted, apiserverAdmissionTokenAnomalyGauge.DeleteLabelValues,
 		"apiserver admission/token anomaly: ", ", ")
@@ -198,29 +173,23 @@ func (c *apiserverAdmissionTokenGuardCheck) carryForwardResult() probefw.Result 
 		"apiserver admission/token anomaly: ", ", ")
 }
 
-func (c *apiserverAdmissionTokenGuardCheck) emitEvents(ctx context.Context, log logr.Logger, now time.Time, findings []admissionTokenFinding) {
-	emitted := 0
+func (c *apiserverAdmissionTokenGuardCheck) emitEvents(ctx context.Context, em *kube.EventEmitter, findings []admissionTokenFinding) {
 	for _, f := range findings {
-		if emitted >= admissionTokenMaxEventsSweep {
-			log.Info("SKIP rest: apiserver-admission-token-guard event cap reached",
-				"cap", admissionTokenMaxEventsSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "apitoken." + f.kind + "." + f.target
 		note := fmt.Sprintf("API server %s anomaly on %q sustained >=%s (value=%.2f)",
 			f.kind, f.target, admissionTokenMinAge, f.value)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, admissionTokenEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: admissionTokenEventNamespace,
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Namespace",
 				Name:       admissionTokenEventNamespace,
 			},
-			Reason:            admissionTokenEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameAPIServerAdmissionTokenGuard),
-		}) {
-			emitted++
-		}
+			Reason: admissionTokenEventReason,
+			Note:   note,
+		})
 	}
 }

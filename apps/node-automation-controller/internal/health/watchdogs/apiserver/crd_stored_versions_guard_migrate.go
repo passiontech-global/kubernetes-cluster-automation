@@ -21,7 +21,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func (c *crdStoredVerCheck) crdStoredVerRunMigration(
@@ -250,15 +249,14 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 
 func (c *crdStoredVerCheck) crdStoredVerEmitEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	crd metav1.Object,
 	finding crdStoredVerFinding,
 ) {
 	cooldownKey := "crd.storedversions." + finding.name
 	note := fmt.Sprintf("CRD %s has status.storedVersions=%v (%s); migrate CRs and prune unserved/stale storedVersions before Kubernetes upgrade",
 		finding.name, finding.stored, strings.Join(finding.reasons, ", "))
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, crdStoredVerEventCooldown, now, kube.WarningEvent{
+	em.Emit(ctx, cooldownKey, kube.WarningEvent{
 		Namespace: "default",
 		Regarding: corev1.ObjectReference{
 			APIVersion: "apiextensions.k8s.io/v1",
@@ -266,8 +264,7 @@ func (c *crdStoredVerCheck) crdStoredVerEmitEvent(
 			Name:       crd.GetName(),
 			UID:        crd.GetUID(),
 		},
-		Reason:            crdStoredVerEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+		Reason: crdStoredVerEventReason,
+		Note:   note,
 	})
 }

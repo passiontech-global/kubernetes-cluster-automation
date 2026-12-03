@@ -20,13 +20,12 @@ import (
 
 func (c *aiGangGuardCheck) emitWarning(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	f aiGangFinding,
 ) bool {
 	cr := f.cr
 	cdKey := "aigang." + cr.ns + "." + cr.kind + "." + cr.name + "." + f.reason
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, aiGangEventCooldown, now, kube.WarningEvent{
+	return em.Emit(ctx, cdKey, kube.WarningEvent{
 		Namespace: cr.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: cr.gvr.GroupVersion().String(),
@@ -35,9 +34,8 @@ func (c *aiGangGuardCheck) emitWarning(
 			Name:       cr.name,
 			UID:        cr.uid,
 		},
-		Reason:            aiGangEventReason,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameAITrainingGangGuard),
+		Reason: aiGangEventReason,
+		Note:   f.detail,
 	})
 }
 

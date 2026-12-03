@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -97,7 +96,7 @@ type csiStaleVolumeFinding struct {
 func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, csiStaleVolumeEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, csiStaleVolumeEventCooldown, csiStaleVolumeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameCSIStaleVolumeInUseGuard), now)
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -265,7 +264,7 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 		}
 	}
 
-	c.emitCSIStaleEvents(ctx, log, now, findings)
+	c.emitCSIStaleEvents(ctx, em, findings)
 
 	if c.bounceEnabled && len(findings) > 0 {
 		c.maybeBounceCSINodePlugins(ctx, log, now, pods, findings)
@@ -417,22 +416,18 @@ func formatCSIStaleFinding(f csiStaleVolumeFinding) string {
 
 func (c *csiStaleVolumeInUseGuardCheck) emitCSIStaleEvents(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *kube.EventEmitter,
 	findings []csiStaleVolumeFinding,
 ) {
-	emitted := 0
 	for _, f := range findings {
-		if emitted >= csiStaleVolumeMaxEventsPerSweep {
-			log.Info("SKIP rest: csi-stale-volume-inuse-guard event cap reached",
-				"cap", csiStaleVolumeMaxEventsPerSweep)
+		if em.Capped() {
 			break
 		}
 		cooldownKey := "csistale." + f.node.Name + "." + f.driver + "." + f.volume
 		note := fmt.Sprintf(
 			"Ready node %s still lists volume %s (driver=%s) with zero live Pods mounting it >=%s (va=%s, l1_stale_mount=%v, l1_teardown_wedged=%v)",
 			f.node.Name, f.volume, f.driver, csiStaleVolumeMinAge, f.vaState, f.l1CSIStaleMount, f.l1TeardownWedge)
-		if probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, csiStaleVolumeEventCooldown, now, kube.WarningEvent{
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
 			Namespace: "default",
 			Regarding: corev1.ObjectReference{
 				APIVersion: "v1",
@@ -440,11 +435,8 @@ func (c *csiStaleVolumeInUseGuardCheck) emitCSIStaleEvents(
 				Name:       f.node.Name,
 				UID:        f.node.UID,
 			},
-			Reason:            csiStaleVolumeEventReason,
-			Note:              note,
-			ReportingInstance: cmp.Or(c.Name, CheckNameCSIStaleVolumeInUseGuard),
-		}) {
-			emitted++
-		}
+			Reason: csiStaleVolumeEventReason,
+			Note:   note,
+		})
 	}
 }

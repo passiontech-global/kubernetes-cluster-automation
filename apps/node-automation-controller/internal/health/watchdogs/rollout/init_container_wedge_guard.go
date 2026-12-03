@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -100,7 +99,7 @@ type initWedgeFinding struct {
 func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, initWedgeEventCooldown)
+	em := kube.NewEventEmitter(c.CS, log, &c.eventCooldown, initWedgeEventCooldown, initWedgeMaxEventsPerSweep, cmp.Or(c.Name, CheckNameInitContainerWedgeGuard), now)
 
 	pods, err := c.AllPods(ctx)
 	if err != nil {
@@ -132,40 +131,30 @@ func (c *initWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.initContainer, b.initContainer)
 	})
 
-	eventsEmitted := 0
 	for _, f := range findings {
-		if eventsEmitted >= initWedgeMaxEventsPerSweep {
-			log.Info("SKIP rest: init-container-wedge-guard event cap reached",
-				"cap", initWedgeMaxEventsPerSweep)
+		if em.Capped() {
 			break
 		}
-		if c.initWedgeEmitEvent(ctx, log, now, f) {
-			eventsEmitted++
-		}
+		podKey := f.pod.Namespace + "/" + f.pod.Name
+		cooldownKey := "initwedge." + f.pod.Namespace + "." + f.pod.Name + "." + f.initContainer + "." + f.reason
+		note := fmt.Sprintf("Pod %s initContainer %q wedged (%s): %s",
+			podKey, f.initContainer, f.reason, f.detail)
+		em.Emit(ctx, cooldownKey, kube.WarningEvent{
+			Namespace: f.pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  f.pod.Namespace,
+				Name:       f.pod.Name,
+				UID:        f.pod.UID,
+			},
+			Reason: initWedgeEventReason,
+			Note:   note,
+		})
 	}
 
 	return rep.Result(&c.emitted, initWedgeWedgedGauge.DeleteLabelValues,
 		"init container wedged: ", ", ")
-}
-
-func (c *initWedgeGuardCheck) initWedgeEmitEvent(ctx context.Context, log logr.Logger, now time.Time, f initWedgeFinding) bool {
-	podKey := f.pod.Namespace + "/" + f.pod.Name
-	cooldownKey := "initwedge." + f.pod.Namespace + "." + f.pod.Name + "." + f.initContainer + "." + f.reason
-	note := fmt.Sprintf("Pod %s initContainer %q wedged (%s): %s",
-		podKey, f.initContainer, f.reason, f.detail)
-	return probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, initWedgeEventCooldown, now, kube.WarningEvent{
-		Namespace: f.pod.Namespace,
-		Regarding: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Pod",
-			Namespace:  f.pod.Namespace,
-			Name:       f.pod.Name,
-			UID:        f.pod.UID,
-		},
-		Reason:            initWedgeEventReason,
-		Note:              note,
-		ReportingInstance: cmp.Or(c.Name, CheckNameInitContainerWedgeGuard),
-	})
 }
 
 func initWedgeClassifyPod(pod *corev1.Pod, now time.Time, minAge time.Duration) []initWedgeFinding {
