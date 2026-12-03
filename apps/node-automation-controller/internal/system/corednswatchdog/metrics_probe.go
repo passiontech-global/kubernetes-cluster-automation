@@ -1,6 +1,9 @@
 // metrics_probe.go — layer 3 of coredns-stale-watchdog: scrape each
-// coredns pod's :9153/metrics and sum coredns_panics_total — a plugin
-// panic count > 0 marks the replica stale.
+// coredns pod's :9153/metrics in a single streaming pass to collect:
+//   - coredns_panics_total (> 0 marks the replica stale), and
+//   - coredns_reload_failed_total (> 0 inhibits restart/eviction so pods
+//     serving last-known-good Corefile config are not killed into a
+//     broken ConfigMap CrashLoop).
 package corednswatchdog
 
 import (
@@ -26,17 +29,29 @@ var metricsScanBufPool = sync.Pool{
 // pathological body cannot pin the sweep either.
 const metricsScanCap = 4 * 1024 * 1024
 
+type podMetrics struct {
+	panics       float64
+	reloadFailed float64
+}
+
 // panics sums coredns_panics_total across label variants on the pod's
 // :9153/metrics. ok=false = curl -sf equivalent (UNKNOWN).
 func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bool) {
+	m, ok := w.scrapeMetrics(ctx, podIP)
+	return m.panics, ok
+}
+
+// scrapeMetrics parses coredns_panics_total and coredns_reload_failed_total
+// in a single streaming pass over the pod's :9153/metrics (zero extra RTT).
+func (w *coreDNSWatchdog) scrapeMetrics(ctx context.Context, podIP string) (podMetrics, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		"http://"+net.JoinHostPort(podIP, "9153")+"/metrics", nil)
 	if err != nil {
-		return 0, false
+		return podMetrics{}, false
 	}
 	resp, err := w.http.Do(req)
 	if err != nil {
-		return 0, false
+		return podMetrics{}, false
 	}
 	defer func() {
 		// Drain before Close — an unread body makes the connection
@@ -48,10 +63,10 @@ func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bo
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return 0, false
+		return podMetrics{}, false
 	}
 	// Stream line-by-line instead of ReadAll+Split: the body can be
-	// megabytes and only the panic counter matters, so materializing
+	// megabytes and only the panic/reload counters matter, so materializing
 	// it (4MiB []byte -> string -> thousands of substrings) every
 	// minute per pod was pure heap churn. The 4MiB cap stays via
 	// LimitReader.
@@ -66,48 +81,51 @@ func (w *coreDNSWatchdog) panics(ctx context.Context, podIP string) (float64, bo
 			metricsScanBufPool.Put(buf[:0]) //nolint:staticcheck // SA6002: []byte slice header alloc is negligible vs 64KiB buffer reuse
 		}
 	}()
-	var sum float64
+	var out podMetrics
 	for sc.Scan() {
 		line := sc.Text()
-		if !strings.HasPrefix(line, "coredns_panics_total") {
-			continue
+		if v, ok := matchPromCounterLine(line, "coredns_panics_total"); ok {
+			out.panics += v
+		} else if v, ok := matchPromCounterLine(line, "coredns_reload_failed_total"); ok {
+			out.reloadFailed += v
 		}
-		// Metric-name boundary: the match must end at a space or an
-		// opening label block — a naive HasPrefix also let
-		// coredns_panics_total_something_else contribute to the sum.
-		rest := line[len("coredns_panics_total"):]
-		if rest != "" && rest[0] != ' ' && rest[0] != '{' {
-			continue
-		}
-		// Exposition format is name[{labels}] value [timestamp] —
-		// strip the optional {...} label block (respecting quoted
-		// spaces/braces) before splitting fields so whitespace inside
-		// a label value never breaks value parsing.
-		valStr, ok := parsePromCounterValue(rest)
-		if !ok {
-			continue
-		}
-		v, err := strconv.ParseFloat(valStr, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue // NaN/Inf are not counts — never sum them
-		}
-		sum += v
 	}
 	if err := sc.Err(); err != nil {
-		return 0, false // same UNKNOWN verdict as a failed ReadAll
+		return podMetrics{}, false // same UNKNOWN verdict as a failed ReadAll
 	}
 	// The scan rode a 4MiB LimitReader: a body AT the cap ends the
 	// scan cleanly at the cut (Scanner hits EOF, not an error), so a
 	// truncated document would report a partial sum as known —
-	// understating coredns_panics_total is the silent-stale
-	// direction. Probe one byte past the cap: any remainder proves
-	// the document was cut → invalid, same ok=false verdict as a
-	// failed read, never a trusted partial sum.
+	// understating counters is the silent-stale/false-clear direction.
+	// Probe one byte past the cap: any remainder proves the document
+	// was cut -> invalid, same ok=false verdict as a failed read.
 	var past [1]byte
 	if n, _ := resp.Body.Read(past[:]); n > 0 {
+		return podMetrics{}, false
+	}
+	return out, true
+}
+
+func matchPromCounterLine(line, metricName string) (float64, bool) {
+	if !strings.HasPrefix(line, metricName) {
 		return 0, false
 	}
-	return sum, true
+	// Metric-name boundary: the match must end at a space or an
+	// opening label block — a naive HasPrefix also let
+	// <metric>_something_else contribute to the sum.
+	rest := line[len(metricName):]
+	if rest != "" && rest[0] != ' ' && rest[0] != '{' {
+		return 0, false
+	}
+	valStr, ok := parsePromCounterValue(rest)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(valStr, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false // NaN/Inf are not counts — never sum them
+	}
+	return v, true
 }
 
 func parsePromCounterValue(afterName string) (string, bool) {

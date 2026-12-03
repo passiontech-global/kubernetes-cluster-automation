@@ -1,0 +1,168 @@
+// coredns_corefile_audit_test.go — unit tests for P0-3 static Corefile
+// posture audit (autopath @kubernetes and forward . /etc/resolv.conf without loop).
+package coredns
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+)
+
+func corefileCM(corefile string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: coreDNSConfigMapNS,
+			Name:      coreDNSConfigMapName,
+			UID:       types.UID("cm-coredns-uid"),
+		},
+		Data: map[string]string{coreDNSCorefileKey: corefile},
+	}
+}
+
+func TestCoreDNSCorefileAuditFlagsAndRecovery(t *testing.T) {
+	base := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+
+	badCorefile := `
+.:53 {
+    errors
+    health
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+        pods insecure
+    }
+    autopath @kubernetes
+    forward . /etc/resolv.conf {
+        max_concurrent 1000
+    }
+    cache 30
+    reload
+}
+`
+	d := ndotsDeps(t, 0, nil, nil, corefileCM(badCorefile))
+	probetest.FreezeNow(d, base)
+	chk := NewCoreDNSForwardSaturationCheck(d)
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("expected Corefile posture FAIL without InfraErr, got %+v", res)
+	}
+	if !strings.Contains(res.Why, corefileReasonAutopath) || !strings.Contains(res.Why, corefileReasonForwardNoLoop) {
+		t.Fatalf("expected both reasons in Why, got %s", res.Why)
+	}
+	for _, reason := range []string{corefileReasonAutopath, corefileReasonForwardNoLoop} {
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+			"namespace": "kube-system", "name": "coredns", "reason": reason,
+		}); !ok || v != 1 {
+			t.Fatalf("expected gauge=1 for %s, got (%v, %v)", reason, v, ok)
+		}
+	}
+
+	events, err := d.CS.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(events.Items) != 2 {
+		t.Fatalf("expected 2 CoreDNSCorefileRisk Warning events, got %d", len(events.Items))
+	}
+	for _, ev := range events.Items {
+		if ev.Reason != coreDNSCorefileEventReason {
+			t.Fatalf("unexpected event reason %q", ev.Reason)
+		}
+	}
+
+	// Zero mutations to ConfigMap.
+	for _, act := range d.CS.(*fake.Clientset).Actions() {
+		if act.GetResource().Resource == "configmaps" && act.GetVerb() != "get" && act.GetVerb() != "list" {
+			t.Fatalf("unexpected mutating action on configmaps: %s", act.GetVerb())
+		}
+	}
+
+	// Sweep 2 at +1h (inside 6h cooldown): still flags, no extra events.
+	probetest.FreezeNow(d, base.Add(time.Hour))
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass {
+		t.Fatal("expected FAIL on sweep 2")
+	}
+	events, _ = d.CS.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
+	if len(events.Items) != 2 {
+		t.Fatalf("expected 6h cooldown to dedup events, got %d", len(events.Items))
+	}
+
+	// Update Corefile to safe posture (commented autopath, loop present) -> PASS & gauges cleared.
+	cleanCorefile := `
+.:53 {
+    errors
+    health
+    # autopath @kubernetes
+    forward . /etc/resolv.conf {
+        max_concurrent 1000
+    }
+    loop
+    cache 30
+    reload
+}
+`
+	if _, err := d.CS.CoreV1().ConfigMaps("kube-system").Update(t.Context(), corefileCM(cleanCorefile), metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update configmap: %v", err)
+	}
+	probetest.FreezeNow(d, base.Add(2*time.Hour))
+	res3 := probetest.Drive(t, t.Context(), d, chk)
+	if !res3.Pass {
+		t.Fatalf("expected PASS after fixing Corefile, got %+v", res3)
+	}
+	for _, reason := range []string{corefileReasonAutopath, corefileReasonForwardNoLoop} {
+		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+			"namespace": "kube-system", "name": "coredns", "reason": reason,
+		}); ok {
+			t.Fatalf("expected gauge deleted for %s after recovery", reason)
+		}
+	}
+}
+
+func TestCoreDNSCorefileAudit403AndTransientError(t *testing.T) {
+	base := time.Date(2026, 12, 3, 15, 30, 0, 0, time.UTC)
+
+	// 403 Forbidden -> clean skip (Pass: true, Infra: nil).
+	d403 := ndotsDeps(t, 0, nil, nil)
+	d403.CS.(*fake.Clientset).PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "coredns", errors.New("forbidden"))
+	})
+	probetest.FreezeNow(d403, base)
+	chk403 := NewCoreDNSForwardSaturationCheck(d403)
+	if res := probetest.Drive(t, t.Context(), d403, chk403); !res.Pass || res.Infra != nil {
+		t.Fatalf("expected clean skip on 403 ConfigMap, got %+v", res)
+	}
+
+	// Non-403/404 error -> carries gauge forward with InfraErr.
+	d := ndotsDeps(t, 0, nil, nil, corefileCM(".:53 {\n  autopath @kubernetes\n}\n"))
+	probetest.FreezeNow(d, base)
+	chk := NewCoreDNSForwardSaturationCheck(d)
+	if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
+		t.Fatal("expected initial FAIL")
+	}
+	d.CS.(*fake.Clientset).PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver timeout")
+	})
+	probetest.FreezeNow(d, base.Add(time.Minute))
+	resErr := probetest.Drive(t, t.Context(), d, chk)
+	if resErr.Pass || resErr.Infra == nil {
+		t.Fatalf("expected carried FAIL with InfraErr on transient ConfigMap get error, got %+v", resErr)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_config_risk", map[string]string{
+		"namespace": "kube-system", "name": "coredns", "reason": corefileReasonAutopath,
+	}); !ok || v != 1 {
+		t.Fatalf("expected carried gauge=1 on transient error, got (%v, %v)", v, ok)
+	}
+}

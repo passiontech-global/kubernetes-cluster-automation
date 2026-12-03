@@ -124,8 +124,13 @@ type coreDNSWatchdog struct {
 	// dnsExchangeFn is the per-transport seam dnsProbe loops over
 	// (udp, tcp) — a listener wedged on one protocol is the same
 	// stale signature. nil → dnsExchange (real net.Resolver dial).
-	dnsExchangeFn func(ctx context.Context, network, podIP, fqdn string) ([]string, error)
-	panicsFn      func(ctx context.Context, podIP string) (float64, bool)
+	dnsExchangeFn      func(ctx context.Context, network, podIP, fqdn string) ([]string, error)
+	panicsFn           func(ctx context.Context, podIP string) (float64, bool)
+	metricsFn          func(ctx context.Context, podIP string) (podMetrics, bool)
+	reloadFailedPrev   map[string]float64
+	reloadFailedActive map[string]bool
+	reloadFailedLedger state.GaugeLedger[string]
+	reloadFailedEvents state.CooldownSet
 	// podHeals is the per-UID/pod cooldown for PARTIAL recovery
 	// passes: the Deployment-level 30m stamp only lands when every
 	// suspect was evicted in one pass, so a capped/PDB-refused/
@@ -199,6 +204,7 @@ func newCoreDNSWatchdog(d shared.Deps) *coreDNSWatchdog {
 	w.prevLogFn = w.previousLogLoopHit
 	w.dnsFn = w.dnsProbe
 	w.panicsFn = w.panics
+	w.metricsFn = w.scrapeMetrics
 	return w
 }
 
@@ -349,7 +355,18 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	w.logScanMu.Unlock()
 	// podHeals entries older than the cooldown can never gate a
 	// delete again — prune them so the map only tracks live keys.
-	w.podHeals.PruneExpired(w.now.Now(), corednsCooldownS*time.Second)
+	w.podHeals.PruneExpired(w.nowTime(), corednsCooldownS*time.Second)
+	w.reloadFailedEvents.PruneExpired(w.nowTime(), corednsReloadFailedEventCooldown)
+	for name := range w.reloadFailedPrev {
+		if _, ok := podIP[name]; !ok {
+			delete(w.reloadFailedPrev, name)
+		}
+	}
+	for name := range w.reloadFailedActive {
+		if _, ok := podIP[name]; !ok {
+			delete(w.reloadFailedActive, name)
+		}
+	}
 	stale := map[string]bool{}
 
 	// ===== Layer 1: log fast-path =====
@@ -446,22 +463,35 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	// GET with its own timeout, so serializing them multiplied the
 	// sweep's wall time by the replica count. Scrapes run through
 	// the pool; the stale/streak writes below stay sequential.
+	// Scrape every pod with an IP (including already-stale ones) so
+	// coredns_reload_failed_total is always observed before recovery.
 	var l3names []string
 	for name, ip := range podIP {
-		if ip == "" || stale[name] {
+		if ip == "" {
 			continue
 		}
 		l3names = append(l3names, name)
 	}
 	slices.Sort(l3names)
-	type panicVerdict struct {
-		panics float64
-		ok     bool
+	type l3Verdict struct {
+		panics       float64
+		reloadFailed float64
+		ok           bool
 	}
-	l3res := make([]panicVerdict, len(l3names))
+	l3res := make([]l3Verdict, len(l3names))
 	boundedForEach(l3names, func(i int) {
-		p, ok := w.panicsFn(ctx, podIP[l3names[i]])
-		l3res[i] = panicVerdict{p, ok}
+		ip := podIP[l3names[i]]
+		switch {
+		case w.metricsFn != nil:
+			m, ok := w.metricsFn(ctx, ip)
+			l3res[i] = l3Verdict{panics: m.panics, reloadFailed: m.reloadFailed, ok: ok}
+		case w.panicsFn != nil:
+			p, ok := w.panicsFn(ctx, ip)
+			l3res[i] = l3Verdict{panics: p, ok: ok}
+		default:
+			m, ok := w.scrapeMetrics(ctx, ip)
+			l3res[i] = l3Verdict{panics: m.panics, reloadFailed: m.reloadFailed, ok: ok}
+		}
 	})
 	for i, name := range l3names {
 		v := l3res[i]
@@ -469,12 +499,14 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 			log.Info("metrics: UNKNOWN — cannot fetch :9153/metrics", "pod", name)
 			continue
 		}
-		if v.panics > 0 {
+		if v.panics > 0 && !stale[name] {
 			stale[name] = true
 			w.streak.Set(name, corednsStreakMax)
 			log.Info("metrics: STALE — coredns_panics_total>0", "pod", name, "panics", v.panics)
 		}
+		w.observeReloadFailed(log, name, v.reloadFailed)
 	}
+	w.reconcileReloadFailedMetrics(ctx)
 
 	if len(stale) == 0 {
 		log.Info("sweep done: coredns fresh", "replicas", len(podIP))

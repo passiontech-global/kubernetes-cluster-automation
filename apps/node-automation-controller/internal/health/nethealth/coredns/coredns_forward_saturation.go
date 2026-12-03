@@ -64,6 +64,10 @@ type coreDNSForwardSaturationCheck struct {
 	eventHealed state.CooldownSet
 	// ndotsEventCooldown dedupes CoreDNSNdotsAmplification events per workload (6h).
 	ndotsEventCooldown state.CooldownSet
+	// corefileEmitted tracks node_automation_coredns_config_risk series.
+	corefileEmitted state.GaugeLedger[string]
+	// corefileEventCooldown dedupes CoreDNSCorefileRisk events (6h).
+	corefileEventCooldown state.CooldownSet
 	// boostReplicas is COREDNS_SATURATION_BOOST_REPLICAS resolved
 	// at construction — the SAME knob the coredns-patcher reads,
 	// so the check's one-shot bump and the patcher's steady-state
@@ -119,7 +123,10 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 	now := p.Now()
 	p.eventHealed.PruneExpired(now, coreDNSFwdSatEventCooldown)
 	p.ndotsEventCooldown.PruneExpired(now, coreDNSNdotsEventCooldown)
-	var rep probefw.SweepReport
+	p.corefileEventCooldown.PruneExpired(now, coreDNSCorefileEventCool)
+	var rep, corefileRep probefw.SweepReport
+
+	p.auditCorefilePosture(ctx, log, now, &rep, &corefileRep)
 
 	sw := probefw.PromSweep(ctx, p.Deps, probefw.PromSweepOpts{
 		Queries: []probefw.PromSweepQuery{
@@ -131,6 +138,7 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 		Ledger: &p.emitted,
 	})
 	if sw.Skipped() {
+		corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
 		return rep.Result(&p.emitted,
 			coreDNSForwardSaturationGauge.DeleteLabelValues,
 			"coredns forward saturation: ", ", ")
@@ -139,6 +147,7 @@ func (p *coreDNSForwardSaturationCheck) Run(ctx context.Context) probefw.Result 
 	p.evalForwardSaturation(ctx, log, now, &rep, sw.At(0))
 	p.auditNdotsAmplification(ctx, log, now, &rep, sw.At(1), sw.At(2))
 
+	corefileRep.Close(&p.corefileEmitted, coreDNSConfigRiskGauge.DeleteLabelValues)
 	return rep.Result(&p.emitted,
 		coreDNSForwardSaturationGauge.DeleteLabelValues,
 		"coredns forward saturation: ", ", ")

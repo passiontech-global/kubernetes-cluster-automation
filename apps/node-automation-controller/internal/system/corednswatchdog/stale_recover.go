@@ -6,19 +6,27 @@
 package corednswatchdog
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -27,6 +35,117 @@ import (
 // the same 3m window heal.localRemediationHold uses for the agent's
 // LocalRemediationInProgress heartbeat.
 const corednsLocalRemediationLease = 3 * time.Minute
+
+const (
+	corednsReloadFailedEventCooldown = 30 * time.Minute
+	corednsReloadFailedEventReason   = "CoreDNSReloadFailed"
+)
+
+var coreDNSReloadFailedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "node_automation_coredns_reload_failed",
+	Help: "1 while a CoreDNS pod reports coredns_reload_failed_total > 0 (inhibits stale-pod restart/eviction to preserve last-good Corefile).",
+}, []string{"pod"})
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(coreDNSReloadFailedGauge)
+}
+
+func (w *coreDNSWatchdog) nowTime() time.Time {
+	if w.now != nil {
+		return w.now.Now()
+	}
+	return time.Now()
+}
+
+func (w *coreDNSWatchdog) observeReloadFailed(log logr.Logger, podName string, reloadFailed float64) {
+	if reloadFailed > 0 {
+		if w.reloadFailedPrev == nil {
+			w.reloadFailedPrev = map[string]float64{}
+		}
+		if w.reloadFailedActive == nil {
+			w.reloadFailedActive = map[string]bool{}
+		}
+		prev, seen := w.reloadFailedPrev[podName]
+		delta := reloadFailed
+		if seen && reloadFailed >= prev {
+			delta = reloadFailed - prev
+		}
+		w.reloadFailedPrev[podName] = reloadFailed
+		w.reloadFailedActive[podName] = true
+		if !seen || delta > 0 {
+			log.Info("metrics: coredns_reload_failed_total > 0 — Corefile reload failed",
+				"pod", podName, "total", reloadFailed, "delta", delta)
+		}
+		return
+	}
+	if w.reloadFailedPrev != nil {
+		w.reloadFailedPrev[podName] = 0
+	}
+	delete(w.reloadFailedActive, podName)
+}
+
+func (w *coreDNSWatchdog) reloadFailedPodNames() []string {
+	if len(w.reloadFailedActive) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(w.reloadFailedActive))
+	for name, active := range w.reloadFailedActive {
+		if active {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (w *coreDNSWatchdog) reconcileReloadFailedMetrics(ctx context.Context) {
+	failedPods := w.reloadFailedPodNames()
+	desired := make(map[string][]string, len(failedPods))
+	for _, name := range failedPods {
+		desired[name] = []string{name}
+		coreDNSReloadFailedGauge.WithLabelValues(name).Set(1)
+	}
+	w.reloadFailedLedger.Reconcile(desired, coreDNSReloadFailedGauge.DeleteLabelValues)
+	if len(failedPods) == 0 {
+		return
+	}
+	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
+	if err != nil {
+		deploy = nil
+	}
+	w.emitReloadFailedEvent(ctx, logf.FromContext(ctx), deploy, failedPods)
+}
+
+func (w *coreDNSWatchdog) emitReloadFailedEvent(
+	ctx context.Context,
+	log logr.Logger,
+	deploy *appsv1.Deployment,
+	failedPods []string,
+) {
+	now := w.nowTime()
+	var uid types.UID
+	if deploy != nil {
+		uid = deploy.UID
+	}
+	em := k8sevents.NewEventEmitter(w.cs, log, &w.reloadFailedEvents,
+		corednsReloadFailedEventCooldown, 1, cmp.Or(w.queue, "coredns-stale-watchdog"), now)
+	em.Emit(ctx, "coredns-reload-failed", k8sevents.WarningEvent{
+		Name:      k8sevents.TruncatedEventName("coredns-reload-failed", "kube-system/coredns", now),
+		Namespace: corednsNS,
+		Regarding: corev1.ObjectReference{
+			APIVersion: "apps/v1",
+			Kind:       "Deployment",
+			Namespace:  corednsNS,
+			Name:       "coredns",
+			UID:        uid,
+		},
+		Reason: corednsReloadFailedEventReason,
+		Note: fmt.Sprintf("CoreDNS pod(s) [%s] report coredns_reload_failed_total > 0; inhibiting stale-pod restart/eviction to preserve last-good in-memory config",
+			strings.Join(failedPods, ", ")),
+		ReportingInstance: cmp.Or(w.queue, "coredns-stale-watchdog"),
+		Now:               now,
+	})
+}
 
 // recover applies cooldown/storm-gate/watch-cache-wedge/
 // maintenance-mutex/rollout gates, then either rollout-restarts the
@@ -50,7 +169,31 @@ func (w *coreDNSWatchdog) recoverWithPods(ctx context.Context, suspects []string
 	log := logf.FromContext(ctx)
 	deploy, err := w.cs.AppsV1().Deployments(corednsNS).Get(ctx, "coredns", metav1.GetOptions{})
 	if err != nil {
+		if failedPods := w.reloadFailedPodNames(); len(failedPods) > 0 {
+			log.Info("SKIP recovery: CoreDNS Corefile reload failed — refusing to restart pods running last-good config",
+				"pods", suspects, "reloadFailedPods", failedPods)
+			desired := make(map[string][]string, len(failedPods))
+			for _, name := range failedPods {
+				desired[name] = []string{name}
+				coreDNSReloadFailedGauge.WithLabelValues(name).Set(1)
+			}
+			w.reloadFailedLedger.Reconcile(desired, coreDNSReloadFailedGauge.DeleteLabelValues)
+			w.emitReloadFailedEvent(ctx, log, nil, failedPods)
+			return nil
+		}
 		return fmt.Errorf("get deployment %s/coredns: %w", corednsNS, err)
+	}
+	if failedPods := w.reloadFailedPodNames(); len(failedPods) > 0 {
+		log.Info("SKIP recovery: CoreDNS Corefile reload failed — refusing to restart pods running last-good config",
+			"pods", suspects, "reloadFailedPods", failedPods)
+		desired := make(map[string][]string, len(failedPods))
+		for _, name := range failedPods {
+			desired[name] = []string{name}
+			coreDNSReloadFailedGauge.WithLabelValues(name).Set(1)
+		}
+		w.reloadFailedLedger.Reconcile(desired, coreDNSReloadFailedGauge.DeleteLabelValues)
+		w.emitReloadFailedEvent(ctx, log, deploy, failedPods)
+		return nil
 	}
 	// Cooldown lives on Deployment metadata — patching it does not
 	// roll the pods (unlike a pod-template annotation). AnnoTime

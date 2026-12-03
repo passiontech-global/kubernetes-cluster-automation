@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -21,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -580,4 +582,145 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 			t.Fatal("expected cluster-wide kured maintenance hold to defer zone gray-failure untaint")
 		}
 	})
+}
+
+func TestZoneGrayFailureGuardStickyZoneImbalance(t *testing.T) {
+	base := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+
+	a1 := zoneGrayTestWorker("a1", "az-a", true)
+	b1 := zoneGrayTestWorker("b1", "az-b", true)
+	c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+	mkDeploy := func(ns, name string, replicas int32) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("dep-" + name)},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(replicas)},
+		}
+	}
+	mkRS := func(ns, name, depName string) *appsv1.ReplicaSet {
+		return &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "Deployment", Name: depName, Controller: ptr.To(true),
+				}},
+			},
+		}
+	}
+	mkReadyPod := func(ns, name, node, rsName string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns,
+				Name:      name,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rsName, Controller: ptr.To(true),
+				}},
+			},
+			Spec: corev1.PodSpec{NodeName: node},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+
+	// 1. Pinned Deployment (replicas=4, 4/4 Ready pods in az-b -> 100% >= 85%).
+	depPinned := mkDeploy("apps", "pinned-api", 4)
+	rsPinned := mkRS("apps", "pinned-api-rs1", "pinned-api")
+	p1 := mkReadyPod("apps", "pinned-1", "b1", "pinned-api-rs1")
+	p2 := mkReadyPod("apps", "pinned-2", "b1", "pinned-api-rs1")
+	p3 := mkReadyPod("apps", "pinned-3", "b1", "pinned-api-rs1")
+	p4 := mkReadyPod("apps", "pinned-4", "b1", "pinned-api-rs1")
+
+	// 2. Balanced Deployment (replicas=3, 1 pod per zone -> 33% < 85%).
+	depBalanced := mkDeploy("apps", "balanced-api", 3)
+	rsBalanced := mkRS("apps", "balanced-api-rs1", "balanced-api")
+	bp1 := mkReadyPod("apps", "bal-1", "a1", "balanced-api-rs1")
+	bp2 := mkReadyPod("apps", "bal-2", "b1", "balanced-api-rs1")
+	bp3 := mkReadyPod("apps", "bal-3", "c1", "balanced-api-rs1")
+
+	// 3. Small Deployment (replicas=2 < 3) in 1 zone -> must NOT be flagged.
+	depSmall := mkDeploy("apps", "small-api", 2)
+	rsSmall := mkRS("apps", "small-api-rs1", "small-api")
+	sp1 := mkReadyPod("apps", "sm-1", "b1", "small-api-rs1")
+	sp2 := mkReadyPod("apps", "sm-2", "b1", "small-api-rs1")
+
+	cs := fake.NewSimpleClientset(
+		a1, b1, c1,
+		depPinned, rsPinned, p1, p2, p3, p4,
+		depBalanced, rsBalanced, bp1, bp2, bp3,
+		depSmall, rsSmall, sp1, sp2,
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+
+	// t=0 and t=29m: all zones healthy < 30m -> PASS.
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("t=0 expected PASS before 30m healthy hold, got %+v", res)
+	}
+	probetest.FreezeNow(p, base.Add(29*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("t=29m expected PASS before 30m healthy hold, got %+v", res)
+	}
+
+	// t=30m: all zones healthy >= 30m -> flags pinned-api in az-b, ignores balanced-api and small-api.
+	probetest.FreezeNow(p, base.Add(30*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("t=30m expected sticky zone imbalance FAIL, got %+v", res)
+	}
+	if !strings.Contains(res.Why, "apps/pinned-api") || strings.Contains(res.Why, "balanced-api") || strings.Contains(res.Why, "small-api") {
+		t.Fatalf("unexpected Why: %s", res.Why)
+	}
+	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_sticky_zone_imbalance", map[string]string{
+		"namespace": "apps", "deployment": "pinned-api", "zone": "az-b",
+	}); !ok || v != 1 {
+		t.Fatalf("expected sticky_zone_imbalance=1 for apps/pinned-api in az-b, got (%v, %v)", v, ok)
+	}
+
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) != 1 || evs.Items[0].Reason != stickyZoneImbalanceEventReason {
+		t.Fatalf("expected 1 StickyZoneImbalance Warning event, got %+v", evs.Items)
+	}
+
+	// Strictly detect-only: zero Pod/Deployment mutations.
+	for _, act := range cs.Actions() {
+		if act.GetVerb() != "list" && act.GetVerb() != "get" && !(act.GetVerb() == "create" && act.GetResource().Resource == "events") {
+			t.Fatalf("unexpected mutating action %s on %s", act.GetVerb(), act.GetResource().Resource)
+		}
+	}
+
+	// t=2h (inside 6h cooldown): still flags, no duplicate event.
+	probetest.FreezeNow(p, base.Add(2*time.Hour))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs, _ = cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) != 1 {
+		t.Fatalf("expected 6h event cooldown to suppress duplicate StickyZoneImbalance, got %d", len(evs.Items))
+	}
+
+	// t=6h31m (past 6h cooldown): re-emits event.
+	probetest.FreezeNow(p, base.Add(6*time.Hour+31*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs, _ = cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if len(evs.Items) != 2 {
+		t.Fatalf("expected 2 events after 6h cooldown, got %d", len(evs.Items))
+	}
+
+	// Rebalance pods across zones -> PASS and gauge deleted.
+	p3.Spec.NodeName = "a1"
+	p4.Spec.NodeName = "c1"
+	_, _ = cs.CoreV1().Pods("apps").Update(t.Context(), p3, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Pods("apps").Update(t.Context(), p4, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, base.Add(7*time.Hour))
+	resClean := probetest.Drive(t, t.Context(), p, chk)
+	if !resClean.Pass {
+		t.Fatalf("expected PASS after pods rebalanced, got %+v", resClean)
+	}
+	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_sticky_zone_imbalance", map[string]string{
+		"namespace": "apps", "deployment": "pinned-api", "zone": "az-b",
+	}); ok {
+		t.Fatal("expected sticky_zone_imbalance gauge deleted after rebalance")
+	}
 }

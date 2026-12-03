@@ -36,6 +36,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -69,6 +70,13 @@ const (
 	zoneGrayPromQueryTimeout       = 2 * time.Second
 	zoneGrayPromNetErrMinRate      = 1.0
 	zoneGrayCondHeartbeatMaxAge    = 10 * time.Minute
+
+	stickyZoneImbalanceHoldDuration  = 30 * time.Minute
+	stickyZoneImbalanceMinReplicas   = int32(3)
+	stickyZoneImbalanceMinZones      = 2
+	stickyZoneImbalanceRatio         = 0.85
+	stickyZoneImbalanceEventCooldown = 6 * time.Hour
+	stickyZoneImbalanceEventReason   = "StickyZoneImbalance"
 )
 
 var (
@@ -81,12 +89,18 @@ var (
 		Name: "node_automation_zone_gray_shed",
 		Help: "1 while worker nodes in an availability zone carry the passiontech.dev/zone-gray-failure PreferNoSchedule taint.",
 	}, []string{"zone"})
+
+	stickyZoneImbalanceGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_automation_sticky_zone_imbalance",
+		Help: "1 while a Deployment (replicas>=3) has >=85% of Ready pods pinned in 1 zone after all zones stay healthy >=30m.",
+	}, []string{"namespace", "deployment", "zone"})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(
 		zoneGrayFailureGauge,
 		zoneGrayShedGauge,
+		stickyZoneImbalanceGauge,
 	)
 }
 
@@ -112,11 +126,14 @@ type zoneGrayFailureGuardCheck struct {
 	recoverDuration time.Duration
 	shedEnabled     bool
 
-	degradedSince state.FirstSeenLedger
-	recoverSince  state.FirstSeenLedger
-	emitted       state.GaugeLedger[string]
-	shedEmitted   state.GaugeLedger[string]
-	eventCooldown state.CooldownSet
+	degradedSince       state.FirstSeenLedger
+	recoverSince        state.FirstSeenLedger
+	allHealthySince     state.FirstSeenLedger
+	emitted             state.GaugeLedger[string]
+	shedEmitted         state.GaugeLedger[string]
+	stickyEmitted       state.GaugeLedger[string]
+	eventCooldown       state.CooldownSet
+	stickyEventCooldown state.CooldownSet
 }
 
 // NewZoneGrayFailureGuardCheck constructs the zone-gray-failure-guard check.
@@ -149,8 +166,9 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, zoneGrayEventCooldown)
+	c.stickyEventCooldown.PruneExpired(now, stickyZoneImbalanceEventCooldown)
 
-	var rep, shedRep probefw.SweepReport
+	var rep, shedRep, stickyRep probefw.SweepReport
 
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
@@ -183,7 +201,9 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 	if len(distinctZones) < zoneGrayMinZonesForAlert || len(workerZoneMap) < zoneGrayMinZonesForAlert {
 		c.degradedSince.Prune(func(string) bool { return false })
 		c.recoverSince.Prune(func(string) bool { return false })
+		c.allHealthySince.Forget("all_zones_healthy")
 		shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
+		stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
 		return rep.Result(&c.emitted, zoneGrayFailureGauge.DeleteLabelValues,
 			"zone gray failure detected: ", ", ")
 	}
@@ -286,6 +306,15 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 		}
 	}
 
+	if len(zoneNames) >= stickyZoneImbalanceMinZones && healthyZones == len(zoneNames) {
+		if probefw.Persisted(&c.allHealthySince, "all_zones_healthy", now, stickyZoneImbalanceHoldDuration, log) {
+			c.scanStickyZoneImbalance(ctx, log, now, nodes, pods, &rep, &stickyRep)
+		}
+	} else {
+		c.allHealthySince.Forget("all_zones_healthy")
+	}
+
+	stickyRep.Close(&c.stickyEmitted, stickyZoneImbalanceGauge.DeleteLabelValues)
 	shedRep.Close(&c.shedEmitted, zoneGrayShedGauge.DeleteLabelValues)
 	return rep.Result(&c.emitted, zoneGrayFailureGauge.DeleteLabelValues,
 		"zone gray failure detected: ", ", ")
@@ -577,4 +606,111 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayEmitEvent(
 		Note:              note,
 		ReportingInstance: c.Name,
 	})
+}
+
+func (c *zoneGrayFailureGuardCheck) scanStickyZoneImbalance(
+	ctx context.Context,
+	log logr.Logger,
+	now time.Time,
+	nodes []corev1.Node,
+	pods []corev1.Pod,
+	rep *probefw.SweepReport,
+	stickyRep *probefw.SweepReport,
+) {
+	deploys, err := c.AllDeployments(ctx)
+	if err != nil {
+		stickyRep.CarryLedgerTo(&c.stickyEmitted, "deployment list error", rep, nil)
+		if !apierrors.IsForbidden(err) {
+			rep.InfraErr(fmt.Errorf("list deployments for sticky zone imbalance: %w", err))
+		}
+		return
+	}
+
+	var rsOwners map[string]metav1.OwnerReference
+	if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
+		rsOwners = probefw.IndexReplicaSetOwners(rss)
+	}
+
+	nodeZone := make(map[string]string, len(nodes))
+	for i := range nodes {
+		if z := zoneGrayNodeZone(&nodes[i]); z != "" {
+			nodeZone[nodes[i].Name] = z
+		}
+	}
+
+	depTotalReady := map[string]int{}
+	depZoneReady := map[string]map[string]int{}
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName == "" || !probefw.PodRunningReady(pod) {
+			continue
+		}
+		z := nodeZone[pod.Spec.NodeName]
+		if z == "" {
+			continue
+		}
+		kind, depName := probefw.ResolvePodWorkloadOwner(pod, rsOwners)
+		if kind != "Deployment" || depName == "" {
+			continue
+		}
+		depKey := pod.Namespace + "/" + depName
+		depTotalReady[depKey]++
+		zm := depZoneReady[depKey]
+		if zm == nil {
+			zm = map[string]int{}
+			depZoneReady[depKey] = zm
+		}
+		zm[z]++
+	}
+
+	for i := range deploys {
+		dep := &deploys[i]
+		if dep.DeletionTimestamp != nil {
+			continue
+		}
+		replicas := int32(1)
+		if dep.Spec.Replicas != nil {
+			replicas = *dep.Spec.Replicas
+		}
+		if replicas < stickyZoneImbalanceMinReplicas {
+			continue
+		}
+		depKey := dep.Namespace + "/" + dep.Name
+		total := depTotalReady[depKey]
+		if total < int(stickyZoneImbalanceMinReplicas) {
+			continue
+		}
+		var topZone string
+		var topCount int
+		for z, cnt := range depZoneReady[depKey] {
+			if cnt > topCount || (cnt == topCount && z < topZone) {
+				topZone = z
+				topCount = cnt
+			}
+		}
+		if topZone == "" || float64(topCount)/float64(total) < stickyZoneImbalanceRatio {
+			continue
+		}
+		gaugeKey := dep.Namespace + "/" + dep.Name + "/" + topZone
+		stickyRep.Flag(stickyZoneImbalanceGauge, gaugeKey, []string{dep.Namespace, dep.Name, topZone})
+		rep.Find(fmt.Sprintf("sticky zone imbalance %s/%s (%d/%d Ready pods in %s)",
+			dep.Namespace, dep.Name, topCount, total, topZone))
+		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.stickyEventCooldown,
+			"sticky."+dep.Namespace+"."+dep.Name, stickyZoneImbalanceEventCooldown, now,
+			k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("sticky-zone."+dep.Name, gaugeKey, now),
+				Namespace: dep.Namespace,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Namespace:  dep.Namespace,
+					Name:       dep.Name,
+					UID:        dep.UID,
+				},
+				Reason: stickyZoneImbalanceEventReason,
+				Note: fmt.Sprintf("Deployment %s/%s has %d/%d Ready pods (%.0f%%) pinned in zone %s despite all zones healthy >=%s",
+					dep.Namespace, dep.Name, topCount, total, 100*float64(topCount)/float64(total), topZone, stickyZoneImbalanceHoldDuration),
+				ReportingInstance: c.Name,
+			})
+	}
 }

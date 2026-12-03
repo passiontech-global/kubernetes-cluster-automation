@@ -91,8 +91,9 @@ func init() {
 type nodeClaimGuardCheck struct {
 	*probefw.Deps
 
-	gcEnabled         bool
-	antiThrashEnabled bool
+	gcEnabled               bool
+	antiThrashEnabled       bool
+	staleCATaintReapEnabled bool
 
 	firstSeen          state.FirstSeenLedger
 	emitted            state.GaugeLedger[string]
@@ -102,6 +103,7 @@ type nodeClaimGuardCheck struct {
 	emittedCAPIControl state.GaugeLedger[string]
 	emittedCloudQuota  state.GaugeLedger[string]
 	emittedNodeClass   state.GaugeLedger[string]
+	emittedCloudNode   state.GaugeLedger[string]
 	eventCooldown      state.CooldownSet
 }
 
@@ -110,9 +112,10 @@ type nodeClaimGuardCheck struct {
 // NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED once at construction.
 func NewAutoscalerNodeClaimGuard(d *probefw.Deps) probefw.Check {
 	return &nodeClaimGuardCheck{
-		Deps:              d,
-		gcEnabled:         envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
-		antiThrashEnabled: envx.Gate("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", false),
+		Deps:                    d,
+		gcEnabled:               envx.Gate("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", false),
+		antiThrashEnabled:       envx.Gate("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", false),
+		staleCATaintReapEnabled: envx.Gate("NODE_AUTOMATION_STALE_CA_TAINT_REAP_ENABLED", false),
 	}
 }
 
@@ -156,9 +159,13 @@ func (c *nodeClaimGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	c.scanCloudNetworkQuotaEvents(ctx, log, now, hasAutoscalerObjects, &rep, &cloudQuotaRep)
 	casOK := c.scanClusterAutoscalerStatus(ctx, log, now, &rep, liveFirstSeen)
+	cloudNodesOK := c.scanCloudNodeLifecycle(ctx, log, now, &rep, liveFirstSeen)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
+			return true
+		}
+		if !cloudNodesOK && strings.HasPrefix(k, "cloudnode/") {
 			return true
 		}
 		if !ncOK && (strings.HasPrefix(k, "nc/") || strings.HasPrefix(k, "nc-drift/")) {
