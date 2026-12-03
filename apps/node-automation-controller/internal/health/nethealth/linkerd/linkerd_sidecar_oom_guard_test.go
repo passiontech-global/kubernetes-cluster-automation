@@ -304,3 +304,33 @@ func TestLinkerdSidecarOOMGuardCNINoInitAndNonWaitingSkipped(t *testing.T) {
 		t.Fatalf("matured CNI deadlock pod must fail: %+v", res)
 	}
 }
+
+func TestLinkerdSidecarOOMGuardMatchesRawKubeletReasonsAndExitCode(t *testing.T) {
+	podCrash := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kubelet-crash", UID: "uid-kc-1"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "db-migrate", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}, RestartCount: 2},
+				{Name: "linkerd-proxy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}},
+			},
+		},
+	}
+	if off, ok := linkerdInitDeadlockShape(podCrash); !ok || off.Name != "db-migrate" {
+		t.Fatalf("expected raw kubelet CrashLoopBackOff match (H36a), got ok=%v off=%+v", ok, off)
+	}
+
+	podTermErr := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "kubelet-term-err", UID: "uid-kc-2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "db-migrate", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", ExitCode: 1}}, RestartCount: 2},
+				{Name: "linkerd-proxy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}},
+			},
+		},
+	}
+	if off, ok := linkerdInitDeadlockShape(podTermErr); !ok || off.Name != "db-migrate" {
+		t.Fatalf("expected non-zero Terminated.ExitCode match (H36a), got ok=%v off=%+v", ok, off)
+	}
+}

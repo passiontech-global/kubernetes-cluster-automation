@@ -29,7 +29,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -264,7 +263,7 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 	}
 	for prev := range c.healedTargets {
 		if !activeTargets[prev] {
-			heal.RecordTargetHealthy(CheckNameCSIStaleVolumeInUseGuard, prev)
+			c.RecordTargetHealthy(ctx, CheckNameCSIStaleVolumeInUseGuard, prev)
 			delete(c.healedTargets, prev)
 		}
 	}

@@ -128,12 +128,21 @@ func (c *schedPreemptGuardCheck) resumeBatchObject(
 	if kind == "Job" && kube.PreemptionPauseHeldByOther(ctx, obj, schedPreemptAnnoPauseUntil, now) {
 		return false
 	}
+	// M10: respect cluster-wide maintenance hold before unsuspending.
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Now: now})
+	if unverifiable {
+		c.IncError(ctx)
+		return false
+	}
+	if !proceed {
+		return false
+	}
 	patchBytes, err := schedPreemptSuspendPatch(false, "")
 	if err != nil {
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now,
+		CS: c.CS, Obj: obj, Action: action, Now: now, Policy: c.Policy,
 	}, func(pctx context.Context) error {
 		if kind == "CronJob" {
 			_, err := c.CS.BatchV1().CronJobs(ns).Patch(pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
@@ -186,7 +195,7 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
-		CS: c.CS, Obj: obj, Action: action, Now: now,
+		CS: c.CS, Obj: obj, Action: action, Now: now, Policy: c.Policy,
 		BudgetGranted: true, TargetModule: CheckNameSchedulerPreemptionStormGuard, TargetKey: targetKey,
 	}, func(pctx context.Context) error {
 		if kind == "CronJob" {

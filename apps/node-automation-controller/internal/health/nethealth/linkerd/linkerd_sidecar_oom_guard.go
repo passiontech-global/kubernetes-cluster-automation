@@ -96,8 +96,11 @@ const (
 // The init backoff waiting reasons that read "stuck" — kubelet's
 // Init:<reason> spelling on the init container's waiting state.
 const (
-	initWaitReasonError     = "Init:Error"
-	initWaitReasonCrashLoop = "Init:CrashLoopBackOff"
+	initWaitReasonError        = "Init:Error"
+	initWaitReasonCrashLoop    = "Init:CrashLoopBackOff"
+	kubeWaitReasonError        = "Error"
+	kubeWaitReasonCrashLoop    = "CrashLoopBackOff"
+	kubeWaitReasonRunContainer = "RunContainerError"
 )
 
 var (
@@ -329,9 +332,7 @@ func linkerdInitDeadlockShape(pod *corev1.Pod) (corev1.ContainerStatus, bool) {
 		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 {
 			continue
 		}
-		if cs.State.Waiting == nil ||
-			(cs.State.Waiting.Reason != initWaitReasonError &&
-				cs.State.Waiting.Reason != initWaitReasonCrashLoop) {
+		if !linkerdInitContainerFailing(cs) {
 			continue
 		}
 		if !hasOffender || cs.RestartCount >= offender.RestartCount {
@@ -344,6 +345,21 @@ func linkerdInitDeadlockShape(pod *corev1.Pod) (corev1.ContainerStatus, bool) {
 		return noStatus, false
 	}
 	return offender, true
+}
+
+func linkerdInitContainerFailing(cs corev1.ContainerStatus) bool {
+	if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+		return true
+	}
+	if cs.State.Waiting == nil {
+		return false
+	}
+	switch cs.State.Waiting.Reason {
+	case kubeWaitReasonError, kubeWaitReasonCrashLoop, kubeWaitReasonRunContainer,
+		initWaitReasonError, initWaitReasonCrashLoop:
+		return true
+	}
+	return false
 }
 
 // emitDeadlockEvent stamps the LinkerdInitSidecarOrderDeadlock

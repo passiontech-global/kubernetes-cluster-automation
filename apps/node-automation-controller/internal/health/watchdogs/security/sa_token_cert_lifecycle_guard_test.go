@@ -25,6 +25,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -477,5 +478,60 @@ func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testin
 	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass {
 		t.Fatal("expected immediate 401 failure after Prom recovery with preserved firstSeen")
+	}
+}
+
+func TestSATokenCertGuardM7SelfHealDisabledPodContinuesToNextCandidate(t *testing.T) {
+	t.Setenv(saTokenCertBounceEnv, "true")
+	saTokenCertIssueGauge.Reset()
+	t.Cleanup(saTokenCertIssueGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	srv := saTokenCertPromServer(t, func(string) []map[string]any {
+		return []map[string]any{{
+			"metric": map[string]string{"user": "system:serviceaccount:apps:app-sa"},
+			"value":  []any{float64(base.Unix()), "2.0"},
+		}}
+	})
+	rsRef := []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-1", Controller: ptr.To(true)}}
+	podDisabled := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-0", UID: "p-0",
+			CreationTimestamp: metav1.NewTime(base.Add(-20 * time.Minute)),
+			Annotations:       map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled},
+			OwnerReferences:   rsRef,
+		},
+		Spec:   corev1.PodSpec{NodeName: "n1", ServiceAccountName: "app-sa"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	podEligible := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-1", UID: "p-1",
+			CreationTimestamp: metav1.NewTime(base.Add(-15 * time.Minute)),
+			OwnerReferences:   rsRef,
+		},
+		Spec:   corev1.PodSpec{NodeName: "n1", ServiceAccountName: "app-sa"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(podDisabled, podEligible)
+	var evicted []string
+	cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetSubresource() == "eviction" {
+			ca := a.(ktesting.CreateAction)
+			evicted = append(evicted, ca.GetObject().(metav1.Object).GetNamespace()+"/"+ca.GetObject().(metav1.Object).GetName())
+			return true, ca.GetObject(), nil
+		}
+		return false, nil, nil
+	})
+	d := probetest.NewDeps(cs, testutil.NewFakeDyn(saTokenCertListKinds()))
+	d.Cfg.HTTPContent.URL = srv.URL
+	d.HTTPClient = srv.Client()
+	chk := NewSATokenCertLifecycleGuardCheck(d).(*saTokenCertGuardCheck)
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	probetest.FreezeNow(d, base.Add(16*time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	if len(evicted) != 1 || evicted[0] != "apps/web-1" {
+		t.Fatalf("expected M7 continue past self-heal=false pod to evict apps/web-1, got %v", evicted)
 	}
 }

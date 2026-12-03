@@ -432,4 +432,28 @@ func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(
 	if gotHeld.Spec.Suspend == nil || !*gotHeld.Spec.Suspend {
 		t.Fatal("expected Job to remain suspended while sibling preemption-suspended-until TTL is active (M14)")
 	}
+
+	// M10: resumeBatchObject must respect dry-run via c.HealAllowed before unsuspending.
+	jobDry := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "batch",
+			Name:      "dry-resume-job",
+			UID:       "job-dry-1",
+			Annotations: map[string]string{
+				schedPreemptAnnoPauseUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+			},
+		},
+		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
+	}
+	csDry := fake.NewSimpleClientset(jobDry)
+	pDry := probetest.NewDeps(csDry, probetest.OpDyn())
+	probetest.FreezeNow(pDry, base)
+	chkDry := NewSchedulerPreemptionStormGuardCheck(pDry).(*schedPreemptGuardCheck)
+	sctxDry := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), pDry))
+	_ = chkDry.Run(sctxDry)
+	probetest.VerifySweep(sctxDry)
+	gotDry, _ := csDry.BatchV1().Jobs("batch").Get(t.Context(), "dry-resume-job", metav1.GetOptions{})
+	if gotDry.Spec.Suspend == nil || !*gotDry.Spec.Suspend {
+		t.Fatal("M10: resumeBatchObject must not unsuspend Job under dry-run")
+	}
 }

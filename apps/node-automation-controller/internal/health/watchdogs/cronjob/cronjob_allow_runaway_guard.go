@@ -164,6 +164,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameCronJobAllowRunawayGuard)
 	totalDeleted := 0
+targetLoop:
 	for _, cj := range targets {
 		if totalDeleted >= cjAllowMaxDeletesPerSweep {
 			log.Info("cronjob allow runaway cleanup capped for this sweep",
@@ -181,7 +182,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 		switch {
 		case unverifiable:
 			p.IncError(ctx)
-			return
+			break targetLoop
 		case !proceed:
 			continue
 		}

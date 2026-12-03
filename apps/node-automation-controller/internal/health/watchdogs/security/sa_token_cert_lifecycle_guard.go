@@ -432,8 +432,10 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 			UseTargetBreaker: true,
 		})
 		switch outcome {
-		case probefw.EvictUnverifiable, probefw.EvictDryRun, probefw.EvictSelfHealDisabled:
+		case probefw.EvictUnverifiable, probefw.EvictDryRun:
 			return
+		case probefw.EvictSelfHealDisabled:
+			continue
 		case probefw.EvictTargetCircuitOpen:
 			log.Info("DEFER: sa-token-401 pod bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey)

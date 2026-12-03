@@ -130,6 +130,10 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			if cr.GetNamespace() != "" {
 				crKey = cand.name + "/" + cr.GetNamespace() + "/" + cr.GetName()
 			}
+			if heal.ResolvePolicy(ctx, c.Policy).CheckDryRunAt(ctx, c.CS, cr, "migrate-cr-stored-version", now) {
+				allMigrated = false
+				continue
+			}
 			if !explicitOptIn && !c.FluxPatchGate(ctx, strings.ToLower(cand.kind), cr, crKey, now) {
 				allMigrated = false
 				log.Info("DEFER: FluxPatchGate blocked CR storage migration annotation patch",
@@ -142,6 +146,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				Obj:    cr,
 				Action: "migrate-cr-stored-version",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(pctx context.Context) error {
 				var ri interface {
 					Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*unstructured.Unstructured, error)

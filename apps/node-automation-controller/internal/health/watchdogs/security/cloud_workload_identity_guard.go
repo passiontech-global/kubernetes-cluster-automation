@@ -432,7 +432,7 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 		if node := nodeByName[pod.Spec.NodeName]; node == nil || !kube.NodeReady(node) {
 			continue
 		}
-		targetKey := cand.node + "/" + podKey
+		targetKey := kube.PodControllerKey(pod) + "/" + cand.node
 		selfHealKey := probefw.SelfHealKey(CheckNameCloudWorkloadIdentityGuard, targetKey)
 		if c.Heals.CooledDown(selfHealKey, cloudWIHealCooldown, now) {
 			continue

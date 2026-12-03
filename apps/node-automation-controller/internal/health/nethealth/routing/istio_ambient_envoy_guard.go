@@ -40,7 +40,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -215,7 +214,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 	for nodeName, cniPod := range cniPodByNode {
 		cnt := affectedByNode[nodeName]
 		if cnt < istioAmbientMinAffectedPods {
-			heal.RecordTargetHealthy(CheckNameIstioAmbientEnvoyGuard, nodeName)
+			c.RecordTargetHealthy(ctx, CheckNameIstioAmbientEnvoyGuard, nodeName)
 			continue
 		}
 		liveNodes[nodeName] = true
@@ -266,7 +265,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 		if c.Heals.CooledDown(healKey, istioAmbientHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameIstioAmbientEnvoyGuard, nodeName, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameIstioAmbientEnvoyGuard, nodeName, now); !allowed {
 			log.Info("DEFER: istio-cni-node target circuit open — bounce skipped",
 				"node", nodeName, "reason", reason)
 			continue
@@ -276,7 +275,7 @@ func (c *istioAmbientEnvoyGuardCheck) auditAmbientProbeDrops(
 			log.Info("ACTION: bounced istio-cni-node pod after sustained ambient probe drops",
 				"node", nodeName, "pod", cniPod.Namespace+"/"+cniPod.Name)
 		} else {
-			heal.RefundTarget(CheckNameIstioAmbientEnvoyGuard, nodeName, now)
+			c.RefundTarget(ctx, CheckNameIstioAmbientEnvoyGuard, nodeName, now)
 		}
 	}
 }

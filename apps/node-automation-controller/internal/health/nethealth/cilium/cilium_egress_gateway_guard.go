@@ -321,11 +321,11 @@ func (c *ciliumEgressGWGuardCheck) healWedgedAgents(
 	for _, cand := range cands {
 		pod := cand.pod
 		podKey := pod.Namespace + "/" + pod.Name
-		healKey := probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, podKey)
 		targetKey := kube.PodControllerKey(pod)
 		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
 			targetKey += "/" + cand.node
 		}
+		healKey := probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, targetKey)
 		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameCiliumEgressGatewayGuard,
 			HealKey:          healKey,

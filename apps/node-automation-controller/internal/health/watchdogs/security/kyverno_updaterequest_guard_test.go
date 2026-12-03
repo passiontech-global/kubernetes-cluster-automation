@@ -59,6 +59,13 @@ func makeKyvernoBGPod(ns, name string, created time.Time) *corev1.Pod {
 			Name:              name,
 			UID:               types.UID("uid-" + name),
 			CreationTimestamp: metav1.NewTime(created),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "kyverno-background-controller-rs",
+				UID:        "uid-kyverno-bg-rs",
+				Controller: func() *bool { b := true; return &b }(),
+			}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -361,6 +368,42 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if _, err := cs.CoreV1().Pods(customNS).Get(t.Context(), pod2.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod2 in custom namespace to be bounced after RecordTargetHealthy reset")
+		}
+	})
+
+	t.Run("standalone pod is never bounced and dry-run does not poison bouncedTargets", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED", "true")
+
+		standalone := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "kyverno",
+				Name:              "kyverno-background-controller-naked",
+				UID:               "uid-naked",
+				CreationTimestamp: metav1.NewTime(base.Add(-4 * time.Hour)),
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		cs := fake.NewSimpleClientset(standalone)
+		dyn := kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-pending", "Pending", base.Add(-45*time.Minute)))
+		d := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(d, base)
+		chk := NewKyvernoUpdateRequestGuard(d).(*kyvernoUpdateRequestGuardCheck)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), standalone.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("unowned standalone pod must never be bounced (L8): %v", err)
+		}
+
+		// Controlled pod under dry-run must NOT record bouncedTargets.
+		owned := makeKyvernoBGPod("kyverno", "kyverno-background-controller-owned", base.Add(-4*time.Hour))
+		cs2 := fake.NewSimpleClientset(owned)
+		d2 := probetest.NewDeps(cs2, kyvernoFakeDyn(makeKyvernoUR("kyverno.io/v2", "kyverno", "ur-pending", "Pending", base.Add(-45*time.Minute))))
+		probetest.FreezeNow(d2, base)
+		chk2 := NewKyvernoUpdateRequestGuard(d2).(*kyvernoUpdateRequestGuardCheck)
+		sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d2))
+		_ = chk2.Run(sctxDR)
+		probetest.VerifySweep(sctxDR)
+		if len(chk2.bouncedTargets) != 0 {
+			t.Fatalf("dry-run must not poison bouncedTargets (L8), got %v", chk2.bouncedTargets)
 		}
 	})
 }

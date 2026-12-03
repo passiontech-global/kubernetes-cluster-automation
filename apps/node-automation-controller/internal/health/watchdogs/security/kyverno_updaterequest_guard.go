@@ -359,10 +359,6 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 	}
 
 	targetKey := target.Namespace + "/" + kyvernoBGPodPrefix
-	if p.bouncedTargets == nil {
-		p.bouncedTargets = map[string]bool{}
-	}
-	p.bouncedTargets[targetKey] = true
 	healKey := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, targetKey)
 	proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: healKey, Cooldown: kyvernoURBounceCooldown, Now: now})
 	switch {
@@ -381,6 +377,11 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 	}
 	deleted, delErr := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, target, now)
 	if delErr != nil {
+		if apierrors.IsNotFound(delErr) || apierrors.IsForbidden(delErr) || apierrors.IsConflict(delErr) {
+			p.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
+			p.RefundGrant(ctx, now)
+			return
+		}
 		p.IncError(ctx)
 		log.Error(delErr, "kyverno-background-controller pod delete failed",
 			"pod", target.Namespace+"/"+target.Name)
@@ -391,6 +392,10 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		p.RefundGrant(ctx, now)
 		return
 	}
+	if p.bouncedTargets == nil {
+		p.bouncedTargets = map[string]bool{}
+	}
+	p.bouncedTargets[targetKey] = true
 	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameKyvernoUpdateRequestGuard).Inc()
 	rep.Find("healed: bounced " + target.Namespace + "/" + target.Name)
 	log.Info("ACTION: bounced kyverno-background-controller to unstick UpdateRequest backlog",
@@ -419,6 +424,7 @@ func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 func oldestRunningPodMatching(pods []corev1.Pod, ns, prefix string) *corev1.Pod {
 	wantPrefix := prefix + "-"
 	return heal.OldestRunningPodFunc(pods, func(pod *corev1.Pod) bool {
-		return (ns == "" || pod.Namespace == ns) && strings.HasPrefix(pod.Name, wantPrefix)
+		return metav1.GetControllerOf(pod) != nil &&
+			(ns == "" || pod.Namespace == ns) && strings.HasPrefix(pod.Name, wantPrefix)
 	})
 }

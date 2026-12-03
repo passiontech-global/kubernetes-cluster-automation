@@ -409,9 +409,9 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 	if restored == 0 {
 		p.RefundGrant(ctx, now)
 	}
-	if ok {
-		// Every restore patch landed — refresh the CronJob census
-		// for the checks still to run this sweep.
+	if restored > 0 {
+		// Refresh the CronJob census for checks still to run this sweep
+		// whenever at least one restore patch landed.
 		p.InvalidateCronJobs(ctx)
 	}
 	return ok

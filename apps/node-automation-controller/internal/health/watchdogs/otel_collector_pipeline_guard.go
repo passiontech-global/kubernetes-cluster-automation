@@ -95,17 +95,17 @@ var otelColPromQueries = []probefw.PromSweepQuery{
 	},
 	{
 		Name:     "send_failed_spans",
-		Query:    `sum by (namespace, exported_namespace, pod, job, service) (increase(otelcol_exporter_send_failed_spans_total[10m])) > 0`,
+		Query:    `sum by (namespace, exported_namespace, pod, job, service, status_code, http_status_code, code, reason, error) (increase(otelcol_exporter_send_failed_spans_total[10m])) > 0`,
 		Optional: false,
 	},
 	{
 		Name:     "send_failed_metrics",
-		Query:    `sum by (namespace, exported_namespace, pod, job, service) (increase(otelcol_exporter_send_failed_metric_points_total[10m])) > 0`,
+		Query:    `sum by (namespace, exported_namespace, pod, job, service, status_code, http_status_code, code, reason, error) (increase(otelcol_exporter_send_failed_metric_points_total[10m])) > 0`,
 		Optional: false,
 	},
 	{
 		Name:     "send_failed_logs",
-		Query:    `sum by (namespace, exported_namespace, pod, job, service) (increase(otelcol_exporter_send_failed_log_records_total[10m])) > 0`,
+		Query:    `sum by (namespace, exported_namespace, pod, job, service, status_code, http_status_code, code, reason, error) (increase(otelcol_exporter_send_failed_log_records_total[10m])) > 0`,
 		Optional: false,
 	},
 }

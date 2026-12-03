@@ -447,7 +447,11 @@ func (p *observabilityPipelineCheck) reconcileVMAgentQueue(
 		if !p.vmQueueEvictEnabled {
 			continue
 		}
-		healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "vmagent-queue/"+key)
+		ctrlKey := kube.PodControllerKey(pod)
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" && pod.Spec.NodeName != "" {
+			ctrlKey += "/" + pod.Spec.NodeName
+		}
+		healKey := probefw.SelfHealKey(CheckNameObservabilityPipelineGuard, "vmagent-queue/"+ctrlKey)
 		proceed, unverifiable, evicted, refused, evictErr := p.EvictPodV(
 			ctx, log, &p.vmQueueHeals, healKey, obsVMAgentEvictCooldown, pod, now)
 		if unverifiable {

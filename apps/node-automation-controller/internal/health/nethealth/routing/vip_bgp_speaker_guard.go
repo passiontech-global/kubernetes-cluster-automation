@@ -374,11 +374,11 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 			continue
 		}
 
-		healKey := probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, podKey)
 		targetKey := kube.PodControllerKey(pod)
 		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
 			targetKey += "/" + pod.Spec.NodeName
 		}
+		healKey := probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, targetKey)
 		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
 			Check:            CheckNameVIPBGPSpeakerGuard,
 			HealKey:          healKey,

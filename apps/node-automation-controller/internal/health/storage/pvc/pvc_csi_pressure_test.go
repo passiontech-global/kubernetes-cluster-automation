@@ -241,3 +241,40 @@ func TestPVCLifecycleCSINodeListErrorRecordsInfraAndSkipsBlindTaint(t *testing.T
 		t.Fatal("must NOT taint node blindly when AllNodes failed and self-heal=disabled could not be inspected")
 	}
 }
+
+func TestPVCLifecycleCSINodeSkipsAlreadyTaintedNode(t *testing.T) {
+	csiVolumePressureGauge.Reset()
+	t.Cleanup(csiVolumePressureGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_CSI_PRESSURE_TAINT_ENABLED", "true")
+
+	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "default-sc", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}, Provisioner: "ebs.csi"}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-already-tainted"},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{Key: csiVolumePressureTaint, Value: "true", Effect: corev1.TaintEffectPreferNoSchedule}},
+		},
+	}
+	csiNode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-already-tainted"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{{Name: "ebs.csi.aws.com", Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))}}},
+		},
+	}
+	cs := fake.NewSimpleClientset(sc, node, csiNode)
+	for i := range 9 {
+		_, _ = cs.StorageV1().VolumeAttachments().Create(t.Context(), &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("va-tainted-%d", i)},
+			Spec:       storagev1.VolumeAttachmentSpec{NodeName: "worker-already-tainted", Attacher: "ebs.csi.aws.com", Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv")}},
+		}, metav1.CreateOptions{})
+	}
+	var patches atomic.Int32
+	cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		patches.Add(1)
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	_ = probetest.Drive(t, t.Context(), p, NewPVCLifecycleGuardCheck(p))
+	if patches.Load() != 0 {
+		t.Fatalf("expected 0 node patch calls for already-tainted node (M16), got %d", patches.Load())
+	}
+}

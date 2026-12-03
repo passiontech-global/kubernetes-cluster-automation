@@ -308,6 +308,9 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 	if !p.cfg.enforce {
 		return "spec drifted (enforce off)", false
 	}
+	if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, existing, "update-apf-plc", now) {
+		return "spec drifted (dry-run)", false
+	}
 	if !p.FluxPatchGate(ctx, "prioritylevelconfiguration", existing,
 		"prioritylevelconfiguration/"+apfShieldPLCName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
@@ -321,6 +324,7 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 		Obj:    existing,
 		Action: "update-apf-plc",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, uerr := plcs.Update(pctx, existing, metav1.UpdateOptions{})
 		return uerr
@@ -386,6 +390,9 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 	if !p.cfg.enforce {
 		return "spec drifted (enforce off)", false
 	}
+	if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, existing, "update-apf-flowschema", now) {
+		return "spec drifted (dry-run)", false
+	}
 	if !p.FluxPatchGate(ctx, "flowschema", existing,
 		"flowschema/"+apfShieldFlowSchemaName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
@@ -399,6 +406,7 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 		Obj:    existing,
 		Action: "update-apf-flowschema",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, uerr := fss.Update(pctx, existing, metav1.UpdateOptions{})
 		return uerr

@@ -304,10 +304,9 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 		return
 	}
 
-	limit := min(len(pending), kmsMigMaxPatchesPerPass)
 	patched := 0
 	attempted := 0
-	for i := 0; i < limit; i++ {
+	for i := 0; i < len(pending) && attempted < kmsMigMaxPatchesPerPass; i++ {
 		item := &pending[i]
 		sec := &item.meta
 		payload, err := kube.MergePatchAnnos(map[string]any{
@@ -322,6 +321,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 			Obj:    sec,
 			Action: "kms-reencrypt-secret",
 			Now:    now,
+			Policy: c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.CS.CoreV1().Secrets(sec.Namespace).Patch(
 				pctx, sec.Name, types.MergePatchType, payload, metav1.PatchOptions{},

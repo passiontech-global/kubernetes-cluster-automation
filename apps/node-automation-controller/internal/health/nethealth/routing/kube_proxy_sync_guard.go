@@ -266,7 +266,7 @@ func (c *kubeProxySyncGuardCheck) Run(ctx context.Context) probefw.Result {
 			} else {
 				c.syncStreaks.Reset(nodeName)
 				if pod := podByNode[nodeName]; pod != nil {
-					heal.RecordTargetHealthy(CheckNameKubeProxySyncGuard, kubeProxyTargetKey(pod, nodeName))
+					c.RecordTargetHealthy(ctx, CheckNameKubeProxySyncGuard, kubeProxyTargetKey(pod, nodeName))
 				}
 			}
 		}
@@ -558,7 +558,7 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 			continue
 		}
 
-		if allowed, reason := heal.TryAcquireTarget(CheckNameKubeProxySyncGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameKubeProxySyncGuard, targetKey, now); !allowed {
 			log.Info("DEFER: kube-proxy bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "node", nodeName, "target", targetKey, "reason", reason)
 			continue
@@ -566,7 +566,7 @@ func (c *kubeProxySyncGuardCheck) maybeBounceWedgedPod(
 
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameKubeProxySyncGuard, TargetKey: targetKey, Pod: pod, Cooldown: kubeProxyHealCooldown, Now: now, Scope: heal.ScopeNode})
 		if !deleted {
-			heal.RefundTarget(CheckNameKubeProxySyncGuard, targetKey, now)
+			c.RefundTarget(ctx, CheckNameKubeProxySyncGuard, targetKey, now)
 			// If dry-run suppressed the mutation, stop this sweep rather than
 			// attempting a second pod.
 			if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameKubeProxySyncGuard)) {

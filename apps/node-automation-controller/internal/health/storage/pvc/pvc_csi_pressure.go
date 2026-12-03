@@ -114,14 +114,21 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 		}
 		switch {
 		case anyAtOrAbove90:
-			if c.csiTaintEnabled && c.maybeTaintCSIPressureNode(ctx, log, now, cn.Name) {
-				nodesDirty = true
+			if c.csiTaintEnabled {
+				if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
+					continue
+				}
+				if c.maybeTaintCSIPressureNode(ctx, log, now, cn.Name) {
+					nodesDirty = true
+				}
 			}
 		case hasMeasuredDriver && allBelow80:
 			if node := nodeByName[cn.Name]; node != nil && kube.HasTaint(node.Spec.Taints, csiVolumePressureTaint) {
 				if c.maybeUntaintCSIPressureNode(ctx, log, now, node) {
 					nodesDirty = true
 				}
+			} else {
+				c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, cn.Name)
 			}
 		}
 	}
@@ -162,6 +169,7 @@ func (c *pvcLifecycleGuardCheck) maybeUntaintCSIPressureNode(
 	default:
 		c.csiHeals.Stamp(ck, now)
 		c.csiHeals.Forget(probefw.SelfHealKey(CheckNamePVCLifecycleGuard, "csinode/"+node.Name))
+		c.RecordTargetHealthy(ctx, CheckNamePVCLifecycleGuard, node.Name)
 		log.Info("UNTAINT: removed CSINode volume-pressure PreferNoSchedule taint (<80% attachments)",
 			"node", node.Name, "taint", csiVolumePressureTaint)
 		return true

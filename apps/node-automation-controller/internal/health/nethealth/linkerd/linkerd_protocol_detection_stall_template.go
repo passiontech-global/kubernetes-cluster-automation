@@ -293,7 +293,10 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 			"kind", kind, "workload", ns+"/"+name)
 		return false, false, false, false // no API call — clean deferral
 	}
-	if !heal.FluxPatchGate(kind, obj, "linkerd-opaque/"+kind+"/"+ns+"/"+name, now) {
+	if heal.ResolvePolicy(ctx, p.Policy).CheckDryRunAt(ctx, p.CS, obj, "patch-linkerd-opaque-ports", now) {
+		return false, false, false, false
+	}
+	if !p.FluxPatchGate(ctx, kind, obj, "linkerd-opaque/"+kind+"/"+ns+"/"+name, now) {
 		log.Info("skip heal: Flux Heal-Revert Loop detected — linkerd template patch deferred",
 			"kind", kind, "workload", ns+"/"+name)
 		return false, false, true, false

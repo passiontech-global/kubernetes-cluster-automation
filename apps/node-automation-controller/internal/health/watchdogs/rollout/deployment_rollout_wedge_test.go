@@ -862,3 +862,57 @@ func TestRolloutWedgeAntiAffinityMaxSurgeDeadlock(t *testing.T) {
 		}
 	})
 }
+
+func TestRolloutWedgeStage3H1DryRunBeforeFluxAndH36dInRamStampOnStampErr(t *testing.T) {
+	base := time.Now()
+	fluxManaged := []metav1.ManagedFieldsEntry{{
+		Manager:    "kustomize-controller",
+		Operation:  metav1.ManagedFieldsOperationApply,
+		APIVersion: "apps/v1",
+	}}
+	heal.ConfigureFluxConflictLoop(1, 2*time.Hour)
+	var fluxHits int
+	heal.SetFluxConflictHook(func(heal.FluxConflictSignal) { fluxHits++ })
+	t.Cleanup(func() {
+		heal.ConfigureFluxConflictLoop(0, 0)
+		heal.SetFluxConflictHook(nil)
+	})
+
+	dep := wedgeDep("apps", "flux-dry", 3, "ProgressDeadlineExceeded",
+		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
+	dep.ManagedFields = fluxManaged
+	cs := fake.NewSimpleClientset(dep)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, base)
+	chk := &deploymentRolloutWedgeCheck{Deps: d}
+
+	// H1: dry-run must skip before FluxPatchGate so fluxHits stays 0.
+	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d))
+	_ = chk.Run(sctxDR)
+	probetest.VerifySweep(sctxDR)
+	if fluxHits != 0 {
+		t.Fatalf("H1 dry-run must not trigger FluxPatchGate, got fluxHits=%d", fluxHits)
+	}
+
+	// H36d: if the first nudge patch executes and the follow-up StampPersisted patch fails,
+	// p.nudgeHeals must STILL be stamped in RAM.
+	depStamp := wedgeDep("apps", "stamp-fail", 3, "ProgressDeadlineExceeded",
+		corev1.ConditionFalse, rolloutWedgeMinAge+time.Minute)
+	cs2 := fake.NewSimpleClientset(depStamp)
+	var patchCount int
+	cs2.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
+		patchCount++
+		if patchCount == 2 {
+			return true, nil, errors.New("transient stamp error")
+		}
+		return false, nil, nil
+	})
+	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	probetest.FreezeNow(d2, base)
+	chk2 := &deploymentRolloutWedgeCheck{Deps: d2}
+	_ = probetest.Drive(t, t.Context(), d2, chk2)
+	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "apps/stamp-fail")
+	if !chk2.nudgeHeals.CooledDown(ck, rolloutWedgeNudgeCooldown, base.Add(time.Minute)) {
+		t.Fatal("H36d: nudgeHeals must be stamped in RAM even when StampPersisted returns error")
+	}
+}

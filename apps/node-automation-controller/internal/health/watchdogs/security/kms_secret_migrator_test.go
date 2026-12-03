@@ -2,6 +2,7 @@ package security
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -179,5 +180,38 @@ func TestKMSSecretMigratorConflictRefundsBudgetAndSkipsIncError(t *testing.T) {
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("409 Conflict on secret patch must refund fleet budget grant")
+	}
+}
+
+func TestKMSSecretMigratorNoHeadOfLineStarvation(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_TARGET_KEY_ID", "kek-v3")
+	t.Setenv("NODE_AUTOMATION_KMS_MIGRATION_HEAL_ENABLED", "true")
+
+	var objs []runtime.Object
+	for i := range kmsMigMaxPatchesPerPass {
+		objs = append(objs, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "default",
+				Name:        fmt.Sprintf("aaa-optout-%02d", i),
+				Annotations: map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled},
+			},
+		})
+	}
+	eligible := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "zzz-eligible"},
+	}
+	objs = append(objs, eligible)
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	chk := NewKMSSecretMigrator(p)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	got, err := cs.CoreV1().Secrets("default").Get(t.Context(), "zzz-eligible", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get eligible secret: %v", err)
+	}
+	if got.Annotations[kube.AnnoKMSKeyGeneration] != "kek-v3" {
+		t.Fatalf("eligible secret starved behind leading self-heal=disabled secrets (M16): annos=%v", got.Annotations)
 	}
 }

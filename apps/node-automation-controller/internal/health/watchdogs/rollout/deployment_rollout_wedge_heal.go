@@ -195,19 +195,15 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 			"deployment", ns+"/"+name)
 		return false, nil
 	}
-	if !p.FluxPatchGate(ctx, "deployment", d, CheckNameDeploymentRolloutWedge+":"+ns+"/"+name, now) {
-		kube.ReleaseWorkloadKey(ctx, wKey)
-		p.RefundGrant(ctx, now)
-		log.Info("SKIP: rollout wedge nudge — Flux Heal-Revert Loop",
-			"deployment", ns+"/"+name)
-		return false, nil
-	}
 	patch := kube.RestartTemplatePatch(now)
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            p.CS,
 		Obj:           d,
 		Action:        "nudge-deployment-rollout",
 		Now:           now,
+		Policy:        p.Policy,
+		FluxKind:      "deployment",
+		FluxKey:       CheckNameDeploymentRolloutWedge + ":" + ns + "/" + name,
 		BudgetGranted: true,
 	}, func(ctx context.Context) error {
 		_, perr := p.CS.AppsV1().Deployments(ns).Patch(ctx, name,
@@ -225,6 +221,9 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 		kube.ReleaseWorkloadKey(ctx, wKey)
 		return false, nil
 	}
+	// H36d: stamp in-RAM cooldown unconditionally once the nudge patch executed
+	// so transient StampPersisted errors do not allow an uncooled repeat nudge.
+	p.nudgeHeals.Stamp(ck, now)
 	if err := heal.StampPersisted(ctx, d,
 		func(ctx context.Context, data []byte) error {
 			_, err := heal.PatchObject(ctx, heal.MutationOpts{
