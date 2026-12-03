@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -101,9 +102,7 @@ func (c *cyc) hubMetricsNodeExporter() {
 			// included); the runner sees host paths, not HostRoot-joined.
 			// runLong: dep resolution on a slow-egress VM outlives the
 			// interactive budget.
-			_, err := c.r.runLong(c.ctx, "env", "DEBIAN_FRONTEND=noninteractive",
-				"apt-get", "install", "-y", hostDeb)
-			return err
+			return converge.AptInstall(c.ctx, c.r.runLong, hostDeb)
 		},
 		installErr: func(c *cyc, _ string, err error) {
 			c.err("hub-metrics-fw: node_exporter deb install failed",

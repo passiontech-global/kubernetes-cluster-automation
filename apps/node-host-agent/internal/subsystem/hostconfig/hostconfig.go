@@ -356,6 +356,10 @@ type Reconciler struct {
 	dpkgMu    sync.Mutex
 	dpkgStamp dpkgStatusStamp
 	dpkgCache map[string]dpkgQueryResult
+
+	hostSeam converge.Host
+	sysdSeam converge.Systemd
+	opsSeam  hostOps
 }
 
 type dpkgStatusStamp struct {
@@ -379,6 +383,9 @@ func (r *Reconciler) noteErr(err error) {
 func New(cfg Config, reg prometheus.Registerer) (*Reconciler, error) {
 	cfg.applyDefaults()
 	r := &Reconciler{cfg: cfg}
+	r.hostSeam = converge.Host{Root: cfg.HostRoot}
+	r.sysdSeam = r.buildSysd()
+	r.opsSeam = hostOps{r}
 	// Dir is the hp()-joined shared latch dir (resolved once —
 	// HostRoot never changes afterwards), not the dep-spliced
 	// WatchdogStateDir, and there is no log file.

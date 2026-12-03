@@ -36,10 +36,15 @@ func (r *Reconciler) downloadDir() string {
 	return r.cfg.DownloadDir
 }
 
-// host is the managed-file seam the generic verbs run through —
-// built per call because tests re-stub cfg.Runner/cfg.CmdTimeout
-// after New().
-func (r *Reconciler) host() converge.Host { return converge.Host{Root: r.cfg.HostRoot} }
+// host returns the managed-file seam cached at New(), falling back to
+// a fresh converge.Host when tests construct &Reconciler{} directly or
+// mutate cfg.HostRoot after New().
+func (r *Reconciler) host() converge.Host {
+	if r.hostSeam.Root == r.cfg.HostRoot && r.hostSeam.Root != "" {
+		return r.hostSeam
+	}
+	return converge.Host{Root: r.cfg.HostRoot}
+}
 
 // sysctlWriter targets sysfs/sysctl files using HostRoot + ProcRoot
 // and falls back to r.run when direct writes fail.
@@ -53,11 +58,18 @@ func (r *Reconciler) sysctlWriter() hostexec.SysctlWriter {
 	}
 }
 
-// sysd is the systemctl verb seam, same lazy-build reasoning as host.
-// When Runner is a production NsenterRunner/DirectRunner and Config
-// carries a *systemd.Client, verbs route through Client (D-Bus first,
-// CLI fallback); test Runners stay on the Runner seam.
+// sysd returns the systemctl verb seam: inside a cycle it reuses the
+// per-cycle Systemd built at CycleWithErrors start; outside a cycle
+// (New-only or post-New test mutations of cfg.Runner/cfg.CmdTimeout)
+// it builds from the live cfg.
 func (r *Reconciler) sysd() converge.Systemd {
+	if r.cur != nil && r.cur.sysdReady {
+		return r.cur.sysd
+	}
+	return r.buildSysd()
+}
+
+func (r *Reconciler) buildSysd() converge.Systemd {
 	var client *systemd.Client
 	switch r.cfg.Runner.(type) {
 	case NsenterRunner, DirectRunner:

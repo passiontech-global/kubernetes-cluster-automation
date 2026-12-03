@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -116,12 +117,7 @@ func (c *cyc) groupAPILBVM() {
 	// dpkg-query gates the install: converge used to fork apt every
 	// cycle even with socat+curl already satisfied — and the two
 	// status probes share one dpkg-query fork now (Wave-4).
-	missing := c.dpkgMissing(ctx, "socat", "curl")
-	if len(missing) > 0 {
-		argv := append([]string{"apt-get", "install", "-y"}, missing...)
-		_, _ = r.runLong(ctx, "env", append(
-			[]string{"DEBIAN_FRONTEND=noninteractive"}, argv...)...)
-	}
+	_, _ = converge.EnsureAptPackages(ctx, r.dpkgQuery, r.runLong, "socat", "curl")
 
 	// tmpfiles.d: recreate the bind-mount source owned by the
 	// container's haproxy uid on every boot (/run is tmpfs — docker

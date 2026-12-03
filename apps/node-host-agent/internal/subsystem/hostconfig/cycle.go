@@ -50,7 +50,7 @@ func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
 			"varsDir", r.cfg.VarsDir, "node", r.cfg.NodeName, "error", err)
 		return 1
 	}
-	c := &cyc{r: r, ctx: ctx, t: t}
+	c := &cyc{r: r, ctx: ctx, t: t, sysd: r.buildSysd(), sysdReady: true}
 	// Managed-op helpers (writeManaged/removeManaged/ensureDir/
 	// systemctl actions) attribute their failures to the active cycle
 	// via r.cur — cycles run on a single goroutine.
@@ -81,20 +81,21 @@ func (r *Reconciler) CycleWithErrors(ctx context.Context) int {
 }
 
 type cyc struct {
-	r    *Reconciler
-	ctx  context.Context
-	t    *topology.Topology
-	errs int // errors observed so far this cycle (all groups + vars)
+	r         *Reconciler
+	ctx       context.Context
+	t         *topology.Topology
+	sysd      converge.Systemd
+	sysdReady bool
+	errs      int // errors observed so far this cycle (all groups + vars)
 	// journaldRestarted is set by journaldStorage when it bounced
 	// systemd-journald this cycle (drop-in or journal-dir change) —
 	// journaldIntegrity's silent-journald remedy reads it so one
 	// converge never spends the restart budget on a second bounce.
 	journaldRestarted bool
-	// tplCtxMemo caches the template var context for the cycle —
-	// tplCtx embeds live probes (api_lb_probe_reachable dials every
-	// backend, zoneSerial hashes the topology) and five groups
-	// render against it; one build per converge is enough.
-	tplCtxMemo map[string]any
+	// tplViewMemo caches the static typed TemplateView for the cycle —
+	// built once per converge without live probe results; groupAPILB
+	// layers ProbeReachable onto a copy via WithProbeReachable.
+	tplViewMemo *topology.TemplateView
 	// monoNow overrides CLOCK_MONOTONIC in unit tests for binaryNewerThanService.
 	monoNow func() (time.Duration, error)
 }
@@ -200,37 +201,6 @@ func (c *cyc) dpkgVersionSatisfied(ctx context.Context, pkg, minVer string) bool
 	return err == nil
 }
 
-// dpkgMissing reports which of pkgs are not fully installed — the
-// batched dpkg-query shape of dpkgInstalled: one fork probes the
-// whole set (dpkg-query prints one line per requested package;
-// unknown packages just miss from the output). Run it before any
-// install of the same group so the statuses read consistently.
-func (c *cyc) dpkgMissing(ctx context.Context, pkgs ...string) []string {
-	args := append([]string{"-W", "-f=${binary:Package}\t${Status}\n"}, pkgs...)
-	out, _ := c.r.dpkgQuery(ctx, args...)
-	seen := map[string]bool{}
-	for ln := range strings.SplitSeq(out, "\n") {
-		f := strings.Split(ln, "\t")
-		if len(f) != 2 {
-			continue
-		}
-		// binary:Package prints the arch qualifier when
-		// multi-arch-relevant ("libc6:amd64") — strip it.
-		name := f[0]
-		if i := strings.IndexByte(name, ':'); i >= 0 {
-			name = name[:i]
-		}
-		seen[name] = strings.Contains(f[1], "install ok installed")
-	}
-	var missing []string
-	for _, p := range pkgs {
-		if !seen[p] {
-			missing = append(missing, p)
-		}
-	}
-	return missing
-}
-
 func (c *cyc) vb(name string) bool { return c.t.Vars.Bool(name) }
 
 func (c *cyc) vl(name string) []any { return c.t.Vars.List(name) }
@@ -274,7 +244,12 @@ func (o hostOps) RestartService(ctx context.Context, u string) {
 	o.r.restartService(ctx, u)
 }
 
-func (r *Reconciler) ops() converge.Ops { return hostOps{r} }
+func (r *Reconciler) ops() converge.Ops {
+	if r.opsSeam.r != nil {
+		return r.opsSeam
+	}
+	return hostOps{r}
+}
 
 // checkedDeploy is the candidate-staging validate-then-promote half
 // of applyNftUnit, shared by the haproxy/nft deploys in groupAPILB —
@@ -311,141 +286,36 @@ func (c *cyc) applyNftUnit(name, path string, content []byte, desc string) {
 	}
 }
 
-// tplCtx builds the interdc_* var context the .j2 templates expect.
-// Memoized per cycle: the context embeds live probe results
-// (api_lb_probe_reachable dials each backend) that cannot meaningfully
-// change mid-converge, and five groups render against it.
+// tplView builds and memoizes the static topology.TemplateView for
+// this cycle, keeping dynamic probe results separate from the cached
+// static projection.
+func (c *cyc) tplView() *topology.TemplateView {
+	if c.tplViewMemo != nil {
+		return c.tplViewMemo
+	}
+	c.tplViewMemo = c.t.TemplateContext(topology.TemplateOptions{
+		Hostname:             c.r.cfg.NodeName,
+		NebulaDirectTCPPorts: c.nebulaDirectTCPPorts(),
+		APILBBackends:        c.apiLBBackendList(),
+		APILBExtraLanes:      c.apiLBExtraLaneList(),
+		Fail2banIgnoreIP:     c.fail2banIgnoreIP(),
+	})
+	return c.tplViewMemo
+}
+
+// tplCtx returns a fresh template var map for the static cycle view.
 func (c *cyc) tplCtx() map[string]any {
-	if c.tplCtxMemo != nil {
-		return c.tplCtxMemo
-	}
-	t := c.t
-	lh := jinja.NewOMap()
-	for _, l := range t.Lighthouses {
-		m := jinja.NewOMap()
-		m.Set("marker", l.Marker)
-		m.Set("ip", l.IP)
-		lh.Set(l.Name, m)
-	}
-	var routes []any
-	for _, u := range t.UnsafeRoutes {
-		m := jinja.NewOMap()
-		m.Set("route", u.Route)
-		m.Set("via", u.Via)
-		m.Set("metric", u.Metric)
-		m.Set("install", false)
-		routes = append(routes, m)
-	}
-	relayMap := jinja.NewOMap()
-	for name, es := range t.RelayMap {
-		var l []any
-		for _, e := range es {
-			m := jinja.NewOMap()
-			m.Set("ip", e.IP)
-			l = append(l, m)
-		}
-		relayMap.Set(name, &jinja.List{V: l})
-	}
-	get := func(name string) any {
-		v := c.t.Vars.Get(name)
-		return v
-	}
-	strv := func(name, def string) any {
-		return c.t.Vars.StrDef(name, def)
-	}
-	txQueue := c.t.Vars.Int("interdc_nebula_tx_queue")
-	if txQueue <= 0 {
-		txQueue = 4096
-	}
-	c.tplCtxMemo = map[string]any{
-		"interdc_node":                 t.Node,
-		"interdc_nebula_node":          t.Node,
-		"interdc_nodes":                t.Nodes,
-		"interdc_markers":              omapOf(t.Markers),
-		"interdc_nebula_net":           strv("interdc_nebula_net", "interdc"),
-		"interdc_nebula_dev":           strv("interdc_nebula_dev", "neb1"),
-		"interdc_nebula_port":          get("interdc_nebula_port"),
-		"interdc_nebula_mtu":           get("interdc_nebula_mtu"),
-		"interdc_nebula_tx_queue":      txQueue,
-		"interdc_nebula_stats_listen":  strv("interdc_nebula_stats_listen", "127.0.0.1:9800"),
-		"interdc_nebula_table_pub":     get("interdc_nebula_table_pub"),
-		"interdc_nebula_table_marker":  get("interdc_nebula_table_marker"),
-		"interdc_marker_base":          strv("interdc_marker_base", "172.29.0"),
-		"interdc_nebula_lighthouses":   lh,
-		"interdc_nebula_am_lighthouse": t.AmLighthouse,
-		"interdc_nebula_am_relay":      t.AmRelay,
-		"interdc_nebula_relays":        &jinja.List{V: strSliceToAny(t.NebulaRelayIPs)},
-		"interdc_nebula_unsafe_routes": &jinja.List{V: routes},
-		"interdc_relay_map":            relayMap,
-		"interdc_targets":              &jinja.List{V: strSliceToAny(t.Targets)},
-		"interdc_egress_relays":        &jinja.List{V: strSliceToAny(t.EgressRelays)},
-		"nebula_direct_tcp_ports":      &jinja.List{V: strSliceToAny(c.nebulaDirectTCPPorts())},
-		"interdc_overlay":              t.Overlay,
-		"interdc_dns_zone":             t.Zone,
-		"interdc_dns_resolvers":        &jinja.List{V: strSliceToAny(t.DNSResolvers)},
-		"interdc_stub_public_upstream": strv("interdc_stub_public_upstream", "1.1.1.1 8.8.8.8"),
-		"cp_endpoint":                  c.v("cp_endpoint"),
-		// Sanitized views — the template renders name/addr/port
-		// verbatim into haproxy.cfg directives, so only entries
-		// passing the apilb identifier/addr/port gates reach it
-		// (group_apilb.go; the nft DNAT set derives from the same
-		// validated lanes).
-		"api_lb_backends":    c.apiLBBackendList(),
-		"api_lb_extra_lanes": c.apiLBExtraLaneList(),
-		"api_lb_vip_ip":      c.v("api_lb_vip_ip"),
-		// api_lb_probe_reachable stays EMPTY here: tplCtx is first
-		// built by groupNebula (T5b) — before Nebula/routes exist —
-		// so probing now would dial dead backends and misattribute
-		// the failures to group="nebula". groupAPILB fills the key
-		// with a fresh probeReachable() right before it renders.
-		"api_lb_probe_reachable":  &jinja.List{},
-		"fail2ban_ignoreip":       c.fail2banIgnoreIP(),
-		"interdc_hub_zone_serial": c.zoneSerial(),
-		"ansible_facts":           map[string]any{"hostname": c.r.cfg.NodeName},
-	}
-	return c.tplCtxMemo
+	return c.tplView().ToMap()
 }
 
-func omapOf(m map[string]string) *jinja.OMap {
-	o := jinja.NewOMap()
-	for k, v := range m {
-		o.Set(k, v)
-	}
-	return o
-}
-
-func strSliceToAny(in []string) []any {
-	out := make([]any, len(in))
-	for i, s := range in {
-		out[i] = s
-	}
-	return out
+// tplCtxWithProbes returns a fresh template var map layered with live
+// probe results, without mutating the shared static TemplateView.
+func (c *cyc) tplCtxWithProbes(reachable []string) map[string]any {
+	return c.tplView().WithProbeReachable(reachable).ToMap()
 }
 
 func topologyPlain(v any) any {
-	switch t := v.(type) {
-	case *jinja.OMap:
-		m := map[string]any{}
-		for _, k := range t.Keys() {
-			vv, _ := t.Get(k)
-			m[k] = topologyPlain(vv)
-		}
-		return m
-	case *jinja.List:
-		out := make([]any, len(t.V))
-		for i, x := range t.V {
-			out[i] = topologyPlain(x)
-		}
-		return out
-	case []any:
-		out := make([]any, len(t))
-		for i, x := range t {
-			out[i] = topologyPlain(x)
-		}
-		return out
-	default:
-		return v
-	}
+	return topology.Plain(v)
 }
 
 // sha256FileOK verifies a staged/downloaded archive against its pin.

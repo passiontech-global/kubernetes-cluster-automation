@@ -46,13 +46,8 @@ func (c *cyc) groupAPILB() {
 		logger().Warn("T12: kubelet.conf unreadable — skipping server-URL check",
 			"path", "/var/lib/k0s/kubelet.conf", "error", err)
 	}
-	tctx := c.tplCtx()
-	// Probe lazily HERE (T12): tplCtx memoized at T5b would carry a
-	// pre-Nebula/pre-route dial result, and the dials belong to this
-	// group's error accounting anyway. Mutating the shared memo is
-	// safe — the fresh value is strictly better for any later
-	// consumer of the same key.
-	tctx["api_lb_probe_reachable"] = &jinja.List{V: strSliceToAny(c.probeReachable())}
+	// Probe lazily HERE (T12) without mutating the shared base view.
+	tctx := c.tplCtxWithProbes(c.probeReachable())
 	cfg, err := r.render("api-local-lb.haproxy.cfg.j2", tctx)
 	if err != nil {
 		c.err("T12 render", "error", err)
@@ -100,9 +95,7 @@ func (c *cyc) groupAPILB() {
 			install: func(c *cyc, _ string) error {
 				// runLong: dep resolution on slow egress outlives the
 				// interactive budget.
-				_, err := c.r.runLong(c.ctx, "env", "DEBIAN_FRONTEND=noninteractive",
-					"apt-get", "install", "-y", hostDeb)
-				return err
+				return converge.AptInstall(c.ctx, c.r.runLong, hostDeb)
 			},
 			installErr: func(c *cyc, _ string, err error) {
 				c.err("T12: haproxy deb install failed — api-local-lb setup skipped",
@@ -148,12 +141,9 @@ func (c *cyc) groupAPILB() {
 		// and only when nftables isn't already installed (the
 		// dpkg-query gate keeps converge from forking apt every
 		// cycle).
-		if !c.dpkgInstalled(ctx, "nftables") {
-			if _, err := r.runLong(ctx, "env", "DEBIAN_FRONTEND=noninteractive",
-				"apt-get", "install", "-y", "nftables"); err != nil {
-				c.err("T12: nftables install failed — nft -c may fail below",
-					"error", err)
-			}
+		if _, err := converge.EnsureAptPackages(ctx, r.dpkgQuery, r.runLong, "nftables"); err != nil {
+			c.err("T12: nftables install failed — nft -c may fail below",
+				"error", err)
 		}
 		var rules strings.Builder
 		for _, p := range ports {

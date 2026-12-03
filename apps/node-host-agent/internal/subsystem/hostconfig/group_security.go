@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostconfig/converge"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
@@ -22,8 +23,7 @@ func (c *cyc) groupSecurity() {
 			// (api-lb parity): writing the jail and probing services
 			// against a missing package would error every cycle with
 			// a half-applied state.
-			if _, err := r.runLong(ctx, "env", "DEBIAN_FRONTEND=noninteractive",
-				"apt-get", "install", "-y", "fail2ban"); err != nil {
+			if err := converge.AptInstall(ctx, r.runLong, "fail2ban"); err != nil {
 				c.err("security: fail2ban install failed — jail will not apply",
 					"error", err)
 				return

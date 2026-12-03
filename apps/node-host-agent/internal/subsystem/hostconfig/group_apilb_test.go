@@ -42,10 +42,9 @@ api_lb_backends:
 		t.Fatal(err)
 	}
 	c := loadCyc(t, r, vars, "node-b")
-	// tplCtx leaves api_lb_probe_reachable empty — groupAPILB fills
-	// it lazily at T12; mirror that here.
-	tctx := c.tplCtx()
-	tctx["api_lb_probe_reachable"] = &jinja.List{V: strSliceToAny(c.probeReachable())}
+	// tplCtx leaves api_lb_probe_reachable empty — groupAPILB layers
+	// probe results lazily at T12 without mutating the shared view.
+	tctx := c.tplCtxWithProbes(c.probeReachable())
 	cfg, err := r.render("api-local-lb.haproxy.cfg.j2", tctx)
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -62,8 +61,10 @@ api_lb_backends:
 	// render simulates the next cycle's probe.
 	reachable["10.0.2.99:6443"] = true
 	c = loadCyc(t, r, vars, "node-b")
-	tctx = c.tplCtx()
-	tctx["api_lb_probe_reachable"] = &jinja.List{V: strSliceToAny(c.probeReachable())}
+	tctx = c.tplCtxWithProbes(c.probeReachable())
+	if staticProbes := c.tplCtx()["api_lb_probe_reachable"].(*jinja.List); len(staticProbes.V) != 0 {
+		t.Fatalf("tplCtxWithProbes mutated static tplCtx: %v", staticProbes.V)
+	}
 	cfg2, err := r.render("api-local-lb.haproxy.cfg.j2", tctx)
 	if err != nil {
 		t.Fatal(err)

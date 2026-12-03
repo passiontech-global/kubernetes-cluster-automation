@@ -1,6 +1,6 @@
-// sync.go — syncTarget, the per-target converge steps: binary,
-// config mirrors, api-lb credentials, then the systemd unit and its
-// enable/restart action — the hub_converge play order.
+// sync.go — syncTarget, decomposed into explicit plan + execute stages
+// (planTargetSync -> prepareHost -> syncArtifacts -> pruneRemoteMirrors
+// -> reconcileService) — the hub_converge play order.
 package hubsync
 
 import (
@@ -21,19 +21,94 @@ import (
 
 const staleRestartCooldown = 30 * time.Minute
 
-// dirProber is an optional fast path implemented by sshConn: one SSH
-// session batches all mirror `ls -1pA` listings and orphan-tmp `find`
-// scans into a single round-trip.
-type dirProber interface {
-	ProbeDirs(ctx context.Context, lsDirs, orphanDirs []string) (ls, orphans map[string][]string, err error)
+// BatchProber is an optional fast path implemented by sshConn: one SSH
+// session batches all mirror `ls -1pA` listings, orphan-tmp `find`
+// scans, and the active service's running binary/start-time probe into
+// a single round-trip so steady-state syncTarget keeps its <=4 session
+// budget while catching partial-upgrade stale processes.
+type BatchProber interface {
+	ProbeHost(ctx context.Context, lsDirs, orphanDirs []string, svc, remoteBin, unitPath string) (ls, orphans map[string][]string, stale bool, err error)
 }
 
-// hostProber extends dirProber to also probe the active service's
-// running binary/start time inside the same single SSH session, so
-// steady-state syncTarget keeps its <=4 session budget while catching
-// partial-upgrade stale processes.
-type hostProber interface {
-	ProbeHost(ctx context.Context, lsDirs, orphanDirs []string, svc, remoteBin, unitPath string) (ls, orphans map[string][]string, stale bool, err error)
+type mirrorPlan struct {
+	dirMirror
+	names  []string
+	rpaths []string
+	err    error
+}
+
+type targetSyncPlan struct {
+	prof       roleProfile
+	svc        string
+	varsNames  []string
+	varsPaths  []string
+	varsErr    error
+	mPlans     []mirrorPlan
+	orphanDirs []string
+	allPaths   []string
+}
+
+type syncArtifactsResult struct {
+	remoteUnitSum string
+	binaryUpdated bool
+}
+
+// planTargetSync builds the pure local sync plan for t without touching
+// the remote host: role profile, local mirror inventories, deduplicated
+// orphan-sweep directories, and the batched remote sha256sum path list.
+func planTargetSync(cfg Config, t Target, token []byte, useProber bool) targetSyncPlan {
+	prof := roleProfileFor(cfg, t)
+	varsNames, varsPaths, varsErr := readLocalMirror(cfg.VarsDir, cfg.RemoteVarsDir, nil)
+	mPlans := make([]mirrorPlan, len(prof.mirrors))
+	for i, m := range prof.mirrors {
+		names, rpaths, merr := readLocalMirror(m.local, m.remote, m.keep)
+		mPlans[i] = mirrorPlan{dirMirror: m, names: names, rpaths: rpaths, err: merr}
+	}
+
+	dirs := []string{path.Dir(cfg.RemoteBinary), path.Dir(cfg.UnitPath)}
+	if prof.guard {
+		dirs = append(dirs, cfg.GuardDir)
+	}
+	if useProber {
+		dirs = append(dirs, cfg.RemoteVarsDir)
+		for _, mp := range mPlans {
+			dirs = append(dirs, mp.remote)
+		}
+	}
+	orphanDirs := make([]string, 0, len(dirs))
+	seen := map[string]bool{}
+	for _, dir := range dirs {
+		if dir == "" || dir == "." || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		orphanDirs = append(orphanDirs, dir)
+	}
+
+	allPaths := make([]string, 0, 2+len(varsPaths)+2)
+	allPaths = append(allPaths, cfg.RemoteBinary, cfg.UnitPath)
+	if varsErr == nil {
+		allPaths = append(allPaths, varsPaths...)
+	}
+	for _, mp := range mPlans {
+		if mp.err == nil {
+			allPaths = append(allPaths, mp.rpaths...)
+		}
+	}
+	if prof.guard && len(token) > 0 {
+		allPaths = append(allPaths, path.Join(cfg.GuardDir, "token"), path.Join(cfg.GuardDir, "ca.crt"))
+	}
+
+	return targetSyncPlan{
+		prof:       prof,
+		svc:        unitName(cfg.UnitPath),
+		varsNames:  varsNames,
+		varsPaths:  varsPaths,
+		varsErr:    varsErr,
+		mPlans:     mPlans,
+		orphanDirs: orphanDirs,
+		allPaths:   allPaths,
+	}
 }
 
 // syncTarget converges one host over SSH: binary, vars (+ nebula
@@ -52,189 +127,151 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 	}
 	defer func() { _ = conn.Close() }()
 
-	prof := roleProfileFor(cfg, t)
-	if err := prepareHost(tctx, conn, cfg, t, prof); err != nil {
+	bp, useProber := conn.(BatchProber)
+	plan := planTargetSync(cfg, t, token, useProber)
+
+	if err := prepareHost(tctx, conn, cfg, t, plan.prof); err != nil {
 		return err
 	}
-
-	type mirrorPlan struct {
-		dirMirror
-		names  []string
-		rpaths []string
-		err    error
+	art, err := s.syncArtifacts(tctx, conn, t, plan, token, ca, localSum, useProber)
+	if err != nil {
+		return err
 	}
-	varsNames, varsPaths, varsErr := readLocalMirror(cfg.VarsDir, cfg.RemoteVarsDir, nil)
-	mPlans := make([]mirrorPlan, len(prof.mirrors))
-	for i, m := range prof.mirrors {
-		names, rpaths, merr := readLocalMirror(m.local, m.remote, m.keep)
-		mPlans[i] = mirrorPlan{dirMirror: m, names: names, rpaths: rpaths, err: merr}
+	staleRunning, staleChecked, err := s.pruneRemoteMirrors(tctx, conn, bp, plan)
+	if err != nil {
+		return err
 	}
+	return s.reconcileService(tctx, conn, t, plan.svc, art.remoteUnitSum, art.binaryUpdated, staleRunning, staleChecked)
+}
 
-	dp, useDirProber := conn.(dirProber)
-	hp, useHostProber := conn.(hostProber)
-	useProber := useDirProber || useHostProber
-	svc := unitName(cfg.UnitPath)
-	orphanDirs := make([]string, 0, 5+len(mPlans))
-	{
-		dirs := []string{path.Dir(cfg.RemoteBinary), path.Dir(cfg.UnitPath)}
-		if prof.guard {
-			dirs = append(dirs, cfg.GuardDir)
-		}
-		if useProber {
-			dirs = append(dirs, cfg.RemoteVarsDir)
-			for _, mp := range mPlans {
-				dirs = append(dirs, mp.remote)
-			}
-		}
-		seen := map[string]bool{}
-		for _, dir := range dirs {
-			if dir == "" || dir == "." || seen[dir] {
-				continue
-			}
-			seen[dir] = true
-			orphanDirs = append(orphanDirs, dir)
-			if !useProber {
-				// Conn-only fallback: sweep non-mirror orphans before step a.
-				_ = s.sweepTmpOrphans(tctx, conn, dir)
-			}
+// syncArtifacts probes remote SHA-256 digests in one session and uploads
+// any drifted binary, vars/role mirrors, and api-lb guard credentials.
+func (s *Syncer) syncArtifacts(ctx context.Context, conn Conn, t Target, plan targetSyncPlan, token, ca []byte, localSum string, useProber bool) (syncArtifactsResult, error) {
+	cfg := s.cfg
+	if !useProber {
+		// Conn-only fallback: sweep non-mirror orphans before step a.
+		for _, dir := range plan.orphanDirs {
+			_ = s.sweepTmpOrphans(ctx, conn, dir)
 		}
 	}
 
 	// Read-only probe session 1: unify remote SHA-256 checks across
 	// binary, unit, vars mirror, role mirrors, and api-lb guard files
 	// into a single batched sha256sum session.
-	allPaths := make([]string, 0, 2+len(varsPaths)+2)
-	allPaths = append(allPaths, cfg.RemoteBinary, cfg.UnitPath)
-	if varsErr == nil {
-		allPaths = append(allPaths, varsPaths...)
-	}
-	for _, mp := range mPlans {
-		if mp.err == nil {
-			allPaths = append(allPaths, mp.rpaths...)
-		}
-	}
-	if prof.guard && len(token) > 0 {
-		allPaths = append(allPaths, path.Join(cfg.GuardDir, "token"), path.Join(cfg.GuardDir, "ca.crt"))
-	}
-	remoteSums, err := remoteSHA256All(tctx, conn, allPaths)
+	remoteSums, err := remoteSHA256All(ctx, conn, plan.allPaths)
 	if err != nil {
-		return err
+		return syncArtifactsResult{}, err
 	}
-	remoteSum := remoteSums[cfg.RemoteBinary]
-	remoteUnitSum := remoteSums[cfg.UnitPath]
+	res := syncArtifactsResult{remoteUnitSum: remoteSums[cfg.UnitPath]}
 	if localSum == "" {
 		localSum, err = s.localBinarySum(cfg.LocalBinary)
 		if err != nil {
-			return err
+			return syncArtifactsResult{}, err
 		}
 	}
-	binaryUpdated := false
-	if remoteSum != localSum {
+	if remoteSums[cfg.RemoteBinary] != localSum {
 		f, err := os.Open(cfg.LocalBinary)
 		if err != nil {
-			return err
+			return syncArtifactsResult{}, err
 		}
-		err = putAtomic(tctx, conn, cfg.RemoteBinary, f, "0755")
+		err = putAtomic(ctx, conn, cfg.RemoteBinary, f, "0755")
 		// The streamed binary's pages were only needed for the put —
 		// same every-cycle charge problem as sha256File below.
 		hostexec.DropPageCache(f)
 		_ = f.Close()
 		if err != nil {
-			return err
+			return syncArtifactsResult{}, err
 		}
-		binaryUpdated = true
-		s.cfg.Log.Info("hubsync: binary updated",
+		res.binaryUpdated = true
+		cfg.Log.Info("hubsync: binary updated",
 			"target", t.Name, "path", cfg.RemoteBinary)
 	}
 
 	// b. config dirs — per-file sha256 gating, atomic writes; the
 	// role's extra mirrors (interdc certs) follow the shared vars
 	// mirror, in profile order.
-	if varsErr != nil {
-		return varsErr
+	if plan.varsErr != nil {
+		return syncArtifactsResult{}, plan.varsErr
 	}
-	if err := syncMirrorFiles(tctx, conn, cfg.VarsDir, cfg.RemoteVarsDir, "0644", varsNames, remoteSums); err != nil {
-		return err
+	if err := syncMirrorFiles(ctx, conn, cfg.VarsDir, cfg.RemoteVarsDir, "0644", plan.varsNames, remoteSums); err != nil {
+		return syncArtifactsResult{}, err
 	}
 	if !useProber {
-		if err := s.pruneRemoteDir(tctx, conn, cfg.RemoteVarsDir, varsNames); err != nil {
-			return err
+		if err := s.pruneRemoteDir(ctx, conn, cfg.RemoteVarsDir, plan.varsNames); err != nil {
+			return syncArtifactsResult{}, err
 		}
 	}
-	for _, mp := range mPlans {
+	for _, mp := range plan.mPlans {
 		if mp.err != nil {
-			return mp.err
+			return syncArtifactsResult{}, mp.err
 		}
-		if err := syncMirrorFiles(tctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums); err != nil {
-			return err
+		if err := syncMirrorFiles(ctx, conn, mp.local, mp.remote, mp.mode, mp.names, remoteSums); err != nil {
+			return syncArtifactsResult{}, err
 		}
 		if !useProber {
-			if err := s.pruneRemoteDir(tctx, conn, mp.remote, mp.names); err != nil {
-				return err
+			if err := s.pruneRemoteDir(ctx, conn, mp.remote, mp.names); err != nil {
+				return syncArtifactsResult{}, err
 			}
 		}
 	}
 
 	// c. api-lb guard credentials.
-	if prof.guard && len(token) > 0 {
-		if err := putIfChangedWithSum(tctx, conn, path.Join(cfg.GuardDir, "token"), token, "0600", remoteSums[path.Join(cfg.GuardDir, "token")]); err != nil {
-			return err
+	if plan.prof.guard && len(token) > 0 {
+		if err := putIfChangedWithSum(ctx, conn, path.Join(cfg.GuardDir, "token"), token, "0600", remoteSums[path.Join(cfg.GuardDir, "token")]); err != nil {
+			return syncArtifactsResult{}, err
 		}
-		if err := putIfChangedWithSum(tctx, conn, path.Join(cfg.GuardDir, "ca.crt"), ca, "0600", remoteSums[path.Join(cfg.GuardDir, "ca.crt")]); err != nil {
-			return err
-		}
-	}
-
-	// Read-only probe session 2 (batched dirProber/hostProber fast path): one
-	// session gathers mirror ls -1pA + all orphan-tmp find scans (+ service staleness).
-	staleRunning := false
-	staleChecked := false
-	if useProber {
-		if len(varsNames) == 0 {
-			return fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
-				cfg.RemoteVarsDir)
-		}
-		lsDirs := make([]string, 0, 1+len(mPlans))
-		lsDirs = append(lsDirs, cfg.RemoteVarsDir)
-		for _, mp := range mPlans {
-			if len(mp.names) == 0 {
-				return fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
-					mp.remote)
-			}
-			lsDirs = append(lsDirs, mp.remote)
-		}
-		var (
-			lsMap     map[string][]string
-			orphanMap map[string][]string
-			err       error
-		)
-		if useHostProber {
-			lsMap, orphanMap, staleRunning, err = hp.ProbeHost(tctx, lsDirs, orphanDirs, svc, cfg.RemoteBinary, cfg.UnitPath)
-			staleChecked = true
-		} else {
-			lsMap, orphanMap, err = dp.ProbeDirs(tctx, lsDirs, orphanDirs)
-		}
-		if err != nil {
-			return err
-		}
-		if err := s.removeStaleEntries(tctx, conn, cfg.RemoteVarsDir, varsNames, lsMap[cfg.RemoteVarsDir]); err != nil {
-			return err
-		}
-		for _, mp := range mPlans {
-			if err := s.removeStaleEntries(tctx, conn, mp.remote, mp.names, lsMap[mp.remote]); err != nil {
-				return err
-			}
-		}
-		for _, dir := range orphanDirs {
-			s.removeOrphanEntries(tctx, conn, dir, orphanMap[dir])
+		if err := putIfChangedWithSum(ctx, conn, path.Join(cfg.GuardDir, "ca.crt"), ca, "0600", remoteSums[path.Join(cfg.GuardDir, "ca.crt")]); err != nil {
+			return syncArtifactsResult{}, err
 		}
 	}
+	return res, nil
+}
 
-	// d. systemd unit — write on drift, daemon-reload, then the
-	// enable/restart action. `enable --now` is the steady-state /
-	// fresh-install path; `restart` is required when the binary was
-	// just updated or an EXISTING unit file drifted (enable --now
-	// leaves a running service on the old unit).
+// pruneRemoteMirrors runs the batched BatchProber fast path (mirror ls,
+// orphan-tmp find, and service staleness probe in one session) and
+// removes stale mirror files and aged orphan staging files. When bp is
+// nil, per-dir pruning already ran inside syncArtifacts.
+func (s *Syncer) pruneRemoteMirrors(ctx context.Context, conn Conn, bp BatchProber, plan targetSyncPlan) (staleRunning, staleChecked bool, err error) {
+	if bp == nil {
+		return false, false, nil
+	}
+	cfg := s.cfg
+	if len(plan.varsNames) == 0 {
+		return false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
+			cfg.RemoteVarsDir)
+	}
+	lsDirs := make([]string, 0, 1+len(plan.mPlans))
+	lsDirs = append(lsDirs, cfg.RemoteVarsDir)
+	for _, mp := range plan.mPlans {
+		if len(mp.names) == 0 {
+			return false, false, fmt.Errorf("prune %s: refusing to empty remote dir — local kept-set empty",
+				mp.remote)
+		}
+		lsDirs = append(lsDirs, mp.remote)
+	}
+	lsMap, orphanMap, staleRunning, err := bp.ProbeHost(ctx, lsDirs, plan.orphanDirs, plan.svc, cfg.RemoteBinary, cfg.UnitPath)
+	if err != nil {
+		return false, false, err
+	}
+	if err := s.removeStaleEntries(ctx, conn, cfg.RemoteVarsDir, plan.varsNames, lsMap[cfg.RemoteVarsDir]); err != nil {
+		return false, false, err
+	}
+	for _, mp := range plan.mPlans {
+		if err := s.removeStaleEntries(ctx, conn, mp.remote, mp.names, lsMap[mp.remote]); err != nil {
+			return false, false, err
+		}
+	}
+	for _, dir := range plan.orphanDirs {
+		s.removeOrphanEntries(ctx, conn, dir, orphanMap[dir])
+	}
+	return staleRunning, true, nil
+}
+
+// reconcileService writes the systemd unit on drift, runs daemon-reload,
+// checks for a stale running process when not already probed, and applies
+// enable+restart or enable --now.
+func (s *Syncer) reconcileService(ctx context.Context, conn Conn, t Target, svc, remoteUnitSum string, binaryUpdated, staleRunning, staleChecked bool) error {
+	cfg := s.cfg
 	unit, err := systemdUnit(t, cfg.RemoteBinary, cfg.RemoteVarsDir, cfg.RemoteCertsDir)
 	if err != nil {
 		return err
@@ -243,18 +280,18 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 	unitSum := sha256.Sum256([]byte(unit))
 	unitChanged := remoteUnitSum != hex.EncodeToString(unitSum[:])
 	if unitChanged {
-		if err := putAtomic(tctx, conn, cfg.UnitPath,
+		if err := putAtomic(ctx, conn, cfg.UnitPath,
 			bytes.NewReader([]byte(unit)), "0644"); err != nil {
 			return err
 		}
-		s.cfg.Log.Info("hubsync: systemd unit updated",
+		cfg.Log.Info("hubsync: systemd unit updated",
 			"target", t.Name, "path", cfg.UnitPath)
-		if _, err := conn.Run(tctx, "systemctl daemon-reload"); err != nil {
+		if _, err := conn.Run(ctx, "systemctl daemon-reload"); err != nil {
 			return err
 		}
 	}
 	if !binaryUpdated && !unitChanged && !staleChecked {
-		staleRunning, err = isRunningProcessStale(tctx, conn, svc, cfg.RemoteBinary, cfg.UnitPath)
+		staleRunning, err = isRunningProcessStale(ctx, conn, svc, cfg.RemoteBinary, cfg.UnitPath)
 		if err != nil {
 			return err
 		}
@@ -263,17 +300,17 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 	doRestart := realUpdate
 	if !doRestart && staleRunning {
 		if s.staleRestartCooling(t.Name) {
-			s.cfg.Log.Warn("hubsync: skipping stale-process restart — target in cooldown",
+			cfg.Log.Warn("hubsync: skipping stale-process restart — target in cooldown",
 				"target", t.Name, "unit", svc)
 		} else {
 			doRestart = true
 		}
 	}
 	if doRestart {
-		if _, err := conn.Run(tctx, "systemctl enable "+fsx.ShellQuote(svc)); err != nil {
+		if _, err := conn.Run(ctx, "systemctl enable "+fsx.ShellQuote(svc)); err != nil {
 			return err
 		}
-		if _, err := conn.Run(tctx, "systemctl restart "+fsx.ShellQuote(svc)); err != nil {
+		if _, err := conn.Run(ctx, "systemctl restart "+fsx.ShellQuote(svc)); err != nil {
 			return err
 		}
 		if staleRunning && !realUpdate {
@@ -281,12 +318,12 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 		} else {
 			s.clearStaleRestart(t.Name)
 		}
-		s.cfg.Log.Info("hubsync: service restarted after update",
+		cfg.Log.Info("hubsync: service restarted after update",
 			"target", t.Name, "unit", svc, "stale_running", staleRunning)
-	} else {
-		if _, err := conn.Run(tctx, "systemctl enable --now "+fsx.ShellQuote(svc)); err != nil {
-			return err
-		}
+		return nil
+	}
+	if _, err := conn.Run(ctx, "systemctl enable --now "+fsx.ShellQuote(svc)); err != nil {
+		return err
 	}
 	return nil
 }
