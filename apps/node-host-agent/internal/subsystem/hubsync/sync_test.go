@@ -25,6 +25,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/sshclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -63,6 +64,8 @@ func testConfig(t *testing.T, cs *fake.Clientset, dialer *fakeDialer,
 		SSHKeyPath:     key,
 		LocalBinary:    bin,
 		Dialer:         dialer,
+		// Legacy fanout tests assert 1 dial per target without canary re-dial.
+		CanaryMode: envx.ModeOff,
 	}
 }
 

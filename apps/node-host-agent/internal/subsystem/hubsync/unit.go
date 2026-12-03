@@ -47,6 +47,10 @@ func validateUnitValue(field, val string) error {
 // argument instead of smuggling extra flags. % still doubles inside
 // the quotes — specifier expansion precedes unquoting.
 func systemdUnit(t Target, remoteBinary, remoteVarsDir, remoteCertsDir string) (string, error) {
+	return systemdUnitWithOptions(t, remoteBinary, remoteVarsDir, remoteCertsDir, "node-host-agent.service", true)
+}
+
+func systemdUnitWithOptions(t Target, remoteBinary, remoteVarsDir, remoteCertsDir, svc string, rollback bool) (string, error) {
 	for _, chk := range []struct {
 		field string
 		val   string
@@ -60,7 +64,18 @@ func systemdUnit(t Target, remoteBinary, remoteVarsDir, remoteCertsDir string) (
 			return "", err
 		}
 	}
+	if svc == "" {
+		svc = "node-host-agent.service"
+	}
 	name := fsx.ShellQuote(strings.ReplaceAll(t.Name, "%", "%%"))
+	rollbackBlock := ""
+	if rollback {
+		escBin := systemdEsc(remoteBinary)
+		escSvc := systemdEsc(svc)
+		rollbackBlock = fmt.Sprintf(`TimeoutStartSec=90s
+ExecStartPost=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do if curl -sf http://127.0.0.1:9117/readyz >/dev/null 2>&1 || curl -sf http://127.0.0.1:8091/readyz >/dev/null 2>&1; then exit 0; fi; sleep 1; i=$((i+1)); done; bin="$1"; svc="$2"; prev="${bin}.prev"; if [ -x "$prev" ] && ! cmp -s "$bin" "$prev"; then cp -pf "$prev" "${bin}.rollback.tmp" && mv -f "${bin}.rollback.tmp" "$bin" && systemctl restart --no-block "$svc"; fi; exit 1' _ "%s" "%s"
+`, escBin, escSvc)
+	}
 	return fmt.Sprintf(`[Unit]
 Description=node-host-agent (standalone host converge agent)
 Documentation=https://github.com/passiontech-global/kubernetes-cluster-automation
@@ -73,7 +88,7 @@ Environment="NODE_HOST_AGENT_HOST_ROOT=/"
 Environment="NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR=%s"
 Environment="NODE_HOST_AGENT_NEBULA_CERTS_DIR=%s"
 ExecStart="%s" --standalone --node-name=%s --health-probe-bind-address=127.0.0.1:9117
-Restart=always
+%sRestart=always
 RestartSec=5s
 # sd-watchdog self-watchdog: the agent sd_notifies READY=1 + WATCHDOG=1
 # while its probe mux answers — a wedged process stops feeding and
@@ -87,7 +102,7 @@ Environment="GOMEMLIMIT=400MiB"
 [Install]
 WantedBy=multi-user.target
 `, systemdEsc(remoteVarsDir), systemdEsc(remoteCertsDir),
-		systemdEsc(remoteBinary), name), nil
+		systemdEsc(remoteBinary), name, rollbackBlock), nil
 }
 
 // unitName derives the systemd unit name from UnitPath.

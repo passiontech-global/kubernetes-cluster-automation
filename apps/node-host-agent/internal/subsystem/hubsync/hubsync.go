@@ -113,9 +113,15 @@ type Syncer struct {
 	staleMu        sync.Mutex
 	staleRestartAt map[string]time.Time
 
-	lastSuccess *prometheus.GaugeVec   // labels: target
-	targetUp    *prometheus.GaugeVec   // labels: target
-	cycles      *prometheus.CounterVec // labels: target, result
+	// lastVarsFP / lastConvergedSum track the last fully converged local
+	// state so Canary-1 soak triggers on binary or vars drift.
+	lastVarsFP       string
+	lastConvergedSum string
+
+	lastSuccess   *prometheus.GaugeVec   // labels: target
+	targetUp      *prometheus.GaugeVec   // labels: target
+	cycles        *prometheus.CounterVec // labels: target, result
+	rolloutHalted *prometheus.GaugeVec   // labels: sha256
 }
 
 // New validates cfg, builds the SSH dialer and registers metrics on
@@ -158,11 +164,15 @@ func New(cfg Config, reg prometheus.Registerer) (*Syncer, error) {
 	}, []string{"target"})
 	s.cycles = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "node_host_agent_hubsync_cycles_total",
-		Help: "Converge cycles per target by result (ok|error|parse_error|parse_note|secret_error|unresolved).",
+		Help: "Converge cycles per target by result (ok|error|parse_error|parse_note|secret_error|unresolved|rollout_halted).",
 	}, []string{"target", "result"})
+	s.rolloutHalted = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "node_host_agent_hubsync_rollout_halted",
+		Help: "1 when hubsync rollout circuit breaker is open for sha256; 0 when cleared.",
+	}, []string{"sha256"})
 
 	if err := subframe.RegisterAll(reg,
-		s.lastSuccess, s.targetUp, s.cycles); err != nil {
+		s.lastSuccess, s.targetUp, s.cycles, s.rolloutHalted); err != nil {
 		return nil, fmt.Errorf("register hubsync metrics: %w", err)
 	}
 	return s, nil

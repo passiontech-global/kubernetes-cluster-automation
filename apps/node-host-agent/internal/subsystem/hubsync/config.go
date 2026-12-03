@@ -14,6 +14,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -42,6 +43,9 @@ const (
 
 	defaultSecretNamespace = "kube-system"
 	defaultSecretName      = "api-backend-guard-token"
+
+	defaultCanarySoak          = 45 * time.Second
+	defaultCanaryVerifyTimeout = 30 * time.Second
 )
 
 // Watcher is the change-edge contract fileconf.DirWatcher implements —
@@ -113,6 +117,14 @@ type Config struct {
 	Clock *timex.Cell
 	// Log overrides the default slog logger — seam for tests.
 	Log *slog.Logger
+
+	// P0-1 3-layer rollout safety: Canary-1 soak + Lease breaker + .prev rollback.
+	// CanaryMode defaults to envx.ModeOn ("auto"/"on" enable; "off" disables).
+	CanaryMode   envx.Mode
+	CanarySoak   time.Duration // default 45s post-restart soak before fresh-SSH verify
+	RollbackMode envx.Mode     // defaults to envx.ModeOn (.prev backup + unit self-rollback)
+	// SleepFn overrides ctx-aware soak sleep — test seam.
+	SleepFn func(ctx context.Context, d time.Duration) error
 }
 
 func (c *Config) applyDefaults() {
@@ -193,6 +205,40 @@ func (c *Config) applyDefaults() {
 	}
 	if c.SpawnFn == nil {
 		c.SpawnFn = cycle.Spawn
+	}
+	if c.CanaryMode == envx.ModeAuto {
+		c.CanaryMode = envx.ModeOn
+	}
+	if c.CanarySoak <= 0 {
+		c.CanarySoak = defaultCanarySoak
+	}
+	if c.RollbackMode == envx.ModeAuto {
+		c.RollbackMode = envx.ModeOn
+	}
+	if c.SleepFn == nil {
+		c.SleepFn = sleepWithContext
+	}
+}
+
+func (c Config) canaryEnabled() bool {
+	return c.CanaryMode != envx.ModeOff
+}
+
+func (c Config) rollbackEnabled() bool {
+	return c.RollbackMode != envx.ModeOff
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 

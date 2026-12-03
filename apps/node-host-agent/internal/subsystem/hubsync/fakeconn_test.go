@@ -136,6 +136,16 @@ func (f *fakeConn) Run(_ context.Context, cmd string) (string, error) {
 			return b.String(), exitErr{1}
 		}
 		return b.String(), nil
+	case strings.HasPrefix(exec, "cp -pf "):
+		rest := strings.TrimPrefix(exec, "cp -pf ")
+		if idx := strings.Index(rest, "' '"); idx >= 0 {
+			src := unshq(rest[:idx+1])
+			dst := unshq(rest[idx+3:])
+			if b, ok := f.files[src]; ok {
+				f.files[dst] = append([]byte(nil), b...)
+			}
+		}
+		return "", nil
 	case strings.HasPrefix(exec, "mv "):
 		rest := strings.TrimPrefix(exec, "mv ")
 		// two shq-quoted args

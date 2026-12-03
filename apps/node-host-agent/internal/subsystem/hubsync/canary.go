@@ -1,0 +1,310 @@
+// canary.go — P0-1 3-layer hubsync rollout safety:
+//
+//   - Layer 1 (Canary-1 Soak): converge 1 canary target first (explicit
+//     hubsync_canary: true target if present, else deterministic first target)
+//     whenever binary localSum or managed vars fingerprint drifted, then soak
+//     and verify over a FRESH SSH dial (systemd active, /readyz HTTP 200, and
+//     journal hostconfig errors=0 with no fatal error loop).
+//   - Layer 2 (Persistent Rollout Circuit Breaker): on canary or fresh-SSH
+//     failure, persist a sha256-keyed breaker annotation on the existing Lease
+//     node-ops/node-host-agent-hubsync (zero new RBAC), emit
+//     node_host_agent_hubsync_rollout_halted{sha256}=1, log critical alert,
+//     and halt targets 2..N until a new localSum or explicit reset annotation.
+package hubsync
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	coordv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
+)
+
+const (
+	breakerAnnotationKey       = "hubsync.node-ops.io/rollout-breaker-sha256"
+	breakerReasonAnnotationKey = "hubsync.node-ops.io/rollout-breaker-reason"
+	breakerResetAnnotationKey  = "hubsync.node-ops.io/rollout-breaker-reset"
+)
+
+const readyzProbeScript = `code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9117/readyz 2>/dev/null || true); ` +
+	`if [ "$code" = "000" ] || [ -z "$code" ]; then ` +
+	`code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8091/readyz 2>/dev/null || true); ` +
+	`fi; printf '%s\n' "$code"`
+
+func journalProbeScript(svc string) string {
+	qSvc := fsx.ShellQuote(svc)
+	return fmt.Sprintf(
+		`since=$(systemctl show -p ActiveEnterTimestamp --value %s 2>/dev/null || true); `+
+			`if [ -n "$since" ]; then journalctl -u %s --since "$since" --no-pager -n 200; `+
+			`else journalctl -u %s --since '2 minutes ago' --no-pager -n 200; fi`,
+		qSvc, qSvc, qSvc)
+}
+
+func planHasHostconfig(varsNames []string) bool {
+	return slices.Contains(varsNames, "defaults.yaml")
+}
+
+// orderTargetsForCanary returns a copy of targets with the designated
+// canary target first (first target carrying hubsync_canary: true, else
+// targets[0]), preserving relative order of all remaining targets.
+func orderTargetsForCanary(targets []Target) []Target {
+	if len(targets) <= 1 {
+		return slices.Clone(targets)
+	}
+	canaryIdx := 0
+	for i, t := range targets {
+		if t.Canary {
+			canaryIdx = i
+			break
+		}
+	}
+	out := make([]Target, 0, len(targets))
+	out = append(out, targets[canaryIdx])
+	out = append(out, targets[:canaryIdx]...)
+	out = append(out, targets[canaryIdx+1:]...)
+	return out
+}
+
+// localVarsFingerprint hashes all non-hidden files under varsDir and
+// certsDir in sorted order so managed-vars changes trigger Canary-1
+// verification even when the binary SHA-256 is unchanged.
+func localVarsFingerprint(varsDir, certsDir string) string {
+	h := sha256.New()
+	for _, dir := range []string{varsDir, certsDir} {
+		if dir == "" {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			names = append(names, e.Name())
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(h, "%s/%s:%d\n", dir, name, len(data))
+			_, _ = h.Write(data)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (s *Syncer) verifyCanary(ctx context.Context, t Target, hostconfigEnabled bool) error {
+	if err := s.cfg.SleepFn(ctx, s.cfg.CanarySoak); err != nil {
+		return fmt.Errorf("canary soak interrupted: %w", err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !s.leaseHeld() {
+		return errors.New("lease lost during canary soak")
+	}
+
+	vctx, cancel := context.WithTimeout(ctx, defaultCanaryVerifyTimeout)
+	defer cancel()
+
+	// Fresh SSH dial proves host networking/routing survived restart.
+	conn, err := s.dialer.Dial(vctx, t)
+	if err != nil {
+		return fmt.Errorf("canary fresh SSH dial failed: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	svc := unitName(s.cfg.UnitPath)
+	activeOut, err := conn.Run(vctx, "systemctl is-active "+fsx.ShellQuote(svc))
+	if err != nil {
+		return fmt.Errorf("canary systemctl is-active failed: %w (%s)", err, strings.TrimSpace(activeOut))
+	}
+	if got := strings.TrimSpace(activeOut); got != "active" {
+		return fmt.Errorf("canary service state=%q, want active", got)
+	}
+
+	readyOut, err := conn.Run(vctx, "sh -c "+fsx.ShellQuote(readyzProbeScript))
+	if err != nil {
+		return fmt.Errorf("canary readyz probe failed: %w", err)
+	}
+	if code := strings.TrimSpace(readyOut); code != "200" {
+		return fmt.Errorf("canary /readyz HTTP %q, want 200", code)
+	}
+
+	journalOut, err := conn.Run(vctx, "sh -c "+fsx.ShellQuote(journalProbeScript(svc)))
+	if err != nil {
+		return fmt.Errorf("canary journal probe failed: %w", err)
+	}
+	if err := verifyCanaryJournal(journalOut, hostconfigEnabled); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyCanaryJournal(journalOut string, hostconfigEnabled bool) error {
+	errorLines := 0
+	hostconfigClean := false
+	for line := range strings.SplitSeq(journalOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "panic:") ||
+			strings.Contains(trimmed, "fatal error:") ||
+			strings.Contains(trimmed, "level=FATAL") ||
+			strings.Contains(trimmed, `"level":"FATAL"`) ||
+			strings.Contains(trimmed, "status=1/FAILURE") {
+			return fmt.Errorf("canary journal contains fatal failure: %s", trimmed)
+		}
+		if strings.Contains(trimmed, "level=ERROR") ||
+			strings.Contains(trimmed, `"level":"ERROR"`) ||
+			strings.Contains(trimmed, " ERROR ") {
+			errorLines++
+		}
+		if strings.Contains(trimmed, "hostconfig: cycle done") &&
+			strings.Contains(trimmed, "errors=0") {
+			hostconfigClean = true
+		}
+	}
+	if errorLines >= 3 {
+		return fmt.Errorf("canary journal contains %d error lines (fatal error loop)", errorLines)
+	}
+	if hostconfigEnabled && !hostconfigClean {
+		return errors.New("canary journal missing 'hostconfig: cycle done' with errors=0")
+	}
+	return nil
+}
+
+func breakerResetMatches(resetVal, haltedSHA string) bool {
+	v := strings.TrimSpace(resetVal)
+	return v == "true" || v == "1" || v == "reset" || (haltedSHA != "" && v == haltedSHA)
+}
+
+func (s *Syncer) checkRolloutBreaker(ctx context.Context, localSum string) (bool, error) {
+	s.lease.opMu.Lock()
+	defer s.lease.opMu.Unlock()
+
+	cur, err := s.lease.leaseGet(ctx)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	haltedSHA := strings.TrimSpace(cur.Annotations[breakerAnnotationKey])
+	if haltedSHA == "" {
+		return false, nil
+	}
+	if haltedSHA != localSum || breakerResetMatches(cur.Annotations[breakerResetAnnotationKey], haltedSHA) {
+		if err := s.clearRolloutBreakerLocked(ctx, haltedSHA); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	s.rolloutHalted.WithLabelValues(localSum).Set(1)
+	return true, nil
+}
+
+func (s *Syncer) clearRolloutBreakerLocked(ctx context.Context, prevSHA string) error {
+	const maxRetries = 5
+	for range maxRetries {
+		cur, err := s.lease.leaseGet(ctx)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				s.rolloutHalted.WithLabelValues(prevSHA).Set(0)
+				return nil
+			}
+			return err
+		}
+		if cur.Annotations == nil {
+			s.rolloutHalted.WithLabelValues(prevSHA).Set(0)
+			return nil
+		}
+		delete(cur.Annotations, breakerAnnotationKey)
+		delete(cur.Annotations, breakerReasonAnnotationKey)
+		delete(cur.Annotations, breakerResetAnnotationKey)
+		if err := s.lease.leaseUpdate(ctx, cur); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		s.rolloutHalted.WithLabelValues(prevSHA).Set(0)
+		s.cfg.Log.Info("hubsync: rollout circuit breaker cleared", "prev_sha256", prevSHA)
+		return nil
+	}
+	return errors.New("clear rollout breaker: conflict retries exhausted")
+}
+
+func (s *Syncer) tripRolloutBreaker(ctx context.Context, localSum, reason string) error {
+	s.lease.opMu.Lock()
+	defer s.lease.opMu.Unlock()
+
+	s.rolloutHalted.WithLabelValues(localSum).Set(1)
+	const maxRetries = 5
+	for range maxRetries {
+		cur, err := s.lease.leaseGet(ctx)
+		if apierrors.IsNotFound(err) {
+			id := s.cfg.Identity
+			nowMT := metav1.NewMicroTime(s.cfg.Clock.Now())
+			dur := int32(s.cfg.LeaseDuration.Seconds())
+			if dur <= 0 {
+				dur = 1
+			}
+			l := &coordv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: s.cfg.LeaseName,
+					Annotations: map[string]string{
+						breakerAnnotationKey:       localSum,
+						breakerReasonAnnotationKey: reason,
+					},
+				},
+				Spec: coordv1.LeaseSpec{
+					HolderIdentity:       &id,
+					LeaseDurationSeconds: &dur,
+					AcquireTime:          &nowMT,
+					RenewTime:            &nowMT,
+				},
+			}
+			if cerr := s.lease.leaseCreate(ctx, l); cerr != nil {
+				if apierrors.IsAlreadyExists(cerr) {
+					continue
+				}
+				return cerr
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur.Annotations == nil {
+			cur.Annotations = map[string]string{}
+		}
+		cur.Annotations[breakerAnnotationKey] = localSum
+		cur.Annotations[breakerReasonAnnotationKey] = reason
+		delete(cur.Annotations, breakerResetAnnotationKey)
+		if uerr := s.lease.leaseUpdate(ctx, cur); uerr != nil {
+			if apierrors.IsConflict(uerr) {
+				continue
+			}
+			return uerr
+		}
+		return nil
+	}
+	return errors.New("trip rollout breaker: conflict retries exhausted")
+}

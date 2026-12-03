@@ -46,6 +46,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 		envx.StringKnob(envnames.EnvConvergeSSHKey, &cfg.SSHKeyPath, defaultSSHKeyPath),
 		envx.StringKnob(envnames.EnvHubsyncSSHHostKeyFingerprint, &cfg.SSHHostKeyFingerprint, ""),
 		envx.BoolKnob(envnames.EnvHubsyncSSHAllowInsecureHostKey, &cfg.SSHAllowInsecureHostKey, false),
+		{Name: envnames.EnvHubsyncCanaryEnabled, Resolve: func(name string) {
+			cfg.CanaryMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.DurationKnob(envnames.EnvHubsyncCanarySoak, &cfg.CanarySoak, defaultCanarySoak),
+		{Name: envnames.EnvHubsyncRollbackEnabled, Resolve: func(name string) {
+			cfg.RollbackMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
 	})
 	return cfg
 }

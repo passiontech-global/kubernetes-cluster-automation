@@ -20,6 +20,7 @@ type Target struct {
 	Hub     bool // registry `hub: true` (nebula lighthouse)
 	KineDB  bool // node_exporter_extra_hosts entry with kine_db:true
 	APILB   bool // api_lb_guard_vms entry → push guard token/ca
+	Canary  bool // hubsync_canary: true — prioritized as the Canary-1 rollout target
 }
 
 // loadTargets re-parses the vars dir every cycle — ConfigMap updates
@@ -104,6 +105,7 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			ex.Hub = ex.Hub || nt.Hub
 			ex.KineDB = ex.KineDB || nt.KineDB
 			ex.APILB = ex.APILB || nt.APILB
+			ex.Canary = ex.Canary || nt.Canary
 			if nt.Name != "" {
 				ex.Name = nt.Name
 			}
@@ -136,6 +138,7 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			ProxyJump: om.Str("ssh_proxyjump"),
 			InterDC:   true,
 			Hub:       om.BoolDef("hub", false),
+			Canary:    om.BoolDef("hubsync_canary", false),
 		})
 	}
 
@@ -150,6 +153,7 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			IP:      om.Str("ip"),
 			SSHUser: userOf(om, false),
 			KineDB:  om.BoolDef("kine_db", false),
+			Canary:  om.BoolDef("hubsync_canary", false),
 		})
 	}
 
@@ -164,6 +168,7 @@ func aggregateTargets(t *topology.Topology) (targets []Target, dropped []string)
 			IP:      om.Str("ip"),
 			SSHUser: userOf(om, true),
 			APILB:   true,
+			Canary:  om.BoolDef("hubsync_canary", false),
 		})
 	}
 

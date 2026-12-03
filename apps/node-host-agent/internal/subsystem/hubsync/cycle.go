@@ -131,6 +131,116 @@ func (s *Syncer) markAllKnownDown() {
 // lease aborts silently — no summary line, same as before the split.
 func (s *Syncer) convergeTargets(ctx context.Context, targets []Target,
 	token, ca []byte, localSum string, guardOK bool) (converged, skipped, failed int, complete bool) {
+	if s.cfg.canaryEnabled() && len(targets) > 0 {
+		return s.convergeTargetsWithCanary(ctx, targets, token, ca, localSum, guardOK)
+	}
+	return s.convergeTargetsSerial(ctx, targets, token, ca, localSum, guardOK)
+}
+
+func (s *Syncer) convergeTargetsWithCanary(ctx context.Context, targets []Target,
+	token, ca []byte, localSum string, guardOK bool) (converged, skipped, failed int, complete bool) {
+	if !s.leaseHeld() {
+		return
+	}
+	halted, err := s.checkRolloutBreaker(ctx, localSum)
+	if err != nil {
+		s.cfg.Log.Error("hubsync: rollout circuit breaker check failed — halting converge (fail-closed)",
+			"sha256", localSum, "error", err)
+		s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+		s.markAllKnownDown()
+		return
+	}
+	if halted {
+		s.cfg.Log.Error("hubsync: CRITICAL rollout circuit breaker open — halting convergence until new binary or reset",
+			"sha256", localSum, "lease", s.cfg.LeaseNamespace+"/"+s.cfg.LeaseName)
+		s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+		s.markAllKnownDown()
+		complete = true
+		return
+	}
+
+	ordered := orderTargetsForCanary(targets)
+	varsFP := localVarsFingerprint(s.cfg.VarsDir, s.cfg.NebulaCertsDir)
+	varsFPChanged := s.lastVarsFP != "" && s.lastVarsFP != varsFP
+
+	// Converge Canary-1 target first.
+	canary := ordered[0]
+	if ctx.Err() != nil {
+		return
+	}
+	if !s.leaseHeld() {
+		s.cfg.Log.Warn("hubsync: lease lost or lapsed mid-cycle — aborting converge",
+			"done", 0, "remaining", len(ordered))
+		return
+	}
+	cycle.Heartbeat(ctx)
+	if canary.APILB && !guardOK {
+		s.cfg.Log.Error("hubsync: api-lb canary target skipped — guard credentials unavailable",
+			"target", canary.Name, "ip", canary.IP)
+		s.cycles.WithLabelValues(canary.Name, "secret_error").Inc()
+		s.targetUp.WithLabelValues(canary.Name).Set(0)
+		skipped++
+	} else {
+		outcome, cerr := s.syncTargetWithOutcome(ctx, canary, token, ca, localSum)
+		drifted := outcome.binaryDrifted || outcome.varsDrifted || varsFPChanged ||
+			(s.lastConvergedSum != "" && s.lastConvergedSum != localSum) || s.lastConvergedSum == ""
+		if cerr != nil {
+			s.cfg.Log.Error("hubsync: canary target converge failed",
+				"target", canary.Name, "ip", canary.IP, "error", cerr)
+			s.cycles.WithLabelValues(canary.Name, "error").Inc()
+			s.targetUp.WithLabelValues(canary.Name).Set(0)
+			failed++
+			if drifted {
+				if berr := s.tripRolloutBreaker(ctx, localSum, cerr.Error()); berr != nil {
+					s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
+						"sha256", localSum, "error", berr)
+				}
+				s.cfg.Log.Error("hubsync: CRITICAL canary converge failed — rollout halted for targets 2..N",
+					"canary", canary.Name, "sha256", localSum, "halted_targets", len(ordered)-1)
+				s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+				complete = true
+				return
+			}
+		} else {
+			if outcome.binaryUpdated || outcome.varsUpdated || varsFPChanged {
+				if verr := s.verifyCanary(ctx, canary, outcome.hostconfigEnabled); verr != nil {
+					s.cfg.Log.Error("hubsync: CRITICAL canary soak verification failed — rollout halted for targets 2..N",
+						"canary", canary.Name, "ip", canary.IP, "sha256", localSum,
+						"halted_targets", len(ordered)-1, "error", verr)
+					if berr := s.tripRolloutBreaker(ctx, localSum, verr.Error()); berr != nil {
+						s.cfg.Log.Error("hubsync: failed to persist rollout circuit breaker on Lease",
+							"sha256", localSum, "error", berr)
+					}
+					s.cycles.WithLabelValues(canary.Name, "error").Inc()
+					s.cycles.WithLabelValues("all", "rollout_halted").Inc()
+					s.targetUp.WithLabelValues(canary.Name).Set(0)
+					failed++
+					complete = true
+					return
+				}
+			}
+			s.cycles.WithLabelValues(canary.Name, "ok").Inc()
+			s.lastSuccess.WithLabelValues(canary.Name).SetToCurrentTime()
+			s.targetUp.WithLabelValues(canary.Name).Set(1)
+			s.cfg.Log.Info("hubsync: canary target converged and verified", "target", canary.Name, "ip", canary.IP)
+			converged++
+		}
+	}
+
+	c2, s2, f2, comp2 := s.convergeTargetsSerial(ctx, ordered[1:], token, ca, localSum, guardOK)
+	converged += c2
+	skipped += s2
+	failed += f2
+	complete = comp2
+	if complete && failed == 0 && skipped == 0 {
+		s.lastConvergedSum = localSum
+		s.lastVarsFP = varsFP
+	}
+	return
+}
+
+func (s *Syncer) convergeTargetsSerial(ctx context.Context, targets []Target,
+	token, ca []byte, localSum string, guardOK bool) (converged, skipped, failed int, complete bool) {
 	for i, t := range targets {
 		if ctx.Err() != nil {
 			return

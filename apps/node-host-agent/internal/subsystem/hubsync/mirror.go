@@ -56,10 +56,16 @@ func readLocalMirror(localDir, remoteDir string, keep func(string) bool) (names,
 
 // syncMirrorFiles uploads any file in names whose sha256 differs from sums.
 func syncMirrorFiles(ctx context.Context, c Conn, localDir, remoteDir, mode string, names []string, sums map[string]string) error {
+	_, err := syncMirrorFilesChanged(ctx, c, localDir, remoteDir, mode, names, sums)
+	return err
+}
+
+func syncMirrorFilesChanged(ctx context.Context, c Conn, localDir, remoteDir, mode string, names []string, sums map[string]string) (bool, error) {
+	changed := false
 	for _, name := range names {
 		data, err := os.ReadFile(path.Join(localDir, name))
 		if err != nil {
-			return err
+			return changed, err
 		}
 		m := mode
 		if isKeyMaterial(name) {
@@ -70,11 +76,12 @@ func syncMirrorFiles(ctx context.Context, c Conn, localDir, remoteDir, mode stri
 		if sums[rp] == hex.EncodeToString(sum[:]) {
 			continue
 		}
+		changed = true
 		if err := putAtomic(ctx, c, rp, bytes.NewReader(data), m); err != nil {
-			return err
+			return changed, err
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 // syncDir mirrors every regular file of localDir into remoteDir —

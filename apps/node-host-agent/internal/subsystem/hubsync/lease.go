@@ -32,6 +32,7 @@ type lease struct {
 	now      timex.Clock
 
 	mu              sync.Mutex
+	opMu            sync.Mutex // serializes lease API read-modify-write against breaker annotation updates
 	observedHolder  string
 	observedRenew   time.Time
 	observedDur     time.Duration
@@ -144,6 +145,8 @@ func (l *lease) peerExpired(holder string, cur *coordv1.Lease, now time.Time) bo
 // RenewTime + dur). API errors and Update conflicts are logged by the
 // caller and simply yield "not held" — the next RenewInterval tick retries.
 func (l *lease) renew(ctx context.Context) (bool, time.Time, error) {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
 	reqStart := l.now()
 	durSec := int32(l.duration.Round(time.Second).Seconds())
 	if durSec <= 0 {
