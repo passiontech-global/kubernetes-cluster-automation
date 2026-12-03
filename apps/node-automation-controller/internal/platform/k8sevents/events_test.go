@@ -326,4 +326,26 @@ func TestEmitWarningEvent(t *testing.T) {
 	if ev.Reason != "ZoneStarvation" || ev.Type != corev1.EventTypeWarning || ev.ReportingController != "node-automation-controller" {
 		t.Fatalf("unexpected event: %+v", ev)
 	}
+
+	// Empty Namespace (cluster-scoped Regarding) must default to "default".
+	err = EmitWarningEvent(t.Context(), cs, WarningEvent{
+		Name:   "warn-cluster",
+		Reason: "StorageVersionMigrationStalled",
+		Note:   "cluster-scoped",
+		Now:    now,
+		Regarding: corev1.ObjectReference{
+			Kind: "StorageVersionMigration",
+			Name: "mig-1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("EmitWarningEvent cluster-scoped: %v", err)
+	}
+	cev, err := cs.EventsV1().Events(metav1.NamespaceDefault).Get(t.Context(), "warn-cluster", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get cluster-scoped event from default namespace: %v", err)
+	}
+	if cev.Namespace != metav1.NamespaceDefault {
+		t.Fatalf("event namespace = %q, want %q", cev.Namespace, metav1.NamespaceDefault)
+	}
 }

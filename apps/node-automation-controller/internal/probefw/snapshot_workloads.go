@@ -240,3 +240,22 @@ func (d *Deps) AllVolumeAttachments(ctx context.Context) ([]storagev1.VolumeAtta
 			kube.VolumeAttachments(d.CS))
 	})
 }
+
+// AllCSIStorageCapacities is the storage.k8s.io/v1 CSIStorageCapacity census
+// across the cluster, memoized once per sweep (R12). Read-only.
+func (d *Deps) AllCSIStorageCapacities(ctx context.Context) ([]storagev1.CSIStorageCapacity, error) {
+	s := sweepSnap(ctx)
+	return s.csiStorageCapacities.get(ctx, func(bool) ([]storagev1.CSIStorageCapacity, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return kube.ListAll(lctx,
+			snapshotListOpts(),
+			func(pctx context.Context, opts metav1.ListOptions) ([]storagev1.CSIStorageCapacity, string, error) {
+				page, err := d.CS.StorageV1().CSIStorageCapacities(metav1.NamespaceAll).List(pctx, opts)
+				if err != nil {
+					return nil, "", err
+				}
+				return page.Items, page.GetContinue(), nil
+			})
+	})
+}

@@ -217,16 +217,23 @@ func Setup(d shared.Deps) error {
 		p.parallelism = cfg.parallelism
 		waves := max(1, (len(p.checks)+p.parallelism-1)/p.parallelism)
 		runTimeout := max(2*cfg.interval, time.Duration(waves)*p.Cfg.Timeouts.PerCheck+time.Minute)
+		// Bound /healthz liveness budget to 2*PerCheck + 1m (instead of the
+		// full multi-wave runTimeout, which can reach 47m+): run() emits
+		// shared.BeatLiveness(ctx) as each check commits so a healthy sweep
+		// refreshes the watchdog every PerCheck while a wedged sweep alerts
+		// within ~15m (M38).
+		livenessBudget := 2*p.Cfg.Timeouts.PerCheck + time.Minute
 		logf.Log.WithName(d.Name).Info("registered",
 			"checks", len(p.checks),
 			"parallelism", p.parallelism,
 			"interval", cfg.interval, "runTimeout", runTimeout,
+			"livenessBudget", livenessBudget,
 			"perCheckTimeout", p.Cfg.Timeouts.PerCheck,
 			"checkTimeout", p.Cfg.Timeouts.Check, "httpURL", p.Cfg.HTTPContent.URL,
 			"httpExpectedContent", p.Cfg.HTTPContent.Expected,
 			"obsBackendMode", p.Cfg.ObsBackendMode,
 			"httpAutoDetect", p.Cfg.HTTPContent.AutoDetect)
-		return shared.AddPeriodicWithTimeout(d.Mgr, d.Name, cfg.interval, runTimeout, p.run)
+		return shared.AddPeriodicWithBudget(d.Mgr, d.Name, cfg.interval, runTimeout, livenessBudget, p.run)
 	})
 }
 
@@ -386,6 +393,7 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 				completedIdx := next
 				o := outcomes[next]
 				next++
+				shared.BeatLiveness(ctx)
 				probefw.ReleaseAfterCheck(ctx, p.releasePlan, completedIdx)
 				if !o.ran {
 					continue // unreachable post-Wait without cancellation

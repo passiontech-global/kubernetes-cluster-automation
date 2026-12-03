@@ -22,12 +22,15 @@ import (
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
+	certificatesv1 "k8s.io/api/certificates/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -381,6 +384,8 @@ func inferTypedGVK(obj metav1.Object) (apiVersion, kind string) {
 		return "v1", "Namespace"
 	case *corev1.Endpoints: //nolint:staticcheck // SA1019: still needed for typed Endpoints dry-run Event GVK inference
 		return "v1", "Endpoints"
+	case *corev1.PersistentVolume:
+		return "v1", "PersistentVolume"
 	case *appsv1.Deployment:
 		return "apps/v1", "Deployment"
 	case *appsv1.StatefulSet:
@@ -389,12 +394,20 @@ func inferTypedGVK(obj metav1.Object) (apiVersion, kind string) {
 		return "apps/v1", "DaemonSet"
 	case *appsv1.ReplicaSet:
 		return "apps/v1", "ReplicaSet"
+	case *appsv1.ControllerRevision:
+		return "apps/v1", "ControllerRevision"
+	case *autoscalingv2.HorizontalPodAutoscaler:
+		return "autoscaling/v2", "HorizontalPodAutoscaler"
 	case *batchv1.Job:
 		return "batch/v1", "Job"
 	case *batchv1.CronJob:
 		return "batch/v1", "CronJob"
+	case *certificatesv1.CertificateSigningRequest:
+		return "certificates.k8s.io/v1", "CertificateSigningRequest"
 	case *policyv1.PodDisruptionBudget:
 		return "policy/v1", "PodDisruptionBudget"
+	case *storagev1.VolumeAttachment:
+		return "storage.k8s.io/v1", "VolumeAttachment"
 	case *admissionv1.ValidatingWebhookConfiguration:
 		return "admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration"
 	case *admissionv1.MutatingWebhookConfiguration:

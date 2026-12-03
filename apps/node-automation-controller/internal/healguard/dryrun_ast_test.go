@@ -28,6 +28,7 @@ const (
 
 	healImportPath = moduleImportPrefix + "internal/platform/heal"
 	kubeImportPath = moduleImportPrefix + "internal/platform/kube"
+	reapImportPath = moduleImportPrefix + "internal/platform/reap"
 )
 
 var scanRoots = []string{
@@ -428,6 +429,9 @@ func sanctionedCallbackIndices(pf parsedFile, call *ast.CallExpr) (map[int]bool,
 		case fn == "ForceDeletePod" || strings.HasPrefix(fn, "DeletePod") || strings.HasPrefix(fn, "EvictPod"):
 			return nil, true
 		}
+	}
+	if impPath == reapImportPath && fn == "DeleteObjectAdapter" {
+		return map[int]bool{2: true}, true
 	}
 	return nil, false
 }

@@ -172,6 +172,25 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 		}, now)
 		return WorkloadPatchResult{SkipReason: "workload_key"}
 	}
+	action := opts.Action
+	if action == "" {
+		action = "patch-workload"
+	}
+	// Evaluate dry-run / passiontech.dev/self-heal BEFORE FluxPatchGate so
+	// suppressed mutations never poison Flux conflict history or emit false
+	// GitOpsAutoHealConflict alerts (H1).
+	if pol.CheckDryRunAt(ctx, opts.CS, opts.Obj, action, now) {
+		if opts.WorkloadKey != "" {
+			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
+		}
+		refundMutationGrants(pol, MutationOpts{
+			BudgetGranted: opts.BudgetGranted,
+			TargetModule:  opts.TargetModule,
+			TargetKey:     opts.TargetKey,
+			Policy:        pol,
+		}, now)
+		return WorkloadPatchResult{SkipReason: "dry_run"}
+	}
 	if opts.FluxGateKey != "" && !pol.FluxPatchGate(strings.ToLower(opts.Kind), opts.Obj, opts.FluxGateKey, now) {
 		if opts.WorkloadKey != "" {
 			kube.ReleaseWorkloadKey(ctx, opts.WorkloadKey)
@@ -183,10 +202,6 @@ func WorkloadPatchAndStamp(ctx context.Context, opts WorkloadPatchOpts) Workload
 			Policy:        pol,
 		}, now)
 		return WorkloadPatchResult{SkipReason: "flux_gate"}
-	}
-	action := opts.Action
-	if action == "" {
-		action = "patch-workload"
 	}
 	executed, perr := PatchObject(ctx, MutationOpts{
 		CS:            opts.CS,

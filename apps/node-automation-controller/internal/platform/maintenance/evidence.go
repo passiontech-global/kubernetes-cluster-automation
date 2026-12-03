@@ -124,7 +124,7 @@ func kuredLockHolder(ctx context.Context, cs kubernetes.Interface) (string, erro
 // is neither Schedulable nor Completed. An absent CRD returns (nil, nil).
 func activeAutopilotPlans(ctx context.Context, dyn dynamic.Interface) ([]unstructured.Unstructured, error) {
 	plans, err := kube.ListAllUnstructured(ctx, dyn.Resource(k8smeta.AutopilotPlanGVR),
-		metav1.ListOptions{Limit: kube.DefaultListPageSize})
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"})
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil
@@ -148,7 +148,7 @@ func activeAutopilotPlans(ctx context.Context, dyn dynamic.Interface) ([]unstruc
 func listLiveMedik8s(ctx context.Context, dyn dynamic.Interface,
 	gvr schema.GroupVersionResource, now time.Time) ([]unstructured.Unstructured, error) {
 	items, err := kube.ListAllUnstructured(ctx, dyn.Resource(gvr),
-		metav1.ListOptions{Limit: kube.DefaultListPageSize})
+		metav1.ListOptions{Limit: kube.DefaultListPageSize, ResourceVersion: "0"})
 	if err != nil {
 		if kube.IsCRDAbsent(err) {
 			return nil, nil

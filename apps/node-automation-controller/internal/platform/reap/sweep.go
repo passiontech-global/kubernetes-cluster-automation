@@ -12,6 +12,8 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 )
 
 // Options is the per-module wiring for one Sweep. Every field but
@@ -173,5 +175,35 @@ func DeleteErrorHandler[T any](kind string, ref func(T) string,
 			}
 			log.Error(err, kind+" delete failed", kind, target)
 		}
+	}
+}
+
+// DeleteObjectAdapter runs deleteFn through heal.DeleteObject and maps dry-run
+// or passiontech.dev/self-heal suppression to ErrSuppressed for reap.Sweep.
+func DeleteObjectAdapter(ctx context.Context, opts heal.MutationOpts,
+	deleteFn func(context.Context) error) error {
+	executed, err := heal.DeleteObject(ctx, opts, deleteFn)
+	if err != nil {
+		return err
+	}
+	if !executed {
+		return ErrSuppressed
+	}
+	return nil
+}
+
+// ConfirmErrorHandler reports a failed Confirm live read via incError and log,
+// suppressing incError on context.Canceled so graceful shutdown does not
+// inflate run-error counters.
+func ConfirmErrorHandler(what string, incError func()) func(log logr.Logger, target string, err error) {
+	return func(log logr.Logger, target string, err error) {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if incError != nil {
+			incError()
+		}
+		log.Info("WARN: "+what+" confirm failed — keeping target (fail closed)",
+			"target", target, "error", err)
 	}
 }

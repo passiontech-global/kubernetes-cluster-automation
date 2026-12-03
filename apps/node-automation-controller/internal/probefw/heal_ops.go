@@ -209,8 +209,7 @@ func (d *Deps) BounceOperatorPod(ctx context.Context, log logr.Logger,
 			continue
 		}
 		attempted = true
-		// heal.DeletePod already dropped the O(1) UID tombstone on
-		// the sweep overlay — no InvalidatePods re-LIST needed.
+		d.Census.MarkPodDeleted(pod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(checkName).Inc()
 		deleted++
 		log.Info("DELETE: pod heal — forcing operator resync",

@@ -203,10 +203,14 @@ func EmitNormalEvent(ctx context.Context, cs kubernetes.Interface,
 func emitEvent(ctx context.Context, cs kubernetes.Interface,
 	we WarningEvent, eventType string) error {
 
+	ns := we.Namespace
+	if ns == "" {
+		ns = metav1.NamespaceDefault
+	}
 	ev := &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      clipEventName(we.Name, 253),
-			Namespace: we.Namespace,
+			Namespace: ns,
 		},
 		EventTime:           metav1.NewMicroTime(we.Now),
 		Reason:              we.Reason,
@@ -217,7 +221,7 @@ func emitEvent(ctx context.Context, cs kubernetes.Interface,
 		Action:              we.Reason,
 		Regarding:           we.Regarding,
 	}
-	_, err := cs.EventsV1().Events(we.Namespace).Create(ctx, ev, metav1.CreateOptions{})
+	_, err := cs.EventsV1().Events(ns).Create(ctx, ev, metav1.CreateOptions{})
 	return err
 }
 

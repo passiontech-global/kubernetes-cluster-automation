@@ -16,6 +16,7 @@ package probefw
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -28,22 +29,18 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
 
-// censusIndex is one census's lazy ns/name map. The sweep drives its
-// checks serially, but check bodies fan out into worker pools — the
-// mutex covers the build-once race the same way memo does.
+// censusIndex is one census's lazy ns/name map backed by memo so concurrent
+// lookups coalesce on one load without holding any lock across network LISTs
+// (M1) and honor caller ctx.Done().
 type censusIndex[T any] struct {
-	mu     sync.Mutex
-	byKey  map[types.NamespacedName]*T
-	loaded bool
+	m memo[map[types.NamespacedName]*T]
 }
 
 // reset returns the index to its never-built state — the resets-list
 // twin of memo.reset; a census invalidation drops the index so the
 // next lookup rebuilds from the fresh census.
 func (ix *censusIndex[T]) reset() {
-	ix.mu.Lock()
-	ix.byKey, ix.loaded = nil, false
-	ix.mu.Unlock()
+	ix.m.reset()
 }
 
 // buildNamespacedIndex builds a namespace/name → item pointer map
@@ -72,19 +69,23 @@ func buildNamespacedIndex[T any, PT interface {
 func indexLookup[T any, PT interface {
 	*T
 	metav1.Object
-}](ix *censusIndex[T], load func() ([]T, error),
+}](ctx context.Context, s *sweepSnapshot, ix *censusIndex[T],
+	load func(context.Context) ([]T, error),
 	ns, name string) (*T, error) {
 
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	if !ix.loaded {
-		items, err := load()
+	byKey, err := ix.m.get(ctx, func(bool) (map[types.NamespacedName]*T, error) {
+		lctx, cancel := s.detachCallerCtx(ctx)
+		defer cancel()
+		items, err := load(lctx)
 		if err != nil {
 			return nil, err
 		}
-		ix.byKey, ix.loaded = buildNamespacedIndex[T, PT](items), true
+		return buildNamespacedIndex[T, PT](items), nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return ix.byKey[types.NamespacedName{Namespace: ns, Name: name}], nil
+	return byKey[types.NamespacedName{Namespace: ns, Name: name}], nil
 }
 
 // deployment resolves one Deployment from the shared census — the
@@ -95,9 +96,7 @@ func (d *Deps) Deployment(ctx context.Context,
 	ns, name string) (*appsv1.Deployment, error) {
 
 	s := sweepSnap(ctx)
-	return indexLookup(&s.deploymentsIdx,
-		func() ([]appsv1.Deployment, error) { return d.AllDeployments(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.deploymentsIdx, d.AllDeployments, ns, name)
 }
 
 // StatefulSet is Deployment's statefulset twin.
@@ -105,9 +104,7 @@ func (d *Deps) StatefulSet(ctx context.Context,
 	ns, name string) (*appsv1.StatefulSet, error) {
 
 	s := sweepSnap(ctx)
-	return indexLookup(&s.statefulSetsIdx,
-		func() ([]appsv1.StatefulSet, error) { return d.AllStatefulSets(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.statefulSetsIdx, d.AllStatefulSets, ns, name)
 }
 
 // DaemonSet is Deployment's daemonset twin.
@@ -115,9 +112,7 @@ func (d *Deps) DaemonSet(ctx context.Context,
 	ns, name string) (*appsv1.DaemonSet, error) {
 
 	s := sweepSnap(ctx)
-	return indexLookup(&s.daemonSetsIdx,
-		func() ([]appsv1.DaemonSet, error) { return d.AllDaemonSets(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.daemonSetsIdx, d.AllDaemonSets, ns, name)
 }
 
 // ReplicaSet is the metadata-only twin — the ownership join reads
@@ -127,10 +122,7 @@ func (d *Deps) ReplicaSet(ctx context.Context,
 	ns, name string) (*metav1.PartialObjectMetadata, error) {
 
 	s := sweepSnap(ctx)
-	return indexLookup(&s.replicaSetsIdx,
-		func() ([]metav1.PartialObjectMetadata, error) {
-			return d.AllReplicaSets(ctx)
-		}, ns, name)
+	return indexLookup(ctx, s, &s.replicaSetsIdx, d.AllReplicaSets, ns, name)
 }
 
 // CronJob is Deployment's cronjob twin.
@@ -138,25 +130,19 @@ func (d *Deps) CronJob(ctx context.Context,
 	ns, name string) (*batchv1.CronJob, error) {
 
 	s := sweepSnap(ctx)
-	return indexLookup(&s.cronJobsIdx,
-		func() ([]batchv1.CronJob, error) { return d.AllCronJobs(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.cronJobsIdx, d.AllCronJobs, ns, name)
 }
 
 // Job is Deployment's job twin.
 func (d *Deps) Job(ctx context.Context, ns, name string) (*batchv1.Job, error) {
 	s := sweepSnap(ctx)
-	return indexLookup(&s.jobsIdx,
-		func() ([]batchv1.Job, error) { return d.AllJobs(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.jobsIdx, d.AllJobs, ns, name)
 }
 
 // ServiceAccount resolves one ServiceAccount from the shared census.
 func (d *Deps) ServiceAccount(ctx context.Context, ns, name string) (*corev1.ServiceAccount, error) {
 	s := sweepSnap(ctx)
-	return indexLookup(&s.serviceAccountsIdx,
-		func() ([]corev1.ServiceAccount, error) { return d.AllServiceAccounts(ctx) },
-		ns, name)
+	return indexLookup(ctx, s, &s.serviceAccountsIdx, d.AllServiceAccounts, ns, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -284,13 +270,13 @@ func (ix *serviceNamespaceIndex) lookup(svcs []corev1.Service) map[string][]*cor
 	return m
 }
 
-// ServicesByNS returns the Services in namespace ns backed by the shared
-// AllServices census, indexed once per sweep in O(1) after first build.
+// ServicesByNS returns a cloned slice of Services in namespace ns backed by
+// the shared AllServices census, indexed once per sweep in O(1) after first build.
 // Elements alias snapshot state — read-only.
 func (d *Deps) ServicesByNS(ctx context.Context, ns string) ([]*corev1.Service, error) {
 	svcs, err := d.AllServices(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return sweepSnap(ctx).svcNS.lookup(svcs)[ns], nil
+	return slices.Clone(sweepSnap(ctx).svcNS.lookup(svcs)[ns]), nil
 }

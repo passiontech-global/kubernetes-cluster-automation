@@ -12,10 +12,12 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
@@ -189,4 +191,175 @@ func (d *Deps) DeletePodHeal(ctx context.Context, log logr.Logger, opts PodHealO
 	log.Info("DELETE: pod heal — forcing pod restart",
 		"check", opts.Check, "pod", opts.Pod.Namespace+"/"+opts.Pod.Name)
 	return true
+}
+
+// RefundGrant hands one fleet budget grant back through d.Policy / ctx (L3).
+func (d *Deps) RefundGrant(ctx context.Context, now time.Time) {
+	heal.ResolvePolicy(ctx, d.Policy).RefundGrant(now)
+}
+
+// TryAcquireTarget checks and records a target circuit-breaker grant through
+// d.Policy / ctx (L3).
+func (d *Deps) TryAcquireTarget(ctx context.Context, module, targetKey string, now time.Time) (bool, string) {
+	return heal.ResolvePolicy(ctx, d.Policy).TryAcquireTarget(module, targetKey, now)
+}
+
+// RecordTargetHealthy clears target circuit-breaker history through d.Policy / ctx (L3).
+func (d *Deps) RecordTargetHealthy(ctx context.Context, module, targetKey string) {
+	heal.ResolvePolicy(ctx, d.Policy).RecordTargetHealthy(module, targetKey)
+}
+
+// RefundTarget hands back one target circuit-breaker grant through d.Policy / ctx (L3).
+func (d *Deps) RefundTarget(ctx context.Context, module, targetKey string, now time.Time) {
+	heal.ResolvePolicy(ctx, d.Policy).RefundTarget(module, targetKey, now)
+}
+
+// FluxPatchGate evaluates Flux SSA loop protection through d.Policy / ctx (L3).
+func (d *Deps) FluxPatchGate(ctx context.Context, kind string, obj metav1.Object, key string, now time.Time) bool {
+	return heal.ResolvePolicy(ctx, d.Policy).FluxPatchGate(kind, obj, key, now)
+}
+
+// EvictOutcome classifies the result of Deps.EvictPodHeal so callers can react
+// cleanly to dry-run suppression vs per-pod opt-out vs PDB refusal vs eviction.
+type EvictOutcome uint8
+
+const (
+	EvictSkipped EvictOutcome = iota
+	EvictApplied
+	EvictDryRun
+	EvictSelfHealDisabled
+	EvictDeferred
+	EvictNotFound
+	EvictForbidden
+	EvictUnverifiable
+	EvictTargetCircuitOpen
+	EvictError
+)
+
+// PodEvictOpts configures Deps.EvictPodHeal.
+type PodEvictOpts struct {
+	Check            string
+	HealKey          string // defaults to SelfHealKey(Check, TargetKey) when empty
+	TargetKey        string // defaults to kube.PodControllerKey(Pod) when empty
+	Pod              *corev1.Pod
+	Heals            *state.CooldownSet // defaults to &d.Heals when nil
+	Cooldown         time.Duration
+	Now              time.Time
+	Scope            heal.MaintenanceScope
+	SkipBudget       bool
+	AllowUnowned     bool // when false (default), unowned pods skip cleanly
+	UseTargetBreaker bool
+}
+
+// EvictPodHeal runs the unified PDB-respecting pod-eviction choreography (R4b):
+// owner check, HealAllowed, optional TargetBreaker, EvictPodNotFound, budget and
+// target refunds on 403/refusal, SharedCensus tombstoning, and metric increment.
+func (d *Deps) EvictPodHeal(ctx context.Context, log logr.Logger, opts PodEvictOpts) EvictOutcome {
+	pod := opts.Pod
+	if pod == nil || pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
+		return EvictSkipped
+	}
+	if !opts.AllowUnowned && metav1.GetControllerOf(pod) == nil {
+		return EvictSkipped
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = d.Now()
+	}
+	ctx = heal.WithModuleIfUnset(ctx, opts.Check)
+	if d.Policy != nil {
+		ctx = heal.WithPolicy(ctx, d.Policy)
+	}
+	pol := heal.ResolvePolicy(ctx, d.Policy)
+
+	targetKey := opts.TargetKey
+	if targetKey == "" {
+		targetKey = kube.PodControllerKey(pod)
+	}
+	healKey := opts.HealKey
+	if healKey == "" {
+		healKey = SelfHealKey(opts.Check, targetKey)
+	}
+	heals := opts.Heals
+	if heals == nil {
+		heals = &d.Heals
+	}
+	nodeName := ""
+	if opts.Scope == heal.ScopeNode {
+		nodeName = pod.Spec.NodeName
+	}
+
+	proceed, unverifiable := d.HealAllowed(ctx, log, heal.GateOpts{
+		Scope:      opts.Scope,
+		NodeName:   nodeName,
+		Heals:      heals,
+		Key:        healKey,
+		Cooldown:   opts.Cooldown,
+		SkipBudget: opts.SkipBudget,
+		Now:        now,
+	})
+	if unverifiable {
+		d.IncError(ctx)
+		return EvictUnverifiable
+	}
+	if !proceed {
+		return EvictSkipped
+	}
+
+	if opts.UseTargetBreaker {
+		if allowed, reason := pol.TryAcquireTarget(opts.Check, targetKey, now); !allowed {
+			if !opts.SkipBudget {
+				pol.RefundGrant(now)
+			}
+			log.Info("DEFER: pod evict target circuit open",
+				"check", opts.Check, "target", targetKey, "reason", reason)
+			return EvictTargetCircuitOpen
+		}
+	}
+
+	refund := func() {
+		if !opts.SkipBudget {
+			pol.RefundGrant(now)
+		}
+		if opts.UseTargetBreaker {
+			pol.RefundTarget(opts.Check, targetKey, now)
+		}
+	}
+
+	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, d.CS, heals, healKey, pod, now)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			kube.ReleaseWorkloadDisruption(ctx, pod)
+			refund()
+			log.Info("SKIP: pod evict forbidden (403)",
+				"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name, "error", err)
+			return EvictForbidden
+		}
+		d.IncError(ctx)
+		log.Error(err, "heal pod evict failed",
+			"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
+		return EvictError
+	}
+	if refused {
+		refund()
+		if notFound {
+			d.Census.MarkPodDeleted(pod.UID)
+			return EvictNotFound
+		}
+		if pol.IsDryRunContext(ctx) {
+			return EvictDryRun
+		}
+		if heal.ObjectSelfHealMode(ctx, pod) != "" {
+			return EvictSelfHealDisabled
+		}
+		return EvictDeferred
+	}
+	if !evicted {
+		return EvictSkipped
+	}
+	d.Census.MarkPodDeleted(pod.UID)
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(opts.Check).Inc()
+	log.Info("EVICT: evicted wedged pod",
+		"check", opts.Check, "pod", pod.Namespace+"/"+pod.Name)
+	return EvictApplied
 }

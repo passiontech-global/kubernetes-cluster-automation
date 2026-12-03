@@ -108,6 +108,20 @@ func (r *SweepReport) CarryAsInfra(ledger *state.GaugeLedger[string], reason str
 	r.InfraErr(err)
 }
 
+// CarryPromLedger carries held tuples matching pred from ledger on a failed
+// PromQL probe (R10): if summary != nil it appends findings to summary, and
+// records err on summary via InfraErr unless err is non-fatal (nil).
+func (r *SweepReport) CarryPromLedger(ledger *state.GaugeLedger[string], reason string,
+	summary *SweepReport, pred func(key string, lv []string) bool, err error) {
+	if summary == nil {
+		summary = r
+	}
+	r.CarryLedgerTo(ledger, reason, summary, pred)
+	if err != nil {
+		summary.InfraErr(err)
+	}
+}
+
 // CarryLedgerTo carries held tuples from ledger matching pred (nil
 // matches all) into r, and appends the corresponding findings into
 // summary (defaulting to r when nil). Multi-report checks whose gauge

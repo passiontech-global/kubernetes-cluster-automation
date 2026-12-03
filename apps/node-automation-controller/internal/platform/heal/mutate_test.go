@@ -347,4 +347,51 @@ func TestWorkloadPatchAndStamp(t *testing.T) {
 			t.Fatalf("expected target breaker refunded: %s", reason)
 		}
 	})
+
+	t.Run("dry-run skips before FluxPatchGate so conflict ledger stays clean", func(t *testing.T) {
+		setupGates(t)
+		ConfigureDryRun(false, map[string]bool{mod: true})
+		var conflicts int
+		SetFluxConflictHook(func(FluxConflictSignal) { conflicts++ })
+		dep := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps",
+				Name:      "web-dry",
+				UID:       "u-dry",
+				ManagedFields: []metav1.ManagedFieldsEntry{
+					{Manager: "helm-controller", Operation: "Update"},
+				},
+			},
+		}
+		ctx := WithModule(t.Context(), mod)
+		for i := range 3 {
+			res := WorkloadPatchAndStamp(ctx, WorkloadPatchOpts{
+				CS:          fake.NewSimpleClientset(dep),
+				Obj:         dep,
+				Kind:        "Deployment",
+				FluxGateKey: "apps/Deployment/web-dry",
+				Now:         now.Add(time.Duration(i) * time.Minute),
+				PatchFn:     func(context.Context) error { t.Fatal("PatchFn called in dry-run"); return nil },
+			})
+			if res.SkipReason != "dry_run" || res.Patched || res.Attempted {
+				t.Fatalf("iter %d res = %+v, want SkipReason=dry_run", i, res)
+			}
+		}
+		if conflicts != 0 {
+			t.Fatalf("FluxConflictHook fired %d times under dry-run, want 0", conflicts)
+		}
+		// Disabling dry-run must allow the first real patch without poisoned Flux history.
+		ConfigureDryRun(false, nil)
+		res := WorkloadPatchAndStamp(ctx, WorkloadPatchOpts{
+			CS:          fake.NewSimpleClientset(dep),
+			Obj:         dep,
+			Kind:        "Deployment",
+			FluxGateKey: "apps/Deployment/web-dry",
+			Now:         now.Add(4 * time.Minute),
+			PatchFn:     func(context.Context) error { return nil },
+		})
+		if !res.Patched || res.Err != nil {
+			t.Fatalf("post-dry-run res = %+v, want Patched=true", res)
+		}
+	})
 }

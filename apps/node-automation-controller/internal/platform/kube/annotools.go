@@ -97,3 +97,22 @@ func MergePatchFinalizers(resourceVersion string, remaining []string) ([]byte, e
 		},
 	})
 }
+
+// PreemptionPauseHeldByOther reports whether any scheduler preemption guard
+// TTL annotation other than ownKey is present and unexpired on obj at now,
+// preventing one preemption guard from unsuspending a Job/CronJob still held
+// by a sibling guard (M14).
+func PreemptionPauseHeldByOther(ctx context.Context, obj metav1.Object, ownKey string, now time.Time) bool {
+	if obj == nil {
+		return false
+	}
+	for _, key := range []string{AnnoPreemptionPauseUntil, AnnoPreemptionSuspendedUntil} {
+		if key == ownKey {
+			continue
+		}
+		if until, ok := AnnoTimeCtx(ctx, obj, key); ok && now.Before(until) {
+			return true
+		}
+	}
+	return false
+}

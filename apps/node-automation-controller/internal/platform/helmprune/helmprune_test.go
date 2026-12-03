@@ -506,4 +506,36 @@ func TestPruneSupersededHelmSecrets_DryRunAndSelfHealDisabled(t *testing.T) {
 			t.Fatalf("secret %s with self-heal=disabled was deleted: %v", s1.Name, err)
 		}
 	})
+
+	t.Run("caches large-secret JSON size by immutable UID and ResourceVersion", func(t *testing.T) {
+		s1 := helmSecret("ns-cache", "sh.helm.release.v1.app.v1", "app", 1, "superseded")
+		s1.UID = "uid-cache-v1"
+		s1.ResourceVersion = "101"
+		s2 := helmSecret("ns-cache", "sh.helm.release.v1.app.v2", "app", 2, "superseded")
+		s2.UID = "uid-cache-v2"
+		s2.ResourceVersion = "102"
+		s3 := helmSecret("ns-cache", "sh.helm.release.v1.app.v3", "app", 3, "deployed")
+		s3.UID = "uid-cache-v3"
+		s3.ResourceVersion = "103"
+		cs := fake.NewClientset(s1, s2, s3)
+		var gets atomic.Int32
+		cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gets.Add(1)
+			return false, nil, nil
+		})
+		metaClient := testhelp.NewMetaClient(
+			testhelp.MetaObj("v1", "Secret", s1.ObjectMeta),
+			testhelp.MetaObj("v1", "Secret", s2.ObjectMeta),
+			testhelp.MetaObj("v1", "Secret", s3.ObjectMeta),
+		)
+		capCfg := LargeSecretCap{Threshold: 1024 * 1024, MaxSuperseded: 0}
+		for range 2 {
+			if _, err := PruneSupersededHelmSecretsMetaWithCap(context.Background(), metaClient, cs, nil, 10, capCfg, HelmSecretPruneHooks{}); err != nil {
+				t.Fatalf("prune: %v", err)
+			}
+		}
+		if gets.Load() != 1 {
+			t.Fatalf("expected 1 Get across 2 sweeps via UID+RV cache, got %d", gets.Load())
+		}
+	})
 }

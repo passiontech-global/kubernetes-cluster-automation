@@ -43,6 +43,7 @@ const skipInitialJitterEnv = "NODE_AUTOMATION_TEST_NO_INITIAL_JITTER"
 const DefaultLivenessFloor = timex.DefaultLivenessFloor
 
 type livenessCtxKey struct{}
+type beatCtxKey struct{}
 
 // Liveness adapts libs/hostkit/timex.Liveness to controller-runtime's
 // healthz.Checker signature so /healthz checks detect wedged run loops
@@ -76,6 +77,19 @@ func LivenessFromContext(ctx context.Context) *Liveness {
 	}
 	l, _ := ctx.Value(livenessCtxKey{}).(*Liveness)
 	return l
+}
+
+// BeatLiveness records forward progress on the active Periodic loop's liveness
+// tracker attached to ctx (no-op when absent). Long-running multi-step sweeps
+// (cluster-health-probes) call this as each unit finishes so /healthz reflects
+// live progress rather than waiting for the whole sweep RunTimeout (M38).
+func BeatLiveness(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, _ := ctx.Value(beatCtxKey{}).(func()); fn != nil {
+		fn()
+	}
 }
 
 func (l *Liveness) floor() time.Duration {
@@ -114,6 +128,10 @@ type Periodic struct {
 	// Liveness overrides the context-injected Liveness tracker when
 	// non-nil (useful for isolated unit tests).
 	Liveness *Liveness
+	// LivenessBudget overrides the stale-after timeout registered on Liveness
+	// when > 0 (e.g. long sweeps that emit intermediate BeatLiveness heartbeats
+	// per check instead of waiting out the full aggregate RunTimeout).
+	LivenessBudget time.Duration
 	// SkipInitialJitter disables the startup phase-offset wait before
 	// the first run; set by AddPeriodicWithTimeout when
 	// NODE_AUTOMATION_TEST_NO_INITIAL_JITTER=true for E2E subprocesses.
@@ -129,6 +147,9 @@ func (p *Periodic) effectiveTimeout() time.Duration {
 
 func (p *Periodic) livenessBudget(wait, floor time.Duration) time.Duration {
 	span := max(p.Interval, wait)
+	if p.LivenessBudget > 0 {
+		return max(2*span+p.LivenessBudget, floor)
+	}
 	return max(2*span+p.effectiveTimeout(), floor)
 }
 
@@ -168,6 +189,7 @@ func (p *Periodic) Start(ctx context.Context) error {
 	stamp := func() {
 		beat.Beat()
 	}
+	runCtx = context.WithValue(runCtx, beatCtxKey{}, stamp)
 
 	// De-phase the sweep modules: every AddPeriodic caller begins at
 	// the same startup moment, so identical NewTicker intervals would
@@ -320,6 +342,12 @@ func AddPeriodic(mgr manager.Manager, name string, interval time.Duration, fn fu
 // RunTimeout override (<= 0 uses Periodic's default
 // max(2*Interval, 3m)).
 func AddPeriodicWithTimeout(mgr manager.Manager, name string, interval, runTimeout time.Duration, fn func(ctx context.Context) error) error {
+	return AddPeriodicWithBudget(mgr, name, interval, runTimeout, 0, fn)
+}
+
+// AddPeriodicWithBudget is AddPeriodicWithTimeout with an explicit
+// LivenessBudget override for sweeps that heartbeat mid-run via BeatLiveness.
+func AddPeriodicWithBudget(mgr manager.Manager, name string, interval, runTimeout, livenessBudget time.Duration, fn func(ctx context.Context) error) error {
 	if interval < time.Second {
 		return fmt.Errorf("periodic %q: interval must be >= 1s, got %s",
 			name, interval)
@@ -328,6 +356,7 @@ func AddPeriodicWithTimeout(mgr manager.Manager, name string, interval, runTimeo
 		Name:              name,
 		Interval:          interval,
 		RunTimeout:        runTimeout,
+		LivenessBudget:    livenessBudget,
 		Fn:                fn,
 		Log:               mgr.GetLogger().WithName(name),
 		SkipInitialJitter: envx.Gate(skipInitialJitterEnv, false),

@@ -236,3 +236,44 @@ func (d *Deps) OwnerGone(ctx context.Context, ns string,
 	}
 	return OwnerGone(ctx, d.CS, ns, ref, kinds...)
 }
+
+// IndexReplicaSetOwners maps "<namespace>/<replicaset>" to its controller
+// OwnerReference so ResolvePodWorkloadOwner can resolve Pod -> ReplicaSet ->
+// Deployment without per-pod API calls (R13).
+func IndexReplicaSetOwners(rss []metav1.PartialObjectMetadata) map[string]metav1.OwnerReference {
+	if len(rss) == 0 {
+		return nil
+	}
+	out := make(map[string]metav1.OwnerReference, len(rss))
+	for i := range rss {
+		if ctrl := metav1.GetControllerOf(&rss[i]); ctrl != nil {
+			out[rss[i].Namespace+"/"+rss[i].Name] = *ctrl
+		}
+	}
+	return out
+}
+
+// ResolvePodWorkloadOwner resolves pod's top-level workload owner (Kind, Name),
+// normalizing ReplicaSet controllers through rsOwners (or rsHash fallback when
+// rsOwners is nil/absent) to their parent Deployment (R13). Returns ("", "")
+// when pod is nil or has no controller owner.
+func ResolvePodWorkloadOwner(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference) (kind, name string) {
+	if pod == nil {
+		return "", ""
+	}
+	ctrl := metav1.GetControllerOf(pod)
+	if ctrl == nil {
+		return "", ""
+	}
+	if ctrl.Kind == "ReplicaSet" {
+		if rsOwners != nil {
+			if parent, ok := rsOwners[pod.Namespace+"/"+ctrl.Name]; ok && parent.Name != "" {
+				return parent.Kind, parent.Name
+			}
+		}
+		if dep := kube.DeploymentFromReplicaSetName(ctrl.Name); dep != "" {
+			return "Deployment", dep
+		}
+	}
+	return ctrl.Kind, ctrl.Name
+}

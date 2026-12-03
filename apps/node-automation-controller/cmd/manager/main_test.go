@@ -870,3 +870,17 @@ func TestShutdownLeaderLogger(t *testing.T) {
 		t.Fatalf("post-cancel other error on child: errs=%v, want 1", childSink.errs)
 	}
 }
+
+func TestRunPprofBindAddressEmptyEnvDisablesListener(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_PPROF_BIND_ADDRESS", "")
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent"))
+	// Empty env must be preserved (no fallback to 127.0.0.1:9116); run fails
+	// later at GetConfig without ever triggering ValidateLoopbackAddr.
+	err := run(t.Context(), nil)
+	if err == nil {
+		t.Fatal("expected GetConfig error")
+	}
+	if strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("unexpected loopback validation error: %v", err)
+	}
+}

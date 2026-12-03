@@ -104,7 +104,7 @@ func CanResizeContainerInPlace(ctx context.Context, opts ResizeContainerOpts) Re
 	if pod == nil || pod.DeletionTimestamp != nil || pod.Annotations["kubernetes.io/config.mirror"] != "" {
 		return ResizePlan{Outcome: ResizeSkipped}
 	}
-	if PodHasActiveResize(pod) {
+	if PodHasActiveResize(pod) || kube.IsPodResized(ctx, pod.UID) {
 		return ResizePlan{Outcome: ResizeActivePending}
 	}
 	sc := findSpecContainer(pod, opts.Container, opts.InitContainer)
@@ -515,6 +515,7 @@ func (d *Deps) ResizeContainerInPlace(ctx context.Context, log logr.Logger,
 		return ResizeDryRun, curLimit, newLimit, origLimit, nil
 	}
 
+	kube.MarkPodResized(ctx, pod.UID)
 	if opts.Heals != nil && opts.HealKey != "" {
 		opts.Heals.Stamp(opts.HealKey, opts.Now)
 	}

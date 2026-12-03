@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/helmprune"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 )
@@ -404,5 +405,17 @@ func (d *Deps) AllSecretMeta(ctx context.Context) ([]metav1.PartialObjectMetadat
 			corev1.SchemeGroupVersion.WithResource("secrets"),
 			metav1.NamespaceAll,
 			snapshotListOpts())
+	})
+}
+
+// AllHelmReleaseSecretMeta returns metadata-only Helm release Secrets across
+// all namespaces, memoized once per sweep so sprawl/helm_secret_prune and
+// k8s_version_skew_api_guard share one metadata read (R12). Read-only.
+func (d *Deps) AllHelmReleaseSecretMeta(ctx context.Context) ([]corev1.Secret, error) {
+	s := sweepSnap(ctx)
+	return s.helmSecretMeta.get(ctx, func(bool) ([]corev1.Secret, error) {
+		lctx, cancel := s.listCtx(ctx)
+		defer cancel()
+		return helmprune.ListHelmSecretsMeta(lctx, d.Meta, d.CS, d.Dyn)
 	})
 }

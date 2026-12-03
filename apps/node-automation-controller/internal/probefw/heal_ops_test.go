@@ -392,3 +392,90 @@ func TestBounceOperatorPodDeliveredKeepsGrant(t *testing.T) {
 			"a delivered heal refunded its grant", proceed, unverifiable)
 	}
 }
+
+func TestBounceOperatorPodMarksSharedCensusDeleted(t *testing.T) {
+	p1 := ownedPod("ops", "op-1", "u-census-1", true, false)
+	cs := fake.NewSimpleClientset(&p1)
+	d := safePodDeleteDeps(cs)
+	d.Census = kube.NewSharedCensus(time.Minute)
+	if _, err := d.Census.Pods(t.Context(), cs); err != nil {
+		t.Fatal(err)
+	}
+	sctx := WithSweepSnapshot(t.Context(), d)
+	deleted := d.BounceOperatorPod(sctx, logr.Discard(), "bounce-check", "ops", nil, nil, "op", time.Hour, time.Now())
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+	warm, ok := d.Census.WarmPods()
+	if !ok {
+		t.Fatal("expected SharedCensus to remain warm with UID tombstone")
+	}
+	if len(warm) != 0 {
+		t.Fatalf("SharedCensus still exposes %d deleted pods, want 0", len(warm))
+	}
+}
+
+func TestEvictPodHealOutcomesAndRefunds(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unowned pod skipped cleanly", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		bare := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "bare", UID: "u-bare"},
+			Spec:       corev1.PodSpec{NodeName: "n1"},
+		}
+		d := safePodDeleteDeps(fake.NewSimpleClientset(bare))
+		d.Policy = pol
+		if out := d.EvictPodHeal(t.Context(), logr.Discard(), PodEvictOpts{
+			Check: "evict-check", Pod: bare, Cooldown: time.Hour, Now: now,
+		}); out != EvictSkipped {
+			t.Fatalf("EvictPodHeal unowned = %v, want EvictSkipped", out)
+		}
+	})
+
+	t.Run("403 forbidden refunds budget and target breaker", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(1, time.Hour)
+		pol.ConfigureTargetBreaker(1, time.Hour)
+		p := ownedPod("apps", "web-1", "u-403", true, false)
+		p.Spec.NodeName = "n1"
+		cs := fake.NewSimpleClientset(&p)
+		cs.PrependReactor("create", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
+			if a.GetSubresource() == "eviction" {
+				return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), p.Name, errors.New("denied"))
+			}
+			return false, nil, nil
+		})
+		d := safePodDeleteDeps(cs)
+		d.Policy = pol
+		if out := d.EvictPodHeal(t.Context(), logr.Discard(), PodEvictOpts{
+			Check: "evict-check", Pod: &p, Cooldown: time.Hour, Now: now, UseTargetBreaker: true,
+		}); out != EvictForbidden {
+			t.Fatalf("EvictPodHeal 403 = %v, want EvictForbidden", out)
+		}
+		// Both budget and target breaker were refunded.
+		if ok, reason := pol.TryAcquireTarget("evict-check", kube.PodControllerKey(&p), now); !ok {
+			t.Fatalf("target breaker not refunded: %s", reason)
+		}
+		proceed, _ := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "k", Now: now})
+		if !proceed {
+			t.Fatal("budget grant not refunded after 403")
+		}
+	})
+
+	t.Run("dry-run returns EvictDryRun and refunds", func(t *testing.T) {
+		pol := heal.NewPolicy()
+		pol.ConfigureDryRun(false, map[string]bool{"evict-check": true})
+		pol.ConfigureBudget(1, time.Hour)
+		p := ownedPod("apps", "web-dry", "u-dry", true, false)
+		p.Spec.NodeName = "n1"
+		d := safePodDeleteDeps(fake.NewSimpleClientset(&p))
+		d.Policy = pol
+		if out := d.EvictPodHeal(t.Context(), logr.Discard(), PodEvictOpts{
+			Check: "evict-check", Pod: &p, Cooldown: time.Hour, Now: now,
+		}); out != EvictDryRun {
+			t.Fatalf("EvictPodHeal dry-run = %v, want EvictDryRun", out)
+		}
+	})
+}

@@ -33,10 +33,12 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
@@ -73,6 +75,71 @@ type HelmSecretPruneHooks struct {
 // helmSecretsGVR is the core/v1 secrets GVR the metadata read lists —
 // helm release secrets are plain kube.Secrets, so no dedicated GVR exists.
 var helmSecretsGVR = corev1.SchemeGroupVersion.WithResource("secrets")
+
+type helmSecretSizeKey struct {
+	uid types.UID
+	rv  string
+}
+
+const helmSecretSizeCacheCap = 4096
+
+var (
+	helmSecretSizeMu    sync.Mutex
+	helmSecretSizeCache = map[helmSecretSizeKey]int{}
+)
+
+func cachedHelmSecretSize(ctx context.Context, cs kubernetes.Interface, s *corev1.Secret) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	if s.UID != "" && s.ResourceVersion != "" {
+		k := helmSecretSizeKey{uid: s.UID, rv: s.ResourceVersion}
+		helmSecretSizeMu.Lock()
+		sz, ok := helmSecretSizeCache[k]
+		helmSecretSizeMu.Unlock()
+		if ok {
+			return sz, true
+		}
+	}
+	full, err := cs.CoreV1().Secrets(s.Namespace).Get(ctx, s.Name, metav1.GetOptions{})
+	if err != nil {
+		return 0, false
+	}
+	sz := secretJSONSize(full)
+	uid, rv := full.UID, full.ResourceVersion
+	if uid == "" {
+		uid = s.UID
+	}
+	if rv == "" {
+		rv = s.ResourceVersion
+	}
+	if uid != "" && rv != "" {
+		helmSecretSizeMu.Lock()
+		if len(helmSecretSizeCache) >= helmSecretSizeCacheCap {
+			clear(helmSecretSizeCache)
+		}
+		helmSecretSizeCache[helmSecretSizeKey{uid: uid, rv: rv}] = sz
+		helmSecretSizeMu.Unlock()
+	}
+	return sz, true
+}
+
+// ListHelmSecretsMeta lists all Helm release Secrets using PartialObjectMetadata
+// (or typed fallback when meta is nil), stripping Data payloads on fallback so
+// callers can share one cluster-wide metadata census per sweep.
+func ListHelmSecretsMeta(ctx context.Context, meta metadata.Interface,
+	cs kubernetes.Interface, dyn dynamic.Interface) ([]corev1.Secret, error) {
+	opts := metav1.ListOptions{
+		LabelSelector: "owner=helm",
+		FieldSelector: "type=" + helmReleaseSecretType,
+		Limit:         kube.DefaultListPageSize,
+	}
+	if meta != nil {
+		return listHelmSecretsPartial(ctx, meta, cs, dyn, opts)
+	}
+	secrets, _, err := listHelmSecretsTyped(ctx, cs, opts, false)
+	return secrets, err
+}
 
 // PruneSupersededHelmSecrets caps the superseded helm release secrets
 // kept per release (and prunes stale failed revisions strictly older
@@ -194,6 +261,16 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	return PruneSupersededHelmSecretsFromList(ctx, cs, secrets, dataSizes, maxSuperseded, largeCap, hooks), nil
+}
+
+// PruneSupersededHelmSecretsFromList runs the prune policy over an already-listed
+// slice of Helm release Secret metadata (sharing a sweep-memoized metadata list
+// across multiple checks).
+func PruneSupersededHelmSecretsFromList(ctx context.Context,
+	cs kubernetes.Interface, secrets []corev1.Secret, dataSizes map[string]int,
+	maxSuperseded int, largeCap LargeSecretCap,
+	hooks HelmSecretPruneHooks) []corev1.Secret {
 	// Group by storage namespace + release name. Values, not
 	// pointers: byRelease must not pin pointers into the
 	// cluster-wide `secrets` backing array — `secrets = nil` below
@@ -326,11 +403,10 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 			} else if highestSupersededSec != nil {
 				// PartialObjectMetadata omits .Data — fetch only the
 				// newest prunable superseded revision for releases above
-				// effectiveLargeCap to measure its serialized JSON size
-				// (matching kine_large_objects.go 1:1).
-				if full, gerr := cs.CoreV1().Secrets(highestSupersededSec.Namespace).
-					Get(ctx, highestSupersededSec.Name, metav1.GetOptions{}); gerr == nil {
-					isLarge = secretJSONSize(full) >= largeCap.Threshold
+				// effectiveLargeCap (cached per immutable UID+RV) to
+				// measure its serialized JSON size (matching kine_large_objects.go 1:1).
+				if sz, ok := cachedHelmSecretSize(ctx, cs, highestSupersededSec); ok {
+					isLarge = sz >= largeCap.Threshold
 				}
 			}
 			if isLarge {
@@ -360,7 +436,7 @@ func PruneSupersededHelmSecretsMetaWithCap(ctx context.Context,
 			}
 		}
 	}
-	return helmTyped, nil
+	return helmTyped
 }
 
 // listHelmSecretsPartial is the metadata-client read: every listed

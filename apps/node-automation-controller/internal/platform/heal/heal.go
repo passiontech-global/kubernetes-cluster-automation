@@ -427,6 +427,9 @@ func EvictPodV(ctx context.Context, log logr.Logger, v *maintenance.Verdict,
 	pod *corev1.Pod, now time.Time) (proceed, unverifiable bool,
 	evicted, refused bool, err error) {
 
+	if now.IsZero() {
+		now = time.Now()
+	}
 	proceed, unverifiable = Allowed(ctx, log, GateOpts{
 		Verdict:  v,
 		CS:       cs,

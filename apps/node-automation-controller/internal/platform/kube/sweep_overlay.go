@@ -84,6 +84,9 @@ type SweepOverlay struct {
 	tombstones map[types.UID]struct{}
 	// pvcTombstones is the set of PVC UIDs deleted this sweep.
 	pvcTombstones map[types.UID]struct{}
+	// resizedPods is the set of pod UIDs that received an in-place /resize
+	// patch this sweep so sibling resize checks defer cleanly.
+	resizedPods map[types.UID]struct{}
 	// podTombstoneGen counts MarkPodDeleted calls — the generation
 	// the sweep snapshot keys its filtered pod views on: a bump
 	// means "the tombstone set changed, rebuild the filtered
@@ -115,6 +118,7 @@ func WithSweepOverlay(ctx context.Context) context.Context {
 		annos:         map[types.UID]map[string]*string{},
 		tombstones:    map[types.UID]struct{}{},
 		pvcTombstones: map[types.UID]struct{}{},
+		resizedPods:   map[types.UID]struct{}{},
 		ownerDisrupt:  map[string]struct{}{},
 		tmplAnnos:     map[types.UID]map[string]*string{},
 	})

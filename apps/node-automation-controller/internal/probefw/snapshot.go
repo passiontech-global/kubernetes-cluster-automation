@@ -159,22 +159,24 @@ type sweepSnapshot struct {
 	mutatingWebhooks   memo[[]admissionv1.MutatingWebhookConfiguration]
 	// Lazy cluster/networking/RBAC/storage/quota censuses — populated
 	// only when a check asks, one watch-cache LIST per sweep.
-	ingresses           memo[[]networkingv1.Ingress]
-	ingressClasses      memo[[]networkingv1.IngressClass]
-	storageClasses      memo[[]storagev1.StorageClass]
-	networkPolicies     memo[[]networkingv1.NetworkPolicy]
-	clusterRoleBindings memo[[]rbacv1.ClusterRoleBinding]
-	roleBindings        memo[[]rbacv1.RoleBinding]
-	resourceQuotas      memo[[]corev1.ResourceQuota]
-	hpas                memo[[]autoscalingv2.HorizontalPodAutoscaler]
-	controllerRevisions memo[[]appsv1.ControllerRevision]
-	limitRanges         memo[[]corev1.LimitRange]
-	priorityClasses     memo[[]schedulingv1.PriorityClass]
-	runtimeClasses      memo[[]nodev1.RuntimeClass]
-	csiNodes            memo[[]storagev1.CSINode]
-	volumeAttachments   memo[[]storagev1.VolumeAttachment]
-	secretMeta          memo[[]metav1.PartialObjectMetadata]
-	crds                memo[[]apiextensionsv1.CustomResourceDefinition]
+	ingresses            memo[[]networkingv1.Ingress]
+	ingressClasses       memo[[]networkingv1.IngressClass]
+	storageClasses       memo[[]storagev1.StorageClass]
+	networkPolicies      memo[[]networkingv1.NetworkPolicy]
+	clusterRoleBindings  memo[[]rbacv1.ClusterRoleBinding]
+	roleBindings         memo[[]rbacv1.RoleBinding]
+	resourceQuotas       memo[[]corev1.ResourceQuota]
+	hpas                 memo[[]autoscalingv2.HorizontalPodAutoscaler]
+	controllerRevisions  memo[[]appsv1.ControllerRevision]
+	limitRanges          memo[[]corev1.LimitRange]
+	priorityClasses      memo[[]schedulingv1.PriorityClass]
+	runtimeClasses       memo[[]nodev1.RuntimeClass]
+	csiNodes             memo[[]storagev1.CSINode]
+	csiStorageCapacities memo[[]storagev1.CSIStorageCapacity]
+	volumeAttachments    memo[[]storagev1.VolumeAttachment]
+	secretMeta           memo[[]metav1.PartialObjectMetadata]
+	helmSecretMeta       memo[[]corev1.Secret]
+	crds                 memo[[]apiextensionsv1.CustomResourceDefinition]
 
 	// Derived joins — memoized like the censuses: the derived error
 	// is the census's own, and each drops WITH its census (a join
@@ -331,8 +333,8 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 		&s.resourceQuotas,
 		&s.hpas, &s.controllerRevisions, &s.limitRanges,
 		&s.priorityClasses, &s.runtimeClasses,
-		&s.csiNodes, &s.volumeAttachments,
-		&s.secretMeta, &s.crds,
+		&s.csiNodes, &s.csiStorageCapacities, &s.volumeAttachments,
+		&s.secretMeta, &s.helmSecretMeta, &s.crds,
 		&s.nodeZones, &s.podNodes, &s.nodeByName,
 		&s.leaseIndex, &s.serviceIndex,
 	}

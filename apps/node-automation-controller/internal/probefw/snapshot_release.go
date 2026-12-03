@@ -84,6 +84,7 @@ func (s *sweepSnapshot) releaseSlice(kind SweepSliceKind) {
 		s.replicaSetsIdx.reset()
 	case SliceSecretMeta:
 		s.secretMeta.verifyAndReset()
+		s.helmSecretMeta.verifyAndReset()
 	case SliceUnstructReads:
 		s.verifyAndResetUnstructs()
 	}

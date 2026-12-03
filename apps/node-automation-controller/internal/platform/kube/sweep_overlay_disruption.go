@@ -56,6 +56,33 @@ func IsPodDeleted(ctx context.Context, uid types.UID) bool {
 	return ok
 }
 
+// MarkPodResized records pod uid as having an in-place /resize applied this
+// sweep so later resize checks treat it as actively resizing. No-op outside a sweep.
+func MarkPodResized(ctx context.Context, uid types.UID) {
+	ov := sweepOverlay(ctx)
+	if ov == nil || uid == "" {
+		return
+	}
+	ov.mu.Lock()
+	if ov.resizedPods == nil {
+		ov.resizedPods = map[types.UID]struct{}{}
+	}
+	ov.resizedPods[uid] = struct{}{}
+	ov.mu.Unlock()
+}
+
+// IsPodResized reports whether uid received an in-place /resize this sweep.
+func IsPodResized(ctx context.Context, uid types.UID) bool {
+	ov := sweepOverlay(ctx)
+	if ov == nil || uid == "" {
+		return false
+	}
+	ov.mu.RLock()
+	_, ok := ov.resizedPods[uid]
+	ov.mu.RUnlock()
+	return ok
+}
+
 // FilterPodTombstones returns pods minus this sweep's deleted-UID
 // tombstones. Fast path: with no overlay or an empty tombstone set
 // the input slice is returned UNCHANGED (same backing array —

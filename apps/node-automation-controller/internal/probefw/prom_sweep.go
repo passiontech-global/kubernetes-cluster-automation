@@ -159,6 +159,11 @@ func PromSweep(ctx context.Context, d *Deps, opts PromSweepOpts) PromSweepResult
 		eg.SetLimit(limit)
 		for i, q := range opts.Queries {
 			eg.Go(func() error {
+				defer func() {
+					if r := recover(); r != nil {
+						results[i].Err = fmt.Errorf("prom query %q panicked: %v", q.Name, r)
+					}
+				}()
 				samples, err := d.PromQuery(ctx, q.Query)
 				results[i].Samples = samples
 				results[i].Err = err

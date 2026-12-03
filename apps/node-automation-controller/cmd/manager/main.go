@@ -103,7 +103,7 @@ func run(sigCtx context.Context, args []string) error {
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8081",
 		"address the health/readiness probe endpoints bind to")
 	fs.StringVar(&pprofAddr, "pprof-bind-address",
-		envx.String("NODE_AUTOMATION_PPROF_BIND_ADDRESS", "127.0.0.1:9116"),
+		envx.LookupString("NODE_AUTOMATION_PPROF_BIND_ADDRESS", "127.0.0.1:9116"),
 		"LOOPBACK-ONLY address the /debug/pprof endpoints bind to "+
 			"(empty disables the listener; env "+
 			"NODE_AUTOMATION_PPROF_BIND_ADDRESS feeds the default)")
