@@ -288,12 +288,6 @@ const (
 	// AnnoLastFluxImageRepoNudge records the RFC3339 timestamp of the
 	// last reconcile nudge stamped on a recovered ImageRepository.
 	AnnoLastFluxImageRepoNudge = "passiontech.dev/last-flux-imagerepo-nudge"
-	// AnnoPreemptionPauseUntil is scheduler-preemption-storm-guard's TTL
-	// annotation on a suspended Job/CronJob preemptor.
-	AnnoPreemptionPauseUntil = "passiontech.dev/preemption-pause-until"
-	// AnnoPreemptionSuspendedUntil is scheduler-watchdog's TTL annotation on
-	// a suspended preempting Job/Deployment.
-	AnnoPreemptionSuspendedUntil = "passiontech.dev/preemption-suspended-until"
 )
 
 // ---------------------------------------------------------------------------

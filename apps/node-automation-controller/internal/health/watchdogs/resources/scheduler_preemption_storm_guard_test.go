@@ -393,7 +393,7 @@ func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(
 			Name:      "expired-job",
 			UID:       "job-exp-1",
 			Annotations: map[string]string{
-				kube.AnnoPreemptionPauseUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				schedPreemptAnnoPauseUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
 			},
 		},
 		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},
@@ -405,8 +405,8 @@ func TestSchedulerPreemptionStormGuardM14TTLResumeWhenDisabledAndCrossCheckHold(
 			Name:      "shared-job",
 			UID:       "job-shared-1",
 			Annotations: map[string]string{
-				kube.AnnoPreemptionPauseUntil:     base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
-				kube.AnnoPreemptionSuspendedUntil: base.Add(15 * time.Minute).UTC().Format(time.RFC3339),
+				schedPreemptAnnoPauseUntil:                   base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				"passiontech.dev/preemption-suspended-until": base.Add(15 * time.Minute).UTC().Format(time.RFC3339),
 			},
 		},
 		Spec: batchv1.JobSpec{Suspend: ptr.To(true)},

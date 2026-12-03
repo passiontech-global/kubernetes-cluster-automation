@@ -40,7 +40,6 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -63,7 +62,7 @@ const (
 	schedPreemptMaxEventsSweep    = 20
 	schedPreemptEventReason       = "SchedulerPreemptionStorm"
 
-	schedPreemptAnnoPauseUntil = kube.AnnoPreemptionPauseUntil
+	schedPreemptAnnoPauseUntil = "passiontech.dev/preemption-pause-until"
 )
 
 var schedPreemptStormGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{

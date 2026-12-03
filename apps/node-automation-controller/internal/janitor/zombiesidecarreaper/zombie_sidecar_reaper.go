@@ -216,11 +216,16 @@ func (r *zombieSidecarReaper) run(ctx context.Context) error {
 		}
 		return nil
 	}
-	err := kube.ListPodsOrCensus(ctx, r.census, r.cs, metav1.ListOptions{
-		FieldSelector: "status.phase=Running",
-		LabelSelector: batchv1JobNameLabel,
-		Limit:         kube.DefaultListPageSize,
-	}, visitPods)
+	listOpts := metav1.ListOptions{
+		Limit: kube.DefaultListPageSize,
+	}
+	if r.census == nil {
+		// Unshared direct list only needs Running Job pods; when r.census != nil,
+		// ListPodsOrCensus warms/shares the unfiltered cluster pod census.
+		listOpts.FieldSelector = "status.phase=Running"
+		listOpts.LabelSelector = batchv1JobNameLabel
+	}
+	err := kube.ListPodsOrCensus(ctx, r.census, r.cs, listOpts, visitPods)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
