@@ -84,7 +84,7 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 		// the series, and the alert's `for:` never sees a
 		// continuous 1). Refund the grant: a refusal delivered no
 		// heal.
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		return
 	case !covered:
 		// No pod-side annotation here: writing opaque-ports onto a pod
@@ -104,7 +104,7 @@ func (p *linkerdProtocolDetectionStallCheck) healLinkerdOpaquePorts(ctx context.
 		if attempted {
 			p.IncError(ctx)
 		} else {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 		}
 		log.Info("opaque-ports heal: owning workload template not patched — leaving pod running (annotation alone cannot reach a live proxy)",
 			"pod", pod.Namespace+"/"+pod.Name, "ports", missing)
@@ -154,10 +154,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 	if p.podOnDeleteStatefulSet(ctx, log, pod) {
 		readyByOwner := probefw.ReadyByOwner(pods)
 		if probefw.ReadySiblings(readyByOwner, pod) < 1 {
-			// Never take the last Ready replica offline — the
-			// restart can wait for a sibling to come up first.
-			// Deferral, not a heal: refund the grant.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			log.Info("DEFER: ondelete statefulset — no ready sibling to absorb the restart",
 				"pod", pod.Namespace+"/"+pod.Name)
 			return
@@ -170,9 +167,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 			return
 		}
 		if refused {
-			// PDB 429 or quorum reservation — a deferral that
-			// delivered nothing; hand the grant back.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			log.Info("DEFER: ondelete statefulset eviction refused (PDB/quorum)",
 				"pod", pod.Namespace+"/"+pod.Name)
 			return
@@ -192,12 +187,7 @@ func (p *linkerdProtocolDetectionStallCheck) restartStalePod(ctx context.Context
 		return
 	}
 	if !didDelete {
-		// Quorum reservation denied — a sibling check already spent
-		// this workload's one-disruption slot this sweep. The pod
-		// annotation must NOT land: the pod still runs the stale
-		// config and the next sweep re-detects it. Deferral — the
-		// grant goes back.
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", pod.Namespace+"/"+pod.Name)
 		return
@@ -277,6 +267,7 @@ func (p *linkerdProtocolDetectionStallCheck) patchLinkerdPodAnno(ctx context.Con
 		Obj:    pod,
 		Action: "patch-linkerd-pod-opaque-ports",
 		Now:    p.Now(),
+		Policy: p.Policy,
 	}, func(pctx context.Context) error {
 		_, rawErr = p.CS.CoreV1().Pods(pod.Namespace).Patch(pctx, pod.Name,
 			types.MergePatchType, payload, metav1.PatchOptions{})

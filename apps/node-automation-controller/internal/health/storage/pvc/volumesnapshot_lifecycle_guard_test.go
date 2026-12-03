@@ -103,6 +103,7 @@ func makeSnapCtrlPod(ns, name, uid string, ready bool, age time.Duration, now ti
 			}},
 		},
 		Spec: corev1.PodSpec{
+			NodeName:   "worker-1",
 			Containers: []corev1.Container{{Name: "ctrl", Image: image}},
 		},
 		Status: corev1.PodStatus{

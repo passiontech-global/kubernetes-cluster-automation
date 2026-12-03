@@ -9,6 +9,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -794,6 +795,45 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 				map[string]string{"provider": "provider-aws", "kind": kind}); !ok || v != 1 {
 				t.Fatalf("expected mass-delete gauge for %s, got (%v, %v)", kind, v, ok)
 			}
+		}
+	})
+
+	t.Run("GVR list failure preserves lastMRAuthStorms and eg panic recovers cleanly (M4/M16)", func(t *testing.T) {
+		crossplaneProviderDegradedGauge.Reset()
+
+		gvrQueue := schema.GroupVersionResource{Group: "sqs.aws.upbound.io", Version: "v1beta1", Resource: "queues"}
+		provHealthy := crossplaneProviderObj("provider-aws", "Healthy", "True", "", "", now.Add(-1*time.Hour))
+		crdQueue := crossplaneManagedCRD("queues.sqs.aws.upbound.io", "sqs.aws.upbound.io", "v1beta1", "queues", "Queue", "provider-aws")
+
+		cs := fake.NewSimpleClientset()
+		dyn := crossplaneNewDyn(map[schema.GroupVersionResource]string{gvrQueue: "QueueList"}, provHealthy, crdQueue)
+		dyn.PrependReactor("list", "queues", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "sqs.aws.upbound.io", Resource: "queues"}, "", errors.New("forbidden"))
+		})
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCrossplaneResilienceGuardCheck(p).(*crossplaneResilienceGuardCheck)
+		chk.lastMRAuthStorms = map[string]string{"provider-aws": "PriorAuthError"}
+		probetest.FreezeNow(p, now)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Pass {
+			t.Fatalf("expected preserved cached MR auth storm failure across GVR 403, got %+v", res)
+		}
+		if chk.lastMRAuthStorms["provider-aws"] != "PriorAuthError" {
+			t.Fatalf("expected lastMRAuthStorms preserved when GVR list failed, got %v", chk.lastMRAuthStorms)
+		}
+
+		// M4: panic inside managed-resource fan-out recovers cleanly as error rather than crashing.
+		dynPanic := crossplaneNewDyn(map[schema.GroupVersionResource]string{gvrQueue: "QueueList"}, provHealthy, crdQueue)
+		dynPanic.PrependReactor("list", "queues", func(ktesting.Action) (bool, runtime.Object, error) {
+			panic("simulated client panic")
+		})
+		pPanic := probetest.NewDeps(cs, dynPanic)
+		chkPanic := NewCrossplaneResilienceGuardCheck(pPanic).(*crossplaneResilienceGuardCheck)
+		probetest.FreezeNow(pPanic, now)
+		resPanic := probetest.Drive(t, t.Context(), pPanic, chkPanic)
+		if resPanic.Infra == nil {
+			t.Fatalf("expected recovered panic surfaced as Infra error, got %+v", resPanic)
 		}
 	})
 }

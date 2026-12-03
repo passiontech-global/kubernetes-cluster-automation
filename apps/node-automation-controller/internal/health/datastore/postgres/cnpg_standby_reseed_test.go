@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -9,8 +10,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -344,6 +347,44 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		}
 		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("Pod must not be deleted in dry-run: %v", err)
+		}
+	})
+
+	t.Run("PVC preserved when DeletePod fails (H38b)", func(t *testing.T) {
+		cr, b, pod, pvc, pv, node := makeCNPGStandbyFixture(now, struct {
+			instances     int64
+			ready         int64
+			curPrimary    string
+			tgtPrimary    string
+			archivingTrue bool
+			backupAge     time.Duration
+			withBackup    bool
+			podName       string
+			podRole       string
+			podPendingAge time.Duration
+			nodeExists    bool
+			nodeOutOfSvc  bool
+			clusterAnnos  map[string]string
+			podAnnos      map[string]string
+			maintenance   bool
+		}{
+			instances: 2, ready: 1, curPrimary: "pg-main-1", tgtPrimary: "pg-main-1",
+			withBackup: true, backupAge: 30 * time.Minute,
+			podName: "pg-main-2", podRole: "replica", podPendingAge: 35 * time.Minute,
+			nodeExists: true, nodeOutOfSvc: true,
+		})
+		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
+		cs.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("pod delete failed")
+		})
+		dyn := probetest.OpDyn(cr, b)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		probetest.FreezeNow(p, now)
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("PVC must NOT be deleted when pod deletion fails: %v", err)
 		}
 	})
 }

@@ -251,3 +251,56 @@ func TestLinkerdInitDeadlockWindowMaturesAcrossSweeps(t *testing.T) {
 		t.Fatal("missing deadlock series after window matured")
 	}
 }
+
+func TestLinkerdSidecarOOMGuardCNINoInitAndNonWaitingSkipped(t *testing.T) {
+	// CNI mode: no linkerd-init container. Container 0 is Running (not waiting),
+	// container 1 is Init:CrashLoopBackOff before linkerd-proxy. Must select the
+	// actually crashing container and match without linkerd-init.
+	podCNI := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "cni-web", UID: "uid-cni-1"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "preflight-ok", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, RestartCount: 9},
+				{Name: "db-migrate", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "Init:CrashLoopBackOff"}}, RestartCount: 3},
+				{Name: "linkerd-proxy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}},
+			},
+		},
+	}
+	offender, ok := linkerdInitDeadlockShape(podCNI)
+	if !ok {
+		t.Fatal("CNI pod without linkerd-init must still match linkerdInitDeadlockShape")
+	}
+	if offender.Name != "db-migrate" {
+		t.Fatalf("offender = %q, want db-migrate (ignoring non-waiting preflight-ok)", offender.Name)
+	}
+
+	// Only a non-waiting pre-proxy init + stuck proxy must NOT falsely match.
+	podOnlyHealthyPreInit := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "cni-healthy-init", UID: "uid-cni-2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{
+				{Name: "preflight-ok", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, RestartCount: 5},
+				{Name: "linkerd-proxy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "Init:CrashLoopBackOff"}}, RestartCount: 3},
+			},
+		},
+	}
+	if _, ok := linkerdInitDeadlockShape(podOnlyHealthyPreInit); ok {
+		t.Fatal("non-waiting pre-proxy init with stuck linkerd-proxy must not trigger deadlock shape")
+	}
+
+	// End-to-end check on CNI pod across deadlock window.
+	t.Cleanup(linkerdInitDeadlockGauge.Reset)
+	base := time.Now()
+	cs := fake.NewSimpleClientset(podCNI)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewLinkerdSidecarOOMGuardCheck(p)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(6*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatalf("matured CNI deadlock pod must fail: %+v", res)
+	}
+}

@@ -41,7 +41,7 @@ func parsePortSet(s string) map[int]bool {
 		if lo, hi, ok := strings.Cut(part, "-"); ok {
 			l, err1 := strconv.Atoi(strings.TrimSpace(lo))
 			h, err2 := strconv.Atoi(strings.TrimSpace(hi))
-			if err1 != nil || err2 != nil || h < l || h-l > 1024 {
+			if err1 != nil || err2 != nil || l < 1 || h > 65535 || h < l || h-l > 1024 {
 				continue
 			}
 			for p := l; p <= h; p++ {
@@ -49,11 +49,34 @@ func parsePortSet(s string) map[int]bool {
 			}
 			continue
 		}
-		if n, err := strconv.Atoi(part); err == nil {
+		if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= 65535 {
 			out[n] = true
 		}
 	}
 	return out
+}
+
+// preservedOpaqueTokens returns any valid non-numeric/named port tokens (and out-of-range
+// raw tokens not captured by parsePortSet) so rewriting opaque-ports preserves named ports (M12).
+func preservedOpaqueTokens(s string) []string {
+	var extra []string
+	seen := map[string]bool{}
+	for part := range strings.SplitSeq(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" || seen[part] {
+			continue
+		}
+		if _, _, ok := strings.Cut(part, "-"); ok {
+			if len(parsePortSet(part)) > 0 {
+				continue
+			}
+		} else if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= 65535 {
+			continue
+		}
+		seen[part] = true
+		extra = append(extra, part)
+	}
+	return extra
 }
 
 // portSetString renders a port set back as a sorted

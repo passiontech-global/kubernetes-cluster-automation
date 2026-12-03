@@ -18,7 +18,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -27,25 +26,20 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 	log logr.Logger,
 	now time.Time,
 	rep *probefw.SweepReport,
+	liveFirstSeen map[string]bool,
 	rolloutByKey map[string]*unstructured.Unstructured,
 	claimedCanarySvcs map[string]bool,
 ) ([]argoRollOrphanRouteCandidate, bool) {
-	routes, err := c.SafeAllUnstructured(ctx, k8smeta.GVRHTTPRoute)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return nil, false
-		}
-		if apierrors.IsForbidden(err) {
-			rep.CarryLedgerWhere(&c.emitted, "httproute list forbidden (403)", func(_ string, lv []string) bool {
-				return len(lv) > 1 && lv[1] == "HTTPRoute"
-			})
-			return nil, true
-		}
-		rep.CarryLedgerWhere(&c.emitted, "httproute list error", func(_ string, lv []string) bool {
+	routes, available, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRHTTPRoute, probefw.OptionalCRDOpts{
+		Kind:   "httproute",
+		Rep:    rep,
+		Ledger: &c.emitted,
+		CarryPred: func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "HTTPRoute"
-		})
-		rep.InfraErr(fmt.Errorf("list httproutes: %w", err))
-		return nil, true
+		},
+	})
+	if !available {
+		return nil, blocked
 	}
 	if len(routes) == 0 {
 		return nil, false
@@ -103,6 +97,12 @@ func (c *argoRollGuardCheck) scanOrphanHTTPRoutes(
 		}
 
 		if !anyRuleChanged {
+			continue
+		}
+
+		fsKey := "httproute/" + ns + "/" + name
+		liveFirstSeen[fsKey] = true
+		if !probefw.Persisted(&c.firstSeen, fsKey, now, argoRollOrphanRouteMinAge, log) {
 			continue
 		}
 
@@ -328,13 +328,17 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 			continue
 		}
 
-		patchBytes, err := json.Marshal(map[string]any{
+		patchDoc := map[string]any{
 			"spec": map[string]any{
 				"rules": cand.newRules,
 			},
-		})
+		}
+		if rv := rt.GetResourceVersion(); rv != "" {
+			patchDoc["metadata"] = map[string]any{"resourceVersion": rv}
+		}
+		patchBytes, err := json.Marshal(patchDoc)
 		if err != nil {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			c.IncError(ctx)
 			continue
 		}
@@ -347,6 +351,7 @@ func (c *argoRollGuardCheck) healOrphanHTTPRoutes(
 			BudgetGranted: true,
 			FluxKind:      "httproute",
 			FluxKey:       ns + "/" + name,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			_, err := c.Dyn.Resource(k8smeta.GVRHTTPRoute).Namespace(ns).Patch(
 				pctx, name, types.MergePatchType, patchBytes, metav1.PatchOptions{},

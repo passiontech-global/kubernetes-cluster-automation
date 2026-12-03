@@ -641,3 +641,29 @@ func TestPullSecretCredentialProviderRegistriesExempt(t *testing.T) {
 		})
 	}
 }
+
+func TestPullSecretMissingSecretEventsCappedPerSweep(t *testing.T) {
+	t.Cleanup(func() { imagePullMissingSecretGauge.Reset() })
+
+	var pods []runtime.Object
+	for i := range 25 {
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: fmt.Sprintf("priv-%02d", i)},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "registry.internal.corp/app:v1"}}},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		})
+	}
+	cs := fake.NewSimpleClientset(pods...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
+	if res.Pass {
+		t.Fatal("expected missing pull secret findings")
+	}
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(evs.Items) > 20 {
+		t.Fatalf("expected MissingImagePullSecret events capped at 20 per sweep, got %d", len(evs.Items))
+	}
+}

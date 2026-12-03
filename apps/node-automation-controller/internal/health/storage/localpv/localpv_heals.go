@@ -60,6 +60,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			Obj:    h.pvc,
 			Action: "delete-stranded-localpv-pvc",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			pvcErr = p.CS.CoreV1().PersistentVolumeClaims(h.pvc.Namespace).
 				Delete(dctx, h.pvc.Name, metav1.DeleteOptions{
@@ -76,34 +77,25 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			// release half is already done, still free the pod.
 			kube.MarkPVCDeleted(ctx, pvcUID)
 		case apierrors.IsConflict(pvcErr):
-			// UID precondition lost: the claim was recreated under
-			// a new UID between the census and this write. A race,
-			// not an apiserver failure — the next sweep vets the
-			// new object. No mutation, no error count.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			log.Info("SKIP: ephemeral localpv pvc delete raced (UID changed) — retry next sweep",
 				"pvc", pvcKey)
 			continue
 		case apierrors.IsForbidden(pvcErr):
-			// RBAC-denied is permanent (PVC delete is only granted
-			// via the concourse Role — an ephemeral-localpv opt-in
-			// elsewhere can never succeed). Stamp the cooldown so
-			// the check doesn't error-loop every sweep, keep the
-			// pod, and surface once.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			p.IncError(ctx)
 			log.Error(pvcErr, "ephemeral localpv pvc delete forbidden — RBAC scope blocks the heal; stamping cooldown",
 				"pvc", pvcKey)
 			p.localPVHealed.Stamp(pvcKey, now)
 			continue
 		case derr != nil:
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			p.IncError(ctx)
 			log.Error(derr, "ephemeral localpv pvc delete failed", "pvc", pvcKey)
 			continue
 		default:
 			// Dry-run suppressed the PVC delete — refund grant and skip pod delete.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			continue
 		}
 		// Re-confirm the POD itself on the live apiserver before the
@@ -117,7 +109,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		proceed, gone, err := p.strandedPodStillVetted(ctx, log, h)
 		if err != nil {
 			if !mutated {
-				heal.RefundGrant(now)
+				p.RefundGrant(ctx, now)
 			}
 			p.IncError(ctx)
 			log.Error(err, "stranded pod live confirm failed — keeping pod (fail closed)",
@@ -126,7 +118,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 		}
 		if !proceed && !gone {
 			if !mutated {
-				heal.RefundGrant(now)
+				p.RefundGrant(ctx, now)
 			}
 			continue
 		}
@@ -140,7 +132,7 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 			didDelete, err = heal.DeletePod(ctx, p.CS, nil, "", h.pod, now)
 			if err != nil && !apierrors.IsNotFound(err) {
 				if !mutated {
-					heal.RefundGrant(now)
+					p.RefundGrant(ctx, now)
 				}
 				p.IncError(ctx)
 				log.Error(err, "stranded pod delete failed",
@@ -148,14 +140,9 @@ func (p *localPVStrandedCheck) healStrandedEphemeral(ctx context.Context,
 				continue
 			}
 		}
-		// didDelete=false with no error means the pod was already
-		// gone (or its UID/quorum deferral landed): the claim release
-		// still freed the stranded slot, so stamp and count the heal
-		// rather than silently re-detecting it every sweep. No
-		// mutation ran at all, though — hand the budget back before
-		// stamping the cooldown.
 		if !mutated && !didDelete {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
+			continue
 		}
 		p.localPVHealed.Stamp(pvcKey, now)
 		localPVEphemeralHealsTotal.
@@ -206,6 +193,12 @@ func (p *localPVStrandedCheck) healLocalPVProvisioner(ctx context.Context,
 	// spend a global heal token. BounceOperatorPod runs that same
 	// confirm on its own fresh list (pick → empty ⇒ return before
 	// the gate), so the persisted half is all that remains here.
+	if obj != nil && heal.ObjectSelfHealMode(ctx, obj) != "" {
+		log.V(1).Info("SKIP: localpv provisioner self-heal disabled/audit",
+			"deployment", openebsProvisionerNS+"/"+openebsProvisionerName,
+			"mode", heal.ObjectSelfHealMode(ctx, obj))
+		return
+	}
 	if obj != nil && heal.PersistedCooledDown(ctx, &p.pvcProvHealed, obj,
 		pvcProvHealAnno, openebsProvisionerName, pvcProvisionerHealCooldown, now) {
 		return

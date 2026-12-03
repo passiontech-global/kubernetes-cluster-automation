@@ -282,7 +282,7 @@ func (p *rabbitMQSuspendedCheck) Run(ctx context.Context) probefw.Result {
 			// iteration's HealAllowed grant bought no heal — hand it
 			// back (each loop iteration is its own gate call, so the
 			// refund is per-iteration, not per-pass).
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			continue
 		}
 		rabbitMQSuspendedHealsTotal.

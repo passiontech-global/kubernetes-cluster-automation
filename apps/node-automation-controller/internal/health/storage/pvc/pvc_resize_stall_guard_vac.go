@@ -160,12 +160,12 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 			p.IncError(ctx)
 			log.Error(derr, "csi-resizer leader pod delete failed", "pod", podKey)
 			if apierrors.IsForbidden(derr) {
-				heal.RefundGrant(now)
+				p.RefundGrant(ctx, now)
 			}
 			return false, derr
 		}
 		if !deleted {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			log.Info("DEFER: csi-resizer leader pod delete deferred (dry-run/L1/quorum/gone)", "pod", podKey)
 			return false, nil
 		}
@@ -175,7 +175,7 @@ func (p *pvcResizeStallGuardCheck) bounceWedgedCSIResizerLeader(
 		return true, nil
 	})
 	if !allowed {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: csi-resizer bounce target circuit open",
 			"pod", podKey, "target", targetKey, "reason", reason)
 	}

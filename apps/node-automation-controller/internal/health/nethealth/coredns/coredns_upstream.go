@@ -140,7 +140,11 @@ func (p *coreDNSUpstreamCheck) Run(ctx context.Context) probefw.Result {
 	})
 	if sw.Skipped() {
 		log.Info("WARN: prometheus endpoint unavailable for coredns queries — readiness fallback", "error", sw.Err)
-		return p.corednsReadinessFallback(ctx, log, now)
+		res := p.corednsReadinessFallback(ctx, log, now)
+		if sw.CircuitOpen && sw.Err != nil && res.Infra == nil {
+			res.Infra = sw.Err
+		}
+		return res
 	}
 	healthSeries, errH := sw.At(0).Samples, sw.At(0).Err
 	servfailSeries, errS := sw.At(1).Samples, sw.At(1).Err
@@ -339,7 +343,15 @@ func (p *coreDNSUpstreamCheck) corednsReadinessFallback(ctx context.Context,
 		ns, name := parts[0], parts[1]
 		pod, err := p.Pod(ctx, ns, name)
 		if err != nil {
-			return probefw.Result{Infra: fmt.Errorf("lookup pod %s/%s: %w", ns, name, err)}
+			for k, lv := range p.emitted.Last() {
+				if _, ok := flagged[k]; !ok {
+					rep.Carry(k, lv)
+					rep.Find(k)
+				}
+			}
+			rep.InfraErr(fmt.Errorf("lookup pod %s/%s: %w", ns, name, err))
+			return rep.Result(&p.emitted, coreDNSUpstreamFailingGauge.DeleteLabelValues,
+				"coredns/node-local-dns unready pods (prometheus fallback): ", ", ")
 		}
 		if pod == nil {
 			continue

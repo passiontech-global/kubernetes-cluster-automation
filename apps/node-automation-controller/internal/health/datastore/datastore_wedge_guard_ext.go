@@ -240,8 +240,9 @@ func dsWedgeMatchesWorkload(name string, labels map[string]string, ctrs []corev1
 	return false
 }
 
-func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (hasKafka, hasValkey bool) {
-	if pods, err := c.AllPods(ctx); err == nil {
+func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (hasKafka, hasValkey bool, podErr, svcErr error) {
+	pods, podErr := c.AllPods(ctx)
+	if podErr == nil {
 		for i := range pods {
 			p := &pods[i]
 			if p.DeletionTimestamp != nil {
@@ -254,11 +255,12 @@ func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (h
 				hasValkey = true
 			}
 			if hasKafka && hasValkey {
-				return true, true
+				return true, true, nil, nil
 			}
 		}
 	}
-	if svcs, err := c.AllServices(ctx); err == nil {
+	svcs, svcErr := c.AllServices(ctx)
+	if svcErr == nil {
 		for i := range svcs {
 			svc := &svcs[i]
 			if svc.DeletionTimestamp != nil {
@@ -271,11 +273,11 @@ func (c *dsWedgeGuardCheck) detectKafkaAndValkeyPresence(ctx context.Context) (h
 				hasValkey = true
 			}
 			if hasKafka && hasValkey {
-				return true, true
+				return true, true, podErr, nil
 			}
 		}
 	}
-	return hasKafka, hasValkey
+	return hasKafka, hasValkey, podErr, svcErr
 }
 
 func (c *dsWedgeGuardCheck) recordValkeyResult(

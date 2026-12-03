@@ -249,6 +249,11 @@ func (p *cloudflaredTunnelHealthCheck) Run(ctx context.Context) probefw.Result {
 	g.SetLimit(4)
 	for idx, cand := range toProbe {
 		g.Go(func() error {
+			defer func() {
+				if r := recover(); r != nil {
+					probeRes[idx].lerr = fmt.Errorf("cloudflared probe panicked: %v", r)
+				}
+			}()
 			if ha, ok := p.cfTunnelHAConnections(ctx, cand.pod); ok {
 				probeRes[idx].bad = ha == 0
 			} else if storm, lerr := p.cfTunnelLogQUICStorm(ctx, cand.pod); lerr == nil {

@@ -55,6 +55,7 @@ import (
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -186,9 +187,17 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	log := logf.FromContext(ctx)
 	now := c.Now()
 
+	var rep probefw.SweepReport
 	nodes, err := c.AllNodes(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&c.emitted, "node list forbidden (403)")
+		} else {
+			rep.CarryAsInfra(&c.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
+		}
+		return rep.Result(&c.emitted,
+			apiserverNodeDarkGauge.DeleteLabelValues,
+			"apiserver-dark nodes: ", ", ")
 	}
 	var candidates []corev1.Node
 	for i := range nodes {
@@ -209,7 +218,6 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	// census fails. probeAll on an empty candidate set is a cheap
 	// no-op, so the no-worker early return below stays honest.
 	dark := c.probeAll(ctx, candidates)
-	var rep probefw.SweepReport
 	c.untaintRecovered(ctx, &rep, nodes, dark)
 
 	if len(candidates) == 0 {
@@ -226,7 +234,14 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 	// double-fence the same node under two taints.
 	leases, err := c.AllLeases(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list leases: %w", err)}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&c.emitted, "lease list forbidden (403)")
+		} else {
+			rep.CarryAsInfra(&c.emitted, "lease list error", fmt.Errorf("list leases: %w", err))
+		}
+		return rep.Result(&c.emitted,
+			apiserverNodeDarkGauge.DeleteLabelValues,
+			"apiserver-dark nodes: ", ", ")
 	}
 	// LeasesFetchedAt, not now: the census was fetched earlier in the
 	// sweep and a late-running check would overstate renewTime age —
@@ -350,11 +365,11 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 				"node", n.Name)
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(
+		if allowed, reason := c.TryAcquireTarget(ctx,
 			CheckNameApiserverNodeReachability, n.Name, now); !allowed {
 			// The budget grant HealAllowed spent buys a
 			// mutation — the circuit denial means none happens.
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: heal target circuit open — fence skipped",
 				"node", n.Name, "reason", reason)
 			continue
@@ -364,18 +379,19 @@ func (c *apiserverNodeReachabilityCheck) Run(ctx context.Context) probefw.Result
 			Obj:           n,
 			Action:        "taint-dark-node",
 			Now:           now,
+			Policy:        c.Policy,
 			BudgetGranted: true,
 		}, func(ctx context.Context) error {
 			return kube.TaintNode(ctx, c.Deps.CS, n.Name,
 				kube.TaintApiserverUnreachable, "true", corev1.TaintEffectNoSchedule)
 		})
 		if err != nil {
-			heal.RefundTarget(CheckNameApiserverNodeReachability, n.Name, now)
+			c.RefundTarget(ctx, CheckNameApiserverNodeReachability, n.Name, now)
 			rep.InfraErr(fmt.Errorf("taint %s: %w", n.Name, err))
 			continue
 		}
 		if !executed {
-			heal.RefundTarget(CheckNameApiserverNodeReachability, n.Name, now)
+			c.RefundTarget(ctx, CheckNameApiserverNodeReachability, n.Name, now)
 			continue
 		}
 		fencedDark[n.Name] = true
@@ -427,6 +443,7 @@ func (c *apiserverNodeReachabilityCheck) untaintRecovered(ctx context.Context,
 			Obj:           n,
 			Action:        "untaint-recovered-node",
 			Now:           now,
+			Policy:        c.Policy,
 			BudgetGranted: false,
 		}, func(pctx context.Context) error {
 			return kube.UntaintNode(pctx, c.Deps.CS, n.Name,
@@ -439,7 +456,7 @@ func (c *apiserverNodeReachabilityCheck) untaintRecovered(ctx context.Context,
 		if !executed {
 			continue
 		}
-		heal.RecordTargetHealthy(CheckNameApiserverNodeReachability, n.Name)
+		c.RecordTargetHealthy(ctx, CheckNameApiserverNodeReachability, n.Name)
 		c.InvalidateNodes(ctx) // untaint census is stale too
 		// Recovery is NOT an action finding — rep.Find would report
 		// the sweep as flagged on the very sweep the node healed.

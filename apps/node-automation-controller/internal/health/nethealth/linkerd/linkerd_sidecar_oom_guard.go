@@ -149,7 +149,7 @@ func (p *linkerdSidecarOOMCheck) Run(ctx context.Context) probefw.Result {
 		rep.Emit(linkerdSidecarOOMGauge, key,
 			[]string{pod.Namespace, pod.Name},
 			fmt.Sprintf("%s (restarts=%d)", key, hits))
-		if p.evented.Add(fmt.Sprintf("%s/%d", key, hits)) {
+		if p.evented.Add(fmt.Sprintf("%s/%s/%d", key, pod.UID, hits)) {
 			p.emitOOMEvent(ctx, log, pod, hits)
 		}
 	}
@@ -269,7 +269,7 @@ func (p *linkerdSidecarOOMCheck) scanInitDeadlock(
 			fmt.Sprintf("%s init-deadlock (offender=%s restarts=%d)",
 				key, offender.Name, offender.RestartCount))
 		if p.deadlockEvented.Add(
-			fmt.Sprintf("%s/%d", key, offender.RestartCount)) {
+			fmt.Sprintf("%s/%s/%d", key, pod.UID, offender.RestartCount)) {
 			p.emitDeadlockEvent(ctx, log, pod, offender.Name,
 				int(offender.RestartCount))
 		}
@@ -313,44 +313,34 @@ func linkerdInitDeadlockShape(pod *corev1.Pod) (corev1.ContainerStatus, bool) {
 			proxyIdx = i
 		}
 	}
-	if !completedInit || proxyIdx < 0 || initIdx > proxyIdx {
-		// initIdx > proxyIdx: linkerd-init ordered after the proxy —
-		// not the injected order this detector's diagnosis assumes.
+	if proxyIdx < 0 {
 		return noStatus, false
 	}
-	stuck := false
-	for i, cs := range inits {
-		// The deadlock is an ordering one: the dialing init must sit
-		// BEFORE the proxy. A stuck init after the proxy (e.g. the
-		// proxy itself crash-looping) is a mesh failure, not this
-		// shape.
-		if i < proxyIdx && cs.State.Waiting != nil &&
-			(cs.State.Waiting.Reason == initWaitReasonError ||
-				cs.State.Waiting.Reason == initWaitReasonCrashLoop) {
-			stuck = true
-			break
-		}
-	}
-	if !stuck {
+	if initIdx >= 0 && (!completedInit || initIdx > proxyIdx) {
+		// linkerd-init present but not completed or ordered after proxy.
 		return noStatus, false
 	}
 	var offender corev1.ContainerStatus
+	hasOffender := false
 	for _, cs := range inits[:proxyIdx] {
 		if cs.Name == linkerdInitContainer {
 			continue
 		}
 		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 {
-			// Completed successfully — not the crash-looping offender;
-			// naming it in the event would misdiagnose the wedge.
 			continue
 		}
-		if cs.RestartCount >= offender.RestartCount {
+		if cs.State.Waiting == nil ||
+			(cs.State.Waiting.Reason != initWaitReasonError &&
+				cs.State.Waiting.Reason != initWaitReasonCrashLoop) {
+			continue
+		}
+		if !hasOffender || cs.RestartCount >= offender.RestartCount {
 			offender = cs
+			hasOffender = true
 		}
 	}
-	if offender.Name == "" {
-		// No pre-proxy candidate (e.g. the only stuck init is the
-		// proxy itself) — not the app-init-before-proxy shape.
+	if !hasOffender {
+		// No stuck pre-proxy app init container (e.g. only linkerd-proxy itself is stuck).
 		return noStatus, false
 	}
 	return offender, true
@@ -374,6 +364,7 @@ func (p *linkerdSidecarOOMCheck) emitDeadlockEvent(
 			Kind:       "Pod",
 			Namespace:  pod.Namespace,
 			Name:       pod.Name,
+			UID:        pod.UID,
 		},
 		Reason: linkerdInitDeadlockEventReason,
 		Note: fmt.Sprintf("init container %s crash-loops (%d restarts) while dialing 127.0.0.1:4140 before the linkerd-proxy nativeSidecar starts — linkerd-init already completed; reorder the app initContainers after linkerd-proxy or drop the proxy dial",
@@ -413,6 +404,7 @@ func (p *linkerdSidecarOOMCheck) emitOOMEvent(
 			Kind:       "Pod",
 			Namespace:  pod.Namespace,
 			Name:       pod.Name,
+			UID:        pod.UID,
 		},
 		Reason: linkerdOOMEventReason,
 		Note: fmt.Sprintf("linkerd-proxy container OOMKilled inside the last %s — in-flight TCP/gRPC streams severed while the pod stayed Ready (restarts=%d)",

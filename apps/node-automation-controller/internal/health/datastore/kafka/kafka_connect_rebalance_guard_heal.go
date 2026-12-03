@@ -22,6 +22,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -78,8 +79,8 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 		if !proceed {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameKafkaConnectRebalanceGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: kafka connect restart target circuit open", "connector", targetKey, "reason", reason)
 			continue
 		}
@@ -98,8 +99,8 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			},
 		})
 		if err != nil {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameKafkaConnectRebalanceGuard, targetKey, now)
+			c.RefundGrant(ctx, now)
+			c.RefundTarget(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey, now)
 			continue
 		}
 
@@ -113,6 +114,7 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			FluxKey:       targetKey,
 			TargetModule:  CheckNameKafkaConnectRebalanceGuard,
 			TargetKey:     targetKey,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := c.Dyn.Resource(k8smeta.GVRStrimziKafkaConnector).Namespace(ns).
 				Patch(pctx, name, types.MergePatchType, payload, metav1.PatchOptions{})
@@ -134,6 +136,8 @@ func (c *kafkaConnGuardCheck) applyRestartAnnotations(
 			continue
 		}
 		c.Heals.Stamp(healKey, now)
+		kube.RecordAnnoPatch(ctx, cr, payload)
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRStrimziKafkaConnector)
 		log.Info("PATCH: stamped Strimzi restart annotation on KafkaConnector",
 			"connector", targetKey, "annotation", annoKey, "value", annoVal)
 		return

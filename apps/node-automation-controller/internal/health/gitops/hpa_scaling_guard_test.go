@@ -932,4 +932,20 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 			t.Fatalf("minReplicas=0 target was rescued to %v on FailedGetScale, want 0", got.Spec.Replicas)
 		}
 	})
+
+	t.Run("unrecognized scaleTargetRef kind returns cleanly without rescuing Deployment", func(t *testing.T) {
+		hpaScalingUnhealthyGauge.Reset()
+		hpa := hpaObj("apps", "rollout-hpa", "Rollout", "web-rollout",
+			map[string]string{"type": "ScalingActive", "status": "True"})
+		dep := newZeroDep("web-rollout")
+		cs, ch := hpaDeps(hpa, dep)
+		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected clean Pass for unrecognized Rollout scaleTargetRef, got %+v", res)
+		}
+		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web-rollout", metav1.GetOptions{})
+		if err != nil || got.Spec.Replicas == nil || *got.Spec.Replicas != 0 {
+			t.Fatalf("same-named Deployment must NOT be patched for Rollout target, got replicas=%v err=%v", got.Spec.Replicas, err)
+		}
+	})
 }

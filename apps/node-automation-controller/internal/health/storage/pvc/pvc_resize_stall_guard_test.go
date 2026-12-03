@@ -207,6 +207,7 @@ func makePVCStallPod(ns, name, pvcName string, owner *metav1.OwnerReference, ann
 			Annotations:     annos,
 		},
 		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
 			Volumes: []corev1.Volume{{
 				Name: "data",
 				VolumeSource: corev1.VolumeSource{

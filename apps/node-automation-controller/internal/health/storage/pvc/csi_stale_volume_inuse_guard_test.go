@@ -1,6 +1,7 @@
 package pvc
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -9,8 +10,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -361,5 +364,52 @@ func TestCSIStaleVolumeInUseSkipsNonDSPodsAndControllerAttachStates(t *testing.T
 		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
 			t.Fatalf("pod %s must NOT be bounced: %v", kept, err)
 		}
+	}
+}
+
+func TestCSIStaleVolumeInUseVolumeAttachments403SetsUnknownAndSkipsBounce(t *testing.T) {
+	t.Cleanup(func() { csiStaleVolumeInUseGauge.Reset() })
+	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_HEAL_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-va-err"},
+		Status: corev1.NodeStatus{
+			Conditions:   []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			VolumesInUse: []corev1.UniqueVolumeName{"kubernetes.io/csi/ebs.csi.aws.com^vol-err"},
+		},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-err"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: "ebs.csi.aws.com", VolumeHandle: "vol-err"},
+			},
+		},
+	}
+	dsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "kube-system", Name: "ebs-csi-node-err", UID: "u-ds-err",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DaemonSet", Name: "csi-node", Controller: ptr.To(true)}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "worker-va-err"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(node, pv, dsPod)
+	cs.PrependReactor("list", "volumeattachments", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "volumeattachments"}, "", errors.New("forbidden"))
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
+
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected stale volume detection despite VolumeAttachment 403")
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "ebs-csi-node-err", metav1.GetOptions{}); err != nil {
+		t.Fatalf("CSI node-plugin pod must NOT bounce when VolumeAttachment state is unknown (H38a): %v", err)
 	}
 }

@@ -1,13 +1,18 @@
 package gitops
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -225,5 +230,52 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	got, _ := dyn.Resource(k8smeta.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "flaky-repo", metav1.GetOptions{})
 	if got.GetAnnotations()[kube.AnnoFluxRequestedAt] == "" {
 		t.Fatal("expected ImageRepository nudge annotation after dry-run cleared")
+	}
+}
+
+func TestFluxImageAutomationGuard403CarriesGaugeAndPreservesState(t *testing.T) {
+	fluxImgUnhealthyGauge.Reset()
+	t.Cleanup(fluxImgUnhealthyGauge.Reset)
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	repo := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "image.toolkit.fluxcd.io/v1",
+		"kind":       "ImageRepository",
+		"metadata":   map[string]any{"namespace": "flux-system", "name": "stuck-repo", "uid": "ir-stuck"},
+		"status": map[string]any{
+			"conditions": []any{
+				map[string]any{
+					"type":               "Ready",
+					"status":             "False",
+					"reason":             "AuthenticationFailed",
+					"message":            "bad creds",
+					"lastTransitionTime": base.Add(-20 * time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	}}
+	kinds := testutil.DynListKinds()
+	dyn := testutil.NewFakeDyn(kinds, repo)
+	var denyRepos atomic.Bool
+	dyn.PrependReactor("list", "imagerepositories", func(ktesting.Action) (bool, runtime.Object, error) {
+		if denyRepos.Load() {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "image.toolkit.fluxcd.io", Resource: "imagerepositories"}, "", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sweep 1 expected FAIL for stuck ImageRepository")
+	}
+	denyRepos.Store(true)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatalf("sweep 2 expected carried FAIL on ImageRepository 403, got %+v", res2)
+	}
+	if !chk.wedgedRepos["flux-system/stuck-repo"] {
+		t.Fatal("expected wedgedRepos preserved across ImageRepository 403")
 	}
 }

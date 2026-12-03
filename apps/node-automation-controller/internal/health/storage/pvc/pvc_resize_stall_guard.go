@@ -29,13 +29,10 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -271,45 +268,18 @@ func (p *pvcResizeStallGuardCheck) bounceStalledFSResizePods(
 		podKey := target.Namespace + "/" + target.Name
 
 		ck := probefw.SelfHealKey(CheckNamePVCResizeStallGuard, pvcKey)
-		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Heals: &p.Heals, Key: ck, Cooldown: pvcResizeBounceCooldown, Now: now})
-		if unverifiable {
-			p.IncError(ctx)
-			return
-		}
-		if !proceed {
-			continue
-		}
-
-		allowed, reason, _ := heal.WithTargetBreaker(CheckNamePVCResizeStallGuard, pvcKey, now, func() (bool, error) {
-			evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, p.CS, &p.Heals, ck, target, now)
-			switch {
-			case err != nil:
-				p.IncError(ctx)
-				log.Error(err, "pvc-resize pod eviction failed", "pvc", pvcKey, "pod", podKey)
-				if apierrors.IsForbidden(err) {
-					heal.RefundGrant(now)
-				}
-				return false, err
-			case refused:
-				heal.RefundGrant(now)
-				if notFound {
-					log.V(1).Info("DEFER: pvc-resize pod vanished before eviction", "pvc", pvcKey, "pod", podKey)
-				} else {
-					log.Info("DEFER: pvc-resize pod eviction refused (PDB/hold/quorum)", "pvc", pvcKey, "pod", podKey)
-				}
-				return false, nil
-			case evicted:
-				metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePVCResizeStallGuard).Inc()
-				log.Info("EVICT: bounced pod for offline FileSystemResizePending PVC",
-					"pvc", pvcKey, "pod", podKey)
-			}
-			return true, nil
-		})
-		if !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: pvc-resize bounce target circuit open",
-				"pvc", pvcKey, "pod", podKey, "reason", reason)
-			continue
+		if p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNamePVCResizeStallGuard,
+			HealKey:          ck,
+			TargetKey:        pvcKey,
+			Pod:              target,
+			Heals:            &p.Heals,
+			Cooldown:         pvcResizeBounceCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		}) == probefw.EvictApplied {
+			log.Info("EVICT: bounced pod for offline FileSystemResizePending PVC",
+				"pvc", pvcKey, "pod", podKey)
 		}
 	}
 }

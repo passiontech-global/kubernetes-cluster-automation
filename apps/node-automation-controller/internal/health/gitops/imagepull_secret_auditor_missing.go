@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -147,8 +145,7 @@ func privateRegistriesForPodSpec(spec *corev1.PodSpec) []string {
 
 func (p *imagePullSecretAuditorCheck) auditMissingPullSecrets(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	census *pullSecretCensus,
 	rep *probefw.SweepReport,
 	missingRep *probefw.SweepReport,
@@ -161,7 +158,9 @@ func (p *imagePullSecretAuditorCheck) auditMissingPullSecrets(
 			key := ns + "/" + kind + "/" + name + "/" + reg
 			missingRep.Flag(imagePullMissingSecretGauge, key, []string{ns, kind, name, reg})
 			rep.Find(fmt.Sprintf("%s/%s/%s(missing_pull_secret:%s)", ns, kind, name, reg))
-			p.emitMissingPullSecretEvent(ctx, log, now, apiVersion, kind, ns, name, uid, reg)
+			if !em.Capped() {
+				p.emitMissingPullSecretEvent(ctx, em, apiVersion, kind, ns, name, uid, reg)
+			}
 		}
 	}
 
@@ -221,14 +220,13 @@ func (p *imagePullSecretAuditorCheck) auditMissingPullSecrets(
 
 func (p *imagePullSecretAuditorCheck) emitMissingPullSecretEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	apiVersion, kind, ns, name string,
 	uid types.UID,
 	reg string,
 ) {
 	cooldownKey := "missingpullsec." + kind + "." + ns + "." + name + "." + reg
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventCooldown, cooldownKey, imagePullMissingSecretEventCooldown, now, k8sevents.WarningEvent{
+	em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
 		Namespace: ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: apiVersion,

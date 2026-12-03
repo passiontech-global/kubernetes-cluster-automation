@@ -39,8 +39,8 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 			continue
 		}
 		// Bouncing the node-plugin only clears kubelet VolumesInUse; skip
-		// controller-attach-only (inAttached without inUse) or attached VA states.
-		if !f.inUse || f.vaState == "attached" {
+		// controller-attach-only, attached, or unknown (list error/403) VA states (H38a).
+		if !f.inUse || f.vaState == "attached" || f.vaState == "unknown" {
 			continue
 		}
 		targetKey := f.node.Name + "/" + f.driver
@@ -66,8 +66,8 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 			continue
 		}
 
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCSIStaleVolumeInUseGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: CSI stale-volume target circuit open — pod bounce skipped",
 				"target", targetKey, "reason", reason)
 			continue
@@ -76,8 +76,8 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 		deleted, err := heal.DeletePod(ctx, c.CS, &c.Heals, ck, csiPod, now)
 		if err != nil {
 			if apierrors.IsForbidden(err) {
-				heal.RefundTarget(CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
-				heal.RefundGrant(now)
+				c.RefundTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
+				c.RefundGrant(ctx, now)
 				log.V(1).Info("WARN: CSI node-plugin pod delete forbidden",
 					"pod", csiPod.Namespace+"/"+csiPod.Name, "error", err)
 				continue
@@ -88,8 +88,8 @@ func (c *csiStaleVolumeInUseGuardCheck) maybeBounceCSINodePlugins(
 			continue
 		}
 		if !deleted {
-			heal.RefundTarget(CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
-			heal.RefundGrant(now)
+			c.RefundTarget(ctx, CheckNameCSIStaleVolumeInUseGuard, targetKey, now)
+			c.RefundGrant(ctx, now)
 			continue
 		}
 

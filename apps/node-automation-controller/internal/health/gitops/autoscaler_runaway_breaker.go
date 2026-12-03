@@ -8,11 +8,12 @@
 // cooldown-deduped Warning Events (AutoscalerRunawayDetected).
 //
 // Opt-in heal (NODE_AUTOMATION_AUTOSCALER_RUNAWAY_BREAK_ENABLED=true or
-// workload annotation passiontech.dev/autoscaler-runaway-break="true"): for
-// Deployments, sets spec.paused=true + stamps
-// passiontech.dev/autoscaler-runaway-paused-by (gated by heal.FluxPatchGate,
+// workload/scaler annotation passiontech.dev/autoscaler-runaway-break="true"):
+// pauses the runaway autoscaler itself (HPA spec.behavior.scaleUp.selectPolicy=Disabled
+// or KEDA ScaledObject annotation autoscaling.keda.sh/paused-replicas) + stamps
+// passiontech.dev/autoscaler-runaway-paused-by (gated by MutationOpts.FluxKind,
 // HealAllowed maintenance mutex + budget + 30m cooldown, and cap 2/sweep), and
-// auto-unpauses stamped Deployments when pods recover (checking maintenance
+// auto-unpauses stamped scalers when pods recover (checking maintenance
 // mutex on restore too).
 package gitops
 
@@ -26,9 +27,11 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -46,18 +49,19 @@ const (
 	// CheckNameAutoscalerRunawayBreaker is the registry check name for autoscaler-runaway-breaker.
 	CheckNameAutoscalerRunawayBreaker = "autoscaler-runaway-breaker"
 
-	autoscalerSurgeWindow        = 10 * time.Minute
-	autoscalerPendingMinAge      = 5 * time.Minute
-	autoscalerMinReplicas        = int32(6)
-	autoscalerEventCooldown      = 30 * time.Minute
-	autoscalerHealCooldown       = 30 * time.Minute
-	autoscalerMaxEventsPerSweep  = 20
-	autoscalerMaxBreaksPerSweep  = 2
-	autoscalerEventReason        = "AutoscalerRunawayDetected"
-	annoAutoscalerRunawayPaused  = "passiontech.dev/autoscaler-runaway-paused-by"
-	annoAutoscalerRunawayOptIn   = "passiontech.dev/autoscaler-runaway-break"
-	annoAutoscalerRunawayExempt  = "passiontech.dev/autoscaler-runaway-exempt"
-	autoscalerRunawayRestoreMode = "deployment"
+	autoscalerSurgeWindow                 = 10 * time.Minute
+	autoscalerPendingMinAge               = 5 * time.Minute
+	autoscalerMinReplicas                 = int32(6)
+	autoscalerEventCooldown               = 30 * time.Minute
+	autoscalerHealCooldown                = 30 * time.Minute
+	autoscalerMaxEventsPerSweep           = 20
+	autoscalerMaxBreaksPerSweep           = 2
+	autoscalerEventReason                 = "AutoscalerRunawayDetected"
+	annoAutoscalerRunawayPaused           = "passiontech.dev/autoscaler-runaway-paused-by"
+	annoAutoscalerRunawayPrevSelectPolicy = "passiontech.dev/autoscaler-runaway-prev-select-policy"
+	annoAutoscalerRunawayOptIn            = "passiontech.dev/autoscaler-runaway-break"
+	annoAutoscalerRunawayExempt           = "passiontech.dev/autoscaler-runaway-exempt"
+	annoKEDAPausedReplicas                = "autoscaling.keda.sh/paused-replicas"
 )
 
 var autoscalerRunawayGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -104,6 +108,8 @@ type autoscalerTargetRef struct {
 	kind   string
 	name   string
 	scaler string
+	hpa    *autoscalingv2.HorizontalPodAutoscaler
+	so     *unstructured.Unstructured
 }
 
 type autoscalerRunawayFinding struct {
@@ -170,10 +176,10 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 	depPods, stsPods := groupWorkloadPods(ctx, pods, rss)
 	pendingLive := map[string]bool{}
 
-	// Restore first: auto-unpause any Deployment we paused once pods recover.
-	c.maybeAutoUnpauseDeployments(ctx, log, now, deps, depPods, pendingLive)
+	targets, hpas, sos, hpaFailed, kedaFailed := c.collectScalerTargets(ctx, log, &rep)
+	// Restore first: auto-unpause any scaler we paused once pods recover.
+	c.maybeAutoUnpauseScalers(ctx, log, now, hpas, sos, depByKey, stsByKey, depPods, stsPods, pendingLive)
 
-	targets, hpaFailed, kedaFailed := c.collectScalerTargets(ctx, log, &rep)
 	if len(targets) == 0 && (hpaFailed || kedaFailed) {
 		c.pendingSeen.Prune(func(k string) bool { return pendingLive[k] })
 		rep.CarryLedger(&c.emitted, "autoscaler census error")
@@ -287,7 +293,7 @@ func (c *autoscalerRunawayBreakerCheck) Run(ctx context.Context) probefw.Result 
 	}
 
 	c.emitRunawayEvents(ctx, em, findings)
-	c.maybePauseRunawayDeployments(ctx, log, now, findings)
+	c.maybePauseRunawayScalers(ctx, log, now, findings)
 
 	return rep.Result(&c.emitted, autoscalerRunawayGauge.DeleteLabelValues,
 		"autoscaler runaway detected: ", ", ")
@@ -297,7 +303,7 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 	ctx context.Context,
 	log logr.Logger,
 	rep *probefw.SweepReport,
-) ([]autoscalerTargetRef, bool, bool) {
+) ([]autoscalerTargetRef, []autoscalingv2.HorizontalPodAutoscaler, []unstructured.Unstructured, bool, bool) {
 	byTarget := map[string]autoscalerTargetRef{}
 	hpaFailed := false
 	kedaFailed := false
@@ -319,9 +325,10 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 				scaler = "keda"
 			}
 			tk := hpa.Namespace + "/" + ref.Kind + "/" + ref.Name
-			if _, exists := byTarget[tk]; !exists || scaler == "keda" {
+			prev, exists := byTarget[tk]
+			if !exists || scaler == "keda" {
 				byTarget[tk] = autoscalerTargetRef{
-					ns: hpa.Namespace, kind: ref.Kind, name: ref.Name, scaler: scaler,
+					ns: hpa.Namespace, kind: ref.Kind, name: ref.Name, scaler: scaler, hpa: hpa, so: prev.so,
 				}
 			}
 		}
@@ -335,8 +342,10 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 		hpaFailed = true
 	}
 
+	var sos []unstructured.Unstructured
 	if c.Dyn != nil {
-		sos, soErr := c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
+		var soErr error
+		sos, soErr = c.AllUnstructured(ctx, k8smeta.GVRKedaScaledObject)
 		switch {
 		case soErr == nil:
 			for i := range sos {
@@ -356,8 +365,9 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 					continue
 				}
 				tk := so.GetNamespace() + "/" + kind + "/" + name
+				prev := byTarget[tk]
 				byTarget[tk] = autoscalerTargetRef{
-					ns: so.GetNamespace(), kind: kind, name: name, scaler: "keda",
+					ns: so.GetNamespace(), kind: kind, name: name, scaler: "keda", hpa: prev.hpa, so: so,
 				}
 			}
 		case kube.IsCRDAbsent(soErr):
@@ -384,7 +394,7 @@ func (c *autoscalerRunawayBreakerCheck) collectScalerTargets(
 		}
 		return cmp.Compare(a.name, b.name)
 	})
-	return out, hpaFailed, kedaFailed
+	return out, hpas, sos, hpaFailed, kedaFailed
 }
 
 func (c *autoscalerRunawayBreakerCheck) recordAndMinDesired(key, scaler string, desired int32, now time.Time) int32 {

@@ -784,4 +784,46 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 			t.Fatalf("expected aaa-409 expanded after 409 TargetBreaker refund, got %s", req.String())
 		}
 	})
+
+	t.Run("H1 dry-run does not burn FluxPatchGate and M15 Prom outage preserves expandHistory", func(t *testing.T) {
+		pvcLowFreeSpaceGauge.Reset()
+		t.Cleanup(pvcLowFreeSpaceGauge.Reset)
+		t.Setenv("NODE_AUTOMATION_PVC_AUTO_EXPAND_HEAL_ENABLED", "true")
+		heal.ConfigureFluxConflictLoop(2, 30*time.Minute)
+		t.Cleanup(func() { heal.ConfigureFluxConflictLoop(0, 0); heal.ConfigureDryRun(false, nil) })
+
+		sc := makeExpandableSC("fast-csi", true)
+		fluxPVC := makeBoundPVC("apps", "dry-flux-pvc", "fast-csi", "10Gi", "10Gi", nil)
+		fluxPVC.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "helm-controller"}}
+		cs := fake.NewSimpleClientset(sc, fluxPVC)
+		srv := mockPromLowFreeServer(t, [3]string{"apps", "dry-flux-pvc", "0.05"})
+		p := pvcAutoExpandProber(cs)
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
+
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		heal.ConfigureDryRun(false, map[string]bool{CheckNamePVCAutoExpand: true})
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+
+		// Turning off dry-run must still execute the 1st live Flux-managed expansion cleanly.
+		heal.ConfigureDryRun(false, nil)
+		probetest.FreezeNow(p, base.Add(12*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "dry-flux-pvc", metav1.GetOptions{})
+		if req := pvcReqStorage(got); req.Value() <= 10*pvcAutoExpandOneGiB {
+			t.Fatalf("dry-run burned FluxPatchGate budget (H1), got req=%s", req.String())
+		}
+
+		// M15: paused expandHistory must NOT be wiped when only one Prom query fails.
+		chk.expandHistory["apps/dry-flux-pvc"] = &pvcExpandRecord{windowStart: base.Add(-25 * time.Hour), count: 2, paused: true}
+		p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+		if chk.expandHistory["apps/dry-flux-pvc"] == nil {
+			t.Fatal("transient Prom error wiped expandHistory runaway pause state (M15)")
+		}
+	})
 }

@@ -55,7 +55,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 		},
 	})
 	if err != nil {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
 		return
 	}
@@ -72,6 +72,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 			Action:        "crossplane-pause-managed-cr",
 			Now:           now,
 			BudgetGranted: false,
+			Policy:        c.Policy,
 		}, func(pctx context.Context) error {
 			if ns != "" {
 				_, err := c.Dyn.Resource(grp.gvr).Namespace(ns).Patch(
@@ -107,7 +108,7 @@ func (c *crossplaneResilienceGuardCheck) pauseManagedCRs(
 	}
 
 	if !grantConsumed {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 	}
 	if paused > 0 {
 		c.pauseCooldown.Stamp(groupKey, now)
@@ -123,6 +124,8 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 	now time.Time,
 	providerNames []string,
 	degradedProviders map[string]string,
+	holdBreakerProviders map[string]bool,
+	mrAllFailed bool,
 	revToProvider map[string]string,
 ) {
 	pods, err := c.AllPods(ctx)
@@ -132,13 +135,14 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 
 	crossplaneNS := crossplaneObservedNamespaces(pods)
 
-	// Clear target breaker history for healthy providers.
+	// Clear target breaker history only for providers known to be healthy
+	// (neither currently degraded nor holding cached/inconclusive MR auth state).
 	for _, prov := range providerNames {
-		if _, deg := degradedProviders[prov]; !deg {
+		if _, deg := degradedProviders[prov]; !deg && !holdBreakerProviders[prov] && !mrAllFailed {
 			for i := range pods {
 				p := &pods[i]
 				if crossplanePodMatchesProvider(p, prov, revToProvider, crossplaneNS) {
-					heal.RecordTargetHealthy(CheckNameCrossplaneResilienceGuard, kube.PodControllerKey(p))
+					c.RecordTargetHealthy(ctx, CheckNameCrossplaneResilienceGuard, kube.PodControllerKey(p))
 				}
 			}
 		}
@@ -198,14 +202,14 @@ func (c *crossplaneResilienceGuardCheck) reconcileProviderPods(
 		if c.Heals.CooledDown(selfHealKey, crossplaneHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCrossplaneResilienceGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCrossplaneResilienceGuard, targetKey, now); !allowed {
 			log.Info("DEFER: crossplane provider bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
 		}
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCrossplaneResilienceGuard, TargetKey: targetKey, Pod: pod, Cooldown: crossplaneHealCooldown, Now: now})
 		if !deleted {
-			heal.RefundTarget(CheckNameCrossplaneResilienceGuard, targetKey, now)
+			c.RefundTarget(ctx, CheckNameCrossplaneResilienceGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {
 				return
 			}

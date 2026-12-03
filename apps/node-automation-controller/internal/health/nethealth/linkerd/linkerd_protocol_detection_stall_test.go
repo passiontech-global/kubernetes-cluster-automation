@@ -605,3 +605,31 @@ func TestLinkerdPortSetStringSorted(t *testing.T) {
 		}
 	}
 }
+
+func TestParsePortSetRejectsInvalidAndPatchPreservesNamedTokens(t *testing.T) {
+	got := parsePortSet("-1,0,70000,65536,8080")
+	if len(got) != 1 || !got[8080] {
+		t.Fatalf("parsePortSet = %v, want only 8080", got)
+	}
+
+	dep := emptyDeployment("apps", "db-client", nil, nil)
+	dep.Spec.Template.Annotations = map[string]string{
+		"config.linkerd.io/opaque-ports": "mysql, 3306",
+	}
+	pod := meshedPodWithPorts("apps", "db-client-abc", []int32{5432}, "", "")
+	setPodOwnerDeployment(pod, "db-client")
+	cs := fake.NewSimpleClientset(dep, pod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
+	if res.Pass {
+		t.Fatalf("unannotated port 5432 must fail: %+v", res)
+	}
+	updated, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "db-client", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "3306,5432,mysql"; updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"] != want {
+		t.Fatalf("opaque-ports = %q, want %q", updated.Spec.Template.Annotations["config.linkerd.io/opaque-ports"], want)
+	}
+}

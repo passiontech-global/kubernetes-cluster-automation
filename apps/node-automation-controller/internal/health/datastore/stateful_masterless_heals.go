@@ -135,7 +135,7 @@ func (p *statefulMasterlessCheck) healDragonflyOperator(ctx context.Context, log
 		// this workload's one-disruption slot this sweep. Clean
 		// deferral: no mutation ran, so the grant HealAllowedPersisted
 		// consumed bought no heal — hand it back (budget.go contract).
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", target.Namespace+"/"+target.Name)
 		return
@@ -350,7 +350,7 @@ func (p *statefulMasterlessCheck) healDragonflyReplicaDeadlock(ctx context.Conte
 		// this workload's one-disruption slot this sweep. Clean
 		// deferral: no mutation ran, so the grant HealAllowedPersisted
 		// consumed bought no heal — hand it back (budget.go contract).
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", target.Namespace+"/"+target.Name)
 		return

@@ -5,6 +5,7 @@
 package routing
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,8 +16,10 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -250,4 +253,62 @@ func TestVIPBGPSpeakerGuardSingletonNeverBounced(t *testing.T) {
 	if evicted {
 		t.Fatal("singleton speaker pod (ReadySiblings == 0) must NEVER be evicted")
 	}
+}
+
+func TestVIPBGPSpeakerGuardLeaseCarryAndIPv6InstanceMatch(t *testing.T) {
+	base := time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+	t.Cleanup(func() { vipBGPSpeakerDegradedGauge.Reset() })
+
+	// Part 1 (L5): IPv6 [2001:db8::1]:9100 instance resolves speaker Pod by HostIP/PodIP.
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if q == vipBGPQueryBGPDown {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"instance": "[2001:db8::1]:9100"},
+				Value:  0,
+			}}
+		}
+		return nil
+	})
+	n1 := vipBGPNode("w-ipv6", true)
+	sp := vipBGPDSPod("metallb-system", "metallb-speaker-v6", "w-ipv6",
+		map[string]string{"app.kubernetes.io/name": "metallb", "app.kubernetes.io/component": "speaker"}, "ds-mlb", true)
+	sp.Status.PodIP = "2001:db8::1"
+	kv := vipBGPDSPod("kube-system", "kube-vip-v6", "w-ipv6", map[string]string{"app.kubernetes.io/name": "kube-vip"}, "ds-kv", true)
+	lease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "plndr-cp-lock"},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr.To("gone-holder")},
+	}
+	cs := fake.NewSimpleClientset(n1, sp, kv, lease)
+	var errLeases atomic.Bool
+	cs.PrependReactor("list", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if errLeases.Load() {
+			return true, nil, apierrors.NewInternalError(errors.New("lease list error"))
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL, URLExplicit: true}
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, base)
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
+
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatal("expected fail on IPv6 instance BGP down + stale lease")
+	}
+	if v, ok := vipBGPGaugeVal(t, vipBGPComponentMetalLB, "w-ipv6", vipBGPReasonBGPDown); !ok || v != 1 {
+		t.Fatalf("expected IPv6 instance matched to w-ipv6, got (%v, %v)", v, ok)
+	}
+
+	// Part 2 (M15): Lease list error carries lease_holder_unhealthy AND records InfraErr.
+	errLeases.Store(true)
+	p.InvalidateLeases(t.Context())
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Infra == nil {
+		t.Fatalf("expected non-403 AllLeases error recorded on InfraErr (M15), got %+v", res2)
+	}
+	if v, ok := vipBGPGaugeVal(t, vipBGPComponentKubeVIP, "gone-holder", vipBGPReasonLeaseUnhealthy); !ok || v != 1 {
+		t.Fatalf("expected carried lease_holder_unhealthy gauge=1, got (%v, %v)", v, ok)
+	}
+	_ = schema.GroupResource{}
 }

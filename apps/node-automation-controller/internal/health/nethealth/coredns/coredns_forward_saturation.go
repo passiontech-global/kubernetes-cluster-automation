@@ -232,13 +232,6 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 	case !proceed:
 		return
 	}
-	if !heal.FluxPatchGate("deployment", dep,
-		CheckNameCoreDNSForwardSaturation+":kube-system/coredns", now) {
-		heal.RefundGrant(now) // Flux gate denied — no patch attempted
-		log.Info("SKIP: coredns boost patch — Flux Heal-Revert Loop " +
-			"(Git owns this Deployment; fix the source)")
-		return
-	}
 	until := now.Add(coreDNSFwdSatBoostWindow).UTC().Format(time.RFC3339)
 	current := int32(0)
 	if dep.Spec.Replicas != nil {
@@ -269,7 +262,7 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		}},
 	})
 	if err != nil {
-		heal.RefundGrant(now) // no patch attempted — hand the token back
+		p.RefundGrant(ctx, now) // no patch attempted — hand the token back
 		p.IncError(ctx)
 		return
 	}
@@ -279,6 +272,9 @@ func (p *coreDNSForwardSaturationCheck) boostCoreDNS(ctx context.Context,
 		Obj:           dep,
 		Action:        "coredns-boost-replicas",
 		Now:           now,
+		Policy:        p.Policy,
+		FluxKind:      "deployment",
+		FluxKey:       CheckNameCoreDNSForwardSaturation + ":kube-system/coredns",
 		BudgetGranted: true,
 	}, func(pctx context.Context) error {
 		_, err := p.CS.AppsV1().Deployments("kube-system").Patch(pctx,

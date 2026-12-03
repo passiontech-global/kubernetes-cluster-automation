@@ -9,7 +9,6 @@ package rabbitmq
 
 import (
 	"context"
-	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -203,30 +202,27 @@ func rabbitAlarmFindings(log logr.Logger, c *rabbitCensus,
 // rabbitLeaderlessFindings adds the quorum_leaderless signal — a
 // quorum-queue Raft health check beyond the alarm queries:
 //
-// A member publishes rabbitmq_raft_role series for the quorum queues
-// it replicates; when a member's series exist but its sum is 0,
-// none of those queues currently sees it (or anyone, from this
-// member's view) as leader — the queue cannot accept writes.
-// Diffed client-side across two instant queries (the literal `and`
-// form never matches: a ==0 comparison produces an empty vector on
-// the leader side, and PromQL `and` intersects it away) — same
-// shape as the NATS meta-leaderless check.
+// In a healthy multi-node RabbitMQ cluster, leadership is distributed across
+// quorum queues, so a healthy follower can hold 0 queue leaders while every
+// queue has a leader on another node. Therefore we aggregate rabbitmq_raft_role
+// per (namespace, cluster/vhost, queue) across all reporting pods (H38c):
+// a queue has lost leadership only when count > 0 and sum == 0 across all
+// replicas reporting it.
 func rabbitLeaderlessFindings(log logr.Logger, c *rabbitCensus,
 	res probefw.PromQueryResult, findings map[string]map[string]bool,
 	degraded *bool) {
-	// One raw rabbitmq_raft_role read replaces the old count-by +
-	// sum-by pair (same metric family): the client aggregates both
-	// per (namespace,pod) — count = series seen, sum = role values
-	// summed. A member whose series exist but sum to 0 holds no
-	// queue leadership.
 	if res.Err != nil {
 		log.Info("WARN: rabbitmq raft-role query failed — quorum_leaderless signal skipped",
 			"error", res.Err)
 		*degraded = true
 		return
 	}
-	countByPod := map[string]float64{}
-	sumByPod := map[string]float64{}
+	type queueTally struct {
+		count int
+		sum   float64
+		pods  map[string]bool
+	}
+	byQueue := map[string]*queueTally{}
 	for _, s := range res.Samples {
 		podName := s.Pod()
 		// Fail-closed like the alarm loop: no namespace label →
@@ -235,22 +231,38 @@ func rabbitLeaderlessFindings(log logr.Logger, c *rabbitCensus,
 		if ns == "" || podName == "" {
 			continue
 		}
-		key := ns + "/" + podName
-		countByPod[key]++
-		sumByPod[key] += s.Value
-	}
-	for key, count := range countByPod {
-		ns, podName, _ := strings.Cut(key, "/")
-		if count <= 0 || sumByPod[key] != 0 {
-			continue // at least one queue leadership role held — healthy
-		}
 		if kube.DownscaledMemberPod(ns, podName, c.downscaled) {
 			continue // parked cluster — stale series, not quorum evidence
 		}
-		if findings[key] == nil {
-			findings[key] = map[string]bool{}
+		cluster := ""
+		if pod := c.resolvePod(ns, podName); pod != nil {
+			cluster = rabbitClusterKey(pod)
 		}
-		findings[key]["quorum_leaderless"] = true
+		if cluster == "" {
+			cluster = s.Label("rabbitmq_cluster", "cluster")
+		}
+		vhost := s.Label("vhost")
+		queue := s.Label("queue", "name", "raft_id")
+		qKey := ns + "|" + cluster + "|" + vhost + "|" + queue
+		t := byQueue[qKey]
+		if t == nil {
+			t = &queueTally{pods: map[string]bool{}}
+			byQueue[qKey] = t
+		}
+		t.count++
+		t.sum += s.Value
+		t.pods[ns+"/"+podName] = true
+	}
+	for _, t := range byQueue {
+		if t.count <= 0 || t.sum != 0 {
+			continue // queue has a leader somewhere in the cluster — healthy
+		}
+		for podKey := range t.pods {
+			if findings[podKey] == nil {
+				findings[podKey] = map[string]bool{}
+			}
+			findings[podKey]["quorum_leaderless"] = true
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -246,6 +247,13 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 		covers[pt] = true
 	}
 	value := portSetString(covers)
+	if extra := preservedOpaqueTokens(existing[linkerdOpaquePortsAnno]); len(extra) > 0 {
+		if value != "" {
+			value = value + "," + strings.Join(extra, ",")
+		} else {
+			value = strings.Join(extra, ",")
+		}
+	}
 	var payload []byte
 	var err error
 	anno := map[string]string{linkerdOpaquePortsAnno: value}
@@ -295,6 +303,7 @@ func (p *linkerdProtocolDetectionStallCheck) patchTemplatePorts(ctx context.Cont
 		Obj:    obj,
 		Action: "patch-linkerd-opaque-ports",
 		Now:    now,
+		Policy: p.Policy,
 	}, func(ctx context.Context) error {
 		switch kind {
 		case "deployment":

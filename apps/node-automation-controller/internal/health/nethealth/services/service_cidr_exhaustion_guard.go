@@ -143,14 +143,17 @@ func (c *svcCIDRCheck) Run(ctx context.Context) probefw.Result {
 	prefixes, discoverErr := c.svcCIDRDiscoverPrefixes(ctx, log)
 	if discoverErr != nil {
 		rep.InfraErr(discoverErr)
+		rep.CarryLedgerWhere(&c.emitted, "servicecidr list error", func(k string, _ []string) bool {
+			return strings.HasPrefix(k, "cluster_ip/")
+		})
 	}
 
 	svcs, err := c.AllServices(ctx)
 	if err != nil {
-		for k, lv := range c.emitted.Last() {
-			rep.Carry(k, lv)
+		rep.CarryLedger(&c.emitted, "service list error")
+		if !apierrors.IsForbidden(err) {
+			rep.InfraErr(fmt.Errorf("list services: %w", err))
 		}
-		rep.InfraErr(fmt.Errorf("list services: %w", err))
 		return rep.Result(&c.emitted, svcCIDRExhaustionGauge.DeleteLabelValues,
 			"service pool exhaustion: ", ", ")
 	}

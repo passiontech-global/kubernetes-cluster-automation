@@ -155,6 +155,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 			Obj:    svc,
 			Action: "delete-stale-endpointslice",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			rawErr = p.CS.DiscoveryV1().EndpointSlices(sl.ns).Delete(dctx, sl.name,
 				kube.UIDDeleteOptions(sl.uid, ""))
@@ -211,7 +212,7 @@ func (p *linkerdEndpointSyncCheck) healLinkerdDestination(ctx context.Context,
 	if healed {
 		p.stampLinkerdDestinationHeal(ctx, log, svc, svcKey, now)
 	} else if !apiErr {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 }
 

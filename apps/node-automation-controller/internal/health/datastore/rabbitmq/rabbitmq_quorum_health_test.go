@@ -557,12 +557,16 @@ func TestRabbitMQQuorumLeaderWithRolesPasses(t *testing.T) {
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
 		switch {
 		case strings.Contains(query, "rabbitmq_raft_role"):
-			// Role series summing to 2 — the member leads at least
-			// one replicated queue.
+			// Each replicated queue has a leader (=1) across the cluster;
+			// rabbitmq-server-2 holds no leadership but every queue has a leader.
 			return []probetest.PromTestSample{
 				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "queue": "q1"}, Value: 1},
 				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "queue": "q2"}, Value: 1},
 				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "queue": "q3"}, Value: 0},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-1", "queue": "q3"}, Value: 1},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-2", "queue": "q1"}, Value: 0},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-2", "queue": "q2"}, Value: 0},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-2", "queue": "q3"}, Value: 0},
 			}
 		case strings.Contains(query, "raft_term"):
 			return []probetest.PromTestSample{{
@@ -582,7 +586,36 @@ func TestRabbitMQQuorumLeaderWithRolesPasses(t *testing.T) {
 
 	if res := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck).
 		Run(t.Context()); !res.Pass {
-		t.Fatalf("a member holding raft roles must pass: %+v", res)
+		t.Fatalf("all queues holding a leader across members must pass: %+v", res)
+	}
+}
+
+func TestRabbitMQQuorumSingleLeaderlessQueueFlagsEvenWhenPeerQueueLed(t *testing.T) {
+	t.Cleanup(func() {
+		rabbitMQQuorumUnhealthyGauge.DeleteLabelValues("mq", "q3", "quorum_leaderless")
+	})
+	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		if strings.Contains(query, "rabbitmq_raft_role") {
+			return []probetest.PromTestSample{
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "queue": "q1"}, Value: 1},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-0", "queue": "q3"}, Value: 0},
+				{Labels: map[string]string{"namespace": "mq", "pod": "rabbitmq-server-1", "queue": "q3"}, Value: 0},
+			}
+		}
+		return nil
+	})
+	pods := []runtime.Object{}
+	for _, n := range []string{"rabbitmq-server-0", "rabbitmq-server-1", "rabbitmq-server-2"} {
+		pods = append(pods, rabbitMQMemberPod("mq", n, true))
+	}
+	cs := fake.NewSimpleClientset(pods...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
+	if res.Pass {
+		t.Fatalf("leaderless queue q3 must fail even though rabbitmq-server-0 leads q1: %+v", res)
 	}
 }
 

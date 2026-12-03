@@ -25,6 +25,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -131,26 +132,41 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	nodes, nodeErr := c.AllNodes(ctx)
 	if nodeErr != nil {
-		rep.InfraErr(nodeErr)
+		if !apierrors.IsForbidden(nodeErr) {
+			rep.InfraErr(fmt.Errorf("list nodes: %w", nodeErr))
+		}
+		rep.CarryLedgerWhere(&c.emitted, "node list skipped", func(_ string, lv []string) bool {
+			return len(lv) > 2 && (lv[2] == cloudCNIReasonPodUnready || lv[2] == cloudCNIReasonSubnetExhausted)
+		})
 	}
 	pods, podErr := c.AllPods(ctx)
 	if podErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+		rep.CarryLedgerWhere(&c.emitted, "pod list skipped", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == cloudCNIComponentAWSNode
 		})
-		rep.InfraErr(podErr)
+		if !apierrors.IsForbidden(podErr) {
+			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+		}
 	}
 	events, evErr := c.AllEvents(ctx)
 	if evErr != nil {
-		rep.CarryLedgerWhere(&c.emitted, "event list error", func(_ string, lv []string) bool {
+		rep.CarryLedgerWhere(&c.emitted, "event list skipped", func(_ string, lv []string) bool {
 			return len(lv) > 2 && (lv[2] == cloudCNIReasonIPAMExhausted || lv[2] == cloudCNIReasonSubnetExhausted)
 		})
-		rep.InfraErr(evErr)
+		if !apierrors.IsForbidden(evErr) {
+			rep.InfraErr(fmt.Errorf("list events: %w", evErr))
+		}
 	}
 
 	nodeByName := make(map[string]*corev1.Node, len(nodes))
+	nodeNameByIP := make(map[string]string, len(nodes))
 	for i := range nodes {
 		nodeByName[nodes[i].Name] = &nodes[i]
+		for _, addr := range nodes[i].Status.Addresses {
+			if addr.Address != "" {
+				nodeNameByIP[addr.Address] = nodes[i].Name
+			}
+		}
 	}
 
 	awsPodsByNode := map[string]*corev1.Pod{}
@@ -193,7 +209,7 @@ func (c *cloudCNINATGuardCheck) Run(ctx context.Context) probefw.Result {
 	})
 	promOK := sw.OK()
 	if promOK {
-		findings = c.collectPromMetrics(sw, len(awsPodsByNode) > 0, ipamNodes, findings)
+		findings = c.collectPromMetrics(sw, len(awsPodsByNode) > 0, nodeByName, nodeNameByIP, ipamNodes, findings)
 	} else if sw.Unconfigured {
 		log.V(1).Info("cloud-cni-nat-guard: prometheus unconfigured — skipping PromQL scans")
 	} else {
@@ -382,9 +398,34 @@ func classifyIPAMMessage(msg string) (isSubnet bool, isIPAM bool) {
 	return false, false
 }
 
+func cloudCNINormalizeNodeTarget(nodeLabel, inst string, nodeByName map[string]*corev1.Node, nodeNameByIP map[string]string) (target string, nodeName string) {
+	if n := strings.TrimSpace(nodeLabel); n != "" {
+		return n, n
+	}
+	raw := strings.TrimSpace(inst)
+	if raw == "" {
+		return "", ""
+	}
+	var host string
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(raw, "[]")
+	}
+	if nodeByName[host] != nil {
+		return host, host
+	}
+	if mapped := nodeNameByIP[host]; mapped != "" {
+		return mapped, mapped
+	}
+	return host, ""
+}
+
 func (c *cloudCNINATGuardCheck) collectPromMetrics(
 	sw probefw.PromSweepResult,
 	hasAWSNode bool,
+	nodeByName map[string]*corev1.Node,
+	nodeNameByIP map[string]string,
 	ipamNodes map[string]bool,
 	findings []cloudCNIFinding,
 ) []cloudCNIFinding {
@@ -396,7 +437,7 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
 				continue
 			}
-			target := strings.TrimSpace(cmp.Or(s.Node(), s.Label("instance")))
+			target, _ := cloudCNINormalizeNodeTarget(s.Node(), s.Label("instance"), nodeByName, nodeNameByIP)
 			if target != "" {
 				totalByNode[target] = s.Value
 			}
@@ -405,7 +446,7 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 			if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < 0 {
 				continue
 			}
-			target := strings.TrimSpace(cmp.Or(s.Node(), s.Label("instance")))
+			target, resolvedNode := cloudCNINormalizeNodeTarget(s.Node(), s.Label("instance"), nodeByName, nodeNameByIP)
 			tot := totalByNode[target]
 			if target == "" || tot <= 0 {
 				continue
@@ -414,7 +455,9 @@ func (c *cloudCNINATGuardCheck) collectPromMetrics(
 			if ratio < cloudCNIHighUtilRatio {
 				continue
 			}
-			ipamNodes[target] = true
+			if resolvedNode != "" {
+				ipamNodes[resolvedNode] = true
+			}
 			findings = append(findings, cloudCNIFinding{
 				component: cloudCNIComponentAWSNode,
 				target:    target,
@@ -483,12 +526,15 @@ func (c *cloudCNINATGuardCheck) maybeBounceAWSNode(
 		if node == nil || !kube.NodeReady(node) || pod == nil || pod.DeletionTimestamp != nil {
 			continue
 		}
-		targetKey := nodeName + "/" + pod.Namespace + "/" + pod.Name
+		targetKey := kube.PodControllerKey(pod)
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
+			targetKey += "/" + nodeName
+		}
 		selfHealKey := probefw.SelfHealKey(CheckNameCloudCNINATGuard, targetKey)
 		if c.Heals.CooledDown(selfHealKey, cloudCNIHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCloudCNINATGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCloudCNINATGuard, targetKey, now); !allowed {
 			log.Info("DEFER: aws-node bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "node", nodeName, "reason", reason)
 			continue
@@ -496,7 +542,7 @@ func (c *cloudCNINATGuardCheck) maybeBounceAWSNode(
 		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudCNINATGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudCNIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			return
 		}
-		heal.RefundTarget(CheckNameCloudCNINATGuard, targetKey, now)
+		c.RefundTarget(ctx, CheckNameCloudCNINATGuard, targetKey, now)
 		if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudCNINATGuard)) {
 			return
 		}
@@ -544,6 +590,7 @@ func (c *cloudCNINATGuardCheck) reapTerminalPodsOnIPAMNodes(
 				Obj:    pod,
 				Action: "reap-terminal-pod",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(dctx context.Context) error {
 				rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name,
 					kube.UIDDeleteOptions(pod.UID, ""))
@@ -602,6 +649,7 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				Obj:           n,
 				Action:        "taint-aws-cni-ipam-exhausted",
 				Now:           now,
+				Policy:        c.Policy,
 				BudgetGranted: true,
 			}, func(pctx context.Context) error {
 				return kube.TaintNode(pctx, c.CS, n.Name, cloudCNITaintKey, cloudCNITaintValue, corev1.TaintEffectPreferNoSchedule)
@@ -622,6 +670,7 @@ func (c *cloudCNINATGuardCheck) reconcileSubnetTaints(
 				Obj:    n,
 				Action: "untaint-aws-cni-ipam-exhausted",
 				Now:    now,
+				Policy: c.Policy,
 			}, func(pctx context.Context) error {
 				return kube.UntaintNode(pctx, c.CS, n.Name, cloudCNITaintKey)
 			})

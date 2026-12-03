@@ -61,7 +61,11 @@ func (c *pvcLifecycleGuardCheck) scanCSINodeVolumePressure(
 	}
 
 	var nodeByName map[string]*corev1.Node
-	if nodes, nerr := c.AllNodes(ctx); nerr == nil {
+	nodes, nerr := c.AllNodes(ctx)
+	if nerr != nil && !apierrors.IsForbidden(nerr) {
+		summaryRep.InfraErr(fmt.Errorf("list nodes: %w", nerr))
+		log.V(1).Info("WARN: csi-node-pressure node list failed", "error", nerr)
+	} else if nerr == nil {
 		nodeByName = make(map[string]*corev1.Node, len(nodes))
 		for i := range nodes {
 			nodeByName[nodes[i].Name] = &nodes[i]
@@ -142,6 +146,7 @@ func (c *pvcLifecycleGuardCheck) maybeUntaintCSIPressureNode(
 		Obj:    node,
 		Action: "untaint-csinode-volume-pressure",
 		Now:    now,
+		Policy: c.Policy,
 	}, func(pctx context.Context) error {
 		return kube.UntaintNode(pctx, c.CS, node.Name, csiVolumePressureTaint)
 	})
@@ -178,27 +183,38 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	case !proceed:
 		return false
 	}
-	if allowed, reason := heal.TryAcquireTarget(CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
-		heal.RefundGrant(now)
+	nodes, nerr := c.AllNodes(ctx)
+	if nerr != nil {
+		c.RefundGrant(ctx, now)
+		if !apierrors.IsForbidden(nerr) {
+			c.IncError(ctx)
+		}
+		return false
+	}
+	var nodeObj metav1.Object
+	for i := range nodes {
+		if nodes[i].Name == nodeName {
+			nodeObj = &nodes[i]
+			break
+		}
+	}
+	if nodeObj == nil {
+		c.RefundGrant(ctx, now)
+		return false
+	}
+	if allowed, reason := c.TryAcquireTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now); !allowed {
+		c.RefundGrant(ctx, now)
 		log.Info("DEFER: CSINode volume-pressure target circuit open — taint skipped",
 			"node", nodeName, "reason", reason)
 		return false
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCLifecycleGuard)
-	var nodeObj metav1.Object = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
-	if nodes, nerr := c.AllNodes(ctx); nerr == nil {
-		for i := range nodes {
-			if nodes[i].Name == nodeName {
-				nodeObj = &nodes[i]
-				break
-			}
-		}
-	}
 	executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 		CS:            c.CS,
 		Obj:           nodeObj,
 		Action:        "taint-csinode-volume-pressure",
 		Now:           now,
+		Policy:        c.Policy,
 		BudgetGranted: true,
 		TargetModule:  CheckNamePVCLifecycleGuard,
 		TargetKey:     nodeName,
@@ -207,6 +223,7 @@ func (c *pvcLifecycleGuardCheck) maybeTaintCSIPressureNode(
 	})
 	switch {
 	case apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apierrors.IsConflict(err):
+		c.RefundTarget(ctx, CheckNamePVCLifecycleGuard, nodeName, now)
 		return false
 	case err != nil:
 		c.IncError(ctx)

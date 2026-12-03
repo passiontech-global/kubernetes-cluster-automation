@@ -253,6 +253,7 @@ func (p *linkerdEndpointSyncCheck) linkerdSvcPatch(
 			Obj:    svc,
 			Action: "stamp-linkerd-endpoint-sync",
 			Now:    p.Now(),
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.CS.CoreV1().Services(svc.Namespace).
 				Patch(pctx, svc.Name, types.MergePatchType, data,

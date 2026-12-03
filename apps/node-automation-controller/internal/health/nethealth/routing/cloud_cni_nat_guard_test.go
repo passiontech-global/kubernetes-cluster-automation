@@ -2,6 +2,7 @@ package routing
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,8 +13,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -240,5 +244,50 @@ func TestCloudCNINATGuardPromQLIPAMAndNAT(t *testing.T) {
 	}
 	if got := promtestutil.ToFloat64(cloudCNINATDegradedGauge.WithLabelValues(cloudCNIComponentCloudNAT, "gcp-nat-1", cloudCNIReasonNATDroppedPackets)); got != 1 {
 		t.Fatalf("gcp nat gauge = %v, want 1", got)
+	}
+}
+
+func TestCloudCNINATGuardNormalizesIPPortAndSkips403InfraErr(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	node := testutil.Node("w1", corev1.ConditionTrue, nil)
+	node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.5"}}
+	termPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "done-ipam", UID: "uid-done-ipam"},
+		Spec:       corev1.PodSpec{NodeName: "w1"},
+		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	srv := cloudCNIPromServer(t, func(q string) []map[string]any {
+		switch q {
+		case cloudCNIAssignedIPsPromQL:
+			return []map[string]any{{"metric": map[string]any{"instance": "10.0.1.5:61678"}, "value": []any{float64(now.Unix()), "29"}}}
+		case cloudCNITotalIPsPromQL:
+			return []map[string]any{{"metric": map[string]any{"instance": "10.0.1.5:61678"}, "value": []any{float64(now.Unix()), "30"}}}
+		default:
+			return nil
+		}
+	})
+	cs := fake.NewSimpleClientset(node, makeAWSNodePod("aws-node-w1", "w1", true), termPod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	p.Cfg.HTTPContent.URL = srv.URL
+
+	res := probetest.Drive(t, t.Context(), p, NewCloudCNINATGuardCheck(p))
+	if res.Pass {
+		t.Fatal("expected IPAM utilization failure for 10.0.1.5:61678 mapped to w1")
+	}
+	if _, err := cs.CoreV1().Pods("default").Get(t.Context(), "done-ipam", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected terminal pod reaped on node w1 via instance ip:port resolution (H36b), err=%v", err)
+	}
+
+	// 403 on events must NOT set InfraErr (M13).
+	cs403 := fake.NewSimpleClientset(node)
+	cs403.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "events"}, "", errors.New("forbidden"))
+	})
+	p403 := probetest.NewDeps(cs403, probetest.OpDyn())
+	p403.Cfg.HTTPContent.URL = ""
+	res403 := probetest.Drive(t, t.Context(), p403, NewCloudCNINATGuardCheck(p403))
+	if res403.Infra != nil {
+		t.Fatalf("expected 403 Forbidden on events not to emit InfraErr, got %v", res403.Infra)
 	}
 }

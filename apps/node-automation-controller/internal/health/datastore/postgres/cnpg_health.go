@@ -499,14 +499,14 @@ func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 	if len(next) > 0 {
 		enc, err := json.Marshal(next)
 		if err != nil {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			return false, err
 		}
 		patch["metadata"].(map[string]any)["annotations"].(map[string]any)[cnpgFencedInstancesAnno] = string(enc)
 	}
 	data, err := json.Marshal(patch)
 	if err != nil {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		return false, err
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNamePostgresWALArchiveGuard)
@@ -517,6 +517,7 @@ func (p *postgresWALArchiveGuardCheck) unfenceCNPGInstance(
 		Action:        "cnpg-unfence-instance",
 		Now:           now,
 		BudgetGranted: true,
+		Policy:        p.Policy,
 	}, func(pctx context.Context) error {
 		var perr error
 		patched, perr = p.Dyn.Resource(k8smeta.GVRCNPGCluster).

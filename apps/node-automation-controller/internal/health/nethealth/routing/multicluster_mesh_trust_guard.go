@@ -227,7 +227,7 @@ func (c *multiClusterMeshTrustGuardCheck) Run(ctx context.Context) probefw.Resul
 		c.maybeBounceClusterMeshPod(ctx, log, now, meshPods)
 	} else if promConfigured && remoteErr == nil && c.remoteSyncStreaks.Count("remote") == 0 && len(meshPods) > 0 {
 		for _, p := range meshPods {
-			heal.RecordTargetHealthy(CheckNameMultiClusterMeshTrustGuard, kube.PodControllerKey(p))
+			c.RecordTargetHealthy(ctx, CheckNameMultiClusterMeshTrustGuard, kube.PodControllerKey(p))
 		}
 	}
 

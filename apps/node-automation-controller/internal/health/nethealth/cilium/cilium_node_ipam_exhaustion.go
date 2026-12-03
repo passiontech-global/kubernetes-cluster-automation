@@ -270,6 +270,7 @@ func (p *ciliumNodeIPAMExhaustionCheck) reapTerminalPodsOnNode(ctx context.Conte
 			Obj:    pod,
 			Action: "reap-terminal-pod",
 			Now:    now,
+			Policy: p.Policy,
 		}, func(dctx context.Context) error {
 			rawErr = p.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name,
 				kube.UIDDeleteOptions(pod.UID, ""))

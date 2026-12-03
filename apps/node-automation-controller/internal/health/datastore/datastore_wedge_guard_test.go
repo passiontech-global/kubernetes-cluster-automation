@@ -1,6 +1,7 @@
 package datastore
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -344,5 +347,78 @@ func TestDatastoreWedgeGuardPresenceGateKafkaAndValkey(t *testing.T) {
 	}
 	if promHits.Load() != 0 {
 		t.Fatalf("expected 0 PromQL HTTP requests when Kafka/Valkey/Redis/ClickHouse absent, got %d", promHits.Load())
+	}
+}
+
+func TestDatastoreWedgeGuardESCarryAndPresenceErrors(t *testing.T) {
+	t.Cleanup(func() { dsWedgeGauge.Reset() })
+
+	var failES atomic.Bool
+	esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failES.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"logs":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}}`)
+	}))
+	t.Cleanup(esSrv.Close)
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.FormValue("query"), "kubelet_volume_stats_available_bytes") {
+			_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"logging","persistentvolumeclaim":"elasticsearch-data-0"},"value":[1700000000,"0.35"]}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	t.Cleanup(promSrv.Close)
+
+	esPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "elasticsearch-data-0", Labels: map[string]string{"app": "elasticsearch"}},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         "data",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "elasticsearch-data-0"}},
+			}},
+		},
+	}
+	esSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "logging", Name: "elasticsearch-http"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "elasticsearch"}, Ports: []corev1.ServicePort{{Port: 9200}}},
+	}
+	cs := fake.NewSimpleClientset(esPod, esSvc)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = promSrv.URL
+	p.HTTPClient = promSrv.Client()
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
+	chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
+
+	// Sweep 1 emits ES gauge=1.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass {
+		t.Fatalf("sweep 1 expected FAIL on ES read-only block, got %+v", res1)
+	}
+	// Sweep 2 fails ES probe -> held gauge must be carried (=1) and InfraErr set.
+	failES.Store(true)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Infra == nil {
+		t.Fatalf("sweep 2 expected Infra error on ES probe 503, got %+v", res2)
+	}
+	if m := probetest.FindMetric(t, "node_automation_datastore_wedge",
+		map[string]string{"datastore": "elasticsearch", "namespace": "logging", "target": "elasticsearch-http", "reason": "read_only_allow_delete"}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected held ES gauge=1 across transient 503, got %v", m)
+	}
+
+	// Pod list error in checkKafkaAndValkey must propagate InfraErr rather than clean Pass.
+	csErr := fake.NewSimpleClientset()
+	csErr.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pods forbidden")
+	})
+	pErr := probetest.NewDeps(csErr, probetest.OpDyn())
+	pErr.Cfg.HTTPContent.URL = ""
+	resErr := probetest.Drive(t, t.Context(), pErr, NewDatastoreWedgeGuard(pErr))
+	if resErr.Infra == nil {
+		t.Fatalf("expected Infra error when AllPods fails, got %+v", resErr)
 	}
 }

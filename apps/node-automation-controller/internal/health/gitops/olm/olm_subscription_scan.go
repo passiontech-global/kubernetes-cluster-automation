@@ -9,6 +9,7 @@ package olm
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"time"
 
@@ -107,7 +108,11 @@ func (p *olmHealthCheck) collectOLMSignatures(ctx context.Context,
 	return scan, nil
 }
 
-// olmCRPatch closes over the audited object the first-seen stamp
+// errOLMPatchSuppressed signals that heal.PatchObject suppressed a write
+// (dry-run or passiontech.dev/self-heal), so FirstSeenPersisted /
+// ClearPersistedFirstSeen do not record unwritten annotations onto the overlay.
+var errOLMPatchSuppressed = errors.New("olm patch suppressed (dry-run or self-heal disabled)")
+
 // olmCRPatch builds the durable merge-patch callback used by heal's persisted
 // first-seen helpers (which mirror landed patches onto the sweep overlay).
 func (p *olmHealthCheck) olmCRPatch(gvr schema.GroupVersionResource,
@@ -115,17 +120,24 @@ func (p *olmHealthCheck) olmCRPatch(gvr schema.GroupVersionResource,
 
 	return func(ctx context.Context, data []byte) error {
 		ctx = heal.WithModuleIfUnset(ctx, CheckNameOLMHealth)
-		_, err := heal.PatchObject(ctx, heal.MutationOpts{
+		executed, err := heal.PatchObject(ctx, heal.MutationOpts{
 			CS:     p.CS,
 			Obj:    o,
 			Action: "stamp-olm-unhealthy",
 			Now:    p.Now(),
+			Policy: p.Policy,
 		}, func(pctx context.Context) error {
 			_, perr := p.Dyn.Resource(gvr).Namespace(o.GetNamespace()).Patch(pctx,
 				o.GetName(), types.MergePatchType, data, metav1.PatchOptions{})
 			return perr
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		if !executed {
+			return errOLMPatchSuppressed
+		}
+		return nil
 	}
 }
 
@@ -193,7 +205,7 @@ func (p *olmHealthCheck) clearOLMResolvedStamps(ctx context.Context,
 			}
 			if err := heal.ClearPersistedFirstSeen(ctx, log,
 				&p.olmFirstSeen, obj, kube.AnnoFirstSeenOLMUnhealthy, k,
-				p.olmCRPatch(gvr, obj)); err != nil {
+				p.olmCRPatch(gvr, obj)); err != nil && !errors.Is(err, errOLMPatchSuppressed) {
 				log.Info("WARN: olm first-seen clear failed — "+
 					"a stale stamp could fast-trip a recurrence",
 					"key", k, "error", err)

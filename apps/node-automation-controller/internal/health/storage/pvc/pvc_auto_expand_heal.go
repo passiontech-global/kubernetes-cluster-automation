@@ -108,14 +108,8 @@ func (c *pvcAutoExpandCheck) expandCandidates(
 			continue
 		}
 
-		if !heal.FluxPatchGate("pvc", pvc, CheckNamePVCAutoExpand+":"+key, now) {
-			heal.RefundGrant(now)
-			log.Info("SKIP: pvc-auto-expand — Flux Heal-Revert Loop", "pvc", key)
-			continue
-		}
-
-		if allowed, reason := heal.TryAcquireTarget(CheckNamePVCAutoExpand, key, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNamePVCAutoExpand, key, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: pvc-auto-expand target circuit open", "pvc", key, "reason", reason)
 			continue
 		}
@@ -260,8 +254,8 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 	key := pvc.Namespace + "/" + pvc.Name
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {
-		heal.RefundTarget(CheckNamePVCAutoExpand, key, now)
-		heal.RefundGrant(now)
+		c.RefundTarget(ctx, CheckNamePVCAutoExpand, key, now)
+		c.RefundGrant(ctx, now)
 		return false, fmt.Errorf("marshal pvc expand patch: %w", err)
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNamePVCAutoExpand)
@@ -270,6 +264,9 @@ func (c *pvcAutoExpandCheck) patchPVCStorage(
 		Obj:           pvc,
 		Action:        "expand-pvc-storage",
 		Now:           now,
+		Policy:        c.Policy,
+		FluxKind:      "pvc",
+		FluxKey:       CheckNamePVCAutoExpand + ":" + key,
 		BudgetGranted: true,
 		TargetModule:  CheckNamePVCAutoExpand,
 		TargetKey:     key,

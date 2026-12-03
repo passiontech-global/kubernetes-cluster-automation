@@ -88,7 +88,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 		})
 		if err != nil {
 			p.IncError(ctx)
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -97,6 +97,7 @@ func (p *olmHealthCheck) autoApproveStuckInstallPlans(ctx context.Context,
 			Action:        "approve-olm-installplan",
 			Now:           now,
 			BudgetGranted: true,
+			Policy:        p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.Dyn.Resource(olmInstallPlanGVR).
 				Namespace(plan.GetNamespace()).Patch(pctx, plan.GetName(),

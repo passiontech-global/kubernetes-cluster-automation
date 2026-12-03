@@ -32,6 +32,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -41,12 +42,11 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -223,6 +223,12 @@ func (c *vipBGPSpeakerGuardCheck) inspectKubeVIP(
 	leases, err := c.AllLeases(ctx)
 	if err != nil {
 		log.V(1).Info("vip-bgp-speaker-guard lease list unavailable", "error", err)
+		rep.CarryLedgerWhere(&c.emitted, "lease list error", func(_ string, lv []string) bool {
+			return len(lv) == 3 && lv[0] == vipBGPComponentKubeVIP && lv[2] == vipBGPReasonLeaseUnhealthy
+		})
+		if !apierrors.IsForbidden(err) {
+			rep.InfraErr(fmt.Errorf("list leases: %w", err))
+		}
 		return
 	}
 	for i := range leases {
@@ -359,7 +365,6 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 		}
 		return cmp.Compare(a.Name, b.Name)
 	})
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameVIPBGPSpeakerGuard)
 
 	for _, pod := range cands {
 		podKey := pod.Namespace + "/" + pod.Name
@@ -370,44 +375,21 @@ func (c *vipBGPSpeakerGuardCheck) healWedgedSpeakers(
 		}
 
 		healKey := probefw.SelfHealKey(CheckNameVIPBGPSpeakerGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: vipBGPHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
+		targetKey := kube.PodControllerKey(pod)
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
+			targetKey += "/" + pod.Spec.NodeName
 		}
-		if !proceed {
-			continue
-		}
-
-		targetKey := pod.Namespace + "." + pod.Name
-		if allowed, reason := heal.TryAcquireTarget(CheckNameVIPBGPSpeakerGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: vip-bgp-speaker-guard target circuit open",
-				"pod", podKey, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		switch {
-		case err != nil:
-			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundTarget(CheckNameVIPBGPSpeakerGuard, targetKey, now)
-				heal.RefundGrant(now)
-				log.V(1).Info("DEFER: vip/bgp speaker eviction absorbed",
-					"pod", podKey, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "vip/bgp speaker eviction failed", "pod", podKey)
-		case refused:
-			heal.RefundTarget(CheckNameVIPBGPSpeakerGuard, targetKey, now)
-			heal.RefundGrant(now)
-			if notFound {
-				log.V(1).Info("DEFER: vip/bgp speaker pod vanished before eviction", "pod", podKey)
-			}
-		case evicted:
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVIPBGPSpeakerGuard).Inc()
+		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameVIPBGPSpeakerGuard,
+			HealKey:          healKey,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Heals:            &c.Heals,
+			Cooldown:         vipBGPHealCooldown,
+			Now:              now,
+			Scope:            probefw.ScopeForPodOwner(pod),
+			UseTargetBreaker: true,
+		}) == probefw.EvictApplied {
 			log.Info("ACTION: evicted wedged VIP/BGP speaker pod",
 				"pod", podKey, "node", pod.Spec.NodeName)
 		}
@@ -520,7 +502,12 @@ func vipBGPResolveSampleSpeaker(
 		return nodeName, podByNode[nodeName]
 	}
 	if inst := s.Label("instance"); inst != "" {
-		host, _, _ := strings.Cut(inst, ":")
+		var host string
+		if h, _, err := net.SplitHostPort(inst); err == nil {
+			host = h
+		} else {
+			host = strings.Trim(inst, "[]")
+		}
 		if nodeByName[host] != nil {
 			return host, podByNode[host]
 		}

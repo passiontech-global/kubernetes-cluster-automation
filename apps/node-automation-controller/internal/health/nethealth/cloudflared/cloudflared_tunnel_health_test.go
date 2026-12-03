@@ -243,3 +243,23 @@ func TestCloudflaredEndpointBounceDetected(t *testing.T) {
 		t.Fatalf("stable connector re-fired the counter: %v", v)
 	}
 }
+
+type cfPanicTransport struct{}
+
+func (cfPanicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("simulated worker panic")
+}
+
+func TestCloudflaredWorkerPanicRecoversCleanly(t *testing.T) {
+	pod := cfPod("cf", "cf-panic", "10.0.0.9", types.UID("rs-cf"))
+	pod.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	cs := fake.NewSimpleClientset(pod)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.HTTPClient = &http.Client{Transport: cfPanicTransport{}}
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("recovered worker panic should read inconclusive pass, got %+v", res)
+	}
+}

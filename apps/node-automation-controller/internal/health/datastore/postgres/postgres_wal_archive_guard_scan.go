@@ -177,23 +177,13 @@ func (s *walGuardSweep) scanPodLogs(ctx context.Context) error {
 }
 
 // scanPromSignals runs front (c): the Prometheus archiver-failure
-// counters and the retained/inactive replication-slot WAL families,
-// plus the data-volume fill ratio. The slot/archiver signals run as
-// TWO instant queries — one per exporter family (the
-// postgres_exporter "pg_*" prefix and the CNPG exporter's "cnpg_pg_*"
-// twin), each ORing that family's archiver branch with its two
-// inactive-slot spellings — instead of one query per signal: four
-// per-sweep round-trips collapsed to two, with the result set
-// unchanged (each branch keeps its own series name and label set, so
-// the top-level `or` is a pure set-union across disjoint metric
-// names). Returned series are classified by slot identity:
-// replication_slots-named or slot_name-labeled series →
-// inactive_slot + the slot-bloat gauge, everything else (the
-// increase() archiver branch — a range-function call that drops
-// __name__) → archiver_failing. A dead Prometheus is
-// inconclusive (http-content-check owns liveness), never a false
-// FAIL — every query failure warns and skips its own signal.
+// counters, retained/inactive replication-slot WAL families, data-volume fill
+// ratio, XID wraparound age, and idle-in-transaction duration in ONE concurrent
+// PromSweep batch, presence-gated on Postgres CR or pod existence (R6).
 func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
+	if len(s.clusterRefs) == 0 && len(s.podCluster) == 0 {
+		return
+	}
 	// The per-family query templates. The two spellings differ only
 	// where the exporters differ: the CNPG active-flag join reads
 	// cnpg_pg_replication_slots_retained_bytes (no
@@ -215,40 +205,55 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				`(%[1]sreplication_slots_active == 0 and on(namespace, pod, slot_name) %[3]s))`,
 			prefix, pgWALSlotRetainMax, slotJoin)
 	}
-	promFamilies := []struct {
-		query string
-	}{
-		// postgres_exporter family: retained-bytes OR the active-flag
-		// join (the active flag and the retained-bytes diff live on
-		// separate series joined by the slot labels; `and` returns
-		// the active==0 samples themselves, value 0).
-		{query: family("pg_", fmt.Sprintf(
-			`(pg_replication_slots_pg_wal_lsn_diff > %d or `+
-				`pg_replication_slots_confirmed_flush_lsn_wal_lsn_diff > %d)`,
-			pgWALSlotRetainMax, pgWALSlotRetainMax))},
-		// CNPG exporter family: same shape — the cnpg exporter's own
-		// spelling catches the inactive slot even while WAL archiving
-		// still reports green (the retained_bytes{active="false"}
-		// branch only sees slots the exporter already marks inactive).
-		{query: family("cnpg_pg_", fmt.Sprintf(
-			`(cnpg_pg_replication_slots_retained_bytes > %d or `+
-				`cnpg_pg_replication_slots_pg_wal_lsn_diff > %d)`,
-			pgWALSlotRetainMax, pgWALSlotRetainMax))},
+	pgQuery := family("pg_", fmt.Sprintf(
+		`(pg_replication_slots_pg_wal_lsn_diff > %d or `+
+			`pg_replication_slots_confirmed_flush_lsn_wal_lsn_diff > %d)`,
+		pgWALSlotRetainMax, pgWALSlotRetainMax))
+	cnpgQuery := family("cnpg_pg_", fmt.Sprintf(
+		`(cnpg_pg_replication_slots_retained_bytes > %d or `+
+			`cnpg_pg_replication_slots_pg_wal_lsn_diff > %d)`,
+		pgWALSlotRetainMax, pgWALSlotRetainMax))
+	volQuery := `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > ` +
+		fmt.Sprintf("%.2f", pgWALVolumeRatio)
+	const xidQuery = `(cnpg_pg_database_xid_age > 1.2e9) or (pg_database_age > 1.2e9)`
+	const idleTxQuery = `pg_stat_activity_max_tx_duration{state="idle in transaction"} > 3600`
+
+	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
+		Queries: []probefw.PromSweepQuery{
+			{Name: "pg_fam_0", Query: pgQuery, Optional: true},
+			{Name: "pg_fam_1", Query: cnpgQuery, Optional: true},
+			{Name: "pg_volume", Query: volQuery, Optional: true},
+			{Name: "xid_age", Query: xidQuery, Optional: true},
+			{Name: "idle_tx", Query: idleTxQuery, Optional: true},
+		},
+	})
+	if sw.Skipped() {
+		s.log.Info("WARN: postgres prom sweep skipped — evidence incomplete",
+			"circuitOpen", sw.CircuitOpen, "unconfigured", sw.Unconfigured, "error", sw.Err)
+		s.promSlotDegraded = true
+		s.promVolumeDegraded = true
+		s.promXIDDegraded = true
+		s.promIdleTxDegraded = true
+		return
 	}
-	for i, fam := range promFamilies {
-		sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
-			Queries: []probefw.PromSweepQuery{{
-				Name:  fmt.Sprintf("pg_fam_%d", i),
-				Query: fam.query,
-			}},
-		})
-		if !sw.OK() {
+	if sw.Err != nil {
+		s.log.Info("WARN: postgres prom endpoint failed — evidence incomplete", "error", sw.Err)
+		s.promSlotDegraded = true
+		s.promVolumeDegraded = true
+		s.promXIDDegraded = true
+		s.promIdleTxDegraded = true
+		return
+	}
+
+	for i := range 2 {
+		res := sw.At(i)
+		if res.Err != nil {
 			s.log.Info("WARN: archiver/slot query failed — evidence incomplete",
-				"error", sw.Err)
+				"query", res.Name, "error", res.Err)
 			s.promSlotDegraded = true
 			continue
 		}
-		for _, series := range sw.At(0).Samples {
+		for _, series := range res.Samples {
 			// Slot evidence carries the slot identity — the
 			// active-flag join is `on(..., slot_name)` and the
 			// retained_bytes series label the slot by exporter
@@ -277,22 +282,17 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 				"archiver_failing")
 		}
 	}
+
 	// Volume pressure: the data volume a postgres pod mounts above
 	// 60% is the pg_wal runaway we CAN see without exec — the WAL dir
 	// lives on that volume and no other signal reaches inside it.
-	volSw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{
-			Name: "pg_volume",
-			Query: `kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > ` +
-				fmt.Sprintf("%.2f", pgWALVolumeRatio),
-		}},
-	})
-	if !volSw.OK() {
+	volRes := sw.At(2)
+	if volRes.Err != nil {
 		s.log.Info("WARN: volume stats query failed — volume evidence incomplete",
-			"error", volSw.Err)
+			"error", volRes.Err)
 		s.promVolumeDegraded = true
 	} else {
-		for _, series := range volSw.At(0).Samples {
+		for _, series := range volRes.Samples {
 			ns := series.Namespace()
 			pvc := series.Label("persistentvolumeclaim")
 			// The finding's entity is the CLUSTER, not the PVC —
@@ -306,8 +306,8 @@ func (s *walGuardSweep) scanPromSignals(ctx context.Context) {
 		}
 	}
 
-	s.scanPromXIDWraparound(ctx)
-	s.scanPromIdleInTransaction(ctx)
+	s.processPromXIDWraparound(ctx, sw.At(3))
+	s.processPromIdleInTransaction(ctx, sw.At(4))
 }
 
 func resolvePromPostgresCluster(ns string, sample promq.Sample, podCluster map[string]string) string {
@@ -354,18 +354,14 @@ type pgPromTuple struct {
 	val     float64
 }
 
-func (s *walGuardSweep) scanPromXIDWraparound(ctx context.Context) {
-	const xidQuery = `(cnpg_pg_database_xid_age > 1.2e9) or (pg_database_age > 1.2e9)`
-	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "xid_age", Query: xidQuery}},
-	})
-	if !sw.OK() {
-		s.log.Info("WARN: postgres XID age query failed — evidence incomplete", "error", sw.Err)
+func (s *walGuardSweep) processPromXIDWraparound(ctx context.Context, res probefw.PromQueryResult) {
+	if res.Err != nil {
+		s.log.Info("WARN: postgres XID age query failed — evidence incomplete", "error", res.Err)
 		s.promXIDDegraded = true
 		return
 	}
 	byTuple := make(map[string]pgPromTuple)
-	for _, sample := range sw.At(0).Samples {
+	for _, sample := range res.Samples {
 		if sample.Value <= pgXIDWarningAge {
 			continue
 		}
@@ -407,18 +403,14 @@ func (s *walGuardSweep) scanPromXIDWraparound(ctx context.Context) {
 	}
 }
 
-func (s *walGuardSweep) scanPromIdleInTransaction(ctx context.Context) {
-	const idleTxQuery = `pg_stat_activity_max_tx_duration{state="idle in transaction"} > 3600`
-	sw := probefw.PromSweep(ctx, s.p.Deps, probefw.PromSweepOpts{
-		Queries: []probefw.PromSweepQuery{{Name: "idle_tx", Query: idleTxQuery}},
-	})
-	if !sw.OK() {
-		s.log.Info("WARN: postgres idle-in-transaction query failed — evidence incomplete", "error", sw.Err)
+func (s *walGuardSweep) processPromIdleInTransaction(ctx context.Context, res probefw.PromQueryResult) {
+	if res.Err != nil {
+		s.log.Info("WARN: postgres idle-in-transaction query failed — evidence incomplete", "error", res.Err)
 		s.promIdleTxDegraded = true
 		return
 	}
 	byTuple := make(map[string]pgPromTuple)
-	for _, sample := range sw.At(0).Samples {
+	for _, sample := range res.Samples {
 		if sample.Value <= pgIdleInTxMaxSec {
 			continue
 		}

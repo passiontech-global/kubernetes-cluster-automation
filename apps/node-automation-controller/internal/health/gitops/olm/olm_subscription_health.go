@@ -151,6 +151,9 @@ func init() {
 // maintenance, 1h cooldown) to force the missed reconciliation.
 func (p *olmHealthCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
+	if p.Policy != nil {
+		ctx = heal.WithPolicy(ctx, p.Policy)
+	}
 	// The CR scans and the maintenance mutex both need dyn — a
 	// missing client is a wiring bug, not "no signal".
 	if r := p.RequireDyn("olm health check"); r != nil {
@@ -283,7 +286,7 @@ func (p *olmHealthCheck) healOLMOperator(ctx context.Context,
 		// this workload's one-disruption slot this sweep. Clean
 		// deferral: no mutation ran, so the grant HealAllowedPersisted
 		// consumed bought no heal — hand it back (budget.go contract).
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: workload disruption already reserved this sweep",
 			"pod", target.Namespace+"/"+target.Name)
 		return

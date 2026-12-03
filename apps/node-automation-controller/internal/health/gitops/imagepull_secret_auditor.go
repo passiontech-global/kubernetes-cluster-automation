@@ -10,6 +10,7 @@
 package gitops
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	json "encoding/json/v2"
@@ -25,6 +26,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -77,6 +79,7 @@ const (
 
 	imagePullMissingSecretEventReason   = "MissingImagePullSecret"
 	imagePullMissingSecretEventCooldown = 6 * time.Hour
+	imagePullMissingSecretMaxEvents     = 20
 )
 
 var (
@@ -139,6 +142,8 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	return p.cadence.RunIn(ctx, now, func() probefw.Result {
+		em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, imagePullMissingSecretEventCooldown,
+			imagePullMissingSecretMaxEvents, cmp.Or(p.Name, CheckNameImagePullSecretAuditor), now)
 		census, err := p.collectPullSecretCensus(ctx)
 		if err != nil {
 			return probefw.Result{Infra: err}
@@ -212,7 +217,7 @@ func (p *imagePullSecretAuditorCheck) Run(ctx context.Context) probefw.Result {
 		}
 
 		var missingRep probefw.SweepReport
-		p.auditMissingPullSecrets(ctx, log, now, census, &rep, &missingRep)
+		p.auditMissingPullSecrets(ctx, em, census, &rep, &missingRep)
 		missingRep.Close(&p.missingEmitted, imagePullMissingSecretGauge.DeleteLabelValues)
 
 		return rep.Result(&p.emitted, imagePullSecretUnhealthyGauge.DeleteLabelValues,

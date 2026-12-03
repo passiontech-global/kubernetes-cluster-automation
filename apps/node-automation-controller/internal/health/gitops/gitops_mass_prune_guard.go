@@ -321,7 +321,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		},
 	})
 	if err != nil {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
 		return false
 	}
@@ -332,6 +332,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 		Action:        "mass-prune-suspend-kustomization",
 		Now:           now,
 		BudgetGranted: true,
+		Policy:        c.Policy,
 	}, func(pctx context.Context) error {
 		_, err := c.Dyn.Resource(k8smeta.GVRFluxKustomization).Namespace(ns).Patch(
 			pctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
@@ -344,7 +345,7 @@ func (c *gitopsMassPruneGuardCheck) maybeSuspendKustomization(
 				"object", ns+"/"+name)
 		case kube.IsCRDAbsent(perr):
 			if !apierrors.IsNotFound(perr) {
-				heal.RefundGrant(now)
+				c.RefundGrant(ctx, now)
 			}
 			log.V(1).Info("WARN: Flux Kustomization mass-prune suspend target not found (404)",
 				"object", ns+"/"+name, "error", perr)

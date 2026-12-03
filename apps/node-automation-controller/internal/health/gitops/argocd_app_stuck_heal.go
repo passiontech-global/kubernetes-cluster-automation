@@ -173,6 +173,9 @@ func (p *argoCDAppStuckCheck) oldestRepoServerPod(ctx context.Context,
 		if pod.Status.Phase != corev1.PodRunning {
 			continue
 		}
+		if metav1.GetControllerOf(pod) == nil {
+			continue
+		}
 		if selector == "" &&
 			pod.Labels["app.kubernetes.io/name"] != "argocd-repo-server" &&
 			pod.Labels["app.kubernetes.io/component"] != "repo-server" &&

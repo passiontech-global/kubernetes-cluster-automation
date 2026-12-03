@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func TestCoreDNSUpstreamDeletesIsolatedFailingPod(t *testing.T) {
@@ -418,5 +420,49 @@ func TestCoreDNSUpstreamPresenceGateSkipsPromQL(t *testing.T) {
 	}
 	if promHits.Load() != 0 {
 		t.Fatalf("expected 0 PromQL queries when 0 CoreDNS pods exist, got %d", promHits.Load())
+	}
+}
+
+func TestCoreDNSUpstreamCircuitOpenPreservesInfraErr(t *testing.T) {
+	t.Cleanup(coreDNSUpstreamFailingGauge.Reset)
+	srv, _ := probetest.PromTestServer(t, func(q string) []probetest.PromTestSample {
+		if strings.Contains(q, "healthcheck_failures_total") {
+			return []probetest.PromTestSample{{
+				Labels: map[string]string{"namespace": "kube-system", "pod": "coredns-1"},
+				Value:  2,
+			}}
+		}
+		return nil
+	})
+	bad := probetest.PodWithPhase("kube-system", "coredns-1", corev1.PodRunning, true, 20*time.Minute)
+	bad.Spec.NodeName = "node-1"
+	good := probetest.PodWithPhase("kube-system", "coredns-2", corev1.PodRunning, true, time.Hour)
+	good.Spec.NodeName = "node-2"
+
+	cs := fake.NewSimpleClientset(bad, good)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+
+	// Sweep 1: PromQL flags coredns-1 and emits gauge=1.
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatalf("expected PromQL sweep to fail on coredns-1: %+v", res)
+	}
+	if v := ptestutil.ToFloat64(coreDNSUpstreamFailingGauge.WithLabelValues("kube-system", "coredns-1")); v != 1 {
+		t.Fatalf("gauge = %v, want 1", v)
+	}
+
+	// Close PromQL server and trip the sweep's Prometheus circuit (3 transport failures);
+	// then AutoDetect observes the tripped circuit, so M15 preserves sw.Err on res.Infra.
+	srv.Close()
+	sctx := probefw.WithSweepSnapshot(t.Context(), p)
+	for _, q := range []string{"q_trip_1", "q_trip_2", "q_trip_3"} {
+		_, _ = p.PromQuery(sctx, q)
+	}
+	p.Cfg.HTTPContent.AutoDetect = true
+	res := chk.Run(sctx)
+	if res.Infra == nil {
+		t.Fatal("expected Prometheus circuit-open error to be preserved on res.Infra")
 	}
 }

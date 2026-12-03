@@ -40,7 +40,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -147,12 +146,17 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	hasWorkloads := len(connectors) > 0 || len(rebalances) > 0
+	var podsBlocked bool
 	if !hasWorkloads {
-		hasWorkloads = c.hasConnectPods(ctx, log)
+		hasWorkloads, podsBlocked = c.hasConnectPods(ctx, log, &rep)
 	}
 	if !hasWorkloads {
-		if !connBlocked && !rebBlocked {
+		if !connBlocked && !rebBlocked && !podsBlocked {
 			c.firstSeen.Prune(func(string) bool { return false })
+		} else if podsBlocked {
+			rep.CarryLedgerWhere(&c.emitted, "pod list error", func(_ string, lv []string) bool {
+				return len(lv) >= 3 && lv[2] == kafkaConnReasonPromTaskFailed
+			})
 		}
 		return rep.Result(&c.emitted, kafkaConnDegradedGauge.DeleteLabelValues,
 			"kafka connect degraded: ", ", ")
@@ -169,7 +173,7 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 			continue
 		}
 		connIndex[cr.GetNamespace()+"/"+cr.GetName()] = cr
-		f, hc := c.evaluateConnector(log, now, cr, liveFirstSeen)
+		f, hc := c.evaluateConnector(ctx, log, now, cr, liveFirstSeen)
 		findings = append(findings, f...)
 		restartCands = append(restartCands, hc...)
 	}
@@ -182,7 +186,8 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 		findings = append(findings, c.evaluateRebalance(log, now, rb, liveFirstSeen)...)
 	}
 
-	findings = append(findings, c.evaluateProm(ctx, log, now, connIndex, liveFirstSeen)...)
+	promFindings, promFailed := c.evaluateProm(ctx, log, now, &rep, connIndex, liveFirstSeen)
+	findings = append(findings, promFindings...)
 
 	c.firstSeen.Prune(func(k string) bool {
 		if liveFirstSeen[k] {
@@ -192,6 +197,9 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 			return true
 		}
 		if rebBlocked && strings.HasPrefix(k, "reb/") {
+			return true
+		}
+		if promFailed && strings.HasPrefix(k, "prom/") {
 			return true
 		}
 		return false
@@ -212,16 +220,17 @@ func (c *kafkaConnGuardCheck) Run(ctx context.Context) probefw.Result {
 		"kafka connect degraded: ", ", ")
 }
 
-func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, log logr.Logger) bool {
+func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, log logr.Logger, rep *probefw.SweepReport) (found, blocked bool) {
 	if c.CS == nil {
-		return false
+		return false, false
 	}
 	pods, err := c.AllPods(ctx)
 	if err != nil {
 		if !apierrors.IsForbidden(err) {
-			log.V(1).Info("Pod list skipped in kafka-connect-rebalance-guard presence check", "error", err)
+			rep.InfraErr(fmt.Errorf("list pods: %w", err))
+			log.V(1).Info("Pod list failed in kafka-connect-rebalance-guard presence check", "error", err)
 		}
-		return false
+		return false, true
 	}
 	for i := range pods {
 		p := &pods[i]
@@ -231,13 +240,14 @@ func (c *kafkaConnGuardCheck) hasConnectPods(ctx context.Context, log logr.Logge
 		if strings.EqualFold(p.Labels["strimzi.io/kind"], "KafkaConnect") ||
 			strings.Contains(strings.ToLower(p.Labels["app.kubernetes.io/name"]), "kafka-connect") ||
 			strings.Contains(strings.ToLower(p.Name), "kafka-connect") {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func (c *kafkaConnGuardCheck) evaluateConnector(
+	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
 	cr *unstructured.Unstructured,
@@ -305,7 +315,7 @@ func (c *kafkaConnGuardCheck) evaluateConnector(
 	}
 
 	if len(findings) == 0 {
-		heal.RecordTargetHealthy(CheckNameKafkaConnectRebalanceGuard, targetKey)
+		c.RecordTargetHealthy(ctx, CheckNameKafkaConnectRebalanceGuard, targetKey)
 	}
 	return findings, cands
 }
@@ -353,18 +363,30 @@ func (c *kafkaConnGuardCheck) evaluateProm(
 	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
+	rep *probefw.SweepReport,
 	connIndex map[string]*unstructured.Unstructured,
 	liveFirstSeen map[string]bool,
-) []kafkaConnFinding {
-	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
-		Queries: kafkaConnPromQueries,
-	})
+) ([]kafkaConnFinding, bool) {
+	carryPred := func(_ string, lv []string) bool {
+		return len(lv) >= 3 && lv[2] == kafkaConnReasonPromTaskFailed
+	}
+	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{Queries: kafkaConnPromQueries})
 	if promRes.Skipped() {
-		return nil
+		var err error
+		if promRes.CircuitOpen {
+			err = promRes.Err
+		}
+		rep.CarryPromLedger(&c.emitted, "prometheus unavailable", nil, carryPred, err)
+		return nil, true
 	}
 	res, ok := promRes.ByName("connect_task_status")
-	if !ok || res.Err != nil || len(res.Samples) == 0 {
-		return nil
+	if !ok || res.Err != nil {
+		log.V(1).Info("prometheus connect_task_status failed, carrying held gauges", "err", res.Err)
+		rep.CarryPromLedger(&c.emitted, "prometheus connect_task_status failed", nil, carryPred, nil)
+		return nil, true
+	}
+	if len(res.Samples) == 0 {
+		return nil, false
 	}
 
 	var out []kafkaConnFinding
@@ -408,5 +430,5 @@ func (c *kafkaConnGuardCheck) evaluateProm(
 		}
 		out = append(out, f)
 	}
-	return out
+	return out, false
 }

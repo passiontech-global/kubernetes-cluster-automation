@@ -1106,3 +1106,43 @@ func TestLinkerdEndpointSyncNoDestinationAndNoStaleSliceSpendsNoBudget(t *testin
 			proceed, unverifiable)
 	}
 }
+
+func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing.T) {
+	t.Run("terminal PodSucceeded pod IP is ignored", func(t *testing.T) {
+		live := probetest.ReadyPodWithIP("app", "pod-live", "10.244.0.5", map[string]string{"app": "x"})
+		done := probetest.ReadyPodWithIP("app", "pod-done", "10.244.0.99", map[string]string{"app": "x"})
+		done.Status.Phase = corev1.PodSucceeded
+		cs := fake.NewSimpleClientset(
+			linkerdInjectedNamespace("app"),
+			probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"}),
+			live, done,
+			probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.5"),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p))
+		if !res.Pass {
+			t.Fatalf("terminal PodSucceeded pod IP must not trigger desync, got %+v", res)
+		}
+	})
+
+	t.Run("dual-stack PodIPs checked alongside EndpointSlice", func(t *testing.T) {
+		base := time.Now()
+		dual := probetest.ReadyPodWithIP("app", "pod-dual", "10.244.0.6", map[string]string{"app": "x"})
+		dual.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.6"}, {IP: "fd00::6"}}
+		cs := fake.NewSimpleClientset(
+			linkerdInjectedNamespace("app"),
+			probetest.HeadlessService("app", "headless-svc", map[string]string{"app": "x"}),
+			dual,
+			probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.6"),
+		)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewLinkerdEndpointSyncCheck(p)
+		testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "headless-svc")
+		probetest.FreezeNow(p, base)
+		probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("missing secondary dual-stack IP fd00::6 must fail desync: %+v", res)
+		}
+	})
+}

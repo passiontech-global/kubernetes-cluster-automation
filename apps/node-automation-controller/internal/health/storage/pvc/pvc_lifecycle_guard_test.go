@@ -819,6 +819,76 @@ func TestPVCLifecycleGuardOrphanStatefulSetPVCs(t *testing.T) {
 			t.Fatalf("unannotated orphan PVC must NOT be deleted: %v", err)
 		}
 	})
+
+	t.Run("H9_guards_ordinals_downscaled_uid_reset_and_creation_age", func(t *testing.T) {
+		orphanSTSPVCGauge.Reset()
+		heal.ConfigureBudget(5, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+		t.Setenv("NODE_AUTOMATION_ORPHAN_STS_PVC_GC_ENABLED", "true")
+
+		// 1. Ordinals.Start=2, Replicas=2 => ordinals [2,4) (data-ord-2, data-ord-3) are live, NOT orphaned!
+		stsOrd := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "ord"},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas:             ptr.To(int32(2)),
+				Ordinals:             &appsv1.StatefulSetOrdinals{Start: 2},
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}},
+			},
+		}
+		pvcOrd := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-ord-2", UID: "u-ord-2",
+				CreationTimestamp: metav1.NewTime(base.Add(-10 * 24 * time.Hour)),
+				Annotations:       map[string]string{annoOrphanSTSPVCGC: "true"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// 2. Intentionally downscaled StatefulSet must be skipped.
+		stsDown := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "db",
+				Name:        "sleep",
+				Annotations: map[string]string{"downscaler/original-replicas": "2"},
+			},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas:             ptr.To(int32(0)),
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}},
+			},
+		}
+		pvcDown := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-sleep-0", UID: "u-sleep-0",
+				CreationTimestamp: metav1.NewTime(base.Add(-10 * 24 * time.Hour)),
+				Annotations:       map[string]string{annoOrphanSTSPVCGC: "true"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+		// 3. Orphan PVC created <7d ago (e.g. recreated under same name) must NOT be deleted on GC.
+		pvcYoung := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "db", Name: "data-absent-0", UID: "u-young-1",
+				CreationTimestamp: metav1.NewTime(base.Add(orphanSTSPVCMinAge - time.Hour)),
+				Annotations:       map[string]string{annoOrphanSTSPVCGC: "true"},
+				Labels:            map[string]string{"statefulset.kubernetes.io/pod-name": "absent-0"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}
+
+		cs := fake.NewSimpleClientset(stsOrd, pvcOrd, stsDown, pvcDown, pvcYoung)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		// Replace pvcYoung with a new UID at +1d; old UID key must not unlock immediate GC.
+		probetest.FreezeNow(p, base.Add(orphanSTSPVCMinAge+time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+
+		for _, kept := range []string{"data-ord-2", "data-sleep-0", "data-absent-0"} {
+			if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
+				t.Fatalf("expected %s preserved under H9 guards, err=%v", kept, err)
+			}
+		}
+	})
 }
 
 func TestPVCLifecycleHealsCooldownSetsPruneExpired(t *testing.T) {

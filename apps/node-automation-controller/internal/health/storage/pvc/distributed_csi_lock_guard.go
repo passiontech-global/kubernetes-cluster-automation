@@ -504,7 +504,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 		deleted, derr := heal.DeletePod(ctx, c.CS, &c.Heals, healKey, pluginPod, now)
 		if derr != nil {
 			if apierrors.IsForbidden(derr) {
-				heal.RefundGrant(now)
+				c.RefundGrant(ctx, now)
 				log.V(1).Info("csi-rbdplugin pod delete forbidden (403) — deferred",
 					"pluginPod", pluginPod.Namespace+"/"+pluginPod.Name, "node", cand.targetNode)
 				continue
@@ -515,7 +515,7 @@ func (c *distCSILockGuardCheck) healCSIRBDPlugins(
 			continue
 		}
 		if !deleted {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			continue
 		}
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameDistributedCSILockGuard).Inc()

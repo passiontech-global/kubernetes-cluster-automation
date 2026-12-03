@@ -306,4 +306,58 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 			t.Fatalf("expected resolved KafkaConnector gauge cleared (0), got %v", got)
 		}
 	})
+
+	t.Run("Prom failure carries held prom_task_failed gauge and preserves firstSeen", func(t *testing.T) {
+		kafkaConnDegradedGauge.Reset()
+		t.Cleanup(kafkaConnDegradedGauge.Reset)
+
+		var failProm atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if failProm.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"namespace":"kafka","connector":"payments-src","task":"0","state":"failed"},"value":[1700000000,"1"]}]}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		connectPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "kafka",
+				Name:      "my-connect-cluster-0",
+				Labels:    map[string]string{"strimzi.io/kind": "KafkaConnect"},
+			},
+		}
+		cur := now
+		p := probetest.NewDeps(fake.NewSimpleClientset(connectPod), testutil.NewFakeDyn(testutil.DynListKinds()))
+		p.Cfg.HTTPContent.URL = srv.URL
+		p.HTTPClient = srv.Client()
+		p.Now = func() time.Time { return cur }
+		chk := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
+
+		// Sweep 1: records prom/payments-src in firstSeen.
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 1 expected pass, got %+v", res)
+		}
+		// Sweep 2 (after +3m): Prom is temporarily down -> firstSeen must be preserved.
+		failProm.Store(true)
+		cur = now.Add(3 * time.Minute)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+			t.Fatalf("sweep 2 expected pass during transient Prom failure, got %+v", res)
+		}
+		// Sweep 3 (after +6m from sweep 1): Prom recovers -> fails immediately without resetting 5m window.
+		failProm.Store(false)
+		cur = now.Add(6 * time.Minute)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatal("sweep 3 expected FAIL immediately because prom/ firstSeen was preserved")
+		}
+		// Sweep 4: Prom fails again after gauge=1 was emitted -> gauge must remain held (=1).
+		failProm.Store(true)
+		cur = now.Add(8 * time.Minute)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "payments-src", kafkaConnReasonPromTaskFailed)); got != 1 {
+			t.Fatalf("expected carried prom_task_failed gauge=1 during Prom failure, got %v", got)
+		}
+	})
 }

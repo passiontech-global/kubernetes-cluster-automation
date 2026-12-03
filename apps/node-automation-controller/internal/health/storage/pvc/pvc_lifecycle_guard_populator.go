@@ -241,17 +241,7 @@ func (c *pvcLifecycleGuardCheck) scanCSIStorageCapacities(
 	capRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
-	capacities, err := kube.ListAll(ctx, metav1.ListOptions{
-		Limit:           kube.DefaultListPageSize,
-		ResourceVersion: "0",
-	},
-		func(pctx context.Context, opts metav1.ListOptions) ([]storagev1.CSIStorageCapacity, string, error) {
-			page, err := c.CS.StorageV1().CSIStorageCapacities(metav1.NamespaceAll).List(pctx, opts)
-			if err != nil {
-				return nil, "", err
-			}
-			return page.Items, page.GetContinue(), nil
-		})
+	capacities, err := c.AllCSIStorageCapacities(ctx)
 	switch {
 	case err == nil:
 	case apierrors.IsForbidden(err):
@@ -294,6 +284,11 @@ func (c *pvcLifecycleGuardCheck) scanCSIStorageCapacities(
 				fmt.Sprintf("CSIStorageCapacity %s/%s nodeTopology matches no live node", csc.Namespace, csc.Name),
 				capRep, summaryRep)
 		}
+	}
+	if nodeErr != nil {
+		capRep.CarryLedgerTo(&c.capacityEmitted, "node list skipped", summaryRep, func(_ string, lv []string) bool {
+			return len(lv) >= 3 && lv[2] == csiCapacityReasonOrphanedNode
+		})
 	}
 }
 

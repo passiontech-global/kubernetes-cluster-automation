@@ -5,6 +5,7 @@ package postgres
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -152,7 +153,9 @@ func TestPostgresInactiveSlotActiveFlagSpelling(t *testing.T) {
 		}
 		return nil
 	})
-	cs := fake.NewSimpleClientset()
+	pod := pgPod("db", "pg-main-1", "pg-main")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive-push ok\n", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
@@ -550,9 +553,14 @@ func TestPostgresWALScanCRConditionFamilies(t *testing.T) {
 // strings are pinned: threshold, the `on(...)` join labels and the
 // per-family metric names are the semantics contract.
 func TestPostgresWALPromQueryStrings(t *testing.T) {
-	var queries []string
+	var (
+		mu      sync.Mutex
+		queries []string
+	)
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
+		mu.Lock()
 		queries = append(queries, query)
+		mu.Unlock()
 		return nil
 	})
 	pod := pgPod("db", "pg-main-1", "pg-main")
@@ -579,26 +587,56 @@ func TestPostgresWALPromQueryStrings(t *testing.T) {
 		`(cnpg_pg_replication_slots_active == 0 and on(namespace, pod, slot_name) ` +
 		`(cnpg_pg_replication_slots_retained_bytes > 5368709120 or ` +
 		`cnpg_pg_replication_slots_pg_wal_lsn_diff > 5368709120)))`
-	if len(queries) != 5 {
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(gotQueries) != 5 {
 		t.Fatalf("prom queries = %d (%v), want 5 (pg family, cnpg family, volume, xid, idle-in-tx)",
-			len(queries), queries)
+			len(gotQueries), gotQueries)
 	}
-	if queries[0] != wantPG {
-		t.Fatalf("postgres_exporter family query drifted:\n got %s\nwant %s",
-			queries[0], wantPG)
+	var hasPG, hasCNPG, hasVol, hasXID, hasIdle bool
+	for _, q := range gotQueries {
+		switch {
+		case q == wantPG:
+			hasPG = true
+		case q == wantCNPG:
+			hasCNPG = true
+		case strings.Contains(q, "kubelet_volume_stats"):
+			hasVol = true
+		case strings.Contains(q, "cnpg_pg_database_xid_age") && strings.Contains(q, "pg_database_age"):
+			hasXID = true
+		case strings.Contains(q, "pg_stat_activity_max_tx_duration"):
+			hasIdle = true
+		}
 	}
-	if queries[1] != wantCNPG {
-		t.Fatalf("cnpg exporter family query drifted:\n got %s\nwant %s",
-			queries[1], wantCNPG)
+	if !hasPG || !hasCNPG || !hasVol || !hasXID || !hasIdle {
+		t.Fatalf("missing expected batched Prom queries (pg=%v cnpg=%v vol=%v xid=%v idle=%v): %v",
+			hasPG, hasCNPG, hasVol, hasXID, hasIdle, gotQueries)
 	}
-	if !strings.Contains(queries[2], "kubelet_volume_stats") {
-		t.Fatalf("third query is not the volume query: %s", queries[2])
+}
+
+func TestPostgresWALPresenceGateSkipsPromWhenAbsent(t *testing.T) {
+	var hits int
+	var mu sync.Mutex
+	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		return nil
+	})
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+
+	res := probetest.Drive(t, t.Context(), p, NewPostgresWALArchiveGuardCheck(p))
+	if !res.Pass {
+		t.Fatalf("absent postgres cluster must pass quietly: %+v", res)
 	}
-	if !strings.Contains(queries[3], "cnpg_pg_database_xid_age") || !strings.Contains(queries[3], "pg_database_age") {
-		t.Fatalf("fourth query is not the XID age query: %s", queries[3])
-	}
-	if !strings.Contains(queries[4], "pg_stat_activity_max_tx_duration") {
-		t.Fatalf("fifth query is not the idle-in-transaction query: %s", queries[4])
+	mu.Lock()
+	gotHits := hits
+	mu.Unlock()
+	if gotHits != 0 {
+		t.Fatalf("expected 0 PromQL queries when no Postgres cluster/pod present, got %d", gotHits)
 	}
 }
 
@@ -809,7 +847,9 @@ func TestPostgresWALArchiveGuardB7ExternalClusterLabelShadowing(t *testing.T) {
 		return nil
 	})
 
-	cs := fake.NewSimpleClientset()
+	pod := pgPod("db", "orders-pg-1", "orders-pg")
+	cs := fake.NewSimpleClientset(pod)
+	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor("INFO archive-push ok\n", nil))
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()

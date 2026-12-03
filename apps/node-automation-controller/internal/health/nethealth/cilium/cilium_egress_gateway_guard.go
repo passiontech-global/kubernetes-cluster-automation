@@ -50,8 +50,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -129,22 +127,13 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 	c.eventCooldown.PruneExpired(now, ciliumEgressGWEventCooldown)
 
 	var rep probefw.SweepReport
-	policies, err := c.SafeAllUnstructured(ctx, ciliumEgressGWPolicyGVR)
-	switch {
-	case kube.IsCRDAbsent(err):
-		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-			"cilium egress gateway degraded: ", ", ")
-	case apierrors.IsForbidden(err):
-		rep.CarryLedger(&c.emitted, "ciliumegressgatewaypolicies list forbidden (403)")
-		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-			"cilium egress gateway degraded: ", ", ")
-	case err != nil:
-		rep.CarryAsInfra(&c.emitted, "ciliumegressgatewaypolicies list error",
-			fmt.Errorf("list CiliumEgressGatewayPolicy: %w", err))
-		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
-			"cilium egress gateway degraded: ", ", ")
-	}
-	if len(policies) == 0 {
+	policies, polAvail, polBlocked := c.ListOptionalCRD(ctx, log, ciliumEgressGWPolicyGVR, probefw.OptionalCRDOpts{
+		Kind:       "CiliumEgressGatewayPolicy",
+		Rep:        &rep,
+		SummaryRep: &rep,
+		Ledger:     &c.emitted,
+	})
+	if !polAvail || polBlocked || len(policies) == 0 {
 		return rep.Result(&c.emitted, ciliumEgressGWDegradedGauge.DeleteLabelValues,
 			"cilium egress gateway degraded: ", ", ")
 	}
@@ -164,16 +153,23 @@ func (c *ciliumEgressGWGuardCheck) Run(ctx context.Context) probefw.Result {
 	pods, podsErr := c.AllPods(ctx)
 	if podsErr != nil {
 		log.V(1).Info("cilium-egress-gateway-guard pod list unavailable", "error", podsErr)
+		if !apierrors.IsForbidden(podsErr) {
+			rep.InfraErr(fmt.Errorf("list pods: %w", podsErr))
+		}
 	}
 	agentByNode := ciliumEgressGWAgentsByNode(pods)
 
 	ciliumNodesByName := map[string]*unstructured.Unstructured{}
-	if cns, cnErr := c.SafeAllUnstructured(ctx, ciliumEgressGWNodeGVR); cnErr == nil {
+	if cns, cnAvail, cnBlocked := c.ListOptionalCRD(ctx, log, ciliumEgressGWNodeGVR, probefw.OptionalCRDOpts{
+		Kind:       "CiliumNode",
+		SummaryRep: &rep,
+	}); cnAvail && !cnBlocked {
 		for i := range cns {
 			ciliumNodesByName[cns[i].GetName()] = &cns[i]
 		}
 	}
 
+	policies = slices.Clone(policies)
 	slices.SortFunc(policies, func(a, b unstructured.Unstructured) int {
 		if d := cmp.Compare(a.GetNamespace(), b.GetNamespace()); d != 0 {
 			return d
@@ -321,52 +317,26 @@ func (c *ciliumEgressGWGuardCheck) healWedgedAgents(
 	slices.SortFunc(cands, func(a, b ciliumEgressGWHealCand) int {
 		return cmp.Compare(a.node, b.node)
 	})
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameCiliumEgressGatewayGuard)
 
 	for _, cand := range cands {
 		pod := cand.pod
 		podKey := pod.Namespace + "/" + pod.Name
 		healKey := probefw.SelfHealKey(CheckNameCiliumEgressGatewayGuard, podKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: ciliumEgressGWHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
+		targetKey := kube.PodControllerKey(pod)
+		if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Kind == "DaemonSet" {
+			targetKey += "/" + cand.node
 		}
-		if !proceed {
-			continue
-		}
-
-		targetKey := pod.Namespace + "." + pod.Name
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCiliumEgressGatewayGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: cilium-egress-gateway-guard target circuit open",
-				"policy", cand.policy, "node", cand.node, "pod", podKey, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		switch {
-		case err != nil:
-			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundTarget(CheckNameCiliumEgressGatewayGuard, targetKey, now)
-				heal.RefundGrant(now)
-				log.V(1).Info("DEFER: cilium-agent eviction absorbed",
-					"policy", cand.policy, "node", cand.node, "pod", podKey, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "cilium-agent eviction failed for egress gateway node",
-				"policy", cand.policy, "node", cand.node, "pod", podKey)
-		case refused:
-			heal.RefundTarget(CheckNameCiliumEgressGatewayGuard, targetKey, now)
-			heal.RefundGrant(now)
-			if notFound {
-				log.V(1).Info("DEFER: cilium-agent pod vanished before eviction",
-					"policy", cand.policy, "node", cand.node, "pod", podKey)
-			}
-		case evicted:
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameCiliumEgressGatewayGuard).Inc()
+		if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameCiliumEgressGatewayGuard,
+			HealKey:          healKey,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Heals:            &c.Heals,
+			Cooldown:         ciliumEgressGWHealCooldown,
+			Now:              now,
+			Scope:            probefw.ScopeForPodOwner(pod),
+			UseTargetBreaker: true,
+		}) == probefw.EvictApplied {
 			log.Info("ACTION: evicted wedged cilium-agent on egress gateway node",
 				"policy", cand.policy, "node", cand.node, "pod", podKey)
 		}

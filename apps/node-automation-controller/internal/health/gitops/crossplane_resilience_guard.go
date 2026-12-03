@@ -227,6 +227,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	if revScanFailed && !apierrors.IsForbidden(revErr) {
 		summaryRep.InfraErr(fmt.Errorf("list crossplane providerrevisions: %w", revErr))
 	} else if revErr == nil {
+		revs = slices.Clone(revs)
 		slices.SortFunc(revs, func(a, b unstructured.Unstructured) int {
 			return cmp.Compare(a.GetName(), b.GetName())
 		})
@@ -265,7 +266,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	}
 
 	// Discover and scan Managed CRs for mass-delete cascades and auth-storm conditions.
-	mrAllFailed, failedMRAuthProviders := c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
+	mrAllFailed, failedMRAuthProviders, holdBreakerProviders := c.scanManagedCRs(ctx, log, now, providerNames, providerByName, degradedProviders,
 		liveFirstSeen, &massRep, &provRep, &summaryRep, em)
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -287,7 +288,7 @@ func (c *crossplaneResilienceGuardCheck) Run(ctx context.Context) probefw.Result
 	})
 
 	// Default-ON safe heal: bounce at most 1 wedged controller-owned provider pod.
-	c.reconcileProviderPods(ctx, log, now, providerNames, degradedProviders, revToProvider)
+	c.reconcileProviderPods(ctx, log, now, providerNames, degradedProviders, holdBreakerProviders, mrAllFailed, revToProvider)
 
 	massRep.Close(&c.massDeleteEmit, crossplaneMassDeleteGauge.DeleteLabelValues)
 	provRep.Close(&c.providerEmit, crossplaneProviderDegradedGauge.DeleteLabelValues)

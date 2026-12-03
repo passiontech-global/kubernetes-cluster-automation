@@ -480,3 +480,26 @@ func TestScaleFlappingEqualTimestampTieBreakerDeterministic(t *testing.T) {
 		t.Fatal("deterministic tie-breaker across equal-timestamp alternating events must detect 7 flips")
 	}
 }
+
+func TestScaleFlappingEventCountAggregatesCompactEvents(t *testing.T) {
+	workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "burst-web")
+	t.Cleanup(func() { workloadScaleFlappingGauge.DeleteLabelValues("apps", "Deployment", "burst-web") })
+
+	base := time.Now()
+	cs := fake.NewSimpleClientset()
+	evUp := scaleEvent("apps", "Deployment", "burst-web", true, base.Add(-4*time.Minute))
+	evUp.Count = 4
+	evDown := scaleEvent("apps", "Deployment", "burst-web", false, base.Add(-2*time.Minute))
+	evDown.Count = 4
+	for _, e := range []*corev1.Event{evUp, evDown} {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return base }
+	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
+	if res.Pass {
+		t.Fatal("compacted Event.Count scale-up/scale-down pair totaling 8 flips must FAIL")
+	}
+}

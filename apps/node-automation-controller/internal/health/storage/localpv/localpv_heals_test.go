@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -433,5 +434,33 @@ func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
 		map[string]string{"namespace": "concourse",
 			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m != nil {
 		t.Fatalf("expected absent PVC CounterVec series deleted, got %v", m)
+	}
+}
+
+func TestHealLocalPVProvisionerHonorsSelfHealDisabled(t *testing.T) {
+	t.Cleanup(func() { pvcProvisionerHealsTotal.DeleteLabelValues(openebsProvisionerName) })
+	now := time.Now()
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: openebsProvisionerNS, Name: openebsProvisionerName,
+			Annotations: map[string]string{kube.AnnoSelfHeal: "disabled"},
+		},
+	}
+	owner := []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "openebs-localpv-provisioner-7d9f", UID: "rs-p1", Controller: ptr.To(true),
+	}}
+	provPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: openebsProvisionerNS, Name: openebsProvisionerPrefix + "abc", UID: "u-prov",
+			OwnerReferences: owner,
+		},
+		Spec:   corev1.PodSpec{NodeName: "worker-1"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	cs := fake.NewSimpleClientset(dep, provPod)
+	_, ch := strandedProber(cs)
+	ch.healLocalPVProvisioner(t.Context(), logr.Discard(), now)
+	if _, err := cs.CoreV1().Pods(openebsProvisionerNS).Get(t.Context(), provPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("provisioner pod must NOT bounce when Deployment carries self-heal=disabled (L9): %v", err)
 	}
 }

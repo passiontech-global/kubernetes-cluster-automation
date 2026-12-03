@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -336,5 +338,63 @@ func TestCiliumL2LeaseGuardDeleteErrorIncrementsIncError(t *testing.T) {
 	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if got := testutil.QueueErrorCount(t, chk.Name) - before; got != 1 {
 		t.Fatalf("Lease delete error incremented IncError by %v, want 1", got)
+	}
+}
+
+func TestCiliumL2LeaseGuard403AndNodeErrCarryEmitted(t *testing.T) {
+	t.Cleanup(ciliumL2StaleLeaseGauge.Reset)
+	cs := fake.NewSimpleClientset(l2Lease("cilium-l2announce-web_apps", "w-gone"))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCiliumL2LeaseGuardCheck(p).(*ciliumL2LeaseGuardCheck)
+
+	// Sweep 1: emits stale lease gauge for node_missing.
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
+		t.Fatalf("expected missing holder node to fail: %+v", res)
+	}
+	if v := ptestutil.ToFloat64(ciliumL2StaleLeaseGauge.WithLabelValues(
+		"cilium-l2announce-web_apps", "w-gone", l2ReasonNodeMissing)); v != 1 {
+		t.Fatalf("stale gauge after sweep 1 = %v, want 1", v)
+	}
+
+	// Sweep 2: 403 on AllLeases carries emitted gauge without setting InfraErr.
+	var leasesForbidden, nodesErr bool
+	cs.PrependReactor("list", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if leasesForbidden {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"},
+				"", errors.New("forbidden"))
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		if nodesErr {
+			return true, nil, errors.New("node apiserver error")
+		}
+		return false, nil, nil
+	})
+
+	leasesForbidden = true
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if res.Infra != nil {
+		t.Fatalf("403 AllLeases must not set Infra: %v", res.Infra)
+	}
+	if res.Pass {
+		t.Fatalf("carried lease gauge must keep SweepReport failing: %+v", res)
+	}
+	if v := ptestutil.ToFloat64(ciliumL2StaleLeaseGauge.WithLabelValues(
+		"cilium-l2announce-web_apps", "w-gone", l2ReasonNodeMissing)); v != 1 {
+		t.Fatalf("carried gauge dropped on 403 AllLeases: %v", v)
+	}
+
+	// Sweep 3: transient AllNodes error carries gauge AND sets InfraErr.
+	leasesForbidden = false
+	nodesErr = true
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if res.Infra == nil {
+		t.Fatal("non-403 AllNodes error must set Infra")
+	}
+	if v := ptestutil.ToFloat64(ciliumL2StaleLeaseGauge.WithLabelValues(
+		"cilium-l2announce-web_apps", "w-gone", l2ReasonNodeMissing)); v != 1 {
+		t.Fatalf("carried gauge dropped on AllNodes error: %v", v)
 	}
 }

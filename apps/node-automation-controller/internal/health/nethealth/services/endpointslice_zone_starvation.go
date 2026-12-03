@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -135,29 +136,37 @@ func topologyAuditedService(ctx context.Context, svc *corev1.Service) bool {
 // outage, not a starvation, and is skipped.
 func (p *endpointSliceZoneStarvationCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
+	var rep probefw.SweepReport
+	carryOnErr := func(reason string, err error) probefw.Result {
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&p.emitted, reason)
+		} else {
+			rep.CarryAsInfra(&p.emitted, reason, err)
+		}
+		return rep.Result(&p.emitted, serviceTopologyZoneStarvedGauge.DeleteLabelValues,
+			"topology-routed services starving an active zone: ", ", ")
+	}
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
+		return carryOnErr("node list failed", fmt.Errorf("list nodes: %w", err))
 	}
 	pods, err := p.AllPods(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list pods: %w", err)}
+		return carryOnErr("pod list failed", fmt.Errorf("list pods: %w", err))
 	}
 	slices, err := p.AllEndpointSlices(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list endpointslices: %w", err)}
+		return carryOnErr("endpointslice list failed", fmt.Errorf("list endpointslices: %w", err))
 	}
 	svcs, err := p.AllServices(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list services: %w", err)}
+		return carryOnErr("service list failed", fmt.Errorf("list services: %w", err))
 	}
 
-	// nodeZone is the shared memoized placement join (a zoneless
-	// node reads "" on lookup — presence was never distinguished);
-	// workerZones still walks the raw census for the Ready-worker
-	// classification (control-plane zones don't run client
-	// workloads and can't starve consumers).
-	nodeZone, _ := p.NodeZones(ctx) // the same memoized read AllNodes served
+	nodeZone, zerr := p.NodeZones(ctx)
+	if zerr != nil {
+		return carryOnErr("node zone lookup failed", fmt.Errorf("node zones: %w", zerr))
+	}
 	workerZones := map[string]bool{}
 	for i := range nodes {
 		n := &nodes[i]
@@ -212,7 +221,6 @@ func (p *endpointSliceZoneStarvationCheck) Run(ctx context.Context) probefw.Resu
 		}
 	}
 
-	var rep probefw.SweepReport
 	live := map[string]bool{}
 	for key := range audited {
 		covered := map[string]int{}
@@ -282,6 +290,7 @@ func (p *endpointSliceZoneStarvationCheck) stripConflictingTopologyMode(
 		Obj:           svc,
 		Action:        "strip-topology-mode",
 		Now:           now,
+		Policy:        p.Policy,
 		BudgetGranted: true,
 	}, func(pctx context.Context) error {
 		_, perr := p.CS.CoreV1().Services(svc.Namespace).Patch(

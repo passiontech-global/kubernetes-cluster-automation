@@ -24,7 +24,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -32,7 +31,6 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -42,12 +40,13 @@ const (
 	// CheckNameArgoRolloutsGuard is the registry check name for argo-rollouts-guard.
 	CheckNameArgoRolloutsGuard = "argo-rollouts-guard"
 
-	argoRollDegradedMinAge   = 30 * time.Minute
-	argoRollPausedMinAge     = 24 * time.Hour
-	argoRollEventCooldown    = 30 * time.Minute
-	argoRollHealCooldown     = 30 * time.Minute
-	argoRollEventRollout     = "ArgoRolloutUnhealthy"
-	argoRollEventOrphanRoute = "OrphanedCanaryHTTPRoute"
+	argoRollDegradedMinAge    = 30 * time.Minute
+	argoRollPausedMinAge      = 24 * time.Hour
+	argoRollOrphanRouteMinAge = 5 * time.Minute
+	argoRollEventCooldown     = 30 * time.Minute
+	argoRollHealCooldown      = 30 * time.Minute
+	argoRollEventRollout      = "ArgoRolloutUnhealthy"
+	argoRollEventOrphanRoute  = "OrphanedCanaryHTTPRoute"
 
 	argoRollReasonDegraded       = "degraded"
 	argoRollReasonAborting       = "aborting"
@@ -107,7 +106,7 @@ func (c *argoRollGuardCheck) Run(ctx context.Context) probefw.Result {
 		preserveAllFirstSeen = true
 	}
 	if ok {
-		candidates, routeForbidden := c.scanOrphanHTTPRoutes(ctx, log, now, &rep, rolloutByKey, claimedCanarySvcs)
+		candidates, routeForbidden := c.scanOrphanHTTPRoutes(ctx, log, now, &rep, liveFirstSeen, rolloutByKey, claimedCanarySvcs)
 		if routeForbidden {
 			preserveRouteFirstSeen = true
 		}
@@ -136,18 +135,13 @@ func (c *argoRollGuardCheck) scanRollouts(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 ) (map[string]*unstructured.Unstructured, map[string]bool, bool, bool) {
-	rollouts, err := c.SafeAllUnstructured(ctx, k8smeta.GVRArgoRollout)
-	if err != nil {
-		if kube.IsCRDAbsent(err) {
-			return nil, nil, false, false
-		}
-		if apierrors.IsForbidden(err) {
-			rep.CarryLedger(&c.emitted, "rollout list forbidden (403)")
-			return nil, nil, false, true
-		}
-		rep.CarryLedger(&c.emitted, "rollout list error")
-		rep.InfraErr(fmt.Errorf("list argo rollouts: %w", err))
-		return nil, nil, false, true
+	rollouts, available, blocked := c.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
+		Kind:   "rollout",
+		Rep:    rep,
+		Ledger: &c.emitted,
+	})
+	if !available {
+		return nil, nil, false, blocked
 	}
 
 	byKey := make(map[string]*unstructured.Unstructured, len(rollouts))

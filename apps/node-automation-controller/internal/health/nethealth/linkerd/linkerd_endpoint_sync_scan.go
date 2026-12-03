@@ -102,6 +102,9 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 		return nil, fmt.Errorf("list endpointslices: %w", err)
 	}
 	for _, s := range slices {
+		if s.AddressType == discoveryv1.AddressTypeFQDN {
+			continue
+		}
 		svc := s.Labels[discoveryv1.LabelServiceName]
 		if svc == "" {
 			continue
@@ -153,11 +156,26 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 		readyAgedIPs := map[string]bool{}
 		for _, pod := range podsByNS[svc.Namespace] {
 			if pod.DeletionTimestamp != nil ||
-				!sel.Matches(labels.Set(pod.Labels)) ||
-				pod.Status.PodIP == "" {
+				pod.Status.Phase == corev1.PodSucceeded ||
+				pod.Status.Phase == corev1.PodFailed ||
+				!sel.Matches(labels.Set(pod.Labels)) {
 				continue
 			}
-			liveIPs[pod.Status.PodIP] = true
+			var podIPs []string
+			for _, pip := range pod.Status.PodIPs {
+				if pip.IP != "" {
+					podIPs = append(podIPs, pip.IP)
+				}
+			}
+			if len(podIPs) == 0 && pod.Status.PodIP != "" {
+				podIPs = []string{pod.Status.PodIP}
+			}
+			if len(podIPs) == 0 {
+				continue
+			}
+			for _, ip := range podIPs {
+				liveIPs[ip] = true
+			}
 			// endpoint-sync-heal: kube.PodReadySince fails closed on a
 			// zero LastTransitionTime, but the desync read
 			// treats a zero stamp as maximally aged — restore
@@ -168,12 +186,14 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 				since, ready = time.Time{}, true
 			}
 			if ready {
-				readyIPs[pod.Status.PodIP] = true
-				// endpoint-sync-heal fuse — only a pod Ready past
-				// linkerdSliceHealMinAge counts as "missing"
-				// from the slices.
-				if now.Sub(since) >= linkerdSliceHealMinAge {
-					readyAgedIPs[pod.Status.PodIP] = true
+				for _, ip := range podIPs {
+					readyIPs[ip] = true
+					// endpoint-sync-heal fuse — only a pod Ready past
+					// linkerdSliceHealMinAge counts as "missing"
+					// from the slices.
+					if now.Sub(since) >= linkerdSliceHealMinAge {
+						readyAgedIPs[ip] = true
+					}
 				}
 			}
 		}

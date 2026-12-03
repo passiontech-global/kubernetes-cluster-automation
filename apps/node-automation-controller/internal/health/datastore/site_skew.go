@@ -123,15 +123,22 @@ func (w *siteSkewWatch) begin(ctx context.Context, log logr.Logger,
 		}
 		return s
 	}
+	nodes, nerr := d.AllNodes(ctx)
+	podItems, perr := d.AllPods(ctx)
+	if nerr != nil || perr != nil {
+		log.Info("WARN: node/pod census failed — site-skew evaluation skipped",
+			"nodeErr", fmt.Sprint(nerr), "podErr", fmt.Sprint(perr))
+		if nerr != nil {
+			s.infraErr = fmt.Errorf("site skew nodes: %w", nerr)
+		} else {
+			s.infraErr = fmt.Errorf("site skew pods: %w", perr)
+		}
+		return s
+	}
 	s.censusOK = true
 	s.nodeZone = nodeZone
 	s.podNode = podNode
 	zoneWorkers := map[string]bool{} // zones with >=1 Ready schedulable worker
-	// zoneWorkers and podItems still read the raw censuses —
-	// the worker classification needs Ready/schedulable/node-
-	// role state and stsReadyInZone scans live pods. Both ride
-	// the memoized LISTs the joins already paid for.
-	nodes, _ := d.AllNodes(ctx)
 	for i := range nodes {
 		if kube.NodeReady(&nodes[i]) && !nodes[i].Spec.Unschedulable &&
 			!kube.IsControlPlane(&nodes[i]) &&
@@ -145,7 +152,6 @@ func (w *siteSkewWatch) begin(ctx context.Context, log logr.Logger,
 			}
 		}
 	}
-	podItems, _ := d.AllPods(ctx)
 	s.podsByNS = make(map[string][]*corev1.Pod)
 	for i := range podItems {
 		p := &podItems[i]

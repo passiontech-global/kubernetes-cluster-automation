@@ -199,10 +199,16 @@ func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
 	probetest.FreezeNow(p, base.Add(4*time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
 
+	gotHPA, _ := cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "api-hpa", metav1.GetOptions{})
+	if gotHPA.Spec.Behavior == nil || gotHPA.Spec.Behavior.ScaleUp == nil || gotHPA.Spec.Behavior.ScaleUp.SelectPolicy == nil ||
+		*gotHPA.Spec.Behavior.ScaleUp.SelectPolicy != autoscalingv2.DisabledPolicySelect ||
+		gotHPA.Annotations[annoAutoscalerRunawayPaused] == "" {
+		t.Fatalf("expected api-hpa ScaleUp.SelectPolicy=Disabled with restore annotation, got behavior=%+v annos=%v",
+			gotHPA.Spec.Behavior, gotHPA.Annotations)
+	}
 	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
-	if !gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] == "" {
-		t.Fatalf("expected api Deployment paused with restore annotation, got paused=%v annos=%v",
-			gotDep.Spec.Paused, gotDep.Annotations)
+	if gotDep.Spec.Paused {
+		t.Fatal("breaker must pause the HPA itself, NOT Deployment.Spec.Paused")
 	}
 	gotManual, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "manual-paused", metav1.GetOptions{})
 	if !gotManual.Spec.Paused {
@@ -228,22 +234,24 @@ func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
 
 	probetest.FreezeNow(p, base.Add(15*time.Minute))
 	_ = probetest.Drive(t, t.Context(), p, chk)
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
-	if !gotDep.Spec.Paused {
+	gotHPA, _ = cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "api-hpa", metav1.GetOptions{})
+	if gotHPA.Spec.Behavior == nil || gotHPA.Spec.Behavior.ScaleUp == nil || gotHPA.Spec.Behavior.ScaleUp.SelectPolicy == nil ||
+		*gotHPA.Spec.Behavior.ScaleUp.SelectPolicy != autoscalingv2.DisabledPolicySelect {
 		t.Fatal("restore unpause must defer while maintenance mutex is active")
 	}
 
-	// Lift maintenance hold -> auto-unpauses and removes restore annotation.
+	// Lift maintenance hold -> auto-unpauses HPA and removes restore annotation.
 	_ = cs.CoreV1().Nodes().Delete(t.Context(), "worker-maint", metav1.DeleteOptions{})
 	probetest.FreezeNow(p, base.Add(20*time.Minute))
 	resRecovered := probetest.Drive(t, t.Context(), p, chk)
 	if !resRecovered.Pass {
 		t.Fatalf("expected Pass after recovery, got %+v", resRecovered)
 	}
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
-	if gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] != "" {
-		t.Fatalf("expected api Deployment auto-unpaused and stamp cleared, got paused=%v annos=%v",
-			gotDep.Spec.Paused, gotDep.Annotations)
+	gotHPA, _ = cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "api-hpa", metav1.GetOptions{})
+	if (gotHPA.Spec.Behavior != nil && gotHPA.Spec.Behavior.ScaleUp != nil && gotHPA.Spec.Behavior.ScaleUp.SelectPolicy != nil) ||
+		gotHPA.Annotations[annoAutoscalerRunawayPaused] != "" {
+		t.Fatalf("expected api-hpa behavior restored and stamp cleared, got behavior=%+v annos=%v",
+			gotHPA.Spec.Behavior, gotHPA.Annotations)
 	}
 }
 
@@ -374,5 +382,96 @@ func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t 
 	}
 	if _, ok := chk.replicaHistory["apps/Deployment/worker"]; !ok {
 		t.Fatal("expected KEDA replicaHistory entry preserved across ScaledObject 403")
+	}
+}
+
+func TestAutoscalerRunawayDryRunBeforeFluxGateAndKEDAScalerPause(t *testing.T) {
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t.Cleanup(func() {
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "api", "hpa")
+		autoscalerRunawayGauge.DeleteLabelValues("apps", "Deployment", "worker", "keda")
+		heal.ConfigureDryRun(false, nil)
+		heal.ConfigureFluxConflictLoop(0, 0)
+	})
+	heal.ConfigureFluxConflictLoop(1, 30*time.Minute)
+
+	// Part 1 (H1): Dry-run must suppress BEFORE FluxPatchGate records a sighting.
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api", UID: "dep-api",
+			Annotations: map[string]string{annoAutoscalerRunawayOptIn: "true"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-hpa",
+			Labels: map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps"},
+		},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "api"},
+		},
+	}
+	cs := fake.NewSimpleClientset(append([]runtime.Object{dep, hpa}, makeDeploymentPods("apps", "api", "api-rs", 1, 0, 0, 0)...)...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
+
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	dep6 := dep.DeepCopy()
+	dep6.Spec.Replicas = ptr.To(int32(6))
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep6, metav1.UpdateOptions{})
+	for _, podObj := range makeDeploymentPods("apps", "api", "api-rs", 0, 5, 0, 0)[1:] {
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), podObj.(*corev1.Pod), metav1.CreateOptions{})
+	}
+	heal.ConfigureDryRun(false, map[string]bool{CheckNameAutoscalerRunawayBreaker: true})
+	probetest.FreezeNow(p, base.Add(4*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	// Disabling dry-run afterward must still allow the FIRST Flux-managed patch (dry-run didn't burn the Flux conflict budget).
+	heal.ConfigureDryRun(false, nil)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	gotHPA, _ := cs.AutoscalingV2().HorizontalPodAutoscalers("apps").Get(t.Context(), "api-hpa", metav1.GetOptions{})
+	if gotHPA.Spec.Behavior == nil || gotHPA.Spec.Behavior.ScaleUp == nil || gotHPA.Spec.Behavior.ScaleUp.SelectPolicy == nil ||
+		*gotHPA.Spec.Behavior.ScaleUp.SelectPolicy != autoscalingv2.DisabledPolicySelect {
+		t.Fatalf("dry-run must not advance FluxConflictLoop; live HPA pause after dry-run off failed, got %+v", gotHPA.Spec.Behavior)
+	}
+
+	// Part 2 (H37a): KEDA ScaledObject paused via autoscaling.keda.sh/paused-replicas, leaving Deployment.Spec.Paused=false.
+	workerDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "worker", UID: "dep-w",
+			Annotations: map[string]string{annoAutoscalerRunawayOptIn: "true"},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+	}
+	so := probetest.UnstructuredObj("keda.sh/v1alpha1", "ScaledObject", "apps", "worker-so", 1, 1)
+	so.Object["spec"] = map[string]any{"scaleTargetRef": map[string]any{"kind": "Deployment", "name": "worker"}}
+	soGVR := so.GroupVersionKind().GroupVersion().WithResource("scaledobjects")
+	cs2 := fake.NewSimpleClientset(append([]runtime.Object{workerDep}, makeDeploymentPods("apps", "worker", "w-rs", 1, 0, 0, 0)...)...)
+	dyn2 := probetest.OpDyn(so)
+	p2 := probetest.NewDeps(cs2, dyn2)
+	chk2 := NewAutoscalerRunawayBreaker(p2).(*autoscalerRunawayBreakerCheck)
+	probetest.FreezeNow(p2, base)
+	_ = probetest.Drive(t, t.Context(), p2, chk2)
+
+	w6 := workerDep.DeepCopy()
+	w6.Spec.Replicas = ptr.To(int32(6))
+	_, _ = cs2.AppsV1().Deployments("apps").Update(t.Context(), w6, metav1.UpdateOptions{})
+	for _, podObj := range makeDeploymentPods("apps", "worker", "w-rs", 0, 5, 0, 0)[1:] {
+		_, _ = cs2.CoreV1().Pods("apps").Create(t.Context(), podObj.(*corev1.Pod), metav1.CreateOptions{})
+	}
+	probetest.FreezeNow(p2, base.Add(4*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p2, chk2)
+
+	gotSO, _ := dyn2.Resource(soGVR).Namespace("apps").Get(t.Context(), "worker-so", metav1.GetOptions{})
+	if gotSO.GetAnnotations()["autoscaling.keda.sh/paused-replicas"] == "" || gotSO.GetAnnotations()[annoAutoscalerRunawayPaused] == "" {
+		t.Fatalf("expected ScaledObject paused via autoscaling.keda.sh/paused-replicas, got annos=%v", gotSO.GetAnnotations())
+	}
+	gotW, _ := cs2.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
+	if gotW.Spec.Paused {
+		t.Fatal("KEDA breaker must pause ScaledObject, NOT Deployment.Spec.Paused")
 	}
 }

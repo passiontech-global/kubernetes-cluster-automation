@@ -1,14 +1,18 @@
 package pvc
 
 import (
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
@@ -190,5 +194,50 @@ func TestPVCLifecycleCSINodeMultiDriverAndUntaintGuards(t *testing.T) {
 	gotNode, _ = cs.CoreV1().Nodes().Get(t.Context(), "worker-csi-multi", metav1.GetOptions{})
 	if kube.HasTaint(gotNode.Spec.Taints, csiVolumePressureTaint) {
 		t.Fatal("expected untaint to succeed once 30m cooldown elapsed")
+	}
+}
+
+func TestPVCLifecycleCSINodeListErrorRecordsInfraAndSkipsBlindTaint(t *testing.T) {
+	csiVolumePressureGauge.Reset()
+	t.Cleanup(csiVolumePressureGauge.Reset)
+	t.Setenv("NODE_AUTOMATION_CSI_PRESSURE_TAINT_ENABLED", "true")
+
+	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "default-sc", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}, Provisioner: "ebs.csi"}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "worker-csi-err",
+			Annotations: map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled},
+		},
+	}
+	csiNode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-csi-err"},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{{Name: "ebs.csi.aws.com", Allocatable: &storagev1.VolumeNodeResources{Count: ptr.To(int32(10))}}},
+		},
+	}
+	cs := fake.NewSimpleClientset(sc, node, csiNode)
+	for i := range 9 {
+		_, _ = cs.StorageV1().VolumeAttachments().Create(t.Context(), &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("va-%d", i)},
+			Spec:       storagev1.VolumeAttachmentSpec{NodeName: "worker-csi-err", Attacher: "ebs.csi.aws.com", Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv")}},
+		}, metav1.CreateOptions{})
+	}
+	var failNodes atomic.Bool
+	failNodes.Store(true)
+	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failNodes.Load() {
+			return true, nil, errors.New("node list timeout")
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewPVCLifecycleGuardCheck(p))
+	if res.Infra == nil {
+		t.Fatalf("expected AllNodes error recorded as InfraErr (M16), got %+v", res)
+	}
+	failNodes.Store(false)
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "worker-csi-err", metav1.GetOptions{})
+	if kube.HasTaint(got.Spec.Taints, csiVolumePressureTaint) {
+		t.Fatal("must NOT taint node blindly when AllNodes failed and self-heal=disabled could not be inspected")
 	}
 }

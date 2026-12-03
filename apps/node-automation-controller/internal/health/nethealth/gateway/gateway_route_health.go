@@ -225,6 +225,7 @@ func (p *gatewayRouteHealthCheck) Run(ctx context.Context) probefw.Result {
 		routeCensusFailed = true
 		carryKind("Gateway")
 	case gwErr != nil:
+		routeCensusFailed = true
 		rep.InfraErr(fmt.Errorf("list gateways: %w", gwErr))
 		carryKind("Gateway")
 	default:

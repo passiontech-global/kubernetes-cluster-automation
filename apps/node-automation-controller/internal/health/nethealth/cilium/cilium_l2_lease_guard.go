@@ -125,12 +125,19 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
 
+	var rep probefw.SweepReport
 	// The memoized cluster-wide lease census filtered to kube-system
 	// replaces the dedicated LIST — one paged read per sweep shared
 	// with every other lease consumer.
 	allLeases, err := p.AllLeases(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list leases: %w", err)}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&p.emitted, "lease list forbidden (403)")
+		} else {
+			rep.CarryAsInfra(&p.emitted, "lease list error", fmt.Errorf("list leases: %w", err))
+		}
+		return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
+			"cilium L2 announce leases with stale holders: ", ", ")
 	}
 	var leases []coordinationv1.Lease
 	for i := range allLeases {
@@ -140,7 +147,13 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	nodes, err := p.AllNodes(ctx)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
+		if apierrors.IsForbidden(err) {
+			rep.CarryLedger(&p.emitted, "node list forbidden (403)")
+		} else {
+			rep.CarryAsInfra(&p.emitted, "node list error", fmt.Errorf("list nodes: %w", err))
+		}
+		return rep.Result(&p.emitted, ciliumL2StaleLeaseGauge.DeleteLabelValues,
+			"cilium L2 announce leases with stale holders: ", ", ")
 	}
 	byName := map[string]*corev1.Node{}
 	for i := range nodes {
@@ -148,7 +161,6 @@ func (p *ciliumL2LeaseGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 	agentNotReady := p.ciliumAgentStreak(ctx, nodes)
 
-	var rep probefw.SweepReport
 	leasesDirty := false
 	for i := range leases {
 		lease := &leases[i]
@@ -323,6 +335,7 @@ func (p *ciliumL2LeaseGuardCheck) deleteStaleLease(
 		Obj:           lease,
 		Action:        "delete-stale-cilium-l2-lease",
 		Now:           now,
+		Policy:        p.Policy,
 		BudgetGranted: true,
 	}, func(dctx context.Context) error {
 		rawErr = p.CS.CoordinationV1().Leases(lease.Namespace).Delete(dctx,

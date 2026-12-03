@@ -25,6 +25,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -117,10 +118,11 @@ func init() {
 // reasons — the pair-exclusion key that tells one RollingUpdate's
 // alternating up/down cadence apart from a real tug-of-war.
 type scaleFlapEvent struct {
-	t    time.Time
-	up   bool // true = scale up, false = scale down
-	rs   string
-	name string
+	t     time.Time
+	up    bool // true = scale up, false = scale down
+	rs    string
+	name  string
+	count int
 }
 
 // flapKey is the (namespace, kind, name) identity of the workload an
@@ -224,7 +226,7 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 		}
 		k := flapKey{ns: ns, kind: io.Kind, name: io.Name}
 		perWorkload[k] = append(perWorkload[k],
-			scaleFlapEvent{t: t, up: up, rs: rs, name: e.Name})
+			scaleFlapEvent{t: t, up: up, rs: rs, name: e.Name, count: scaleEventInWindowCount(e, t, now)})
 	}
 
 	var rep probefw.SweepReport
@@ -286,6 +288,9 @@ func (p *workloadScaleFlappingCheck) Run(ctx context.Context) probefw.Result {
 				continue
 			}
 			flips++
+		}
+		if corrFlips := correlatedScaleFlips(evs); corrFlips > flips {
+			flips = corrFlips
 		}
 		if flips < scaleFlapMinFlips {
 			continue
@@ -383,4 +388,74 @@ func scalingRSName(msg string) string {
 		return rest[:j]
 	}
 	return ""
+}
+
+// scaleEventInWindowCount returns the effective occurrence count for e inside
+// scaleFlapWindow, accounting for Kubernetes EventCorrelator Count/Series.Count
+// aggregation (M6).
+func scaleEventInWindowCount(e *corev1.Event, last, now time.Time) int {
+	count := max(int(e.Count), 1)
+	if e.Series != nil && int(e.Series.Count) > count {
+		count = int(e.Series.Count)
+	}
+	if count <= 1 {
+		return 1
+	}
+	first := e.FirstTimestamp.Time
+	if first.IsZero() && !e.EventTime.IsZero() {
+		first = e.EventTime.Time
+	}
+	if first.IsZero() {
+		first = e.CreationTimestamp.Time
+	}
+	if !first.IsZero() && now.Sub(first) > scaleFlapWindow && last.After(first) {
+		cutoff := now.Add(-scaleFlapWindow)
+		inWin := last.Sub(cutoff)
+		if inWin <= 0 {
+			return 1
+		}
+		scaled := int(float64(count) * float64(inWin) / float64(last.Sub(first)))
+		return max(scaled, 1)
+	}
+	return count
+}
+
+// correlatedScaleFlips bounds flips when EventCorrelator folded alternating
+// up/down events on the same ReplicaSet (or untagged RS) into high-Count Events.
+// Cross-ReplicaSet rolling-update pairs stay excluded because each RS only sees
+// one direction.
+func correlatedScaleFlips(evs []scaleFlapEvent) int {
+	type dirCounts struct {
+		up, down int
+	}
+	byRS := map[string]*dirCounts{}
+	for _, ev := range evs {
+		c := max(ev.count, 1)
+		dc := byRS[ev.rs]
+		if dc == nil {
+			dc = &dirCounts{}
+			byRS[ev.rs] = dc
+		}
+		if ev.up {
+			dc.up += c
+		} else {
+			dc.down += c
+		}
+	}
+	total := 0
+	for _, dc := range byRS {
+		if dc.up == 0 || dc.down == 0 {
+			continue
+		}
+		if dc.up == 1 && dc.down == 1 {
+			continue
+		}
+		m := min(dc.up, dc.down)
+		flips := 2*m - 1
+		if dc.up != dc.down {
+			flips = 2 * m
+		}
+		total += flips
+	}
+	return total
 }

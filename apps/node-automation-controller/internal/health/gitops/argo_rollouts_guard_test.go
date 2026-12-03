@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,9 +118,21 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 	probetest.FreezeNow(p, base)
 	chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 
+	// Sweep 1 arms the 5m persistence window without patching on first sighting.
+	res1 := probetest.Drive(t, t.Context(), p, chk)
+	if res1.Pass || res1.Infra != nil {
+		t.Fatalf("expected FAIL on degraded/paused rollouts and orphan HTTPRoute, got %+v", res1)
+	}
+	beforePatch, _ := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "payments-route", metav1.GetOptions{})
+	rules1, _, _ := unstructured.NestedSlice(beforePatch.Object, "spec", "rules")
+	if w1 := argoRollBackendWeight(rules1[0].(map[string]any)["backendRefs"].([]any)[1].(map[string]any)); w1 != 50 {
+		t.Fatalf("expected sweep 1 to hold off patching HTTPRoute before 5m persistence, got canary weight %d", w1)
+	}
+
+	probetest.FreezeNow(p, base.Add(argoRollOrphanRouteMinAge+time.Minute))
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
-		t.Fatalf("expected FAIL on degraded/paused rollouts and orphan HTTPRoute, got %+v", res)
+		t.Fatalf("expected FAIL on sweep 2, got %+v", res)
 	}
 
 	gDeg := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy",
@@ -226,9 +239,14 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
+		res1 := probetest.Drive(t, t.Context(), p, chk)
+		if !res1.Pass || res1.Infra != nil {
+			t.Fatalf("sweep 1 expected Pass while arming 5m persistence window, got %+v", res1)
+		}
+		probetest.FreezeNow(p, base.Add(argoRollOrphanRouteMinAge+time.Minute))
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
-			t.Fatalf("expected FAIL on orphaned canary route, got %+v", res)
+			t.Fatalf("expected FAIL on orphaned canary route sweep 2, got %+v", res)
 		}
 
 		updated, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "multi-stable-route", metav1.GetOptions{})
@@ -312,10 +330,11 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 			"apiVersion": "gateway.networking.k8s.io/v1",
 			"kind":       "HTTPRoute",
 			"metadata": map[string]any{
-				"namespace":   "shop",
-				"name":        "argo-anno-route",
-				"uid":         "hr-anno",
-				"annotations": map[string]any{"argo-rollouts.argoproj.io/managed": "true"},
+				"namespace":       "shop",
+				"name":            "argo-anno-route",
+				"uid":             "hr-anno",
+				"resourceVersion": "42",
+				"annotations":     map[string]any{"argo-rollouts.argoproj.io/managed": "true"},
 			},
 			"spec": map[string]any{
 				"rules": []any{
@@ -347,13 +366,24 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRollout, argoAnnotatedRoute)
+		var patchBodies []string
+		dyn.PrependReactor("patch", "httproutes", func(act ktesting.Action) (bool, runtime.Object, error) {
+			pa := act.(ktesting.PatchAction)
+			patchBodies = append(patchBodies, string(pa.GetPatch()))
+			return false, nil, nil
+		})
 		p := probetest.NewDeps(cs, dyn)
 		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(argoRollOrphanRouteMinAge+time.Minute))
 		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for Argo-annotated orphaned canary HTTPRoute")
+		}
+		if len(patchBodies) == 0 || !strings.Contains(patchBodies[0], `"resourceVersion"`) {
+			t.Fatalf("expected HTTPRoute MergePatch to pin metadata.resourceVersion, got %v", patchBodies)
 		}
 		got, err := dyn.Resource(k8smeta.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "argo-anno-route", metav1.GetOptions{})
 		if err != nil {
@@ -411,8 +441,12 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 		probetest.FreezeNow(p, base)
 		chk := chkPArgoRollGuardCheck
+		if res1 := probetest.Drive(t, t.Context(), p, chk); !res1.Pass {
+			t.Fatalf("sweep 1 expected Pass arming 5m window, got %+v", res1)
+		}
+		probetest.FreezeNow(p, base.Add(argoRollOrphanRouteMinAge+time.Minute))
 		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
-			t.Fatal("expected FAIL on orphaned canary route")
+			t.Fatal("expected FAIL on orphaned canary route sweep 2")
 		}
 
 		// Return 403 Forbidden on httproutes list -> active gauge must carry!

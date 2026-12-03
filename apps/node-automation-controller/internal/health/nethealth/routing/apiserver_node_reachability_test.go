@@ -15,12 +15,15 @@ import (
 	"testing"
 	"time"
 
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
@@ -694,5 +697,49 @@ func TestApiserverDarkUntaintRespectsDryRunAndSelfHeal(t *testing.T) {
 	}
 	if !kube.HasTaint(mustNode(t, cs, "w2").Spec.Taints, kube.TaintApiserverUnreachable) {
 		t.Fatal("w2 with self-heal=audit must keep taint")
+	}
+}
+
+func TestApiserverDarkAllLeases403CarriesEmittedWithoutInfraErr(t *testing.T) {
+	t.Cleanup(apiserverNodeDarkGauge.Reset)
+	base := time.Now()
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w1", "", 0, false),
+		probetest.ReadyWorkerNode("w2", "", 0, false),
+		probetest.ReadyWorkerNode("w3", "", 0, false),
+		probetest.ReadyWorkerNode("w4", "", 0, false),
+		anrNodeLease("w1", base), anrNodeLease("w2", base),
+		anrNodeLease("w3", base), anrNodeLease("w4", base),
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	check := anrCheck(t, p, map[string]bool{"w1": true})
+
+	// Sweep 1 + 2: arm and mature w1 darkPastWindow -> emits gauge=1.
+	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
+		t.Fatalf("persisted dark node must fail: %+v", res)
+	}
+	if v := ptestutil.ToFloat64(apiserverNodeDarkGauge.WithLabelValues("w1")); v != 1 {
+		t.Fatalf("dark gauge = %v, want 1", v)
+	}
+
+	// Sweep 3: 403 on AllLeases carries emitted gauge without setting InfraErr.
+	cs.PrependReactor("list", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: "coordination.k8s.io", Resource: "leases"},
+			"", errors.New("forbidden"))
+	})
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
+	if res.Infra != nil {
+		t.Fatalf("403 AllLeases must not set Infra: %v", res.Infra)
+	}
+	if res.Pass {
+		t.Fatalf("carried dark gauge must keep check failing: %+v", res)
+	}
+	if v := ptestutil.ToFloat64(apiserverNodeDarkGauge.WithLabelValues("w1")); v != 1 {
+		t.Fatalf("dark gauge dropped on 403 AllLeases: %v", v)
 	}
 }

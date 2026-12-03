@@ -3,12 +3,14 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	ptestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -249,6 +251,69 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
 			t.Fatalf("single shared TCP+UDP NodePort (10%%) must pass, got %+v", res)
+		}
+	})
+}
+
+func TestServiceCIDRExhaustionGuardCarryOnErrors(t *testing.T) {
+	now := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	cidrObj := &networkingv1.ServiceCIDR{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes"},
+		Spec:       networkingv1.ServiceCIDRSpec{CIDRs: []string{"10.96.0.0/24"}},
+	}
+
+	t.Run("ServiceCIDR list error carries cidr gauge and sets Infra", func(t *testing.T) {
+		var objs []runtime.Object
+		objs = append(objs, cidrObj)
+		objs = append(objs, svcCIDRMakeClusterIPServices("ns", 1, 230, "10.96.0")...)
+		cs := fake.NewSimpleClientset(objs...)
+		p := svcCIDRTestProber(t, cs, now)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("expected critical CIDR exhaustion fail, got %+v", res)
+		}
+		cs.PrependReactor("list", "servicecidrs", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("apiserver timeout")
+		})
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Infra == nil {
+			t.Fatal("non-403 ServiceCIDR list error must set Infra")
+		}
+		if res.Pass {
+			t.Fatalf("carried cidr gauge must keep check failing: %+v", res)
+		}
+		if v := ptestutil.ToFloat64(svcCIDRExhaustionGauge.WithLabelValues(
+			"cluster_ip", "10.96.0.0/24", "critical")); v != 1 {
+			t.Fatalf("cidr critical gauge dropped on discoverErr: %v", v)
+		}
+	})
+
+	t.Run("AllServices 403 carries emitted gauges without setting Infra", func(t *testing.T) {
+		var objs []runtime.Object
+		objs = append(objs, cidrObj)
+		objs = append(objs, svcCIDRMakeClusterIPServices("ns", 1, 230, "10.96.0")...)
+		cs := fake.NewSimpleClientset(objs...)
+		p := svcCIDRTestProber(t, cs, now)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+			t.Fatalf("expected critical CIDR exhaustion fail, got %+v", res)
+		}
+		cs.PrependReactor("list", "services", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Resource: "services"}, "", errors.New("forbidden"))
+		})
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if res.Infra != nil {
+			t.Fatalf("403 AllServices must not set Infra: %v", res.Infra)
+		}
+		if res.Pass {
+			t.Fatalf("carried gauge must keep check failing on 403: %+v", res)
+		}
+		if v := ptestutil.ToFloat64(svcCIDRExhaustionGauge.WithLabelValues(
+			"cluster_ip", "10.96.0.0/24", "critical")); v != 1 {
+			t.Fatalf("cidr critical gauge dropped on 403 AllServices: %v", v)
 		}
 	})
 }

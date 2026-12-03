@@ -4,6 +4,7 @@
 package cilium
 
 import (
+	"errors"
 	"maps"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -83,6 +85,13 @@ func makeCiliumAgentPod(name, nodeName string, ready bool, annos map[string]stri
 			UID:         types.UID("uid-" + name),
 			Labels:      map[string]string{"k8s-app": "cilium"},
 			Annotations: annos,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "DaemonSet",
+				Name:       "cilium",
+				UID:        "ds-cilium",
+				Controller: ptr.To(true),
+			}},
 		},
 		Spec: corev1.PodSpec{NodeName: nodeName},
 		Status: corev1.PodStatus{
@@ -487,6 +496,36 @@ func TestCiliumEgressGatewayGuardAnnotationIPTokenMatch(t *testing.T) {
 		}
 		if !ciliumEgressGWAnnotationHasIP(`{"ip":"2001:db8::1"}`, "2001:0db8::1") {
 			t.Fatal("expected IPv6 token canonicalization to match")
+		}
+	})
+
+	t.Run("H2_H5_M15_pod_list_err_and_ds_target_key_and_no_slice_mutation", func(t *testing.T) {
+		t.Cleanup(func() { ciliumEgressGWDegradedGauge.Reset() })
+		polB := makeCiliumEgressGWPolicy("pol-b", map[string]any{
+			"egressGateway": map[string]any{"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}}},
+		})
+		polA := makeCiliumEgressGWPolicy("pol-a", map[string]any{
+			"egressGateway": map[string]any{"nodeSelector": map[string]any{"matchLabels": map[string]any{"egress-gw": "true"}}},
+		})
+		n1 := makeCiliumEgressGWNode("gw-1", true, false, map[string]string{"egress-gw": "true"}, "10.0.0.1")
+		cs := fake.NewSimpleClientset(n1)
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("pod list boom")
+		})
+		dyn := testutil.NewFakeDyn(egressGWListKinds(), polB, polA)
+		dyn.PrependReactor("list", "ciliumegressgatewaypolicies", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*polB, *polA}}, nil
+		})
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, NewCiliumEgressGatewayGuardCheck(p))
+		if res.Infra == nil {
+			t.Fatalf("expected non-403 pod list failure to record InfraErr (M15), got %+v", res)
+		}
+		// Census slice in SafeAllUnstructured cache must preserve original order despite sorting policies.
+		cached, _ := p.SafeAllUnstructured(t.Context(), ciliumEgressGWPolicyGVR)
+		if len(cached) != 2 || cached[0].GetName() != "pol-b" {
+			t.Fatalf("expected SafeAllUnstructured census slice order unmutated (pol-b first), got %v", cached)
 		}
 	})
 }

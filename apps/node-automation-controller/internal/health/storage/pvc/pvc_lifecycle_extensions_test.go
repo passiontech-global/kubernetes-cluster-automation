@@ -107,7 +107,7 @@ func TestPVCLifecycleRWORollingUpdateDeadlockAndOptInHeal(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "stateful-api-old-0", UID: "uid-old",
 			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
-			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "stateful-api-old"}},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "stateful-api-old", UID: "rs-old", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "worker-1",
@@ -122,7 +122,7 @@ func TestPVCLifecycleRWORollingUpdateDeadlockAndOptInHeal(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "stateful-api-new-0", UID: "uid-new",
 			CreationTimestamp: metav1.NewTime(now.Add(-20 * time.Minute)),
-			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "stateful-api-new"}},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "stateful-api-new", UID: "rs-new", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "worker-2",
@@ -255,9 +255,15 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
 	}
 	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api"}}
-	rs := &appsv1.ReplicaSet{
+	rsOld := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "apps", Name: "api-rs",
+			Namespace: "apps", Name: "api-rs-old",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "api"}},
+		},
+	}
+	rsNew := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "api-rs-new",
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "api"}},
 		},
 	}
@@ -275,7 +281,7 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "api-old-1", UID: "u-old-1",
 			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
-			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs-old", UID: "rs-old-1", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "worker-1",
@@ -288,7 +294,7 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 	new1 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "api-new-1", UID: "u-new-1",
-			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs-new", UID: "rs-new-1", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -308,7 +314,7 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "api-old-2", UID: "u-old-2",
 			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
-			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs-old", UID: "rs-old-1", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "worker-1",
@@ -321,7 +327,7 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 	new2 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "apps", Name: "api-new-2", UID: "u-new-2",
-			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs"}},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "api-rs-new", UID: "rs-new-1", Controller: ptr.To(true)}},
 		},
 		Spec: corev1.PodSpec{
 			Volumes: []corev1.Volume{{
@@ -338,7 +344,7 @@ func TestPVCLifecycleRWODeadlock403RefundsGrantAndDisruption(t *testing.T) {
 		FirstTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
 	}
 
-	cs := fake.NewSimpleClientset(sc, node, dep, rs, pvc1, pvc2, old1, new1, ev1, old2, new2, ev2)
+	cs := fake.NewSimpleClientset(sc, node, dep, rsOld, rsNew, pvc1, pvc2, old1, new1, ev1, old2, new2, ev2)
 	cs.PrependReactor("delete", "pods", func(a ktesting.Action) (bool, runtime.Object, error) {
 		da, ok := a.(ktesting.DeleteAction)
 		if ok && da.GetName() == "api-old-1" {
@@ -383,5 +389,68 @@ func TestPVCRWOAndOrphanSTSListErrorRecordsInfraErr(t *testing.T) {
 	res403 := probetest.Drive(t, t.Context(), p403, chk403)
 	if res403.Infra != nil {
 		t.Fatalf("403 PVC list must not set InfraErr, got %v", res403.Infra)
+	}
+}
+
+func TestPVCLifecycleRWOSameReplicaSetSkipped(t *testing.T) {
+	now := time.Now()
+	t.Cleanup(func() { rwoRollingUpdateDeadlockGauge.Reset() })
+
+	sc := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "fast", Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}},
+		Provisioner: "rbd.csi",
+	}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app"},
+		Spec:       appsv1.DeploymentSpec{Strategy: appsv1.DeploymentStrategy{Type: appsv1.RollingUpdateDeploymentStrategyType}},
+	}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app-rs", OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "app"}}},
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "data-0"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	oldPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "app-rs-0", UID: "u-0",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "app-rs", UID: "rs-same", Controller: ptr.To(true)}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "worker-1",
+			Volumes:  []corev1.Volume{{Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-0"}}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	newPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "app-rs-1", UID: "u-1",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "app-rs", UID: "rs-same", Controller: ptr.To(true)}},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{Name: "d", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data-0"}}}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	ev := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "apps", Name: "ev-same"},
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "apps", Name: "app-rs-1"},
+		Reason:         "FailedAttachVolume",
+		Message:        "Multi-Attach error for volume",
+		FirstTimestamp: metav1.NewTime(now.Add(-15 * time.Minute)),
+	}
+
+	cs := fake.NewSimpleClientset(sc, node, dep, rs, pvc, oldPod, newPod, ev)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), p, NewPVCLifecycleGuardCheck(p))
+	if !res.Pass {
+		t.Fatalf("same-ReplicaSet pods must NOT trigger RWORollingUpdateDeadlock (H8), got %+v", res)
 	}
 }

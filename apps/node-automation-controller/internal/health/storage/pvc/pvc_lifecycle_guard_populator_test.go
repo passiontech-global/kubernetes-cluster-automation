@@ -334,4 +334,42 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 			t.Fatalf("expected carried csi_storage_capacity_issue gauge=1 on 403, got %v", g)
 		}
 	})
+
+	t.Run("node list error carries held orphaned_node capacityEmitted tuple (L9)", func(t *testing.T) {
+		liveNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "worker-live",
+				Labels: map[string]string{"kubernetes.io/hostname": "worker-live"},
+			},
+		}
+		cscOrphan := &storagev1.CSIStorageCapacity{
+			ObjectMeta:       metav1.ObjectMeta{Namespace: "kube-system", Name: "csc-orphan-carry", UID: "csc-oc"},
+			StorageClassName: "local-csi",
+			Capacity:         resource.NewQuantity(1024, resource.BinarySI),
+			NodeTopology:     &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/hostname": "worker-gone"}},
+		}
+		cs := fake.NewSimpleClientset(liveNode, cscOrphan)
+		var denyNodes bool
+		cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if denyNodes {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "nodes"}, "", errors.New("forbidden"))
+			}
+			return false, nil, nil
+		})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		if res1 := probetest.Drive(t, t.Context(), p, chk); res1.Pass {
+			t.Fatal("expected initial FAIL for orphaned node CSIStorageCapacity")
+		}
+		denyNodes = true
+		p.InvalidateNodes(t.Context())
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if g := probetest.FindMetric(t, "node_automation_csi_storage_capacity_issue", map[string]string{
+			"namespace": "kube-system", "name": "csc-orphan-carry", "reason": csiCapacityReasonOrphanedNode,
+		}); g == nil || g.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected carried orphaned_node gauge=1 when node list fails (L9), got %v", g)
+		}
+	})
 }

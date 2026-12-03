@@ -109,20 +109,38 @@ func (c *fluxImgGuardCheck) Run(ctx context.Context) probefw.Result {
 	liveAutos := map[string]bool{}
 	liveRepos := map[string]bool{}
 
-	c.scanImageRepositories(ctx, log, now, &rep, liveFirstSeen, liveRepos)
-	c.scanImagePolicies(ctx, log, now, &rep, liveFirstSeen)
-	c.scanImageUpdateAutomations(ctx, log, now, &rep, liveFirstSeen, liveAutos)
+	repoFailed := c.scanImageRepositories(ctx, log, now, &rep, liveFirstSeen, liveRepos)
+	policyFailed := c.scanImagePolicies(ctx, log, now, &rep, liveFirstSeen)
+	autoFailed := c.scanImageUpdateAutomations(ctx, log, now, &rep, liveFirstSeen, liveAutos)
 
-	c.firstSeen.Prune(func(k string) bool { return liveFirstSeen[k] })
-	for k := range c.runHistory {
-		if !liveAutos[k] {
-			delete(c.runHistory, k)
-			delete(c.lastSeenRun, k)
+	c.firstSeen.Prune(func(k string) bool {
+		if liveFirstSeen[k] {
+			return true
+		}
+		if repoFailed && strings.HasPrefix(k, "imgrepo/") {
+			return true
+		}
+		if policyFailed && strings.HasPrefix(k, "imgpolicy/") {
+			return true
+		}
+		if autoFailed && strings.HasPrefix(k, "imgauto/") {
+			return true
+		}
+		return false
+	})
+	if !autoFailed {
+		for k := range c.runHistory {
+			if !liveAutos[k] {
+				delete(c.runHistory, k)
+				delete(c.lastSeenRun, k)
+			}
 		}
 	}
-	for k := range c.wedgedRepos {
-		if !liveRepos[k] {
-			delete(c.wedgedRepos, k)
+	if !repoFailed {
+		for k := range c.wedgedRepos {
+			if !liveRepos[k] {
+				delete(c.wedgedRepos, k)
+			}
 		}
 	}
 
@@ -137,17 +155,24 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 	liveRepos map[string]bool,
-) {
+) bool {
 	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImageRepositoryGVRs, c.SafeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return
+		if kube.IsCRDAbsent(err) {
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("ImageRepository list skipped (403)", "error", err)
+			rep.CarryLedgerWhere(&c.emitted, "imagerepository list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "ImageRepository"
+			})
+			return true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "imagerepository list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImageRepository"
 		})
 		rep.InfraErr(fmt.Errorf("list imagerepositories: %w", err))
-		return
+		return true
 	}
 
 	for i := range items {
@@ -191,6 +216,7 @@ func (c *fluxImgGuardCheck) scanImageRepositories(
 			}
 		}
 	}
+	return false
 }
 
 func (c *fluxImgGuardCheck) scanImagePolicies(
@@ -199,17 +225,24 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 	now time.Time,
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
-) {
+) bool {
 	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImagePolicyGVRs, c.SafeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return
+		if kube.IsCRDAbsent(err) {
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("ImagePolicy list skipped (403)", "error", err)
+			rep.CarryLedgerWhere(&c.emitted, "imagepolicy list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "ImagePolicy"
+			})
+			return true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "imagepolicy list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImagePolicy"
 		})
 		rep.InfraErr(fmt.Errorf("list imagepolicies: %w", err))
-		return
+		return true
 	}
 
 	for i := range items {
@@ -232,6 +265,7 @@ func (c *fluxImgGuardCheck) scanImagePolicies(
 		c.emitWarning(ctx, log, now, fluxImgEventUnhealthy, gvr.GroupVersion().String(), "ImagePolicy", ns, name, obj.GetUID(),
 			fmt.Sprintf("Flux ImagePolicy %s/%s Ready=False >=%s: %s", ns, name, fluxImgNotReadyMinAge, ready.Message))
 	}
+	return false
 }
 
 func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
@@ -241,17 +275,24 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 	rep *probefw.SweepReport,
 	liveFirstSeen map[string]bool,
 	liveAutos map[string]bool,
-) {
+) bool {
 	items, gvr, err := kube.ListFirstGVR(ctx, k8smeta.FluxImageUpdateAutomationGVRs, c.SafeAllUnstructured)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
-			return
+		if kube.IsCRDAbsent(err) {
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			log.V(1).Info("ImageUpdateAutomation list skipped (403)", "error", err)
+			rep.CarryLedgerWhere(&c.emitted, "imageupdateautomation list forbidden (403)", func(_ string, lv []string) bool {
+				return len(lv) > 1 && lv[1] == "ImageUpdateAutomation"
+			})
+			return true
 		}
 		rep.CarryLedgerWhere(&c.emitted, "imageupdateautomation list error", func(_ string, lv []string) bool {
 			return len(lv) > 1 && lv[1] == "ImageUpdateAutomation"
 		})
 		rep.InfraErr(fmt.Errorf("list imageupdateautomations: %w", err))
-		return
+		return true
 	}
 
 	for i := range items {
@@ -293,6 +334,7 @@ func (c *fluxImgGuardCheck) scanImageUpdateAutomations(
 			}
 		}
 	}
+	return false
 }
 
 func (c *fluxImgGuardCheck) recordAutomationRun(key string, obj *unstructured.Unstructured, now time.Time) int {

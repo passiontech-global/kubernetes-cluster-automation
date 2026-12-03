@@ -29,8 +29,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -367,47 +365,23 @@ func (c *volumeSnapshotLifecycleGuardCheck) maybeBounceSnapshotController(
 	if !hasWedgeSignal && kube.PodReadyCond(pod) {
 		return
 	}
+	ctrl := metav1.GetControllerOf(pod)
+	if ctrl == nil {
+		return
+	}
 	podKey := pod.Namespace + "/" + pod.Name
 	ck := probefw.SelfHealKey(CheckNameVolumeSnapshotLifecycleGuard, kube.PodControllerKey(pod))
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: volumeSnapshotControllerCooldown, Now: now})
-	if unverifiable {
-		c.IncError(ctx)
-		return
-	}
-	if !proceed {
-		return
-	}
-
-	ctrl := metav1.GetControllerOf(pod)
 	targetKey := pod.Namespace + "." + ctrl.Name
-	if allowed, reason := heal.TryAcquireTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
-		log.Info("DEFER: snapshot-controller target circuit open",
-			"pod", podKey, "target", targetKey, "reason", reason)
-		return
-	}
-	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
-	switch {
-	case err != nil:
-		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
-			kube.ReleaseWorkloadDisruption(ctx, pod)
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now)
-			log.V(1).Info("DEFER: snapshot-controller eviction absorbed", "pod", podKey, "error", err)
-			return
-		}
-		c.IncError(ctx)
-		log.Error(err, "snapshot-controller eviction failed", "pod", podKey)
-	case refused:
-		heal.RefundGrant(now)
-		heal.RefundTarget(CheckNameVolumeSnapshotLifecycleGuard, targetKey, now)
-		if notFound {
-			log.V(1).Info("DEFER: snapshot-controller pod vanished before eviction", "pod", podKey)
-		} else {
-			log.Info("DEFER: snapshot-controller eviction refused (PDB/hold/quorum)", "pod", podKey)
-		}
-	case evicted:
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard).Inc()
+	if c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:            CheckNameVolumeSnapshotLifecycleGuard,
+		HealKey:          ck,
+		TargetKey:        targetKey,
+		Pod:              pod,
+		Heals:            &c.Heals,
+		Cooldown:         volumeSnapshotControllerCooldown,
+		Now:              now,
+		UseTargetBreaker: true,
+	}) == probefw.EvictApplied {
 		log.Info("EVICT: hung CSI snapshot-controller pod evicted for reschedule", "pod", podKey)
 	}
 }

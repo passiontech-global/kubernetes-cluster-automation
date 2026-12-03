@@ -118,7 +118,9 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 
 	var rep probefw.SweepReport
 	vas, vaErr := c.AllVolumeAttachments(ctx)
+	vaUnknown := false
 	if vaErr != nil {
+		vaUnknown = !kube.IsCRDAbsent(vaErr)
 		if !apierrors.IsForbidden(vaErr) && !kube.IsCRDAbsent(vaErr) {
 			rep.InfraErr(fmt.Errorf("list volumeattachments: %w", vaErr))
 		}
@@ -209,7 +211,9 @@ func (c *csiStaleVolumeInUseGuardCheck) Run(ctx context.Context) probefw.Result 
 				vaKey = node.Name + "/" + matchedPV.Name
 			}
 			vaState := "none"
-			if vaKey != "" {
+			if vaUnknown {
+				vaState = "unknown"
+			} else if vaKey != "" {
 				if va, ok := vaByNodePV[vaKey]; ok {
 					switch {
 					case va.DeletionTimestamp != nil:

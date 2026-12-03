@@ -188,14 +188,21 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 		if ownerSTS != nil {
 			stsName = ownerSTS.Name
 			if ownerSTS.DeletionTimestamp == nil {
+				if kube.IsIntentionallyDownscaled(ownerSTS.Annotations, ownerSTS.Spec.Replicas) {
+					continue
+				}
 				var replicas int32 = 1
 				if ownerSTS.Spec.Replicas != nil {
 					replicas = *ownerSTS.Spec.Replicas
 				}
-				if cand.ord < int(replicas) {
+				var start int32
+				if ownerSTS.Spec.Ordinals != nil {
+					start = ownerSTS.Spec.Ordinals.Start
+				}
+				if cand.ord >= int(start) && cand.ord < int(start)+int(replicas) {
 					continue
 				}
-				reason = fmt.Sprintf("ord_%d>=replicas_%d", cand.ord, replicas)
+				reason = fmt.Sprintf("ord_%d_outside_[%d,%d)", cand.ord, start, int(start)+int(replicas))
 			} else {
 				reason = "sts_terminating"
 			}
@@ -210,8 +217,9 @@ func (c *pvcLifecycleGuardCheck) scanOrphanStatefulSetPVCs(
 			}
 		}
 
-		seenKeep[pvcKey] = true
-		if !probefw.Persisted(&c.orphanSTSSeen, pvcKey, now, orphanSTSPVCMinAge, log) {
+		seenKey := pvcKey + "/" + string(pvc.UID)
+		seenKeep[seenKey] = true
+		if !probefw.Persisted(&c.orphanSTSSeen, seenKey, now, orphanSTSPVCMinAge, log) {
 			continue
 		}
 
@@ -275,12 +283,14 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		if !apierrors.IsNotFound(err) {
 			c.IncError(ctx)
 		}
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		return false
 	}
 	if livePVC.DeletionTimestamp != nil || livePVC.Status.Phase != corev1.ClaimBound ||
+		(pvc.UID != "" && livePVC.UID != pvc.UID) ||
+		(!livePVC.CreationTimestamp.IsZero() && !k8sevents.AgeAtLeast(livePVC.CreationTimestamp.Time, now, orphanSTSPVCMinAge)) ||
 		!strings.EqualFold(strings.TrimSpace(livePVC.Annotations[annoOrphanSTSPVCGC]), "true") {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		return false
 	}
 
@@ -289,7 +299,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.Pods(c.CS, pvc.Namespace))
 		if lerr != nil {
 			c.IncError(ctx)
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			return false
 		}
 		nsPods = listed
@@ -302,7 +312,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		}
 		for _, claim := range kube.PodClaimedPVCs(pod) {
 			if claim == pvc.Name {
-				heal.RefundGrant(now)
+				c.RefundGrant(ctx, now)
 				return false
 			}
 		}
@@ -314,15 +324,23 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		case apierrors.IsNotFound(gerr):
 		case gerr != nil:
 			c.IncError(ctx)
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			return false
 		case liveSTS.DeletionTimestamp == nil:
+			if kube.IsIntentionallyDownscaled(liveSTS.Annotations, liveSTS.Spec.Replicas) {
+				c.RefundGrant(ctx, now)
+				return false
+			}
 			var replicas int32 = 1
 			if liveSTS.Spec.Replicas != nil {
 				replicas = *liveSTS.Spec.Replicas
 			}
-			if cand.ord < int(replicas) {
-				heal.RefundGrant(now)
+			var start int32
+			if liveSTS.Spec.Ordinals != nil {
+				start = liveSTS.Spec.Ordinals.Start
+			}
+			if cand.ord >= int(start) && cand.ord < int(start)+int(replicas) {
+				c.RefundGrant(ctx, now)
 				return false
 			}
 		}
@@ -332,7 +350,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 			listed, lerr := kube.ListAll(ctx, metav1.ListOptions{Limit: probefw.HealthListPageSize}, kube.StatefulSets(c.CS, pvc.Namespace))
 			if lerr != nil {
 				c.IncError(ctx)
-				heal.RefundGrant(now)
+				c.RefundGrant(ctx, now)
 				return false
 			}
 			nsSTSs = listed
@@ -344,12 +362,20 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 			if s.DeletionTimestamp != nil || (s.Name != ownerRef && !stsMatchesPVCPrefix(s, cand.prefix)) {
 				continue
 			}
+			if kube.IsIntentionallyDownscaled(s.Annotations, s.Spec.Replicas) {
+				c.RefundGrant(ctx, now)
+				return false
+			}
 			var replicas int32 = 1
 			if s.Spec.Replicas != nil {
 				replicas = *s.Spec.Replicas
 			}
-			if cand.ord < int(replicas) {
-				heal.RefundGrant(now)
+			var start int32
+			if s.Spec.Ordinals != nil {
+				start = s.Spec.Ordinals.Start
+			}
+			if cand.ord >= int(start) && cand.ord < int(start)+int(replicas) {
+				c.RefundGrant(ctx, now)
 				return false
 			}
 		}
@@ -361,6 +387,7 @@ func (c *pvcLifecycleGuardCheck) maybeGCOrphanSTSPVC(
 		Obj:           livePVC,
 		Action:        "gc-orphan-sts-pvc",
 		Now:           now,
+		Policy:        c.Policy,
 		BudgetGranted: true,
 	}, func(dctx context.Context) error {
 		return c.CS.CoreV1().PersistentVolumeClaims(pvc.Namespace).Delete(

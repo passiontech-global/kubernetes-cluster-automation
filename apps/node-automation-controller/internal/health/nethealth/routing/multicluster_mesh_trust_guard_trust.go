@@ -12,7 +12,6 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -81,7 +80,7 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 		if c.Heals.CooledDown(selfHealKey, mcTrustHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameMultiClusterMeshTrustGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameMultiClusterMeshTrustGuard, targetKey, now); !allowed {
 			log.Info("DEFER: clustermesh bounce target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
@@ -89,7 +88,7 @@ func (c *multiClusterMeshTrustGuardCheck) maybeBounceClusterMeshPod(
 
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameMultiClusterMeshTrustGuard, TargetKey: targetKey, Pod: pod, Cooldown: mcTrustHealCooldown, Now: now})
 		if !deleted {
-			heal.RefundTarget(CheckNameMultiClusterMeshTrustGuard, targetKey, now)
+			c.RefundTarget(ctx, CheckNameMultiClusterMeshTrustGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {
 				return
 			}
@@ -111,24 +110,18 @@ func (c *multiClusterMeshTrustGuardCheck) scanTrustBundles(
 	if c.Dyn == nil {
 		return false
 	}
-	bundles, err := c.SafeAllUnstructured(ctx, mcTrustGVRTrustBundle)
-	switch {
-	case kube.IsCRDAbsent(err):
-		return false
-	case apierrors.IsForbidden(err):
-		log.V(1).Info("WARN: trust-manager Bundle list skipped (403)", "error", err)
-		trustRep.CarryLedgerTo(&c.trustEmitted, "bundle list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "Bundle"
-		})
-		return true
-	case err != nil:
-		summaryRep.InfraErr(fmt.Errorf("list trust bundles: %w", err))
-		trustRep.CarryLedgerTo(&c.trustEmitted, "bundle list error", summaryRep, func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "Bundle"
-		})
-		return true
+	bundles, avail, blocked := c.ListOptionalCRD(ctx, log, mcTrustGVRTrustBundle, probefw.OptionalCRDOpts{
+		Kind:       "Bundle",
+		Rep:        trustRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.trustEmitted,
+		CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "Bundle" },
+	})
+	if !avail || blocked {
+		return blocked
 	}
 
+	bundles = slices.Clone(bundles)
 	slices.SortFunc(bundles, func(a, b unstructured.Unstructured) int {
 		return cmp.Compare(a.GetName(), b.GetName())
 	})
@@ -182,24 +175,18 @@ func (c *multiClusterMeshTrustGuardCheck) scanClusterSPIFFEIDs(
 	if c.Dyn == nil {
 		return false, false
 	}
-	ids, err := c.SafeAllUnstructured(ctx, mcTrustGVRClusterSPIFFEID)
-	switch {
-	case kube.IsCRDAbsent(err):
-		return false, false
-	case apierrors.IsForbidden(err):
-		log.V(1).Info("WARN: ClusterSPIFFEID list skipped (403)", "error", err)
-		trustRep.CarryLedgerTo(&c.trustEmitted, "clusterspiffeid list forbidden (403)", summaryRep, func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "ClusterSPIFFEID"
-		})
-		return true, true
-	case err != nil:
-		summaryRep.InfraErr(fmt.Errorf("list clusterspiffeids: %w", err))
-		trustRep.CarryLedgerTo(&c.trustEmitted, "clusterspiffeid list error", summaryRep, func(_ string, lv []string) bool {
-			return len(lv) > 0 && lv[0] == "ClusterSPIFFEID"
-		})
-		return true, true
+	ids, avail, blocked := c.ListOptionalCRD(ctx, log, mcTrustGVRClusterSPIFFEID, probefw.OptionalCRDOpts{
+		Kind:       "ClusterSPIFFEID",
+		Rep:        trustRep,
+		SummaryRep: summaryRep,
+		Ledger:     &c.trustEmitted,
+		CarryPred:  func(_ string, lv []string) bool { return len(lv) > 0 && lv[0] == "ClusterSPIFFEID" },
+	})
+	if !avail || blocked {
+		return avail, blocked
 	}
 
+	ids = slices.Clone(ids)
 	slices.SortFunc(ids, func(a, b unstructured.Unstructured) int {
 		return cmp.Compare(a.GetName(), b.GetName())
 	})

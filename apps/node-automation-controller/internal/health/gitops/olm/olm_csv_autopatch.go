@@ -133,6 +133,11 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 		// unverifiable. Drift that re-appears mid-cooldown (OLM
 		// re-asserting the bundle) waits out the window — an OLM
 		// upgrade is exactly when the mutex/budget protection is for.
+		// SSA ping-pong defense: a Git-applied CSV (a kustomize-
+		// controller manager on the object) re-asserts the Git spec
+		// every reconcile — the deployments restore past the loop
+		// threshold is the Heal-Revert Loop. Routed through MutationOpts.FluxKind
+		// so dry-run/self-heal suppression runs before FluxPatchGate.
 		key := csv.GetNamespace() + "/" + csv.GetName()
 		proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Obj: csv, AnnoKey: olmCSVPatchHealAnno, Heals: &p.csvPatched, Key: key, Cooldown: olmCSVPatchCooldown, Now: now})
 		if unverifiable {
@@ -140,20 +145,6 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			continue
 		}
 		if !proceed {
-			continue
-		}
-		// SSA ping-pong defense: a Git-applied CSV (a kustomize-
-		// controller manager on the object) re-asserts the Git spec
-		// every reconcile — the deployments restore past the loop
-		// threshold is the Heal-Revert Loop. Skip + report; the
-		// spec belongs in Git.
-		if !heal.FluxPatchGate("csv", csv, key, now) {
-			// Gate proceeded (grant consumed) but the revert-loop
-			// guard refuses the write — no patch executes, so the
-			// grant goes back (refund-on-skip contract).
-			heal.RefundGrant(now)
-			log.Info("skip heal: Flux Heal-Revert Loop detected — olm csv spec patch deferred",
-				"csv", key)
 			continue
 		}
 		// Patch (not Update): the controller's RBAC on
@@ -195,7 +186,7 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			p.IncError(ctx)
 			// Marshal failed BEFORE the patch was attempted — no
 			// mutation executed, hand the grant back.
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			continue
 		}
 		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
@@ -204,6 +195,9 @@ func (p *olmHealthCheck) autoPatchOperatorCSVs(ctx context.Context,
 			Action:        "autopatch-olm-csv",
 			Now:           now,
 			BudgetGranted: true,
+			FluxKind:      "csv",
+			FluxKey:       key,
+			Policy:        p.Policy,
 		}, func(pctx context.Context) error {
 			_, err := p.Dyn.Resource(olmCSVGVR).
 				Namespace(csv.GetNamespace()).Patch(pctx, csv.GetName(),

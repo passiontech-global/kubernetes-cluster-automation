@@ -54,11 +54,18 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 			want = "StatefulSet"
 		case opts.allowRollout && strings.EqualFold(opts.declaredKind, "Rollout"):
 			want = "Rollout"
+		default:
+			// Unrecognized explicit scaleTargetRef.kind (e.g., Rollout on HPA,
+			// ReplicaSet, or custom scalable CRD): never fall back to searching
+			// all kinds, which could scale an unrelated same-named workload (H37b).
+			log.Info("SKIP: "+opts.sourceLabel+" zero-rescue — unsupported scaleTargetRef.kind",
+				"target", opts.ns+"/"+opts.targetName, "kind", opts.declaredKind)
+			return false
 		}
 	}
 	if opts.allowRollout && want == "" {
-		log.Info("WARN: "+opts.sourceLabel+" zero-rescue — scaleTargetRef.kind unknown/missing, target resolution falls back to census order",
-			"target", opts.ns+"/"+opts.targetName, "kind", opts.declaredKind)
+		log.Info("WARN: "+opts.sourceLabel+" zero-rescue — scaleTargetRef.kind missing, target resolution falls back to census order",
+			"target", opts.ns+"/"+opts.targetName)
 	}
 
 	var annotations map[string]string
@@ -132,19 +139,13 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 	}
 
 	gateTarget := opts.checkName + ":" + opts.ns + "/" + kind + "/" + opts.targetName
-	if targetObj != nil && !heal.FluxPatchGate(strings.ToLower(kind), targetObj, gateTarget, now) {
-		heal.RefundGrant(now)
-		log.Info("SKIP: "+opts.sourceLabel+" cold-start rescue blocked by flux conflict gate",
-			"target", kind+" "+opts.ns+"/"+opts.targetName)
-		return false
-	}
 
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{"resourceVersion": rv},
 		"spec":     map[string]any{"replicas": opts.rescue},
 	})
 	if err != nil {
-		heal.RefundGrant(now)
+		d.RefundGrant(ctx, now)
 		return false
 	}
 
@@ -155,6 +156,9 @@ func rescueZeroScaleTarget(ctx context.Context, d *probefw.Deps,
 		Action:        "rescue-zero-scale-target",
 		Now:           now,
 		BudgetGranted: true,
+		FluxKind:      strings.ToLower(kind),
+		FluxKey:       gateTarget,
+		Policy:        d.Policy,
 	}, func(pctx context.Context) error {
 		var perr error
 		switch kind {

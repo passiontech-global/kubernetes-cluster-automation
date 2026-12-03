@@ -142,8 +142,12 @@ func (c *pvcAutoExpandCheck) Run(ctx context.Context) probefw.Result {
 		inodeBreaches = parsePVCAutoExpandBreaches(inodeSamples, pvcInodeMinFreeRatio)
 	}
 
-	// Reset runaway tracking for recovered/absent/expired PVCs (including paused ones).
-	c.pruneExpandHistory(ctx, now, bytesBreaches, inodeBreaches)
+	// Reset runaway tracking for recovered/absent/expired PVCs (including paused ones)
+	// only when both Prometheus queries succeeded so transient query errors do not
+	// wipe runaway pause history (M15).
+	if bytesErr == nil && inodeErr == nil {
+		c.pruneExpandHistory(ctx, now, bytesBreaches, inodeBreaches)
+	}
 
 	var bytesRep, inodeRep, summaryRep probefw.SweepReport
 	if bytesErr == nil && len(bytesBreaches) == 0 {

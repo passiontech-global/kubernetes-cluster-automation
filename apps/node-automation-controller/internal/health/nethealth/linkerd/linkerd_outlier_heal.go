@@ -103,12 +103,7 @@ func (p *linkerdOutlierGuardCheck) maybeEvictOutlier(ctx context.Context,
 		log.Error(err, "linkerd outlier pod eviction failed", "pod", podKey)
 		return
 	case refused:
-		// PDB 429, a local-remediation hold, or the sweep's
-		// one-disruption reservation — every refused shape delivered
-		// no heal, so the AllowedV gate's grant goes back (a
-		// PDB-held sweep must not burn the fleet budget every
-		// cycle).
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: outlier eviction refused — keeping pod alive",
 			"pod", podKey)
 		return

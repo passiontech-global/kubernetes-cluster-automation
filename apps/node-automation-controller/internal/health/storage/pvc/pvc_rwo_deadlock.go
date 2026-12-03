@@ -12,6 +12,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
@@ -178,7 +179,9 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 			continue
 		}
 
-		// Find an older pod from the same Deployment still holding the PVC on a live node.
+		// Find an older pod from a DIFFERENT ReplicaSet of the same Deployment
+		// still holding the PVC on a live node (H8).
+		newCtrl := metav1.GetControllerOf(newPod)
 		var oldPod *corev1.Pod
 		for _, pod := range claimPods {
 			if pod.UID == newPod.UID && pod.Name == newPod.Name {
@@ -188,6 +191,10 @@ func (c *pvcLifecycleGuardCheck) scanRWORollingUpdateDeadlocks(
 				continue
 			}
 			if podDep(pod) != depKey {
+				continue
+			}
+			oldCtrl := metav1.GetControllerOf(pod)
+			if newCtrl == nil || oldCtrl == nil || oldCtrl.Kind != "ReplicaSet" || newCtrl.Kind != "ReplicaSet" || oldCtrl.UID == newCtrl.UID {
 				continue
 			}
 			if oldPod == nil || pod.CreationTimestamp.Before(&oldPod.CreationTimestamp) {
@@ -253,7 +260,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 	deleted, err := heal.DeletePod(ctx, c.CS, &c.rwoHeals, ck, oldPod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			kube.ReleaseWorkloadDisruption(ctx, oldPod)
 			log.V(1).Info("WARN: RWO deadlock pod delete forbidden", "pod", oldPod.Namespace+"/"+oldPod.Name)
 			return
@@ -263,7 +270,7 @@ func (c *pvcLifecycleGuardCheck) maybeDeleteOldRWOPod(
 		return
 	}
 	if !deleted {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		return
 	}
 	log.Info("ACTION: deleted old RWO-holding pod to unblock Deployment RollingUpdate",

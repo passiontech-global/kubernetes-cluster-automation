@@ -175,6 +175,9 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 		rep.CarryLedgerWhere(&c.emitted, "prometheus pvc query failed", func(_ string, lv []string) bool {
 			return len(lv) > 0 && lv[0] == "elasticsearch"
 		})
+		if sw.Err != nil {
+			rep.InfraErr(sw.Err)
+		}
 		return
 	}
 	pvcSamples := sw.At(0).Samples
@@ -228,9 +231,13 @@ func (c *dsWedgeGuardCheck) checkElasticsearch(
 		epKey := ep.ns + "/" + ep.svcName
 		blockedIndices, qerr := c.fetchESReadOnlyIndices(ctx, ep.baseURL)
 		if qerr != nil {
-			// Preserve any prior streak on transient HTTP/probe failures
-			// without advancing it toward unblock.
+			// Preserve any prior streak and emitted gauge on transient HTTP/probe
+			// failures without advancing toward unblock (M15).
 			liveStreaks[epKey] = true
+			rep.CarryLedgerWhere(&c.emitted, "elasticsearch probe error", func(k string, _ []string) bool {
+				return k == "es/"+epKey
+			})
+			rep.InfraErr(fmt.Errorf("elasticsearch probe %s: %w", epKey, qerr))
 			log.V(1).Info("elasticsearch settings probe failed", "service", epKey, "error", qerr)
 			continue
 		}
@@ -330,7 +337,9 @@ func (c *dsWedgeGuardCheck) httpClientOrDefault() *http.Client {
 
 func (c *dsWedgeGuardCheck) fetchESReadOnlyIndices(ctx context.Context, baseURL string) ([]string, error) {
 	url := strings.TrimRight(baseURL, "/") + "/_all/_settings?filter_path=*.settings.index.blocks.read_only_allow_delete"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, dsWedgeDefaultHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -397,14 +406,16 @@ func (c *dsWedgeGuardCheck) unblockESReadOnly(
 		obj.Name = ep.svcName
 	}
 	if heal.CheckDryRunAt(ctx, c.CS, &obj, "es-unblock-readonly", now) {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		return
 	}
 
 	putURL := strings.TrimRight(ep.baseURL, "/") + "/_all/_settings"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, strings.NewReader(`{"index.blocks.read_only_allow_delete":null}`))
+	reqCtx, cancel := context.WithTimeout(ctx, dsWedgeDefaultHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, putURL, strings.NewReader(`{"index.blocks.read_only_allow_delete":null}`))
 	if err != nil {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
 		return
 	}
@@ -432,17 +443,33 @@ func (c *dsWedgeGuardCheck) checkKafkaAndValkey(
 	now time.Time,
 	rep *probefw.SweepReport,
 ) {
-	hasKafka, hasValkey := c.detectKafkaAndValkeyPresence(ctx)
-	if !hasKafka && !hasValkey {
+	hasKafka, hasValkey, podErr, svcErr := c.detectKafkaAndValkeyPresence(ctx)
+	if podErr != nil && !apierrors.IsForbidden(podErr) {
+		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+	}
+	if svcErr != nil && !apierrors.IsForbidden(svcErr) {
+		rep.InfraErr(fmt.Errorf("list services: %w", svcErr))
+	}
+	presenceIncomplete := podErr != nil || svcErr != nil
+	if !hasKafka && presenceIncomplete {
+		rep.CarryLedgerWhere(&c.emitted, "kafka presence check failed", func(_ string, lv []string) bool {
+			return len(lv) > 0 && lv[0] == "kafka"
+		})
+	} else if !hasKafka {
 		c.kafkaFirstSeen.Prune(func(string) bool { return false })
+	}
+	if !hasValkey && presenceIncomplete {
+		rep.CarryLedgerWhere(&c.emitted, "valkey presence check failed", func(_ string, lv []string) bool {
+			return len(lv) > 3 && lv[0] == "valkey" && lv[3] != dsWedgeReasonBgsaveMisconf
+		})
+	}
+	if !hasKafka && !hasValkey {
 		return
 	}
 
 	var queries []probefw.PromSweepQuery
 	if hasKafka {
 		queries = append(queries, probefw.PromSweepQuery{Name: "kafka_urp", Query: dsWedgeKafkaURPQuery, Optional: true})
-	} else {
-		c.kafkaFirstSeen.Prune(func(string) bool { return false })
 	}
 	if hasValkey {
 		queries = append(queries,
