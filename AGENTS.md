@@ -60,6 +60,10 @@ hadolint apps/*/Dockerfile
 moon run :format :vet :lint :lint-dockerfile :test :build
 ```
 
+`lefthook.yml` runs the same six targets as `pre-commit`/`pre-push` hooks
+through `mise exec --`; `post-merge` reinstalls the mise toolchain, each
+module's Go deps, and the hooks themselves.
+
 Release: per-app, tag `<app>/vX.Y.Z`; workflows under
 `.github/workflows/release-<app>.yml` fire on `apps/<app>/**` (plus
 the `libs/hostkit` subpackages each app actually imports — keep those

@@ -65,6 +65,27 @@ A committed `go.work` covers all five modules (the three apps plus
 from the repo root. CI sets `GOWORK=off`, keeping release builds on
 per-module dependency resolution.
 
+## Git hooks
+
+`lefthook` (pinned in `mise.toml`) enforces the same gate as CI locally:
+
+```sh
+mise install                 # also runs `lefthook install` (mise postinstall hook)
+mise run setup               # re-install .git/hooks after cloning/upgrading
+```
+
+| Hook         | Runs (moon targets, as CI does)                                |
+| ------------ | -------------------------------------------------------------- |
+| `pre-commit` | `:format`, `:lint`, `:lint-dockerfile`, `:vet`, `:build`, `:test` |
+| `pre-push`   | same six — catches commits made with `LEFTHOOK=0` / GUI clients    |
+| `post-merge` | `mise install` + `GOWORK=off go mod download` in each module + `lefthook install` |
+
+moon's task cache keeps a clean run near-instant and re-executes only
+affected projects after an edit (a full cold six-target pass is ~2 min).
+Hooks run through `mise exec --`, so the pinned toolchain is used even when
+the invoking shell has none activated. Skip once with `LEFTHOOK=0 git
+commit …`.
+
 ## Releases
 
 Per-app, independent of each other. Tag scheme: `<app>/vX.Y.Z`.

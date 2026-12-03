@@ -15,7 +15,7 @@
 # Source-tree files no Dockerfile consumes: go build ignores _test.go
 # and testdata/ (and none of these images run tests), *.md ships in the
 # build stage only via whole-dir COPYs, go.work must stay OUT so builds
-# run in plain module mode like CI, and mise/.golangci are dev-only.
+# run in plain module mode like CI, and mise/.golangci/lefthook are dev-only.
 **/*_test.go
 **/testdata/
 **/*.md
@@ -23,6 +23,7 @@ go.work*
 mise.toml
 .golangci.yml
 cliff.toml
+lefthook.yml
 **/moon.yml
 **/Dockerfile
 **/.ko.yaml

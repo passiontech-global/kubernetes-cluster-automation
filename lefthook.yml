@@ -1,0 +1,103 @@
+# Git hooks — mirror of the CI gate (.github/workflows/ci.yml), run through
+# the same moon tasks, so a passing hook means a passing PR gate.
+#
+#   pre-commit  format + lint (+ hadolint) + vet + build + test
+#   pre-push    same six, unconditionally (commits made with LEFTHOOK=0 or in
+#               a GUI client never ran pre-commit)
+#   post-merge  mise install + per-module `go mod download` + hook sync
+#
+# Cost is bounded by moon's task cache: a run with nothing changed is ~1s, an
+# edit re-executes only the affected projects (and their dependents).
+# `mise exec --` resolves the pinned go/moon/golangci-lint/hadolint instead
+# of trusting the caller's PATH, so hooks also work from GUI git clients.
+# One-off skip: `LEFTHOOK=0 git commit ...` / `LEFTHOOK=0 git push`.
+# Install: `mise install` (mise postinstall hook) or `mise run setup`.
+
+min_version: 2.2.4
+
+output:
+  - meta
+  - success
+
+# pre-commit and pre-push deliberately run the whole CI gate (not just
+# `--affected`): moon's own task cache already skips what did not change, and
+# CI's main-branch gate is unconditional, so the hooks must be too — a commit
+# touching only .md/CI yaml still has to typecheck the workspace. pre-push
+# repeats it because commits made in a GUI client or with LEFTHOOK=0 skip
+# pre-commit.
+pre-commit:
+  jobs:
+    - name: format
+      run: mise exec -- moon run :format
+      fail_text: |
+        Formatting drift (gofmt/gci via `golangci-lint fmt`).
+        Fix with: mise exec -- golangci-lint fmt .
+    - name: lint
+      run: mise exec -- moon run :lint :lint-dockerfile
+      fail_text: |
+        golangci-lint / hadolint findings. Reproduce one project with:
+        mise exec -- moon run <project>:lint <project>:lint-dockerfile
+    - name: vet
+      run: mise exec -- moon run :vet
+      fail_text: |
+        `go vet` findings. Reproduce one project with:
+        mise exec -- moon run <project>:vet
+    - name: build
+      run: mise exec -- moon run :build
+    - name: test
+      run: mise exec -- moon run :test
+
+pre-push:
+  jobs:
+    - name: format
+      run: mise exec -- moon run :format
+      fail_text: |
+        Formatting drift (gofmt/gci via `golangci-lint fmt`).
+        Fix with: mise exec -- golangci-lint fmt .
+    - name: lint
+      run: mise exec -- moon run :lint :lint-dockerfile
+      fail_text: |
+        golangci-lint / hadolint findings. Reproduce one project with:
+        mise exec -- moon run <project>:lint <project>:lint-dockerfile
+    - name: vet
+      run: mise exec -- moon run :vet
+      fail_text: |
+        `go vet` findings. Reproduce one project with:
+        mise exec -- moon run <project>:vet
+    - name: build
+      run: mise exec -- moon run :build
+    - name: test
+      run: mise exec -- moon run :test
+
+# Fires after a merge or a non-rebase `git pull` — the points where the
+# working tree changes without the developer running anything. Idempotent:
+# mise install no-ops when every pinned tool is present, `go mod download`
+# only fetches modules missing from the cache.
+post-merge:
+  jobs:
+    - name: toolchain
+      run: mise install
+      fail_text: |
+        `mise install` failed — the pinned toolchain (go, moon,
+        golangci-lint, hadolint, lefthook, ko, git-cliff) is incomplete,
+        so the hook gate cannot run. Re-run `mise install` and check the
+        error (network/proxy or a bad version pin in mise.toml).
+    - name: go-modules
+      run: |
+        # One independent module per app/lib (committed go.work). Download
+        # per module with its own resolution, like CI (GOWORK=off), so the
+        # workspace sums are not rewritten behind the `go work sync` drift
+        # check in .github/actions/setup-workspace/action.yml.
+        status=0
+        for m in libs/hostkit libs/jinja apps/webhook-dispatcher \
+                 apps/node-automation-controller apps/node-host-agent; do
+          (cd "$m" && GOWORK=off go mod download) || {
+            status=1
+          }
+        done
+        exit $status
+      fail_text: |
+        Module dependency download failed — a build/test would fail on a
+        missing module. Re-run `cd <module> && GOWORK=off go mod download`.
+    - name: hooks
+      run: mise exec -- lefthook install
