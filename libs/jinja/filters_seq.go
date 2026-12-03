@@ -213,11 +213,11 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 			allInts = false
 		}
 	}
-	if allInts {
-		return unionInt64Seqs(seed, rest, totalLen, elems)
-	}
 	if allStrings {
 		return unionStrSeqs(seed, rest, totalLen, elems)
+	}
+	if allInts {
+		return unionInt64Seqs(seed, rest, totalLen, elems)
 	}
 	out, err := appendUniqueBudget(nil, seed.sliceAny(), maxSeqElems, "union", ops)
 	if err != nil {
@@ -334,7 +334,7 @@ func seqAllStrings(sv seqView) bool {
 
 func seqAllInt64s(sv seqView) bool {
 	if sv.kind == seqStr {
-		return len(sv.strVal) == 0
+		return false
 	}
 	return allPlain[int64](sv.anyVal)
 }

@@ -988,6 +988,21 @@ func TestRegexReplaceBackrefAmplification(t *testing.T) {
 			t.Fatalf("expandStringBounded(%q) = %q, want %q", tmpl, b.String(), want)
 		}
 	}
+
+	dupRe := regexp.MustCompile(`(?P<x>[a-z]+)|(?P<x>\d+)`)
+	for _, s := range []string{"123", "abc"} {
+		m := dupRe.FindStringSubmatchIndex(s)
+		for _, tmpl := range []string{"${x}", "$x", "[$x]"} {
+			want := string(dupRe.ExpandString(nil, tmpl, s, m))
+			var b strings.Builder
+			if err := expandStringBounded(dupRe, &b, tmpl, s, m); err != nil {
+				t.Fatalf("expandStringBounded dup(%q, %q) unexpected err: %v", s, tmpl, err)
+			}
+			if b.String() != want {
+				t.Fatalf("expandStringBounded dup(%q, %q) = %q, want %q", s, tmpl, b.String(), want)
+			}
+		}
+	}
 }
 
 // F2: in, not in, ==, !=, and list.index() must enforce renderBudget.seqOps

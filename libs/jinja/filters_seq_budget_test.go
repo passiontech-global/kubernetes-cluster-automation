@@ -408,3 +408,29 @@ func TestR4StringSliceAndSelectInFastPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestSeqAllInt64sEmptyStringSlice(t *testing.T) {
+	emptyStr := seqView{kind: seqStr, strVal: []string{}}
+	if seqAllInt64s(emptyStr) {
+		t.Fatal("seqAllInt64s(empty seqStr) = true, want false")
+	}
+	if !seqAllStrings(emptyStr) {
+		t.Fatal("seqAllStrings(empty seqStr) = false, want true")
+	}
+	nonEmptyStr := seqView{kind: seqStr, strVal: []string{"a"}}
+	if seqAllInt64s(nonEmptyStr) {
+		t.Fatal("seqAllInt64s(non-empty seqStr) = true, want false")
+	}
+
+	got, err := renderBounded(t, `{{ a | union(b) | to_json }}|{{ a | union(c) | to_json }}`, map[string]any{
+		"a": []string{},
+		"b": []string{},
+		"c": []any{int64(1), int64(2)},
+	})
+	if err != nil {
+		t.Fatalf("union on empty []string{} failed: %v", err)
+	}
+	if got != "[]|[1,2]" {
+		t.Fatalf("union on empty []string{} = %q, want %q", got, "[]|[1,2]")
+	}
+}

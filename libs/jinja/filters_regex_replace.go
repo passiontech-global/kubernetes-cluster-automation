@@ -211,13 +211,23 @@ func expandStringBounded(re *regexp.Regexp, b *strings.Builder, template, src st
 			continue
 		}
 		template = rest
-		idx := num
-		if idx < 0 {
-			idx = re.SubexpIndex(name)
+		if num >= 0 {
+			if 2*num+1 < len(match) && match[2*num] >= 0 {
+				if err := writeBounded(src[match[2*num]:match[2*num+1]]); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		if idx >= 0 && 2*idx+1 < len(match) && match[2*idx] >= 0 {
-			if err := writeBounded(src[match[2*idx]:match[2*idx+1]]); err != nil {
-				return err
+		// Match (*regexp.Regexp).ExpandString: pick the first participating
+		// capture group with the given name so duplicate named groups across
+		// alternations resolve to whichever branch matched.
+		for i, subName := range re.SubexpNames() {
+			if subName == name && 2*i+1 < len(match) && match[2*i] >= 0 {
+				if err := writeBounded(src[match[2*i]:match[2*i+1]]); err != nil {
+					return err
+				}
+				break
 			}
 		}
 	}

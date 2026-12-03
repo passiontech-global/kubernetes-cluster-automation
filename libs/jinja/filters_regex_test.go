@@ -247,3 +247,43 @@ func TestScanRegexBatchesMultiBatch(t *testing.T) {
 		t.Fatalf("regex_replace multi-batch len=%d, want %d", len(gotReplace), len(wantReplace))
 	}
 }
+
+func TestRegexReplaceDuplicateNamedCaptureGroups(t *testing.T) {
+	cases := []struct {
+		name string
+		tpl  string
+		want string
+	}{
+		{
+			name: "second_alternation_matches",
+			tpl:  `{{ '123' | regex_replace('(?P<x>[a-z]+)|(?P<x>\\d+)', '${x}') }}`,
+			want: "123",
+		},
+		{
+			name: "first_alternation_matches",
+			tpl:  `{{ 'abc' | regex_replace('(?P<x>[a-z]+)|(?P<x>\\d+)', '$x') }}`,
+			want: "abc",
+		},
+		{
+			name: "mixed_alternations_across_multiple_matches",
+			tpl:  `{{ 'abc-123' | regex_replace('(?P<x>[a-z]+)|(?P<x>\\d+)', '[$x]') }}`,
+			want: "[abc]-[123]",
+		},
+		{
+			name: "multiple_participating_same_name_picks_first",
+			tpl:  `{{ 'ab' | regex_replace('(?P<x>a)(?P<x>b)', '${x}') }}`,
+			want: "a",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := renderBounded(t, tc.tpl, nil)
+			if err != nil {
+				t.Fatalf("render failed: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
