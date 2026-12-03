@@ -43,12 +43,12 @@ subsystem has no env gate.
 
 ### `cmd/agent`
 
-- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:159`
+- `NODE_HOST_AGENT_HOST_ROOT` — `main.go:160`
 - `NODE_HOST_AGENT_HUBSYNC_LOCAL_BINARY` — `localbin.go:20`
-- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:297`
-- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:225`
-- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:90`
-- `NODE_HOST_AGENT_STANDALONE` — `main.go:150`
+- `NODE_HOST_AGENT_PPROF_BIND_ADDRESS` — `main.go:301`
+- `NODE_HOST_AGENT_PROC_ROOT` — `main.go:229`
+- `NODE_HOST_AGENT_REQUEST_TIMEOUT` — `main.go:91`
+- `NODE_HOST_AGENT_STANDALONE` — `main.go:151`
 - `NODE_HOST_AGENT_TEXTFILE_INTERVAL` — `wiring.go:264`
 
 ### `internal/ops/nebulasign`
@@ -62,14 +62,14 @@ subsystem has no env gate.
 
 ### `internal/platform/hostctx`
 
-- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `deps_env.go:115`
-- `NODE_HOST_AGENT_JOURNAL_DIRS` — `deps_env.go:91`
-- `NODE_HOST_AGENT_JOURNAL_UNREADABLE_NEEDED` — `deps_env.go:109`
-- `NODE_HOST_AGENT_NODE_NAME` — `deps_env.go:119, hostctx.go:30`
-- `NODE_HOST_AGENT_TEXTFILE_DIR` — `deps_env.go:117`
-- `NODE_HOST_AGENT_WATCHDOG_CONF` — `deps_env.go:71`
-- `NODE_HOST_AGENT_WATCHDOG_LOG` — `deps_env.go:102`
-- `NODE_HOST_AGENT_WATCHDOG_STATE_DIR` — `deps_env.go:100`
+- `NODE_HOST_AGENT_HOSTCONFIG_VARS_DIR` — `deps_env.go:120`
+- `NODE_HOST_AGENT_JOURNAL_DIRS` — `deps_env.go:95`
+- `NODE_HOST_AGENT_JOURNAL_UNREADABLE_NEEDED` — `deps_env.go:114`
+- `NODE_HOST_AGENT_NODE_NAME` — `deps_env.go:124, hostctx.go:31`
+- `NODE_HOST_AGENT_TEXTFILE_DIR` — `deps_env.go:122`
+- `NODE_HOST_AGENT_WATCHDOG_CONF` — `deps_env.go:75`
+- `NODE_HOST_AGENT_WATCHDOG_LOG` — `deps_env.go:106`
+- `NODE_HOST_AGENT_WATCHDOG_STATE_DIR` — `deps_env.go:104`
 
 ### `internal/platform/promfile`
 
