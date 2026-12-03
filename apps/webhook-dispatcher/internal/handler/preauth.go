@@ -1,31 +1,14 @@
-// preauth.go — pre-authentication admission controls, per-IP rate
-// limiting (with right-to-left trusted-proxy hop walking), bounded
-// body buffering, and HMAC verification paths (split out of handler.go
-// to keep files <= 600 LOC).
+// preauth.go — pre-authentication admission controls, bounded body
+// buffering, and HMAC verification paths (delegating IP resolution to
+// ipextract.go and pre-auth concurrency/byte budgeting to preauth_limiter.go).
 package handler
 
 import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
-	"net"
 	"net/http"
-	"net/netip"
-	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
-)
-
-const (
-	// maxPreAuthRequests and maxPreAuthBytes bound concurrent
-	// pre-verification buffered reads on handled events so an
-	// unauthenticated flood of valid-format bogus signatures cannot
-	// bypass reqSem and OOM the process, while keeping reqSem isolated
-	// for verified deliveries.
-	maxPreAuthRequests  = 256
-	maxPreAuthBytes     = 32 << 20 // 32 MiB
-	preAuthReadDeadline = 5 * time.Second
 )
 
 var errPreAuthBudget = errors.New("pre-auth body byte budget exceeded")
@@ -84,201 +67,14 @@ func (w *cappedBodyWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (h *Handler) effectiveMaxPreAuthPerIP() int {
-	if h.maxPreAuthPerIP > 0 {
-		return h.maxPreAuthPerIP
-	}
-	return DefaultMaxPreAuthPerIP
-}
-
-func normalizeProxyPrefix(pfx netip.Prefix) netip.Prefix {
-	if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
-		return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
-	}
-	return pfx
-}
-
-func (h *Handler) isTrustedProxy(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, pfx := range h.trustedProxyCIDRs {
-		if normalizeProxyPrefix(pfx).Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseRemotePeer(remoteAddr string) (host string, addr netip.Addr, ok bool) {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil || host == "" {
-		host = remoteAddr
-	}
-	if a, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
-		return host, a.Unmap(), true
-	}
-	return host, netip.Addr{}, false
-}
-
-func parseClientAddr(raw string) (netip.Addr, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return netip.Addr{}, false
-	}
-	if strings.HasPrefix(s, "[") {
-		if strings.HasSuffix(s, "]") {
-			if a, err := netip.ParseAddr(s[1 : len(s)-1]); err == nil && a.Zone() == "" && a.Is6() {
-				return a.Unmap(), true
-			}
-			return netip.Addr{}, false
-		}
-		if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
-			if a, err := netip.ParseAddr(host); err == nil && a.Zone() == "" && a.Is6() {
-				return a.Unmap(), true
-			}
-		}
-		return netip.Addr{}, false
-	}
-	if a, err := netip.ParseAddr(s); err == nil && a.Zone() == "" {
-		return a.Unmap(), true
-	}
-	if host, _, err := net.SplitHostPort(s); err == nil && host != "" {
-		if a, err := netip.ParseAddr(host); err == nil && a.Zone() == "" {
-			return a.Unmap(), true
-		}
-	}
-	return netip.Addr{}, false
-}
-
-// clientIPFromXFF walks X-Forwarded-For hops right-to-left without
-// allocating a hop slice, stripping trusted proxy hops until the first
-// untrusted client IP is reached. An invalid or empty segment fails
-// closed (returns false) so the caller falls back to
-// CF-Connecting-IP/peerAddr instead of bucketing traffic onto a
-// trusted proxy IP.
-func (h *Handler) clientIPFromXFF(values []string) (netip.Addr, bool) {
-	var lastTrusted netip.Addr
-	haveTrusted := false
-	for vi := len(values) - 1; vi >= 0; vi-- {
-		v := values[vi]
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		for {
-			comma := strings.LastIndexByte(v, ',')
-			hop := v
-			if comma >= 0 {
-				hop = v[comma+1:]
-			}
-			addr, ok := parseClientAddr(hop)
-			if !ok {
-				return netip.Addr{}, false
-			}
-			if !h.isTrustedProxy(addr) {
-				return addr, true
-			}
-			lastTrusted = addr
-			haveTrusted = true
-			if comma < 0 {
-				break
-			}
-			v = v[:comma]
-		}
-	}
-	return lastTrusted, haveTrusted
-}
-
-// clientIP returns the peer IP used for pre-auth rate limiting.
-// When TRUSTED_PROXY_CIDRS is empty or the TCP peer is outside it,
-// proxy headers are ignored to prevent IP spoofing.
-func (h *Handler) clientIP(r *http.Request) string {
-	peerHost, peerAddr, hasPeerAddr := parseRemotePeer(r.RemoteAddr)
-	if len(h.trustedProxyCIDRs) == 0 || !hasPeerAddr || !h.isTrustedProxy(peerAddr) {
-		if hasPeerAddr {
-			return peerAddr.String()
-		}
-		return peerHost
-	}
-	xff := r.Header.Values("X-Forwarded-For")
-	hasXFF := false
-	for _, v := range xff {
-		if strings.TrimSpace(v) != "" {
-			hasXFF = true
-			break
-		}
-	}
-	if hasXFF {
-		if ip, ok := h.clientIPFromXFF(xff); ok {
-			return ip.String()
-		}
-	}
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		if addr, ok := parseClientAddr(cf); ok {
-			return addr.String()
-		}
-	}
-	return peerAddr.String()
-}
-
 func (h *Handler) acquirePreAuth(w http.ResponseWriter, r *http.Request,
 	delivery, eventMetric string) (func(), bool) {
-	select {
-	case h.preAuthSem <- struct{}{}:
-	default:
-		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthSem)
+	release, reason, ok := h.preAuth.acquire(w, r, h.ipResolver)
+	if !ok {
+		h.refuseAdmission(w, r, delivery, eventMetric, reason)
 		return nil, false
 	}
-	ip := h.clientIP(r)
-	limit := h.effectiveMaxPreAuthPerIP()
-	h.preAuthIPMu.Lock()
-	if h.preAuthByIP == nil {
-		h.preAuthByIP = make(map[string]int)
-	}
-	cur := h.preAuthByIP[ip]
-	if cur >= limit {
-		h.preAuthIPMu.Unlock()
-		<-h.preAuthSem
-		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthIP)
-		return nil, false
-	}
-	h.preAuthByIP[ip] = cur + 1
-	h.preAuthIPMu.Unlock()
-
-	if h.preAuthDeadline > 0 {
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.preAuthDeadline))
-	}
-
-	var released atomic.Bool
-	return func() {
-		if !released.CompareAndSwap(false, true) {
-			return
-		}
-		h.preAuthIPMu.Lock()
-		if n := h.preAuthByIP[ip]; n <= 1 {
-			delete(h.preAuthByIP, ip)
-		} else {
-			h.preAuthByIP[ip] = n - 1
-		}
-		h.preAuthIPMu.Unlock()
-		<-h.preAuthSem
-	}, true
-}
-
-func (h *Handler) tryReservePreAuthBytes(n int64) bool {
-	if n <= 0 {
-		return true
-	}
-	for {
-		cur := h.preAuthBytes.Load()
-		if cur+n > h.preAuthMaxBytes {
-			return false
-		}
-		if h.preAuthBytes.CompareAndSwap(cur, cur+n) {
-			return true
-		}
-	}
+	return release, true
 }
 
 // isDraining reports whether Wait has initiated shutdown drain so
@@ -423,13 +219,13 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 	defer releaseBuf()
 
 	initCap := int64(cap(cw.buf))
-	if !h.tryReservePreAuthBytes(initCap) {
+	if !h.preAuth.tryReserveBytes(initCap) {
 		releasePreAuthSlot()
 		h.refuseAdmission(w, r, delivery, eventMetric, refusalPreAuthBytes)
 		return payload{}, false
 	}
 	cw.reserved = initCap
-	cw.reserve = h.tryReservePreAuthBytes
+	cw.reserve = h.preAuth.tryReserveBytes
 	preAuthHeld := true
 	releasePreAuth := func() {
 		if !preAuthHeld {
@@ -437,7 +233,7 @@ func (h *Handler) readAndVerifyHandled(w http.ResponseWriter, r *http.Request,
 		}
 		preAuthHeld = false
 		if cw.reserved > 0 {
-			h.preAuthBytes.Add(-cw.reserved)
+			h.preAuth.releaseBytes(cw.reserved)
 			cw.reserved = 0
 		}
 		releasePreAuthSlot()

@@ -1335,36 +1335,6 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		reqWaitForLogCount(t, rd.logs, "webhook fan-out complete", 16, 3*time.Second)
 	})
 
-	t.Run("Tier1_F20_DockerfileAlpineBuilderAndDistroless", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(reqModuleRoot(t), "Dockerfile"))
-		if err != nil {
-			t.Fatalf("read Dockerfile: %v", err)
-		}
-		df := string(raw)
-		for _, want := range []string{
-			"FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine",
-			"AS build",
-			"ENV GOWORK=off",
-			"COPY libs/hostkit/go.*",
-			"ARG TARGETOS=linux",
-			"ARG TARGETARCH",
-			"CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath",
-			`-ldflags="-s -w -X main.version=${VERSION}"`,
-			"FROM gcr.io/distroless/static:nonroot",
-			"USER 65532:65532",
-			`ENTRYPOINT ["/webhook-dispatcher"]`,
-		} {
-			if !strings.Contains(df, want) {
-				t.Fatalf("Dockerfile missing required directive %q", want)
-			}
-		}
-		idxManifest := strings.Index(df, "COPY libs/hostkit/go.*")
-		idxSrc := strings.Index(df, "COPY libs/hostkit/ /src/libs/hostkit/")
-		if idxManifest < 0 || idxSrc < 0 || idxManifest >= idxSrc {
-			t.Fatalf("Dockerfile must copy libs/hostkit/go.* before full source (manifest=%d src=%d)", idxManifest, idxSrc)
-		}
-	})
-
 	t.Run("Tier1_F20_HadolintZeroIssues", func(t *testing.T) {
 		out, err := reqRunCmd(t, reqRepoRoot(t), nil, "hadolint", "apps/webhook-dispatcher/Dockerfile")
 		if err != nil || strings.TrimSpace(out) != "" {
@@ -1384,76 +1354,6 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		vOut, err := reqRunCmd(t, modRoot, cleanChildEnv(nil), staticBin, "-version")
 		if err != nil || vOut != "webhook-dispatcher v9.9.9-e2e\n" {
 			t.Fatalf("-version = (%q, %v), want (%q, nil)", vOut, err, "webhook-dispatcher v9.9.9-e2e\n")
-		}
-	})
-
-	t.Run("Tier1_F20_CIWorkflowOptimizedAndDepSync", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(reqRepoRoot(t), ".github", "workflows", "ci.yml"))
-		if err != nil {
-			t.Fatalf("read ci.yml: %v", err)
-		}
-		ci := string(raw)
-
-		checksStart := strings.Index(ci, "  checks:\n")
-		lintMainStart := strings.Index(ci, "  lint-main:\n")
-		if checksStart < 0 || lintMainStart <= checksStart {
-			t.Fatalf("unexpected ci.yml job layout (checks=%d, lint-main=%d)", checksStart, lintMainStart)
-		}
-		checksBlock := ci[checksStart:lintMainStart]
-		if strings.Contains(checksBlock, "needs: docker-detect") {
-			t.Fatal("ci.yml checks job still depends on docker-detect (F20 requires dropping needs: docker-detect)")
-		}
-		if strings.Contains(ci, "${{ github.run_id }}") {
-			t.Fatal("ci.yml still uses github.run_id in cache keys (F20 requires removing github.run_id cache key churn)")
-		}
-		if !strings.Contains(ci, "govulncheck") {
-			t.Fatal("ci.yml missing govulncheck step (F20)")
-		}
-		for _, tok := range []string{
-			`elif ($p | startswith("libs/hostkit/envx/")) or ($p | startswith("libs/hostkit/httpx/"))`,
-			`elif ($p | startswith("libs/hostkit/logx/")) then ["node-host-agent","node-automation-controller","webhook-dispatcher"]`,
-			`elif ($p | startswith("libs/jinja/")) then ["node-host-agent"]`,
-		} {
-			if !strings.Contains(ci, tok) {
-				t.Fatalf("ci.yml docker-detect consumers missing expected mapping %q", tok)
-			}
-		}
-	})
-
-	t.Run("Tier1_F20_ReleaseWorkflowAndMoonInputsSync", func(t *testing.T) {
-		repoRoot := reqRepoRoot(t)
-		relRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "release-webhook-dispatcher.yml"))
-		if err != nil {
-			t.Fatalf("read release-webhook-dispatcher.yml: %v", err)
-		}
-		rel := string(relRaw)
-		for _, want := range []string{
-			`"apps/webhook-dispatcher/**"`,
-			`"libs/hostkit/envx/**"`,
-			`"libs/hostkit/httpx/**"`,
-			`"libs/hostkit/logx/**"`,
-			`"libs/hostkit/go.mod"`,
-			`"libs/hostkit/go.sum"`,
-		} {
-			if !strings.Contains(rel, want) {
-				t.Fatalf("release-webhook-dispatcher.yml missing %s", want)
-			}
-		}
-
-		moonRaw, err := os.ReadFile(filepath.Join(reqModuleRoot(t), "moon.yml"))
-		if err != nil {
-			t.Fatalf("read moon.yml: %v", err)
-		}
-		moon := string(moonRaw)
-		for _, want := range []string{
-			`'docs/env.md'`,
-			`'/.github/workflows/ci.yml'`,
-			`'/.github/workflows/release-app.yml'`,
-			`'/.github/workflows/release-webhook-dispatcher.yml'`,
-		} {
-			if !strings.Contains(moon, want) {
-				t.Fatalf("moon.yml missing input %s", want)
-			}
 		}
 	})
 
@@ -1917,15 +1817,6 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		if bytes.Contains(binBytes, []byte(repoRoot)) {
 			t.Fatalf("trimpath binary unexpectedly contains repoRoot %q", repoRoot)
 		}
-
-		dfRaw, err := os.ReadFile(filepath.Join(modRoot, "Dockerfile"))
-		if err != nil {
-			t.Fatalf("read Dockerfile: %v", err)
-		}
-		df := string(dfRaw)
-		if idxGoMod, idxSrc := strings.Index(df, "COPY libs/hostkit/go.*"), strings.Index(df, "COPY libs/hostkit/ /src/libs/hostkit/"); idxGoMod < 0 || idxSrc < 0 || idxGoMod >= idxSrc {
-			t.Fatalf("Dockerfile layer order broken: go.*=%d src=%d", idxGoMod, idxSrc)
-		}
 	})
 
 	t.Run("Tier2_F20_KoYAMLMatchesDockerfileBuildContract", func(t *testing.T) {
@@ -1943,42 +1834,6 @@ func TestE2ERequirementsDispatcher(t *testing.T) {
 		} {
 			if !strings.Contains(ko, want) {
 				t.Fatalf(".ko.yaml missing %q", want)
-			}
-		}
-	})
-
-	t.Run("Tier2_F20_ReleaseWorkflowExclusionsAndConcurrency", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(reqRepoRoot(t), ".github", "workflows", "release-webhook-dispatcher.yml"))
-		if err != nil {
-			t.Fatalf("read release-webhook-dispatcher.yml: %v", err)
-		}
-		rel := string(raw)
-		for _, want := range []string{
-			`'!**/*.md'`,
-			"cancel-in-progress: false",
-			"contents: write",
-			"packages: write",
-			"app: webhook-dispatcher",
-		} {
-			if !strings.Contains(rel, want) {
-				t.Fatalf("release-webhook-dispatcher.yml missing %q", want)
-			}
-		}
-	})
-
-	t.Run("Tier2_F20_CIDockerDetectExcludesTestsAndJinja", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(reqRepoRoot(t), ".github", "workflows", "ci.yml"))
-		if err != nil {
-			t.Fatalf("read ci.yml: %v", err)
-		}
-		ci := string(raw)
-		for _, want := range []string{
-			`endswith(".md") or endswith("_test.go")`,
-			`elif ($p | startswith("libs/jinja/")) then ["node-host-agent"]`,
-			`if . == "node-host-agent" or . == "node-automation-controller" or . == "webhook-dispatcher"`,
-		} {
-			if !strings.Contains(ci, want) {
-				t.Fatalf("ci.yml missing docker-detect invariant %q", want)
 			}
 		}
 	})

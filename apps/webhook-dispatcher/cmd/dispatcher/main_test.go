@@ -504,9 +504,9 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		boom := errors.New("accept failed")
 		intSrv.errCh <- boom
 
-		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
-			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}
 		if ready.Load() {
 			t.Fatal("ready stayed true after internalErr shutdown")
@@ -538,9 +538,9 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		boom := errors.New("public accept failed")
 		pub.errCh <- boom
 
-		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
-			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}
 		if ready.Load() {
 			t.Fatal("ready stayed true after publicErr shutdown")
@@ -572,9 +572,9 @@ func TestServeAndShutdownListenerErrors(t *testing.T) {
 		boom := errors.New("metrics failed")
 		intSrv.errCh <- boom
 
-		err := serveAndShutdown(t.Context(), pub, intSrv, wh, &ready, client)
+		err := serveAndShutdownWithPprof(t.Context(), pub, intSrv, nil, wh, &ready, client)
 		if !errors.Is(err, boom) {
-			t.Fatalf("serveAndShutdown err = %v, want wrapped %v", err, boom)
+			t.Fatalf("serveAndShutdownWithPprof err = %v, want wrapped %v", err, boom)
 		}
 		if got := pub.shutdownCalls.Load(); got != 1 {
 			t.Fatalf("publicSrv.Shutdown calls = %d, want 1", got)
@@ -597,4 +597,59 @@ func TestInternalAndPprofServerReadTimeouts(t *testing.T) {
 	if ppOpts.WriteTimeout != 0 {
 		t.Fatalf("pprofServerOpts().WriteTimeout = %v, want 0 (streaming profile)", ppOpts.WriteTimeout)
 	}
+}
+
+func TestLoadConfigCustomGetenv(t *testing.T) {
+	saveSlogDefault(t)
+
+	t.Run("defaults_and_overrides", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_WEBHOOK_SECRET":      "wh-sec",
+			"CI_WEBHOOK_TOKEN":           "ci-tok",
+			"LOCAL_USERS":                "ops:pa:ss",
+			"CONCOURSE_URL":              "https://ci.example.com/",
+			"CONCOURSE_TEAM":             "platform",
+			"TRUSTED_PROXY_CIDRS":        "10.0.0.0/8",
+			"WEBHOOK_MAX_PREAUTH_PER_IP": "32",
+		}
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.ConcourseURL != "https://ci.example.com" || cfg.ConcourseTeam != "platform" ||
+			cfg.ConcourseUser != "ops" || cfg.ConcoursePassword != "pa:ss" ||
+			cfg.ListenAddr != ":8080" || cfg.MetricsAddr != ":9115" ||
+			cfg.PprofAddr != "127.0.0.1:9116" || cfg.MaxPreAuthPerIP != 32 ||
+			len(cfg.TrustedProxyCIDRs) != 1 {
+			t.Fatalf("unexpected cfg: %+v", cfg)
+		}
+	})
+
+	t.Run("invalid_max_preauth_falls_back_to_default", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_WEBHOOK_SECRET":      "wh-sec",
+			"CI_WEBHOOK_TOKEN":           "ci-tok",
+			"LOCAL_USERS":                "ops:pw",
+			"WEBHOOK_MAX_PREAUTH_PER_IP": "0",
+		}
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
+		if cfg.MaxPreAuthPerIP != handler.DefaultMaxPreAuthPerIP {
+			t.Fatalf("MaxPreAuthPerIP = %d, want %d", cfg.MaxPreAuthPerIP, handler.DefaultMaxPreAuthPerIP)
+		}
+	})
+
+	t.Run("invalid_concourse_url_errors", func(t *testing.T) {
+		env := map[string]string{
+			"GITHUB_WEBHOOK_SECRET": "wh-sec",
+			"CI_WEBHOOK_TOKEN":      "ci-tok",
+			"LOCAL_USERS":           "ops:pw",
+			"CONCOURSE_URL":         "ftp://bad",
+		}
+		if _, err := loadConfig(func(k string) string { return env[k] }); err == nil {
+			t.Fatal("expected error for invalid CONCOURSE_URL")
+		}
+	})
 }

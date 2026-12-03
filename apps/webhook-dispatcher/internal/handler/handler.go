@@ -10,8 +10,9 @@
 //
 // This file owns the Handler configuration, admission entrypoints and
 // the ServeHTTP front half — headers, signature verification, payload
-// parsing and the pre-index filters. Pre-auth rate limiting, body-byte
-// budgeting and trusted-proxy client IP extraction live in preauth.go;
+// parsing and the pre-index filters. Pre-auth admission and body
+// buffering live in preauth.go, trusted-proxy client IP extraction in
+// ipextract.go, and pre-auth rate/byte limiters in preauth_limiter.go;
 // the post-verification half (index ensure, repo match, zero-match
 // refresh retry and detached fan-out) lives in dispatch.go; the shared
 // response/log-safety helpers live in respond.go.
@@ -21,7 +22,6 @@ import (
 	"context"
 	"net/http"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -176,17 +176,10 @@ type Handler struct {
 	budget time.Duration
 	// reqSem bounds concurrent admitted requests (maxInflightRequests).
 	reqSem chan struct{}
-	// preAuthSem and preAuthBytes bound concurrent pre-auth buffered
-	// reads on handled events before reqSem admission; preAuthByIP
-	// caps concurrent unauthenticated reads per client IP.
-	preAuthSem        chan struct{}
-	preAuthBytes      atomic.Int64
-	preAuthMaxBytes   int64
-	preAuthIPMu       sync.Mutex
-	preAuthByIP       map[string]int
-	maxPreAuthPerIP   int
-	trustedProxyCIDRs []netip.Prefix
-	preAuthDeadline   time.Duration
+	// ipResolver extracts trusted-proxy client IPs and preAuth bounds
+	// concurrent pre-verification reads, per-IP counts, and body bytes.
+	ipResolver *ClientIPResolver
+	preAuth    *preAuthLimiter
 	// drainMu guards draining + the request-scope wg.Add: Wait sets
 	// draining under this lock, and admit() takes the same lock to
 	// register — so once draining flips, no new request can slip a
@@ -208,23 +201,15 @@ func New(secret string, b Backend) *Handler {
 // NewWithOptions returns a Handler verifying signatures against secret
 // and fanning out through b with opts applied.
 func NewWithOptions(secret string, b Backend, opts Options) *Handler {
-	maxPerIP := opts.MaxPreAuthPerIP
-	if maxPerIP <= 0 {
-		maxPerIP = DefaultMaxPreAuthPerIP
-	}
 	return &Handler{
-		secret:            secret,
-		verifier:          verify.NewVerifier(secret),
-		backend:           b,
-		sem:               make(chan struct{}, fanoutWorkers),
-		budget:            fanoutBudget,
-		reqSem:            make(chan struct{}, maxInflightRequests),
-		preAuthSem:        make(chan struct{}, maxPreAuthRequests),
-		preAuthMaxBytes:   maxPreAuthBytes,
-		preAuthByIP:       make(map[string]int),
-		maxPreAuthPerIP:   maxPerIP,
-		trustedProxyCIDRs: slices.Clone(opts.TrustedProxyCIDRs),
-		preAuthDeadline:   preAuthReadDeadline,
+		secret:     secret,
+		verifier:   verify.NewVerifier(secret),
+		backend:    b,
+		sem:        make(chan struct{}, fanoutWorkers),
+		budget:     fanoutBudget,
+		reqSem:     make(chan struct{}, maxInflightRequests),
+		ipResolver: NewClientIPResolver(opts.TrustedProxyCIDRs),
+		preAuth:    newPreAuthLimiter(opts.MaxPreAuthPerIP),
 	}
 }
 

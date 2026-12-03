@@ -1429,11 +1429,11 @@ func TestPreAuthConcurrencyCapRejectsWith503(t *testing.T) {
 			t.Fatalf("slow probe[%d] status=%d want 401", i, code)
 		}
 	}
-	if got := len(h.preAuthSem); got != 0 {
-		t.Fatalf("len(h.preAuthSem)=%d want 0 after release", got)
+	if got := len(h.preAuth.sem); got != 0 {
+		t.Fatalf("len(h.preAuth.sem)=%d want 0 after release", got)
 	}
-	if got := h.preAuthBytes.Load(); got != 0 {
-		t.Fatalf("h.preAuthBytes=%d want 0 after release", got)
+	if got := h.preAuth.bytes.Load(); got != 0 {
+		t.Fatalf("h.preAuth.bytes=%d want 0 after release", got)
 	}
 
 	// Subsequent valid delivery (handled and unhandled) succeeds.
@@ -1455,11 +1455,11 @@ func TestPreAuthConcurrencyCapRejectsWith503(t *testing.T) {
 func TestPreAuthByteBudgetCapsLargeBogusPayloadsWithoutOOM(t *testing.T) {
 	b := &fakeBackend{resources: testIndex(), status: http.StatusCreated}
 	h := New(testSecret, b)
-	if h.preAuthMaxBytes != maxPreAuthBytes {
-		t.Fatalf("default preAuthMaxBytes=%d want %d", h.preAuthMaxBytes, maxPreAuthBytes)
+	if h.preAuth.maxBytes != maxPreAuthBytes {
+		t.Fatalf("default preAuth.maxBytes=%d want %d", h.preAuth.maxBytes, maxPreAuthBytes)
 	}
 	// Shrink budget for deterministic unit test (512 KiB > maxPooledBodyCap 64 KiB).
-	h.preAuthMaxBytes = 512 << 10
+	h.preAuth.maxBytes = 512 << 10
 
 	overloadedBefore := testutil.ToFloat64(deliveriesTotal.WithLabelValues("push", "overloaded"))
 
@@ -1485,8 +1485,8 @@ func TestPreAuthByteBudgetCapsLargeBogusPayloadsWithoutOOM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := h.preAuthBytes.Load(); got < 256<<10 {
-		t.Fatalf("preAuthBytes=%d want >= %d", got, 256<<10)
+	if got := h.preAuth.bytes.Load(); got < 256<<10 {
+		t.Fatalf("preAuth.bytes=%d want >= %d", got, 256<<10)
 	}
 	if got := len(h.reqSem); got != 0 {
 		t.Fatalf("len(h.reqSem)=%d want 0", got)
@@ -1504,8 +1504,8 @@ func TestPreAuthByteBudgetCapsLargeBogusPayloadsWithoutOOM(t *testing.T) {
 	if got := testutil.ToFloat64(deliveriesTotal.WithLabelValues("push", "overloaded")); got != overloadedBefore+1 {
 		t.Fatalf("overloaded metric=%v want %v", got, overloadedBefore+1)
 	}
-	if got := h.preAuthBytes.Load(); got > h.preAuthMaxBytes {
-		t.Fatalf("preAuthBytes=%d exceeded preAuthMaxBytes=%d", got, h.preAuthMaxBytes)
+	if got := h.preAuth.bytes.Load(); got > h.preAuth.maxBytes {
+		t.Fatalf("preAuth.bytes=%d exceeded preAuth.maxBytes=%d", got, h.preAuth.maxBytes)
 	}
 
 	_ = pw.Close()
@@ -1513,11 +1513,11 @@ func TestPreAuthByteBudgetCapsLargeBogusPayloadsWithoutOOM(t *testing.T) {
 	if code1 != http.StatusUnauthorized {
 		t.Fatalf("stalled request status=%d want 401", code1)
 	}
-	if got := len(h.preAuthSem); got != 0 {
-		t.Fatalf("len(h.preAuthSem)=%d want 0 after release", got)
+	if got := len(h.preAuth.sem); got != 0 {
+		t.Fatalf("len(h.preAuth.sem)=%d want 0 after release", got)
 	}
-	if got := h.preAuthBytes.Load(); got != 0 {
-		t.Fatalf("h.preAuthBytes=%d want 0 after release", got)
+	if got := h.preAuth.bytes.Load(); got != 0 {
+		t.Fatalf("h.preAuth.bytes=%d want 0 after release", got)
 	}
 
 	okRec := httptest.NewRecorder()
@@ -1531,11 +1531,11 @@ func TestPreAuthByteBudgetCapsLargeBogusPayloadsWithoutOOM(t *testing.T) {
 func TestPreAuthBudgetNeverLeaks(t *testing.T) {
 	assertClean := func(t *testing.T, h *Handler) {
 		t.Helper()
-		if got := len(h.preAuthSem); got != 0 {
-			t.Fatalf("leaked preAuthSem slots: %d", got)
+		if got := len(h.preAuth.sem); got != 0 {
+			t.Fatalf("leaked preAuth.sem slots: %d", got)
 		}
-		if got := h.preAuthBytes.Load(); got != 0 {
-			t.Fatalf("leaked preAuthBytes: %d", got)
+		if got := h.preAuth.bytes.Load(); got != 0 {
+			t.Fatalf("leaked preAuth.bytes: %d", got)
 		}
 	}
 
@@ -1547,8 +1547,8 @@ func TestPreAuthBudgetNeverLeaks(t *testing.T) {
 			resources: testIndex(),
 			status:    http.StatusCreated,
 			ensureFn: func(context.Context) error {
-				inAcceptPreAuthBytes = h.preAuthBytes.Load()
-				inAcceptPreAuthSem = len(h.preAuthSem)
+				inAcceptPreAuthBytes = h.preAuth.bytes.Load()
+				inAcceptPreAuthSem = len(h.preAuth.sem)
 				return nil
 			},
 		}
@@ -1704,11 +1704,11 @@ func TestRefuseAdmissionLogsStructuredReason(t *testing.T) {
 		buf.Reset()
 		h := New(testSecret, &fakeBackend{})
 		for range maxPreAuthRequests {
-			h.preAuthSem <- struct{}{}
+			h.preAuth.sem <- struct{}{}
 		}
 		defer func() {
 			for range maxPreAuthRequests {
-				<-h.preAuthSem
+				<-h.preAuth.sem
 			}
 		}()
 		rec := httptest.NewRecorder()
@@ -1724,7 +1724,7 @@ func TestRefuseAdmissionLogsStructuredReason(t *testing.T) {
 	t.Run("preauth_bytes", func(t *testing.T) {
 		buf.Reset()
 		h := New(testSecret, &fakeBackend{})
-		h.preAuthMaxBytes = 1024 // smaller than bodyPool initial 16 KiB slab
+		h.preAuth.maxBytes = 1024 // smaller than bodyPool initial 16 KiB slab
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, signedRequest(t, "push", pushBody))
 		if rec.Code != http.StatusServiceUnavailable {
@@ -1771,5 +1771,103 @@ func TestInFlightCountsOnlySpawnedFanouts(t *testing.T) {
 	}
 	if got := h.inFlight.Load(); got != 0 {
 		t.Fatalf("post-Wait inFlight = %d, want 0", got)
+	}
+}
+
+func TestDispatchPanicRecoveryLogsCountsAndDrainsCleanly(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	t.Run("single_target_check_panic", func(t *testing.T) {
+		logBuf.Reset()
+		errBefore := testutil.ToFloat64(fanoutTotal.WithLabelValues("error"))
+		be := &fakeBackend{
+			resources: testIndex()[:1],
+			checkFn: func(context.Context, concourse.Resource) (int, error) {
+				panic("boom-single-check")
+			},
+		}
+		h := New(testSecret, be)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(t, "push", pushBody))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status=%d want 202", rec.Code)
+		}
+		if dropped := h.Wait(t.Context()); dropped != 0 {
+			t.Fatalf("Wait dropped=%d want 0", dropped)
+		}
+		if got := testutil.ToFloat64(fanoutTotal.WithLabelValues("error")); got != errBefore+1 {
+			t.Fatalf("fanoutTotal(error)=%v want %v", got, errBefore+1)
+		}
+		if !strings.Contains(logBuf.String(), "check webhook panicked") {
+			t.Fatalf("expected panic log, got:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("multi_target_worker_panic_does_not_abort_siblings", func(t *testing.T) {
+		logBuf.Reset()
+		errBefore := testutil.ToFloat64(fanoutTotal.WithLabelValues("error"))
+		okBefore := testutil.ToFloat64(fanoutTotal.WithLabelValues("ok"))
+		var calls atomic.Int32
+		res := []concourse.Resource{
+			{Pipeline: "p1", Name: "r1", Type: "git", Repo: "org/repo"},
+			{Pipeline: "p2", Name: "r2", Type: "git", Repo: "org/repo"},
+		}
+		be := &fakeBackend{
+			resources: res,
+			checkFn: func(_ context.Context, r concourse.Resource) (int, error) {
+				calls.Add(1)
+				if r.Pipeline == "p1" {
+					panic("boom-worker-p1")
+				}
+				return http.StatusCreated, nil
+			},
+		}
+		h := New(testSecret, be)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, signedRequest(t, "push", pushBody))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status=%d want 202", rec.Code)
+		}
+		if dropped := h.Wait(t.Context()); dropped != 0 {
+			t.Fatalf("Wait dropped=%d want 0", dropped)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("calls=%d want 2", calls.Load())
+		}
+		if got := testutil.ToFloat64(fanoutTotal.WithLabelValues("error")); got != errBefore+1 {
+			t.Fatalf("fanoutTotal(error)=%v want %v", got, errBefore+1)
+		}
+		if got := testutil.ToFloat64(fanoutTotal.WithLabelValues("ok")); got != okBefore+1 {
+			t.Fatalf("fanoutTotal(ok)=%v want %v", got, okBefore+1)
+		}
+	})
+}
+
+func TestDispatchFanoutReserveReleasedOnPanic(t *testing.T) {
+	be := &fakeBackend{
+		ensureFn: func(context.Context) error {
+			panic("boom inside EnsureIndex")
+		},
+	}
+	h := New(testSecret, be)
+	req := signedRequest(t, "push", `{"ref":"refs/heads/main","repository":{"full_name":"org/repo"}}`)
+	rec := httptest.NewRecorder()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from EnsureIndex")
+			}
+		}()
+		h.ServeHTTP(rec, req)
+	}()
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if rem := h.Wait(waitCtx); rem != 0 {
+		t.Fatalf("Wait hung after panic in EnsureIndex (fanoutReserve leaked): remaining=%d", rem)
 	}
 }

@@ -79,17 +79,17 @@ func TestPreAuthPerIPLimitAndCleanup(t *testing.T) {
 		rel()
 		rel()
 	}
-	h.preAuthIPMu.Lock()
-	remaining := len(h.preAuthByIP)
-	h.preAuthIPMu.Unlock()
+	h.preAuth.ipMu.Lock()
+	remaining := len(h.preAuth.byIP)
+	h.preAuth.ipMu.Unlock()
 	if remaining != 0 {
-		t.Fatalf("preAuthByIP len=%d want 0 after release", remaining)
+		t.Fatalf("preAuth.byIP len=%d want 0 after release", remaining)
 	}
 }
 
 func TestPreAuthReadDeadline(t *testing.T) {
 	h := New(testSecret, &fakeBackend{})
-	h.preAuthDeadline = 40 * time.Millisecond
+	h.preAuth.deadline = 40 * time.Millisecond
 
 	srv := httptest.NewServer(h)
 	defer srv.Close()
