@@ -1,8 +1,3 @@
-// dns_resolv_wave5_test.go — Wave-5 P0: hostconfig T9 writes a
-// deliberate "nameserver 127.0.0.1" stub plus real upstreams on every
-// node. These tests pin that the guard neither spams a loopback
-// warning every cycle nor kills a healthy CoreDNS over a stub that
-// T9 owns.
 package pods_test
 
 import (
@@ -23,8 +18,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 )
 
-// runDNS builds a one-pod CycleEnv with a live pause task and runs n
-// cycles of the dns-resolv check.
 func runDNS(t *testing.T, e *env, p corev1.Pod, uid string, pid int,
 	hostConf, podConf string, cycles int) {
 	t.Helper()
@@ -312,6 +305,106 @@ func TestDNSResolvCtrTaskRootUnreadableAbortsPreservingLatchAndCache(t *testing.
 		}
 		if !e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
 			t.Fatal("CtrTaskRoot 0o000 cleared LatchDNSResolvStale")
+		}
+	})
+}
+
+func TestR10DNSResolvUnreadableConfAbortsPreservesLatch(t *testing.T) {
+	t.Run("HostResolvConf_0000_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		p := *e.DNSPod("coredns-abc12-xyz34", wdepstest.UIDA)
+		podConf := filepath.Join(e.ProcDir, "310", "root", "etc", "resolv.conf")
+		wdepstest.WriteFile(t, e.ResolvConf, "nameserver 1.1.1.1\n")
+		wdepstest.WriteFile(t, podConf, "nameserver 8.8.8.8\n")
+
+		chk := e.H.Check(wdeps.CheckDNS)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{p},
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{
+					wdepstest.UIDA: {{Name: "pause", PID: 310, Live: true}},
+				}, true
+			},
+		}
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("setup: LatchDNSResolvStale not armed")
+		}
+
+		// chmod 0o000 HostResolvConf -> must abort and preserve LatchDNSResolvStale.
+		if err := os.Chmod(e.ResolvConf, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(e.ResolvConf, 0o644) })
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckDNS, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("LatchDNSResolvStale falsely exited when HostResolvConf returned 0o000")
+		}
+
+		// Recovery: restore permissions with matching nameservers -> exits latch cleanly.
+		if err := os.Chmod(e.ResolvConf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, podConf, "nameserver 1.1.1.1\n")
+		chk.Run(context.Background(), ce)
+		if e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("LatchDNSResolvStale did not exit after recovery")
+		}
+	})
+
+	t.Run("pod_resolv_conf_0000_aborts_and_preserves_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		p := *e.DNSPod("coredns-abc12-xyz35", wdepstest.UIDB)
+		podConf := filepath.Join(e.ProcDir, "311", "root", "etc", "resolv.conf")
+		wdepstest.WriteFile(t, e.ResolvConf, "nameserver 1.1.1.1\n")
+		wdepstest.WriteFile(t, podConf, "nameserver 8.8.8.8\n")
+
+		chk := e.H.Check(wdeps.CheckDNS)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			Pods:         []corev1.Pod{p},
+			TasksOnce: func() (map[string][]wdeps.CtrTask, bool) {
+				return map[string][]wdeps.CtrTask{
+					wdepstest.UIDB: {{Name: "pause", PID: 311, Live: true}},
+				}, true
+			},
+		}
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("setup: LatchDNSResolvStale not armed")
+		}
+
+		if err := os.Chmod(podConf, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(podConf, 0o644) })
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckDNS, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("LatchDNSResolvStale falsely exited when pod resolv.conf returned 0o000")
+		}
+
+		if err := os.Chmod(podConf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, podConf, "nameserver 1.1.1.1\n")
+		chk.Run(context.Background(), ce)
+		if e.H.State.Exists(latchdefs.LatchDNSResolvStale) {
+			t.Fatal("LatchDNSResolvStale did not exit after pod resolv.conf recovery")
 		}
 	})
 }

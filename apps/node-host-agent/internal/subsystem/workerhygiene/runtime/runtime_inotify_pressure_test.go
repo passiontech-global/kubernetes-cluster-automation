@@ -790,3 +790,462 @@ func TestInotifyUsesSharedFDCacheWithoutPerPIDFDAndFDInfoLoops(t *testing.T) {
 		t.Fatalf("abort=%v want 1 on forceDirect check before clearing armed latch", got)
 	}
 }
+
+func TestR10InotifyMultiPIDPartialFDAndFDInfoUnreadableAbortsPreservesLatch(t *testing.T) {
+	t.Run("pid1_readable_pid4001_fd_0000_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited when /proc/1/fd was readable and /proc/4001/fd was 0o000")
+		}
+
+		// Recovery: restore permissions and clear inotify fds -> exits cleanly.
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mkInotifyPID(t, e, 4001, 0, 0, "")
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit after recovery")
+		}
+	})
+
+	t.Run("fdinfo_0000_under_watch_pressure_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 8192
+		e.H.Cfg.Pressure.InotifyMaxWatchesCeiling = 100
+		writeInotifySysctls(t, e, 8192, 100)
+		mkInotifyPID(t, e, 4001, 1, 100, "")
+		inotifyRun(e, 4001)
+		inotifyRun(e, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed on watch pressure")
+		}
+
+		fdinfoFile := filepath.Join(e.ProcDir, "4001", "fdinfo", "1")
+		if err := os.Chmod(fdinfoFile, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdinfoFile, 0o644) })
+
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited when /proc/4001/fdinfo/1 returned 0o000")
+		}
+
+		// Recovery: restore permissions with 0 watches -> exits cleanly.
+		if err := os.Chmod(fdinfoFile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mkInotifyPID(t, e, 4001, 1, 0, "")
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit after watch recovery")
+		}
+	})
+}
+
+func TestR11InotifyStaleCacheWithinTTLPreservesLatchAndRecovers(t *testing.T) {
+	t.Run("lastScanAborted_bypasses_SharedFDCache_within_TTL", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		// Transient EACCES at t+65s populates SharedFDCache with empty Inotify and aborts.
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure exited on abort")
+		}
+
+		// Permissions recover within inotifyFDTTL (+15s < 60s) while leak persists -> MUST NOT exit!
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(15 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited within inotifyFDTTL while PID 4001 leak persisted")
+		}
+
+		// Genuine recovery when leak actually drops -> exits cleanly via direct scan.
+		mkInotifyPID(t, e, 4001, 0, 0, "")
+		e.Now = e.Now.Add(15 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit after leak actually dropped")
+		}
+	})
+
+	t.Run("hostmetrics_poisoned_cache_before_exit_verified_directly", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		// Simulate hostmetrics calling SharedFDCache during a 1s EACCES blip after TTL expiry:
+		// fdcache.Snapshot must NOT cache the Partial snapshot, so once permissions recover at t=80s
+		// SharedFDCache refreshes cleanly and caches the valid 100% snapshot for [80s, 140s).
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+		e.Now = e.Now.Add(65 * time.Second)
+		eaccesSnap := procfs.SharedFDCache(e.ProcDir, func() time.Time { return e.Now }).Snapshot(60 * time.Second)
+		if !eaccesSnap.ProcOK || !eaccesSnap.Partial || len(eaccesSnap.Inotify) != 0 {
+			t.Fatalf("t=65s EACCES snap = %+v, want ProcOK=true Partial=true Inotify=0", eaccesSnap)
+		}
+
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(15 * time.Second) // t=80s (+15s < 60s after t=65s)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited at t=80s recovery")
+		}
+		recoveredSnap := procfs.SharedFDCache(e.ProcDir, func() time.Time { return e.Now }).Snapshot(60 * time.Second)
+		if recoveredSnap.Partial || len(recoveredSnap.Inotify) != 10 || !recoveredSnap.At.Equal(e.Now) {
+			t.Fatalf("t=80s cached snap = %+v (At=%v want %v), want Partial=false len(Inotify)=10",
+				recoveredSnap, recoveredSnap.At, e.Now)
+		}
+
+		// After PID 4001 exits, within t=80s's 60s TTL (t=95s < 140s), the valid t=80s cached
+		// 100% snapshot keeps LatchInotifyPressure armed cleanly without aborting.
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "4001"))
+		e.Now = e.Now.Add(15 * time.Second) // t=95s (+15s < 60s TTL since t=80s)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure exited prematurely within valid t=80s SharedFDCache TTL")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 0 {
+			t.Fatalf("abort=%v want 0", got)
+		}
+
+		// Once t=80s's 60s TTL expires (t=141s > 140s), SharedFDCache re-scans, observes PID 4001
+		// exited (ENOENT), and exits LatchInotifyPressure cleanly.
+		e.Now = e.Now.Add(46 * time.Second) // t=141s (+61s >= 60s TTL since t=80s)
+		inotifyRun(e, 1, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit after t=80s SharedFDCache TTL expired and PID exited (ENOENT)")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 0 {
+			t.Fatalf("abort=%v want 0", got)
+		}
+	})
+
+	t.Run("readlink_eacces_0444_fd_dir_aborts_preserves_latch_and_recovers", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		// 0o444 allows os.Open + Readdirnames(1) on /proc/4001/fd while os.Readlink
+		// fails with EACCES -> ScanFDs marks snap.Partial=true. Must abort and
+		// preserve LatchInotifyPressure (no STATE-EXIT).
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited on /proc/4001/fd 0o444 (snap.Partial=true)")
+		}
+		if logBytes, err := os.ReadFile(e.H.Cfg.WatchdogLogFile); err == nil {
+			if strings.Contains(string(logBytes), "STATE-EXIT: inotify-pressure") {
+				t.Fatalf("unexpected STATE-EXIT in watchdog log:\n%s", logBytes)
+			}
+		}
+
+		// Restore 0o755 while leak persists -> latch remains armed.
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(15 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure exited after 0o755 restore while leak persisted")
+		}
+
+		// Genuine recovery when leak drops -> exits latch cleanly.
+		mkInotifyPID(t, e, 4001, 0, 0, "")
+		e.Now = e.Now.Add(15 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit after leak dropped")
+		}
+	})
+
+	t.Run("unrelated_pid_partial_falls_back_to_CyclePIDs_cleanly", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		// Unrelated PID 9999 outside e.PidsOnce has 0o444 fd/ (SharedFDCache returns Partial=true),
+		// while PID 4001 recovered to 0 inotify FDs. Direct fallback ScanFDs([1, 4001]) must
+		// succeed cleanly and release the latch without aborting.
+		mkInotifyPID(t, e, 9999, 1, 1, "")
+		fd9999 := filepath.Join(e.ProcDir, "9999", "fd")
+		if err := os.Chmod(fd9999, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fd9999, 0o755) })
+		mkInotifyPID(t, e, 4001, 0, 0, "")
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 0 {
+			t.Fatalf("abort=%v want 0", got)
+		}
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit when only unrelated PID 9999 was Partial")
+		}
+	})
+
+	t.Run("fdinfo_eisdir_direct_scan_aborts_via_Partial", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		inotifyRun(e, 1, 4001)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+
+		// Replace fdinfo/1 with a directory so os.Open succeeds while Read fails EISDIR ->
+		// ScanFDs marks snap.Partial=true. Must abort and keep LatchInotifyPressure armed.
+		fdinfo1 := filepath.Join(e.ProcDir, "4001", "fdinfo", "1")
+		if err := os.Remove(fdinfo1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(fdinfo1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited on fdinfo EISDIR (snap.Partial=true)")
+		}
+	})
+}
+
+func TestR12InotifySharedFDCachePoisonedSelfAndExternal(t *testing.T) {
+	t.Run("self_poisoned_cache_within_TTL_still_arms_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 10, 1, "")
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+		// Cycle 0 (t=0): SharedFDCache caches 0% omitting 4001; check aborts.
+		inotifyRun(e, 1, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		// Permissions recover at t=5s -> Cycle 1 sets fails=1, Cycle 2 at t=10s (<60s) must arm!
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(5 * time.Second)
+		inotifyRun(e, 1, 4001)
+		e.Now = e.Now.Add(5 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure failed to arm within 60s after Cycle 0 poisoned SharedFDCache")
+		}
+	})
+
+	t.Run("external_hostmetrics_fdinfo_0000_within_TTL_detects_watches", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 100
+		e.H.Cfg.Pressure.InotifyMaxWatchesCeiling = 100
+		writeInotifySysctls(t, e, 100, 100)
+		mkInotifyPID(t, e, 1, 0, 0, "")
+		mkInotifyPID(t, e, 4001, 1, 98, "")
+
+		// hostmetrics populates SharedFDCache while fdinfo/1 is 0o000 -> caches Watches=0.
+		fdinfo1 := filepath.Join(e.ProcDir, "4001", "fdinfo", "1")
+		if err := os.Chmod(fdinfo1, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdinfo1, 0o644) })
+		_ = procfs.SharedFDCache(e.ProcDir, func() time.Time { return e.Now }).Snapshot(60 * time.Second)
+
+		// fdinfo/1 recovers <60s later -> Cycle 1 & Cycle 2 must read live 98 watches and arm!
+		if err := os.Chmod(fdinfo1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(5 * time.Second)
+		inotifyRun(e, 1, 4001)
+		e.Now = e.Now.Add(5 * time.Second)
+		inotifyRun(e, 1, 4001)
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure failed to arm when hostmetrics cached Watches=0 during fdinfo 0o000")
+		}
+	})
+}
+
+func TestInotifyProcFDUnreadableAbortsPreservesLatch(t *testing.T) {
+	armInotify := func(t *testing.T, pid int) *env {
+		t.Helper()
+		e := fixture(t)
+		e.H.Cfg.Pressure.InotifyMaxInstancesCeiling = 10
+		writeInotifySysctls(t, e, 10, 8192)
+		mkInotifyPID(t, e, pid, 10, 1, "")
+		inotifyRun(e, pid)
+		inotifyRun(e, pid)
+		if !inotifyLatched(e) {
+			t.Fatal("setup: LatchInotifyPressure not armed")
+		}
+		return e
+	}
+
+	t.Run("EACCES_0000_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := armInotify(t, 4001)
+		fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+		e.Now = e.Now.Add(65 * time.Second) // expire SharedFDCache TTL
+		inotifyRun(e, 4001)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited on /proc/<pid>/fd 0o000")
+		}
+
+		// Recovery: readable fd dir with 0 inotify fds exits latch.
+		if err := os.Chmod(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mkInotifyPID(t, e, 4001, 0, 0, "")
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 4001)
+		if inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure did not exit on legitimate 0-inotify host")
+		}
+	})
+
+	t.Run("ENOTDIR_preserves_latch", func(t *testing.T) {
+		e := armInotify(t, 4002)
+		fdDir := filepath.Join(e.ProcDir, "4002", "fd")
+		if err := os.RemoveAll(fdDir); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, fdDir, "not a dir\n")
+		e.Now = e.Now.Add(65 * time.Second)
+		inotifyRun(e, 4002)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckInotifyHygiene, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !inotifyLatched(e) {
+			t.Fatal("LatchInotifyPressure falsely exited on /proc/<pid>/fd ENOTDIR")
+		}
+	})
+}

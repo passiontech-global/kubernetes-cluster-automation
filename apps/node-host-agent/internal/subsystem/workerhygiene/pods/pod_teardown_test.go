@@ -13,12 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/pods"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -572,5 +576,311 @@ func TestDNSResolvSkipsForeignNamespace(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if len(e.Kills) != 0 {
 		t.Fatal("foreign-namespace coredns-named pod pause killed")
+	}
+}
+
+func TestR11KonnectivityProcUnreadablePreservesLatchAndFails(t *testing.T) {
+	t.Run("environ_0000_without_cmdline_agent_id_aborts_and_recovers", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		// proxy-agent cmdline WITHOUT --agent-identifiers=host=, relies on environ NODE_IP.
+		e.MkProc(t, 6001, "S", "/proxy-agent\x00--proxy-server-host=1.2.3.4\x00", "NODE_IP=10.9.9.9\x00")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "6001", "stat"),
+			"6001 (proxy-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+
+		e.H.Cycle(context.Background())
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("setup: LatchKonnectivityIPMismatch not armed")
+		}
+		chk := wdepstest.Check[*pods.KonnCheck](e.H, wdeps.CheckKonn)
+		if chk.Fails != 1 {
+			t.Fatalf("setup Fails=%d want 1", chk.Fails)
+		}
+
+		envPath := filepath.Join(e.ProcDir, "6001", "environ")
+		if err := os.Chmod(envPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(envPath, 0o644) })
+
+		e.H.Cycle(context.Background())
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("LatchKonnectivityIPMismatch falsely exited when /proc/6001/environ returned 0o000")
+		}
+		if chk.Fails != 1 {
+			t.Fatalf("Fails=%d want preserved 1", chk.Fails)
+		}
+
+		// Restore environ with matching nodeIP -> exits latch cleanly.
+		if err := os.Chmod(envPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, envPath, "NODE_IP=10.1.2.3\x00")
+		e.H.Cycle(context.Background())
+		if e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("LatchKonnectivityIPMismatch did not exit after environ recovery")
+		}
+	})
+
+	t.Run("cmdline_0000_on_proxy_agent_comm_aborts_and_enoent_clears", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.MkProc(t, 6002, "S", "/proxy-agent\x00--proxy-server-host=1.2.3.4\x00", "NODE_IP=10.9.9.9\x00")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "6002", "stat"),
+			"6002 (proxy-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+
+		e.H.Cycle(context.Background())
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("setup: LatchKonnectivityIPMismatch not armed")
+		}
+		chk := wdepstest.Check[*pods.KonnCheck](e.H, wdeps.CheckKonn)
+
+		cmdPath := filepath.Join(e.ProcDir, "6002", "cmdline")
+		if err := os.Chmod(cmdPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cmdPath, 0o644) })
+
+		e.H.Cycle(context.Background())
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("LatchKonnectivityIPMismatch falsely exited when /proc/6002/cmdline returned 0o000")
+		}
+		if chk.Fails != 1 {
+			t.Fatalf("Fails=%d want preserved 1", chk.Fails)
+		}
+
+		// Exited PID (ENOENT) exits latch cleanly.
+		_ = os.Chmod(cmdPath, 0o644)
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "6002"))
+		e.H.Cycle(context.Background())
+		if e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("LatchKonnectivityIPMismatch did not exit after PID exited (ENOENT)")
+		}
+	})
+}
+
+func runWithFIFOsGuard(t *testing.T, fifoPaths []string, fn func()) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, p := range fifoPaths {
+			if f, err := os.OpenFile(p, os.O_RDWR, 0); err == nil {
+				_ = f.Close()
+			}
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("blocked opening FIFO in %v (violates D/Z/X mmBlocked safety)", fifoPaths)
+	}
+}
+
+func TestR14KonnectivityDZXStateSkipsCmdlineAndEnviron(t *testing.T) {
+	mkFIFOProc := func(t *testing.T, e *env, pid int, state string) []string {
+		t.Helper()
+		pdir := filepath.Join(e.ProcDir, fmt.Sprint(pid))
+		wdepstest.WriteFile(t, filepath.Join(pdir, "stat"),
+			fmt.Sprintf("%d (proxy-agent) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n", pid, state))
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		envFIFO := filepath.Join(pdir, "environ")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(envFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return []string{cmdFIFO, envFIFO}
+	}
+
+	t.Run("dstate_proxy_agent_fifo_aborts_without_blocking", func(t *testing.T) {
+		e := fixture(t)
+		fifos := mkFIFOProc(t, e, 6100, "D")
+		chk := e.H.Check(wdeps.CheckKonn)
+		runWithFIFOsGuard(t, fifos, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{6100} },
+				PidsOK:       func() bool { return true },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1 for D-state proxy-agent candidate", got)
+		}
+	})
+
+	t.Run("zx_state_proxy_agent_fifo_skips_without_blocking", func(t *testing.T) {
+		e := fixture(t)
+		var fifos []string
+		fifos = append(fifos, mkFIFOProc(t, e, 6101, "Z")...)
+		fifos = append(fifos, mkFIFOProc(t, e, 6102, "X")...)
+		chk := e.H.Check(wdeps.CheckKonn)
+		runWithFIFOsGuard(t, fifos, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{6101, 6102} },
+				PidsOK:       func() bool { return true },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "ok")); got != 1 {
+			t.Fatalf("ok=%v want 1", got)
+		}
+	})
+}
+
+func TestR15KonnectivityStatsOnceOmissionAndEnvironFIFO(t *testing.T) {
+	mkFIFOProc := func(t *testing.T, e *env, pid int, comm, state string) (string, []string) {
+		t.Helper()
+		pdir := filepath.Join(e.ProcDir, fmt.Sprint(pid))
+		statPath := filepath.Join(pdir, "stat")
+		wdepstest.WriteFile(t, statPath,
+			fmt.Sprintf("%d (%s) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n", pid, comm, state))
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		envFIFO := filepath.Join(pdir, "environ")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mkfifo(envFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return statPath, []string{cmdFIFO, envFIFO}
+	}
+
+	t.Run("statsonce_omits_xstate_pid_fifo_cmdline_never_opened", func(t *testing.T) {
+		e := fixture(t)
+		_, fifos := mkFIFOProc(t, e, 6200, "proxy-agent", "X")
+		chk := e.H.Check(wdeps.CheckKonn)
+		runWithFIFOsGuard(t, fifos, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{6200} },
+				PidsOK:       func() bool { return true },
+				StatsOnce:    func() map[int]procfs.Stat { return map[int]procfs.Stat{} },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "ok")); got != 1 {
+			t.Fatalf("ok=%v want 1", got)
+		}
+	})
+
+	t.Run("statsonce_omits_dstate_proxy_agent_preserves_latch_and_fails", func(t *testing.T) {
+		e := fixture(t)
+		e.MkProc(t, 6201, "S", "/proxy-agent\x00--proxy-server-host=1.2.3.4\x00", "NODE_IP=10.9.9.9\x00")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "6201", "stat"),
+			"6201 (proxy-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+		e.H.Cycle(context.Background())
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("setup: LatchKonnectivityIPMismatch not armed")
+		}
+		chk := wdepstest.Check[*pods.KonnCheck](e.H, wdeps.CheckKonn)
+		if chk.Fails != 1 {
+			t.Fatalf("setup Fails=%d want 1", chk.Fails)
+		}
+
+		// PID 6201 replaced by D-state proxy-agent with FIFO cmdline/environ omitted from StatsOnce.
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "6201"))
+		_, fifos := mkFIFOProc(t, e, 6201, "proxy-agent", "D")
+		runWithFIFOsGuard(t, fifos, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{6201} },
+				PidsOK:       func() bool { return true },
+				StatsOnce:    func() map[int]procfs.Stat { return map[int]procfs.Stat{} },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+			t.Fatal("LatchKonnectivityIPMismatch falsely exited when D-state proxy-agent omitted from StatsOnce")
+		}
+		if chk.Fails != 1 {
+			t.Fatalf("Fails=%d want preserved 1", chk.Fails)
+		}
+	})
+
+	t.Run("stale_statsonce_s_with_stat_0000_fifo_cmdline_and_environ_aborts", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		statPath, fifos := mkFIFOProc(t, e, 6202, "proxy-agent", "D")
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+
+		staleSnap := map[int]procfs.Stat{
+			6202: {Comm: "proxy-agent", HasComm: true, Fields: []string{"S", "1"}},
+		}
+		chk := e.H.Check(wdeps.CheckKonn)
+		runWithFIFOsGuard(t, fifos, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{6202} },
+				PidsOK:       func() bool { return true },
+				StatsOnce:    func() map[int]procfs.Stat { return staleSnap },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
+}
+
+func TestKonnUnitFileUnreadableAbortsPreservesLatch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.MkProc(t, 7101, "S", fmt.Sprintf(proxyCmdline, "10.9.9.9"), "NODE_IP=10.9.9.9\x00")
+	e.H.Cycle(context.Background())
+	if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+		t.Fatal("setup: LatchKonnectivityIPMismatch not armed")
+	}
+	chk := wdepstest.Check[*pods.KonnCheck](e.H, wdeps.CheckKonn)
+	if chk.Fails != 1 {
+		t.Fatalf("setup Fails=%d want 1", chk.Fails)
+	}
+
+	unitFile := e.H.Cfg.K0sWorkerUnitFile
+	if err := os.Chmod(unitFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unitFile, 0o644) })
+
+	e.H.Cycle(context.Background())
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckKonn, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+		t.Fatal("LatchKonnectivityIPMismatch falsely exited when K0sWorkerUnitFile returned EACCES")
+	}
+	if chk.Fails != 1 {
+		t.Fatalf("Fails=%d want preserved 1", chk.Fails)
+	}
+
+	// Restore unit file with matching IP -> exits latch cleanly.
+	if err := os.Chmod(unitFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.MkProc(t, 7101, "S", fmt.Sprintf(proxyCmdline, "10.1.2.3"), "NODE_IP=10.1.2.3\x00")
+	e.H.Cycle(context.Background())
+	if e.H.State.Exists(latchdefs.LatchKonnectivityIPMismatch) {
+		t.Fatal("LatchKonnectivityIPMismatch did not exit after recovery")
 	}
 }

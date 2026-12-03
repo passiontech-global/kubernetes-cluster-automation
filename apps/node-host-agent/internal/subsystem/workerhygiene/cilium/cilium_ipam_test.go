@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/cilium"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -308,5 +309,44 @@ func TestCiliumIPAMRunLeakedClampsToZero(t *testing.T) {
 	}
 	if wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM).Fails != 0 {
 		t.Fatal("a clamped round must not arm the exhaustion streak")
+	}
+}
+
+func TestCiliumIPAMEmptyIPV4ObjectAbortsPreservesLatch(t *testing.T) {
+	used, avail, ok := cilium.ParseCiliumIPAM([]byte(`{"ipam":{"ipv4":{}}}`))
+	if ok || used != 0 || avail != -1 {
+		t.Fatalf("ParseCiliumIPAM(empty ipv4) = (%d,%d,%v), want (0,-1,false)", used, avail, ok)
+	}
+
+	e := fixture(t)
+	e.UnixBody = []byte(`{"ipam":{"ipv4":{"used":40,"available":100}}}`)
+	e.H.Cycle(context.Background())
+	e.H.Cycle(context.Background())
+	if !e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+		t.Fatal("setup: LatchCiliumIPAMExhausted not armed")
+	}
+
+	// Empty ipv4 object must abort and preserve Fails, gauges, and latch.
+	e.UnixBody = []byte(`{"ipam":{"ipv4":{}}}`)
+	chk := wdepstest.Check[*cilium.CiliumIPAMCheck](e.H, wdeps.CheckCiliumIPAM)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCiliumIPAM, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+		t.Fatal("LatchCiliumIPAMExhausted falsely exited on empty ipam.ipv4 object")
+	}
+	if got := testutil.ToFloat64(e.H.CiliumAllocated); got != 40 {
+		t.Fatalf("CiliumAllocated=%v want preserved 40", got)
+	}
+	if got := testutil.ToFloat64(e.H.CiliumLeaked); got != 40 {
+		t.Fatalf("CiliumLeaked=%v want preserved 40", got)
+	}
+
+	// Valid healthy payload exits latch cleanly.
+	e.UnixBody = []byte(`{"ipam":{"ipv4":{"used":1,"available":100}}}`)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if e.H.State.Exists(latchdefs.LatchCiliumIPAMExhausted) {
+		t.Fatal("LatchCiliumIPAMExhausted did not exit on healthy payload")
 	}
 }

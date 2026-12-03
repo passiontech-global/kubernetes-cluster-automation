@@ -210,3 +210,42 @@ func TestCanEvictPod(t *testing.T) {
 		t.Fatal("PVC pod must not be evictable when RejectPVC=true")
 	}
 }
+
+func TestWdepsDeletePodNilClientAndNilDeletionTimestampNoPanic(t *testing.T) {
+	e := fixture(t)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-a",
+			Namespace: "default",
+			UID:       types.UID(wdepstest.UIDA),
+		},
+	}
+
+	// Valid client + nil DeletionTimestamp must not panic.
+	if _, err := e.CS.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.D.ForceDeletePod(context.Background(), pod); err != nil {
+		t.Fatalf("ForceDeletePod with nil DeletionTimestamp: %v", err)
+	}
+
+	// Nil Client must return error and not panic or log POD-TEARDOWN-FORCE-DELETE.
+	e2 := fixture(t)
+	e2.D.Cfg.Client = nil
+	if err := e2.D.ForceDeletePod(context.Background(), pod); err == nil {
+		t.Fatal("ForceDeletePod with Client=nil expected error")
+	}
+	if strings.Contains(e2.LogLines(t), "POD-TEARDOWN-FORCE-DELETE") {
+		t.Fatalf("unexpected POD-TEARDOWN-FORCE-DELETE log when Client=nil:\n%s", e2.LogLines(t))
+	}
+	if err := e2.D.DeletePodGraceful(context.Background(), pod); err == nil {
+		t.Fatal("DeletePodGraceful with Client=nil expected error")
+	}
+	var nilDeps *wdeps.Deps
+	if err := nilDeps.ForceDeletePod(context.Background(), pod); err == nil {
+		t.Fatal("nil Deps ForceDeletePod expected error")
+	}
+	if err := nilDeps.DeletePodGraceful(context.Background(), pod); err == nil {
+		t.Fatal("nil Deps DeletePodGraceful expected error")
+	}
+}

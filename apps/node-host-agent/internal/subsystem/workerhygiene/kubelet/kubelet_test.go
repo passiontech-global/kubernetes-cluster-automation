@@ -488,3 +488,192 @@ func TestKubeletWatchWedgePodsDir0444AbortsPreservingLatchAndFails(t *testing.T)
 		t.Fatal("LatchKubeletWatchWedge not cleared after recovery")
 	}
 }
+
+func TestR11KubeletStallSandboxCtlRoot0000DoesNotFalsePhantomRestart(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	for i := 0; i < kubelet.PoddirThreshold; i++ {
+		if err := os.MkdirAll(filepath.Join(e.KubepodsDir, fmt.Sprintf("pod%d", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sbRoot := e.H.Cfg.SandboxCtlRoot
+	if err := os.MkdirAll(sbRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sbRoot, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sbRoot, 0o755) })
+
+	// Pre-arm stall latch to verify abort does not clear it either.
+	e.H.State.Enter(latchdefs.LatchKubeletRuntimeStall, "prior")
+
+	e.H.Check(wdeps.CheckStall).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+	})
+	e.H.Check(wdeps.CheckStall).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+	})
+	if e.SDRan("restart k0sworker.service") {
+		t.Fatal("falsely restarted k0sworker on unreadable SandboxCtlRoot")
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckStall, "abort")); got != 2 {
+		t.Fatalf("abort=%v want 2", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchKubeletRuntimeStall) {
+		t.Fatal("LatchKubeletRuntimeStall cleared on unreadable SandboxCtlRoot")
+	}
+
+	// Restoring SandboxCtlRoot with a live sandbox dir clears cleanly.
+	if err := os.Chmod(sbRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sbRoot, "sb1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.H.Check(wdeps.CheckStall).Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+	})
+	if e.H.State.Exists(latchdefs.LatchKubeletRuntimeStall) {
+		t.Fatal("LatchKubeletRuntimeStall did not exit after SandboxCtlRoot recovery")
+	}
+}
+
+func TestR12KubeletStallCtrTaskRoot0000AbortsWithoutPhantomRestart(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	for i := 0; i < kubelet.PoddirThreshold; i++ {
+		if err := os.MkdirAll(filepath.Join(e.KubepodsDir, fmt.Sprintf("pod%d", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.MkProc(t, 9001, "S", "", "")
+	e.MkTask(t, wdepstest.UIDA, "app", 9001)
+	e.SDReply["restart k0sworker.service"] = ""
+
+	if err := os.Chmod(e.CtrDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.CtrDir, 0o755) })
+
+	chk := e.H.Check(wdeps.CheckStall)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+
+	if e.SDRan("restart k0sworker.service") {
+		t.Fatal("falsely restarted k0sworker on CtrTaskRoot EACCES")
+	}
+	if e.H.State.Exists(latchdefs.LatchKubeletRuntimeStall) {
+		t.Fatal("LatchKubeletRuntimeStall falsely armed on CtrTaskRoot EACCES")
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckStall, "abort")); got != 2 {
+		t.Fatalf("abort=%v want 2", got)
+	}
+
+	// Restore permissions with live task -> clears cleanly (ok).
+	if err := os.Chmod(e.CtrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckStall, "ok")); got != 1 {
+		t.Fatalf("ok=%v want 1 after recovery", got)
+	}
+
+	// Genuine ENOENT on CtrTaskRoot still triggers phantom-pods ctr=unreachable + restart.
+	if err := os.RemoveAll(e.CtrDir); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchKubeletRuntimeStall) {
+		t.Fatal("LatchKubeletRuntimeStall did not arm on genuine CtrTaskRoot ENOENT")
+	}
+	if !e.SDRan("restart k0sworker.service") {
+		t.Fatal("expected k0sworker restart on genuine CtrTaskRoot ENOENT")
+	}
+	if !strings.Contains(e.LogLines(t), "ctr=unreachable") {
+		t.Fatalf("missing ctr=unreachable log:\n%s", e.LogLines(t))
+	}
+}
+
+func TestStallCheckCancelledCtxAbortsWithoutLatchOrRestart(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Seams.Probe.ProbeHTTPStatus = func(context.Context, string, string, time.Duration) (int, error) {
+		return 0, context.Canceled
+	}
+	e.H.Cfg.Seams.Host.JournalFn = func(context.Context) (string, error) { return "", nil }
+	chk := wdepstest.Check[*kubelet.StallCheck](e.H, wdeps.CheckStall)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+
+	// Pre-cancelled context across 2 cycles.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	chk.Run(cctx, ce)
+	chk.Run(cctx, ce)
+
+	// Also test cancellation occurring mid-probe.
+	e.H.Cfg.Seams.Probe.ProbeHTTPStatus = func(pctx context.Context, _ string, _ string, _ time.Duration) (int, error) {
+		return 0, errors.New("aborted")
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	e.H.Cfg.Seams.Host.JournalFn = func(context.Context) (string, error) {
+		cancel2()
+		return "", context.Canceled
+	}
+	chk.Run(ctx2, ce)
+
+	if chk.Fails != 0 {
+		t.Fatalf("Fails=%d want 0 on cancelled ctx", chk.Fails)
+	}
+	if e.H.State.Exists(latchdefs.LatchKubeletRuntimeStall) {
+		t.Fatal("LatchKubeletRuntimeStall armed on cancelled ctx")
+	}
+	if e.SDRan("restart") {
+		t.Fatalf("k0sworker restarted on cancelled ctx: %v", e.SDCmds)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckStall, "abort")); got != 3 {
+		t.Fatalf("abort=%v want 3", got)
+	}
+}
+
+func TestCtrsockCheckCancelledCtxAbortsWithoutLatchOrRestart(t *testing.T) {
+	e := fixture(t)
+	chk := wdepstest.Check[*kubelet.CtrsockCheck](e.H, wdeps.CheckCtrSock)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+
+	// Pre-cancelled ctx.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.H.Cfg.Seams.Probe.ProbeUnixSock = func(context.Context, string, time.Duration) error {
+		return context.Canceled
+	}
+	chk.Run(cctx, ce)
+	chk.Run(cctx, ce)
+
+	// Cancelled during probe.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	e.H.Cfg.Seams.Probe.ProbeUnixSock = func(context.Context, string, time.Duration) error {
+		cancel2()
+		return errors.New("context canceled")
+	}
+	chk.Run(ctx2, ce)
+
+	if e.H.State.Exists(latchdefs.LatchContainerdSockDown) {
+		t.Fatal("LatchContainerdSockDown armed on cancelled ctx")
+	}
+	if e.SDRan("restart") {
+		t.Fatalf("k0sworker restarted on cancelled ctx: %v", e.SDCmds)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrSock, "abort")); got != 3 {
+		t.Fatalf("abort=%v want 3", got)
+	}
+}

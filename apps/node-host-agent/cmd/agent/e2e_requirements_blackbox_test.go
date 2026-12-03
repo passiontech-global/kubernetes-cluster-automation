@@ -46,18 +46,8 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 )
 
-const e2eReqVersion = "v0.0.0-e2e-req"
-
 func TestE2ERequirements(t *testing.T) {
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "node-host-agent")
-	buildCmd := exec.CommandContext(t.Context(), "go", "build",
-		"-ldflags=-X main.version="+e2eReqVersion,
-		"-o", binPath, ".")
-	buildCmd.Env = os.Environ()
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("compile agent binary: %v\n%s", err, out)
-	}
+	binPath := sharedE2EBinary(t)
 
 	t.Run("Tier1", func(t *testing.T) {
 		runTier1Tests(t, binPath)

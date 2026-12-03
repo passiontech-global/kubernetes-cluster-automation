@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -447,4 +449,123 @@ func TestGPUGuardZeroGPUNodeDormant(t *testing.T) {
 	if latched(e, latchdefs.LatchCSIRegistrationWedged) {
 		t.Fatal("unexpected latch on a zero-GPU node")
 	}
+}
+
+func TestR12CSIGuardAPIOKFalsePreservesLatchAndState(t *testing.T) {
+	cn := csiNode("node-a", "csi.bad.com", "csi.ok.com")
+	badPod := csiPluginPod("csi-bad-node-a", "kube-system", "uid-bad")
+	badPod.Spec.Volumes = []corev1.Volume{{
+		Name: "plugin-dir",
+		VolumeSource: corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/k0s/kubelet/plugins/csi.bad.com"},
+		},
+	}}
+	e := fixture(t, cn, badPod)
+	e.H.Cfg.Wave2.CSIGuardMode = envx.ModeOn
+	e.H.Cfg.Wave2.CSIHealEnabled = false
+	e.H.Cfg.Wave2.CSIGuardMissingMin = 0
+	mkRegSocket(t, e, "csi.ok.com")
+
+	chk := e.H.Check(wdeps.CheckCSIGuard)
+	for range 3 {
+		chk.Run(context.Background(), cycleWithPods(*badPod))
+	}
+	if !latched(e, latchdefs.LatchCSIRegistrationWedged) {
+		t.Fatal("setup: LatchCSIRegistrationWedged not armed")
+	}
+
+	// API blip (!APIOK) -> must abort and preserve LatchCSIRegistrationWedged.
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: false})
+	if !latched(e, latchdefs.LatchCSIRegistrationWedged) {
+		t.Fatal("LatchCSIRegistrationWedged falsely exited on !e.APIOK")
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCSIGuard, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+
+	// Recovery with socket present clears cleanly.
+	mkRegSocket(t, e, "csi.bad.com")
+	chk.Run(context.Background(), cycleWithPods(*badPod))
+	if latched(e, latchdefs.LatchCSIRegistrationWedged) {
+		t.Fatal("LatchCSIRegistrationWedged did not exit after recovery")
+	}
+}
+
+func TestR12GPUGuardAPIOKFalseAndLiveGPUsEACCES(t *testing.T) {
+	t.Run("APIOK_false_preserves_desyncSince_for_unready_plugin", func(t *testing.T) {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Status: corev1.NodeStatus{
+				Capacity:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			},
+		}
+		plugin := gpuPluginPod("nvidia-device-plugin-x", "gpu-operator", "uid-gpu")
+		plugin.Status.Conditions = []corev1.PodCondition{{
+			Type:   corev1.PodReady,
+			Status: corev1.ConditionFalse,
+		}}
+		e := gpuEnv(t, node, plugin)
+		root := filepath.Dir(e.KubepodsDir)
+		mkSysfsGPU(t, filepath.Join(root, "sys"), "0000:01:00.0")
+		e.H.Cfg.Wave2.GPUGuardMode = envx.ModeOn
+		e.H.Cfg.Wave2.GPUHealEnabled = true
+		e.H.Cfg.Wave2.GPUGuardDesyncMin = 5
+
+		chk := e.H.Check(wdeps.CheckGPUGuard)
+		// t=0: arms desyncSince.
+		chk.Run(context.Background(), cycleWithPods(*plugin))
+		// t=4m: transient !APIOK -> must abort and preserve desyncSince.
+		e.Now = e.Now.Add(4 * time.Minute)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: false})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckGPUGuard, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		// t=6m (>5m): API recovers -> must bounce plugin pod now.
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), cycleWithPods(*plugin))
+		_, err := e.CS.CoreV1().Pods("gpu-operator").Get(context.Background(), "nvidia-device-plugin-x", metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected plugin pod bounced at t=6m after !APIOK blip, get err=%v", err)
+		}
+	})
+
+	t.Run("sysfs_vendor_0000_aborts_without_wiping_desyncSince", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+		plugin := gpuPluginPod("nvidia-device-plugin-x", "gpu-operator", "uid-gpu")
+		e := gpuEnv(t, node, plugin)
+		root := filepath.Dir(e.KubepodsDir)
+		mkSysfsGPU(t, filepath.Join(root, "sys"), "0000:01:00.0")
+		e.H.Cfg.Wave2.GPUGuardMode = envx.ModeOn
+		e.H.Cfg.Wave2.GPUHealEnabled = true
+		e.H.Cfg.Wave2.GPUGuardDesyncMin = 5
+
+		chk := e.H.Check(wdeps.CheckGPUGuard)
+		chk.Run(context.Background(), cycleWithPods(*plugin)) // t=0 arms desyncSince
+
+		vendorPath := filepath.Join(root, "sys", "devices", "pci0000:00", "0000:01:00.0", "vendor")
+		if err := os.Chmod(vendorPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(vendorPath, 0o644) })
+
+		e.Now = e.Now.Add(4 * time.Minute)
+		chk.Run(context.Background(), cycleWithPods(*plugin)) // vendor EACCES -> abort
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckGPUGuard, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		if err := os.Chmod(vendorPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(2 * time.Minute)
+		chk.Run(context.Background(), cycleWithPods(*plugin)) // t=6m bounces from preserved desyncSince
+		_, err := e.CS.CoreV1().Pods("gpu-operator").Get(context.Background(), "nvidia-device-plugin-x", metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected plugin pod bounced at t=6m after sysfs vendor recovery, get err=%v", err)
+		}
+	})
 }

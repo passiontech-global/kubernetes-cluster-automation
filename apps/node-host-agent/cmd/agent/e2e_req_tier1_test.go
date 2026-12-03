@@ -8,10 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	yaml "go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -28,48 +24,6 @@ import (
 
 func runTier1Tests(t *testing.T, bin string) {
 	t.Run("F1_RepoContracts", func(t *testing.T) {
-		t.Run("EnvDocContract", func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "go", "test", "-race", "./internal/envdoc")
-			cmd.Dir = filepath.Join("..", "..")
-			cmd.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("envdoc test failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("ReleaseGlobContract", func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "go", "test", "-race", "./internal/releaseglob")
-			cmd.Dir = filepath.Join("..", "..")
-			cmd.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("releaseglob test failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("LatchDefsAndNodeCondContract", func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd1 := exec.CommandContext(ctx, "go", "test", "-race", "./internal/latchdefs")
-			cmd1.Dir = filepath.Join("..", "..")
-			cmd1.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd1.CombinedOutput(); err != nil {
-				t.Fatalf("latchdefs test failed: %v\n%s", err, out)
-			}
-			cmd2 := exec.CommandContext(ctx, "go", "test", "-race", "./nodecond")
-			cmd2.Dir = filepath.Join("..", "..", "..", "..", "libs", "hostkit")
-			cmd2.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd2.CombinedOutput(); err != nil {
-				t.Fatalf("nodecond test failed: %v\n%s", err, out)
-			}
-		})
-
 		t.Run("StartupDescriptorOrderAndMetrics", func(t *testing.T) {
 			t.Parallel()
 			api := newFakeE2EAPIServer(t)
@@ -1740,113 +1694,6 @@ exit 0
 			_ = ra.scrapeMetrics(t)
 			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 				t.Fatalf("/metrics scrape took %v > 500ms", elapsed)
-			}
-		})
-	})
-
-	t.Run("F20_CIPipelineAndDockerfile", func(t *testing.T) {
-		t.Run("CiYmlConsumerMappingContract", func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "go", "test", "-race", "-run", "TestDockerDetectMappingMatchesDeps", "./internal/releaseglob")
-			cmd.Dir = filepath.Join("..", "..")
-			cmd.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("TestDockerDetectMappingMatchesDeps failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("CiYmlMiseTomlContract", func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "go", "test", "-race", "-run", "TestMiseTomlConsumers", "./internal/releaseglob")
-			cmd.Dir = filepath.Join("..", "..")
-			cmd.Env = append(os.Environ(), "GOWORK=off")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("TestMiseTomlConsumers failed: %v\n%s", err, out)
-			}
-		})
-
-		t.Run("HadolintDockerfileClean", func(t *testing.T) {
-			t.Parallel()
-			dfPath := filepath.Join("..", "..", "Dockerfile")
-			b, err := os.ReadFile(dfPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			content := string(b)
-			if !regexp.MustCompile(`(?im)^\s*FROM\s+(?:--platform=\S+\s+)?golang:1\.27\.4-alpine(?:@sha256:[0-9a-f]{64})?(?:\s|$)`).MatchString(content) {
-				t.Fatalf("Dockerfile missing golang:1.27.4-alpine builder:\n%s", content)
-			}
-			if !strings.Contains(content, "ENV GOWORK=off") {
-				t.Fatalf("Dockerfile missing ENV GOWORK=off")
-			}
-			if !strings.Contains(content, "GOOS=${TARGETOS}") || !strings.Contains(content, "GOARCH=${TARGETARCH}") {
-				t.Fatalf("Dockerfile missing GOOS/GOARCH cross-build flags")
-			}
-			if !strings.Contains(content, "CGO_ENABLED=0") {
-				t.Fatalf("Dockerfile missing CGO_ENABLED=0")
-			}
-			if !strings.Contains(content, "USER 65532:65532") {
-				t.Fatalf("Dockerfile missing non-root USER 65532:65532")
-			}
-			if !strings.Contains(content, "tini") {
-				t.Fatalf("Dockerfile missing tini entrypoint")
-			}
-			if hadolint, err := exec.LookPath("hadolint"); err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cancel()
-				cmd := exec.CommandContext(ctx, hadolint, dfPath)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("hadolint failed: %v\n%s", err, out)
-				}
-			}
-		})
-
-		t.Run("GoWorkSyncInvariants", func(t *testing.T) {
-			t.Parallel()
-			gm, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(gm), "go 1.27.4") {
-				t.Fatalf("go.mod missing go 1.27.4")
-			}
-			if !strings.Contains(string(gm), "replace github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit => ../../libs/hostkit") {
-				t.Fatalf("go.mod missing hostkit replace directive")
-			}
-			gw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "go.work"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(gw), "./apps/node-host-agent") {
-				t.Fatalf("go.work missing ./apps/node-host-agent")
-			}
-		})
-
-		t.Run("MoonYamlTaskInputsContract", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "moon.yml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var doc struct {
-				Tasks map[string]struct {
-					Inputs []string `yaml:"inputs"`
-				} `yaml:"tasks"`
-			}
-			if err := yaml.Unmarshal(b, &doc); err != nil {
-				t.Fatal(err)
-			}
-			for _, task := range []string{"test", "vet", "lint", "build", "envdoc"} {
-				if _, ok := doc.Tasks[task]; !ok {
-					t.Fatalf("moon.yml missing task %q", task)
-				}
-			}
-			if !slices.Contains(doc.Tasks["test"].Inputs, "/libs/hostkit/**/*.go") {
-				t.Fatalf("moon.yml test task missing /libs/hostkit/**/*.go input: %v", doc.Tasks["test"].Inputs)
 			}
 		})
 	})

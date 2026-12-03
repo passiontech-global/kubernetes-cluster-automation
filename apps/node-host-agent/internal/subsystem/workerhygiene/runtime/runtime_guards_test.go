@@ -1318,3 +1318,70 @@ func TestOrphanHPMultiRootCacheWarmPartialReadErrAbortsPreservingGauges(t *testi
 		}
 	})
 }
+
+func TestR12SubprocOOMPartialCgroupProcs0000(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "subproc-pod", UID: types.UID(wdepstest.UIDA)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	scopeDir := filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice",
+		"kubepods-besteffort.slice",
+		"kubepods-besteffort-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice",
+		"cri-containerd-app.scope")
+	evPath := filepath.Join(scopeDir, "memory.events")
+	procsPath := filepath.Join(scopeDir, "cgroup.procs")
+	wdepstest.WriteFile(t, evPath, "oom_kill 1\noom_group_kill 0\n")
+	wdepstest.WriteFile(t, procsPath, "1234\n")
+
+	chk := e.H.Check(wdeps.CheckSubprocOOM)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+	chk.Run(context.Background(), ce) // baseline at t=0
+
+	// oom_kill increments at t=10s while cgroup.procs is 0o000.
+	if err := os.Chmod(procsPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(procsPath, 0o644) })
+	wdepstest.WriteFile(t, evPath, "oom_kill 2\noom_group_kill 0\n")
+	e.Now = e.Now.Add(10 * time.Second)
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSubprocOOM, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+
+	// Recover at t=80s (+70s) with same pid1=1234 -> must emit ContainerSubprocessOOMKilled.
+	if err := os.Chmod(procsPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.Now = e.Now.Add(70 * time.Second)
+	chk.Run(context.Background(), ce)
+	if e.H.ContainerSubprocessOOM != 1 {
+		t.Fatalf("ContainerSubprocessOOM=%d want 1", e.H.ContainerSubprocessOOM)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "ContainerSubprocessOOMKilled" {
+		t.Fatalf("events=%+v err=%v", evs.Items, err)
+	}
+
+	// Genuine restart (pid1 changes to 5678 after recovery) does not false-emit.
+	wdepstest.WriteFile(t, evPath, "oom_kill 3\noom_group_kill 0\n")
+	if err := os.Chmod(procsPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	e.Now = e.Now.Add(10 * time.Second)
+	chk.Run(context.Background(), ce)
+	if err := os.Chmod(procsPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, procsPath, "5678\n")
+	e.Now = e.Now.Add(70 * time.Second)
+	chk.Run(context.Background(), ce)
+	if e.H.ContainerSubprocessOOM != 1 {
+		t.Fatalf("ContainerSubprocessOOM=%d want 1 (genuine restart should not emit)", e.H.ContainerSubprocessOOM)
+	}
+}

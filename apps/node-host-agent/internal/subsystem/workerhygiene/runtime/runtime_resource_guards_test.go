@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -747,4 +749,54 @@ func nhReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(b)
+}
+
+func TestR11CgroupDyingPartialStat0000AbortsPreservesLatchAndGauge(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	cg := e.H.Cfg.Runtime.CgroupRoot
+	wdepstest.WriteFile(t, filepath.Join(cg, "cgroup.stat"), "nr_dying_descendants 0\n")
+	kpStat := filepath.Join(cg, "kubepods.slice", "cgroup.stat")
+	wdepstest.WriteFile(t, kpStat, "nr_dying_descendants 6000\n")
+
+	chk := e.H.Check(wdeps.CheckCgroupDying)
+	ce := &wdeps.CycleEnv{WorkerActive: true}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchCgroupDyingLeak) {
+		t.Fatal("setup: LatchCgroupDyingLeak not armed")
+	}
+	if e.H.CgroupDyingDescendants != 6000 {
+		t.Fatalf("setup dying=%d want 6000", e.H.CgroupDyingDescendants)
+	}
+
+	if err := os.Chmod(kpStat, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(kpStat, 0o644) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupDying, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchCgroupDyingLeak) {
+		t.Fatal("LatchCgroupDyingLeak falsely exited when kubepods.slice/cgroup.stat returned 0o000")
+	}
+	if e.H.CgroupDyingDescendants != 6000 {
+		t.Fatalf("CgroupDyingDescendants clobbered=%d want 6000", e.H.CgroupDyingDescendants)
+	}
+
+	// Restore with 0 dying descendants -> exits latch cleanly.
+	if err := os.Chmod(kpStat, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, kpStat, "nr_dying_descendants 0\n")
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchCgroupDyingLeak) {
+		t.Fatal("LatchCgroupDyingLeak did not exit after recovery")
+	}
+	if e.H.CgroupDyingDescendants != 0 {
+		t.Fatalf("recovered dying=%d want 0", e.H.CgroupDyingDescendants)
+	}
 }

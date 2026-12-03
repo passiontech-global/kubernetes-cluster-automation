@@ -15,6 +15,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/ctr"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
@@ -461,4 +462,265 @@ func TestCtrMetaPidsOKFalseAndProcErrorPreserveFailsAndLatch(t *testing.T) {
 			t.Fatal("expected preserved fails=1 + journal evidence to latch containerd-corrupt")
 		}
 	})
+}
+
+func TestR11CtrMetaInitPidEACCESDoesNotFalseLatchAndAborts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	id := strings.Repeat("a", 64)
+	orphanShim(t, e, 9001, id, "/run/k0s/containerd.sock", 20*time.Minute)
+	taskDir := filepath.Join(filepath.Dir(e.CtrDir), "k8s.io", id)
+	initPidPath := filepath.Join(taskDir, "init.pid")
+	e.MkProc(t, 9002, "S", "", "")
+	e.Live[9002] = true
+	wdepstest.WriteFile(t, initPidPath, "9002\n")
+	old := e.Now.Add(-20 * time.Minute)
+	if err := os.Chtimes(taskDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(initPidPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(initPidPath, 0o644) })
+
+	chk := wdepstest.Check[*ctr.CtrMetaCheck](e.H, wdeps.CheckCtrMeta)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{9001, 9002} },
+		PidsOK:       func() bool { return true },
+		JournalOnce:  func() string { return "" },
+		JournalOK:    func() bool { return true },
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt falsely armed when init.pid returned EACCES")
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 2 {
+		t.Fatalf("abort=%v want 2", got)
+	}
+
+	// Pre-arm latch and ensure EACCES on init.pid preserves it, then recovery clears it.
+	e.H.State.Enter(latchdefs.LatchContainerdCorrupt, "prior")
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt cleared on init.pid EACCES")
+	}
+
+	if err := os.Chmod(initPidPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt did not exit when live init.pid became readable")
+	}
+
+	// Intentional ENOENT on init.pid (>15m reparented shim) still counts as orphan evidence.
+	if err := os.Remove(initPidPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(taskDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt did not arm on genuinely missing (ENOENT) init.pid")
+	}
+}
+
+func TestR12CtrMetaShimAndTaskDirEACCESPreservesLatch(t *testing.T) {
+	setupShim := func(t *testing.T) (*env, *ctr.CtrMetaCheck, *wdeps.CycleEnv, string, string) {
+		t.Helper()
+		e := fixture(t)
+		id := strings.Repeat("b", 64)
+		orphanShim(t, e, 9010, id, "/run/k0s/containerd.sock", 20*time.Minute)
+		taskDir := filepath.Join(filepath.Dir(e.CtrDir), "k8s.io", id)
+		e.MkProc(t, 9011, "S", "", "")
+		e.Live[9011] = true
+		wdepstest.WriteFile(t, filepath.Join(taskDir, "init.pid"), "9011\n")
+		old := e.Now.Add(-20 * time.Minute)
+		if err := os.Chtimes(taskDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		e.H.State.Enter(latchdefs.LatchContainerdCorrupt, "prior")
+		chk := wdepstest.Check[*ctr.CtrMetaCheck](e.H, wdeps.CheckCtrMeta)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9010, 9011} },
+			PidsOK:       func() bool { return true },
+			JournalOnce:  func() string { return "" },
+			JournalOK:    func() bool { return true },
+		}
+		return e, chk, ce, filepath.Join(e.ProcDir, "9010"), taskDir
+	}
+
+	t.Run("shim_cmdline_0000_preserves_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e, chk, ce, shimProc, _ := setupShim(t)
+		cmdPath := filepath.Join(shimProc, "cmdline")
+		if err := os.Chmod(cmdPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cmdPath, 0o644) })
+
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+			t.Fatal("LatchContainerdCorrupt cleared when shim cmdline returned EACCES")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		_ = os.Chmod(cmdPath, 0o644)
+		chk.Run(context.Background(), ce)
+		if e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+			t.Fatal("LatchContainerdCorrupt did not exit after shim cmdline recovered")
+		}
+	})
+
+	t.Run("shim_stat_0000_preserves_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e, chk, ce, shimProc, _ := setupShim(t)
+		statPath := filepath.Join(shimProc, "stat")
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+			t.Fatal("LatchContainerdCorrupt cleared when shim stat returned EACCES")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
+
+	t.Run("task_root_0444_stat_EACCES_preserves_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0444 does not block root")
+		}
+		e, chk, ce, _, taskDir := setupShim(t)
+		k8sRoot := filepath.Dir(taskDir)
+		if err := os.Chmod(k8sRoot, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(k8sRoot, 0o755) })
+
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+			t.Fatal("LatchContainerdCorrupt cleared when task root 0o444 caused os.Stat(taskDir) EACCES")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
+}
+
+func TestR15CtrMetaDStateOrphanShimOmittedFromStatsOnce(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Ctr.MetaJournalFn = func(context.Context) (string, error) {
+		return "all healthy", nil
+	}
+	sid := strings.Repeat("b", 64)
+	metaTaskDir := filepath.Join(filepath.Dir(e.CtrDir), "k8s.io", sid)
+	if err := os.MkdirAll(metaTaskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(metaTaskDir, "init.pid"), "999999\n")
+	old := e.Now.Add(-time.Hour)
+	if err := os.Chtimes(metaTaskDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	pdir := filepath.Join(e.ProcDir, "9350")
+	e.MkStatProc(t, 9350, "containerd-shim", "D", "")
+	fdDir := filepath.Join(pdir, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(e.CtrDir, sid, "log.json"), filepath.Join(fdDir, "9")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pdir, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	chk := wdepstest.Check[*ctr.CtrMetaCheck](e.H, wdeps.CheckCtrMeta)
+	// e.StatsOnce omits PID 9350 -> countMetaOrphanShims MUST still invoke dzShimScopeChecked!
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{9350} },
+		PidsOK:       func() bool { return true },
+		StatsOnce:    func() map[int]procfs.Stat { return map[int]procfs.Stat{} },
+	}
+	chk.Run(context.Background(), ce)
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatalf("LatchContainerdCorrupt not armed when D-state orphan shim omitted from StatsOnce:\n%s",
+			e.LogLines(t))
+	}
+
+	// Subcase: fd 0o000 with StatsOnce omitting pid -> aborts and preserves LatchContainerdCorrupt.
+	if os.Geteuid() == 0 {
+		return
+	}
+	if err := os.Chmod(fdDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt cleared when fd 0o000 on omitted D-state shim")
+	}
+}
+
+func TestCtrMetaJournalErrorPreservesFailsAndLatch(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Ctr.MetaJournalFn = func(context.Context) (string, error) {
+		return "Nov 10 01:00:00 node containerd: failed to loadmeta: invalid freelist page", nil
+	}
+	chk := wdepstest.Check[*ctr.CtrMetaCheck](e.H, wdeps.CheckCtrMeta)
+	cycle := &wdeps.CycleEnv{
+		PidsOnce:     func() []int { return nil },
+		PidsOK:       func() bool { return true },
+		WorkerActive: true,
+	}
+	chk.Run(context.Background(), cycle)
+	chk.Run(context.Background(), cycle)
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("setup: LatchContainerdCorrupt not armed")
+	}
+
+	// Journal probe errors out while PidsOK=true and 0 orphan shims -> must abort and preserve latch.
+	e.H.Cfg.Ctr.MetaJournalFn = func(context.Context) (string, error) {
+		return "", errors.New("journalctl exited 1: EACCES")
+	}
+	chk.Run(context.Background(), cycle)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrMeta, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt falsely exited on journal probe error")
+	}
+
+	// Clean journal recovers cleanly.
+	e.H.Cfg.Ctr.MetaJournalFn = func(context.Context) (string, error) {
+		return "all healthy", nil
+	}
+	chk.Run(context.Background(), cycle)
+	if e.H.State.Exists(latchdefs.LatchContainerdCorrupt) {
+		t.Fatal("LatchContainerdCorrupt did not exit on clean journal")
+	}
 }

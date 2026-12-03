@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	yaml "go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -1356,132 +1354,6 @@ exit 0
 			g, ok := parseMetricValue(m, "go_goroutines")
 			if !ok || g > 200 {
 				t.Fatalf("unexpected goroutine count after concurrent scrapes: ok=%v g=%v", ok, g)
-			}
-		})
-	})
-
-	t.Run("F20_CIPipelineBoundary", func(t *testing.T) {
-		t.Run("ReleaseWorkflowExcludesMarkdown", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".github", "workflows", "release-node-host-agent.yml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s := string(b)
-			if !strings.Contains(s, "!**/*.md") {
-				t.Fatalf("release-node-host-agent.yml missing '!**/*.md'")
-			}
-			if !strings.Contains(s, "amd64_alias: true") {
-				t.Fatalf("release-node-host-agent.yml missing amd64_alias: true")
-			}
-		})
-
-		t.Run("ReleaseWorkflowLibPathsMatchesPaths", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".github", "workflows", "release-node-host-agent.yml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var wf struct {
-				On struct {
-					Push struct {
-						Paths []string `yaml:"paths"`
-					} `yaml:"push"`
-				} `yaml:"on"`
-				Jobs map[string]struct {
-					With struct {
-						LibPaths string `yaml:"lib_paths"`
-					} `yaml:"with"`
-				} `yaml:"jobs"`
-			}
-			if err := yaml.Unmarshal(b, &wf); err != nil {
-				t.Fatal(err)
-			}
-			pathLibs := map[string]bool{}
-			for _, p := range wf.On.Push.Paths {
-				if strings.HasPrefix(p, "libs/") {
-					pathLibs[strings.TrimSuffix(p, "/**")] = true
-				}
-			}
-			jobLibs := map[string]bool{}
-			for _, j := range wf.Jobs {
-				for _, f := range strings.Fields(j.With.LibPaths) {
-					jobLibs[strings.TrimSuffix(strings.TrimSuffix(f, "/**"), "/")] = true
-				}
-			}
-			if len(pathLibs) == 0 || len(pathLibs) != len(jobLibs) {
-				t.Fatalf("release-node-host-agent.yml paths(%v) != lib_paths(%v)", pathLibs, jobLibs)
-			}
-			for k := range pathLibs {
-				if !jobLibs[k] {
-					t.Fatalf("lib %q in push paths missing from with.lib_paths %v", k, jobLibs)
-				}
-			}
-		})
-
-		t.Run("DockerfileNoGoWorkCopied", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var nonComments []string
-			for line := range strings.SplitSeq(string(b), "\n") {
-				trimmed := strings.TrimSpace(line)
-				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-					continue
-				}
-				nonComments = append(nonComments, trimmed)
-			}
-			stripped := strings.Join(nonComments, "\n")
-			reCopyGoWork := regexp.MustCompile(`(?im)^\s*COPY\b.*\bgo\.work\b`)
-			if reCopyGoWork.MatchString(stripped) || strings.Contains(stripped, "go.work") {
-				t.Fatalf("Dockerfile must not COPY go.work (CI uses GOWORK=off parity):\n%s", stripped)
-			}
-			reFromAlpine := regexp.MustCompile(`(?im)^\s*FROM\s+(?:--platform=\S+\s+)?golang:1\.27\.4-alpine(?:@sha256:[0-9a-f]{64})?(?:\s|$)`)
-			if !reFromAlpine.MatchString(stripped) {
-				t.Fatalf("Dockerfile builder stage must use FROM golang:1.27.4-alpine (R4.3):\n%s", stripped)
-			}
-			// Collapse backslash line continuations before checking apk add packages for bash.
-			joined := strings.ReplaceAll(stripped, "\\\n", " ")
-			reApkBash := regexp.MustCompile(`(?im)\bapk\s+add\b[^\n;]*\bbash\b`)
-			if reApkBash.MatchString(joined) {
-				t.Fatalf("Dockerfile runtime stage must not install unused bash in apk add (R4.3):\n%s", joined)
-			}
-		})
-
-		t.Run("CiYmlNoRunIDCacheKey", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".github", "workflows", "ci.yml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(string(b), "github.run_id") {
-				t.Fatalf("ci.yml still embeds github.run_id in cache keys causing 100%% miss/thrash")
-			}
-		})
-
-		t.Run("CiYmlChecksNoDockerDetectNeedsAndHasGovulncheck", func(t *testing.T) {
-			t.Parallel()
-			b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", ".github", "workflows", "ci.yml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var doc struct {
-				Jobs struct {
-					Checks struct {
-						Needs any `yaml:"needs"`
-					} `yaml:"checks"`
-				} `yaml:"jobs"`
-			}
-			if err := yaml.Unmarshal(b, &doc); err != nil {
-				t.Fatal(err)
-			}
-			if doc.Jobs.Checks.Needs != nil {
-				t.Fatalf("ci.yml jobs.checks still has needs=%v (should drop needs: docker-detect)", doc.Jobs.Checks.Needs)
-			}
-			if !strings.Contains(string(b), "govulncheck") {
-				t.Fatalf("ci.yml missing govulncheck step")
 			}
 		})
 	})

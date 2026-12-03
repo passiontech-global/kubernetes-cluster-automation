@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 )
@@ -264,5 +266,73 @@ func TestWLayerScanIntervalBudgeted(t *testing.T) {
 		metav1.ListOptions{})
 	if len(evs.Items) != 2 {
 		t.Fatalf("no re-scan after the budget: %d events", len(evs.Items))
+	}
+}
+
+func TestR12WritableLayerSnapshots0000DoesNotBurnCooldown(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	e.H.Cfg.Disk.BloatScanInterval = 15 * time.Minute
+	e.H.Cfg.Disk.WLayerBloatThresholdBytes = 100
+	snaps := filepath.Join(e.H.Cfg.K0sDataDir, "containerd", "io.containerd.snapshotter.v1.overlayfs", "snapshots")
+	e.H.Cfg.Disk.WLayerSnapshotsDir = snaps
+	wdepstest.WriteFile(t, filepath.Join(snaps, "99", "fs", "blob"), strings.Repeat("x", 500))
+
+	if err := os.Chmod(snaps, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(snaps, 0o755) })
+
+	chk := e.H.Check(wdeps.CheckWritableLayer)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckWritableLayer, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-wlayer-scan")); !os.IsNotExist(err) {
+		t.Fatalf("last-wlayer-scan cooldown burned on unreadable WLayerSnapshotsDir: err=%v", err)
+	}
+
+	// Recover < BloatScanInterval (+1m < 15m) -> detects bloated snapshot immediately!
+	if err := os.Chmod(snaps, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.Now = e.Now.Add(time.Minute)
+	chk.Run(context.Background(), ce)
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "ContainerWritableLayerBloat" {
+		t.Fatalf("expected ContainerWritableLayerBloat after recovery <15m, events=%+v err=%v", evs.Items, err)
+	}
+}
+
+func TestDiskBloatNilClientDoesNotPanic(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.Client = nil
+	e.DiskUsed = e.H.Cfg.Disk.BloatCriticalWatermark + 0.05
+	e.H.Cfg.Disk.BloatPodThresholdBytes = 1024
+	uid := wdepstest.UIDA
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hog", Namespace: "default", UID: types.UID(uid),
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	vol := filepath.Join(e.KubepodsDir, uid, "volumes", "kubernetes.io~empty-dir", "data", "blob")
+	wdepstest.WriteFile(t, vol, strings.Repeat("x", 4096))
+	chk := wdepstest.Check[*runtime.DiskBloatCheck](e.H, wdeps.CheckDiskBloat)
+	chk.Run(context.Background(), &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		Pods:         []corev1.Pod{pod},
+	})
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckDiskBloat, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if _, err := os.Stat(filepath.Join(e.StateDir, "last-disk-bloat-evict")); !os.IsNotExist(err) {
+		t.Fatal("last-disk-bloat-evict spent while Client==nil")
 	}
 }

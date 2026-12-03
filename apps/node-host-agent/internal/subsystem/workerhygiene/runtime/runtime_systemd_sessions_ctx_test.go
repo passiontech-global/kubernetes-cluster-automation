@@ -7,6 +7,7 @@ package runtime_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/runtime"
@@ -222,4 +224,151 @@ func TestSystemdSessionHoldLocalAction(t *testing.T) {
 	if e.SDRan("terminate-session") || e.SDRan("reset-failed") {
 		t.Fatalf("systemd-session-hygiene mutated despite HoldLocalAction: sdcmds=%v", e.SDCmds)
 	}
+}
+
+func TestR11SystemdSessionFile0000AbortsPreservesLatchAndGauge(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	sessDir := t.TempDir()
+	e.H.Cfg.Runtime.SessionsDir = sessDir
+	old := e.Now.Add(-3 * time.Hour)
+	var sessFiles []string
+	for i := range 20 {
+		p := filepath.Join(sessDir, fmt.Sprintf("c%d", i+1))
+		wdepstest.WriteFile(t, p, "STATE=abandoned\n")
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		sessFiles = append(sessFiles, p)
+	}
+	e.SDReply["Running"] = "running"
+
+	chk := e.H.Check(wdeps.CheckSystemdSessions)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+	chk.Run(context.Background(), ce)
+	if !e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+		t.Fatal("setup: LatchSystemdSessionBloat not armed")
+	}
+	if e.H.Series.SystemdSessionsStale != 20 {
+		t.Fatalf("setup stale=%d want 20", e.H.Series.SystemdSessionsStale)
+	}
+
+	// chmod 0o000 one session file -> must abort, keep latch and SystemdSessionsStale=20.
+	if err := os.Chmod(sessFiles[0], 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sessFiles[0], 0o644) })
+	chk.Run(context.Background(), ce)
+	if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSystemdSessions, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if !e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+		t.Fatal("LatchSystemdSessionBloat falsely exited when session file returned 0o000")
+	}
+	if e.H.Series.SystemdSessionsStale != 20 {
+		t.Fatalf("SystemdSessionsStale clobbered=%d want 20", e.H.Series.SystemdSessionsStale)
+	}
+
+	// Restore and clean stale sessions -> exits latch cleanly.
+	if err := os.Chmod(sessFiles[0], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range sessFiles {
+		_ = os.Remove(p)
+	}
+	chk.Run(context.Background(), ce)
+	if e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+		t.Fatal("LatchSystemdSessionBloat did not exit after sessions cleared")
+	}
+	if e.H.Series.SystemdSessionsStale != 0 {
+		t.Fatalf("recovered SystemdSessionsStale=%d want 0", e.H.Series.SystemdSessionsStale)
+	}
+}
+
+func TestSystemdSessionUnreadableDirAbortsPreservesLatchAndGauges(t *testing.T) {
+	setupArmed := func(t *testing.T) (*env, string) {
+		t.Helper()
+		e := fixture(t)
+		sessDir := t.TempDir()
+		e.H.Cfg.Runtime.SessionsDir = sessDir
+		stale := e.Now.Add(-3 * time.Hour)
+		for i := range 20 {
+			p := filepath.Join(sessDir, fmt.Sprintf("s%d", i))
+			wdepstest.WriteFile(t, p, "STATE=abandoned\n")
+			if err := os.Chtimes(p, stale, stale); err != nil {
+				t.Fatal(err)
+			}
+		}
+		chk := wdepstest.Check[*runtime.SystemdSessionCheck](e.H, wdeps.CheckSystemdSessions)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if !e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+			t.Fatal("setup: LatchSystemdSessionBloat not armed")
+		}
+		if e.H.SystemdSessionsTotal != 20 || e.H.SystemdSessionsStale != 20 {
+			t.Fatalf("setup gauges=%d/%d want 20/20", e.H.SystemdSessionsTotal, e.H.SystemdSessionsStale)
+		}
+		return e, sessDir
+	}
+
+	t.Run("EACCES_0000_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e, sessDir := setupArmed(t)
+		if err := os.Chmod(sessDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sessDir, 0o755) })
+
+		chk := wdepstest.Check[*runtime.SystemdSessionCheck](e.H, wdeps.CheckSystemdSessions)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if got := promtestutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSystemdSessions, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+			t.Fatal("LatchSystemdSessionBloat falsely exited on SessionsDir 0o000")
+		}
+		if e.H.SystemdSessionsTotal != 20 || e.H.SystemdSessionsStale != 20 {
+			t.Fatalf("gauges clobbered=%d/%d want 20/20", e.H.SystemdSessionsTotal, e.H.SystemdSessionsStale)
+		}
+
+		// Recovery: chmod 0755 and mark sessions active -> exits cleanly.
+		if err := os.Chmod(sessDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 20 {
+			wdepstest.WriteFile(t, filepath.Join(sessDir, fmt.Sprintf("s%d", i)), "STATE=active\n")
+		}
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+			t.Fatal("LatchSystemdSessionBloat did not exit after recovery")
+		}
+	})
+
+	t.Run("ENOTDIR_preserves_and_ENOENT_dormant", func(t *testing.T) {
+		e, sessDir := setupArmed(t)
+		if err := os.RemoveAll(sessDir); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, sessDir, "not a dir\n")
+		chk := wdepstest.Check[*runtime.SystemdSessionCheck](e.H, wdeps.CheckSystemdSessions)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if !e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+			t.Fatal("LatchSystemdSessionBloat falsely exited on SessionsDir ENOTDIR")
+		}
+
+		// ENOENT stays dormant/0 and exits ok.
+		if err := os.Remove(sessDir); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+		if e.H.State.Exists(latchdefs.LatchSystemdSessionBloat) {
+			t.Fatal("expected ENOENT SessionsDir to be treated as dormant 0")
+		}
+		if e.H.SystemdSessionsTotal != 0 || e.H.SystemdSessionsStale != 0 {
+			t.Fatalf("gauges=%d/%d want 0/0 on ENOENT", e.H.SystemdSessionsTotal, e.H.SystemdSessionsStale)
+		}
+	})
 }

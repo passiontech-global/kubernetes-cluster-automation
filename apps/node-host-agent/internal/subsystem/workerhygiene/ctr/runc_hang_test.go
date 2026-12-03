@@ -6,6 +6,7 @@ package ctr_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -415,4 +416,135 @@ func TestHungRuncUsesStatsOnceAndKeepsTOCTOU(t *testing.T) {
 			t.Fatalf("abort=%v want 1 when StatsOnce omits 0o000 stat PID", got)
 		}
 	}
+}
+
+func TestR11HungRuncCmdlineAndStatEACCES(t *testing.T) {
+	t.Run("cmdline_0000_does_not_kill_runc_exec", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := hungEnv(t, 1)
+		e.MkStatProc(t, 7901, "runc", "S", "futex_wait")
+		cmdPath := filepath.Join(e.ProcDir, "7901", "cmdline")
+		wdepstest.WriteFile(t, cmdPath, "runc\x00exec\x00cid\x00sh\x00")
+		ageProc(t, e, 7901, 10*time.Minute)
+		if err := os.Chmod(cmdPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cmdPath, 0o644) })
+
+		hungCheck(e).Run(context.Background(), cycleEnv())
+		if len(e.Kills) != 0 {
+			t.Fatalf("SIGKILLed runc exec when cmdline returned EACCES: %+v", e.Kills)
+		}
+	})
+
+	t.Run("stat_0000_aborts_and_preserves_streak", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := hungEnv(t, 2)
+		e.MkStatProc(t, 7902, "runc", "S", "do_wait")
+		ageProc(t, e, 7902, 10*time.Minute)
+		chk := hungCheck(e)
+		ctx := context.Background()
+
+		chk.Run(ctx, cycleEnv()) // streak=1
+		if len(e.Kills) != 0 {
+			t.Fatalf("unexpected kill on cycle 1: %+v", e.Kills)
+		}
+		statPath := filepath.Join(e.ProcDir, "7902", "stat")
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+
+		chk.Run(ctx, cycleEnv()) // abort, preserves streak=1
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckHungRunc, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		if err := os.Chmod(statPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(ctx, cycleEnv()) // streak=2 -> kills
+		if len(e.Kills) != 1 || e.Kills[0].PID != 7902 {
+			t.Fatalf("kills=%+v want SIGKILL on 7902 from preserved streak", e.Kills)
+		}
+	})
+}
+
+func TestR12HungRuncCmdlineAndPartialStatEACCES(t *testing.T) {
+	t.Run("cmdline_0000_on_second_cycle_preserves_streak_and_aborts", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := hungEnv(t, 2)
+		e.MkStatProc(t, 7910, "runc", "S", "futex_wait")
+		cmdPath := filepath.Join(e.ProcDir, "7910", "cmdline")
+		wdepstest.WriteFile(t, cmdPath, "runc\x00create\x00cid\x00")
+		ageProc(t, e, 7910, 10*time.Minute)
+
+		chk := hungCheck(e)
+		ctx := context.Background()
+		chk.Run(ctx, cycleEnv()) // streak=1
+
+		if err := os.Chmod(cmdPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cmdPath, 0o644) })
+		chk.Run(ctx, cycleEnv()) // abort, preserves streak=1
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckHungRunc, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("unexpected kill during cmdline EACCES: %+v", e.Kills)
+		}
+
+		if err := os.Chmod(cmdPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(ctx, cycleEnv()) // streak=2 -> kills 7910
+		if len(e.Kills) != 1 || e.Kills[0].PID != 7910 {
+			t.Fatalf("kills=%+v want PID 7910 killed from preserved streak", e.Kills)
+		}
+	})
+
+	t.Run("partial_stat_0000_with_other_runc_readable_preserves_streak", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := hungEnv(t, 2)
+		for _, pid := range []int{7911, 7912} {
+			e.MkStatProc(t, pid, "runc", "S", "futex_wait")
+			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, fmt.Sprint(pid), "cmdline"), "runc\x00create\x00cid\x00")
+			ageProc(t, e, pid, 10*time.Minute)
+		}
+		chk := hungCheck(e)
+		ctx := context.Background()
+		chk.Run(ctx, cycleEnv()) // both at streak=1
+
+		stat7911 := filepath.Join(e.ProcDir, "7911", "stat")
+		if err := os.Chmod(stat7911, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(stat7911, 0o644) })
+		chk.Run(ctx, cycleEnv()) // 7912 killed; 7911 unreadable -> abort & streak preserved
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckHungRunc, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if len(e.Kills) != 1 || e.Kills[0].PID != 7912 {
+			t.Fatalf("kills=%+v want 7912 killed", e.Kills)
+		}
+
+		// Recover 7911/stat and remove 7912 -> 7911 kills on its very next cycle (streak=2 preserved).
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "7912"))
+		if err := os.Chmod(stat7911, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(ctx, cycleEnv())
+		if len(e.Kills) != 2 || e.Kills[1].PID != 7911 {
+			t.Fatalf("kills=%+v want 7911 killed after recovery from preserved streak", e.Kills)
+		}
+	})
 }

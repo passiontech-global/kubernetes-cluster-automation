@@ -6,6 +6,7 @@ package ctr_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -556,4 +557,53 @@ func TestOrphanPodVolsUncleanMountPathKeepsAll(t *testing.T) {
 	if _, err := os.Stat(podDir); err != nil {
 		t.Fatal("dir reaped although an unnormalized mountpoint sat in its subtree")
 	}
+}
+
+func TestMountinfoPodVolSeenPreservedOnPodsDirErrors(t *testing.T) {
+	t.Run("EACCES_0000", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		uid := strings.Repeat("a", 36)
+		podDir := filepath.Join(e.KubepodsDir, uid)
+		volMount := filepath.Join(podDir, "volumes", "kubernetes.io~empty-dir", "cache")
+		wdepstest.WriteFile(t, filepath.Join(volMount, "junk"), "x")
+		stale := e.Now.Add(-time.Hour)
+		if err := os.Chtimes(podDir, stale, stale); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(e.StateDir, "mi-vol-seen-"+uid)
+		wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-31*time.Minute).Unix()))
+		writeMountinfo(t, e, []string{miLine(volMount)})
+
+		if err := os.Chmod(e.KubepodsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(e.KubepodsDir, 0o755) })
+
+		miCycle(e)
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("mi-vol-seen marker pruned under PodsDir 0o000: %v", err)
+		}
+	})
+
+	t.Run("ENOTDIR", func(t *testing.T) {
+		e := fixture(t)
+		uid := strings.Repeat("b", 36)
+		marker := filepath.Join(e.StateDir, "mi-vol-seen-"+uid)
+		wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-31*time.Minute).Unix()))
+		volMount := filepath.Join(e.KubepodsDir, uid, "volumes", "kubernetes.io~empty-dir", "cache")
+		writeMountinfo(t, e, []string{miLine(volMount)})
+
+		if err := os.RemoveAll(e.KubepodsDir); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, e.KubepodsDir, "not a directory\n")
+
+		miCycle(e)
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("mi-vol-seen marker pruned under PodsDir ENOTDIR: %v", err)
+		}
+	})
 }

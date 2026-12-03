@@ -5,14 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -582,5 +586,554 @@ func TestCtrTasksLeftoverPIDUsesVerifiedKill(t *testing.T) {
 	e.H.Cycle(context.Background())
 	if len(killed) != 1 || killed[0] != 9805 {
 		t.Fatalf("expected verified kill for pid 9805, got %v", killed)
+	}
+}
+
+func TestR11CtrTasksUnreadableFilesPreserveLiveTasksAndMarkers(t *testing.T) {
+	t.Run("sandbox_config_json_0000_no_kill_or_rm", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		id := "0a0d0b00" + strings.Repeat("c", 56)
+		taskDir := filepath.Join(e.CtrDir, id)
+		e.MkProc(t, 9101, "S", "pause", "")
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9101", "cgroup"),
+			"0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod123.slice/pause.scope\n")
+		e.Live[9101] = true
+		wdepstest.WriteFile(t, filepath.Join(taskDir, "init.pid"), "9101\n")
+		cfgPath := filepath.Join(taskDir, "config.json")
+		wdepstest.WriteFile(t, cfgPath, `{"annotations":{"io.kubernetes.cri.container-type":"sandbox"}}`)
+		// Pre-seed aged wedged marker (>5m) to test worst-case kill path.
+		marker := filepath.Join(e.StateDir, "wedged-seen-"+id)
+		wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-10*time.Minute).Unix()))
+
+		if err := os.Chmod(cfgPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o644) })
+
+		e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9101} },
+			PidsOK:       func() bool { return true },
+		})
+		if len(e.Kills) != 0 {
+			t.Fatalf("falsely killed pause init on config.json EACCES: %+v", e.Kills)
+		}
+		if _, err := os.Stat(taskDir); err != nil {
+			t.Fatalf("falsely removed sandbox task dir on config.json EACCES: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("marker wiped on config.json EACCES: %v", err)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
+
+	t.Run("container_init_pid_and_log_json_0000_no_kill_and_enoent_cleans", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		id := "deadc0de" + strings.Repeat("a", 56)
+		taskDir := filepath.Join(e.CtrDir, id)
+		e.MkStatProc(t, 9106, "containerd-shim", "S", "")
+		seedHostRootShim(t, e, 9106)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9106", "cmdline"),
+			"containerd-shim-runc-v2\x00-id\x00"+id+"\x00-namespace\x00k8s.io\x00-address\x00/run/k0s/containerd.sock\x00")
+		e.MkProc(t, 9107, "S", "app", "")
+		e.Live[9107] = true
+		initPath := filepath.Join(taskDir, "init.pid")
+		logPath := filepath.Join(taskDir, "log.json")
+		wdepstest.WriteFile(t, initPath, "9107\n")
+		wdepstest.WriteFile(t, filepath.Join(taskDir, "config.json"), `{"annotations":{}}`)
+		wdepstest.WriteFile(t, logPath, "{}\n")
+		marker := filepath.Join(e.StateDir, "wedged-seen-"+id)
+		wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-10*time.Minute).Unix()))
+
+		// Case A: init.pid 0o000 -> no kill, no rm, marker preserved, abort=1.
+		if err := os.Chmod(initPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(initPath, 0o644) })
+
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9106, 9107} },
+			PidsOK:       func() bool { return true },
+		}
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		chk.Run(context.Background(), ce)
+		if len(e.Kills) != 0 {
+			t.Fatalf("falsely killed shim on init.pid EACCES: %+v", e.Kills)
+		}
+		if _, err := os.Stat(taskDir); err != nil {
+			t.Fatalf("falsely removed task dir on init.pid EACCES: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("marker wiped on init.pid EACCES: %v", err)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		// Case B: restore init.pid, replace log.json with ELOOP symlink -> os.Stat fails non-ENOENT -> no kill, no rm, marker preserved, abort=2.
+		if err := os.Chmod(initPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(logPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(logPath, logPath); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), ce)
+		if len(e.Kills) != 0 {
+			t.Fatalf("falsely killed on log.json ELOOP: %+v", e.Kills)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("marker wiped on log.json ELOOP: %v", err)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 2 {
+			t.Fatalf("abort=%v want 2", got)
+		}
+
+		// Case C: intentional ENOENT on init.pid (>5m) cleans up cleanly!
+		if err := os.Remove(logPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(initPath); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), ce)
+		if len(e.Kills) != 1 || e.Kills[0].PID != 9106 {
+			t.Fatalf("kills=%+v want shim 9106 killed on ENOENT init.pid >5m", e.Kills)
+		}
+		if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+			t.Fatalf("wedged task dir not removed on ENOENT init.pid >5m: err=%v", err)
+		}
+	})
+}
+
+func TestR11CtrTasksDZShimFdAndSShimCmdlineEACCES(t *testing.T) {
+	t.Run("dz_shim_fd_0000_preserves_pod_teardown_wedged", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		sid := strings.Repeat("d", 64)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9400", "stat"),
+			"9400 (containerd-shim) D 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+		seedHostRootShim(t, e, 9400)
+		fdDir := filepath.Join(e.ProcDir, "9400", "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(e.CtrDir, sid, "log.json (deleted)"), filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+		old := e.Now.Add(-10 * time.Minute)
+		if err := os.Chtimes(filepath.Join(e.ProcDir, "9400"), old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9400} },
+			PidsOK:       func() bool { return true },
+		}
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("setup: LatchPodTeardownWedged not armed")
+		}
+
+		if err := os.Chmod(fdDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("LatchPodTeardownWedged falsely exited when /proc/9400/fd returned EACCES")
+		}
+
+		// Recovery: shim exits (ENOENT) -> releases CtrTasks hold cleanly.
+		_ = os.Chmod(fdDir, 0o755)
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "9400"))
+		chk.Run(context.Background(), ce)
+		if e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+			t.Fatal("LatchPodTeardownWedged did not exit after D-state shim exited")
+		}
+	})
+
+	t.Run("s_shim_cmdline_0000_preserves_sandbox_ctl_dir", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		sid := strings.Repeat("c", 64)
+		sbDir := filepath.Join(e.H.Cfg.SandboxCtlRoot, sid)
+		if err := os.MkdirAll(sbDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := e.Now.Add(-45 * time.Minute)
+		if err := os.Chtimes(sbDir, old, old); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(e.StateDir, "sandbox-orphan-seen-"+sid),
+			strconv.FormatInt(e.Now.Add(-40*time.Minute).Unix(), 10)+"\n")
+
+		// S-state shim holding this sandbox id, with /proc/9500/cmdline 0o000.
+		e.MkStatProc(t, 9500, "containerd-shim", "S", "")
+		cmdPath := filepath.Join(e.ProcDir, "9500", "cmdline")
+		wdepstest.WriteFile(t, cmdPath,
+			"containerd-shim-runc-v2\x00-id\x00"+sid+"\x00-namespace\x00k8s.io\x00-address\x00/run/k0s/containerd.sock\x00")
+		if err := os.Chmod(cmdPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cmdPath, 0o644) })
+
+		e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9500} },
+			PidsOK:       func() bool { return true },
+		})
+		if _, err := os.Stat(sbDir); err != nil {
+			t.Fatalf("cri-sandbox-reaper falsely removed live SandboxCtlRoot/%s when shim cmdline returned EACCES: %v", sid, err)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
+}
+
+func TestR15CtrTasksStatErrorsAndCleanup(t *testing.T) {
+	t.Run("stat_0000_with_fifo_cmdline_aborts_without_blocking", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		pdir := filepath.Join(e.ProcDir, "9300")
+		statPath := filepath.Join(pdir, "stat")
+		wdepstest.WriteFile(t, statPath,
+			"9300 (containerd-shim) D 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		runWithFIFOGuard(t, cmdFIFO, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9300} },
+				PidsOK:       func() bool { return true },
+				StatsOnce: func() map[int]procfs.Stat {
+					return map[int]procfs.Stat{
+						9300: {Comm: "containerd-shim", HasComm: true, Fields: []string{"D", "1"}},
+					}
+				},
+			})
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9300} },
+				PidsOK:       func() bool { return true },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 2 {
+			t.Fatalf("abort=%v want 2", got)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "ok")); got != 0 {
+			t.Fatalf("ok=%v want 0", got)
+		}
+		if len(e.Kills) != 0 {
+			t.Fatalf("unexpected kills=%+v", e.Kills)
+		}
+	})
+
+	t.Run("stat_eisdir_and_enotdir_abort_without_opening_fifo", func(t *testing.T) {
+		e := fixture(t)
+		// PID 9301: /proc/9301/stat is a directory (EISDIR) + FIFO cmdline.
+		pdir := filepath.Join(e.ProcDir, "9301")
+		if err := os.MkdirAll(filepath.Join(pdir, "stat"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// PID 9302: /proc/9302 is a regular file (ENOTDIR).
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9302"), "not-a-dir")
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		runWithFIFOGuard(t, cmdFIFO, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9301} },
+				PidsOK:       func() bool { return true },
+			})
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9302} },
+				PidsOK:       func() bool { return true },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 2 {
+			t.Fatalf("abort=%v want 2", got)
+		}
+	})
+
+	t.Run("stat_enoent_with_fifo_cmdline_skips_cleanly", func(t *testing.T) {
+		e := fixture(t)
+		pdir := filepath.Join(e.ProcDir, "9303")
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		runWithFIFOGuard(t, cmdFIFO, func() {
+			chk.Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9303} },
+				PidsOK:       func() bool { return true },
+			})
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "ok")); got != 1 {
+			t.Fatalf("ok=%v want 1", got)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 0 {
+			t.Fatalf("abort=%v want 0", got)
+		}
+	})
+
+	t.Run("wedged_task_cleanup_with_unrelated_pid_stat_0000_fifo_cmdline", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		taskID := strings.Repeat("a", 64)
+		taskDir := filepath.Join(e.CtrDir, taskID)
+		if err := os.MkdirAll(taskDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		pdir := filepath.Join(e.ProcDir, "9304")
+		statPath := filepath.Join(pdir, "stat")
+		wdepstest.WriteFile(t, statPath,
+			"9304 (unrelated) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n")
+		cmdFIFO := filepath.Join(pdir, "cmdline")
+		if err := unix.Mkfifo(cmdFIFO, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(statPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(statPath, 0o644) })
+
+		chk := e.H.Check(wdeps.CheckCtrTasks)
+		ce := &wdeps.CycleEnv{
+			WorkerActive: true,
+			PidsOnce:     func() []int { return []int{9304} },
+			PidsOK:       func() bool { return true },
+		}
+		runWithFIFOGuard(t, cmdFIFO, func() {
+			chk.Run(context.Background(), ce) // stamps wedged-seen-<id>
+			e.Now = e.Now.Add(10 * time.Minute)
+			chk.Run(context.Background(), ce) // >=5m confirmed -> cleans taskDir without blocking
+		})
+		if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+			t.Fatalf("wedged task dir was not cleaned: err=%v", err)
+		}
+	})
+}
+
+func TestR31SpoofedShimInKubepodsOrNonRootRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		state  string
+		cgroup string
+		status string
+		noCg   bool
+		noSt   bool
+	}{
+		{
+			name:   "runnable_in_kubepods",
+			state:  "S",
+			cgroup: "0::/kubepods.slice/kubepods-burstable.slice/pod123.slice/app.scope\n",
+			status: "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n",
+		},
+		{
+			name:   "dz_in_kubepods",
+			state:  "D",
+			cgroup: "0::/kubepods.slice/kubepods-besteffort.slice/pod456.slice/app.scope\n",
+			status: "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n",
+		},
+		{
+			name:   "z_in_kubepods",
+			state:  "Z",
+			cgroup: "0::/kubepods.slice/pod789.slice/app.scope\n",
+			status: "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n",
+		},
+		{
+			name:   "non_root_uid",
+			state:  "S",
+			cgroup: "0::/system.slice/containerd.service\n",
+			status: "Name:\tcontainerd-shim\nUid:\t1000\t1000\t1000\t1000\n",
+		},
+		{
+			name:   "non_root_euid",
+			state:  "S",
+			cgroup: "0::/system.slice/containerd.service\n",
+			status: "Name:\tcontainerd-shim\nUid:\t0\t1000\t0\t1000\n",
+		},
+		{
+			name:   "empty_cgroup",
+			state:  "S",
+			cgroup: "\n",
+			status: "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n",
+		},
+		{
+			name:   "missing_cgroup",
+			state:  "S",
+			noCg:   true,
+			status: "Name:\tcontainerd-shim\nUid:\t0\t0\t0\t0\n",
+		},
+		{
+			name:   "missing_status",
+			state:  "S",
+			cgroup: "0::/system.slice/containerd.service\n",
+			noSt:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			sid := strings.Repeat("a", 64)
+			const pid = 9800
+			e.MkStatProc(t, pid, "containerd-shim", tc.state, "")
+			if tc.state == "D" || tc.state == "Z" {
+				fdDir := filepath.Join(e.ProcDir, "9800", "fd")
+				if err := os.MkdirAll(fdDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(e.CtrDir, sid, "log.json")+" (deleted)",
+					filepath.Join(fdDir, "3")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9800", "cmdline"),
+					"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+sid+
+						"\x00-address\x00/run/k0s/containerd.sock\x00")
+			}
+			if !tc.noCg {
+				wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9800", "cgroup"), tc.cgroup)
+			}
+			if !tc.noSt {
+				wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9800", "status"), tc.status)
+			}
+			old := e.Now.Add(-time.Hour)
+			if err := os.Chtimes(filepath.Join(e.ProcDir, "9800"), old, old); err != nil {
+				t.Fatal(err)
+			}
+
+			// Also seed a confirmed orphan sandbox matching sid: a spoofed shim
+			// must NOT populate shimIDs[sid] to block sandbox reaping.
+			sbDir := filepath.Join(e.SbDir, sid)
+			if err := os.MkdirAll(sbDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			oldSB := e.Now.Add(-45 * time.Minute)
+			if err := os.Chtimes(sbDir, oldSB, oldSB); err != nil {
+				t.Fatal(err)
+			}
+			wdepstest.WriteFile(t, filepath.Join(e.StateDir, "sandbox-orphan-seen-"+sid),
+				"1\n")
+
+			e.H.Cycle(context.Background())
+
+			if len(e.Kills) != 0 {
+				t.Fatalf("spoofed shim SIGKILLed: %+v", e.Kills)
+			}
+			if e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+				t.Fatal("spoofed shim triggered LatchPodTeardownWedged")
+			}
+			if _, err := os.Stat(sbDir); !os.IsNotExist(err) {
+				t.Fatalf("spoofed shim pinned shimIDs and blocked sandbox reaper: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestR31UnreadableCgroupOrStatusMarksInconclusive(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	for _, target := range []string{"cgroup", "status"} {
+		t.Run("unreadable_"+target, func(t *testing.T) {
+			e := fixture(t)
+			sid := strings.Repeat("b", 64)
+			e.MkStatProc(t, 9801, "containerd-shim", "S", "")
+			wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "9801", "cmdline"),
+				"containerd-shim-runc-v2\x00-namespace\x00k8s.io\x00-id\x00"+sid+
+					"\x00-address\x00/run/k0s/containerd.sock\x00")
+			seedHostRootShim(t, e, 9801)
+			old := e.Now.Add(-time.Hour)
+			if err := os.Chtimes(filepath.Join(e.ProcDir, "9801"), old, old); err != nil {
+				t.Fatal(err)
+			}
+
+			// Pre-arm latch and orphan sandbox to verify inconclusive scan
+			// preserves both and aborts.
+			e.H.State.EnterFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckCtrTasks, "prior")
+			sbDir := filepath.Join(e.SbDir, sid)
+			if err := os.MkdirAll(sbDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			oldSB := e.Now.Add(-45 * time.Minute)
+			if err := os.Chtimes(sbDir, oldSB, oldSB); err != nil {
+				t.Fatal(err)
+			}
+			wdepstest.WriteFile(t, filepath.Join(e.StateDir, "sandbox-orphan-seen-"+sid), "1\n")
+
+			targetPath := filepath.Join(e.ProcDir, "9801", target)
+			if err := os.Chmod(targetPath, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(targetPath, 0o644) })
+
+			e.H.Check(wdeps.CheckCtrTasks).Run(context.Background(), &wdeps.CycleEnv{
+				WorkerActive: true,
+				PidsOnce:     func() []int { return []int{9801} },
+				PidsOK:       func() bool { return true },
+			})
+
+			if len(e.Kills) != 0 {
+				t.Fatalf("killed shim despite unreadable %s: %+v", target, e.Kills)
+			}
+			if !e.H.State.Exists(latchdefs.LatchPodTeardownWedged) {
+				t.Fatalf("latch released on unreadable %s", target)
+			}
+			if _, err := os.Stat(sbDir); err != nil {
+				t.Fatalf("sandbox dir reaped on inconclusive %s: %v", target, err)
+			}
+			if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCtrTasks, "abort")); got != 1 {
+				t.Fatalf("abort=%v want 1", got)
+			}
+		})
 	}
 }

@@ -2,13 +2,11 @@ package main_test
 
 import (
 	"archive/tar"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -661,15 +659,6 @@ exit 0
 
 	t.Run("Pair13_F1xF20_EnvDocReleaseGlobAndWiring", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "go", "test", "-race", "./internal/envdoc", "./internal/releaseglob", "./internal/latchdefs")
-		cmd.Dir = filepath.Join("..", "..")
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("contract tests failed: %v\n%s", err, out)
-		}
-
 		sb := newReqSandbox(t, map[string]string{
 			"NODE_HOST_AGENT_ENABLE_CONCOURSE_CACHE": "true",
 			"NODE_HOST_AGENT_ENABLE_HOSTMETRICS":     "true",

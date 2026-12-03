@@ -6,15 +6,23 @@ package runtime_test
 
 import (
 	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
@@ -107,4 +115,147 @@ func TestRunTmpfsHoldLocalAction(t *testing.T) {
 	if e.SDRan("journalctl") {
 		t.Fatal("journalctl vacuum ran despite HoldLocalAction")
 	}
+}
+
+func TestR11ProactiveRuntimeAudit(t *testing.T) {
+	t.Run("run_tmpfs_partial_proc_fd_0000_does_not_unlink_open_tmp", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.DiskUsed = 0.85
+		runDir := t.TempDir()
+		e.H.Cfg.Disk.HostRunDir = runDir
+		tmpFile := filepath.Join(runDir, "spool.tmp")
+		wdepstest.WriteFile(t, tmpFile, "data\n")
+		old := e.Now.Add(-3 * time.Hour)
+		if err := os.Chtimes(tmpFile, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		// PID 1 readable, PID 4001 /proc/4001/fd 0o000 -> must NOT delete spool.tmp!
+		if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fd4001 := filepath.Join(e.ProcDir, "4001", "fd")
+		if err := os.MkdirAll(fd4001, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(fd4001, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fd4001, 0o755) })
+
+		e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if _, err := os.Stat(tmpFile); err != nil {
+			t.Fatalf("run_tmpfs deleted .tmp file while /proc/4001/fd returned 0o000: %v", err)
+		}
+
+		// Restoring fdDir (with PID 4001 holding no fds) past cooldown deletes unheld .tmp cleanly.
+		if err := os.Chmod(fd4001, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(20 * time.Minute)
+		e.H.Check(wdeps.CheckRunTmpfs).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if _, err := os.Stat(tmpFile); !os.IsNotExist(err) {
+			t.Fatalf("unheld stale .tmp not deleted after fd readability recovered: err=%v", err)
+		}
+	})
+
+	t.Run("sa_token_ttl_token_0000_aborts_preserves_gauge", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		now := e.Now
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "tok-pod", UID: types.UID(wdepstest.UIDA)},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		tokPath := filepath.Join(e.KubepodsDir, wdepstest.UIDA, "volumes", "kubernetes.io~projected", "kube-api", "token")
+		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+		pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, now.Unix()+100)))
+		wdepstest.WriteFile(t, tokPath, hdr+"."+pay+".sig")
+
+		chk := e.H.Check(wdeps.CheckSATokenTTL)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		chk.Run(context.Background(), ce)
+		if e.H.SATokenMinTTLSec != 100 {
+			t.Fatalf("setup SATokenMinTTLSec=%v want 100", e.H.SATokenMinTTLSec)
+		}
+
+		if err := os.Chmod(tokPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(tokPath, 0o644) })
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSATokenTTL, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if e.H.SATokenMinTTLSec != 100 {
+			t.Fatalf("SATokenMinTTLSec clobbered=%v want 100", e.H.SATokenMinTTLSec)
+		}
+
+		// Restore with fresh TTL=1200 -> updates cleanly.
+		if err := os.Chmod(tokPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		payFresh := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, now.Unix()+1200)))
+		wdepstest.WriteFile(t, tokPath, hdr+"."+payFresh+".sig")
+		chk.Run(context.Background(), ce)
+		if e.H.SATokenMinTTLSec != 1200 {
+			t.Fatalf("recovered SATokenMinTTLSec=%v want 1200", e.H.SATokenMinTTLSec)
+		}
+	})
+
+	t.Run("disk_bloat_pods_dir_0000_aborts_preserves_latch", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.DiskUsed = 0.90
+		e.H.Cfg.Disk.BloatWatermark = 0.80
+		e.H.State.Enter(latchdefs.LatchDiskBloat, "prior")
+		if err := os.Chmod(e.KubepodsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(e.KubepodsDir, 0o755) })
+
+		chk := e.H.Check(wdeps.CheckDiskBloat)
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckDiskBloat, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchDiskBloat) {
+			t.Fatal("LatchDiskBloat falsely exited on PodsDir 0o000")
+		}
+
+		// Restore with 0 bloat (without advancing clock since lastScan wasn't stamped) -> exits cleanly.
+		if err := os.Chmod(e.KubepodsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if e.H.State.Exists(latchdefs.LatchDiskBloat) {
+			t.Fatal("LatchDiskBloat did not exit after PodsDir recovered")
+		}
+	})
+
+	t.Run("localpv_quota_unreadable_root_aborts", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		prov := t.TempDir()
+		e.H.Cfg.Disk.LocalPVQuotaDir = prov
+		if err := os.Chmod(prov, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(prov, 0o755) })
+
+		e.H.Check(wdeps.CheckLocalPVQuota).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckLocalPVQuota, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+	})
 }

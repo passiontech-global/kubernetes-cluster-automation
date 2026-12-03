@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -642,4 +644,131 @@ func TestMountinfoCtrTaskRootUnreadablePreservesTaskSeenMarker(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("mi-task-seen marker dropped while CtrTaskRoot was unreadable: %v", err)
 	}
+}
+
+func TestR12MountinfoTaskRoot0000PreservesMarkerAndAborts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	id := strings.Repeat("f", 64)
+	taskMount := filepath.Join(e.CtrDir, id, "rootfs")
+	writeMountinfo(t, e, []string{miLine(taskMount)})
+	marker := filepath.Join(e.StateDir, "mi-task-seen-"+id)
+	wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-45*time.Minute).Unix()))
+
+	if err := os.Chmod(e.CtrDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(e.CtrDir, 0o755) })
+
+	e.SDReply["umount"] = ""
+	miCycle(e)
+	if e.SDRan("umount") {
+		t.Fatalf("falsely unmounted task rootfs when CtrTaskRoot returned EACCES: cmds=%v", e.SDCmds)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("mi-task-seen marker wiped under CtrTaskRoot EACCES: %v", err)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+}
+
+func TestMountPressureInconclusiveMountMaxPreservesLatch(t *testing.T) {
+	setupArmed := func(t *testing.T) (*env, string) {
+		t.Helper()
+		e := fixture(t)
+		e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+		e.H.Cfg.Wave3.MountMaxCeiling = 100 // prevent auto-raise
+		sysFS := filepath.Join(e.ProcDir, "sys", "fs")
+		if err := os.MkdirAll(sysFS, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mountMaxPath := filepath.Join(sysFS, "mount-max")
+		wdepstest.WriteFile(t, mountMaxPath, "100\n")
+		var sb strings.Builder
+		for i := range 85 {
+			fmt.Fprintf(&sb, "%d 1 0:%d / /mnt/p%d rw - tmpfs tmpfs rw\n", i+1, i+1, i)
+		}
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, sb.String())
+		chk := e.H.Check(wdeps.CheckMountinfo)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}
+		chk.Run(context.Background(), ce)
+		chk.Run(context.Background(), ce)
+		if !e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("setup: LatchMountTablePressure not armed")
+		}
+		return e, mountMaxPath
+	}
+
+	t.Run("EACCES_0000_and_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e, mountMaxPath := setupArmed(t)
+		if err := os.Chmod(mountMaxPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(mountMaxPath, 0o644) })
+
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if !e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("LatchMountTablePressure falsely exited on mount-max EACCES")
+		}
+		if e.H.Series.MountTableUtilRatio != 0.85 {
+			t.Fatalf("MountTableUtilRatio=%v want preserved 0.85", e.H.Series.MountTableUtilRatio)
+		}
+
+		// Recovery: restore permissions and drop mount count below clearRatio.
+		if err := os.Chmod(mountMaxPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "1 1 0:1 / / rw - ext4 /dev/vda1 rw\n")
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("LatchMountTablePressure did not exit after recovery")
+		}
+	})
+
+	t.Run("ENOTDIR_and_unparseable", func(t *testing.T) {
+		e, mountMaxPath := setupArmed(t)
+		wdepstest.WriteFile(t, mountMaxPath, "corrupt\n")
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if !e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("LatchMountTablePressure falsely exited on unparseable mount-max")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+
+		// ENOTDIR: replace sys/fs with a regular file.
+		sysFS := filepath.Dir(mountMaxPath)
+		if err := os.RemoveAll(sysFS); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, sysFS, "not a dir\n")
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if !e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("LatchMountTablePressure falsely exited on mount-max ENOTDIR")
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 2 {
+			t.Fatalf("abort=%v want 2", got)
+		}
+	})
+
+	t.Run("ENOENT_fallback_still_clears", func(t *testing.T) {
+		e, mountMaxPath := setupArmed(t)
+		if err := os.Remove(mountMaxPath); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "1 1 0:1 / / rw - ext4 /dev/vda1 rw\n")
+		e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+		if e.H.State.Exists(latchdefs.LatchMountTablePressure) {
+			t.Fatal("expected LatchMountTablePressure to clear on ENOENT fallback with 1 mount")
+		}
+	})
 }

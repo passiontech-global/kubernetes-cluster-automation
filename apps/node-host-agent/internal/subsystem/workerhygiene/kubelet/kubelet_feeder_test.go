@@ -417,3 +417,42 @@ func TestKubeletRemediateMetricAfterGates(t *testing.T) {
 		t.Fatalf("remediate action = %v, want 1 after passing G0-G5", got)
 	}
 }
+
+func TestR12KubeletFeederUptimeEACCESFailsClosedAndENOENTPasses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.SDReply["restart k0sworker.service"] = ""
+	e.SDReply["reset-failed k0sworker.service"] = ""
+	e.Probes[e.H.Cfg.Kubelet.WdProbeURL] = fmt.Errorf("timeout")
+	uptimePath := filepath.Join(e.ProcDir, "uptime")
+	wdepstest.WriteFile(t, uptimePath, "7200.5 0\n")
+	if err := os.Chmod(uptimePath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(uptimePath, 0o644) })
+
+	f := e.H.Feeder()
+	for range wdeps.DefaultKubeletWdMaxFail {
+		f.Tick(context.Background())
+	}
+	if e.SDRan("restart k0sworker.service") {
+		t.Fatal("restarted k0sworker when /proc/uptime returned EACCES")
+	}
+	if !strings.Contains(e.LogLines(t), "SKIP(G1-uptime)") {
+		t.Fatalf("expected SKIP(G1-uptime) log, got:\n%s", e.LogLines(t))
+	}
+
+	// Restore /proc/uptime permissions -> restart succeeds cleanly.
+	if err := os.Chmod(uptimePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.Now = e.Now.Add(time.Minute)
+	for range wdeps.DefaultKubeletWdMaxFail {
+		f.Tick(context.Background())
+	}
+	if !e.SDRan("restart k0sworker.service") {
+		t.Fatal("expected restart after /proc/uptime permissions restored")
+	}
+}

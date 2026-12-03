@@ -25,6 +25,45 @@ import (
 
 const e2eVersion = "v0.0.0-e2e"
 
+var (
+	e2eBinOnce sync.Once
+	e2eBinDir  string
+	e2eBinPath string
+	e2eBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if e2eBinDir != "" {
+		_ = os.RemoveAll(e2eBinDir)
+	}
+	os.Exit(code)
+}
+
+func sharedE2EBinary(t *testing.T) string {
+	t.Helper()
+	e2eBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "node-host-agent-e2e-*")
+		if err != nil {
+			e2eBinErr = err
+			return
+		}
+		e2eBinDir = dir
+		e2eBinPath = filepath.Join(dir, "node-host-agent")
+		cmd := exec.CommandContext(context.Background(), "go", "build",
+			"-ldflags=-X main.version="+e2eVersion,
+			"-o", e2eBinPath, ".")
+		cmd.Env = os.Environ()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			e2eBinErr = fmt.Errorf("compile agent binary: %w\n%s", err, out)
+		}
+	})
+	if e2eBinErr != nil {
+		t.Fatal(e2eBinErr)
+	}
+	return e2eBinPath
+}
+
 type agentStartLog struct {
 	Msg               string   `json:"msg"`
 	Version           string   `json:"version"`
@@ -377,15 +416,7 @@ func parseGaugeMetric(body, metricName string) (float64, bool) {
 }
 
 func TestE2EAgent(t *testing.T) {
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "node-host-agent")
-	buildCmd := exec.CommandContext(t.Context(), "go", "build",
-		"-ldflags=-X main.version="+e2eVersion,
-		"-o", binPath, ".")
-	buildCmd.Env = os.Environ()
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("compile agent binary: %v\n%s", err, out)
-	}
+	binPath := sharedE2EBinary(t)
 
 	t.Run("CLI/Version", func(t *testing.T) {
 		env := sandboxEnv(t, nil)

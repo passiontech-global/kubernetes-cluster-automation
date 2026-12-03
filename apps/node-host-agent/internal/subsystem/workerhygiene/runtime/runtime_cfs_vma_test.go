@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
@@ -297,4 +299,162 @@ func TestVMAPressurePidsOKFalsePreservesRatio(t *testing.T) {
 	if e.H.Series.VMAMaxUtilRatio != 0.90 {
 		t.Fatalf("PidsOK=false clobbered VMAMaxUtilRatio=%v want 0.90", e.H.Series.VMAMaxUtilRatio)
 	}
+}
+
+func TestR10VMAPressureMapsUnreadablePreservesRatio(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.H.Cfg.Wave3.VMAMaxCeiling = 100
+	if err := os.MkdirAll(filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sysVM := filepath.Join(e.ProcDir, "sys", "vm")
+	if err := os.MkdirAll(sysVM, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(sysVM, "max_map_count"), "100\n")
+
+	pidDir := filepath.Join(e.ProcDir, "5001")
+	wdepstest.WriteFile(t, filepath.Join(pidDir, "stat"),
+		"5001 (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 "+fmt.Sprintf("%d", 1<<30)+" 0\n")
+	var mapsBuf strings.Builder
+	for i := range 90 {
+		fmt.Fprintf(&mapsBuf, "%08x-%08x r--p 00000000 00:00 0\n", i*4096, (i+1)*4096)
+	}
+	mapsPath := filepath.Join(pidDir, "maps")
+	wdepstest.WriteFile(t, mapsPath, mapsBuf.String())
+
+	e.H.Cycle(context.Background())
+	if e.H.Series.VMAMaxUtilRatio != 0.9 {
+		t.Fatalf("setup VMAMaxUtilRatio=%v want 0.9", e.H.Series.VMAMaxUtilRatio)
+	}
+
+	if err := os.Chmod(mapsPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mapsPath, 0o644) })
+	e.H.Cycle(context.Background())
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if e.H.Series.VMAMaxUtilRatio != 0.9 {
+		t.Fatalf("VMAMaxUtilRatio clobbered=%v want 0.9", e.H.Series.VMAMaxUtilRatio)
+	}
+
+	// Restore permissions with 10 mappings -> updates ratio cleanly.
+	if err := os.Chmod(mapsPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mapsBuf.Reset()
+	for i := range 10 {
+		fmt.Fprintf(&mapsBuf, "%08x-%08x r--p 00000000 00:00 0\n", i*4096, (i+1)*4096)
+	}
+	wdepstest.WriteFile(t, mapsPath, mapsBuf.String())
+	e.H.Cycle(context.Background())
+	if e.H.Series.VMAMaxUtilRatio != 0.1 {
+		t.Fatalf("recovered VMAMaxUtilRatio=%v want 0.1", e.H.Series.VMAMaxUtilRatio)
+	}
+}
+
+func TestR11VMAPressureMultiCandidatePartialMaps0000(t *testing.T) {
+	t.Run("PidsOK_false_aborts_and_preserves_ratio", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.Wave3.VMAMaxCeiling = 100
+		if err := os.MkdirAll(filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "vm", "max_map_count"), "100\n")
+		e.H.Series.VMAMaxUtilRatio = 0.90
+
+		e.H.Check(wdeps.CheckCgroupThrottle).Run(context.Background(), &wdeps.CycleEnv{
+			WorkerActive: true,
+			APIOK:        true,
+			StatsOnce:    func() map[int]procfs.Stat { return nil },
+			PidsOK:       func() bool { return false },
+		})
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if e.H.Series.VMAMaxUtilRatio != 0.90 {
+			t.Fatalf("VMAMaxUtilRatio=%v want 0.90", e.H.Series.VMAMaxUtilRatio)
+		}
+	})
+
+	t.Run("multi_pid_partial_maps_0000_preserves_ratio_and_evented", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "vma-pod", UID: types.UID(wdepstest.UIDA)},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		e := fixture(t, pod)
+		e.H.Cfg.Wave3.VMAMaxCeiling = 100
+		if err := os.MkdirAll(filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "vm", "max_map_count"), "100\n")
+
+		writeMaps := func(pid, n int) string {
+			pdir := filepath.Join(e.ProcDir, fmt.Sprint(pid))
+			wdepstest.WriteFile(t, filepath.Join(pdir, "stat"),
+				fmt.Sprintf("%d (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 %d 0\n", pid, 1<<30))
+			var sb strings.Builder
+			for i := range n {
+				fmt.Fprintf(&sb, "%08x-%08x r--p 00000000 00:00 0\n", i*4096, (i+1)*4096)
+			}
+			mp := filepath.Join(pdir, "maps")
+			wdepstest.WriteFile(t, mp, sb.String())
+			return mp
+		}
+		writeMaps(5002, 5)
+		maps5001 := writeMaps(5001, 90)
+		wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "5001", "cgroup"),
+			"0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod"+
+				strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice/cri-containerd-c1.scope\n")
+
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		chk := e.H.Check(wdeps.CheckCgroupThrottle)
+		chk.Run(context.Background(), ce)
+		if e.H.Series.VMAMaxUtilRatio != 0.9 {
+			t.Fatalf("setup VMAMaxUtilRatio=%v want 0.9", e.H.Series.VMAMaxUtilRatio)
+		}
+		evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "PodVMAMapCountPressure" {
+			t.Fatalf("setup events=%+v err=%v", evs.Items, err)
+		}
+
+		// PID 5001 maps 0o000 while PID 5002 remains readable -> must abort and preserve ratio & vmaEvented.
+		if err := os.Chmod(maps5001, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(maps5001, 0o644) })
+		chk.Run(context.Background(), ce)
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+			t.Fatalf("abort=%v want 1", got)
+		}
+		if e.H.Series.VMAMaxUtilRatio != 0.9 {
+			t.Fatalf("VMAMaxUtilRatio clobbered=%v want 0.9", e.H.Series.VMAMaxUtilRatio)
+		}
+
+		// Restore permissions (still 90 VMAs) -> no duplicate event!
+		if err := os.Chmod(maps5001, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		chk.Run(context.Background(), ce)
+		evs, err = e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 {
+			t.Fatalf("events=%d want 1 (vmaEvented was wiped)", len(evs.Items))
+		}
+
+		// Exited PID 5001 (ENOENT) updates ratio cleanly to 0.05 (PID 5002).
+		_ = os.RemoveAll(filepath.Join(e.ProcDir, "5001"))
+		chk.Run(context.Background(), ce)
+		if e.H.Series.VMAMaxUtilRatio != 0.05 {
+			t.Fatalf("recovered VMAMaxUtilRatio=%v want 0.05", e.H.Series.VMAMaxUtilRatio)
+		}
+	})
 }

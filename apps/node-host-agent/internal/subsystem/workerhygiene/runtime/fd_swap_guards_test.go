@@ -319,3 +319,95 @@ func TestUnlinkedOpenFilesPidsOKFalseAndProcErrorPreserveGaugesAndLastScan(t *te
 			h.UnlinkedOpenFileBytes, h.UnlinkedOpenFileCount, mib(128))
 	}
 }
+
+func TestR11UnlinkedOpenFilesPartialProcFD0000PreservesGauges(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	e.MkStatProc(t, 1, "systemd", "S", "")
+	if err := os.MkdirAll(filepath.Join(e.ProcDir, "1", "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.MkStatProc(t, 4001, "fluent-bit", "S", "")
+	e.mkDeletedFD(t, 4001, 3, "/var/log/a.log")
+	e.stubDeletedFDStats(map[string]deletedStat{"4001:3": {dev: 1, ino: 10, size: mib(128)}})
+
+	chk := e.H.Check(wdeps.CheckUnlinkedOpenFiles)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		PidsOnce:     func() []int { return []int{1, 4001} },
+		PidsOK:       func() bool { return true },
+	}
+	chk.Run(context.Background(), ce)
+	if e.H.UnlinkedOpenFileBytes != mib(128) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("setup gauges=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(128))
+	}
+
+	fdDir := filepath.Join(e.ProcDir, "4001", "fd")
+	if err := os.Chmod(fdDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+	e.Now = e.Now.Add(e.H.Cfg.Disk.BloatScanInterval + time.Minute)
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckUnlinkedOpenFiles, "inconclusive")); got != 1 {
+		t.Fatalf("inconclusive=%v want 1", got)
+	}
+	if e.H.UnlinkedOpenFileBytes != mib(128) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("gauges clobbered=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(128))
+	}
+
+	// Exited PID 4001 (ENOENT) updates gauges cleanly to 0/0.
+	_ = os.Chmod(fdDir, 0o755)
+	_ = os.RemoveAll(filepath.Join(e.ProcDir, "4001"))
+	chk.Run(context.Background(), ce)
+	if e.H.UnlinkedOpenFileBytes != 0 || e.H.UnlinkedOpenFileCount != 0 {
+		t.Fatalf("recovered gauges=%d/%d want 0/0", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount)
+	}
+}
+
+func TestUnlinkedOpenFilesProcFDUnreadablePreservesGauges(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.DiskUsed = 0.90
+	e.MkStatProc(t, 4401, "app", "S", "")
+	e.mkDeletedFD(t, 4401, 3, "/var/log/a.log")
+	e.stubDeletedFDStats(map[string]deletedStat{"4401:3": {dev: 1, ino: 10, size: mib(128)}})
+
+	chk := wdepstest.Check[*runtime.UnlinkedOpenFilesCheck](e.H, wdeps.CheckUnlinkedOpenFiles)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if e.H.UnlinkedOpenFileBytes != mib(128) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("setup gauges=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(128))
+	}
+
+	fdDir := filepath.Join(e.ProcDir, "4401", "fd")
+	if err := os.Chmod(fdDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(fdDir, 0o755) })
+
+	e.Now = e.Now.Add(e.H.Cfg.Disk.BloatScanInterval + time.Minute)
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckUnlinkedOpenFiles, "inconclusive")); got != 1 {
+		t.Fatalf("inconclusive=%v want 1", got)
+	}
+	if e.H.UnlinkedOpenFileBytes != mib(128) || e.H.UnlinkedOpenFileCount != 1 {
+		t.Fatalf("gauges clobbered=%d/%d want %d/1", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount, mib(128))
+	}
+
+	// Restore permissions without advancing clock -> immediate recovery runs.
+	if err := os.Chmod(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fdDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
+	if e.H.UnlinkedOpenFileBytes != 0 || e.H.UnlinkedOpenFileCount != 0 {
+		t.Fatalf("recovered gauges=%d/%d want 0/0", e.H.UnlinkedOpenFileBytes, e.H.UnlinkedOpenFileCount)
+	}
+}

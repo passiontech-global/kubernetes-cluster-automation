@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -480,5 +482,131 @@ func TestLoopHygieneBackingFileUnreadablePreservesMarkers(t *testing.T) {
 	})
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("loop-seen-loop0 marker should be pruned when backing_file is ENOENT, got err=%v", err)
+	}
+}
+
+func TestR12LoopHygieneProcMountinfoEACCESDoesNotDetachAndAborts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.H.Cfg.Wave3.LoopGCEnabled = true
+	sysBlock := t.TempDir()
+	e.H.Cfg.Wave3.SysBlockDir = sysBlock
+	loopDir := filepath.Join(sysBlock, "loop0")
+	if err := os.MkdirAll(filepath.Join(loopDir, "loop"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(loopDir, "holders"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(loopDir, "loop", "autoclear"), "0\n")
+	wdepstest.WriteFile(t, filepath.Join(loopDir, "loop", "backing_file"), "/var/lib/img.raw (deleted)\n")
+
+	hostDev := t.TempDir()
+	e.H.Cfg.Wave3.HostDevDir = hostDev
+	wdepstest.WriteFile(t, filepath.Join(hostDev, "loop0"), "")
+
+	e.H.Cfg.MountinfoFile = filepath.Join(e.ProcDir, "1", "mountinfo")
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "1 1 0:1 / / rw - ext4 /dev/vda1 rw\n")
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "500", "mountinfo"), "2 1 7:0 / /mnt/c rw - ext4 /dev/loop0 rw\n")
+	mi500 := filepath.Join(e.ProcDir, "500", "mountinfo")
+	if err := os.Chmod(mi500, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mi500, 0o644) })
+
+	marker := filepath.Join(e.StateDir, "loop-seen-loop0")
+	wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-45*time.Minute).Unix()))
+
+	var detached []string
+	e.H.Cfg.Seams.Host.DetachLoopFn = func(_ context.Context, dev string) error {
+		detached = append(detached, dev)
+		return nil
+	}
+
+	chk := e.H.Check(wdeps.CheckMountinfo)
+	ce := &wdeps.CycleEnv{
+		WorkerActive: true,
+		APIOK:        true,
+		PidsOnce:     func() []int { return []int{1, 500} },
+		PidsOK:       func() bool { return true },
+	}
+	chk.Run(context.Background(), ce)
+	if len(detached) != 0 {
+		t.Fatalf("falsely detached in-use loop device %v when /proc/500/mountinfo returned EACCES", detached)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("loop-seen-loop0 marker wiped on abort: %v", err)
+	}
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckMountinfo, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+
+	// Restore mountinfo showing /dev/loop0 mounted -> no detach, prunes stale marker.
+	if err := os.Chmod(mi500, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chk.Run(context.Background(), ce)
+	if len(detached) != 0 {
+		t.Fatalf("detached mounted loop device after recovery: %v", detached)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("expected loop-seen-loop0 marker pruned once mounted: err=%v", err)
+	}
+}
+
+func TestLoopHygieneAutoclearUnreadableDoesNotDetach(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+	e.H.Cfg.MountinfoFile = filepath.Join(t.TempDir(), "mountinfo")
+	wdepstest.WriteFile(t, e.H.Cfg.MountinfoFile, "1 1 7:1 / /mnt/live rw - ext4 /dev/loop1 rw\n")
+
+	sysBlock := e.H.Cfg.Wave3.SysBlockDir
+	loopDir := filepath.Join(sysBlock, "loop0", "loop")
+	if err := os.MkdirAll(loopDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sysBlock, "loop0", "holders"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(loopDir, "backing_file"), "/var/lib/img.raw (deleted)\n")
+	autoclearPath := filepath.Join(loopDir, "autoclear")
+	wdepstest.WriteFile(t, autoclearPath, "1\n")
+
+	marker := filepath.Join(e.StateDir, "loop-seen-loop0")
+	wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-31*time.Minute).Unix()))
+	hostDev := filepath.Join(e.H.Cfg.Wave3.HostDevDir, "loop0")
+	wdepstest.WriteFile(t, hostDev, "dev")
+
+	var detached []string
+	e.H.Cfg.Seams.Host.DetachLoopFn = func(_ context.Context, dev string) error {
+		detached = append(detached, dev)
+		return nil
+	}
+
+	if err := os.Chmod(autoclearPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(autoclearPath, 0o644) })
+
+	e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if len(detached) != 0 {
+		t.Fatalf("detached loop device when autoclear returned EACCES: %v", detached)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("loop-seen-loop0 marker pruned while autoclear unreadable: %v", err)
+	}
+
+	// Restore autoclear=0 -> confirmed orphan detaches cleanly.
+	if err := os.Chmod(autoclearPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, autoclearPath, "0\n")
+	e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true, APIOK: true})
+	if len(detached) != 1 || detached[0] != "/dev/loop0" {
+		t.Fatalf("detached=%v want [/dev/loop0]", detached)
 	}
 }

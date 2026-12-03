@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -753,4 +754,355 @@ func TestCgroupThrottleK1NodeThrashSuppressesAndResetsStreak(t *testing.T) {
 	if len(evs.Items) != 1 || evs.Items[0].Reason != "PodMemoryHighThrottled" {
 		t.Fatalf("events=%+v want 1 PodMemoryHighThrottled", evs.Items)
 	}
+}
+
+func TestR10CgroupThrottlePodSliceUnreadablePreservesRatio(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	cg := t.TempDir()
+	e.H.Cfg.Runtime.CgroupRoot = cg
+	podSliceRel := filepath.Join("kubepods.slice", "kubepods-burstable.slice",
+		"kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice")
+	podSlice := filepath.Join(cg, podSliceRel)
+	mkPodSlice(t, cg, podSliceRel, "1.00", "0", "90", "100", "0")
+
+	chk := e.H.Check(wdeps.CheckCgroupThrottle)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+	chk.Run(context.Background(), ce)
+	if e.H.PodCgroupPIDsMaxUtilRatio != 0.9 {
+		t.Fatalf("setup ratio=%v want 0.9", e.H.PodCgroupPIDsMaxUtilRatio)
+	}
+
+	// chmod 0o000 pod slice dir -> must abort and preserve PodCgroupPIDsMaxUtilRatio=0.9.
+	if err := os.Chmod(podSlice, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(podSlice, 0o755) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+	if e.H.PodCgroupPIDsMaxUtilRatio != 0.9 {
+		t.Fatalf("PodCgroupPIDsMaxUtilRatio clobbered=%v want 0.9", e.H.PodCgroupPIDsMaxUtilRatio)
+	}
+
+	// Restore permissions with lower usage -> ratio updates cleanly.
+	if err := os.Chmod(podSlice, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkPodSlice(t, cg, podSliceRel, "1.00", "0", "10", "100", "0")
+	chk.Run(context.Background(), ce)
+	if e.H.PodCgroupPIDsMaxUtilRatio != 0.1 {
+		t.Fatalf("recovered ratio=%v want 0.1", e.H.PodCgroupPIDsMaxUtilRatio)
+	}
+}
+
+func TestR10CgroupThrottleCPUStatUnreadablePreservesCPUEvented(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "cfs-pod", UID: types.UID(wdepstest.UIDB)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	sliceDir := filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice",
+		"kubepods-pod"+strings.ReplaceAll(wdepstest.UIDB, "-", "_")+".slice")
+	if err := os.MkdirAll(sliceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.pressure"), "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), "high 0\n")
+	cpuStatPath := filepath.Join(sliceDir, "cpu.stat")
+	procStatPath := filepath.Join(e.ProcDir, "stat")
+	wdepstest.WriteFile(t, procStatPath, "cpu  0 0 0 0 0 0 0 0\n")
+	wdepstest.WriteFile(t, cpuStatPath, "nr_periods 100\nnr_throttled 0\n")
+
+	chk := e.H.Check(wdeps.CheckCgroupThrottle)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+	chk.Run(context.Background(), ce) // baseline
+	for i := 1; i <= 3; i++ {
+		wdepstest.WriteFile(t, procStatPath, fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0\n", i*30, i*70))
+		wdepstest.WriteFile(t, cpuStatPath, fmt.Sprintf("nr_periods %d\nnr_throttled %d\n", 100+i*100, i*80))
+		chk.Run(context.Background(), ce)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "PodCPUCFSThrottled" {
+		t.Fatalf("setup events=%+v err=%v", evs.Items, err)
+	}
+
+	// chmod 0o000 cpu.stat -> must abort and NOT delete cpuEvented[dir].
+	if err := os.Chmod(cpuStatPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cpuStatPath, 0o644) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+
+	// Restore cpu.stat still throttling (continuing episode) -> must NOT emit duplicate Event.
+	if err := os.Chmod(cpuStatPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i <= 6; i++ {
+		wdepstest.WriteFile(t, procStatPath, fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0\n", i*30, i*70))
+		wdepstest.WriteFile(t, cpuStatPath, fmt.Sprintf("nr_periods %d\nnr_throttled %d\n", 100+i*100, i*80))
+		chk.Run(context.Background(), ce)
+	}
+	evs, err = e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != 1 {
+		t.Fatalf("events=%d want 1 (cpuEvented was cleared during cpu.stat 0o000)", len(evs.Items))
+	}
+}
+
+func TestR11CgroupThrottleBurstableScopeCPUStat0000PreservesCPUEvented(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "burstable", UID: types.UID(wdepstest.UIDB)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	sliceDir := filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice",
+		"kubepods-burstable.slice",
+		"kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDB, "-", "_")+".slice")
+	scopeDir := filepath.Join(sliceDir, "cri-containerd-app.scope")
+	if err := os.MkdirAll(scopeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.pressure"), "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), "high 0\n")
+	// Pod-level cpu.stat stays readable with 0 throttling.
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "cpu.stat"), "nr_periods 100\nnr_throttled 0\n")
+	scopeCPUStat := filepath.Join(scopeDir, "cpu.stat")
+	procStatPath := filepath.Join(e.ProcDir, "stat")
+	wdepstest.WriteFile(t, procStatPath, "cpu  0 0 0 0 0 0 0 0\n")
+	wdepstest.WriteFile(t, scopeCPUStat, "nr_periods 100\nnr_throttled 0\n")
+
+	chk := e.H.Check(wdeps.CheckCgroupThrottle)
+	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+	chk.Run(context.Background(), ce) // baseline
+	for i := 1; i <= 3; i++ {
+		wdepstest.WriteFile(t, procStatPath, fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0\n", i*30, i*70))
+		wdepstest.WriteFile(t, scopeCPUStat, fmt.Sprintf("nr_periods %d\nnr_throttled %d\n", 100+i*100, i*80))
+		chk.Run(context.Background(), ce)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != "PodCPUCFSThrottled" {
+		t.Fatalf("setup events=%+v err=%v", evs.Items, err)
+	}
+
+	// 1) scope/cpu.stat 0o000 while pod cpu.stat stays readable -> must abort and preserve cpuEvented.
+	if err := os.Chmod(scopeCPUStat, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(scopeCPUStat, 0o644) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+		t.Fatalf("abort=%v want 1", got)
+	}
+
+	// 2) scopeDir 0o000 while pod cpu.stat stays readable -> must ALSO abort and preserve cpuEvented.
+	if err := os.Chmod(scopeCPUStat, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scopeDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(scopeDir, 0o755) })
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 2 {
+		t.Fatalf("abort=%v want 2", got)
+	}
+
+	// Restore permissions while throttling continues -> NO duplicate Event.
+	if err := os.Chmod(scopeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i <= 6; i++ {
+		wdepstest.WriteFile(t, procStatPath, fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0\n", i*30, i*70))
+		wdepstest.WriteFile(t, scopeCPUStat, fmt.Sprintf("nr_periods %d\nnr_throttled %d\n", 100+i*100, i*80))
+		chk.Run(context.Background(), ce)
+	}
+	evs, err = e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 {
+		t.Fatalf("events=%d want 1 (cpuEvented wiped)", len(evs.Items))
+	}
+
+	// Deleted child scope (ENOENT) -> non-throttled ok cycle re-arms cpuEvented cleanly.
+	_ = os.RemoveAll(scopeDir)
+	chk.Run(context.Background(), ce)
+	if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "ok")); got == 0 {
+		t.Fatal("expected ok cycle after child scope deleted")
+	}
+}
+
+func TestR11CgroupThrottleAndVMAAPIOKFalseDefersEventsUntilRecovery(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "api-blip", UID: types.UID(wdepstest.UIDA)},
+		Spec:       corev1.PodSpec{NodeName: "node-a"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	e := fixture(t, pod)
+	e.H.Cfg.Wave3.VMAMaxCeiling = 100
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "sys", "vm", "max_map_count"), "100\n")
+
+	sliceDir := filepath.Join(e.H.Cfg.Runtime.CgroupRoot, "kubepods.slice",
+		"kubepods-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice")
+	if err := os.MkdirAll(sliceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.pressure"),
+		"some avg10=50.00 avg60=50.00 avg300=50.00 total=100\nfull avg10=50.00 avg60=50.00 avg300=50.00 total=100\n")
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), "high 10\n")
+	procStatPath := filepath.Join(e.ProcDir, "stat")
+	cpuStatPath := filepath.Join(sliceDir, "cpu.stat")
+	wdepstest.WriteFile(t, procStatPath, "cpu  0 0 0 0 0 0 0 0\n")
+	wdepstest.WriteFile(t, cpuStatPath, "nr_periods 100\nnr_throttled 0\n")
+
+	pdir := filepath.Join(e.ProcDir, "5100")
+	wdepstest.WriteFile(t, filepath.Join(pdir, "stat"),
+		fmt.Sprintf("5100 (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 %d 0\n", 1<<30))
+	var mapsBuf strings.Builder
+	for i := range 90 {
+		fmt.Fprintf(&mapsBuf, "%08x-%08x r--p 00000000 00:00 0\n", i*4096, (i+1)*4096)
+	}
+	wdepstest.WriteFile(t, filepath.Join(pdir, "maps"), mapsBuf.String())
+	wdepstest.WriteFile(t, filepath.Join(pdir, "cgroup"),
+		"0::/kubepods.slice/kubepods-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice/cri-containerd-c1.scope\n")
+
+	chk := e.H.Check(wdeps.CheckCgroupThrottle)
+	downEnv := &wdeps.CycleEnv{WorkerActive: true, APIOK: false}
+	chk.Run(context.Background(), downEnv) // baseline memory.events & cpu.stat
+	for i := 1; i <= 3; i++ {
+		wdepstest.WriteFile(t, procStatPath, fmt.Sprintf("cpu  %d 0 0 %d 0 0 0 0\n", i*30, i*70))
+		wdepstest.WriteFile(t, cpuStatPath, fmt.Sprintf("nr_periods %d\nnr_throttled %d\n", 100+i*100, i*80))
+		wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), fmt.Sprintf("high %d\n", 10+i*5))
+		chk.Run(context.Background(), downEnv)
+	}
+	evs, err := e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 0 {
+		t.Fatalf("unexpected events while APIOK=false: %+v err=%v", evs.Items, err)
+	}
+
+	// API recovers while pressure persists -> all 3 Warning Events MUST be emitted!
+	wdepstest.WriteFile(t, procStatPath, "cpu  120 0 0 280 0 0 0 0\n")
+	wdepstest.WriteFile(t, cpuStatPath, "nr_periods 500\nnr_throttled 320\n")
+	wdepstest.WriteFile(t, filepath.Join(sliceDir, "memory.events"), "high 30\n")
+	upEnv := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+	chk.Run(context.Background(), upEnv)
+	evs, err = e.CS.EventsV1().Events("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasons := map[string]int{}
+	for _, ev := range evs.Items {
+		reasons[ev.Reason]++
+	}
+	for _, want := range []string{"PodMemoryHighThrottled", "PodCPUCFSThrottled", "PodVMAMapCountPressure"} {
+		if reasons[want] != 1 {
+			t.Fatalf("reason %s count=%d want 1 (all=%+v)", want, reasons[want], reasons)
+		}
+	}
+}
+
+func TestCgroupThrottleAndSubprocOOMKubepodsUnreadablePreservesState(t *testing.T) {
+	setupBoth := func(t *testing.T) (*env, string, string, *corev1.Pod) {
+		t.Helper()
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", UID: types.UID(wdepstest.UIDA)},
+			Spec:       corev1.PodSpec{NodeName: "node-a"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		e := fixture(t, pod)
+		cg := t.TempDir()
+		e.H.Cfg.Runtime.CgroupRoot = cg
+		kubepods := filepath.Join(cg, "kubepods.slice")
+
+		// Seed pids.max 90% utilization for CgroupThrottleCheck.
+		slice := filepath.Join("kubepods.slice", "kubepods-burstable.slice",
+			"kubepods-burstable-pod"+strings.ReplaceAll(wdepstest.UIDA, "-", "_")+".slice")
+		mkPodSlice(t, cg, slice, "1.00", "0", "90", "100", "0")
+
+		// Seed pending 60s confirm window for SubprocOOMCheck.
+		scope := mkOOMScope(t, e, wdepstest.UIDA, "aaa111", 1, 4242)
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		wdepstest.Check[*runtime.CgroupThrottleCheck](e.H, wdeps.CheckCgroupThrottle).Run(context.Background(), ce)
+		if e.H.PodCgroupPIDsMaxUtilRatio != 0.9 {
+			t.Fatalf("setup ratio=%v want 0.9", e.H.PodCgroupPIDsMaxUtilRatio)
+		}
+		subChk := wdepstest.Check[*runtime.SubprocOOMCheck](e.H, wdeps.CheckSubprocOOM)
+		subChk.Run(context.Background(), ce) // baseline
+		wdepstest.WriteFile(t, filepath.Join(scope, "memory.events"), "oom_kill 2\n")
+		subChk.Run(context.Background(), ce) // arms pendingAt
+		return e, kubepods, scope, pod
+	}
+
+	t.Run("EACCES_0000_and_confirm_after_recovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e, kubepods, _, pod := setupBoth(t)
+		if err := os.Chmod(kubepods, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(kubepods, 0o755) })
+
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		wdepstest.Check[*runtime.CgroupThrottleCheck](e.H, wdeps.CheckCgroupThrottle).Run(context.Background(), ce)
+		wdepstest.Check[*runtime.SubprocOOMCheck](e.H, wdeps.CheckSubprocOOM).Run(context.Background(), ce)
+
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCgroupThrottle, "abort")); got != 1 {
+			t.Fatalf("cgroup abort=%v want 1", got)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSubprocOOM, "abort")); got != 1 {
+			t.Fatalf("subproc-oom abort=%v want 1", got)
+		}
+		if e.H.PodCgroupPIDsMaxUtilRatio != 0.9 {
+			t.Fatalf("PodCgroupPIDsMaxUtilRatio clobbered=%v want 0.9", e.H.PodCgroupPIDsMaxUtilRatio)
+		}
+
+		// Restore 0o755 + advance 65s -> pending SubprocOOMCheck window still fires!
+		if err := os.Chmod(kubepods, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.Now = e.Now.Add(65 * time.Second)
+		wdepstest.Check[*runtime.SubprocOOMCheck](e.H, wdeps.CheckSubprocOOM).Run(context.Background(), ce)
+		if e.H.ContainerSubprocessOOM != 1 {
+			t.Fatalf("ContainerSubprocessOOM=%d want 1 (pending window lost across kubepods EACCES)", e.H.ContainerSubprocessOOM)
+		}
+	})
+
+	t.Run("ENOTDIR_on_qos_slice_aborts", func(t *testing.T) {
+		e, kubepods, _, pod := setupBoth(t)
+		qos := filepath.Join(kubepods, "kubepods-burstable.slice")
+		if err := os.RemoveAll(qos); err != nil {
+			t.Fatal(err)
+		}
+		wdepstest.WriteFile(t, qos, "not a dir\n")
+
+		ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true, Pods: []corev1.Pod{*pod}}
+		wdepstest.Check[*runtime.CgroupThrottleCheck](e.H, wdeps.CheckCgroupThrottle).Run(context.Background(), ce)
+		wdepstest.Check[*runtime.SubprocOOMCheck](e.H, wdeps.CheckSubprocOOM).Run(context.Background(), ce)
+		if e.H.PodCgroupPIDsMaxUtilRatio != 0.9 {
+			t.Fatalf("PodCgroupPIDsMaxUtilRatio clobbered on QoS ENOTDIR: %v", e.H.PodCgroupPIDsMaxUtilRatio)
+		}
+		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckSubprocOOM, "abort")); got != 1 {
+			t.Fatalf("subproc-oom abort=%v want 1", got)
+		}
+	})
 }

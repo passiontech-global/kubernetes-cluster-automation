@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
 )
@@ -417,4 +419,190 @@ func TestBuildTaskMapNilStateUnreadableRoot(t *testing.T) {
 	if len(m) != 0 {
 		t.Fatalf("expected empty map, got %+v", m)
 	}
+}
+
+func TestR10BuildTaskMapInitPidUnreadableMarksIncomplete(t *testing.T) {
+	t.Run("EACCES_0000_marks_incomplete", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.MkTask(t, wdepstest.UIDA, "app", 400)
+		initPid := filepath.Join(e.CtrDir, "task-app-"+wdepstest.UIDA[:8], "init.pid")
+		if err := os.Chmod(initPid, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(initPid, 0o644) })
+
+		tasks, complete := e.D.BuildTaskMap()
+		if complete {
+			t.Fatalf("BuildTaskMap returned complete=true (CountLive=%d) when init.pid had EACCES",
+				wdeps.CountLive(tasks[wdepstest.UIDA]))
+		}
+		if !strings.Contains(e.LogLines(t), "init.pid unreadable") {
+			t.Fatalf("missing suspect log:\n%s", e.LogLines(t))
+		}
+
+		// Recovery: chmod 0644 -> complete=true and live task detected.
+		if err := os.Chmod(initPid, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.Live[400] = true
+		tasks, complete = e.D.BuildTaskMap()
+		if !complete || wdeps.CountLive(tasks[wdepstest.UIDA]) != 1 {
+			t.Fatalf("recovered complete=%v live=%d want true/1",
+				complete, wdeps.CountLive(tasks[wdepstest.UIDA]))
+		}
+	})
+
+	t.Run("EISDIR_marks_incomplete", func(t *testing.T) {
+		e := fixture(t)
+		taskDir := filepath.Join(e.CtrDir, "task-init-dir")
+		wdepstest.WriteFile(t, filepath.Join(taskDir, "config.json"),
+			`{"annotations":{"io.kubernetes.pod.uid":"`+wdepstest.UIDB+`"}}`)
+		if err := os.MkdirAll(filepath.Join(taskDir, "init.pid"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, complete := e.D.BuildTaskMap()
+		if complete {
+			t.Fatal("BuildTaskMap returned complete=true when init.pid was a directory (EISDIR)")
+		}
+	})
+
+	t.Run("ENOENT_remains_complete", func(t *testing.T) {
+		e := fixture(t)
+		taskDir := filepath.Join(e.CtrDir, "task-exited")
+		wdepstest.WriteFile(t, filepath.Join(taskDir, "config.json"),
+			`{"annotations":{"io.kubernetes.pod.uid":"`+wdepstest.UIDC+`"}}`)
+
+		tasks, complete := e.D.BuildTaskMap()
+		if !complete {
+			t.Fatal("BuildTaskMap returned complete=false on benign ENOENT init.pid")
+		}
+		if wdeps.CountLive(tasks[wdepstest.UIDC]) != 0 {
+			t.Fatalf("CountLive=%d want 0", wdeps.CountLive(tasks[wdepstest.UIDC]))
+		}
+	})
+}
+
+func TestR15PidsWithCmdlineStatGuards(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0000 does not block root")
+	}
+	e := fixture(t)
+
+	mkFIFO := func(pid int) string {
+		p := filepath.Join(e.ProcDir, string(rune('0'+pid/1000))+
+			string(rune('0'+(pid/100)%10))+
+			string(rune('0'+(pid/10)%10))+
+			string(rune('0'+pid%10)), "cmdline")
+		if err := unix.Mkfifo(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if fp, err := os.OpenFile(p, os.O_RDWR, 0); err == nil {
+				_ = fp.Close()
+			}
+		})
+		return p
+	}
+
+	// 2010: stat 0o000 (EACCES) + FIFO cmdline
+	e.MkProc(t, 2010, "S", "", "")
+	_ = os.Remove(filepath.Join(e.ProcDir, "2010", "cmdline"))
+	mkFIFO(2010)
+	stat2010 := filepath.Join(e.ProcDir, "2010", "stat")
+	if err := os.Chmod(stat2010, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stat2010, 0o644) })
+
+	// 2011: stat EISDIR + FIFO cmdline
+	if err := os.MkdirAll(filepath.Join(e.ProcDir, "2011", "stat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkFIFO(2011)
+
+	// 2012: /proc/2012 is a regular file (ENOTDIR)
+	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "2012"), "not-a-dir")
+
+	// 2013: stat ENOENT + FIFO cmdline
+	if err := os.MkdirAll(filepath.Join(e.ProcDir, "2013"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mkFIFO(2013)
+
+	// 2014..2017: D/Z/X/x states + FIFO cmdline
+	for idx, state := range []string{"D", "Z", "X", "x"} {
+		pid := 2014 + idx
+		e.MkProc(t, pid, state, "", "")
+		_ = os.Remove(filepath.Join(e.ProcDir, string(rune('0'+pid/1000))+
+			string(rune('0'+(pid/100)%10))+
+			string(rune('0'+(pid/10)%10))+
+			string(rune('0'+pid%10)), "cmdline"))
+		mkFIFO(pid)
+	}
+
+	// 2018: readable S-state matching PID
+	e.MkProc(t, 2018, "S", "containerd-shim\x00-id\x00target-needle\x00", "")
+
+	done := make(chan []int, 1)
+	go func() {
+		done <- e.D.PidsWithCmdline("target-needle", []int{2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018})
+	}()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != 2018 {
+			t.Fatalf("PidsWithCmdline=%v want [2018]", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PidsWithCmdline blocked opening FIFO cmdline on guarded stat")
+	}
+}
+
+func TestBuildTaskMapConfigJSONUnreadableMarksIncomplete(t *testing.T) {
+	t.Run("EACCES_0000_marks_incomplete", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not block root")
+		}
+		e := fixture(t)
+		e.Live[400] = true
+		e.MkTask(t, wdepstest.UIDA, "app", 400)
+		lockedCfg := filepath.Join(e.CtrDir, "task-locked", "config.json")
+		wdepstest.WriteFile(t, lockedCfg, `{"annotations":{"io.kubernetes.pod.uid":"`+wdepstest.UIDB+`"}}`)
+		if err := os.Chmod(lockedCfg, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedCfg, 0o644) })
+
+		_, complete := e.D.BuildTaskMap()
+		if complete {
+			t.Fatal("BuildTaskMap returned complete=true when task config.json had EACCES")
+		}
+		if !strings.Contains(e.LogLines(t), "config.json unreadable") {
+			t.Fatalf("missing suspect log:\n%s", e.LogLines(t))
+		}
+	})
+
+	t.Run("EISDIR_marks_incomplete", func(t *testing.T) {
+		e := fixture(t)
+		badCfgDir := filepath.Join(e.CtrDir, "task-dir-cfg", "config.json")
+		if err := os.MkdirAll(badCfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, complete := e.D.BuildTaskMap()
+		if complete {
+			t.Fatal("BuildTaskMap returned complete=true when task config.json was a directory (EISDIR)")
+		}
+	})
+
+	t.Run("ENOENT_remains_complete", func(t *testing.T) {
+		e := fixture(t)
+		wdepstest.WriteFile(t, filepath.Join(e.CtrDir, "task-exited", "init.pid"), "401\n")
+		_, complete := e.D.BuildTaskMap()
+		if !complete {
+			t.Fatal("BuildTaskMap returned complete=false on benign ENOENT config.json")
+		}
+	})
 }
