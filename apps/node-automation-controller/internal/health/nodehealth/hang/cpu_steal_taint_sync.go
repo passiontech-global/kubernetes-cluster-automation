@@ -299,12 +299,14 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 						log.Info("heal gate deferred "+axis.label+" taint",
 							"node", n.Name)
 					default:
-						// Per-target non-convergent circuit breaker.
-						if allowed, reason := heal.TryAcquireTarget(
-							CheckNameCPUStealTaintSync, n.Name, now); !allowed {
-							heal.RefundGrant(now)
+						breakerKey := axis.label + "/" + n.Name
+						// Per-target non-convergent circuit breaker, namespaced by axis so
+						// CPU steal and CPU thermal circuits do not collide.
+						if allowed, reason := p.TryAcquireTarget(ctx,
+							CheckNameCPUStealTaintSync, breakerKey, now); !allowed {
+							p.RefundGrant(ctx, now)
 							log.Info("DEFER: heal target circuit open — taint skipped",
-								"node", n.Name, "reason", reason)
+								"node", n.Name, "axis", axis.label, "reason", reason)
 						} else {
 							executed, err := p.applyMutation(ctx, n, axis.taintAction, now,
 								true, func(ctx context.Context) error {
@@ -313,11 +315,11 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 										corev1.TaintEffectPreferNoSchedule)
 								})
 							if err != nil {
-								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
+								p.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
 								p.IncError(ctx)
 								log.Error(err, axis.label+" taint failed", "node", n.Name)
 							} else if !executed {
-								heal.RefundTarget(CheckNameCPUStealTaintSync, n.Name, now)
+								p.RefundTarget(ctx, CheckNameCPUStealTaintSync, breakerKey, now)
 							} else {
 								p.InvalidateNodes(ctx) // node taints changed
 								p.Heals.Stamp(axis.healKeyPrefix+n.Name, now)
@@ -336,24 +338,40 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 				if heal.FirstSeenPersisted(ctx, logr.Discard(), axis.clearLedger,
 					n, axis.clearAnnoKey, n.Name,
 					axis.clearMinAge, now, annoPatch) {
-					executed, err := p.applyMutation(ctx, n, axis.untaintAction, now,
-						false, func(ctx context.Context) error {
-							return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
-						})
-					if err != nil {
+					proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
+						Scope:      heal.ScopeClusterWideOnly,
+						SkipBudget: true,
+						Key:        CheckNameCPUStealTaintSync + "/untaint/" + axis.label + "/" + n.Name,
+						Now:        now,
+					})
+					switch {
+					case unverifiable:
 						p.IncError(ctx)
-						log.Error(err, axis.label+" untaint failed", "node", n.Name)
-					} else if executed {
-						p.InvalidateNodes(ctx) // node taints changed
-						tainted = false
-						taintedCount--
-						_ = heal.ClearPersistedFirstSeen(ctx,
-							logr.Discard(), axis.clearLedger, n,
-							axis.clearAnnoKey, n.Name,
-							annoPatch)
-						heal.RecordTargetHealthy(CheckNameCPUStealTaintSync, n.Name)
-						log.Info("UNTAINT: "+axis.condName+" cleared — worker back in the pool",
+						log.Info("WARN: maintenance verdict unverifiable — "+axis.label+" untaint deferred",
 							"node", n.Name)
+					case !proceed:
+						log.Info("DEFER: maintenance hold deferred "+axis.label+" untaint",
+							"node", n.Name)
+					default:
+						executed, err := p.applyMutation(ctx, n, axis.untaintAction, now,
+							false, func(ctx context.Context) error {
+								return kube.UntaintNode(ctx, p.CS, n.Name, axis.taintKey)
+							})
+						if err != nil {
+							p.IncError(ctx)
+							log.Error(err, axis.label+" untaint failed", "node", n.Name)
+						} else if executed {
+							p.InvalidateNodes(ctx) // node taints changed
+							tainted = false
+							taintedCount--
+							_ = heal.ClearPersistedFirstSeen(ctx,
+								logr.Discard(), axis.clearLedger, n,
+								axis.clearAnnoKey, n.Name,
+								annoPatch)
+							p.RecordTargetHealthy(ctx, CheckNameCPUStealTaintSync, axis.label+"/"+n.Name)
+							log.Info("UNTAINT: "+axis.condName+" cleared — worker back in the pool",
+								"node", n.Name)
+						}
 					}
 				}
 			}

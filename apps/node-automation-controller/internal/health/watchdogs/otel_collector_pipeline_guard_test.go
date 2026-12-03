@@ -27,6 +27,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -553,5 +554,58 @@ func TestOTelColResolveSampleTargetDeterministicNSFallback(t *testing.T) {
 		if ns != "a-ns" {
 			t.Fatalf("fallback namespace = %q, want deterministic lexicographically first a-ns", ns)
 		}
+	}
+}
+
+func TestOTelColM16EventCapAndCooldownSkipsLogRead(t *testing.T) {
+	t.Cleanup(func() { otelColDegradedGauge.Reset() })
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	var objs []runtime.Object
+	for i := range 25 {
+		name := "otel-collector-" + string(rune('a'+i))
+		objs = append(objs, otelColMakePod("observability", name, name, types.UID("rs-"+name), corev1.ConditionFalse,
+			corev1.ContainerStatus{
+				Name:  "otc-container",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			}))
+	}
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+	probetest.FreezeNow(p, now)
+	chk := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	evs, err := cs.EventsV1().Events("observability").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != otelColMaxEventsSweep {
+		t.Fatalf("M16: expected OTelCollectorDegraded events capped at %d, got %d", otelColMaxEventsSweep, len(evs.Items))
+	}
+
+	// Verify cooled-down pods do not trigger pod log reads on subsequent sweeps.
+	podA := otelColMakePod("observability", "otel-collector-0", "otel-a", "rs-a", corev1.ConditionFalse,
+		corev1.ContainerStatus{
+			Name:  "otc-container",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		})
+	podSib := otelColMakePod("observability", "otel-collector-1", "otel-a", "rs-a", corev1.ConditionTrue,
+		corev1.ContainerStatus{Name: "otc-container", Ready: true})
+	cs2 := fake.NewSimpleClientset(podA, podSib)
+	var logGets int
+	cs2.PrependReactor("get", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "log" {
+			logGets++
+		}
+		return false, nil, nil
+	})
+	p2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(otelColListKinds()))
+	probetest.FreezeNow(p2, now)
+	chk2 := NewOTelCollectorPipelineGuardCheck(p2).(*otelColGuardCheck)
+	chk2.Heals.Stamp(probefw.SelfHealKey(CheckNameOTelCollectorPipelineGuard, "observability/otel-a"), now)
+	_ = probetest.Drive(t, t.Context(), p2, chk2)
+	if logGets != 0 {
+		t.Fatalf("M16: expected 0 pod log fetches for cooled-down target, got %d", logGets)
 	}
 }

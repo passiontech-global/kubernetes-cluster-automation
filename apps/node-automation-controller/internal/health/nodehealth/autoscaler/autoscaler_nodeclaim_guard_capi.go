@@ -377,8 +377,8 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	if !present {
 		nodes, err := c.AllNodes(ctx)
 		if err != nil {
+			quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "nodes list error", rep, nil)
 			if !apierrors.IsForbidden(err) {
-				quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "nodes list error", rep, nil)
 				rep.InfraErr(fmt.Errorf("list nodes: %w", err))
 			}
 			return
@@ -405,8 +405,8 @@ func (c *nodeClaimGuardCheck) scanCloudNetworkQuotaEvents(
 	hits := make(map[string]quotaHit)
 	events, err := c.AllEvents(ctx)
 	if err != nil {
+		quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "warning events list error", rep, nil)
 		if !apierrors.IsForbidden(err) {
-			quotaRep.CarryLedgerTo(&c.emittedCloudQuota, "warning events list error", rep, nil)
 			rep.InfraErr(fmt.Errorf("list warning events: %w", err))
 		}
 		return

@@ -436,3 +436,54 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 		t.Fatalf("403 Forbidden eviction must refund TargetBreaker (reason=%q)", reason)
 	}
 }
+
+func TestAITrainingGangGuardM7OptOutContinueAndBreakerReset(t *testing.T) {
+	aiGangStallGauge.Reset()
+	t.Cleanup(aiGangStallGauge.Reset)
+	t.Setenv(aiGangEvictEnv, "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	old := base.Add(-20 * time.Minute)
+
+	// Two PyTorchJobs: first has self-heal=disabled on wedged pod, second should still be evicted.
+	ptA := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "aaa-pt")
+	aRun := aiGangMakePod("ml", "aaa-pt-master-0", map[string]string{aiGangLabelPyTorch: "aaa-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	aWedged := aiGangMakePod("ml", "aaa-pt-worker-0", map[string]string{aiGangLabelPyTorch: "aaa-pt"}, corev1.PodRunning, corev1.ConditionFalse, old)
+	aWedged.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeDisabled}
+
+	ptB := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "bbb-pt")
+	bRun := aiGangMakePod("ml", "bbb-pt-master-0", map[string]string{aiGangLabelPyTorch: "bbb-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	bWedged := aiGangMakePod("ml", "bbb-pt-worker-0", map[string]string{aiGangLabelPyTorch: "bbb-pt"}, corev1.PodRunning, corev1.ConditionFalse, old)
+
+	// Healthy PyTorchJob with prior breaker strike must clear under normalized key "ml/PyTorchJob/healthy-pt".
+	ptHealthy := aiGangMakeCR("kubeflow.org/v1", "PyTorchJob", "ml", "healthy-pt")
+	hRun0 := aiGangMakePod("ml", "healthy-pt-0", map[string]string{aiGangLabelPyTorch: "healthy-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+	hRun1 := aiGangMakePod("ml", "healthy-pt-1", map[string]string{aiGangLabelPyTorch: "healthy-pt"}, corev1.PodRunning, corev1.ConditionTrue, old)
+
+	var evictedNames []string
+	cs := fake.NewSimpleClientset(aRun, aWedged, bRun, bWedged, hRun0, hRun1)
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			obj := act.(ktesting.CreateAction).GetObject()
+			if acc, err := meta.Accessor(obj); err == nil {
+				evictedNames = append(evictedNames, acc.GetName())
+			}
+			return true, obj, nil
+		}
+		return false, nil, nil
+	})
+
+	d := probetest.NewDeps(cs, testutil.NewFakeDyn(aiGangListKinds(), ptA, ptB, ptHealthy))
+	d.Policy = heal.NewPolicy()
+	d.Policy.ConfigureTargetBreaker(1, time.Hour)
+	d.Policy.TryAcquireTarget(CheckNameAITrainingGangGuard, "ml/PyTorchJob/healthy-pt", base.Add(-time.Minute))
+	probetest.FreezeNow(d, base)
+
+	_ = probetest.Drive(t, t.Context(), d, NewAITrainingGangGuardCheck(d))
+	if len(evictedNames) != 1 || evictedNames[0] != "bbb-pt-worker-0" {
+		t.Fatalf("expected self-heal=disabled on aaa-pt to continue and evict bbb-pt-worker-0, got %v", evictedNames)
+	}
+	if ok, reason := d.Policy.TryAcquireTarget(CheckNameAITrainingGangGuard, "ml/PyTorchJob/healthy-pt", base); !ok {
+		t.Fatalf("healthy gang must clear TargetBreaker under normalized key, got reason=%q", reason)
+	}
+}

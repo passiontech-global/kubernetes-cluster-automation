@@ -86,6 +86,11 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		if res1.Pass {
 			t.Fatalf("T0+16m expected FAIL, got %+v", res1)
 		}
+		// H4: cluster-scoped ResourceSlice WarningEvent must land in NamespaceDefault ("default").
+		evs, evErr := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
+		if evErr != nil || len(evs.Items) != 1 || evs.Items[0].Reason != draSliceEventReason {
+			t.Fatalf("H4: expected 1 DRAResourceSliceStale event in default namespace, got %d (err=%v)", len(evs.Items), evErr)
+		}
 		if g := probetest.FindMetric(t, "node_automation_dra_resourceslice_stale",
 			map[string]string{"driver": "gpu.example.com", "node": "dead-node-1", "reason": draSliceReasonNodeMissing}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected stale slice metric=1, got %v", g)

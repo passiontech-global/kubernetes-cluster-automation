@@ -10,6 +10,7 @@
 package security
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -33,10 +34,11 @@ const (
 	// CheckNameWorkloadAdmissionBlockGuard is the registry check name for #8/#73.
 	CheckNameWorkloadAdmissionBlockGuard = "workload-admission-block-guard"
 
-	admissionBlockMinAge        = 5 * time.Minute
-	admissionBlockEventMaxAge   = 15 * time.Minute
-	admissionBlockEventCooldown = 30 * time.Minute
-	admissionBlockEventReason   = "WorkloadAdmissionBlocked"
+	admissionBlockMinAge         = 5 * time.Minute
+	admissionBlockEventMaxAge    = 15 * time.Minute
+	admissionBlockEventCooldown  = 30 * time.Minute
+	admissionBlockMaxEventsSweep = 20
+	admissionBlockEventReason    = "WorkloadAdmissionBlocked"
 
 	admissionReasonQuotaExceeded       = "quota_exceeded"
 	admissionReasonLimitRangeViolation = "limitrange_violation"
@@ -271,6 +273,7 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 	}
 
 	var rep probefw.SweepReport
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionBlockEventCooldown, admissionBlockMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkloadAdmissionBlockGuard), now)
 	liveKeys := map[string]bool{}
 
 	for _, cand := range candidates {
@@ -314,19 +317,20 @@ func (c *workloadAdmissionBlockGuardCheck) Run(ctx context.Context) probefw.Resu
 		cooldownKey := "admblock." + cand.kind + "." + cand.ns + "." + cand.name + "." + reason
 		note := fmt.Sprintf("%s %s/%s blocked from pod creation (%s): %s",
 			cand.kind, cand.ns, cand.name, reason, msg)
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, admissionBlockEventCooldown, now, k8sevents.WarningEvent{
-			Namespace: cand.ns,
-			Regarding: corev1.ObjectReference{
-				APIVersion: "apps/v1",
-				Kind:       cand.kind,
-				Namespace:  cand.ns,
-				Name:       cand.name,
-				UID:        cand.uid,
-			},
-			Reason:            admissionBlockEventReason,
-			Note:              note,
-			ReportingInstance: c.Name,
-		})
+		if !em.Capped() {
+			em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+				Namespace: cand.ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: "apps/v1",
+					Kind:       cand.kind,
+					Namespace:  cand.ns,
+					Name:       cand.name,
+					UID:        cand.uid,
+				},
+				Reason: admissionBlockEventReason,
+				Note:   note,
+			})
+		}
 	}
 
 	for kind := range holdKinds {

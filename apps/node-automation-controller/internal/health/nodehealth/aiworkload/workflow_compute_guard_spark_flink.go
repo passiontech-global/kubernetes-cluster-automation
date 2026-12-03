@@ -42,6 +42,7 @@ func (c *wfCompGuardCheck) evaluateSparkAndFlink(
 	flinks []unstructured.Unstructured,
 	pods []corev1.Pod,
 	liveFirstSeen map[string]bool,
+	rep *probefw.SweepReport,
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	podsByNS := infEPPGroupPodsByNS(pods)
 	var findings []wfCompFinding
@@ -53,7 +54,7 @@ func (c *wfCompGuardCheck) evaluateSparkAndFlink(
 		cands = append(cands, hc...)
 	}
 	if len(flinks) > 0 {
-		f, hc := c.evaluateFlinks(ctx, log, now, flinks, podsByNS, liveFirstSeen)
+		f, hc := c.evaluateFlinks(ctx, log, now, flinks, podsByNS, liveFirstSeen, rep)
 		findings = append(findings, f...)
 		cands = append(cands, hc...)
 	}
@@ -81,7 +82,8 @@ func (c *wfCompGuardCheck) evaluateSparks(
 		appID, _ := k8smeta.NestedString(app.Object, "status", "sparkApplicationId")
 		crTerminal := wfCompIsSparkTerminalState(appState)
 
-		var driverPod *corev1.Pod
+		var termDriverPod *corev1.Pod
+		hasLiveDriver := false
 		var executors []*corev1.Pod
 		for _, p := range podsByNS[ns] {
 			if p.DeletionTimestamp != nil || !wfCompPodMatchesSpark(p, name, appID) {
@@ -89,7 +91,11 @@ func (c *wfCompGuardCheck) evaluateSparks(
 			}
 			switch p.Labels["spark-role"] {
 			case "driver":
-				driverPod = p
+				if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+					termDriverPod = p
+				} else {
+					hasLiveDriver = true
+				}
 			case "executor":
 				if p.Status.Phase == corev1.PodRunning || p.Status.Phase == corev1.PodPending {
 					executors = append(executors, p)
@@ -100,12 +106,14 @@ func (c *wfCompGuardCheck) evaluateSparks(
 			continue
 		}
 
-		driverTerminal := crTerminal || (driverPod != nil && (driverPod.Status.Phase == corev1.PodSucceeded || driverPod.Status.Phase == corev1.PodFailed))
-		driverMissing := driverPod == nil
-		if !driverTerminal && !driverMissing {
+		if hasLiveDriver && !crTerminal {
 			continue
 		}
-		since := wfCompSparkOrphanSince(app, driverPod, executors[0])
+		driverDeadOrMissing := crTerminal || !hasLiveDriver
+		if !driverDeadOrMissing {
+			continue
+		}
+		since := wfCompSparkOrphanSince(app, termDriverPod)
 		fsKey := "spark/" + ns + "/" + name
 		if !probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, wfCompOrphanPodMinAge, liveFirstSeen, log) {
 			continue
@@ -120,8 +128,8 @@ func (c *wfCompGuardCheck) evaluateSparks(
 			detail:     fmt.Sprintf("SparkApplication %s/%s dead/missing driver (state=%q) left %d orphan executor pod(s) >=%s", ns, name, appState, len(executors), wfCompOrphanPodMinAge),
 		})
 		driverPodName := ""
-		if driverPod != nil {
-			driverPodName = driverPod.Name
+		if !hasLiveDriver && termDriverPod != nil {
+			driverPodName = termDriverPod.Name
 		}
 		for _, ex := range executors {
 			cands = append(cands, wfCompOrphanPodCand{
@@ -143,6 +151,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 	flinks []unstructured.Unstructured,
 	podsByNS map[string][]*corev1.Pod,
 	liveFirstSeen map[string]bool,
+	rep *probefw.SweepReport,
 ) ([]wfCompFinding, []wfCompOrphanPodCand) {
 	var findings []wfCompFinding
 	var cands []wfCompOrphanPodCand
@@ -157,7 +166,8 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 		jmStatus, _ := k8smeta.NestedString(fd.Object, "status", "jobManagerDeploymentStatus")
 		jobState, _ := k8smeta.NestedString(fd.Object, "status", "jobStatus", "state")
 
-		var jmPod *corev1.Pod
+		var termJMPod *corev1.Pod
+		hasLiveJM := false
 		var tmPods []*corev1.Pod
 		for _, p := range podsByNS[ns] {
 			if p.DeletionTimestamp != nil || p.Labels["app"] != name {
@@ -165,7 +175,11 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 			switch p.Labels["component"] {
 			case "jobmanager":
-				jmPod = p
+				if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+					termJMPod = p
+				} else {
+					hasLiveJM = true
+				}
 			case "taskmanager":
 				if p.Status.Phase == corev1.PodRunning || p.Status.Phase == corev1.PodPending {
 					tmPods = append(tmPods, p)
@@ -173,11 +187,12 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 			}
 		}
 
-		jmDead := wfCompIsFlinkJMOrJobDead(jmStatus, jobState) ||
-			(jmPod != nil && (jmPod.Status.Phase == corev1.PodSucceeded || jmPod.Status.Phase == corev1.PodFailed)) ||
-			(jmPod == nil && len(tmPods) > 0)
+		jmDead := wfCompIsFlinkJMOrJobDead(jmStatus, jobState) || (!hasLiveJM && len(tmPods) > 0)
+		if hasLiveJM && !wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
+			jmDead = false
+		}
 		if len(tmPods) > 0 && jmDead {
-			since := tmPods[0].CreationTimestamp.Time
+			since := wfCompFlinkOrphanSince(termJMPod)
 			fsKey := "flink-tm/" + ns + "/" + name
 			if probefw.ConditionAgeOrPersisted(&c.firstSeen, fsKey, since, now, wfCompOrphanPodMinAge, liveFirstSeen, log) {
 				findings = append(findings, wfCompFinding{
@@ -190,8 +205,8 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 					detail:     fmt.Sprintf("FlinkDeployment %s/%s dead/missing JobManager (jm=%q, job=%q) left %d orphan TaskManager pod(s) >=%s", ns, name, jmStatus, jobState, len(tmPods), wfCompOrphanPodMinAge),
 				})
 				jmPodName := ""
-				if jmPod != nil {
-					jmPodName = jmPod.Name
+				if !hasLiveJM && termJMPod != nil {
+					jmPodName = termJMPod.Name
 				}
 				for _, tm := range tmPods {
 					cands = append(cands, wfCompOrphanPodCand{
@@ -220,7 +235,7 @@ func (c *wfCompGuardCheck) evaluateFlinks(
 		}
 	}
 
-	findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks)...)
+	findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks, rep)...)
 	return findings, cands
 }
 
@@ -228,6 +243,7 @@ func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
 	ctx context.Context,
 	_ logr.Logger,
 	flinks []unstructured.Unstructured,
+	rep *probefw.SweepReport,
 ) []wfCompFinding {
 	if len(flinks) == 0 {
 		return nil
@@ -235,17 +251,40 @@ func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
 	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: wfCompFlinkPromQueries,
 	})
-	if promRes.Skipped() {
+	if promRes.Unconfigured {
+		return nil
+	}
+	carryFlinkProm := func() {
+		if rep != nil {
+			rep.CarryLedgerWhere(&c.emitted, "flink promql error", func(_ string, lv []string) bool {
+				return len(lv) >= 4 && lv[0] == "FlinkDeployment" && lv[3] == wfCompReasonFlinkCheckpoint
+			})
+		}
+	}
+	if promRes.CircuitOpen || promRes.Err != nil {
+		carryFlinkProm()
 		return nil
 	}
 	res, ok := promRes.ByName("flink_failed_checkpoints")
-	if !ok || res.Err != nil || len(res.Samples) == 0 {
+	if !ok || res.Err != nil {
+		carryFlinkProm()
+		return nil
+	}
+	if len(res.Samples) == 0 {
 		return nil
 	}
 
 	fdIndex := make(map[string]*unstructured.Unstructured, len(flinks))
+	singleByNS := map[string]string{}
+	nsMulti := map[string]bool{}
 	for i := range flinks {
-		fdIndex[flinks[i].GetNamespace()+"/"+flinks[i].GetName()] = &flinks[i]
+		ns, name := flinks[i].GetNamespace(), flinks[i].GetName()
+		fdIndex[ns+"/"+name] = &flinks[i]
+		if _, seen := singleByNS[ns]; seen {
+			nsMulti[ns] = true
+		} else {
+			singleByNS[ns] = name
+		}
 	}
 
 	var out []wfCompFinding
@@ -255,7 +294,13 @@ func (c *wfCompGuardCheck) evaluateFlinkPromOnly(
 			continue
 		}
 		ns := cmp.Or(s.Label("namespace"), s.Label("exported_namespace"), "default")
-		name := cmp.Or(s.Label("job_name"), s.Label("app"), flinks[0].GetName())
+		name := cmp.Or(s.Label("job_name"), s.Label("app"))
+		if name == "" && !nsMulti[ns] {
+			name = singleByNS[ns]
+		}
+		if name == "" {
+			continue
+		}
 		f := wfCompFinding{
 			apiVersion: apiVer,
 			kind:       "FlinkDeployment",
@@ -312,8 +357,8 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 		if !proceed {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: orphan executor GC target circuit open", "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
 			continue
 		}
@@ -346,6 +391,7 @@ func (c *wfCompGuardCheck) deleteOrphanExecutorPods(
 			continue
 		}
 		c.Heals.Stamp(healKey, now)
+		c.Census.MarkPodDeleted(pod.UID)
 		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameWorkflowComputeGuard).Inc()
 		deleted++
 		log.Info("GC: deleted orphan compute executor/taskmanager pod",
@@ -363,21 +409,57 @@ func (c *wfCompGuardCheck) confirmOwnerStillDead(ctx context.Context, cand wfCom
 		if wfCompIsSparkTerminalState(st) {
 			return true
 		}
-	} else {
-		jmStatus, _ := k8smeta.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
-		jobState, _ := k8smeta.NestedString(cr.Object, "status", "jobStatus", "state")
-		if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
+		appID, _ := k8smeta.NestedString(cr.Object, "status", "sparkApplicationId")
+		podList, perr := c.CS.CoreV1().Pods(cand.ownerNS).List(ctx, metav1.ListOptions{})
+		if perr != nil {
+			return false
+		}
+		for i := range podList.Items {
+			p := &podList.Items[i]
+			if p.DeletionTimestamp == nil && wfCompPodMatchesSpark(p, cand.ownerName, appID) &&
+				p.Labels["spark-role"] == "driver" &&
+				p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+				return false
+			}
+		}
+		if cand.driverPodN == "" {
 			return true
+		}
+		drv, derr := c.CS.CoreV1().Pods(cand.ownerNS).Get(ctx, cand.driverPodN, metav1.GetOptions{})
+		if derr != nil {
+			return apierrors.IsNotFound(derr)
+		}
+		return drv.Status.Phase == corev1.PodSucceeded || drv.Status.Phase == corev1.PodFailed
+	}
+
+	jmStatus, _ := k8smeta.NestedString(cr.Object, "status", "jobManagerDeploymentStatus")
+	jobState, _ := k8smeta.NestedString(cr.Object, "status", "jobStatus", "state")
+	if wfCompIsFlinkJMOrJobDead(jmStatus, jobState) {
+		return true
+	}
+	if strings.EqualFold(jobState, "SUSPENDED") {
+		return false
+	}
+	podList, perr := c.CS.CoreV1().Pods(cand.ownerNS).List(ctx, metav1.ListOptions{})
+	if perr != nil {
+		return false
+	}
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if p.DeletionTimestamp == nil && p.Labels["app"] == cand.ownerName &&
+			p.Labels["component"] == "jobmanager" &&
+			p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+			return false
 		}
 	}
 	if cand.driverPodN == "" {
-		return false
+		return true
 	}
-	drv, err := c.CS.CoreV1().Pods(cand.ownerNS).Get(ctx, cand.driverPodN, metav1.GetOptions{})
-	if err != nil {
-		return apierrors.IsNotFound(err)
+	jm, jerr := c.CS.CoreV1().Pods(cand.ownerNS).Get(ctx, cand.driverPodN, metav1.GetOptions{})
+	if jerr != nil {
+		return apierrors.IsNotFound(jerr)
 	}
-	return drv.Status.Phase == corev1.PodSucceeded || drv.Status.Phase == corev1.PodFailed
+	return jm.Status.Phase == corev1.PodSucceeded || jm.Status.Phase == corev1.PodFailed
 }
 
 func wfCompPodMatchesSpark(p *corev1.Pod, appName, appID string) bool {
@@ -401,13 +483,24 @@ func wfCompIsFlinkJMOrJobDead(jmStatus, jobState string) bool {
 		return true
 	}
 	switch strings.ToUpper(jobState) {
-	case "FAILED", "FINISHED", "CANCELED", "CANCELLED", "SUSPENDED":
+	case "FAILED", "FINISHED", "CANCELED", "CANCELLED":
 		return true
 	}
 	return false
 }
 
-func wfCompSparkOrphanSince(app *unstructured.Unstructured, driver *corev1.Pod, ex *corev1.Pod) time.Time {
+func wfCompFlinkOrphanSince(jmPod *corev1.Pod) time.Time {
+	if jmPod != nil {
+		for _, cs := range jmPod.Status.ContainerStatuses {
+			if cs.State.Terminated != nil && !cs.State.Terminated.FinishedAt.IsZero() {
+				return cs.State.Terminated.FinishedAt.Time
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func wfCompSparkOrphanSince(app *unstructured.Unstructured, driver *corev1.Pod) time.Time {
 	if s, ok := k8smeta.NestedString(app.Object, "status", "terminationTime"); ok && s != "" {
 		if t, err := time.Parse(time.RFC3339, s); err == nil {
 			return t
@@ -420,7 +513,7 @@ func wfCompSparkOrphanSince(app *unstructured.Unstructured, driver *corev1.Pod, 
 			}
 		}
 	}
-	return ex.CreationTimestamp.Time
+	return time.Time{}
 }
 
 func wfCompTruncate(s string, maxLen int) string {

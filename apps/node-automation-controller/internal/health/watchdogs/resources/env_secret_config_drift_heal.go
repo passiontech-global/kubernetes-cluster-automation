@@ -1,4 +1,4 @@
-// env_secret_config_drift_heal.go — workload collection, content hashing, reload, and Warning Event helpers for env-secret-config-drift.
+// env_secret_config_drift_heal.go — content hashing, reload, and Warning Event helpers for env-secret-config-drift.
 // Split from env_secret_config_drift.go.
 package resources
 
@@ -23,72 +23,6 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
-
-func (p *envSecretConfigDriftCheck) collectWorkloads(ctx context.Context) ([]envDriftWorkload, error) {
-	var workloads []envDriftWorkload
-
-	deps, err := p.AllDeployments(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list deployments: %w", err)
-	}
-	for i := range deps {
-		d := &deps[i]
-		if d.Spec.Replicas != nil && *d.Spec.Replicas == 0 {
-			continue
-		}
-		workloads = append(workloads, envDriftWorkload{
-			kind:     "Deployment",
-			ns:       d.Namespace,
-			name:     d.Name,
-			podSpec:  &d.Spec.Template.Spec,
-			selector: d.Spec.Selector,
-			template: d.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, d),
-			obj:      d,
-		})
-	}
-
-	sts, err := p.AllStatefulSets(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list statefulsets: %w", err)
-	}
-	for i := range sts {
-		s := &sts[i]
-		if s.Spec.Replicas != nil && *s.Spec.Replicas == 0 {
-			continue
-		}
-		workloads = append(workloads, envDriftWorkload{
-			kind:     "StatefulSet",
-			ns:       s.Namespace,
-			name:     s.Name,
-			podSpec:  &s.Spec.Template.Spec,
-			selector: s.Spec.Selector,
-			template: s.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, s),
-			obj:      s,
-		})
-	}
-
-	dss, err := p.AllDaemonSets(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list daemonsets: %w", err)
-	}
-	for i := range dss {
-		d := &dss[i]
-		workloads = append(workloads, envDriftWorkload{
-			kind:     "DaemonSet",
-			ns:       d.Namespace,
-			name:     d.Name,
-			podSpec:  &d.Spec.Template.Spec,
-			selector: d.Spec.Selector,
-			template: d.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, d),
-			obj:      d,
-		})
-	}
-
-	return workloads, nil
-}
 
 func envDriftContentHash(ns string, refs envDriftRefs,
 	cmData map[string]map[string]string, secretData map[string]map[string][]byte) string {
@@ -169,19 +103,6 @@ func envDriftContentHash(ns string, refs envDriftRefs,
 	slices.Sort(tuples)
 	sum := sha256.Sum256([]byte(strings.Join(tuples, "\n")))
 	return hex.EncodeToString(sum[:])
-}
-
-func envDriftObjectModTime(obj metav1.Object) time.Time {
-	var latest time.Time
-	for _, mf := range obj.GetManagedFields() {
-		if mf.Time != nil && mf.Time.Time.After(latest) {
-			latest = mf.Time.Time
-		}
-	}
-	if !latest.IsZero() {
-		return latest
-	}
-	return obj.GetCreationTimestamp().Time
 }
 
 func envDriftLatestRefModTime(ns string, refs envDriftRefs,
@@ -315,7 +236,7 @@ func (p *envSecretConfigDriftCheck) emitEnvDriftEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameEnvSecretConfigDrift, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, envDriftEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, envDriftEventCooldown, envDriftMaxEventsSweep, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "env-secret-config-drift-" + now.Format("20060102-150405"),

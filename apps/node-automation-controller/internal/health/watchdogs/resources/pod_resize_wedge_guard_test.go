@@ -34,12 +34,19 @@ func makeResizePod(ns, name, uid string, phase corev1.PodPhase, ready bool, owne
 	if owner != nil {
 		owners = []metav1.OwnerReference{*owner}
 	}
+	var nodeName string
+	if phase == corev1.PodRunning {
+		nodeName = "worker-1"
+	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       ns,
 			Name:            name,
 			UID:             types.UID(uid),
 			OwnerReferences: owners,
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeName,
 		},
 		Status: corev1.PodStatus{
 			Phase:      phase,

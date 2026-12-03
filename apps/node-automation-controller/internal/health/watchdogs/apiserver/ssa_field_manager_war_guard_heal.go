@@ -98,8 +98,8 @@ func (c *ssaWarCheck) maybeApplyPause(
 	if !proceed {
 		return
 	}
-	if allowed, reason := heal.TryAcquireTarget(CheckNameSSAFieldManagerWarGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
+	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now); !allowed {
+		c.RefundGrant(ctx, now)
 		log.Info("DEFER: ssa war pause target circuit open", "workload", targetKey, "reason", reason)
 		return
 	}
@@ -111,8 +111,8 @@ func (c *ssaWarCheck) maybeApplyPause(
 		ssaWarAnnoPauseUntil: until,
 	})
 	if err != nil {
-		heal.RefundGrant(now)
-		heal.RefundTarget(CheckNameSSAFieldManagerWarGuard, targetKey, now)
+		c.RefundGrant(ctx, now)
+		c.RefundTarget(ctx, CheckNameSSAFieldManagerWarGuard, targetKey, now)
 		c.IncError(ctx)
 		return
 	}

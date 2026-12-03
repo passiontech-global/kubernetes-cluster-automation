@@ -256,4 +256,24 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 			t.Fatalf("AllJobs InfraErr must not double-count metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
 	})
+
+	t.Run("M16 caps CronJobAllowRunaway events per sweep", func(t *testing.T) {
+		cjAllowRunawayGauge.Reset()
+		var objs []runtime.Object
+		for i := range 25 {
+			objs = append(objs, makeAllowCJ("apps", fmt.Sprintf("cj-cap-%02d", i),
+				batchv1.AllowConcurrent, false, nil, nil, "j1", "j2", "j3", "j4", "j5"))
+		}
+		cs := fake.NewSimpleClientset(objs...)
+		d := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(d, base)
+		chk := NewCronJobAllowRunawayGuard(d)
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		probetest.FreezeNow(d, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+		if len(evs.Items) != cjAllowMaxEventsPerSweep {
+			t.Fatalf("M16: expected %d CronJobAllowRunaway events, got %d", cjAllowMaxEventsPerSweep, len(evs.Items))
+		}
+	})
 }

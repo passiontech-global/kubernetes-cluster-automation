@@ -175,6 +175,7 @@ func (c *crdStoredVerCheck) auditStorageVersionMigrations(
 		if !em.Capped() {
 			cdKey := "svm." + f.obj.GetName() + "." + f.reason
 			em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+				Namespace: metav1.NamespaceDefault,
 				Regarding: corev1.ObjectReference{
 					APIVersion: activeGVR.GroupVersion().String(),
 					Kind:       "StorageVersionMigration",

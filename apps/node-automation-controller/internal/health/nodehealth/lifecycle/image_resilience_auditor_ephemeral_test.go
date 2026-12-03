@@ -352,3 +352,29 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		}
 	})
 }
+
+func TestImageResilienceAuditor_R5cEventCap(t *testing.T) {
+	t.Cleanup(func() { ghostEphemeralStorageGauge.Reset() })
+	t.Setenv("NODE_AUTOMATION_EPHEMERAL_BLOAT_EVICT_ENABLED", "false")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	rsOwner := &metav1.OwnerReference{Kind: "ReplicaSet", Name: "web-rs", UID: "rs-1", Controller: ptr.To(true)}
+
+	var objs []runtime.Object
+	for i := range 25 {
+		name := "ghost-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		objs = append(objs, makeGhostEphemeralPod("apps", name, "w1", "2Gi", false, rsOwner, nil, nil))
+	}
+	cs := fake.NewSimpleClientset(objs...)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs.Items) != imageResilienceMaxEventsSweep {
+		t.Fatalf("R5c: expected GhostEphemeralStorageLimit events capped at %d, got %d", imageResilienceMaxEventsSweep, len(evs.Items))
+	}
+}

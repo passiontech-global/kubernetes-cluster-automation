@@ -323,8 +323,8 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 
 		wName := "therm-u-" + suffix
 		// Pre-consume 2 of 3 breaker grants; taint consumes the 3rd.
-		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, wName, base.Add(-2*time.Minute))
-		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, wName, base.Add(-time.Minute))
+		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-thermal/"+wName, base.Add(-2*time.Minute))
+		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-thermal/"+wName, base.Add(-time.Minute))
 
 		w1 := thermalNode(wName, corev1.ConditionTrue, 15*time.Minute, base)
 		w2 := testutil.Node("therm-u-h1-"+suffix, corev1.ConditionTrue, nil)
@@ -394,7 +394,7 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 		// Breaker must have been cleared by heal.RecordTargetHealthy: 3 fresh
 		// acquisitions should all succeed without opening the circuit.
 		for range 3 {
-			if ok, reason := heal.TryAcquireTarget(CheckNameCPUStealTaintSync, wName, later); !ok {
+			if ok, reason := heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-thermal/"+wName, later); !ok {
 				t.Fatalf("expected breaker history cleared by RecordTargetHealthy, got denied: %s", reason)
 			}
 		}
@@ -485,7 +485,7 @@ func TestCPUThermalDefersUnderOpenCircuit(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	for range 3 {
-		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "therm-brk1", now)
+		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-thermal/therm-brk1", now)
 	}
 
 	p := probetest.NewDeps(cs, probetest.OpDyn())

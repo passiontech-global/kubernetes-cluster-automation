@@ -112,7 +112,7 @@ type crdStoredVerFinding struct {
 func (c *crdStoredVerCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, 0, c.Name, now)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, crdStoredVerEventCooldown, 20, c.Name, now)
 	c.migrateCooldown.PruneExpired(now, crdStoredVerMigrateCooldown)
 	c.svmRetryCooldown.PruneExpired(now, svmRetryCooldown)
 

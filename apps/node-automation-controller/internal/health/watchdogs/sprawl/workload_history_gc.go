@@ -179,7 +179,7 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 			Delete: func(dctx context.Context, t historyGCTarget) error {
 				dctx = heal.WithModuleIfUnset(dctx, CheckNameAPIObjectSprawlReportGC)
 				opts := kube.UIDDeleteOptions(t.uid, "")
-				executed, derr := heal.DeleteObject(dctx, heal.MutationOpts{
+				if derr := reap.DeleteObjectAdapter(dctx, heal.MutationOpts{
 					CS:     p.CS,
 					Obj:    t.obj,
 					Action: "gc-" + t.kind,
@@ -195,12 +195,8 @@ func (p *apiObjectSprawlReportGCCheck) gcWorkloadHistorySprawl(
 					default:
 						return fmt.Errorf("unknown sprawl history target kind %q", t.kind)
 					}
-				})
-				if derr != nil {
+				}); derr != nil {
 					return derr
-				}
-				if !executed {
-					return reap.ErrSuppressed
 				}
 				deletedByKind[t.kind]++
 				sprawlHistoryDeletedTotal.WithLabelValues(t.kind).Inc()

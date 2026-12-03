@@ -396,4 +396,60 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			t.Fatalf("expected opt-out in ml-a to continue and evict ml-b leader, got %v", evictedNS)
 		}
 	})
+
+	t.Run("M8 does not reset TargetBreaker when leader is unready and preserves firstSeen on AllPods error", func(t *testing.T) {
+		aiInfDegradedGauge.Reset()
+		t.Cleanup(aiInfDegradedGauge.Reset)
+		t.Setenv(aiInfHealEnv, "false")
+
+		lws := aiInfMakeLWS("ml", "qwen")
+		// Group 0 leader is NotReady (restarting) -> must NOT call RecordTargetHealthy.
+		g0L := aiInfMakePod("ml", "qwen-0", "qwen", "0", "0", corev1.PodPending, corev1.ConditionFalse, now.Add(-2*time.Minute))
+		g0W := aiInfMakePod("ml", "qwen-0-1", "qwen", "0", "1", corev1.PodRunning, corev1.ConditionFalse, time.Time{})
+		g0W.CreationTimestamp = metav1.Time{}
+
+		// Group 1 is healthy while Group 0 leader is ready? Wait: evaluateLWS only checks workers when leader is Ready!
+		// So test firstSeen preservation across AllPods error with Group 1 having a Ready leader and an unready worker (zero timestamps),
+		// while Group 0 has a NotReady leader (so lws/qwen breaker does NOT reset).
+		g1L := aiInfMakePod("ml", "qwen-1", "qwen", "1", "0", corev1.PodRunning, corev1.ConditionTrue, now.Add(-2*time.Minute))
+		g1W := aiInfMakePod("ml", "qwen-1-1", "qwen", "1", "1", corev1.PodRunning, corev1.ConditionFalse, time.Time{})
+		g1W.CreationTimestamp = metav1.Time{}
+
+		cs := fake.NewSimpleClientset(g0L, g0W, g1L, g1W)
+		failPods := false
+		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if failPods {
+				return true, nil, apierrors.NewInternalError(errors.New("pods list error"))
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(aiInfListKinds(), lws)
+		p := probetest.NewDeps(cs, dyn)
+		p.Policy = heal.NewPolicy()
+		p.Policy.ConfigureTargetBreaker(1, time.Hour)
+		p.Policy.TryAcquireTarget(CheckNameAIInferenceLWSGuard, "ml/qwen", now.Add(-time.Minute))
+
+		cur := now
+		p.Now = func() time.Time { return cur }
+		chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+
+		// Sweep 1: leader g0L unready -> breaker must NOT be reset; g1W arms firstSeen at t0.
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if ok, _ := p.Policy.TryAcquireTarget(CheckNameAIInferenceLWSGuard, "ml/qwen", cur); ok {
+			t.Fatal("M8: TargetBreaker must not reset while a group leader is NotReady")
+		}
+
+		// Sweep 2: AllPods errors -> must NOT prune lws-worker/* firstSeen.
+		failPods = true
+		cur = now.Add(3 * time.Minute)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+
+		// Sweep 3: AllPods recovers at t0+6m -> g1W has persisted >=5m from Sweep 1!
+		failPods = false
+		cur = now.Add(6 * time.Minute)
+		res3 := probetest.Drive(t, t.Context(), p, chk)
+		if res3.Pass {
+			t.Fatal("M8: expected FAIL on worker unready >=5m after AllPods error preserved firstSeen")
+		}
+	})
 }

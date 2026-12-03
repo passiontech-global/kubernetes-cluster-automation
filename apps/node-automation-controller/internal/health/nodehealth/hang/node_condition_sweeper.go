@@ -34,6 +34,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -48,8 +49,9 @@ type bootSnapshot struct {
 // pre-reboot KernelDeadlock / stale hang latches on Ready nodes.
 type nodeCondSweepCheck struct {
 	*probefw.Deps
-	mu         sync.Mutex
-	lastBootID map[string]bootSnapshot
+	mu            sync.Mutex
+	lastBootID    map[string]bootSnapshot
+	counterLedger state.CounterSeriesLedger
 }
 
 // NewNodeConditionSweeperCheck builds the check.
@@ -341,6 +343,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 		nodesDirty = true
 		for _, s := range stale {
 			nodeCondSweepsTotal.WithLabelValues(n.Name, string(s.cond.Type)).Inc()
+			p.counterLedger.Mark(n.Name, n.Name, string(s.cond.Type))
 			switch {
 			case s.fail:
 				rep.Find(n.Name + ":" + string(s.cond.Type))
@@ -359,6 +362,7 @@ func (p *nodeCondSweepCheck) Run(ctx context.Context) probefw.Result {
 	if p.sweepStaleKuredAnnotations(ctx, log, nodes, now) {
 		nodesDirty = true
 	}
+	p.counterLedger.Reconcile(present, nodeCondSweepsTotal.DeleteLabelValues)
 	if nodesDirty {
 		p.InvalidateNodes(ctx) // node status/annotations changed — drop the node census, arm a CS re-read
 	}
@@ -446,6 +450,7 @@ func (p *nodeCondSweepCheck) sweepStaleKuredAnnotations(
 		kube.RecordAnnoPatch(ctx, n, payload)
 		nodesDirty = true
 		nodeCondSweepsTotal.WithLabelValues(n.Name, "kured-reboot-in-progress").Inc()
+		p.counterLedger.Mark(n.Name, n.Name, "kured-reboot-in-progress")
 		log.Info("ACTION: cleared stale kured-reboot-in-progress annotation",
 			"node", n.Name, "staleSince", ts.Format(time.RFC3339))
 	}

@@ -235,7 +235,7 @@ func (p *apfSelfHealShieldCheck) Run(ctx context.Context) probefw.Result {
 	var rep probefw.SweepReport
 	degraded := false
 	gate := &apfSweepGate{check: p, now: now}
-	defer gate.finish()
+	defer gate.finish(ctx)
 
 	plc := p.cfg.plcDesired()
 	if why, forbidden := p.reconcilePLC(ctx, log, now, gate, plc); why != "" && !forbidden {
@@ -308,7 +308,7 @@ func (p *apfSelfHealShieldCheck) reconcilePLC(ctx context.Context,
 	if !p.cfg.enforce {
 		return "spec drifted (enforce off)", false
 	}
-	if !heal.FluxPatchGate("prioritylevelconfiguration", existing,
+	if !p.FluxPatchGate(ctx, "prioritylevelconfiguration", existing,
 		"prioritylevelconfiguration/"+apfShieldPLCName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
@@ -386,7 +386,7 @@ func (p *apfSelfHealShieldCheck) reconcileFlowSchema(ctx context.Context,
 	if !p.cfg.enforce {
 		return "spec drifted (enforce off)", false
 	}
-	if !heal.FluxPatchGate("flowschema", existing,
+	if !p.FluxPatchGate(ctx, "flowschema", existing,
 		"flowschema/"+apfShieldFlowSchemaName, now) {
 		return "spec drifted — Flux owns the object (heal-revert loop)", false
 	}
@@ -452,9 +452,9 @@ func (g *apfSweepGate) recordWriteResult(err error) {
 	}
 }
 
-func (g *apfSweepGate) finish() {
+func (g *apfSweepGate) finish(ctx context.Context) {
 	if g.granted && !g.spent {
-		heal.RefundGrant(g.now)
+		g.check.RefundGrant(ctx, g.now)
 	}
 }
 

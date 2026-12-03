@@ -143,4 +143,37 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 			t.Fatalf("expected indexed_job_stalled metric=1, got %v", g)
 		}
 	})
+
+	t.Run("M16 healthy long-running IndexedJob with historical Failed>0 passes without stuck pod", func(t *testing.T) {
+		jobTrackingWedgeGauge.Reset()
+		mode := batchv1.IndexedCompletion
+		startAt := metav1.NewTime(base.Add(-45 * time.Minute))
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "ml-train",
+				Name:              "healthy-indexed-job",
+				UID:               "uid-healthy-idx",
+				CreationTimestamp: startAt,
+			},
+			Spec: batchv1.JobSpec{
+				CompletionMode: &mode,
+				Completions:    ptr.To(int32(4)),
+			},
+			Status: batchv1.JobStatus{
+				StartTime: &startAt,
+				Succeeded: 3,
+				Active:    1,
+				Failed:    2,
+			},
+		}
+		cs := fake.NewSimpleClientset(job)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+
+		res := probetest.Drive(t, t.Context(), p, chk)
+		if !res.Pass {
+			t.Fatalf("M16: healthy IndexedJob with historical Failed>0 and no stuck pod must pass, got %+v", res)
+		}
+	})
 }

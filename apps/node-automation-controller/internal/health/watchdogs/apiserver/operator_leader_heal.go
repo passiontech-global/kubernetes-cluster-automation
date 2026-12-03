@@ -167,7 +167,7 @@ func (p *operatorWorkqueueCheck) healOperatorLeader(ctx context.Context, log log
 	}
 	if !deleted {
 		if !apiErr {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 		}
 		return
 	}

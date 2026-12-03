@@ -19,15 +19,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -68,6 +64,7 @@ const (
 	subPathEventCooldown     = time.Hour
 	subPathReloadCooldown    = time.Hour
 	subPathMaxReloadsPerScan = 8
+	subPathMaxEventsSweep    = 20
 )
 
 var subPathConfigDriftGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -79,14 +76,7 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(subPathConfigDriftGauge)
 }
 
-type subPathWorkload struct {
-	kind     string
-	ns, name string
-	podSpec  *corev1.PodSpec
-	template map[string]string
-	annos    map[string]string
-	obj      metav1.Object
-}
+type subPathWorkload = driftWorkload
 
 func subPathDrifted(ns string, templateLabels, annos map[string]string) bool {
 	if probefw.IsProtectedSystemNamespace(ns) || probefw.IsDBQuorumWorkload(templateLabels) {
@@ -125,61 +115,15 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 }
 
 func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
-
-	var workloads []subPathWorkload
-
-	deps, err := p.AllDeployments(ctx)
+	workloads, errLabel, err := collectDriftWorkloads(ctx, p.Deps, false)
 	if err != nil {
-		rep.CarryAsInfra(&p.emitted, "deployment list error", fmt.Errorf("list deployments: %w", err))
+		rep.CarryAsInfra(&p.emitted, errLabel, err)
 		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
 			"subpath config drift: ", ", ")
 	}
-	for i := range deps {
-		d := &deps[i]
-		workloads = append(workloads, subPathWorkload{
-			kind: "Deployment", ns: d.Namespace, name: d.Name,
-			podSpec:  &d.Spec.Template.Spec,
-			template: d.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, d),
-			obj:      d,
-		})
-	}
-	sts, err := p.AllStatefulSets(ctx)
-	if err != nil {
-		rep.CarryAsInfra(&p.emitted, "statefulset list error", fmt.Errorf("list statefulsets: %w", err))
-		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-			"subpath config drift: ", ", ")
-	}
-	for i := range sts {
-		s := &sts[i]
-		workloads = append(workloads, subPathWorkload{
-			kind: "StatefulSet", ns: s.Namespace, name: s.Name,
-			podSpec:  &s.Spec.Template.Spec,
-			template: s.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, s),
-			obj:      s,
-		})
-	}
-	dss, err := p.AllDaemonSets(ctx)
-	if err != nil {
-		rep.CarryAsInfra(&p.emitted, "daemonset list error", fmt.Errorf("list daemonsets: %w", err))
-		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
-			"subpath config drift: ", ", ")
-	}
-	for i := range dss {
-		d := &dss[i]
-		workloads = append(workloads, subPathWorkload{
-			kind: "DaemonSet", ns: d.Namespace, name: d.Name,
-			podSpec:  &d.Spec.Template.Spec,
-			template: d.Spec.Template.Labels,
-			annos:    kube.EffectiveAnnos(ctx, d),
-			obj:      d,
-		})
-	}
 
-	type objRef struct{ ns, name string }
-	needCMs := map[objRef]bool{}
-	needSecs := map[objRef]bool{}
+	needCMs := map[driftObjRef]bool{}
+	needSecs := map[driftObjRef]bool{}
 	var active []subPathWorkload
 	for _, w := range workloads {
 		if !subPathDrifted(w.ns, w.template, w.annos) {
@@ -191,76 +135,26 @@ func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, 
 		}
 		active = append(active, w)
 		for _, n := range cms {
-			needCMs[objRef{w.ns, n}] = true
+			needCMs[driftObjRef{w.ns, n}] = true
 		}
 		for _, n := range secs {
-			needSecs[objRef{w.ns, n}] = true
+			needSecs[driftObjRef{w.ns, n}] = true
 		}
 	}
 
-	cmData := map[string]map[string]string{}
-	secretData := map[string]map[string][]byte{}
-	forbiddenCMs := map[string]bool{}
-	forbiddenSecs := map[string]bool{}
-	var fetchMu sync.Mutex
-	var eg errgroup.Group
-	eg.SetLimit(4)
-	for ref := range needCMs {
-		eg.Go(func() error {
-			cm, gerr := p.GetConfigMap(ctx, ref.ns, ref.name)
-			if apierrors.IsNotFound(gerr) {
-				return nil
-			}
-			if apierrors.IsForbidden(gerr) {
-				log.V(1).Info("subpath-config-drift skipped configmap (403)", "configmap", ref.ns+"/"+ref.name, "error", gerr)
-				fetchMu.Lock()
-				forbiddenCMs[ref.ns+"/"+ref.name] = true
-				fetchMu.Unlock()
-				return nil
-			}
-			if gerr != nil {
-				return fmt.Errorf("get configmap %s/%s: %w", ref.ns, ref.name, gerr)
-			}
-			merged := make(map[string]string, len(cm.Data)+len(cm.BinaryData))
-			for k, v := range cm.Data {
-				merged[k] = v
-			}
-			for k, v := range cm.BinaryData {
-				merged[k] = string(v)
-			}
-			fetchMu.Lock()
-			cmData[ref.ns+"/"+ref.name] = merged
-			fetchMu.Unlock()
-			return nil
-		})
-	}
-	for ref := range needSecs {
-		eg.Go(func() error {
-			sec, gerr := p.GetSecret(ctx, ref.ns, ref.name)
-			if apierrors.IsNotFound(gerr) {
-				return nil
-			}
-			if apierrors.IsForbidden(gerr) {
-				log.V(1).Info("subpath-config-drift skipped secret (403)", "secret", ref.ns+"/"+ref.name, "error", gerr)
-				fetchMu.Lock()
-				forbiddenSecs[ref.ns+"/"+ref.name] = true
-				fetchMu.Unlock()
-				return nil
-			}
-			if gerr != nil {
-				return fmt.Errorf("get secret %s/%s: %w", ref.ns, ref.name, gerr)
-			}
-			fetchMu.Lock()
-			secretData[ref.ns+"/"+ref.name] = sec.Data
-			fetchMu.Unlock()
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
+	fetched, err := fetchDriftRefs(ctx, p.Deps, log, driftFetchOpts{
+		CheckTag:            CheckNameSubPathConfigDrift,
+		TolerateCMForbidden: true,
+	}, needCMs, needSecs)
+	if err != nil {
 		rep.CarryAsInfra(&p.emitted, "configmap/secret get error", err)
 		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,
 			"subpath config drift: ", ", ")
 	}
+	cmData := fetched.cmData
+	secretData := fetched.secretData
+	forbiddenCMs := fetched.forbiddenCMs
+	forbiddenSecs := fetched.forbiddenSecs
 
 	seenKeys := map[string]bool{}
 	flaggedKeys := map[string]bool{}

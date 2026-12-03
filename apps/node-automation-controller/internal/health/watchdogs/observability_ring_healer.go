@@ -194,7 +194,7 @@ func (p *observabilityPipelineCheck) reconcileObsRings(
 				targetObj = svc
 			}
 			if heal.CheckDryRunAt(ctx, p.CS, targetObj, "forget-ring-peer", now) {
-				heal.RefundGrant(now)
+				p.RefundGrant(ctx, now)
 				continue
 			}
 			if perr := p.forgetRingPeer(ctx, ep.url, peer.ID); perr != nil {

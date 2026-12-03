@@ -164,7 +164,7 @@ func TestInferencePoolEPPGuardV1Alpha2ConditionsAndEndpoints(t *testing.T) {
 		}},
 	}
 	modelPod := infEPPMakePod("ml", "vllm-model-0", map[string]string{"app": "vllm-model"}, true, now.Add(-30*time.Minute), false)
-	eppPod0 := infEPPMakePod("ml", "vllm-epp-0", map[string]string{"app": "vllm-epp"}, false, now.Add(-2*time.Minute), true)
+	eppPod0 := infEPPMakePod("ml", "vllm-epp-0", map[string]string{"app": "vllm-epp"}, false, now.Add(-6*time.Minute), true)
 	eppPod1 := infEPPMakePod("ml", "vllm-epp-1", map[string]string{"app": "vllm-epp"}, true, now.Add(-20*time.Minute), false)
 
 	cs := fake.NewSimpleClientset(svc, es, modelPod, eppPod0, eppPod1)
@@ -328,4 +328,53 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 			t.Fatalf("expected %s=1, got %v", infEPPReasonExtProcErrors, got)
 		}
 	})
+}
+
+func TestInferencePoolEPPGuardH7SkipsYoungStartingHAPods(t *testing.T) {
+	infEPPDegradedGauge.Reset()
+	t.Cleanup(infEPPDegradedGauge.Reset)
+	now := time.Now()
+
+	pool := infEPPMakePoolV1("ml", "ha-pool", "ha-epp", map[string]any{"model": "ha"},
+		map[string]any{"type": "Accepted", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+		map[string]any{"type": "ResolvedRefs", "status": "True", "lastTransitionTime": now.Add(-time.Hour).UTC().Format(time.RFC3339)},
+	)
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ml", Name: "ha-epp"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "ha-epp"}},
+	}
+	es := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ml",
+			Name:      "ha-epp-0",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "ha-epp"},
+		},
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	modelPod := infEPPMakePod("ml", "ha-model-0", map[string]string{"model": "ha"}, true, now.Add(-time.Hour), false)
+	eppReady := infEPPMakePod("ml", "ha-epp-0", map[string]string{"app": "ha-epp"}, true, now.Add(-time.Hour), false)
+	eppStarting := infEPPMakePod("ml", "ha-epp-1", map[string]string{"app": "ha-epp"}, false, now.Add(-2*time.Minute), false)
+
+	cs := fake.NewSimpleClientset(svc, es, modelPod, eppReady, eppStarting)
+	var evicts atomic.Int32
+	cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "eviction" {
+			evicts.Add(1)
+		}
+		return false, nil, nil
+	})
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+	probetest.FreezeNow(p, now)
+	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if !res.Pass {
+		t.Fatalf("expected Pass=true when HA EPP pod is <5m old during rollout, got %+v", res)
+	}
+	if evicts.Load() != 0 {
+		t.Fatalf("expected 0 evictions for <5m starting HA EPP pod, got %d", evicts.Load())
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
@@ -196,5 +198,32 @@ func TestClusterHygieneGuardListError(t *testing.T) {
 	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on node list failure, got %+v", res)
+	}
+}
+
+func TestClusterHygieneGuardM10GCHonorsMaintenanceHold(t *testing.T) {
+	base := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+	termDebug := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default", Name: "kubectl-debug-maint", UID: "t-maint",
+			CreationTimestamp: metav1.NewTime(base.Add(-25 * time.Hour)),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	kuredDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "kube-system",
+			Name:        "kured",
+			Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":""}`},
+		},
+	}
+	cs := fake.NewSimpleClientset(termDebug, kuredDS)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("default").Get(t.Context(), termDebug.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("M10: expected maintenance hold to defer terminal debug pod GC: %v", err)
 	}
 }

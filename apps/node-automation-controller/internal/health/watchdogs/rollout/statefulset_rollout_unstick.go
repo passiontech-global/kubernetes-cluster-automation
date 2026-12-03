@@ -349,7 +349,7 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	deleted, err := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, pod, now)
 	if err != nil {
 		if apierrors.IsForbidden(err) {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			log.V(1).Info("statefulset unstick pod delete forbidden (403) — deferred",
 				"statefulset", stsKey, "pod", pod.Namespace+"/"+pod.Name)
 			return
@@ -362,7 +362,7 @@ func (p *stsRolloutUnstickCheck) maybeHealPod(ctx context.Context,
 	if !deleted {
 		// Clean deferral (L1 hold, quorum reservation, 404/409) — no
 		// mutation executed; hand the grant back exactly once.
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		return
 	}
 	healed[stsKey] = true

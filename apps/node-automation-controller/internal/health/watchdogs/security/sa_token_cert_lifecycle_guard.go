@@ -36,8 +36,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -421,51 +419,30 @@ func (c *saTokenCertGuardCheck) maybeBounceAffectedPod(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameSATokenCertLifecycleGuard)
 	for _, pod := range candidates {
 		targetKey := kube.PodControllerKey(pod)
 		selfHealKey := probefw.SelfHealKey(CheckNameSATokenCertLifecycleGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: selfHealKey, Cooldown: saTokenCertBounceCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
+		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameSATokenCertLifecycleGuard,
+			HealKey:          selfHealKey,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         saTokenCertBounceCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictUnverifiable, probefw.EvictDryRun, probefw.EvictSelfHealDisabled:
 			return
-		}
-		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		case probefw.EvictTargetCircuitOpen:
 			log.Info("DEFER: sa-token-401 pod bounce target circuit open",
-				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
-			continue
-		}
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, selfHealKey, pod, now)
-		switch {
-		case err != nil:
-			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now)
-				heal.RefundGrant(now)
-				log.V(1).Info("DEFER: sa-token-401 pod eviction refused by apiserver",
-					"pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "sa-token-401 pod eviction failed", "pod", pod.Namespace+"/"+pod.Name)
-		case refused:
-			heal.RefundTarget(CheckNameSATokenCertLifecycleGuard, targetKey, now)
-			heal.RefundGrant(now)
-			if notFound {
-				log.V(1).Info("DEFER: sa-token-401 pod vanished before eviction", "pod", pod.Namespace+"/"+pod.Name)
-			} else {
-				log.Info("DEFER: sa-token-401 pod eviction refused (dry-run/PDB/hold/quorum)",
-					"pod", pod.Namespace+"/"+pod.Name)
-			}
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
-				return
-			}
-		case evicted:
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameSATokenCertLifecycleGuard).Inc()
+				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey)
+		case probefw.EvictNotFound:
+			log.V(1).Info("DEFER: sa-token-401 pod vanished before eviction", "pod", pod.Namespace+"/"+pod.Name)
+		case probefw.EvictDeferred, probefw.EvictForbidden:
+			log.Info("DEFER: sa-token-401 pod eviction refused (dry-run/PDB/hold/quorum)",
+				"pod", pod.Namespace+"/"+pod.Name)
+		case probefw.EvictApplied:
 			log.Info("EVICT: bounced pod after sustained SA 401 trap",
 				"pod", pod.Namespace+"/"+pod.Name, "sa", pod.Namespace+"/"+cmp.Or(pod.Spec.ServiceAccountName, "default"))
 			return

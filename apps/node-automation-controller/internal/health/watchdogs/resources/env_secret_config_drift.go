@@ -21,15 +21,11 @@ package resources
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -47,6 +43,7 @@ const (
 	envDriftEventCooldown     = time.Hour
 	envDriftReloadCooldown    = time.Hour
 	envDriftMaxReloadsPerScan = 8
+	envDriftMaxEventsSweep    = 20
 	envDriftEventReason       = "EnvSecretConfigDrift"
 
 	annoAutoReloadOnSecretDrift   = "passiontech.dev/auto-reload-on-secret-drift"
@@ -90,15 +87,7 @@ func NewEnvSecretConfigDrift(d *probefw.Deps) probefw.Check {
 	}
 }
 
-type envDriftWorkload struct {
-	kind     string
-	ns, name string
-	podSpec  *corev1.PodSpec
-	selector *metav1.LabelSelector
-	template map[string]string
-	annos    map[string]string
-	obj      metav1.Object
-}
+type envDriftWorkload = driftWorkload
 
 type envDriftRefs struct {
 	wholeCMs  []string
@@ -234,7 +223,7 @@ func (p *envSecretConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
 	prevScan := p.cadence.LastScan()
 
-	workloads, err := p.collectWorkloads(ctx)
+	workloads, _, err := collectDriftWorkloads(ctx, p.Deps, true)
 	if err != nil {
 		rep.CarryLedger(&p.emitted, "workload list error")
 		rep.InfraErr(err)
@@ -242,9 +231,8 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 			"env/secret config drift: ", ", ")
 	}
 
-	type objRef struct{ ns, name string }
-	needCMs := map[objRef]bool{}
-	needSecs := map[objRef]bool{}
+	needCMs := map[driftObjRef]bool{}
+	needSecs := map[driftObjRef]bool{}
 	type activeItem struct {
 		w    envDriftWorkload
 		refs envDriftRefs
@@ -257,79 +245,27 @@ func (p *envSecretConfigDriftCheck) runScan(ctx context.Context, log logr.Logger
 		}
 		active = append(active, activeItem{w: w, refs: refs})
 		for _, n := range refs.allConfigMaps() {
-			needCMs[objRef{w.ns, n}] = true
+			needCMs[driftObjRef{w.ns, n}] = true
 		}
 		for _, n := range refs.allSecrets() {
-			needSecs[objRef{w.ns, n}] = true
+			needSecs[driftObjRef{w.ns, n}] = true
 		}
 	}
 
-	cmData := map[string]map[string]string{}
-	secretData := map[string]map[string][]byte{}
-	cmModTime := map[string]time.Time{}
-	secModTime := map[string]time.Time{}
-	forbiddenSecs := map[string]bool{}
-	var fetchMu sync.Mutex
-	eg, egctx := errgroup.WithContext(ctx)
-	eg.SetLimit(4)
-
-	for ref := range needCMs {
-		eg.Go(func() error {
-			cm, gerr := p.GetConfigMap(egctx, ref.ns, ref.name)
-			if apierrors.IsNotFound(gerr) {
-				return nil
-			}
-			if gerr != nil {
-				return fmt.Errorf("get configmap %s/%s: %w", ref.ns, ref.name, gerr)
-			}
-			merged := make(map[string]string, len(cm.Data)+len(cm.BinaryData))
-			for k, v := range cm.Data {
-				merged[k] = v
-			}
-			for k, v := range cm.BinaryData {
-				merged[k] = string(v)
-			}
-			modTime := envDriftObjectModTime(cm)
-			fetchMu.Lock()
-			cmData[ref.ns+"/"+ref.name] = merged
-			cmModTime[ref.ns+"/"+ref.name] = modTime
-			fetchMu.Unlock()
-			return nil
-		})
-	}
-
-	for ref := range needSecs {
-		eg.Go(func() error {
-			sec, gerr := p.GetSecret(egctx, ref.ns, ref.name)
-			if apierrors.IsNotFound(gerr) {
-				return nil
-			}
-			if apierrors.IsForbidden(gerr) {
-				log.V(1).Info("env-secret-config-drift skipped secret (403)",
-					"secret", ref.ns+"/"+ref.name, "error", gerr)
-				fetchMu.Lock()
-				forbiddenSecs[ref.ns+"/"+ref.name] = true
-				fetchMu.Unlock()
-				return nil
-			}
-			if gerr != nil {
-				return fmt.Errorf("get secret %s/%s: %w", ref.ns, ref.name, gerr)
-			}
-			modTime := envDriftObjectModTime(sec)
-			fetchMu.Lock()
-			secretData[ref.ns+"/"+ref.name] = sec.Data
-			secModTime[ref.ns+"/"+ref.name] = modTime
-			fetchMu.Unlock()
-			return nil
-		})
-	}
-
-	if err := eg.Wait(); err != nil {
+	fetched, err := fetchDriftRefs(ctx, p.Deps, log, driftFetchOpts{
+		CheckTag: CheckNameEnvSecretConfigDrift,
+	}, needCMs, needSecs)
+	if err != nil {
 		rep.CarryLedger(&p.emitted, "config/secret fetch error")
 		rep.InfraErr(err)
 		return rep.Result(&p.emitted, envSecretConfigDriftGauge.DeleteLabelValues,
 			"env/secret config drift: ", ", ")
 	}
+	cmData := fetched.cmData
+	secretData := fetched.secretData
+	cmModTime := fetched.cmModTime
+	secModTime := fetched.secModTime
+	forbiddenSecs := fetched.forbiddenSecs
 
 	seenKeys := map[string]bool{}
 	flaggedKeys := map[string]bool{}

@@ -14,16 +14,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func (c *otelColGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f otelColFinding) {
+func (c *otelColGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f otelColFinding) {
 	cdKey := "otelcol." + f.ns + "." + f.workload + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, otelColEventCooldown, now, k8sevents.WarningEvent{
+	em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVer,
@@ -111,61 +110,29 @@ func (c *otelColGuardCheck) healDegradedPods(
 				"pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
+		targetKey := pod.Namespace + "/" + otelColPodWorkload(pod)
+		healKey := probefw.SelfHealKey(CheckNameOTelCollectorPipelineGuard, targetKey)
+		// Check cooldown before fetching pod logs so cooled-down pods do not incur kubelet log reads.
+		if c.Heals.CooledDown(healKey, otelColHealCooldown, now) {
+			continue
+		}
 		if c.podHasAuthError(ctx, log, pod) {
 			log.Info("SKIP: otel collector pod heal — 401/403 auth error detected in pod logs",
 				"pod", pod.Namespace+"/"+pod.Name)
 			continue
 		}
 
-		targetKey := pod.Namespace + "/" + otelColPodWorkload(pod)
-		healKey := probefw.SelfHealKey(CheckNameOTelCollectorPipelineGuard, targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: otelColHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
-		}
-		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameOTelCollectorPipelineGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: otel collector heal target circuit open",
-				"target", targetKey, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameOTelCollectorPipelineGuard, targetKey, now)
-				log.Info("SKIP: otel collector pod evict forbidden (403)",
-					"pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "otel collector pod evict failed", "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if refused {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameOTelCollectorPipelineGuard, targetKey, now)
-			if notFound {
-				continue
-			}
-			if heal.IsDryRunContext(ctx) {
-				return
-			}
-			if heal.ObjectSelfHealMode(ctx, pod) != "" {
-				continue
-			}
-			continue
-		}
-		if evicted {
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameOTelCollectorPipelineGuard).Inc()
-			log.Info("EVICT: evicted wedged otel-collector pod",
-				"pod", pod.Namespace+"/"+pod.Name)
+		switch c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameOTelCollectorPipelineGuard,
+			HealKey:          healKey,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         otelColHealCooldown,
+			Now:              now,
+			AllowUnowned:     true,
+			UseTargetBreaker: true,
+		}) {
+		case probefw.EvictUnverifiable, probefw.EvictDryRun, probefw.EvictApplied:
 			return
 		}
 	}

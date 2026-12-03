@@ -226,22 +226,161 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
 		p := probetest.NewDeps(cs, dyn)
 		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		p.Cfg.HTTPContent.URL = ""
+		cur := now
+		p.Now = func() time.Time { return cur }
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p, now)
 
+		// Sweep 1 at t0: deletes Spark orphan immediately (terminationTime=-15m),
+		// arms firstSeen for Flink orphan TM without substituting TM CreationTimestamp.
 		res := probetest.Drive(t, t.Context(), p, chkPWfCompGuardCheck)
 		if res.Pass {
-			t.Fatal("expected FAIL on Spark orphan, Flink orphan, and Flink checkpoint failures")
+			t.Fatal("expected FAIL on Spark orphan and Flink checkpoint failures")
 		}
 		if _, err := cs.CoreV1().Pods("batch").Get(t.Context(), "etl-job-exec-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected orphan Spark executor pod to be deleted, err=%v", err)
 		}
+		if _, err := cs.CoreV1().Pods("stream").Get(t.Context(), "clickstream-taskmanager-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("Flink TM must not be deleted on sweep 1 before 10m firstSeen window, err=%v", err)
+		}
+
+		// Sweep 2 at t0+11m: Flink orphan firstSeen >=10m -> deletes TM pod.
+		cur = now.Add(11 * time.Minute)
+		res2 := probetest.Drive(t, t.Context(), p, chkPWfCompGuardCheck)
+		if res2.Pass {
+			t.Fatal("expected FAIL on Flink orphan TM and checkpoint failures")
+		}
 		if _, err := cs.CoreV1().Pods("stream").Get(t.Context(), "clickstream-taskmanager-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Fatalf("expected orphan Flink TM pod to be deleted, err=%v", err)
+			t.Fatalf("expected orphan Flink TM pod to be deleted after 10m firstSeen window, err=%v", err)
 		}
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("FlinkDeployment", "stream", "clickstream", wfCompReasonFlinkCheckpoint)); got != 1 {
 			t.Fatalf("expected %s=1, got %v", wfCompReasonFlinkCheckpoint, got)
+		}
+	})
+
+	t.Run("H10 HA Flink, restarted Spark, and SUSPENDED upgrade keep live workers", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		t.Cleanup(wfCompDegradedGauge.Reset)
+		t.Setenv(wfCompGCEnv, "true")
+
+		cur := now
+		// Spark with an old Failed driver AND a new Running driver + 25m-old executor.
+		sparkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "sparkoperator.k8s.io/v1beta2",
+			"kind":       "SparkApplication",
+			"metadata":   map[string]any{"namespace": "batch", "name": "restarted-spark", "uid": "sp-ha"},
+			"status":     map[string]any{"applicationState": map[string]any{"state": "RUNNING"}},
+		}}
+		sparkDrvLive := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "batch", Name: "restarted-spark-driver-2", UID: "sp-drv-live",
+				Labels: map[string]string{"sparkoperator.k8s.io/app-name": "restarted-spark", "spark-role": "driver"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		sparkDrvOld := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "batch", Name: "restarted-spark-driver-1", UID: "sp-drv-old",
+				Labels: map[string]string{"sparkoperator.k8s.io/app-name": "restarted-spark", "spark-role": "driver"},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(cur.Add(-20 * time.Minute))}},
+				}},
+			},
+		}
+		sparkExec := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "batch", Name: "restarted-spark-exec-1", UID: "sp-exec-live",
+				CreationTimestamp: metav1.NewTime(cur.Add(-30 * time.Minute)),
+				Labels:            map[string]string{"sparkoperator.k8s.io/app-name": "restarted-spark", "spark-role": "executor"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		// HA Flink with a live Running JM, an old Failed JM, and SUSPENDED savepoint upgrade.
+		flinkCR := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "flink.apache.org/v1beta1",
+			"kind":       "FlinkDeployment",
+			"metadata":   map[string]any{"namespace": "stream", "name": "ha-flink", "uid": "fl-ha"},
+			"status": map[string]any{
+				"jobManagerDeploymentStatus": "DEPLOYING",
+				"jobStatus":                  map[string]any{"state": "SUSPENDED"},
+			},
+		}}
+		flinkJMLive := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "stream", Name: "ha-flink-jm-2", UID: "fl-jm-live",
+				Labels: map[string]string{"app": "ha-flink", "component": "jobmanager"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		flinkJMOld := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "stream", Name: "ha-flink-jm-1", UID: "fl-jm-old",
+				Labels: map[string]string{"app": "ha-flink", "component": "jobmanager"},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodFailed,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(cur.Add(-20 * time.Minute))}},
+				}},
+			},
+		}
+		flinkTM := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "stream", Name: "ha-flink-tm-1", UID: "fl-tm-live",
+				CreationTimestamp: metav1.NewTime(cur.Add(-30 * time.Minute)),
+				Labels:            map[string]string{"app": "ha-flink", "component": "taskmanager"},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+
+		cs := fake.NewSimpleClientset(sparkDrvLive, sparkDrvOld, sparkExec, flinkJMLive, flinkJMOld, flinkTM)
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
+		p := probetest.NewDeps(cs, dyn)
+		p.Now = func() time.Time { return cur }
+		chk := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+
+		for _, offset := range []time.Duration{0, 15 * time.Minute} {
+			cur = now.Add(offset)
+			res := probetest.Drive(t, t.Context(), p, chk)
+			if !res.Pass {
+				t.Fatalf("expected Pass at +%s for HA Flink/restarted Spark/SUSPENDED upgrade, got %+v", offset, res)
+			}
+		}
+		if _, err := cs.CoreV1().Pods("batch").Get(t.Context(), "restarted-spark-exec-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("live Spark executor must remain, err=%v", err)
+		}
+		if _, err := cs.CoreV1().Pods("stream").Get(t.Context(), "ha-flink-tm-1", metav1.GetOptions{}); err != nil {
+			t.Fatalf("live Flink TM must remain, err=%v", err)
+		}
+	})
+
+	t.Run("R5c caps Warning Events at 20 per sweep", func(t *testing.T) {
+		wfCompDegradedGauge.Reset()
+		t.Cleanup(wfCompDegradedGauge.Reset)
+
+		objs := make([]runtime.Object, 0, 25)
+		for i := range 25 {
+			objs = append(objs, wfCompMakeArgoWF("argo", fmt.Sprintf("aged-%02d", i), "Succeeded", now.Add(-30*time.Hour), false))
+		}
+		cs := fake.NewSimpleClientset()
+		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck))
+		if res.Pass {
+			t.Fatal("expected FAIL on aged workflows")
+		}
+		evs, err := cs.EventsV1().Events("argo").List(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("list events: %v", err)
+		}
+		if len(evs.Items) != wfCompMaxEventsSweep {
+			t.Fatalf("expected event emission capped at %d, got %d", wfCompMaxEventsSweep, len(evs.Items))
 		}
 	})
 

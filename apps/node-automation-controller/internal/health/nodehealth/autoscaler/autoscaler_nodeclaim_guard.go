@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -433,14 +434,42 @@ func (c *nodeClaimGuardCheck) gcOrphanNodeClaims(
 			continue
 		}
 
+		liveNC, gerr := c.Dyn.Resource(cand.gvr).Get(ctx, nc.GetName(), metav1.GetOptions{})
+		if gerr != nil {
+			c.RefundGrant(ctx, now)
+			if !apierrors.IsNotFound(gerr) && !apierrors.IsForbidden(gerr) {
+				c.IncError(ctx)
+				log.Error(gerr, "orphan NodeClaim live Get failed", "nodeclaim", nc.GetName())
+			}
+			continue
+		}
+		if liveNC.GetUID() != nc.GetUID() || liveNC.GetDeletionTimestamp() != nil {
+			c.RefundGrant(ctx, now)
+			continue
+		}
+		if readyCond, ok := nodeClaimFindCond(liveNC, "Ready"); ok && readyCond.Status == "True" {
+			c.RefundGrant(ctx, now)
+			continue
+		}
+		if liveNodeName, _ := k8smeta.NestedString(liveNC.Object, "status", "nodeName"); liveNodeName != "" {
+			if _, nerr := c.CS.CoreV1().Nodes().Get(ctx, liveNodeName, metav1.GetOptions{}); !apierrors.IsNotFound(nerr) {
+				c.RefundGrant(ctx, now)
+				continue
+			}
+		}
+
+		delOpts := kube.UIDDeleteOptions(liveNC.GetUID(), "")
+		if rv := liveNC.GetResourceVersion(); rv != "" {
+			delOpts.Preconditions.ResourceVersion = &rv
+		}
 		executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
 			CS:            c.CS,
-			Obj:           nc,
+			Obj:           liveNC,
 			Action:        "gc-orphan-nodeclaim",
 			Now:           now,
 			BudgetGranted: true,
 		}, func(dctx context.Context) error {
-			return c.Dyn.Resource(cand.gvr).Delete(dctx, nc.GetName(), kube.UIDDeleteOptions(nc.GetUID(), ""))
+			return c.Dyn.Resource(cand.gvr).Delete(dctx, liveNC.GetName(), delOpts)
 		})
 		if derr != nil {
 			if !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) && !apierrors.IsForbidden(derr) {

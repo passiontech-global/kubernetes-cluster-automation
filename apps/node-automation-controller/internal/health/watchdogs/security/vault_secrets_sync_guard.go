@@ -57,13 +57,14 @@ const (
 	// CheckNameVaultSecretsSyncGuard is the registry check name for 13B.4.
 	CheckNameVaultSecretsSyncGuard = "vault-secrets-sync-guard"
 
-	vaultSyncNudgeEnv      = "NODE_AUTOMATION_VAULT_SECRETS_NUDGE_ENABLED"
-	vaultSyncCRMinAge      = 15 * time.Minute
-	vaultSyncInitMinAge    = 10 * time.Minute
-	vaultSyncEventCooldown = 30 * time.Minute
-	vaultSyncNudgeCooldown = 30 * time.Minute
-	vaultSyncNudgeAnno     = "passiontech.dev/vault-sync-nudge"
-	vaultSyncEventReason   = "VaultSecretsDegraded"
+	vaultSyncNudgeEnv       = "NODE_AUTOMATION_VAULT_SECRETS_NUDGE_ENABLED"
+	vaultSyncCRMinAge       = 15 * time.Minute
+	vaultSyncInitMinAge     = 10 * time.Minute
+	vaultSyncEventCooldown  = 30 * time.Minute
+	vaultSyncMaxEventsSweep = 20
+	vaultSyncNudgeCooldown  = 30 * time.Minute
+	vaultSyncNudgeAnno      = "passiontech.dev/vault-sync-nudge"
+	vaultSyncEventReason    = "VaultSecretsDegraded"
 
 	vaultSyncReasonSealed      = "vault_sealed"
 	vaultSyncReasonAuthInvalid = "auth_invalid"
@@ -299,11 +300,14 @@ func (c *vaultSyncGuardCheck) Run(ctx context.Context) probefw.Result {
 		return false
 	})
 
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, vaultSyncEventCooldown, vaultSyncMaxEventsSweep, cmp.Or(c.Name, CheckNameVaultSecretsSyncGuard), now)
 	deduped := vaultSyncDedupAndSort(findings)
 	for _, f := range deduped {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
 		rep.Emit(vaultSyncDegradedGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
+		}
 	}
 
 	if c.nudgeEnabled && len(deduped) > 0 {
@@ -465,9 +469,9 @@ func vaultSyncDedupAndSort(findings []vaultSyncFinding) []vaultSyncFinding {
 	return out
 }
 
-func (c *vaultSyncGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f vaultSyncFinding) {
+func (c *vaultSyncGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f vaultSyncFinding) {
 	cdKey := "vaultsync." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, vaultSyncEventCooldown, now, k8sevents.WarningEvent{
+	em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -476,9 +480,8 @@ func (c *vaultSyncGuardCheck) emitWarning(ctx context.Context, log logr.Logger, 
 			Name:       f.name,
 			UID:        f.uid,
 		},
-		Reason:            vaultSyncEventReason,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameVaultSecretsSyncGuard),
+		Reason: vaultSyncEventReason,
+		Note:   f.detail,
 	})
 }
 
@@ -511,7 +514,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 		if !proceed {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameVaultSecretsSyncGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now); !allowed {
 			log.Info("DEFER: vault sync nudge target circuit open", "target", targetKey, "reason", reason)
 			continue
 		}
@@ -524,7 +527,7 @@ func (c *vaultSyncGuardCheck) nudgeWedgedCRs(
 			},
 		})
 		if err != nil {
-			heal.RefundTarget(CheckNameVaultSecretsSyncGuard, targetKey, now)
+			c.RefundTarget(ctx, CheckNameVaultSecretsSyncGuard, targetKey, now)
 			continue
 		}
 

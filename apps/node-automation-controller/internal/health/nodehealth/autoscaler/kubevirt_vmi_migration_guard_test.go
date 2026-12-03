@@ -8,14 +8,17 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
@@ -390,6 +393,70 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 2 {
 			t.Fatalf("expected 2nd eviction attempt to succeed after 403 refund, got %d", evicts.Load())
+		}
+	})
+
+	t.Run("H5 DaemonSet virt-handler cooldown and TargetBreaker survive pod rename on same node", func(t *testing.T) {
+		kubevirtDegradedGauge.Reset()
+		t.Cleanup(kubevirtDegradedGauge.Reset)
+		t.Setenv(kubevirtHealEnv, "true")
+
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "virt-node-h5"}}
+		vmi := kubevirtMakeVMI("vms", "vm-h5", "virt-node-h5", "True")
+		ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "kubevirt", Name: "virt-handler"}}
+		mkHandler := func(name, uid string, since time.Time) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "kubevirt",
+					Name:      name,
+					UID:       types.UID("uid-" + uid),
+					Labels:    map[string]string{"kubevirt.io": "virt-handler"},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "apps/v1", Kind: "DaemonSet", Name: ds.Name, UID: "ds-uid", Controller: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{NodeName: "virt-node-h5"},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{
+						Type:               corev1.PodReady,
+						Status:             corev1.ConditionFalse,
+						LastTransitionTime: metav1.NewTime(since),
+					}},
+				},
+			}
+		}
+
+		pod1 := mkHandler("virt-handler-aaa11", "p1", now.Add(-6*time.Minute))
+		cs := fake.NewSimpleClientset(node, ds, pod1)
+		var evicts atomic.Int32
+		cs.PrependReactor("create", "pods", func(act ktesting.Action) (bool, runtime.Object, error) {
+			if act.GetSubresource() == "eviction" {
+				evicts.Add(1)
+				return true, act.(ktesting.CreateAction).GetObject(), nil
+			}
+			return false, nil, nil
+		})
+		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi)
+		p := probetest.NewDeps(cs, dyn)
+		p.Policy = heal.NewPolicy()
+		probetest.FreezeNow(p, now)
+		chk := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
+
+		// Sweep 1: evicts virt-handler-aaa11 and stamps cooldown on DS+node.
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evicts.Load() != 1 {
+			t.Fatalf("expected 1 eviction on sweep 1, got %d", evicts.Load())
+		}
+
+		// DaemonSet recreates pod with new suffix within 30m cooldown -> must NOT evict again.
+		_ = cs.CoreV1().Pods("kubevirt").Delete(t.Context(), "virt-handler-aaa11", metav1.DeleteOptions{})
+		pod2 := mkHandler("virt-handler-bbb22", "p2", now.Add(10*time.Minute).Add(-6*time.Minute))
+		_, _ = cs.CoreV1().Pods("kubevirt").Create(t.Context(), pod2, metav1.CreateOptions{})
+		probetest.FreezeNow(p, now.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if evicts.Load() != 1 {
+			t.Fatalf("H5: recreated DaemonSet pod on same node must respect 30m cooldown, got evicts=%d", evicts.Load())
 		}
 	})
 }

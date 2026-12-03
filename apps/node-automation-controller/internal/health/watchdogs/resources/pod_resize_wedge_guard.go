@@ -19,13 +19,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -42,6 +39,7 @@ const (
 	podResizeEvictCooldown     = 30 * time.Minute
 	podResizeEventReason       = "PodResizeWedged"
 	podResizeMaxEvictsPerSweep = 4
+	podResizeMaxEventsPerSweep = 20
 
 	podResizeReasonPendingDeferred   = "pending_deferred"
 	podResizeReasonPendingInfeasible = "pending_infeasible"
@@ -91,6 +89,7 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 	}
 
 	var rep probefw.SweepReport
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, podResizeEventCooldown, podResizeMaxEventsPerSweep, c.Name, now)
 	liveFirstSeen := map[string]bool{}
 	activeTargets := map[string]bool{}
 	var evictCandidates []*corev1.Pod
@@ -134,19 +133,20 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 			cooldownKey := "podresize." + pod.Namespace + "." + pod.Name + "." + reason
 			note := fmt.Sprintf("Pod %s stuck in resize (%s/%s): %s",
 				podKey, cond.Type, cond.Reason, cond.Message)
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, podResizeEventCooldown, now, k8sevents.WarningEvent{
-				Namespace: pod.Namespace,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Pod",
-					Namespace:  pod.Namespace,
-					Name:       pod.Name,
-					UID:        pod.UID,
-				},
-				Reason:            podResizeEventReason,
-				Note:              note,
-				ReportingInstance: c.Name,
-			})
+			if !em.Capped() {
+				em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+					Namespace: pod.Namespace,
+					Regarding: corev1.ObjectReference{
+						APIVersion: "v1",
+						Kind:       "Pod",
+						Namespace:  pod.Namespace,
+						Name:       pod.Name,
+						UID:        pod.UID,
+					},
+					Reason: podResizeEventReason,
+					Note:   note,
+				})
+			}
 
 			if c.evictEnabled && cond.Type == corev1.PodResizePending &&
 				cond.Reason == corev1.PodReasonDeferred && !seenEvict[podKey] {
@@ -160,7 +160,7 @@ func (c *podResizeWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 
 	for prev := range c.healedTargets {
 		if !activeTargets[prev] {
-			heal.RecordTargetHealthy(CheckNamePodResizeWedgeGuard, prev)
+			c.RecordTargetHealthy(ctx, CheckNamePodResizeWedgeGuard, prev)
 			delete(c.healedTargets, prev)
 		}
 	}
@@ -216,52 +216,38 @@ func (c *podResizeWedgeGuardCheck) evictDeferredPods(
 		}
 		podKey := pod.Namespace + "/" + pod.Name
 		ck := probefw.SelfHealKey(CheckNamePodResizeWedgeGuard, kube.PodControllerKey(pod))
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: podResizeEvictCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			break
-		}
-		if !proceed {
-			continue
-		}
-
 		ctrl := metav1.GetControllerOf(pod)
 		targetKey := pod.Namespace + "." + ctrl.Name
-		if allowed, reason := heal.TryAcquireTarget(CheckNamePodResizeWedgeGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNamePodResizeWedgeGuard,
+			HealKey:          ck,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         podResizeEvictCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictUnverifiable:
+			return
+		case probefw.EvictTargetCircuitOpen:
 			log.Info("DEFER: pod-resize target circuit open",
-				"pod", podKey, "target", targetKey, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
-		switch {
-		case err != nil:
-			if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundTarget(CheckNamePodResizeWedgeGuard, targetKey, now)
-				heal.RefundGrant(now)
-				log.V(1).Info("DEFER: pod-resize eviction refused by apiserver", "pod", podKey, "error", err)
-				continue
-			}
+				"pod", podKey, "target", targetKey)
+		case probefw.EvictError:
 			attempted++
-			c.IncError(ctx)
-			log.Error(err, "pod-resize eviction failed", "pod", podKey)
-		case refused:
-			heal.RefundTarget(CheckNamePodResizeWedgeGuard, targetKey, now)
-			heal.RefundGrant(now)
-			if notFound {
+			log.Error(nil, "pod-resize eviction failed", "pod", podKey)
+		case probefw.EvictDeferred, probefw.EvictNotFound, probefw.EvictDryRun, probefw.EvictForbidden:
+			if outcome == probefw.EvictNotFound {
 				log.V(1).Info("DEFER: pod-resize target vanished before eviction", "pod", podKey)
 			} else {
 				log.Info("DEFER: pod-resize eviction refused (PDB/hold/quorum)", "pod", podKey)
 			}
-		case evicted:
+		case probefw.EvictApplied:
 			attempted++
 			if c.healedTargets == nil {
 				c.healedTargets = map[string]bool{}
 			}
 			c.healedTargets[targetKey] = true
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNamePodResizeWedgeGuard).Inc()
 			log.Info("EVICT: wedged PodResizePending(Deferred) pod evicted for reschedule", "pod", podKey)
 		}
 	}

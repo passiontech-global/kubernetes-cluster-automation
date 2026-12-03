@@ -277,12 +277,26 @@ func (c *clusterHygieneGuardCheck) gcTerminalDebugPods(ctx context.Context, log 
 			break
 		}
 		pod := f.gcPod
+		ck := probefw.SelfHealKey(CheckNameClusterHygieneGuard, "gc/"+f.target)
+		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+			Heals: &c.Heals,
+			Key:   ck,
+			Now:   now,
+		})
+		if unverifiable {
+			c.IncError(ctx)
+			return
+		}
+		if !proceed {
+			continue
+		}
 		var rawErr error
 		executed, err := heal.DeleteObject(ctx, heal.MutationOpts{
-			CS:     c.CS,
-			Obj:    pod,
-			Action: "gc-terminal-debug-pod",
-			Now:    now,
+			CS:            c.CS,
+			Obj:           pod,
+			Action:        "gc-terminal-debug-pod",
+			Now:           now,
+			BudgetGranted: true,
 		}, func(dctx context.Context) error {
 			rawErr = c.CS.CoreV1().Pods(pod.Namespace).Delete(dctx, pod.Name, kube.UIDDeleteOptions(pod.UID, ""))
 			return rawErr

@@ -151,7 +151,7 @@ func (p *subpathConfigDriftCheck) emitDriftEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameSubPathConfigDrift, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, subPathEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, subPathEventCooldown, subPathMaxEventsSweep, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "subpath-config-drift-" + now.Format("20060102-150405"),

@@ -49,6 +49,7 @@ const (
 	cjAllowMinAge             = 30 * time.Minute
 	cjAllowHealCooldown       = 30 * time.Minute
 	cjAllowEventCooldown      = time.Hour
+	cjAllowMaxEventsPerSweep  = 20
 	cjAllowMaxDeletesPerSweep = 10
 	cjAllowEventReason        = "CronJobAllowRunaway"
 
@@ -86,7 +87,7 @@ func NewCronJobAllowRunawayGuard(d *probefw.Deps) probefw.Check {
 func (p *cjAllowRunawayGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := p.Now()
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, cjAllowEventCooldown, cjAllowMaxEventsPerSweep, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	var rep probefw.SweepReport
 
@@ -227,7 +228,7 @@ func (p *cjAllowRunawayGuardCheck) remediateRunaways(ctx context.Context,
 		}
 
 		if delivered == 0 && !attempted {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 			continue
 		}
 		if delivered > 0 {

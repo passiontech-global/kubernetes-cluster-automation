@@ -54,6 +54,7 @@ const (
 	kyvernoURGCMaxPerSweep  = 50
 	kyvernoURBounceCooldown = time.Hour
 	kyvernoUREventCooldown  = time.Hour
+	kyvernoURMaxEventsSweep = 20
 	kyvernoUREventReason    = "KyvernoUpdateRequestStuck"
 
 	kyvernoDefaultNamespace = "kyverno"
@@ -214,11 +215,11 @@ func (p *kyvernoUpdateRequestGuardCheck) Run(ctx context.Context) probefw.Result
 
 	if pendingStalled30m == 0 {
 		if len(p.bouncedTargets) == 0 {
-			heal.RecordTargetHealthy(CheckNameKyvernoUpdateRequestGuard,
+			p.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard,
 				kyvernoDefaultNamespace+"/"+kyvernoBGPodPrefix)
 		} else {
 			for targetKey := range p.bouncedTargets {
-				heal.RecordTargetHealthy(CheckNameKyvernoUpdateRequestGuard, targetKey)
+				p.RecordTargetHealthy(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey)
 			}
 			clear(p.bouncedTargets)
 		}
@@ -372,37 +373,35 @@ func (p *kyvernoUpdateRequestGuardCheck) bounceBackgroundController(ctx context.
 		return
 	}
 
-	allowed, reason, _ := heal.WithTargetBreaker(CheckNameKyvernoUpdateRequestGuard, targetKey, now,
-		func() (bool, error) {
-			deleted, delErr := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, target, now)
-			if delErr != nil {
-				p.IncError(ctx)
-				log.Error(delErr, "kyverno-background-controller pod delete failed",
-					"pod", target.Namespace+"/"+target.Name)
-				return true, delErr
-			}
-			if !deleted {
-				heal.RefundGrant(now)
-				return false, nil
-			}
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameKyvernoUpdateRequestGuard).Inc()
-			rep.Find("healed: bounced " + target.Namespace + "/" + target.Name)
-			log.Info("ACTION: bounced kyverno-background-controller to unstick UpdateRequest backlog",
-				"pod", target.Namespace+"/"+target.Name)
-			return true, nil
-		})
-	if !allowed {
-		heal.RefundGrant(now)
+	if allowed, reason := p.TryAcquireTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now); !allowed {
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: kyverno-background-controller target circuit open",
 			"target", targetKey, "reason", reason)
+		return
 	}
+	deleted, delErr := heal.DeletePod(ctx, p.CS, &p.Heals, healKey, target, now)
+	if delErr != nil {
+		p.IncError(ctx)
+		log.Error(delErr, "kyverno-background-controller pod delete failed",
+			"pod", target.Namespace+"/"+target.Name)
+		return
+	}
+	if !deleted {
+		p.RefundTarget(ctx, CheckNameKyvernoUpdateRequestGuard, targetKey, now)
+		p.RefundGrant(ctx, now)
+		return
+	}
+	metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameKyvernoUpdateRequestGuard).Inc()
+	rep.Find("healed: bounced " + target.Namespace + "/" + target.Name)
+	log.Info("ACTION: bounced kyverno-background-controller to unstick UpdateRequest backlog",
+		"pod", target.Namespace+"/"+target.Name)
 }
 
 func (p *kyvernoUpdateRequestGuardCheck) emitKyvernoUREvent(ctx context.Context,
 	log logr.Logger, ns string, findings []string, now time.Time) {
 
 	ck := probefw.SelfHealKey(CheckNameKyvernoUpdateRequestGuard, "event/"+ns)
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, 0, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, kyvernoUREventCooldown, kyvernoURMaxEventsSweep, cmp.Or(p.Name, CheckNameKyvernoUpdateRequestGuard), now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("kyverno-updaterequest-stuck", ns, now),

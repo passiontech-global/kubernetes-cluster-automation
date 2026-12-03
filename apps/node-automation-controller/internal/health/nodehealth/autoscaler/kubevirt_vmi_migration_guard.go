@@ -42,7 +42,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
@@ -56,12 +55,14 @@ const (
 	// CheckNameKubeVirtVMIMigrationGuard is the registry check name for 13B.5.
 	CheckNameKubeVirtVMIMigrationGuard = "kubevirt-vmi-migration-guard"
 
-	kubevirtHealEnv              = "NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED"
-	kubevirtMigrationMaxAge      = 30 * time.Minute
-	kubevirtHandlerUnreadyWindow = 5 * time.Minute
-	kubevirtEventCooldown        = 30 * time.Minute
-	kubevirtHealCooldown         = 30 * time.Minute
-	kubevirtEventReason          = "KubeVirtMigrationDegraded"
+	kubevirtHealEnv                = "NODE_AUTOMATION_KUBEVIRT_MIGRATION_HEAL_ENABLED"
+	kubevirtMigrationMaxAge        = 30 * time.Minute
+	kubevirtHandlerUnreadyWindow   = 5 * time.Minute
+	kubevirtEventCooldown          = 30 * time.Minute
+	kubevirtHealCooldown           = 30 * time.Minute
+	kubevirtMaxMigCancelsSweep     = 2
+	kubevirtMaxHandlerBouncesSweep = 2
+	kubevirtEventReason            = "KubeVirtMigrationDegraded"
 
 	kubevirtReasonMigrationStuck   = "migration_stuck"
 	kubevirtReasonVMIBlockingDrain = "vmi_blocking_drain"
@@ -156,7 +157,7 @@ func (c *kubevirtGuardCheck) Run(ctx context.Context) probefw.Result {
 		if f, ok := c.evaluateMigration(log, now, mig, liveFirstSeen); ok {
 			findings = append(findings, f)
 		} else {
-			heal.RecordTargetHealthy(CheckNameKubeVirtVMIMigrationGuard,
+			c.RecordTargetHealthy(ctx, CheckNameKubeVirtVMIMigrationGuard,
 				"mig/"+mig.GetNamespace()+"/"+mig.GetName())
 		}
 	}
@@ -373,7 +374,7 @@ func (c *kubevirtGuardCheck) evaluateVMIsAndHandlers(
 			continue
 		}
 		if probefw.PodRunningReady(p) {
-			heal.RecordTargetHealthy(CheckNameKubeVirtVMIMigrationGuard, "handler/"+p.Namespace+"/"+p.Name)
+			c.RecordTargetHealthy(ctx, CheckNameKubeVirtVMIMigrationGuard, kubevirtHandlerTargetKey(p))
 			continue
 		}
 		since, _ := probefw.PodUnreadySince(p)
@@ -457,6 +458,10 @@ func (c *kubevirtGuardCheck) emitWarning(ctx context.Context, log logr.Logger, n
 	})
 }
 
+func kubevirtHandlerTargetKey(pod *corev1.Pod) string {
+	return "handler/" + kube.PodControllerKey(pod) + "/" + pod.Spec.NodeName
+}
+
 func (c *kubevirtGuardCheck) remediateFindings(
 	ctx context.Context,
 	log logr.Logger,
@@ -464,16 +469,22 @@ func (c *kubevirtGuardCheck) remediateFindings(
 	findings []kubevirtFinding,
 ) {
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameKubeVirtVMIMigrationGuard)
+	migCancels := 0
+	handlerBounces := 0
 	for _, f := range findings {
 		// Safety invariant: NEVER delete or evict a live VirtualMachineInstance.
 		if f.kind == "VirtualMachineInstance" {
 			continue
 		}
-		if f.migObj != nil {
-			c.cancelStuckMigration(ctx, log, now, f.migObj)
+		if f.migObj != nil && migCancels < kubevirtMaxMigCancelsSweep {
+			if c.cancelStuckMigration(ctx, log, now, f.migObj) {
+				migCancels++
+			}
 		}
-		if f.handlerPod != nil {
-			c.bounceVirtHandler(ctx, log, now, f.handlerPod)
+		if f.handlerPod != nil && handlerBounces < kubevirtMaxHandlerBouncesSweep {
+			if c.bounceVirtHandler(ctx, log, now, f.handlerPod) {
+				handlerBounces++
+			}
 		}
 	}
 }
@@ -483,24 +494,24 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 	log logr.Logger,
 	now time.Time,
 	mig *unstructured.Unstructured,
-) {
+) bool {
 	if mig.GetKind() == "VirtualMachineInstance" {
-		return
+		return false
 	}
 	targetKey := "mig/" + mig.GetNamespace() + "/" + mig.GetName()
 	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kubevirtHealCooldown, Now: now})
 	if unverifiable {
 		c.IncError(ctx)
-		return
+		return false
 	}
 	if !proceed {
-		return
+		return false
 	}
-	if allowed, reason := heal.TryAcquireTarget(CheckNameKubeVirtVMIMigrationGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
+	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameKubeVirtVMIMigrationGuard, targetKey, now); !allowed {
+		c.RefundGrant(ctx, now)
 		log.Info("DEFER: kubevirt migration cancel target circuit open", "target", targetKey, "reason", reason)
-		return
+		return false
 	}
 
 	executed, derr := heal.DeleteObject(ctx, heal.MutationOpts{
@@ -520,14 +531,16 @@ func (c *kubevirtGuardCheck) cancelStuckMigration(
 			c.IncError(ctx)
 		}
 		log.Error(derr, "cancel stuck VirtualMachineInstanceMigration failed", "migration", mig.GetNamespace()+"/"+mig.GetName())
-		return
+		return false
 	}
 	if executed {
 		c.Heals.Stamp(healKey, now)
 		c.InvalidateUnstructuredGVR(ctx, kubevirtGVRVMIMigration)
 		log.Info("DELETE: cancelled stuck VirtualMachineInstanceMigration CR",
 			"migration", mig.GetNamespace()+"/"+mig.GetName())
+		return true
 	}
+	return false
 }
 
 func (c *kubevirtGuardCheck) bounceVirtHandler(
@@ -535,49 +548,20 @@ func (c *kubevirtGuardCheck) bounceVirtHandler(
 	log logr.Logger,
 	now time.Time,
 	pod *corev1.Pod,
-) {
+) bool {
 	if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
-		return
+		return false
 	}
-	targetKey := "handler/" + pod.Namespace + "/" + pod.Name
-	healKey := probefw.SelfHealKey(CheckNameKubeVirtVMIMigrationGuard, targetKey)
-	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: kubevirtHealCooldown, Now: now})
-	if unverifiable {
-		c.IncError(ctx)
-		return
-	}
-	if !proceed {
-		return
-	}
-	if allowed, reason := heal.TryAcquireTarget(CheckNameKubeVirtVMIMigrationGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
-		log.Info("DEFER: kubevirt virt-handler evict target circuit open", "target", targetKey, "reason", reason)
-		return
-	}
-
-	evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-	if err != nil {
-		if apierrors.IsForbidden(err) {
-			kube.ReleaseWorkloadDisruption(ctx, pod)
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameKubeVirtVMIMigrationGuard, targetKey, now)
-			log.Info("SKIP: virt-handler evict forbidden (403)", "pod", pod.Namespace+"/"+pod.Name, "error", err)
-			return
-		}
-		c.IncError(ctx)
-		log.Error(err, "virt-handler pod evict failed", "pod", pod.Namespace+"/"+pod.Name)
-		return
-	}
-	if refused {
-		heal.RefundGrant(now)
-		heal.RefundTarget(CheckNameKubeVirtVMIMigrationGuard, targetKey, now)
-		if notFound {
-			return
-		}
-		return
-	}
-	if evicted {
-		metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameKubeVirtVMIMigrationGuard).Inc()
-		log.Info("EVICT: evicted wedged virt-handler pod", "pod", pod.Namespace+"/"+pod.Name)
-	}
+	targetKey := kubevirtHandlerTargetKey(pod)
+	outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+		Check:            CheckNameKubeVirtVMIMigrationGuard,
+		TargetKey:        targetKey,
+		Pod:              pod,
+		Cooldown:         kubevirtHealCooldown,
+		Now:              now,
+		Scope:            heal.ScopeNode,
+		AllowUnowned:     true,
+		UseTargetBreaker: true,
+	})
+	return outcome == probefw.EvictApplied
 }

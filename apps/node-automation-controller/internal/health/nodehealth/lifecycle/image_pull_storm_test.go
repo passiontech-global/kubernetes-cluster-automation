@@ -510,14 +510,46 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	chkFlux := NewImagePullStormCheck(pFlux).(*imagePullStormCheck)
 	// Sweep 1 pauses depFlux (records FluxPatchGate sighting #1).
 	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
-	// Simulate Flux reverting spec.paused=false -> Sweep 2 hits FluxPatchGate with FluxKind="deployment".
+	// M9: inside imagePullRecoveryCooldown, reverting spec.paused=false must NOT thrash a re-pause.
 	reverted, _ := csFlux.AppsV1().Deployments("apps").Get(t.Context(), "flux-api", metav1.GetOptions{})
 	reverted.Spec.Paused = false
 	_, _ = csFlux.AppsV1().Deployments("apps").Update(t.Context(), reverted, metav1.UpdateOptions{})
 	pFlux.InvalidateDeployments(t.Context())
 	base = base.Add(time.Minute)
 	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
+	if stillUnpaused, _ := csFlux.AppsV1().Deployments("apps").Get(t.Context(), "flux-api", metav1.GetOptions{}); stillUnpaused.Spec.Paused {
+		t.Fatal("M9: expected pause cooldown to suppress immediate re-pause inside 15m")
+	}
+	// Advance past 15m pause cooldown (still inside 30m Flux window) -> Sweep 3 hits FluxPatchGate with FluxKind="deployment".
+	base = base.Add(imagePullRecoveryCooldown)
+	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
 	if gotFluxKind != "deployment" {
 		t.Fatalf("FluxKind = %q, want lowercase \"deployment\"", gotFluxKind)
+	}
+}
+
+func TestImagePullStormM9RateLimitedPodNotDeletedAsTransient(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_IMAGE_PULL_RECOVERY_ENABLED", "true")
+	heal.ConfigureBudget(10, time.Hour)
+	t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+	pod429 := imagePullWaitingPod("apps", "api-429-0", "ImagePullBackOff",
+		"429 Too Many Requests", 20*time.Minute)
+	pod429.UID = "u-429-pod"
+	pod429.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "api-429-rs", Controller: ptr.To(true),
+	}}
+	cs := fake.NewSimpleClientset(pod429)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	probetest.FreezeNow(p, now)
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), pod429.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("M9: rate-limited 429 pod must NOT be deleted as transient: %v", err)
 	}
 }

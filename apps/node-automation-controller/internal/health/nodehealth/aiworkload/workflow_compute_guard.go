@@ -62,6 +62,7 @@ const (
 	wfCompEventCooldown          = 30 * time.Minute
 	wfCompGCCooldown             = 30 * time.Minute
 	wfCompMaxGCPerSweep          = 10
+	wfCompMaxEventsSweep         = 20
 	wfCompEventReason            = "WorkflowComputeDegraded"
 
 	wfCompReasonArgoBloat        = "argo_terminal_bloat"
@@ -127,7 +128,7 @@ type wfCompOrphanPodCand struct {
 func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	log := logf.FromContext(ctx)
 	now := c.Now()
-	c.eventCooldown.PruneExpired(now, wfCompEventCooldown)
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, wfCompEventCooldown, wfCompMaxEventsSweep, cmp.Or(c.Name, CheckNameWorkflowComputeGuard), now)
 
 	if r := c.RequireDyn("workflow compute guard"); r != nil {
 		return *r
@@ -186,11 +187,11 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	findings = append(findings, c.evaluateRayServices(log, now, rays, liveFirstSeen)...)
 
 	if podsOK && (len(sparks) > 0 || len(flinks) > 0) {
-		fSF, podCands := c.evaluateSparkAndFlink(ctx, log, now, sparks, flinks, pods, liveFirstSeen)
+		fSF, podCands := c.evaluateSparkAndFlink(ctx, log, now, sparks, flinks, pods, liveFirstSeen, &rep)
 		findings = append(findings, fSF...)
 		orphanPodCands = append(orphanPodCands, podCands...)
 	} else if len(flinks) > 0 {
-		findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks)...)
+		findings = append(findings, c.evaluateFlinkPromOnly(ctx, log, flinks, &rep)...)
 	}
 
 	c.firstSeen.Prune(func(k string) bool {
@@ -202,7 +203,9 @@ func (c *wfCompGuardCheck) Run(ctx context.Context) probefw.Result {
 	for _, f := range deduped {
 		tk := f.kind + "/" + f.ns + "/" + f.name + "/" + f.reason
 		rep.Emit(wfCompDegradedGauge, tk, []string{f.kind, f.ns, f.name, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		if !em.Capped() {
+			c.emitWarning(ctx, em, f)
+		}
 	}
 
 	if c.gcEnabled {
@@ -413,8 +416,8 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 		if !proceed {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameWorkflowComputeGuard, targetKey, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: argo workflow GC target circuit open", "workflow", ns+"/"+name, "reason", reason)
 			continue
 		}
@@ -449,15 +452,16 @@ func (c *wfCompGuardCheck) deleteAgedWorkflows(
 			continue
 		}
 		c.Heals.Stamp(healKey, now)
+		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRArgoWorkflow)
 		deleted++
 		log.Info("GC: deleted aged terminal Argo Workflow without ttlStrategy",
 			"workflow", ns+"/"+name, "uid", wf.GetUID())
 	}
 }
 
-func (c *wfCompGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f wfCompFinding) {
+func (c *wfCompGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, f wfCompFinding) {
 	cdKey := "wfcomp." + f.kind + "." + f.ns + "." + f.name + "." + f.reason
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, wfCompEventCooldown, now, k8sevents.WarningEvent{
+	em.Emit(ctx, cdKey, k8sevents.WarningEvent{
 		Namespace: f.ns,
 		Regarding: corev1.ObjectReference{
 			APIVersion: f.apiVersion,
@@ -466,9 +470,8 @@ func (c *wfCompGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now
 			Name:       f.name,
 			UID:        f.uid,
 		},
-		Reason:            wfCompEventReason,
-		Note:              f.detail,
-		ReportingInstance: cmp.Or(c.Name, CheckNameWorkflowComputeGuard),
+		Reason: wfCompEventReason,
+		Note:   f.detail,
 	})
 }
 

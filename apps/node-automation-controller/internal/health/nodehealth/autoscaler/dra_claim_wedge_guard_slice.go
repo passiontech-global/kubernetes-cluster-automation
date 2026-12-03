@@ -250,6 +250,7 @@ func (c *draClaimWedgeGuardCheck) emitDRASliceEvent(
 ) {
 	cdKey := "draslice." + f.slice.Name + "." + f.reason
 	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cdKey, draClaimEventCooldown, now, k8sevents.WarningEvent{
+		Namespace: metav1.NamespaceDefault,
 		Regarding: corev1.ObjectReference{
 			APIVersion: "resource.k8s.io/v1",
 			Kind:       "ResourceSlice",
@@ -286,7 +287,7 @@ func (c *draClaimWedgeGuardCheck) remediateStaleResourceSlices(
 			continue
 		}
 		if !c.confirmSliceNodeStillStale(ctx, log, f.node, f.reason) {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			continue
 		}
 		sliceObj := f.slice

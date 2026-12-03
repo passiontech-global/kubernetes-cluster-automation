@@ -21,6 +21,7 @@
 package security
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -47,6 +48,7 @@ const (
 
 	admissionSecEventReason       = "AdmissionSecurityExposure"
 	admissionSecEventCooldown     = 6 * time.Hour
+	admissionSecMaxEventsSweep    = 20
 	admissionSecAnnoAllowSysPrio  = "passiontech.dev/allow-system-priority-class"
 	admissionSecLabelPlatformTier = "platform.passiontech.dev/tier"
 	admissionSecTierSystem        = "system"
@@ -125,11 +127,13 @@ func (c *admissionSecurityGuardCheck) Run(ctx context.Context) probefw.Result {
 	now := c.Now()
 	c.eventCooldown.PruneExpired(now, admissionSecEventCooldown)
 
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, admissionSecEventCooldown, admissionSecMaxEventsSweep, cmp.Or(c.Name, CheckNameAdmissionSecurityGuard), now)
+
 	var webhookRep, rbacRep, priorityRep, summaryRep probefw.SweepReport
 
-	c.auditWebhookExposure(ctx, log, now, &webhookRep, &summaryRep)
-	c.auditAnonymousRBAC(ctx, log, now, &rbacRep, &summaryRep)
-	c.auditSystemPriorityClass(ctx, log, now, &priorityRep, &summaryRep)
+	c.auditWebhookExposure(ctx, log, em, &webhookRep, &summaryRep)
+	c.auditAnonymousRBAC(ctx, log, em, &rbacRep, &summaryRep)
+	c.auditSystemPriorityClass(ctx, log, em, &priorityRep, &summaryRep)
 
 	webhookRep.Close(&c.webhookEmitted, admissionWebhookExposedGauge.DeleteLabelValues)
 	rbacRep.Close(&c.rbacEmitted, anonymousRBACBindingGauge.DeleteLabelValues)
@@ -140,7 +144,7 @@ func (c *admissionSecurityGuardCheck) Run(ctx context.Context) probefw.Result {
 func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 	ctx context.Context,
 	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	rbacRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
@@ -162,7 +166,7 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 			rbacRep.Flag(anonymousRBACBindingGauge, key,
 				[]string{"ClusterRoleBinding", "", crb.Name, crb.RoleRef.Name})
 			summaryRep.Find(fmt.Sprintf("ClusterRoleBinding/%s -> %s", crb.Name, crb.RoleRef.Name))
-			c.emitExposureEvent(ctx, log, now, "default",
+			c.emitExposureEvent(ctx, em, "default",
 				corev1.ObjectReference{
 					APIVersion: "rbac.authorization.k8s.io/v1",
 					Kind:       "ClusterRoleBinding",
@@ -193,7 +197,7 @@ func (c *admissionSecurityGuardCheck) auditAnonymousRBAC(
 			rbacRep.Flag(anonymousRBACBindingGauge, key,
 				[]string{"RoleBinding", rb.Namespace, rb.Name, rb.RoleRef.Name})
 			summaryRep.Find(fmt.Sprintf("RoleBinding/%s/%s -> %s", rb.Namespace, rb.Name, rb.RoleRef.Name))
-			c.emitExposureEvent(ctx, log, now, rb.Namespace,
+			c.emitExposureEvent(ctx, em, rb.Namespace,
 				corev1.ObjectReference{
 					APIVersion: "rbac.authorization.k8s.io/v1",
 					Kind:       "RoleBinding",
@@ -232,26 +236,27 @@ func hasAnonymousSubject(subjects []rbacv1.Subject) bool {
 
 func (c *admissionSecurityGuardCheck) emitExposureEvent(
 	ctx context.Context,
-	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	eventNS string,
 	regarding corev1.ObjectReference,
 	cooldownKey string,
 	note string,
 ) {
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown, cooldownKey, admissionSecEventCooldown, now, k8sevents.WarningEvent{
-		Namespace:         eventNS,
-		Regarding:         regarding,
-		Reason:            admissionSecEventReason,
-		Note:              note,
-		ReportingInstance: c.Name,
+	if em.Capped() {
+		return
+	}
+	em.Emit(ctx, cooldownKey, k8sevents.WarningEvent{
+		Namespace: eventNS,
+		Regarding: regarding,
+		Reason:    admissionSecEventReason,
+		Note:      note,
 	})
 }
 
 func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 	ctx context.Context,
 	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	priorityRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
@@ -314,7 +319,7 @@ func (c *admissionSecurityGuardCheck) auditSystemPriorityClass(
 		priorityRep.Flag(systemPriorityClassAbuseGauge, tupleKey,
 			[]string{pod.Namespace, pod.Name, pc})
 		summaryRep.Find(fmt.Sprintf("Pod/%s priorityClass=%s", podKey, pc))
-		c.emitExposureEvent(ctx, log, now, pod.Namespace,
+		c.emitExposureEvent(ctx, em, pod.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Pod",

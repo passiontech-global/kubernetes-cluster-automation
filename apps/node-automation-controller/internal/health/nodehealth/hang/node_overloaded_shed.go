@@ -34,7 +34,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -217,11 +216,7 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 		return
 	}
 
-	rsByKey := make(map[string]*metav1.PartialObjectMetadata, len(replicaSets))
-	for i := range replicaSets {
-		rs := &replicaSets[i]
-		rsByKey[rs.Namespace+"/"+rs.Name] = rs
-	}
+	rsOwners := probefw.IndexReplicaSetOwners(replicaSets)
 	deployByKey := make(map[string]*appsv1.Deployment, len(deployments))
 	for i := range deployments {
 		d := &deployments[i]
@@ -246,47 +241,31 @@ func (p *nodeHangCheck) shedOverloadedNodes(ctx context.Context, log logr.Logger
 		podsByNode[pod.Spec.NodeName] = append(podsByNode[pod.Spec.NodeName], pod)
 	}
 	blockingPDBsByNS := indexBlockingPDBsByNS(pdbs)
-	colocatedByNode := colocatedWorkloadsByNode(pods, rsByKey)
+	colocatedByNode := colocatedWorkloadsByNode(pods, rsOwners)
 
 	for _, node := range activeNodes {
 		candidates := eligibleOverloadPods(
-			podsByNode[node.Name], colocatedByNode[node.Name], rsByKey, deployByKey, stsByKey, blockingPDBsByNS, liveCPU)
+			podsByNode[node.Name], colocatedByNode[node.Name], rsOwners, deployByKey, stsByKey, blockingPDBsByNS, liveCPU)
 		if len(candidates) == 0 {
 			continue
 		}
 		for _, pod := range candidates {
-			// HealAllowedClusterWideOnly defers on cluster-wide maintenance
-			// (autopilot Plan, unscoped kured lock, unresolvable medik8s CR)
-			// and enforces the global heal budget + 10m per-node cooldown
-			// without deadlocking on the precordon we just placed on this node.
-			proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, Heals: &p.overloadShedCooldown, Key: node.Name, Cooldown: nodeOverloadedShedCooldown, Now: now})
-			if unverifiable {
-				p.IncError(ctx)
-				return
-			}
-			if !proceed {
-				break
-			}
-			evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, p.CS,
-				&p.overloadShedCooldown, node.Name, pod, now)
-			switch {
-			case err != nil:
-				p.IncError(ctx)
-				log.Error(err, "overload pod eviction failed",
-					"node", node.Name, "pod", pod.Namespace+"/"+pod.Name)
+			res := p.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+				Check:     CheckNameNodeHang,
+				HealKey:   node.Name,
+				TargetKey: node.Name,
+				Pod:       pod,
+				Heals:     &p.overloadShedCooldown,
+				Cooldown:  nodeOverloadedShedCooldown,
+				Scope:     heal.ScopeClusterWideOnly,
+				Now:       now,
+			})
+			switch res {
+			case probefw.EvictUnverifiable, probefw.EvictError, probefw.EvictSkipped, probefw.EvictForbidden, probefw.EvictTargetCircuitOpen:
 				goto nextNode
-			case refused:
-				heal.RefundGrant(now)
-				if notFound {
-					log.V(1).Info("DEFER: overload shed target vanished before eviction",
-						"node", node.Name, "pod", pod.Namespace+"/"+pod.Name)
-				} else {
-					log.Info("DEFER: overload shed eviction refused (PDB/hold/quorum)",
-						"node", node.Name, "pod", pod.Namespace+"/"+pod.Name)
-				}
+			case probefw.EvictNotFound, probefw.EvictDeferred, probefw.EvictDryRun, probefw.EvictSelfHealDisabled:
 				continue
-			case evicted:
-				metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameNodeHang).Inc()
+			case probefw.EvictApplied:
 				log.Info("EVICT: shed stateless workload pod from sustained NodeOverloaded worker",
 					"node", node.Name, "pod", pod.Namespace+"/"+pod.Name,
 					"cpuMilli", int64(math.Round(podCPUScoreMilli(pod, liveCPU))))
@@ -332,7 +311,7 @@ func (p *nodeHangCheck) overloadPodCPUMilli(ctx context.Context, log logr.Logger
 // Deployment ("deploy/<ns>/<name>") or StatefulSet ("sts/<ns>/<name>").
 func podWorkloadKey(
 	pod *corev1.Pod,
-	rsByKey map[string]*metav1.PartialObjectMetadata,
+	rsOwners map[string]metav1.OwnerReference,
 ) (string, bool) {
 	podCtrl := metav1.GetControllerOf(pod)
 	if podCtrl == nil {
@@ -340,12 +319,8 @@ func podWorkloadKey(
 	}
 	switch podCtrl.Kind {
 	case "ReplicaSet":
-		rs := rsByKey[pod.Namespace+"/"+podCtrl.Name]
-		if rs == nil {
-			return "", false
-		}
-		rsCtrl := metav1.GetControllerOf(rs)
-		if rsCtrl == nil || rsCtrl.Kind != "Deployment" {
+		rsCtrl, ok := rsOwners[pod.Namespace+"/"+podCtrl.Name]
+		if !ok || rsCtrl.Kind != "Deployment" {
 			return "", false
 		}
 		return "deploy/" + pod.Namespace + "/" + rsCtrl.Name, true
@@ -361,7 +336,7 @@ func podWorkloadKey(
 // cluster-wide pod pass instead of rescanning all pods per overloaded node.
 func colocatedWorkloadsByNode(
 	allPods []corev1.Pod,
-	rsByKey map[string]*metav1.PartialObjectMetadata,
+	rsOwners map[string]metav1.OwnerReference,
 ) map[string]map[string]bool {
 	type placement struct {
 		readyCount int
@@ -373,7 +348,7 @@ func colocatedWorkloadsByNode(
 		if !probefw.PodRunningReady(pod) || pod.Spec.NodeName == "" {
 			continue
 		}
-		wlKey, ok := podWorkloadKey(pod, rsByKey)
+		wlKey, ok := podWorkloadKey(pod, rsOwners)
 		if !ok {
 			continue
 		}
@@ -439,7 +414,7 @@ func podCPUScoreMilli(pod *corev1.Pod, liveCPU map[string]float64) float64 {
 func eligibleOverloadPods(
 	nodePods []*corev1.Pod,
 	colocated map[string]bool,
-	rsByKey map[string]*metav1.PartialObjectMetadata,
+	rsOwners map[string]metav1.OwnerReference,
 	deployByKey map[string]*appsv1.Deployment,
 	stsByKey map[string]*appsv1.StatefulSet,
 	blockingPDBsByNS map[string][]blockingPDB,
@@ -447,7 +422,7 @@ func eligibleOverloadPods(
 ) []*corev1.Pod {
 	var out []*corev1.Pod
 	for _, pod := range nodePods {
-		if !podEligibleForOverloadShed(pod, rsByKey, deployByKey, stsByKey, blockingPDBsByNS) {
+		if !podEligibleForOverloadShed(pod, rsOwners, deployByKey, stsByKey, blockingPDBsByNS) {
 			continue
 		}
 		out = append(out, pod)
@@ -456,8 +431,8 @@ func eligibleOverloadPods(
 		return out
 	}
 	slices.SortFunc(out, func(a, b *corev1.Pod) int {
-		aWL, _ := podWorkloadKey(a, rsByKey)
-		bWL, _ := podWorkloadKey(b, rsByKey)
+		aWL, _ := podWorkloadKey(a, rsOwners)
+		bWL, _ := podWorkloadKey(b, rsOwners)
 		aColoc := colocated[aWL]
 		bColoc := colocated[bWL]
 		if aColoc != bColoc {
@@ -481,7 +456,7 @@ func eligibleOverloadPods(
 
 func podEligibleForOverloadShed(
 	pod *corev1.Pod,
-	rsByKey map[string]*metav1.PartialObjectMetadata,
+	rsOwners map[string]metav1.OwnerReference,
 	deployByKey map[string]*appsv1.Deployment,
 	stsByKey map[string]*appsv1.StatefulSet,
 	blockingPDBsByNS map[string][]blockingPDB,
@@ -519,12 +494,8 @@ func podEligibleForOverloadShed(
 	}
 	switch podCtrl.Kind {
 	case "ReplicaSet":
-		rs := rsByKey[pod.Namespace+"/"+podCtrl.Name]
-		if rs == nil {
-			return false
-		}
-		rsCtrl := metav1.GetControllerOf(rs)
-		if rsCtrl == nil || rsCtrl.Kind != "Deployment" {
+		rsCtrl, ok := rsOwners[pod.Namespace+"/"+podCtrl.Name]
+		if !ok || rsCtrl.Kind != "Deployment" {
 			return false
 		}
 		dep := deployByKey[pod.Namespace+"/"+rsCtrl.Name]

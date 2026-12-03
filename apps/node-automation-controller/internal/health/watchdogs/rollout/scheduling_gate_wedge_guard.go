@@ -200,7 +200,7 @@ func healSchedulingGateOptedInPods(ctx context.Context, d *probefw.Deps, log log
 		}
 		payload, err := json.Marshal(patchDoc, json.FormatNilMapAsNull(true))
 		if err != nil {
-			heal.RefundGrant(now)
+			d.RefundGrant(ctx, now)
 			d.IncError(ctx)
 			log.Error(err, "marshal schedulingGates clear patch", "pod", podKey)
 			continue

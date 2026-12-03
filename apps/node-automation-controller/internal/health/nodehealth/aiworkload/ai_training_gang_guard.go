@@ -34,8 +34,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -147,11 +145,13 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 			absentCount++
 			kindHealthyScan[sp.kind] = true
 		case apierrors.IsForbidden(err):
+			kindHealthyScan[sp.kind] = false
 			log.V(1).Info("AI gang CR list skipped (403)", "kind", sp.kind, "error", err)
 			rep.CarryLedgerWhere(&c.emitted, sp.kind+" list forbidden (403)", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == sp.kind
 			})
 		case err != nil:
+			kindHealthyScan[sp.kind] = false
 			rep.InfraErr(fmt.Errorf("list %s: %w", sp.gvr.Resource, err))
 			rep.CarryLedgerWhere(&c.emitted, sp.kind+" list error", func(_ string, lv []string) bool {
 				return len(lv) > 1 && lv[1] == sp.kind
@@ -208,7 +208,8 @@ func (c *aiGangGuardCheck) Run(ctx context.Context) probefw.Result {
 		if f, ok := c.evaluateGang(log, now, cr, members, liveFirstSeen); ok {
 			findings = append(findings, f)
 		} else {
-			heal.RecordTargetHealthy(CheckNameAITrainingGangGuard, cr.ns+"/"+gangKey)
+			breakerKey := cr.ns + "/" + cr.kind + "/" + cr.name
+			c.RecordTargetHealthy(ctx, CheckNameAITrainingGangGuard, breakerKey)
 		}
 	}
 
@@ -504,57 +505,19 @@ func (c *aiGangGuardCheck) evictOneWedgedRank(
 		return cmp.Compare(a.pod.Name, b.pod.Name)
 	})
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAITrainingGangGuard)
 	for _, cand := range candidates {
 		pod := cand.pod
-		healKey := probefw.SelfHealKey(CheckNameAITrainingGangGuard, cand.gangKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: aiGangEvictCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
-		}
-		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameAITrainingGangGuard, cand.gangKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: ai training gang evict target circuit open",
-				"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameAITrainingGangGuard, cand.gangKey, now)
-				log.Info("SKIP: ai training gang rank pod evict forbidden (403)",
-					"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "ai training gang rank pod evict failed",
-				"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if refused {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameAITrainingGangGuard, cand.gangKey, now)
-			if notFound {
-				log.V(1).Info("ai training gang rank pod already gone before eviction",
-					"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name)
-				continue
-			}
-			if heal.IsDryRunContext(ctx) || heal.ObjectSelfHealMode(ctx, pod) != "" {
-				return
-			}
-			continue
-		}
-		if evicted {
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameAITrainingGangGuard).Inc()
-			log.Info("EVICT: evicted wedged AI training rank pod",
-				"gang", cand.gangKey, "pod", pod.Namespace+"/"+pod.Name)
+		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameAITrainingGangGuard,
+			TargetKey:        cand.gangKey,
+			Pod:              pod,
+			Cooldown:         aiGangEvictCooldown,
+			Now:              now,
+			AllowUnowned:     true,
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictApplied, probefw.EvictDryRun, probefw.EvictUnverifiable:
 			return
 		}
 	}

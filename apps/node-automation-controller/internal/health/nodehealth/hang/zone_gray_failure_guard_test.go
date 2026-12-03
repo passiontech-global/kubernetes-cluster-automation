@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -88,12 +89,17 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 	})
 
 	t.Run("holdoff below 10m passes, >=10m triggers alert and Warning event", func(t *testing.T) {
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 		// az-a has 2/2 degraded (DiskSlowIO + CoreDNSUpstreamDegraded), az-b & az-c healthy.
 		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
-			Type: corev1.NodeConditionType(nodecond.DiskSlowIO), Status: corev1.ConditionTrue,
+			Type:              corev1.NodeConditionType(nodecond.DiskSlowIO),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(base.Add(2 * time.Minute)),
 		})
 		a2 := zoneGrayTestWorker("a2", "az-a", true, corev1.NodeCondition{
-			Type: corev1.NodeConditionType("CoreDNSUpstreamDegraded"), Status: corev1.ConditionTrue,
+			Type:              corev1.NodeConditionType("CoreDNSUpstreamDegraded"),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(base.Add(2 * time.Minute)),
 		})
 		b1 := zoneGrayTestWorker("b1", "az-b", true)
 		c1 := zoneGrayTestWorker("c1", "az-c", true)
@@ -101,7 +107,6 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 		cs := fake.NewSimpleClientset(a1, a2, b1, c1)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
-		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 		chk := chkPZoneGrayFailureGuardCheck
 		// t=0: first seen -> PASS.
@@ -207,9 +212,12 @@ func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
 
 func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 	t.Run("default-on shedding taints workers ONLY (never CP), enforces max-1-zone cap, auto-untaints after 15m recovery", func(t *testing.T) {
+		base := time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC)
 		cpA := zoneGrayTestCP("cp-a", "az-a")
 		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
-			Type: corev1.NodeConditionType(nodecond.NebulaSlowpath), Status: corev1.ConditionTrue,
+			Type:              corev1.NodeConditionType(nodecond.NebulaSlowpath),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(base.Add(2 * time.Minute)),
 		})
 		a2 := zoneGrayTestWorker("a2", "az-a", false)
 		b1 := zoneGrayTestWorker("b1", "az-b", true)
@@ -218,7 +226,6 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		cs := fake.NewSimpleClientset(cpA, a1, a2, b1, c1)
 		p := probetest.NewDeps(cs, probetest.OpDyn())
 		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
-		base := time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC)
 		probetest.FreezeNow(p, base)
 		chk := chkPZoneGrayFailureGuardCheck
 		if !chk.shedEnabled {
@@ -506,6 +513,71 @@ func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
 		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
 		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
 			t.Fatal("must NOT taint worker when NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED=false")
+		}
+	})
+
+	t.Run("H38d ignores stale/zero agent heartbeats and sub-1.0 NIC error rates; query excludes virtual NICs", func(t *testing.T) {
+		if !strings.Contains(zoneGrayPromQuery, `device!~"veth.*`) {
+			t.Fatalf("expected virtual NIC exclusion in zoneGrayPromQuery, got %q", zoneGrayPromQuery)
+		}
+		base := time.Date(2026, 11, 25, 19, 0, 0, 0, time.UTC)
+		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
+			Type:              corev1.NodeConditionType(nodecond.DiskSlowIO),
+			Status:            corev1.ConditionTrue,
+			LastHeartbeatTime: metav1.NewTime(base.Add(-(zoneGrayCondHeartbeatMaxAge + time.Minute))),
+		})
+		a2 := zoneGrayTestWorker("a2", "az-a", true)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"node":"a2"},"value":[1700000000,"0.5"]}]}}`))
+		}))
+		defer srv.Close()
+
+		cs := fake.NewSimpleClientset(a1, a2, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		p.Cfg.HTTPContent.URL = srv.URL + "/health"
+		probetest.FreezeNow(p, base)
+		chk := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(15*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("expected PASS when agent heartbeat is frozen and NIC error rate < 1.0/s, got %+v", res)
+		}
+	})
+
+	t.Run("M10 untaint honors cluster-wide maintenance hold", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+		base := time.Date(2026, 11, 25, 20, 0, 0, 0, time.UTC)
+		a1 := zoneGrayTestWorker("a1", "az-a", true)
+		a1.Spec.Taints = []corev1.Taint{{
+			Key:    zoneGrayTaintKey,
+			Value:  zoneGrayTaintValue,
+			Effect: corev1.TaintEffectPreferNoSchedule,
+		}}
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		kuredDS := &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "kube-system",
+				Name:        "kured",
+				Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":""}`},
+			},
+		}
+		cs := fake.NewSimpleClientset(a1, b1, c1, kuredDS)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if !kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("expected cluster-wide kured maintenance hold to defer zone gray-failure untaint")
 		}
 	})
 }

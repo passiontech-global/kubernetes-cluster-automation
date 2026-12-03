@@ -36,7 +36,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -66,8 +65,10 @@ const (
 	zoneGrayMinZonesForAlert       = 2
 	zoneGrayMinZonesForShed        = 3
 	zoneGrayMinHealthyZones        = 2
-	zoneGrayPromQuery              = `sum by (node) (rate(node_network_receive_errs_total[5m]) + rate(node_network_transmit_errs_total[5m]))`
+	zoneGrayPromQuery              = `sum by (node) (rate(node_network_receive_errs_total{device!~"veth.*|cilium.*|nebula.*|lxc.*|docker.*|br-.*|cali.*|lo"}[5m]) + rate(node_network_transmit_errs_total{device!~"veth.*|cilium.*|nebula.*|lxc.*|docker.*|br-.*|cali.*|lo"}[5m]))`
 	zoneGrayPromQueryTimeout       = 2 * time.Second
+	zoneGrayPromNetErrMinRate      = 1.0
+	zoneGrayCondHeartbeatMaxAge    = 10 * time.Minute
 )
 
 var (
@@ -89,11 +90,14 @@ func init() {
 	)
 }
 
-var zoneGrayDegradedCondTypes = []corev1.NodeConditionType{
+var zoneGrayKubeletDegradedCondTypes = []corev1.NodeConditionType{
 	corev1.NodeDiskPressure,
 	corev1.NodeMemoryPressure,
 	corev1.NodePIDPressure,
 	corev1.NodeNetworkUnavailable,
+}
+
+var zoneGrayAgentDegradedCondTypes = []corev1.NodeConditionType{
 	corev1.NodeConditionType(nodecond.DiskSlowIO),
 	corev1.NodeConditionType(nodecond.ReadonlyFilesystem),
 	corev1.NodeConditionType(nodecond.NebulaSlowpath),
@@ -195,7 +199,7 @@ func (c *zoneGrayFailureGuardCheck) Run(ctx context.Context) probefw.Result {
 	for z, b := range workerZoneMap {
 		zoneNames = append(zoneNames, z)
 		for _, w := range b.workers {
-			if zoneGrayWorkerDegraded(w, unhealthyPodsByNode[w.Name], promErrNodes[w.Name]) {
+			if zoneGrayWorkerDegraded(w, unhealthyPodsByNode[w.Name], promErrNodes[w.Name], now) {
 				b.degradedWorkers = append(b.degradedWorkers, w)
 			}
 		}
@@ -307,8 +311,7 @@ type zoneGrayNodePods struct {
 }
 
 func zoneGrayPodWorkloadKey(pod *corev1.Pod) string {
-	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		kind, name := kube.NormalizeOwnerWorkload(ctrl.Kind, ctrl.Name)
+	if kind, name := probefw.ResolvePodWorkloadOwner(pod, nil); kind != "" && name != "" {
 		return pod.Namespace + "/" + kind + "/" + name
 	}
 	return pod.Namespace + "/Pod/" + pod.Name
@@ -350,12 +353,18 @@ func zoneGrayPodCrashLoop(pod *corev1.Pod) bool {
 	return false
 }
 
-func zoneGrayWorkerDegraded(n *corev1.Node, np zoneGrayNodePods, promErr bool) bool {
+func zoneGrayWorkerDegraded(n *corev1.Node, np zoneGrayNodePods, promErr bool, now time.Time) bool {
 	if !kube.NodeReady(n) {
 		return true
 	}
-	for _, ct := range zoneGrayDegradedCondTypes {
+	for _, ct := range zoneGrayKubeletDegradedCondTypes {
 		if c := kube.NodeCondition(n, ct); c != nil && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	for _, ct := range zoneGrayAgentDegradedCondTypes {
+		if c := kube.NodeCondition(n, ct); c != nil && c.Status == corev1.ConditionTrue &&
+			kube.CondHeartbeatLive(c, zoneGrayCondHeartbeatMaxAge, now) {
 			return true
 		}
 	}
@@ -386,7 +395,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayPromNodeErrors(ctx context.Context, 
 	out := map[string]bool{}
 	for _, s := range samples {
 		nodeName := s.Node()
-		if nodeName == "" || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value <= 0 {
+		if nodeName == "" || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value < zoneGrayPromNetErrMinRate {
 			continue
 		}
 		out[nodeName] = true
@@ -455,7 +464,7 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayShedZone(
 		patched++
 	}
 	if !attempted {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 	}
 	if patched == 0 {
 		return false
@@ -477,6 +486,23 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 	}
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	now := c.Now()
+	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
+		Scope:      heal.ScopeClusterWideOnly,
+		SkipBudget: true,
+		Key:        probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "untaint/"+b.zone),
+		Now:        now,
+	})
+	if unverifiable {
+		c.IncError(ctx)
+		log.Info("WARN: maintenance verdict unverifiable — zone gray-failure untaint deferred",
+			"zone", b.zone)
+		return false
+	}
+	if !proceed {
+		log.Info("DEFER: zone gray-failure untaint deferred by maintenance hold",
+			"zone", b.zone)
+		return false
+	}
 	allUntainted := true
 	untaintedAny := false
 	for _, w := range b.taintedWorkers {

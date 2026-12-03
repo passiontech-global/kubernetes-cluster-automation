@@ -436,7 +436,7 @@ func (p *apiserverEventChurnGuardCheck) emitEventChurnEvent(ctx context.Context,
 	if len(msg) > 1024 {
 		msg = msg[:1021] + "..."
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventCooldown, eventChurnEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-event-churn-" + now.Format("20060102-150405"),

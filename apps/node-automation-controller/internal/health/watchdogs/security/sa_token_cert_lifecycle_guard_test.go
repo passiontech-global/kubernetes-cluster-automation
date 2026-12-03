@@ -244,7 +244,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 				Annotations:       annos,
 				OwnerReferences:   owners,
 			},
-			Spec:   corev1.PodSpec{ServiceAccountName: sa},
+			Spec:   corev1.PodSpec{NodeName: "worker-1", ServiceAccountName: sa},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 	}
@@ -362,7 +362,7 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "plain-rs", UID: "rs-plain", Controller: ptr.To(true),
 			}},
 		},
-		Spec:   corev1.PodSpec{ServiceAccountName: "plain-sa"},
+		Spec:   corev1.PodSpec{NodeName: "worker-1", ServiceAccountName: "plain-sa"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 

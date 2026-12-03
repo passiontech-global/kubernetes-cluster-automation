@@ -481,7 +481,7 @@ func (c *podTerminatingSigkillGuardCheck) scanJobTrackingAndIndexedDeadlocks(
 			continue
 		}
 		stuckIdx := findStuckIndexedJobPod(podsByJob[job.Namespace+"/"+job.Name], now, indexedJobStallMinAge)
-		if stuckIdx == "" && job.Status.Failed == 0 {
+		if stuckIdx == "" {
 			continue
 		}
 		detail := fmt.Sprintf("IndexedJob succeeded=%d/%d >=30m (stuck index=%s failed=%d)",
@@ -600,7 +600,7 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		// Live Jobs.Get fail-closed check: only strip when owner Job is confirmed NotFound.
 		_, jobErr := c.CS.BatchV1().Jobs(f.ns).Get(ctx, f.jobName, metav1.GetOptions{})
 		if !apierrors.IsNotFound(jobErr) {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			log.Info("ABORT: job-tracking finalizer strip deferred (owner Job still present or unreadable)",
 				"pod", f.ns+"/"+f.name, "job", f.jobName, "error", jobErr)
 			continue
@@ -608,7 +608,7 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 
 		livePod, podErr := c.CS.CoreV1().Pods(f.ns).Get(ctx, f.name, metav1.GetOptions{})
 		if podErr != nil || !slices.Contains(livePod.Finalizers, jobTrackingFinalizer) {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			continue
 		}
 		remaining := make([]string, 0, len(livePod.Finalizers)-1)
@@ -625,7 +625,7 @@ func (c *podTerminatingSigkillGuardCheck) stripOrphanJobTrackingFinalizers(
 		}
 		payload, merr := json.Marshal(patchDoc)
 		if merr != nil {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			c.IncError(ctx)
 			continue
 		}

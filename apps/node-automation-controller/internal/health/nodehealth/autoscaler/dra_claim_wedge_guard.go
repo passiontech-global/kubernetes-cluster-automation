@@ -117,6 +117,7 @@ func (c *draClaimWedgeGuardCheck) Run(ctx context.Context) probefw.Result {
 		minAge = draClaimDefaultMinAge
 	}
 	c.eventCooldown.PruneExpired(now, draClaimEventCooldown)
+	c.sliceHeals.PruneExpired(now, draClaimHealCooldown)
 
 	if r := c.RequireDyn("dra resourceclaim wedge guard"); r != nil {
 		return *r
@@ -422,14 +423,14 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	for i := range claim.Status.ReservedFor {
 		ref := &claim.Status.ReservedFor[i]
 		if ref.APIGroup != "" || ref.Resource != "pods" {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			return false
 		}
 		livePod, err := c.CS.CoreV1().Pods(claim.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
 		case err != nil:
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			log.Info("ABORT: ResourceClaim consumer live Pods.Get failed (fail-closed)",
 				"claim", claimKey, "pod", ref.Name, "error", err)
 			return false
@@ -437,7 +438,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 			if livePod.Status.Phase != corev1.PodSucceeded &&
 				livePod.Status.Phase != corev1.PodFailed &&
 				(ref.UID == "" || livePod.UID == "" || livePod.UID == ref.UID) {
-				heal.RefundGrant(now)
+				c.RefundGrant(ctx, now)
 				log.Info("ABORT: ResourceClaim consumer pod confirmed live via Get",
 					"claim", claimKey, "pod", ref.Name)
 				return false
@@ -459,7 +460,7 @@ func (c *draClaimWedgeGuardCheck) clearReservedFor(
 	}
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
 		log.Error(err, "marshal ResourceClaim status patch failed", "claim", claimKey)
 		return false

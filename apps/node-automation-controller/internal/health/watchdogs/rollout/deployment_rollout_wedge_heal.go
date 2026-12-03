@@ -156,7 +156,7 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 					return false, nil
 				}
 				if nonExec == len(toZero) {
-					heal.RefundGrant(now)
+					p.RefundGrant(ctx, now)
 				}
 			}
 		}
@@ -190,14 +190,14 @@ func (p *deploymentRolloutWedgeCheck) unwedgeDeployment(ctx context.Context,
 	}
 	wKey := ns + "/Deployment/" + name
 	if !kube.TryReserveWorkloadKey(ctx, wKey) {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("SKIP: rollout wedge nudge — workload already disrupted this sweep",
 			"deployment", ns+"/"+name)
 		return false, nil
 	}
-	if !heal.FluxPatchGate("deployment", d, CheckNameDeploymentRolloutWedge+":"+ns+"/"+name, now) {
+	if !p.FluxPatchGate(ctx, "deployment", d, CheckNameDeploymentRolloutWedge+":"+ns+"/"+name, now) {
 		kube.ReleaseWorkloadKey(ctx, wKey)
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("SKIP: rollout wedge nudge — Flux Heal-Revert Loop",
 			"deployment", ns+"/"+name)
 		return false, nil
@@ -258,7 +258,7 @@ func (p *deploymentRolloutWedgeCheck) emitWedgeEvent(ctx context.Context,
 		return
 	}
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "event")
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "deployment-rollout-wedge-" + now.Format("20060102-150405"),
@@ -380,7 +380,8 @@ func (p *deploymentRolloutWedgeCheck) emitAntiAffinityWedgeEvent(
 ) {
 	key := d.Namespace + "/" + d.Name
 	ck := probefw.SelfHealKey(CheckNameDeploymentRolloutWedge, "antiaffinity/"+key)
-	probefw.EmitWarningDeduped(ctx, p.CS, log, &p.eventHealed, ck, rolloutWedgeEventCooldown, now, k8sevents.WarningEvent{
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, rolloutWedgeEventCooldown, 20, p.Name, now)
+	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      k8sevents.TruncatedEventName("deploy-antiaffinity."+d.Name, key, now),
 		Namespace: d.Namespace,
 		Reason:    "DeploymentAntiAffinityWedge",
@@ -471,7 +472,7 @@ func (p *deploymentRolloutWedgeCheck) maybeScaleDownOldRSForAntiAffinity(
 		"spec": map[string]any{"replicas": targetReplicas},
 	})
 	if err != nil {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		p.IncError(ctx)
 		return false
 	}

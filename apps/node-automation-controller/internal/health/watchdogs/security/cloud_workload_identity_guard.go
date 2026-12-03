@@ -437,7 +437,7 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 		if c.Heals.CooledDown(selfHealKey, cloudWIHealCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCloudWorkloadIdentityGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now); !allowed {
 			log.Info("DEFER: workload identity proxy bounce target circuit open",
 				"pod", podKey, "node", cand.node, "reason", reason)
 			continue
@@ -445,7 +445,7 @@ func (c *cloudWorkloadIdentityGuardCheck) maybeBounceProxyPod(
 		if c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameCloudWorkloadIdentityGuard, TargetKey: targetKey, Pod: pod, Cooldown: cloudWIHealCooldown, Now: now, Scope: heal.ScopeNode}) {
 			return
 		}
-		heal.RefundTarget(CheckNameCloudWorkloadIdentityGuard, targetKey, now)
+		c.RefundTarget(ctx, CheckNameCloudWorkloadIdentityGuard, targetKey, now)
 		if heal.IsDryRunContext(heal.WithModuleIfUnset(ctx, CheckNameCloudWorkloadIdentityGuard)) {
 			return
 		}

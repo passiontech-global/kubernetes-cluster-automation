@@ -244,10 +244,8 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		// sweep behind an unrelated backend's outage.
 		var groupErr *discovery.ErrGroupDiscoveryFailed
 		if !errors.As(err, &groupErr) || len(lists) == 0 {
-			// The gate consumed a grant but discovery failed
-			// before ANY strip could run — no mutation executed,
-			// hand the grant back (refund-on-skip contract).
-			heal.RefundGrant(now)
+			ctx = heal.WithModuleIfUnset(ctx, CheckNameNamespaceWedged)
+			p.RefundGrant(ctx, now)
 			log.Info("WARN: namespace finalizer sweep — discovery failed, skipping",
 				"namespace", nsName, "error", err)
 			return
@@ -350,7 +348,7 @@ func (p *namespaceTerminatingWedgedCheck) nsFinalizerSweep(ctx context.Context,
 		log.Info("namespace finalizer sweep done",
 			"namespace", nsName, "stripped", stripped)
 	} else if !attempted {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 }
 

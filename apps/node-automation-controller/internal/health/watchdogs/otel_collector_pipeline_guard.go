@@ -40,6 +40,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -51,11 +52,12 @@ const (
 	// CheckNameOTelCollectorPipelineGuard is the registry check name for 13B.1.
 	CheckNameOTelCollectorPipelineGuard = "otel-collector-pipeline-guard"
 
-	otelColHealEnv       = "NODE_AUTOMATION_OTEL_COLLECTOR_HEAL_ENABLED"
-	otelColEventCooldown = 30 * time.Minute
-	otelColHealCooldown  = 30 * time.Minute
-	otelColOOMWindow     = 15 * time.Minute
-	otelColEventReason   = "OTelCollectorDegraded"
+	otelColHealEnv        = "NODE_AUTOMATION_OTEL_COLLECTOR_HEAL_ENABLED"
+	otelColEventCooldown  = 30 * time.Minute
+	otelColMaxEventsSweep = 20
+	otelColHealCooldown   = 30 * time.Minute
+	otelColOOMWindow      = 15 * time.Minute
+	otelColEventReason    = "OTelCollectorDegraded"
 
 	otelColReasonRefused      = "refused_data"
 	otelColReasonQueueSat     = "queue_saturated"
@@ -255,10 +257,12 @@ func (c *otelColGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, otelColEventCooldown,
+		otelColMaxEventsSweep, cmp.Or(c.Name, CheckNameOTelCollectorPipelineGuard), now)
 	for _, f := range deduped {
 		tk := f.ns + "/" + f.workload + "/" + f.reason
 		rep.Emit(otelColDegradedGauge, tk, []string{f.ns, f.workload, f.reason}, f.detail)
-		c.emitWarning(ctx, log, now, f)
+		c.emitWarning(ctx, em, f)
 	}
 
 	if c.healEnabled && len(deduped) > 0 {
@@ -292,8 +296,9 @@ func otelColPodWorkload(pod *corev1.Pod) string {
 		return inst
 	}
 	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		_, name := kube.NormalizeOwnerWorkload(ctrl.Kind, ctrl.Name)
-		return name
+		if _, name := probefw.ResolvePodWorkloadOwner(pod, nil); name != "" {
+			return name
+		}
 	}
 	if name := pod.Labels["app.kubernetes.io/name"]; name != "" {
 		return name

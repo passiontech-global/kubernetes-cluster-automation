@@ -42,8 +42,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -170,6 +168,7 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 	var findings []aiInfFinding
 	var healCandidates []aiInfHealCandidate
 
+	podListOK := len(lwsItems) == 0
 	if len(lwsItems) > 0 {
 		pods, podErr := c.AllPods(ctx)
 		if podErr != nil {
@@ -182,14 +181,15 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 				return len(lv) >= 4 && lv[0] == "LeaderWorkerSet" && lv[3] == aiInfReasonLeaderWorkerDead
 			})
 		} else {
-			f, h := c.evaluateLWS(log, now, lwsItems, pods, liveFirstSeen)
+			podListOK = true
+			f, h := c.evaluateLWS(ctx, log, now, lwsItems, pods, liveFirstSeen)
 			findings = append(findings, f...)
 			healCandidates = append(healCandidates, h...)
 		}
 		findings = append(findings, c.evaluateLWSConditions(log, now, lwsItems, liveFirstSeen)...)
-		findings = append(findings, c.evaluateVLLMProm(ctx, lwsItems, isvcItems, pods)...)
+		findings = append(findings, c.evaluateVLLMProm(ctx, lwsItems, isvcItems, pods, &rep)...)
 	} else if len(isvcItems) > 0 {
-		findings = append(findings, c.evaluateVLLMProm(ctx, nil, isvcItems, nil)...)
+		findings = append(findings, c.evaluateVLLMProm(ctx, nil, isvcItems, nil, &rep)...)
 	}
 
 	if len(isvcItems) > 0 {
@@ -200,7 +200,10 @@ func (c *aiInfGuardCheck) Run(ctx context.Context) probefw.Result {
 		if liveFirstSeen[k] {
 			return true
 		}
-		if !lwsOK && (strings.HasPrefix(k, "lws/") || strings.HasPrefix(k, "lws-worker/")) {
+		if !lwsOK && strings.HasPrefix(k, "lws/") {
+			return true
+		}
+		if (!lwsOK || !podListOK) && strings.HasPrefix(k, "lws-worker/") {
 			return true
 		}
 		if !isvcOK && strings.HasPrefix(k, "isvc/") {
@@ -305,6 +308,7 @@ func (c *aiInfGuardCheck) evaluateLWSConditions(
 }
 
 func (c *aiInfGuardCheck) evaluateLWS(
+	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
 	lwsItems []unstructured.Unstructured,
@@ -356,11 +360,13 @@ func (c *aiInfGuardCheck) evaluateLWS(
 		lws := lwsMap[lwsKey]
 		ns, name := lws.GetNamespace(), lws.GetName()
 		healthyGroups := 0
+		allLeadersReady := len(groups) > 0
 		var degradedLeaders []*corev1.Pod
 		deadWorkers := 0
 
 		for groupIdx, grp := range groups {
 			if grp.leader == nil || !probefw.PodRunningReady(grp.leader) {
+				allLeadersReady = false
 				continue
 			}
 			groupHealthy := true
@@ -406,8 +412,8 @@ func (c *aiInfGuardCheck) evaluateLWS(
 					})
 				}
 			}
-		} else {
-			heal.RecordTargetHealthy(CheckNameAIInferenceLWSGuard, lwsKey)
+		} else if allLeadersReady {
+			c.RecordTargetHealthy(ctx, CheckNameAIInferenceLWSGuard, lwsKey)
 		}
 	}
 	return findings, healCandidates
@@ -442,16 +448,32 @@ func (c *aiInfGuardCheck) evaluateVLLMProm(
 	lwsItems []unstructured.Unstructured,
 	isvcItems []unstructured.Unstructured,
 	pods []corev1.Pod,
+	rep *probefw.SweepReport,
 ) []aiInfFinding {
 	promRes := probefw.PromSweep(ctx, c.Deps, probefw.PromSweepOpts{
 		Queries: aiInfPromQueries,
 	})
-	if promRes.Skipped() {
+	if promRes.Unconfigured {
+		return nil
+	}
+	carryVLLMProm := func() {
+		if rep != nil {
+			rep.CarryLedgerWhere(&c.emitted, "vllm promql error", func(_ string, lv []string) bool {
+				return len(lv) >= 4 && lv[3] == aiInfReasonVLLMStalled
+			})
+		}
+	}
+	if promRes.CircuitOpen || promRes.Err != nil {
+		carryVLLMProm()
 		return nil
 	}
 	waitRes, okW := promRes.ByName("vllm_waiting")
 	genRes, okG := promRes.ByName("vllm_gen_rate")
-	if !okW || !okG || waitRes.Err != nil || genRes.Err != nil || len(waitRes.Samples) == 0 || len(genRes.Samples) == 0 {
+	if !okW || !okG || waitRes.Err != nil || genRes.Err != nil {
+		carryVLLMProm()
+		return nil
+	}
+	if len(waitRes.Samples) == 0 || len(genRes.Samples) == 0 {
 		return nil
 	}
 
@@ -468,6 +490,11 @@ func (c *aiInfGuardCheck) evaluateVLLMProm(
 		}
 	}
 
+	isvcByNS := map[string][]string{}
+	for i := range isvcItems {
+		isvcByNS[isvcItems[i].GetNamespace()] = append(isvcByNS[isvcItems[i].GetNamespace()], isvcItems[i].GetName())
+	}
+
 	var out []aiInfFinding
 	for _, s := range waitRes.Samples {
 		ns := cmp.Or(s.Label("namespace"), "default")
@@ -480,9 +507,9 @@ func (c *aiInfGuardCheck) evaluateVLLMProm(
 		name := id
 		if lwsName := podLWS[ns+"/"+podName]; lwsName != "" {
 			name = lwsName
-		} else if len(lwsItems) == 0 && len(isvcItems) > 0 {
+		} else if len(lwsItems) == 0 && len(isvcByNS[ns]) > 0 {
 			kind = "InferenceService"
-			name = cmp.Or(s.Label("service"), isvcItems[0].GetName())
+			name = cmp.Or(s.Label("service"), isvcByNS[ns][0])
 		}
 		out = append(out, aiInfFinding{
 			kind:   kind,
@@ -595,7 +622,6 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 		return cmp.Compare(a.leaderPod.Name, b.leaderPod.Name)
 	})
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameAIInferenceLWSGuard)
 	for _, cand := range candidates {
 		pod := cand.leaderPod
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
@@ -605,55 +631,17 @@ func (c *aiInfGuardCheck) evictOneDegradedLeader(
 			continue
 		}
 
-		healKey := probefw.SelfHealKey(CheckNameAIInferenceLWSGuard, cand.lwsKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: aiInfHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
-		}
-		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameAIInferenceLWSGuard, cand.lwsKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: ai inference LWS evict target circuit open",
-				"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameAIInferenceLWSGuard, cand.lwsKey, now)
-				log.Info("SKIP: ai inference LWS leader evict forbidden (403)",
-					"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "ai inference LWS leader evict failed",
-				"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if refused {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameAIInferenceLWSGuard, cand.lwsKey, now)
-			if notFound {
-				continue
-			}
-			if heal.IsDryRunContext(ctx) {
-				return
-			}
-			if heal.ObjectSelfHealMode(ctx, pod) != "" {
-				continue
-			}
-			continue
-		}
-		if evicted {
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameAIInferenceLWSGuard).Inc()
-			log.Info("EVICT: evicted degraded LWS group leader pod",
-				"lws", cand.lwsKey, "pod", pod.Namespace+"/"+pod.Name)
+		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameAIInferenceLWSGuard,
+			TargetKey:        cand.lwsKey,
+			Pod:              pod,
+			Cooldown:         aiInfHealCooldown,
+			Now:              now,
+			AllowUnowned:     true,
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictApplied, probefw.EvictDryRun, probefw.EvictUnverifiable:
 			return
 		}
 	}

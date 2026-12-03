@@ -101,7 +101,7 @@ func (c *apfQuarantineBreakerCheck) reconcileQuarantine(
 	}
 
 	gate := &apfQuarantineGate{check: c, now: now}
-	defer gate.finish()
+	defer gate.finish(ctx)
 
 	// Ensure PriorityLevelConfiguration/selfheal-quarantine exists once before FlowSchemas.
 	if !c.ensureQuarantinePLC(ctx, log, gate, now) {
@@ -464,8 +464,8 @@ func (g *apfQuarantineGate) recordWriteResult(executed bool, err error) {
 	}
 }
 
-func (g *apfQuarantineGate) finish() {
+func (g *apfQuarantineGate) finish(ctx context.Context) {
 	if g.granted && !g.spent {
-		heal.RefundGrant(g.now)
+		g.check.RefundGrant(ctx, g.now)
 	}
 }

@@ -451,9 +451,9 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	// and dead-node proof were already applied by blockingPod; here
 	// the grant buys the mutation, so refund it on a circuit denial.
 	targetKey := dsWedgeTargetKey(ds, pod)
-	if allowed, reason := heal.TryAcquireTarget(
+	if allowed, reason := p.TryAcquireTarget(ctx,
 		CheckNameDaemonSetRolloutWedge, targetKey, now); !allowed {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 		log.Info("DEFER: heal target circuit open — daemonset wedge pod delete skipped",
 			"daemonset", dsKey, "pod", targetKey, "reason", reason)
 		return
@@ -470,8 +470,8 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 	}
 	if err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			heal.RefundTarget(CheckNameDaemonSetRolloutWedge, targetKey, now)
-			heal.RefundGrant(now)
+			p.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
+			p.RefundGrant(ctx, now)
 		}
 		p.IncError(ctx)
 		log.Error(err, "daemonset wedge pod delete failed",
@@ -482,8 +482,8 @@ func (p *dsRolloutWedgeCheck) maybeHealPod(ctx context.Context,
 		// Clean deferral (dry-run, L1 hold, quorum reservation, 404/409,
 		// PVC guard) — no mutation executed; hand back both the target
 		// circuit-breaker grant and the fleet budget grant once.
-		heal.RefundTarget(CheckNameDaemonSetRolloutWedge, targetKey, now)
-		heal.RefundGrant(now)
+		p.RefundTarget(ctx, CheckNameDaemonSetRolloutWedge, targetKey, now)
+		p.RefundGrant(ctx, now)
 		return
 	}
 	healed[dsKey] = true

@@ -24,15 +24,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
-	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -91,14 +87,8 @@ func NewMountedSecretReloadGuardCheck(d *probefw.Deps) probefw.Check {
 }
 
 type mountedSecretWorkload struct {
-	kind       string
-	apiVersion string
-	ns, name   string
-	podSpec    *corev1.PodSpec
-	template   map[string]string
-	annos      map[string]string
-	obj        metav1.Object
-	secrets    []string
+	driftWorkload
+	secrets []string
 }
 
 func (c *mountedSecretReloadGuardCheck) Run(ctx context.Context) probefw.Result {
@@ -116,47 +106,12 @@ func (c *mountedSecretReloadGuardCheck) Run(ctx context.Context) probefw.Result 
 }
 
 func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Logger, now time.Time) probefw.Result {
-	var workloads []mountedSecretWorkload
-
-	deps, err := c.AllDeployments(ctx)
+	workloads, _, err := collectDriftWorkloads(ctx, c.Deps, false)
 	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list deployments: %w", err)}
-	}
-	for i := range deps {
-		d := &deps[i]
-		workloads = append(workloads, mountedSecretWorkload{
-			kind: "Deployment", apiVersion: "apps/v1", ns: d.Namespace, name: d.Name,
-			podSpec: &d.Spec.Template.Spec, template: d.Spec.Template.Labels,
-			annos: kube.EffectiveAnnos(ctx, d), obj: d,
-		})
-	}
-	sts, err := c.AllStatefulSets(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list statefulsets: %w", err)}
-	}
-	for i := range sts {
-		s := &sts[i]
-		workloads = append(workloads, mountedSecretWorkload{
-			kind: "StatefulSet", apiVersion: "apps/v1", ns: s.Namespace, name: s.Name,
-			podSpec: &s.Spec.Template.Spec, template: s.Spec.Template.Labels,
-			annos: kube.EffectiveAnnos(ctx, s), obj: s,
-		})
-	}
-	dss, err := c.AllDaemonSets(ctx)
-	if err != nil {
-		return probefw.Result{Infra: fmt.Errorf("list daemonsets: %w", err)}
-	}
-	for i := range dss {
-		d := &dss[i]
-		workloads = append(workloads, mountedSecretWorkload{
-			kind: "DaemonSet", apiVersion: "apps/v1", ns: d.Namespace, name: d.Name,
-			podSpec: &d.Spec.Template.Spec, template: d.Spec.Template.Labels,
-			annos: kube.EffectiveAnnos(ctx, d), obj: d,
-		})
+		return probefw.Result{Infra: err}
 	}
 
-	type secRef struct{ ns, name string }
-	needSecs := map[secRef]bool{}
+	needSecs := map[driftObjRef]bool{}
 	var active []mountedSecretWorkload
 	for _, w := range workloads {
 		if !mountedSecretOptedIn(w.ns, w.annos) {
@@ -170,48 +125,24 @@ func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Lo
 		if len(secs) == 0 {
 			continue
 		}
-		w.secrets = secs
-		active = append(active, w)
+		active = append(active, mountedSecretWorkload{driftWorkload: w, secrets: secs})
 		for _, s := range secs {
-			needSecs[secRef{ns: w.ns, name: s}] = true
+			needSecs[driftObjRef{ns: w.ns, name: s}] = true
 		}
 	}
 
-	secretData := map[string]*corev1.Secret{}
-	forbiddenSecs := map[string]bool{}
-	var mu sync.Mutex
-	eg, egctx := errgroup.WithContext(ctx)
-	eg.SetLimit(4)
-	for ref := range needSecs {
-		eg.Go(func() error {
-			sec, gerr := c.GetSecret(egctx, ref.ns, ref.name)
-			if apierrors.IsNotFound(gerr) {
-				return nil
-			}
-			if apierrors.IsForbidden(gerr) {
-				log.V(1).Info("mounted-secret-reload-guard skipped secret (403)",
-					"secret", ref.ns+"/"+ref.name, "error", gerr)
-				mu.Lock()
-				forbiddenSecs[ref.ns+"/"+ref.name] = true
-				mu.Unlock()
-				return nil
-			}
-			if gerr != nil {
-				return fmt.Errorf("get secret %s/%s: %w", ref.ns, ref.name, gerr)
-			}
-			mu.Lock()
-			secretData[ref.ns+"/"+ref.name] = sec
-			mu.Unlock()
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
+	fetched, err := fetchDriftRefs(ctx, c.Deps, log, driftFetchOpts{
+		CheckTag: CheckNameMountedSecretReloadGuard,
+	}, nil, needSecs)
+	if err != nil {
 		var rep probefw.SweepReport
 		rep.CarryLedger(&c.emitted, "secret get error")
 		rep.InfraErr(err)
 		return rep.Result(&c.emitted, mountedSecretDriftGauge.DeleteLabelValues,
 			"mounted secret drift: ", ", ")
 	}
+	secretData := fetched.secrets
+	forbiddenSecs := fetched.forbiddenSecs
 
 	var rep probefw.SweepReport
 	seenKeys := map[string]bool{}

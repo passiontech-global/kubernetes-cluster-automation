@@ -1025,3 +1025,45 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		}
 	})
 }
+
+func TestNodeCondSweeperRetiresDeletedNodeCounters(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	zombie := func(t corev1.NodeConditionType, age time.Duration) corev1.NodeCondition {
+		stamp := metav1.NewTime(base.Add(-age))
+		return corev1.NodeCondition{
+			Type:               t,
+			Status:             corev1.ConditionTrue,
+			Reason:             "TestZombie",
+			LastHeartbeatTime:  stamp,
+			LastTransitionTime: stamp,
+		}
+	}
+	wGone := probetest.ReadyWorkerNode("w-sweep-gone", "", 0, false)
+	wGone.Status.Conditions = append(wGone.Status.Conditions, zombie(nodecond.DiskSlowIO, nodeCondSweepHeartbeatMaxAge+5*time.Minute))
+	wKeep := probetest.ReadyWorkerNode("w-sweep-keep", "", 0, false)
+	cs := fake.NewSimpleClientset(wGone, wKeep)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if v := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-sweep-gone", nodecond.DiskSlowIO)); v != 1 {
+		t.Fatalf("expected 1 sweep increment for w-sweep-gone, got %v", v)
+	}
+
+	if err := cs.CoreV1().Nodes().Delete(t.Context(), "w-sweep-gone", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Miss #1 carries forward; series must not be deleted yet.
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if m := probetest.FindMetric(t, "node_automation_node_condition_sweeps_total",
+		map[string]string{"node": "w-sweep-gone", "condition": nodecond.DiskSlowIO}); m == nil {
+		t.Fatal("expected w-sweep-gone counter series carried forward after 1st missed sweep")
+	}
+	// Miss #2 retires all counter series for w-sweep-gone.
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if m := probetest.FindMetric(t, "node_automation_node_condition_sweeps_total",
+		map[string]string{"node": "w-sweep-gone", "condition": nodecond.DiskSlowIO}); m != nil {
+		t.Fatalf("expected w-sweep-gone counter series retired after 2nd consecutive missed sweep, got %+v", m)
+	}
+}

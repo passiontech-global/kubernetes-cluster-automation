@@ -256,7 +256,7 @@ func (p *apiserverWriteStormCheck) emitWriteStormEvent(ctx context.Context,
 		msg = fmt.Sprintf("apiserver write storm: top write offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, writeStormEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-write-storm-" + now.Format("20060102-150405"),
@@ -378,7 +378,7 @@ func (p *apiserverWriteStormCheck) suspendStormFlux(ctx context.Context,
 			p.InvalidateUnstructuredGVR(ctx, gvr)
 		}
 	} else {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 }
 
@@ -443,7 +443,7 @@ func (p *apiserverWriteStormCheck) restoreSuspendedFlux(ctx context.Context,
 		restored++
 	}
 	if restored == 0 {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 	for gvr := range mutatedGVRs {
 		p.InvalidateUnstructuredGVR(ctx, gvr)

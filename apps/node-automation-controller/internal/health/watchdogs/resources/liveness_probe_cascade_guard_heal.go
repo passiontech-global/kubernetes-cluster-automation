@@ -104,7 +104,7 @@ func (c *livenessCascadeGuardCheck) applyCascadeBreak(
 	}
 	payload, err := json.Marshal(patchDoc)
 	if err != nil {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		c.IncError(ctx)
 		return
 	}
@@ -206,7 +206,7 @@ func (c *livenessCascadeGuardCheck) maybeClearRecoveredHolds(
 		}
 		payload, err := json.Marshal(patchDoc)
 		if err != nil {
-			heal.RefundGrant(now)
+			c.RefundGrant(ctx, now)
 			c.IncError(ctx)
 			continue
 		}

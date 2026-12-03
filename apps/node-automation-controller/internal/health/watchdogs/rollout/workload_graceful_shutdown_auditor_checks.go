@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 func gracefulShutdownMissingPreStop(spec corev1.PodSpec) (string, bool) {
@@ -132,7 +133,7 @@ func (c *workloadGracefulShutdownAuditorCheck) findFailedPreStopWorkloads(
 	var (
 		podsLoaded bool
 		podByKey   map[string]*corev1.Pod
-		rsOwner    map[string]string
+		rsOwners   map[string]metav1.OwnerReference
 	)
 	out := map[string]string{}
 
@@ -164,22 +165,14 @@ func (c *workloadGracefulShutdownAuditorCheck) findFailedPreStopWorkloads(
 					podByKey[pods[j].Namespace+"/"+pods[j].Name] = &pods[j]
 				}
 			}
-			rsOwner = map[string]string{}
 			if rss, err := c.AllReplicaSets(ctx); err == nil {
-				for j := range rss {
-					for _, ref := range rss[j].OwnerReferences {
-						if ref.Controller != nil && *ref.Controller && ref.Kind == "Deployment" {
-							rsOwner[rss[j].Namespace+"/"+rss[j].Name] = ref.Name
-							break
-						}
-					}
-				}
+				rsOwners = probefw.IndexReplicaSetOwners(rss)
 			}
 		}
 
 		ns := cmp.Or(ev.InvolvedObject.Namespace, ev.Namespace)
 		podName := ev.InvolvedObject.Name
-		wlKey := gracefulShutdownResolveEventWorkload(ns, podName, podByKey, rsOwner, exposedWLs)
+		wlKey := gracefulShutdownResolveEventWorkload(ns, podName, podByKey, rsOwners, exposedWLs)
 		if wlKey != "" {
 			if _, ok := out[wlKey]; !ok {
 				out[wlKey] = podName
@@ -193,28 +186,14 @@ func gracefulShutdownResolveEventWorkload(
 	ns string,
 	podName string,
 	podByKey map[string]*corev1.Pod,
-	rsOwner map[string]string,
+	rsOwners map[string]metav1.OwnerReference,
 	exposedWLs map[string]gracefulShutdownWorkload,
 ) string {
 	if pod := podByKey[ns+"/"+podName]; pod != nil {
-		if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
-			switch ref.Kind {
-			case "ReplicaSet":
-				depName := rsOwner[ns+"/"+ref.Name]
-				if depName == "" {
-					depName = kube.DeploymentFromReplicaSetName(ref.Name)
-				}
-				if depName != "" {
-					k := "Deployment/" + ns + "/" + depName
-					if _, ok := exposedWLs[k]; ok {
-						return k
-					}
-				}
-			case "StatefulSet":
-				k := "StatefulSet/" + ns + "/" + ref.Name
-				if _, ok := exposedWLs[k]; ok {
-					return k
-				}
+		if kind, name := probefw.ResolvePodWorkloadOwner(pod, rsOwners); kind != "" && name != "" {
+			k := kind + "/" + ns + "/" + name
+			if _, ok := exposedWLs[k]; ok {
+				return k
 			}
 		}
 	}
@@ -229,8 +208,8 @@ func gracefulShutdownResolveEventWorkload(
 			}
 		}
 		if rsName := kube.DeploymentFromReplicaSetName(podName); rsName != "" {
-			if depName := rsOwner[ns+"/"+rsName]; depName != "" {
-				k := "Deployment/" + ns + "/" + depName
+			if owner, ok := rsOwners[ns+"/"+rsName]; ok && owner.Kind == "Deployment" && owner.Name != "" {
+				k := "Deployment/" + ns + "/" + owner.Name
 				if _, ok := exposedWLs[k]; ok {
 					return k
 				}

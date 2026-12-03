@@ -100,6 +100,10 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 			map[string]string{"name": "svm-done", "resource": "configmaps", "reason": svmReasonTimeout}); g != nil {
 			t.Fatalf("Succeeded SVM should not be flagged, got %v", g)
 		}
+		evs, err := cs.EventsV1().Events(metav1.NamespaceDefault).List(t.Context(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) == 0 {
+			t.Fatalf("H4: expected StorageVersionMigration WarningEvent in default namespace, got %d (err=%v)", len(evs.Items), err)
+		}
 	})
 
 	t.Run("opt-in retry deletes and recreates transiently Failed SVM once per 1h cooldown", func(t *testing.T) {

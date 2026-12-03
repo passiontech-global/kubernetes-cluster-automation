@@ -368,7 +368,7 @@ func (p *criticalDaemonSetStarvationCheck) healCompatLabels(ctx context.Context,
 			log.Info("ACTION: patched compat labels for starved daemonset",
 				"daemonset", key, "deprecatedKeys", depKeys, "nodesPatched", patched)
 		} else {
-			heal.RefundGrant(now)
+			p.RefundGrant(ctx, now)
 		}
 	}
 }
@@ -398,7 +398,7 @@ func (p *criticalDaemonSetStarvationCheck) emitStarvationEvent(ctx context.Conte
 		msg = fmt.Sprintf("critical daemonset starvation: %d daemonsets (%s, +%d more)",
 			len(findings), findings[0], len(findings)-1)
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, criticalDSEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, criticalDSEventCooldown, 20, p.Name, now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "critical-ds-starvation-" + now.Format("20060102-150405"),

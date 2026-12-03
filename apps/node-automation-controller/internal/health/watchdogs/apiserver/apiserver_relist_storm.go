@@ -16,6 +16,7 @@
 package apiserver
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -216,7 +217,7 @@ func (p *apiserverRelistStormCheck) emitRelistStormEvent(ctx context.Context,
 		msg = fmt.Sprintf("apiserver relist storm: top LIST offender %s/%s",
 			s.Label("client"), s.Label("resource"))
 	}
-	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 0, p.Name, now)
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.eventHealed, relistStormEventCooldown, 20, cmp.Or(p.Name, CheckNameAPIServerRelistStorm), now)
 	em.OnError = func() { p.IncError(ctx) }
 	em.Emit(ctx, ck, k8sevents.WarningEvent{
 		Name:      "apiserver-relist-storm-" + now.Format("20060102-150405"),
@@ -331,7 +332,7 @@ func (p *apiserverRelistStormCheck) suspendOptedInCronJobs(ctx context.Context,
 		// CronJobs, not the pre-patch census.
 		p.InvalidateCronJobs(ctx)
 	} else {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 }
 
@@ -406,7 +407,7 @@ func (p *apiserverRelistStormCheck) restoreSuspendedCronJobs(ctx context.Context
 		restored++
 	}
 	if restored == 0 {
-		heal.RefundGrant(now)
+		p.RefundGrant(ctx, now)
 	}
 	if ok {
 		// Every restore patch landed — refresh the CronJob census

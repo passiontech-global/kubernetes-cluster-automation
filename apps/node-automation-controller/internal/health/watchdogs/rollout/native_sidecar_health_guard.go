@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -310,8 +309,7 @@ func nativeSidecarSpecMap(pod *corev1.Pod) map[string]*corev1.Container {
 }
 
 func nativeSidecarWorkloadName(pod *corev1.Pod) string {
-	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Name != "" {
-		_, name := kube.NormalizeOwnerWorkload(ref.Kind, ref.Name)
+	if _, name := probefw.ResolvePodWorkloadOwner(pod, nil); name != "" {
 		return name
 	}
 	if app := pod.Labels["app.kubernetes.io/name"]; app != "" {

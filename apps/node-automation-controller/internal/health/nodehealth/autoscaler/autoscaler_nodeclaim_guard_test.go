@@ -6,12 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -351,11 +353,11 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	if err != nil {
 		t.Fatalf("get spot-pool: %v", err)
 	}
-	if gotNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" || gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] == "" {
-		t.Fatalf("expected do-not-disrupt + TTL on NodePool, got %+v", gotNP.GetAnnotations())
+	if gotNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" || gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" {
+		t.Fatalf("M11: NodePool metadata.annotations must NOT be stamped (Karpenter ignores it), got %+v", gotNP.GetAnnotations())
 	}
 
-	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove from Pod & NodePool.
+	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove from Pod.
 	probetest.FreezeNow(pOn, base.Add(35*time.Minute))
 	resCalm := probetest.Drive(t, t.Context(), pOn, chk)
 	if !resCalm.Pass {
@@ -364,10 +366,6 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	clearedPod, _ := csOn.CoreV1().Pods("apps").Get(t.Context(), pod.Name, metav1.GetOptions{})
 	if clearedPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || clearedPod.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
 		t.Fatalf("expected Pod anti-thrash annotations removed after 30m calm, got %+v", clearedPod.Annotations)
-	}
-	clearedNP, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "spot-pool", metav1.GetOptions{})
-	if clearedNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" || clearedNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" {
-		t.Fatalf("expected NodePool anti-thrash annotations removed after 30m calm, got %+v", clearedNP.GetAnnotations())
 	}
 	keptManual, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "manual-pool", metav1.GetOptions{})
 	if keptManual.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" {
@@ -585,5 +583,96 @@ func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *te
 	}
 	if len(remaining.Items) != 1 || remaining.Items[0].GetName() != "nc-a" {
 		t.Fatalf("expected nc-b GC'd while cooled-down nc-a remained, got %+v", remaining.Items)
+	}
+}
+
+func TestAutoscalerNodeClaimGuardM11TOCTOUAndBudgetIsolation(t *testing.T) {
+	t.Setenv("NODE_AUTOMATION_NODECLAIM_GC_ENABLED", "true")
+	t.Setenv("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", "true")
+
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1) TOCTOU: cached NodeClaim was non-Ready, but live Get sees Ready=True -> must abort delete and refund grant.
+	cachedNC := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "karpenter.sh/v1",
+		"kind":       "NodeClaim",
+		"metadata": map[string]any{
+			"name":              "nc-recovered",
+			"uid":               "nc-uid-rec",
+			"resourceVersion":   "10",
+			"creationTimestamp": base.Add(-25 * time.Minute).Format(time.RFC3339),
+		},
+		"status": map[string]any{
+			"conditions": []any{map[string]any{
+				"type": "Ready", "status": "False", "lastTransitionTime": base.Add(-25 * time.Minute).Format(time.RFC3339),
+			}},
+		},
+	}}
+	liveNC := cachedNC.DeepCopy()
+	_ = unstructured.SetNestedSlice(liveNC.Object, []any{map[string]any{
+		"type": "Ready", "status": "True", "lastTransitionTime": base.Add(-1 * time.Minute).Format(time.RFC3339),
+	}}, "status", "conditions")
+
+	kinds := testutil.DynListKinds()
+	kinds[k8smeta.GVRKarpenterNodeClaim] = "NodeClaimList"
+	kinds[nodeClaimGVRNodePool] = "NodePoolList"
+	dyn := testutil.NewFakeDyn(kinds, cachedNC)
+	dyn.PrependReactor("get", "nodeclaims", func(act ktesting.Action) (bool, runtime.Object, error) {
+		if ga, ok := act.(ktesting.GetAction); ok && ga.GetName() == "nc-recovered" {
+			return true, liveNC.DeepCopy(), nil
+		}
+		return false, nil, nil
+	})
+	cs := fake.NewSimpleClientset()
+	p := probetest.NewDeps(cs, dyn)
+	p.Policy = heal.NewPolicy()
+	p.Policy.ConfigureBudget(1, time.Hour)
+	probetest.FreezeNow(p, base)
+
+	_ = probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
+	if list, _ := dyn.Resource(k8smeta.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{}); len(list.Items) != 1 {
+		t.Fatalf("M11: TOCTOU recovered NodeClaim must NOT be deleted, got %d", len(list.Items))
+	}
+	if ok, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after-toctou", Cooldown: time.Minute, Now: base}); !ok {
+		t.Fatal("M11: aborted TOCTOU NodeClaim delete must refund fleet budget grant")
+	}
+
+	// 2) TTL cleanup on pods does not burn fleet budget and clears Deployment/<ns>/<name> breaker key.
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps", Name: "web-rs", UID: "rs-1",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "dep-1", Controller: ptr.To(true)}},
+		},
+	}
+	var podObjs []runtime.Object
+	podObjs = append(podObjs, rs)
+	for i := range 3 {
+		podObjs = append(podObjs, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "apps", Name: fmt.Sprintf("web-rs-%d", i), UID: types.UID("p-" + fmt.Sprint(i)),
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-1", Controller: ptr.To(true)}},
+				Annotations: map[string]string{
+					nodeClaimAnnoDoNotDisrupt:    "true",
+					nodeClaimAnnoAntiThrashUntil: base.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+				},
+			},
+		})
+	}
+	cs2 := fake.NewSimpleClientset(podObjs...)
+	p2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(kinds))
+	p2.Policy = heal.NewPolicy()
+	p2.Policy.ConfigureBudget(1, time.Hour)
+	p2.Policy.ConfigureTargetBreaker(2, time.Hour)
+	p2.Policy.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, "Deployment/apps/web", base.Add(-time.Minute))
+	probetest.FreezeNow(p2, base)
+
+	_ = probetest.Drive(t, t.Context(), p2, NewAutoscalerNodeClaimGuard(p2).(*nodeClaimGuardCheck))
+	if ok, _ := p2.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "budget-intact", Cooldown: time.Minute, Now: base}); !ok {
+		t.Fatal("M11: pod TTL cleanup must SkipBudget and leave fleet budget intact")
+	}
+	for i := range 2 {
+		if ok, reason := p2.Policy.TryAcquireTarget(CheckNameAutoscalerNodeClaimGuard, "Deployment/apps/web", base); !ok {
+			t.Fatalf("M11: pod TTL cleanup must clear Deployment/apps/web TargetBreaker (attempt %d), got reason=%q", i+1, reason)
+		}
 	}
 }

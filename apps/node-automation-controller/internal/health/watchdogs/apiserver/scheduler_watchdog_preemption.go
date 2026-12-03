@@ -21,7 +21,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
@@ -31,6 +30,7 @@ const (
 
 	schedulerPreemptionEventReason   = "PreemptionLoopDetected"
 	schedulerPreemptionEventCooldown = 30 * time.Minute
+	schedulerPreemptionMaxEvents     = 20
 	schedulerPreemptionHealCooldown  = 30 * time.Minute
 	schedulerPreemptionBreakerTTL    = 30 * time.Minute
 
@@ -120,7 +120,7 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 			log.Info("WARN: replicasets list failed — preemption loop owner normalization degraded", "error", rsErr)
 		}
 	}
-	rsOwnerByKey := indexReplicaSetOwners(rss)
+	rsOwnerByKey := probefw.IndexReplicaSetOwners(rss)
 
 	// Aggregate victim counts per normalized owner (namespace, kind, workload).
 	targetsByKey := make(map[string]*preemptionLoopTarget)
@@ -204,6 +204,8 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 		}
 	}
 
+	em := k8sevents.NewEventEmitter(p.CS, log, &p.preemptionEventCooldown,
+		schedulerPreemptionEventCooldown, schedulerPreemptionMaxEvents, cmp.Or(p.Name, CheckNameSchedulerWatchdog), now)
 	for _, t := range active {
 		rep.Emit(preemptionLoopActiveGauge,
 			t.ns+"/"+t.kind+"/"+t.workload,
@@ -213,14 +215,13 @@ func (p *schedulerWatchdogCheck) scanPreemptionLoops(
 
 		regarding := preemptionRegardingRef(t, jobByKey, depByKey, stsByKey)
 		cdKey := "preemptionloop." + t.ns + "." + t.kind + "." + t.workload
-		probefw.EmitWarningDeduped(ctx, p.CS, log, &p.preemptionEventCooldown, cdKey,
-			schedulerPreemptionEventCooldown, now, k8sevents.WarningEvent{
-				Namespace:         t.ns,
-				Regarding:         regarding,
-				Reason:            schedulerPreemptionEventReason,
-				Note:              fmt.Sprintf("PriorityClass preemption loop detected: %s %s/%s caused %d Preempted events in %s", t.kind, t.ns, t.workload, t.victims, schedulerPreemptionLoopWindow),
-				ReportingInstance: cmp.Or(p.Name, CheckNameSchedulerWatchdog),
-			})
+		em.Emit(ctx, cdKey, k8sevents.WarningEvent{
+			Namespace:         t.ns,
+			Regarding:         regarding,
+			Reason:            schedulerPreemptionEventReason,
+			Note:              fmt.Sprintf("PriorityClass preemption loop detected: %s %s/%s caused %d Preempted events in %s", t.kind, t.ns, t.workload, t.victims, schedulerPreemptionLoopWindow),
+			ReportingInstance: cmp.Or(p.Name, CheckNameSchedulerWatchdog),
+		})
 	}
 
 	if !p.preemptionBreakerEnabled {
@@ -308,29 +309,10 @@ func attributePreemptorPod(
 	return nil
 }
 
-func indexReplicaSetOwners(rss []metav1.PartialObjectMetadata) map[string]metav1.OwnerReference {
-	out := make(map[string]metav1.OwnerReference, len(rss))
-	for i := range rss {
-		if ctrl := metav1.GetControllerOf(&rss[i]); ctrl != nil {
-			out[rss[i].Namespace+"/"+rss[i].Name] = *ctrl
-		}
-	}
-	return out
-}
-
 func normalizePreemptorOwner(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference) (ns, kind, workload string) {
 	ns = pod.Namespace
-	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		if ctrl.Kind == "ReplicaSet" {
-			if owner, ok := rsOwners[ns+"/"+ctrl.Name]; ok && owner.Name != "" {
-				return ns, owner.Kind, owner.Name
-			}
-			if depName := kube.DeploymentFromReplicaSetName(ctrl.Name); depName != "" {
-				return ns, "Deployment", depName
-			}
-			return ns, "ReplicaSet", ctrl.Name
-		}
-		return ns, ctrl.Kind, ctrl.Name
+	if kind, name := probefw.ResolvePodWorkloadOwner(pod, rsOwners); kind != "" && name != "" {
+		return ns, kind, name
 	}
 	// Never emit ephemeral pod names into Prometheus labels.
 	for _, k := range []string{"app.kubernetes.io/name", "app"} {

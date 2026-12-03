@@ -22,15 +22,12 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
@@ -47,9 +44,10 @@ const (
 	imageRiskPullPolicyAlways = "pull_policy_always"
 	imageRiskMutableTag       = "mutable_tag"
 
-	emptyDirMediumMemory  = "memory"
-	emptyDirMediumDisk    = "disk"
-	emptyDirEventCooldown = time.Hour
+	emptyDirMediumMemory          = "memory"
+	emptyDirMediumDisk            = "disk"
+	emptyDirEventCooldown         = time.Hour
+	imageResilienceMaxEventsSweep = 20
 )
 
 var (
@@ -198,6 +196,8 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 	var emptyDirRisks []emptyDirAuditRisk
 	seenRisk := map[string]bool{}
 	seenEmptyDir := map[string]bool{}
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.emptyDirEvents, emptyDirEventCooldown,
+		imageResilienceMaxEventsSweep, cmp.Or(c.Name, CheckNameImageResilienceAuditor), now)
 
 	auditImages := func(ns, kind, name string, spec corev1.PodSpec) {
 		workload := kind + "/" + name
@@ -269,23 +269,22 @@ func (c *imageResilienceAuditorCheck) scanWorkloadsAndEmptyDirs(
 			if kind == "Pod" {
 				apiVersion = "v1"
 			}
-			probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
-				"emptydir/"+key, emptyDirEventCooldown, now, k8sevents.WarningEvent{
-					Name:      k8sevents.TruncatedEventName("unbounded-emptydir."+name, key, now),
-					Namespace: ns,
-					Regarding: corev1.ObjectReference{
-						APIVersion: apiVersion,
-						Kind:       kind,
-						Namespace:  ns,
-						Name:       name,
-						UID:        uid,
-					},
-					Reason: "UnboundedEmptyDirRisk",
-					Note: fmt.Sprintf("Workload %s/%s mounts unbounded emptyDir volume(s) [%s] %s",
-						ns, workload, strings.Join(vols, ", "), riskDesc),
-					ReportingInstance: CheckNameImageResilienceAuditor,
-					Now:               now,
-				})
+			em.Emit(ctx, "emptydir/"+key, k8sevents.WarningEvent{
+				Name:      k8sevents.TruncatedEventName("unbounded-emptydir."+name, key, now),
+				Namespace: ns,
+				Regarding: corev1.ObjectReference{
+					APIVersion: apiVersion,
+					Kind:       kind,
+					Namespace:  ns,
+					Name:       name,
+					UID:        uid,
+				},
+				Reason: "UnboundedEmptyDirRisk",
+				Note: fmt.Sprintf("Workload %s/%s mounts unbounded emptyDir volume(s) [%s] %s",
+					ns, workload, strings.Join(vols, ", "), riskDesc),
+				ReportingInstance: CheckNameImageResilienceAuditor,
+				Now:               now,
+			})
 		}
 		emitMedium(emptyDirMediumMemory, memVols)
 		emitMedium(emptyDirMediumDisk, diskVols)
@@ -415,6 +414,8 @@ func (c *imageResilienceAuditorCheck) auditGhostEphemeralStorage(
 	ghostRep *probefw.SweepReport,
 ) {
 	var offenders []*corev1.Pod
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.emptyDirEvents, ghostEphemeralEventCooldown,
+		imageResilienceMaxEventsSweep, cmp.Or(c.Name, CheckNameImageResilienceAuditor), now)
 	for i := range pods {
 		pod := &pods[i]
 		if pod.DeletionTimestamp != nil || kube.IsPodDeleted(ctx, pod.UID) {
@@ -439,23 +440,22 @@ func (c *imageResilienceAuditorCheck) auditGhostEphemeralStorage(
 		if c.failOnRisk {
 			rep.Find(fmt.Sprintf("%s/%s (ghost_ephemeral_storage_limit)", pod.Namespace, pod.Name))
 		}
-		probefw.EmitWarningDeduped(ctx, c.CS, log, &c.emptyDirEvents,
-			"ghost-ephemeral/"+key, ghostEphemeralEventCooldown, now, k8sevents.WarningEvent{
-				Name:      k8sevents.TruncatedEventName("ghost-ephemeral."+pod.Name, key, now),
-				Namespace: pod.Namespace,
-				Regarding: corev1.ObjectReference{
-					APIVersion: "v1",
-					Kind:       "Pod",
-					Namespace:  pod.Namespace,
-					Name:       pod.Name,
-					UID:        pod.UID,
-				},
-				Reason: ghostEphemeralEventReason,
-				Note: fmt.Sprintf("Pod %s/%s sets limits.ephemeral-storage=%s without any emptyDir volume (K8s #127642: /tmp writes bypass kubelet eviction in containerd overlayfs)",
-					pod.Namespace, pod.Name, maxLimit.String()),
-				ReportingInstance: cmp.Or(c.Name, CheckNameImageResilienceAuditor),
-				Now:               now,
-			})
+		em.Emit(ctx, "ghost-ephemeral/"+key, k8sevents.WarningEvent{
+			Name:      k8sevents.TruncatedEventName("ghost-ephemeral."+pod.Name, key, now),
+			Namespace: pod.Namespace,
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Namespace:  pod.Namespace,
+				Name:       pod.Name,
+				UID:        pod.UID,
+			},
+			Reason: ghostEphemeralEventReason,
+			Note: fmt.Sprintf("Pod %s/%s sets limits.ephemeral-storage=%s without any emptyDir volume (K8s #127642: /tmp writes bypass kubelet eviction in containerd overlayfs)",
+				pod.Namespace, pod.Name, maxLimit.String()),
+			ReportingInstance: cmp.Or(c.Name, CheckNameImageResilienceAuditor),
+			Now:               now,
+		})
 	}
 
 	if len(offenders) > 0 {
@@ -558,59 +558,26 @@ func (c *imageResilienceAuditorCheck) evictGhostEphemeralOffenders(
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameImageResilienceAuditor)
 	evictedNodes := make(map[string]bool)
 	for _, pod := range candidates {
 		if !bloatedNodes[pod.Spec.NodeName] || evictedNodes[pod.Spec.NodeName] {
 			continue
 		}
-		podKey := pod.Namespace + "/" + pod.Name
 		targetKey := "ephemeral-bloat/" + kube.PodControllerKey(pod)
 		ck := probefw.SelfHealKey(CheckNameImageResilienceAuditor, targetKey)
-
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: ck, Cooldown: ghostEphemeralEvictCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
+		switch c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameImageResilienceAuditor,
+			HealKey:          ck,
+			TargetKey:        targetKey,
+			Pod:              pod,
+			Cooldown:         ghostEphemeralEvictCooldown,
+			Now:              now,
+			UseTargetBreaker: true,
+		}) {
+		case probefw.EvictUnverifiable:
 			return
-		}
-		if !proceed {
-			continue
-		}
-
-		allowed, reason, _ := heal.WithTargetBreaker(CheckNameImageResilienceAuditor, targetKey, now, func() (bool, error) {
-			evicted, refused, notFound, evErr := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, ck, pod, now)
-			switch {
-			case evErr != nil:
-				c.IncError(ctx)
-				log.Error(evErr, "ghost ephemeral bloat pod eviction failed",
-					"pod", podKey, "node", pod.Spec.NodeName)
-				if apierrors.IsForbidden(evErr) {
-					heal.RefundGrant(now)
-				}
-				return false, evErr
-			case refused:
-				heal.RefundGrant(now)
-				if notFound {
-					log.V(1).Info("DEFER: ghost ephemeral bloat pod vanished before eviction",
-						"pod", podKey, "node", pod.Spec.NodeName)
-				} else {
-					log.Info("DEFER: ghost ephemeral bloat pod eviction refused (dry-run/PDB/hold/quorum)",
-						"pod", podKey, "node", pod.Spec.NodeName)
-				}
-				return false, nil
-			case evicted:
-				evictedNodes[pod.Spec.NodeName] = true
-				metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameImageResilienceAuditor).Inc()
-				log.Info("EVICT: evicted ghost ephemeral storage offender on ContainerEphemeralBloat node",
-					"pod", podKey, "node", pod.Spec.NodeName)
-			}
-			return true, nil
-		})
-		if !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: ghost ephemeral bloat eviction target circuit open",
-				"pod", podKey, "target", targetKey, "reason", reason)
-			continue
+		case probefw.EvictApplied:
+			evictedNodes[pod.Spec.NodeName] = true
 		}
 	}
 }

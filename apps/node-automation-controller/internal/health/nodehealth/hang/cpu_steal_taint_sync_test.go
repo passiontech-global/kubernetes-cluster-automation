@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +20,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
 
 // stealNode builds a Ready worker node carrying a CPUStealPressure
@@ -236,7 +238,7 @@ func TestCPUStealTaintDefersUnderOpenCircuit(t *testing.T) {
 	heal.ConfigureTargetBreaker(3, time.Hour)
 	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 	for range 3 {
-		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "w1", now)
+		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-steal/w1", now)
 	}
 	p := probetest.NewDeps(cs, probetest.OpDyn())
 	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
@@ -423,5 +425,61 @@ func TestCPUStealDryRunSuppressesTaintAndRefundsGrant(t *testing.T) {
 	}
 	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Heals: &chk.Heals, Key: "after-dry-run", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("dry-run cpu-steal taint must refund fleet heal budget grant")
+	}
+}
+
+func TestCPUStealM5CrossAxisBreakerIsolationAndM10UntaintMaintenanceHold(t *testing.T) {
+	now := time.Now()
+	heal.ConfigureTargetBreaker(3, time.Hour)
+	t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
+
+	// Open the cpu-steal breaker on w1; cpu-thermal on w1 must stay independent (M5).
+	for range 3 {
+		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "cpu-steal/w1", now)
+	}
+	w1 := testutil.Node("w1", corev1.ConditionTrue, nil)
+	w1.Status.Conditions = append(w1.Status.Conditions, corev1.NodeCondition{
+		Type:               cpuThermalCond,
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(now.Add(-15 * time.Minute)),
+		LastHeartbeatTime:  metav1.NewTime(now),
+	})
+	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
+	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, cpuThermalTaintKey) {
+		t.Fatal("open cpu-steal breaker on w1 must not block cpu-thermal taint on w1")
+	}
+
+	// M10: cluster-wide maintenance hold defers cpu-steal untaint.
+	u1 := stealNode("u1", corev1.ConditionFalse, 15*time.Minute)
+	u1.Spec.Taints = []corev1.Taint{{
+		Key:    kube.TaintCPUSteal,
+		Value:  cpuStealTaintValue,
+		Effect: corev1.TaintEffectPreferNoSchedule,
+	}}
+	u1.Annotations = map[string]string{
+		kube.AnnoFirstSeenCPUStealClear: `{"u1":"` +
+			now.Add(-(cpuStealClearMinAge + time.Minute)).UTC().Format(time.RFC3339) + `"}`,
+	}
+	kuredDS := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "kube-system",
+			Name:        "kured",
+			Annotations: map[string]string{nodecond.KuredLockAnno: `{"nodeID":""}`},
+		},
+	}
+	cs2 := fake.NewSimpleClientset(u1, kuredDS)
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	probetest.FreezeNow(p2, now)
+	chk2 := NewCPUStealTaintSyncCheck(p2).(*cpuStealTaintSyncCheck)
+	_ = probetest.Drive(t, t.Context(), p2, chk2)
+	if !kube.HasTaint(testutil.GetNode(t, cs2, "u1").Spec.Taints, kube.TaintCPUSteal) {
+		t.Fatal("expected cluster-wide maintenance hold to defer cpu-steal untaint")
 	}
 }

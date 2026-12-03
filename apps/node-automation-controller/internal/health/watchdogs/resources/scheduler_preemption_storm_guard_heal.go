@@ -159,8 +159,8 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 		return false
 	}
 	targetKey := ns + "." + kind + "." + name
-	if allowed, reason := heal.TryAcquireTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
-		heal.RefundGrant(now)
+	if allowed, reason := c.TryAcquireTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now); !allowed {
+		c.RefundGrant(ctx, now)
 		log.Info("DEFER: scheduler-preemption-storm-guard target circuit open",
 			"kind", kind, "target", ns+"/"+name, "reason", reason)
 		return false
@@ -169,8 +169,8 @@ func (c *schedPreemptGuardCheck) suspendBatchObject(
 	untilStamp := now.Add(schedPreemptPauseTTL).UTC().Format(time.RFC3339)
 	patchBytes, err := schedPreemptSuspendPatch(true, untilStamp)
 	if err != nil {
-		heal.RefundTarget(CheckNameSchedulerPreemptionStormGuard, targetKey, now)
-		heal.RefundGrant(now)
+		c.RefundTarget(ctx, CheckNameSchedulerPreemptionStormGuard, targetKey, now)
+		c.RefundGrant(ctx, now)
 		return false
 	}
 	executed, perr := heal.PatchObject(ctx, heal.MutationOpts{

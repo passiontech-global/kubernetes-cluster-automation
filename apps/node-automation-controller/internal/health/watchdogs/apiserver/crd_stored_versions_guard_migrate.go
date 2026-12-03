@@ -52,8 +52,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			continue
 		}
 
-		if allowed, reason := heal.TryAcquireTarget(CheckNameCRDStoredVersionsGuard, cand.name, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: CRD migration target circuit open",
 				"crd", cand.name, "reason", reason)
 			continue
@@ -69,8 +69,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			ResourceVersion: "",
 		})
 		if err != nil {
-			heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
-			heal.RefundGrant(now)
+			c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+			c.RefundGrant(ctx, now)
 			if apierrors.IsForbidden(err) || kube.IsCRDAbsent(err) {
 				log.V(1).Info("CRD storage migration CR list skipped",
 					"crd", cand.name, "gvr", crGVR.String(), "error", err)
@@ -99,8 +99,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			},
 		})
 		if err != nil {
-			heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
-			heal.RefundGrant(now)
+			c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+			c.RefundGrant(ctx, now)
 			c.IncError(ctx)
 			continue
 		}
@@ -130,7 +130,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 			if cr.GetNamespace() != "" {
 				crKey = cand.name + "/" + cr.GetNamespace() + "/" + cr.GetName()
 			}
-			if !explicitOptIn && !heal.FluxPatchGate(strings.ToLower(cand.kind), cr, crKey, now) {
+			if !explicitOptIn && !c.FluxPatchGate(ctx, strings.ToLower(cand.kind), cr, crKey, now) {
 				allMigrated = false
 				log.Info("DEFER: FluxPatchGate blocked CR storage migration annotation patch",
 					"crd", cand.name, "cr", crKey)
@@ -180,8 +180,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				if forbidden || !hadPatchErr {
 					// Refund target & grant only on clean skips (403 or FluxPatchGate / terminating CR),
 					// never when an attempted CR patch failed with a real error.
-					heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
-					heal.RefundGrant(now)
+					c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+					c.RefundGrant(ctx, now)
 				}
 			} else {
 				c.migrateCooldown.Stamp(cand.name, now)
@@ -215,8 +215,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 				log.V(1).Info("CRD /status storedVersions patch skipped",
 					"crd", cand.name, "error", serr)
 				if patchedCount == 0 {
-					heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
-					heal.RefundGrant(now)
+					c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+					c.RefundGrant(ctx, now)
 				} else {
 					c.migrateCooldown.Stamp(cand.name, now)
 					migratedCRDs++
@@ -231,8 +231,8 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 		}
 		if !statusExecuted {
 			if patchedCount == 0 {
-				heal.RefundTarget(CheckNameCRDStoredVersionsGuard, cand.name, now)
-				heal.RefundGrant(now)
+				c.RefundTarget(ctx, CheckNameCRDStoredVersionsGuard, cand.name, now)
+				c.RefundGrant(ctx, now)
 			} else {
 				c.migrateCooldown.Stamp(cand.name, now)
 				migratedCRDs++
@@ -242,7 +242,7 @@ func (c *crdStoredVerCheck) crdStoredVerRunMigration(
 
 		c.InvalidateUnstructuredGVR(ctx, k8smeta.GVRCustomResourceDefinition)
 		c.migrateCooldown.Stamp(cand.name, now)
-		heal.RecordTargetHealthy(CheckNameCRDStoredVersionsGuard, cand.name)
+		c.RecordTargetHealthy(ctx, CheckNameCRDStoredVersionsGuard, cand.name)
 		migratedCRDs++
 		log.Info("MIGRATE: CRD storedVersions converged to active storage version",
 			"crd", cand.name, "storageVersion", cand.storageVer, "migratedCRs", patchedCount)

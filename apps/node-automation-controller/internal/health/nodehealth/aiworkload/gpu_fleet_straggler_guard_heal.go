@@ -57,8 +57,8 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 		if !proceed {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameGPUFleetStragglerGuard, nodeName, now); !allowed {
-			heal.RefundGrant(now)
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, nodeName, now); !allowed {
+			c.RefundGrant(ctx, now)
 			log.Info("DEFER: gpu straggler taint target circuit open", "node", nodeName, "reason", reason)
 			continue
 		}
@@ -104,7 +104,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			continue
 		}
 		if !kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
-			heal.RecordTargetHealthy(CheckNameGPUFleetStragglerGuard, n.Name)
+			c.RecordTargetHealthy(ctx, CheckNameGPUFleetStragglerGuard, n.Name)
 			continue
 		}
 		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Scope: heal.ScopeClusterWideOnly, SkipBudget: true, Key: CheckNameGPUFleetStragglerGuard + "/untaint/" + n.Name, Now: now})
@@ -133,7 +133,7 @@ func (c *gpuFleetStragglerGuardCheck) reconcileStragglerTaints(
 			continue
 		}
 		c.InvalidateNodes(ctx)
-		heal.RecordTargetHealthy(CheckNameGPUFleetStragglerGuard, n.Name)
+		c.RecordTargetHealthy(ctx, CheckNameGPUFleetStragglerGuard, n.Name)
 		log.Info("UNTAINT: GPU straggler node recovered cleanly — removed PreferNoSchedule taint", "node", n.Name)
 	}
 }
@@ -217,12 +217,7 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 	nsOptIn := map[string]bool{}
 	if len(nextFB) > 0 {
 		if rsList, rerr := c.AllReplicaSets(ctx); rerr == nil {
-			rsOwners = make(map[string]metav1.OwnerReference, len(rsList))
-			for i := range rsList {
-				if ctrl := metav1.GetControllerOf(&rsList[i]); ctrl != nil {
-					rsOwners[rsList[i].Namespace+"/"+rsList[i].Name] = *ctrl
-				}
-			}
+			rsOwners = probefw.IndexReplicaSetOwners(rsList)
 		}
 		if c.zombieEvictEnabled {
 			if nsList, nerr := c.AllNamespaces(ctx); nerr == nil {
@@ -294,14 +289,14 @@ func (c *gpuFleetStragglerGuardCheck) evaluateZombieGPUWorkloads(
 		if c.Heals.CooledDown(selfHealKey, gpuStragglerZombieCooldown, now) {
 			continue
 		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameGPUFleetStragglerGuard, targetKey, now); !allowed {
+		if allowed, reason := c.TryAcquireTarget(ctx, CheckNameGPUFleetStragglerGuard, targetKey, now); !allowed {
 			log.Info("DEFER: zombie GPU evict target circuit open",
 				"pod", pod.Namespace+"/"+pod.Name, "target", targetKey, "reason", reason)
 			continue
 		}
 		deleted := c.DeletePodHeal(ctx, log, probefw.PodHealOpts{Check: CheckNameGPUFleetStragglerGuard, TargetKey: targetKey, Pod: pod, Cooldown: gpuStragglerZombieCooldown, Now: now})
 		if !deleted {
-			heal.RefundTarget(CheckNameGPUFleetStragglerGuard, targetKey, now)
+			c.RefundTarget(ctx, CheckNameGPUFleetStragglerGuard, targetKey, now)
 			if heal.IsDryRunContext(ctx) {
 				return
 			}
@@ -365,16 +360,8 @@ func gpuFormatMetricSig(vals map[string]float64) string {
 }
 
 func gpuResolveBoundedWorkload(pod *corev1.Pod, rsOwners map[string]metav1.OwnerReference) string {
-	if ctrl := metav1.GetControllerOf(pod); ctrl != nil && ctrl.Name != "" {
-		if ctrl.Kind == "ReplicaSet" {
-			if owner, ok := rsOwners[pod.Namespace+"/"+ctrl.Name]; ok && owner.Name != "" {
-				return owner.Name
-			}
-			if depName := kube.DeploymentFromReplicaSetName(ctrl.Name); depName != "" {
-				return depName
-			}
-		}
-		return ctrl.Name
+	if _, ownerName := probefw.ResolvePodWorkloadOwner(pod, rsOwners); ownerName != "" {
+		return ownerName
 	}
 	for _, k := range []string{"app.kubernetes.io/name", "app"} {
 		if v := pod.Labels[k]; v != "" {

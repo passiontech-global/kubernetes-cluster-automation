@@ -74,7 +74,14 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 
 	pools, err := c.safeAllUnstructured(ctx, nodeClaimGVRNodePool)
 	if err != nil {
-		if kube.IsCRDAbsent(err) || apierrors.IsForbidden(err) {
+		if kube.IsCRDAbsent(err) {
+			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
+			thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			poolRep.CarryLedgerTo(&c.emittedPoolSat, "nodepool list forbidden (403)", rep, nil)
+			thrashRep.CarryLedgerTo(&c.emittedThrash, "nodepool list forbidden (403)", rep, nil)
 			poolRep.Close(&c.emittedPoolSat, nodeClaimPoolSaturatedGauge.DeleteLabelValues)
 			thrashRep.Close(&c.emittedThrash, nodeClaimConsolidationThrashGauge.DeleteLabelValues)
 			return false
@@ -90,7 +97,9 @@ func (c *nodeClaimGuardCheck) scanKarpenterNodePoolsAndThrash(
 	pods, podErr := c.AllPods(ctx)
 	if podErr != nil {
 		poolRep.CarryLedgerTo(&c.emittedPoolSat, "pods list error", rep, nil)
-		rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+		if !apierrors.IsForbidden(podErr) {
+			rep.InfraErr(fmt.Errorf("list pods: %w", podErr))
+		}
 	} else {
 		c.scanNodePoolLimits(ctx, log, now, pools, pods, &poolRep, rep)
 	}
@@ -217,7 +226,9 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 ) {
 	events, evErr := c.AllEvents(ctx)
 	if evErr != nil {
-		if !apierrors.IsForbidden(evErr) {
+		if apierrors.IsForbidden(evErr) {
+			thrashRep.CarryLedgerTo(&c.emittedThrash, "events list forbidden (403)", rep, nil)
+		} else {
 			thrashRep.CarryLedgerTo(&c.emittedThrash, "events list error", rep, nil)
 			rep.InfraErr(fmt.Errorf("list events: %w", evErr))
 		}
@@ -258,13 +269,8 @@ func (c *nodeClaimGuardCheck) scanConsolidationThrash(
 
 	var rsOwners map[string]metav1.OwnerReference
 	if len(recent) > 0 || (c.antiThrashEnabled && len(pods) > 0) {
-		rsOwners = map[string]metav1.OwnerReference{}
 		if rss, rsErr := c.AllReplicaSets(ctx); rsErr == nil {
-			for i := range rss {
-				if ctrl := metav1.GetControllerOf(&rss[i]); ctrl != nil {
-					rsOwners[rss[i].Namespace+"/"+rss[i].Name] = *ctrl
-				}
-			}
+			rsOwners = probefw.IndexReplicaSetOwners(rss)
 		}
 	}
 

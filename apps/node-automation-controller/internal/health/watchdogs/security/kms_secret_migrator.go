@@ -344,7 +344,7 @@ func (c *kmsSecretMigratorCheck) reencryptBatch(
 		}
 	}
 	if attempted == 0 {
-		heal.RefundGrant(now)
+		c.RefundGrant(ctx, now)
 		return
 	}
 	if patched > 0 {

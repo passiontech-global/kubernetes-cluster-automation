@@ -13,9 +13,9 @@
 // cooldown-deduped Warning Events (InferencePoolDegraded).
 //
 // Default-ON remediation (NODE_AUTOMATION_INFERENCE_EPP_HEAL_ENABLED, default
-// true): bounded-evicts 1 wedged EPP pod via heal.EvictPodNotFound ONLY when
-// >=2 EPP replicas exist with >=1 Ready sibling OR the pod is Unready >=5m,
-// under HealAllowed (maintenance/budget/cooldown), TargetBreaker, and dry-run.
+// true): bounded-evicts 1 wedged EPP pod via EvictPodHeal ONLY when the pod
+// has been Unready >=5m, under HealAllowed (maintenance/budget/cooldown),
+// TargetBreaker, and dry-run.
 //
 // SYMBOL HYGIENE: every package-private symbol uses the infEPP* prefix.
 package aiworkload
@@ -38,8 +38,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
@@ -154,7 +152,7 @@ func (c *infEPPGuardCheck) Run(ctx context.Context) probefw.Result {
 		if pool.GetDeletionTimestamp() != nil {
 			continue
 		}
-		f, hc := c.evaluatePool(log, now, pool, podsByNS, svcIndex, sliceIndex,
+		f, hc := c.evaluatePool(ctx, log, now, pool, podsByNS, svcIndex, sliceIndex,
 			promSpikes, podsOK && svcsOK && slicesOK, liveFirstSeen)
 		findings = append(findings, f...)
 		healCandidates = append(healCandidates, hc...)
@@ -278,6 +276,7 @@ func (c *infEPPGuardCheck) queryExtProcSpikes(ctx context.Context) []infEPPSpike
 }
 
 func (c *infEPPGuardCheck) evaluatePool(
+	ctx context.Context,
 	log logr.Logger,
 	now time.Time,
 	pool *unstructured.Unstructured,
@@ -340,7 +339,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 		eppPods := infEPPMatchPods(podsByNS[eppNS], eppSvc, eppSvcName)
 		readyEndpoints := infEPPCountReadyEndpoints(sliceIndex[eppKey])
 
-		readyEPP, unhealthyPods := infEPPInspectPods(eppPods)
+		_, unhealthyPods := infEPPInspectPods(eppPods)
 		for _, p := range eppPods {
 			eppPodNames[p.Name] = true
 		}
@@ -358,25 +357,29 @@ func (c *infEPPGuardCheck) evaluatePool(
 		}
 
 		if len(unhealthyPods) > 0 && (backendHealthy || readyEndpoints == 0) {
+			var agedUnhealthy []*corev1.Pod
 			for i := range unhealthyPods {
 				up := unhealthyPods[i]
 				unreadySince := infEPPPodUnhealthySince(up)
-				if len(eppPods) >= 2 && readyEPP >= 1 || (!unreadySince.IsZero() && now.Sub(unreadySince) >= infEPPUnreadyMinAge) {
+				if !unreadySince.IsZero() && now.Sub(unreadySince) >= infEPPUnreadyMinAge {
+					agedUnhealthy = append(agedUnhealthy, up)
 					candidates = append(candidates, infEPPHealCandidate{
 						targetKey: targetKey,
 						pod:       up,
 					})
 				}
 			}
-			findings = append(findings, infEPPFinding{
-				apiVersion: apiVersion,
-				ns:         ns,
-				pool:       name,
-				uid:        pool.GetUID(),
-				reason:     infEPPReasonPodUnhealthy,
-				detail: fmt.Sprintf("InferencePool %s has %d/%d unhealthy EPP pod(s) (example=%s/%s, backendReady=%d/%d)",
-					targetKey, len(unhealthyPods), len(eppPods), unhealthyPods[0].Namespace, unhealthyPods[0].Name, backendReady, backendTotal),
-			})
+			if len(agedUnhealthy) > 0 {
+				findings = append(findings, infEPPFinding{
+					apiVersion: apiVersion,
+					ns:         ns,
+					pool:       name,
+					uid:        pool.GetUID(),
+					reason:     infEPPReasonPodUnhealthy,
+					detail: fmt.Sprintf("InferencePool %s has %d/%d unhealthy EPP pod(s) (example=%s/%s, backendReady=%d/%d)",
+						targetKey, len(agedUnhealthy), len(eppPods), agedUnhealthy[0].Namespace, agedUnhealthy[0].Name, backendReady, backendTotal),
+				})
+			}
 		}
 	}
 
@@ -398,7 +401,7 @@ func (c *infEPPGuardCheck) evaluatePool(
 	}
 
 	if len(findings) == 0 {
-		heal.RecordTargetHealthy(CheckNameInferencePoolEPPGuard, targetKey)
+		c.RecordTargetHealthy(ctx, CheckNameInferencePoolEPPGuard, targetKey)
 	}
 	return findings, candidates
 }
@@ -433,7 +436,6 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 		return cmp.Compare(a.pod.Name, b.pod.Name)
 	})
 
-	ctx = heal.WithModuleIfUnset(ctx, CheckNameInferencePoolEPPGuard)
 	for _, cand := range candidates {
 		pod := cand.pod
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
@@ -443,52 +445,17 @@ func (c *infEPPGuardCheck) evictOneWedgedEPP(
 			continue
 		}
 
-		healKey := probefw.SelfHealKey(CheckNameInferencePoolEPPGuard, cand.targetKey)
-		proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{Heals: &c.Heals, Key: healKey, Cooldown: infEPPHealCooldown, Now: now})
-		if unverifiable {
-			c.IncError(ctx)
-			return
-		}
-		if !proceed {
-			continue
-		}
-		if allowed, reason := heal.TryAcquireTarget(CheckNameInferencePoolEPPGuard, cand.targetKey, now); !allowed {
-			heal.RefundGrant(now)
-			log.Info("DEFER: inference pool EPP evict target circuit open",
-				"pool", cand.targetKey, "pod", pod.Namespace+"/"+pod.Name, "reason", reason)
-			continue
-		}
-
-		evicted, refused, notFound, err := heal.EvictPodNotFound(ctx, c.CS, &c.Heals, healKey, pod, now)
-		if err != nil {
-			if apierrors.IsForbidden(err) {
-				kube.ReleaseWorkloadDisruption(ctx, pod)
-				heal.RefundGrant(now)
-				heal.RefundTarget(CheckNameInferencePoolEPPGuard, cand.targetKey, now)
-				log.Info("SKIP: inference pool EPP evict forbidden (403)",
-					"pool", cand.targetKey, "pod", pod.Namespace+"/"+pod.Name, "error", err)
-				continue
-			}
-			c.IncError(ctx)
-			log.Error(err, "inference pool EPP evict failed",
-				"pool", cand.targetKey, "pod", pod.Namespace+"/"+pod.Name)
-			continue
-		}
-		if refused {
-			heal.RefundGrant(now)
-			heal.RefundTarget(CheckNameInferencePoolEPPGuard, cand.targetKey, now)
-			if notFound {
-				continue
-			}
-			if heal.IsDryRunContext(ctx) {
-				return
-			}
-			continue
-		}
-		if evicted {
-			metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameInferencePoolEPPGuard).Inc()
-			log.Info("EVICT: evicted wedged InferencePool EPP pod",
-				"pool", cand.targetKey, "pod", pod.Namespace+"/"+pod.Name)
+		outcome := c.EvictPodHeal(ctx, log, probefw.PodEvictOpts{
+			Check:            CheckNameInferencePoolEPPGuard,
+			TargetKey:        cand.targetKey,
+			Pod:              pod,
+			Cooldown:         infEPPHealCooldown,
+			Now:              now,
+			AllowUnowned:     true,
+			UseTargetBreaker: true,
+		})
+		switch outcome {
+		case probefw.EvictApplied, probefw.EvictDryRun, probefw.EvictUnverifiable:
 			return
 		}
 	}

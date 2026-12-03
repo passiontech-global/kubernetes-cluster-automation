@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -37,7 +37,7 @@ type admissionIngressNP struct {
 func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 	ctx context.Context,
 	log logr.Logger,
-	now time.Time,
+	em *k8sevents.EventEmitter,
 	webhookRep *probefw.SweepReport,
 	summaryRep *probefw.SweepReport,
 ) {
@@ -135,7 +135,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 			webhookRep.Flag(admissionWebhookExposedGauge, svcKey+"/"+reason,
 				[]string{svc.Namespace, svc.Name, reason})
 			summaryRep.Find(svcKey + " (" + reason + ")")
-			c.emitExposureEvent(ctx, log, now, svc.Namespace,
+			c.emitExposureEvent(ctx, em, svc.Namespace,
 				corev1.ObjectReference{
 					APIVersion: "v1",
 					Kind:       "Service",
@@ -174,7 +174,7 @@ func (c *admissionSecurityGuardCheck) auditWebhookExposure(
 		webhookRep.Flag(admissionWebhookExposedGauge, tupleKey,
 			[]string{svc.Namespace, svc.Name, reason})
 		summaryRep.Find(svcKey + " (" + reason + ")")
-		c.emitExposureEvent(ctx, log, now, svc.Namespace,
+		c.emitExposureEvent(ctx, em, svc.Namespace,
 			corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "Service",

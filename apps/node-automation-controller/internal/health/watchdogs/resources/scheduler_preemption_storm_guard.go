@@ -33,16 +33,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -62,6 +59,7 @@ const (
 	schedPreemptPauseTTL          = 15 * time.Minute
 	schedPreemptHealCooldown      = 15 * time.Minute
 	schedPreemptEventCooldown     = 30 * time.Minute
+	schedPreemptMaxEventsSweep    = 20
 	schedPreemptEventReason       = "SchedulerPreemptionStorm"
 
 	schedPreemptAnnoPauseUntil = "passiontech.dev/preemption-pause-until"
@@ -131,8 +129,8 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		p := &pods[i]
 		podByKey[p.Namespace+"/"+p.Name] = p
 		if p.GenerateName != "" {
-			if ref := metav1.GetControllerOf(p); ref != nil {
-				ownerByGenPrefix[p.Namespace+"/"+p.GenerateName] = schedPreemptOwnerFromRef(p.Namespace, ref)
+			if kind, name := probefw.ResolvePodWorkloadOwner(p, nil); name != "" {
+				ownerByGenPrefix[p.Namespace+"/"+p.GenerateName] = schedPreemptOwner{ns: p.Namespace, kind: kind, name: name}
 			}
 		}
 	}
@@ -256,11 +254,14 @@ func (c *schedPreemptGuardCheck) Run(ctx context.Context) probefw.Result {
 		return cmp.Compare(a.reason, b.reason)
 	})
 
+	em := k8sevents.NewEventEmitter(c.CS, log, &c.eventCooldown, schedPreemptEventCooldown, schedPreemptMaxEventsSweep, cmp.Or(c.Name, CheckNameSchedulerPreemptionStormGuard), now)
 	for _, f := range findings {
 		key := f.owner.ns + "/" + f.owner.name + "/" + f.reason
 		rep.Emit(schedPreemptStormGauge, key, []string{f.owner.ns, f.owner.name, f.reason},
 			fmt.Sprintf("%s/%s (%s: %s)", f.owner.ns, f.owner.name, f.reason, f.detail))
-		c.emitWarning(ctx, log, now, f)
+		if !em.Capped() {
+			c.emitWarning(ctx, em, now, f)
+		}
 	}
 
 	if c.healEnabled {
@@ -281,17 +282,16 @@ func (c *schedPreemptGuardCheck) handleListErr(rep *probefw.SweepReport, what st
 		"scheduler preemption storm: ", ", ")
 }
 
-func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, log logr.Logger, now time.Time, f schedPreemptFinding) {
+func (c *schedPreemptGuardCheck) emitWarning(ctx context.Context, em *k8sevents.EventEmitter, now time.Time, f schedPreemptFinding) {
 	evNs := cmp.Or(f.owner.ns, "default")
-	probefw.EmitWarningDeduped(ctx, c.CS, log, &c.eventCooldown,
+	em.Emit(ctx,
 		probefw.SelfHealKey(CheckNameSchedulerPreemptionStormGuard, "ev/"+f.owner.ns+"/"+f.owner.name+"/"+f.reason),
-		schedPreemptEventCooldown, now, k8sevents.WarningEvent{
+		k8sevents.WarningEvent{
 			Name:      k8sevents.TruncatedEventName("sched-preempt-"+f.owner.name, f.owner.ns+"/"+f.owner.name+"/"+f.reason, now),
 			Namespace: evNs, Reason: schedPreemptEventReason,
 			Note: fmt.Sprintf("Scheduler preemption storm on %s %s/%s (%s): %s",
 				f.owner.kind, f.owner.ns, f.owner.name, f.reason, f.detail),
-			Regarding:         corev1.ObjectReference{Kind: f.owner.kind, Namespace: f.owner.ns, Name: f.owner.name},
-			ReportingInstance: c.Name,
+			Regarding: corev1.ObjectReference{Kind: f.owner.kind, Namespace: f.owner.ns, Name: f.owner.name},
 		})
 }
 
@@ -388,14 +388,9 @@ func schedPreemptResolvePodKey(
 	return schedPreemptOwner{ns: ns, kind: "Pod", name: schedPreemptInferPrefix(name)}
 }
 
-func schedPreemptOwnerFromRef(ns string, ref *metav1.OwnerReference) schedPreemptOwner {
-	kind, name := kube.NormalizeOwnerWorkload(ref.Kind, ref.Name)
-	return schedPreemptOwner{ns: ns, kind: kind, name: name}
-}
-
 func schedPreemptResolvePod(p *corev1.Pod, _ map[string]schedPreemptOwner) schedPreemptOwner {
-	if ref := metav1.GetControllerOf(p); ref != nil && ref.Name != "" {
-		return schedPreemptOwnerFromRef(p.Namespace, ref)
+	if kind, name := probefw.ResolvePodWorkloadOwner(p, nil); name != "" {
+		return schedPreemptOwner{ns: p.Namespace, kind: kind, name: name}
 	}
 	return schedPreemptOwner{ns: p.Namespace, kind: "Pod", name: p.Name}
 }
