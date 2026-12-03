@@ -26,7 +26,9 @@ type PersistedState struct {
 // MarshalState serializes p's active Budget and TargetBreaker windows
 // as compact JSON strictly smaller than MaxPersistedStateBytes.
 func (p *Policy) MarshalState(now time.Time) ([]byte, error) {
-	p = ResolvePolicy(nil, p)
+	if p == nil {
+		p = &defaultPolicy
+	}
 	state := PersistedState{Version: persistedStateVersion}
 	if b := p.budget.Load(); b != nil {
 		stamps := b.Snapshot(now)
@@ -77,7 +79,9 @@ func (p *Policy) HydrateState(data []byte, now time.Time) error {
 	if state.Version != persistedStateVersion {
 		return fmt.Errorf("unsupported heal state version %d", state.Version)
 	}
-	p = ResolvePolicy(nil, p)
+	if p == nil {
+		p = &defaultPolicy
+	}
 	if b := p.budget.Load(); b != nil {
 		stamps := make([]time.Time, len(state.Budget))
 		for i, ns := range state.Budget {

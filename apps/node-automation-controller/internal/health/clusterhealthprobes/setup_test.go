@@ -64,7 +64,7 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
 	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
 	m := testutil.NewStubManager()
-	regs := make([]shared.CheckReg, 142)
+	regs := make([]shared.CheckReg, 145)
 	for i := range regs {
 		regs[i] = shared.CheckReg{
 			Name: fmt.Sprintf("synthetic-check-%d", i),
@@ -82,8 +82,8 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	}
 	testutil.ExpectPeriodic(t, m, "cluster-health-probes", 5*time.Minute)
 	p := m.Added[0].(*shared.Periodic)
-	if p.RunTimeout != 37*time.Minute {
-		t.Fatalf("142-check RunTimeout = %v, want 37m (18 waves * 2m + 1m)", p.RunTimeout)
+	if p.RunTimeout != 39*time.Minute {
+		t.Fatalf("145-check RunTimeout = %v, want 39m (19 waves * 2m + 1m)", p.RunTimeout)
 	}
 
 	mEmpty := testutil.NewStubManager()

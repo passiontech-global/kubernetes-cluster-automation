@@ -237,4 +237,9 @@ var healthRows = []shared.Module{
 	{Name: "workflow-compute-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_WORKFLOW_COMPUTE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: aiworkload.CheckNameWorkflowComputeGuard, New: aiworkload.NewWorkflowComputeGuardCheck}},
 	{Name: "cloud-workload-identity-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CLOUD_WORKLOAD_IDENTITY_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameCloudWorkloadIdentityGuard, New: security.NewCloudWorkloadIdentityGuardCheck}},
 	{Name: "cloud-cni-nat-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_CLOUD_CNI_NAT_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: routing.CheckNameCloudCNINATGuard, New: routing.NewCloudCNINATGuardCheck}},
+	// Wave 15 standalone checks — appended at end so check execution
+	// ordering for existing checks stays unchanged.
+	{Name: "kubelet-posture-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_KUBELET_POSTURE_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: lifecycle.CheckNameKubeletPostureGuard, New: lifecycle.NewKubeletPostureGuardCheck}},
+	{Name: "gatekeeper-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_GATEKEEPER_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: security.CheckNameGatekeeperHealthGuard, New: security.NewGatekeeperHealthGuardCheck}},
+	{Name: "ingress-health-guard", Group: groupHealth, GateEnv: "NODE_AUTOMATION_INGRESS_HEALTH_GUARD_ENABLED", DefaultOn: true, CheckReg: &shared.CheckReg{Name: gateway.CheckNameIngressHealthGuard, New: gateway.NewIngressHealthGuardCheck}},
 }

@@ -699,6 +699,18 @@
     {
       "name": "cloud-cni-nat-guard",
       "group": "health"
+    },
+    {
+      "name": "kubelet-posture-guard",
+      "group": "health"
+    },
+    {
+      "name": "gatekeeper-health-guard",
+      "group": "health"
+    },
+    {
+      "name": "ingress-health-guard",
+      "group": "health"
     }
   ],
   "checkSweepOrder": [
@@ -843,7 +855,10 @@
     "kafka-connect-rebalance-guard",
     "workflow-compute-guard",
     "cloud-workload-identity-guard",
-    "cloud-cni-nat-guard"
+    "cloud-cni-nat-guard",
+    "kubelet-posture-guard",
+    "gatekeeper-health-guard",
+    "ingress-health-guard"
   ],
   "metricFamilies": [
     "node_automation_admission_webhook_exposed",
@@ -901,6 +916,7 @@
     "node_automation_cilium_policy_error",
     "node_automation_cloud_cni_nat_degraded",
     "node_automation_cloud_network_quota_exhausted",
+    "node_automation_cloud_node_lifecycle_issue",
     "node_automation_cloud_workload_identity_degraded",
     "node_automation_cloudflared_endpoint_bounced_total",
     "node_automation_cloudflared_tunnel_degraded",
@@ -911,13 +927,16 @@
     "node_automation_controller_lease_thrashing",
     "node_automation_controller_lease_unhealthy",
     "node_automation_controlplane_pod_heals_total",
+    "node_automation_coredns_config_risk",
     "node_automation_coredns_forward_saturation",
     "node_automation_coredns_nxdomain_ratio",
+    "node_automation_coredns_reload_failed",
     "node_automation_coredns_upstream_failing",
     "node_automation_cpu_cfs_throttled",
     "node_automation_cpu_thermal_tainted",
     "node_automation_crd_conversion_webhook_unhealthy",
     "node_automation_crd_stored_versions_drift",
+    "node_automation_crd_terminating_wedged",
     "node_automation_critical_daemonset_starvation",
     "node_automation_cronjob_allow_runaway",
     "node_automation_cronjob_forbid_stalled",
@@ -955,11 +974,13 @@
     "node_automation_flux_image_automation_unhealthy",
     "node_automation_flux_kustomization_stuck",
     "node_automation_flux_source_reconciles_triggered_total",
+    "node_automation_gatekeeper_unhealthy",
     "node_automation_gateway_route_conflict",
     "node_automation_gateway_route_unhealthy",
     "node_automation_gateway_route_zero_endpoints",
     "node_automation_ghost_ephemeral_storage_risk",
     "node_automation_gitops_applicationset_unhealthy",
+    "node_automation_gitops_autoscaler_conflict",
     "node_automation_gitops_mass_prune_alert",
     "node_automation_gitops_mass_prune_suspends_total",
     "node_automation_gpu_straggler_node",
@@ -985,6 +1006,7 @@
     "node_automation_imagepull_secret_unhealthy",
     "node_automation_inference_pool_degraded",
     "node_automation_ingress_nginx_retirement_detected",
+    "node_automation_ingress_unhealthy",
     "node_automation_init_container_wedged",
     "node_automation_istio_envoy_issue",
     "node_automation_job_tracking_wedge",
@@ -1005,6 +1027,7 @@
     "node_automation_konnectivity_agent_half_open",
     "node_automation_kube_proxy_nft_comment_risk",
     "node_automation_kube_proxy_sync_degraded",
+    "node_automation_kubelet_posture_risk",
     "node_automation_kubevirt_migration_degraded",
     "node_automation_kyverno_updaterequests_stuck",
     "node_automation_lb_ippool_exhausted",
@@ -1113,6 +1136,7 @@
     "node_automation_statefulset_ondelete_dragonfly_unsynced_skipped_total",
     "node_automation_statefulset_ondelete_pods_rolled_total",
     "node_automation_statefulset_rollout_wedged",
+    "node_automation_sticky_zone_imbalance",
     "node_automation_storage_version_migration_stalled",
     "node_automation_storageclass_default_anomaly",
     "node_automation_stuck_terminating_resources",
@@ -1145,6 +1169,7 @@
     "node_automation_volumesnapshot_failed",
     "node_automation_volumesnapshot_stuck",
     "node_automation_vpa_hpa_conflict",
+    "node_automation_vpa_unschedulable_recommendation",
     "node_automation_webhook_admission_degraded",
     "node_automation_webhook_ca_bundle_days_to_expiry",
     "node_automation_webhook_ca_bundle_mismatch",

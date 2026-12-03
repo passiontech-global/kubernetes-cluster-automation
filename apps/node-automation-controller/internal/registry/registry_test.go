@@ -300,8 +300,8 @@ func TestParseModulesFlag(t *testing.T) {
 }
 
 // Every runnable module registers exactly one runnable on the
-// manager — 33 runnable rows in the 175-row registry (33 + 142 health
-// CheckReg rows; the 142 contribute checks to the sweep roster, not
+// manager — 33 runnable rows in the 178-row registry (33 + 145 health
+// CheckReg rows; the 145 contribute checks to the sweep roster, not
 // runnables) — except the gate-skippers, which SetupModules hands
 // Deps.Disabled and which then skip mgr.Add entirely. Modules whose
 // flag only gates the tick body (csr-watcher approve mode,
