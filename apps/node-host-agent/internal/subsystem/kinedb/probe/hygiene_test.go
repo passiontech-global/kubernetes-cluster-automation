@@ -75,10 +75,8 @@ func TestHygieneCatalogFallbackSeqUsedInWhere(t *testing.T) {
 	var seqSQL string
 	origRun := p.d.Cfg.Run
 	p.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-		for i := range argv {
-			if strings.Contains(argv[i], "pg_sequences") {
-				seqSQL = argv[i]
-			}
+		if strings.Contains(stdin, "pg_sequences") {
+			seqSQL = stdin
 		}
 		return origRun(ctx, env, argv, stdin)
 	}
@@ -177,14 +175,19 @@ func TestProbeHygieneDegradesOnQueryFailure(t *testing.T) {
 // n_dead_tup > 50000. 60000 dead / 30000 live = ratio 2.0.
 func TestDeadTupleVacuumFiresAndCoolsDown(t *testing.T) {
 	k, fr, _ := fixture(t, append(append([]testutil.ExecRule{}, hygieneRules...),
-		testutil.ExecRule{Substr: "ON_ERROR_STOP", Out: "VACUUM\n"},
+		testutil.ExecRule{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "VACUUM\n"},
 	))
 	fr.On(kdepstest.ProbeBatchSubstr, hygieneBatchOut("2", "60000|30000", "5000000", "1073741824", "0"))
 	res := k.Cycle(context.Background())
 	if !res.hyg.vacuumFired {
 		t.Fatalf("vacuum did not fire: notes=%v", res.notes)
 	}
-	script := fr.LastStdin()
+	var script string
+	for _, argv := range fr.Cmds() {
+		if s := strings.Join(argv, " "); strings.Contains(s, "VACUUM (ANALYZE)") {
+			script = s
+		}
+	}
 	for _, want := range []string{
 		"pg_try_advisory_lock(20260921)",
 		`VACUUM (ANALYZE) "kine";`,
@@ -206,7 +209,7 @@ func TestDeadTupleVacuumFiresAndCoolsDown(t *testing.T) {
 	if res.hyg.vacuumFired {
 		t.Fatal("vacuum fired inside the cooldown window")
 	}
-	if strings.Contains(fr.Joined(), "ON_ERROR_STOP") {
+	if strings.Contains(fr.Joined(), "-d postgres -v ON_ERROR_STOP=1") {
 		t.Fatalf("script session ran inside cooldown:\n%s", fr.Joined())
 	}
 }
@@ -216,7 +219,7 @@ func TestDeadTupleVacuumFiresAndCoolsDown(t *testing.T) {
 func TestDeadTupleVacuumLockBusy(t *testing.T) {
 	k, fr, _ := fixture(t, hygieneRules)
 	fr.On(kdepstest.ProbeBatchSubstr, hygieneBatchOut("2", "60000|30000", "5000000", "1073741824", "0"))
-	fr.On("ON_ERROR_STOP", kdeps.LockBusyMarker+"\n")
+	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
 	res := k.Cycle(context.Background())
 	if res.hyg.vacuumFired {
 		t.Fatal("vacuum reported fired while the lock was busy")
@@ -238,7 +241,7 @@ func TestDeadTupleVacuumSkippedBelowThreshold(t *testing.T) {
 	if res.hyg.vacuumFired {
 		t.Fatal("vacuum fired below threshold")
 	}
-	if strings.Contains(fr.Joined(), "ON_ERROR_STOP") {
+	if strings.Contains(fr.Joined(), "-d postgres -v ON_ERROR_STOP=1") {
 		t.Fatalf("script session ran below threshold:\n%s", fr.Joined())
 	}
 }
@@ -358,7 +361,7 @@ func TestProbeHygieneMultiXactQueryFailure(t *testing.T) {
 // counted — gid reaches SQL as a safely-quoted literal.
 func TestOrphanPreparedXactsRolledBack(t *testing.T) {
 	k, fr, dir := fixture(t, hygieneRules)
-	fr.On("pg_prepared_xacts", "gid-orphan-1\ngid'quo\n")
+	fr.On("pg_prepared_xacts", "postgres|gid-orphan-1\nkine|gid'quo\n")
 	fr.On("ROLLBACK PREPARED", "ROLLBACK PREPARED\n")
 	before := k.preparedXactRolledBack.Load()
 	res := k.Cycle(context.Background())
@@ -367,13 +370,13 @@ func TestOrphanPreparedXactsRolledBack(t *testing.T) {
 		t.Fatalf("prepared=%+v notes=%v", h, res.notes)
 	}
 	j := fr.Joined()
-	if !strings.Contains(j, "ROLLBACK PREPARED 'gid-orphan-1'") {
-		t.Fatalf("orphan gid not rolled back:\n%s", j)
+	if !strings.Contains(j, "-d postgres -tA -v ON_ERROR_STOP=1 -f - ROLLBACK PREPARED 'gid-orphan-1'") {
+		t.Fatalf("orphan gid not rolled back against postgres db:\n%s", j)
 	}
 	// A quote inside the gid doubles per SQL literal rules — it
-	// must not break the statement.
-	if !strings.Contains(j, "ROLLBACK PREPARED 'gid''quo'") {
-		t.Fatalf("gid quoting wrong:\n%s", j)
+	// must not break the statement, and 'kine' DB orphans target -d kine.
+	if !strings.Contains(j, "-d kine -tA -v ON_ERROR_STOP=1 -f - ROLLBACK PREPARED 'gid''quo'") {
+		t.Fatalf("gid quoting or -d kine target wrong:\n%s", j)
 	}
 	if got := k.preparedXactRolledBack.Load() - before; got != 2 {
 		t.Fatalf("rolled-back total delta=%d want 2", got)
@@ -393,7 +396,7 @@ func TestOrphanPreparedXactsRolledBack(t *testing.T) {
 // sibling orphans still roll back and the probe still succeeds.
 func TestOrphanPreparedXactsPartialFailure(t *testing.T) {
 	k, fr, _ := fixture(t, hygieneRules)
-	fr.On("pg_prepared_xacts", "gid-bad\ngid-good\n")
+	fr.On("pg_prepared_xacts", "postgres|gid-bad\nkine|gid-good\n")
 	fr.On("ROLLBACK PREPARED 'gid-good'", "ROLLBACK PREPARED\n")
 	fr.FailOn("ROLLBACK PREPARED 'gid-bad'", errors.New("already aborted"))
 	res := k.Cycle(context.Background())
@@ -756,7 +759,7 @@ func TestInactiveSlotDropFailure(t *testing.T) {
 // next probe past the cooldown retries.
 func TestDeadTupleVacuumScriptFailure(t *testing.T) {
 	k, fr, _ := fixture(t, hygieneRules)
-	fr.FailOn("ON_ERROR_STOP", errors.New("vacuum aborted"))
+	fr.FailOn("-d postgres -v ON_ERROR_STOP=1", errors.New("vacuum aborted"))
 	var notes []string
 	if k.deadTupleVacuum(context.Background(), "pg", "postgres", "secret",
 		func(s string) { notes = append(notes, s) }) {
@@ -860,7 +863,7 @@ func TestProbeLargeKeysCensusEmitsAndCoolsDown(t *testing.T) {
 // A failed census keeps the previous cache (none on first run →
 // header-only family, no fabricated samples).
 func TestProbeLargeKeysQueryFailure(t *testing.T) {
-	k, _, dir := fixture(t, append(append([]testutil.ExecRule{}, hygieneRules...),
+	k, fr, dir := fixture(t, append(append([]testutil.ExecRule{}, hygieneRules...),
 		testutil.ExecRule{Substr: "OCTET_LENGTH(value)", Err: errors.New("connection reset")}))
 	res := k.Cycle(context.Background())
 	if !res.succeeded {
@@ -872,6 +875,16 @@ func TestProbeLargeKeysQueryFailure(t *testing.T) {
 	joined := strings.Join(res.notes, "\n")
 	if !strings.Contains(joined, "large-keys-fail") {
 		t.Fatalf("notes missing large-keys-fail:\n%s", joined)
+	}
+	// L7: spend-on-attempt guarantees a timed-out/failed census does not hammer
+	// Postgres again on the very next 2m cycle.
+	if _, err := os.Stat(filepath.Join(k.d.Cfg.GuardStateDir, largeKeysFile)); err != nil {
+		t.Fatalf("large-keys rate budget not spent on attempt/failure: %v", err)
+	}
+	fr.ClearLog()
+	_ = k.Cycle(context.Background())
+	if strings.Contains(fr.Joined(), "DISTINCT ON") {
+		t.Fatalf("failed large-keys query retried inside 15m cooldown:\n%s", fr.Joined())
 	}
 	content := kdepstest.ReadText(t, dir, xactPromFile)
 	if !strings.Contains(content, "# HELP kine_db_large_object_bytes") {

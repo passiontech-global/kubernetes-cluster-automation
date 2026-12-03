@@ -45,7 +45,11 @@ func (m *Maint) maintRun(ctx context.Context, pg, user, pass string,
 			"skip window")
 		logger().Info("kinedb: maint heavy block skipped — epoch inside the skip window")
 		m.readSizes(ctx, pg, user, pass, res, note)
-		m.urgentReindex(ctx, pg, user, pass, res, note)
+		if !stampEpoch {
+			m.urgentReindex(ctx, pg, user, pass, res, note)
+		} else {
+			res.urgentState = "off"
+		}
 		return
 	}
 
@@ -67,7 +71,11 @@ func (m *Maint) maintRun(ctx context.Context, pg, user, pass string,
 		res.repackState = "assess-fail"
 		return
 	}
-	m.urgentReindex(ctx, pg, user, pass, res, note)
+	if !stampEpoch {
+		m.urgentReindex(ctx, pg, user, pass, res, note)
+	} else {
+		res.urgentState = "off"
+	}
 	cycle.Heartbeat(ctx) // step boundary before the repack gate
 
 	// (d) pg_repack ONLY when the heap is genuinely bloated.

@@ -97,7 +97,7 @@ func (p *Probe) reapStuckSessions(ctx context.Context, pg, user, pass string,
 	note func(string)) {
 	if p.d.Cfg.ReadOnly {
 		// COUNT what the reaper WOULD kill — diagnostics only.
-		out, err := p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
+		out, err := p.d.PsqlDirectQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
 			"SELECT COUNT(pid) FROM pg_stat_activity "+stuckSessionPredicate)
 		if err != nil {
 			note(fmt.Sprintf("reap-sessions-fail: %v", err))
@@ -108,7 +108,7 @@ func (p *Probe) reapStuckSessions(ctx context.Context, pg, user, pass string,
 		}
 		return
 	}
-	out, err := p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
+	out, err := p.d.PsqlDirectQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "+
 			stuckSessionPredicate)
 	if err != nil {
@@ -142,7 +142,7 @@ func (p *Probe) reapStuckSessions(ctx context.Context, pg, user, pass string,
 // real backend load — a RECONNECT flushes them, not a backend fix.
 func (p *Probe) activeBackendQueries(ctx context.Context, pg, user, pass string,
 	note func(string)) (int64, bool) {
-	out, err := p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
+	out, err := p.d.PsqlDirectQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
 		"SELECT COUNT(pid) FROM pg_stat_activity "+
 			"WHERE datname IN ('postgres', 'kine') AND state = 'active' "+
 			"AND pid <> pg_backend_pid()")

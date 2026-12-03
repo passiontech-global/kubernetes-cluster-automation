@@ -91,6 +91,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -112,12 +113,9 @@ import (
 type Hygiene struct {
 	*cdeps.Deps
 
-	// feederOnce keeps the feeder single-flight: the agent
-	// supervisor re-invokes Run on the same ctx after a Cycle
-	// panic, and without it every restart stacks another feeder —
-	// duplicate sd_notify plus duplicate runRemediate passes
-	// (routeGuardOnce parity, nethealth.go).
-	feederOnce sync.Once
+	// feederRunning keeps the feeder single-flight while running, but resets
+	// on exit/panic so a restarted Run respawns the feeder goroutine.
+	feederRunning atomic.Bool
 
 	// checks is the ordered check list initChecks fills — Check
 	// walks it for the domain test packages (cdepstest.Check is
@@ -169,6 +167,10 @@ func ShouldRun(hostRoot string) bool {
 func New(cfg Config, reg prometheus.Registerer) (*Hygiene, error) {
 	cfg.ApplyDefaults()
 	d := &cdeps.Deps{Cfg: cfg, Proc: procfs.New(cfg.ProcRoot)}
+	if cfg.StartupWatchdog != nil {
+		cp := *cfg.StartupWatchdog
+		d.WdApplied = &cp
+	}
 	// The store binds the shared timex.Cell — a post-New
 	// cfg.Clock.Set is observed by it
 	// (hoststate.Store.Now contract).
@@ -318,42 +320,45 @@ func (h *Hygiene) feederActive() bool {
 // Run starts the feeder goroutine (when active), checks immediately,
 // then cycles every Interval until ctx is cancelled.
 func (h *Hygiene) Run(ctx context.Context) {
-	if h.feederActive() {
-		h.feederOnce.Do(func() {
-			// Spawn's stop is DELIBERATELY never called: the
-			// feeder runs on the supervisor ctx and must outlive
-			// a single Run — tying its lifetime to Run would let
-			// a crash-looping Cycle starve WATCHDOG=1 through the
-			// supervisor's restart backoff (5s doubling to 5m in
-			// agent.go) until the unit's own watchdog fires.
-			// The feeder dies only when ITSELF panics — the shell
-			// exit-1 → OnFailure equivalence — or the supervisor
-			// ctx is cancelled.
-			cycle.Spawn(ctx, "controllerhygiene watchdog feeder",
-				func(fctx context.Context) {
-					// Keep the panic in the watchdog tail —
-					// every other feeder line lands there —
-					// then re-panic so Spawn's recover logs it
-					// to the agent stream and swallows (its
-					// recover is the daemon-safety net: agent.go
-					// only wraps Run itself, not goroutines Run
-					// spawned).
-					defer func() {
-						if r := recover(); r != nil {
-							stack := string(debug.Stack())
-							logger().Error("feeder panicked — WATCHDOG=1 stops (agent kept alive)",
-								"panic", r,
-								"stack", stack)
-							h.State.AppendLogWarn(fmt.Sprintf(
-								"feeder: PANIC %v — feeder dead, WATCHDOG=1 stops (agent kept alive)", r))
-							panic(r)
-						}
-					}()
-					h.feeder.Run(fctx)
-				})
-		})
+	var feederWG sync.WaitGroup
+	if h.feederActive() && h.feederRunning.CompareAndSwap(false, true) {
+		feederWG.Add(1)
+		// Spawn's stop is DELIBERATELY never called: the
+		// feeder runs on the supervisor ctx and must outlive
+		// a single Run — tying its lifetime to Run would let
+		// a crash-looping Cycle starve WATCHDOG=1 through the
+		// supervisor's restart backoff (5s doubling to 5m in
+		// agent.go) until the unit's own watchdog fires.
+		// The feeder dies only when ITSELF panics — the shell
+		// exit-1 → OnFailure equivalence — or the supervisor
+		// ctx is cancelled.
+		cycle.Spawn(ctx, "controllerhygiene watchdog feeder",
+			func(fctx context.Context) {
+				defer feederWG.Done()
+				defer h.feederRunning.Store(false)
+				// Keep the panic in the watchdog tail —
+				// every other feeder line lands there —
+				// then re-panic so Spawn's recover logs it
+				// to the agent stream and swallows (its
+				// recover is the daemon-safety net: agent.go
+				// only wraps Run itself, not goroutines Run
+				// spawned).
+				defer func() {
+					if r := recover(); r != nil {
+						stack := string(debug.Stack())
+						logger().Error("feeder panicked — WATCHDOG=1 stops (agent kept alive)",
+							"panic", r,
+							"stack", stack)
+						h.State.AppendLogWarn(fmt.Sprintf(
+							"feeder: PANIC %v — feeder dead, WATCHDOG=1 stops (agent kept alive)", r))
+						panic(r)
+					}
+				}()
+				h.feeder.Run(fctx)
+			})
 	}
 	cycle.Every("controllerhygiene", h.Cfg.Interval, h.runCycle).Run(ctx)
+	feederWG.Wait()
 }
 
 // runCycle executes one Cycle under the per-cycle deadline
@@ -403,6 +408,8 @@ func (h *Hygiene) Cycle(ctx context.Context) {
 	// BUG-H9: hostconfig rewrites /etc/node-watchdog.conf mid-run —
 	// refresh the conf-derived knobs before the checks consume them.
 	h.RefreshWatchdogConf()
+	h.BeginJournalCycle()
+	defer h.EndJournalCycle()
 	subframe.Dispatch(ctx, nil, h.Cycles, h.groups)
 }
 

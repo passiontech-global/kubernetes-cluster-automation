@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,6 +91,7 @@ func (c *Config) applyDefaults() {
 	if c.API == "" {
 		c.API = defaultAPI
 	}
+	c.API = strings.TrimRight(c.API, "/")
 	if c.CAFile == "" {
 		c.CAFile = DefaultCA()
 	}
@@ -303,6 +305,9 @@ func listStaleTargets(ctx context.Context, client *http.Client,
 			base+"/api/v1/events?limit=500"+cont, eventListAccept)
 		if err != nil {
 			return nil, fmt.Errorf("list events: %w", err)
+		}
+		if code == http.StatusGone && cont != "" {
+			return targets, nil
 		}
 		if code != http.StatusOK {
 			return nil, fmt.Errorf("list events: HTTP %d: %s", code,

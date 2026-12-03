@@ -177,11 +177,11 @@ func TestSqlite3KineLargeObjects(t *testing.T) {
 	})
 
 	t.Run("parses rows and skips garbage", func(t *testing.T) {
-		bin := fakeSqlite3(t, `printf '/registry/secrets/default/big|600000\n'
-printf '/registry/configmaps/default/small|100\n'
+		bin := fakeSqlite3(t, `printf '600000|/registry/secrets/default/big\n'
+printf '100|/registry/configmaps/default/small\n'
 printf 'garbage-no-pipe\n'
-printf 'bad|notanumber\n'
-printf 'before-blank\n\n/registry/pods/default/x|33\n'
+printf 'notanumber|bad\n'
+printf 'before-blank\n\n33|/registry/pods/default/x\n'
 printf '\n'
 exit 0`)
 		t.Setenv("PATH", filepath.Dir(bin))
@@ -205,15 +205,16 @@ exit 0`)
 	})
 
 	t.Run("failure wraps stderr and carries the query", func(t *testing.T) {
-		bin := fakeSqlite3(t, `printf 'Q:%s\n' "$2"; echo "disk I/O error" >&2; exit 1`)
+		bin := fakeSqlite3(t, `printf 'Q:%s\n' "$3"; echo "disk I/O error" >&2; exit 1`)
 		t.Setenv("PATH", filepath.Dir(bin))
 		_, err := sqlite3KineLargeObjects(ctx, "/db/state.db")
 		if err == nil || errors.Is(err, ErrNoSQLite3) ||
 			!strings.Contains(err.Error(), "kine large objects") ||
 			!strings.Contains(err.Error(), "disk I/O error") ||
 			!strings.Contains(err.Error(),
-				"Q:PRAGMA busy_timeout=5000; SELECT name, length(value) "+
-					"FROM kine WHERE deleted = 0 ORDER BY length(value) DESC LIMIT 10;") {
+				"Q:PRAGMA busy_timeout=5000; "+
+					"WITH latest AS (SELECT name, value, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
+					"SELECT length(value), name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY length(value) DESC LIMIT 10;") {
 			t.Fatalf("err=%v want the wrapped scan failure with its query", err)
 		}
 	})

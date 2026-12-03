@@ -57,10 +57,8 @@ func TestSeqWidenFallbackSeqUsedInWhere(t *testing.T) {
 	var seqSQL string
 	origRun := k.d.Cfg.Run
 	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-		for i := range argv {
-			if strings.Contains(argv[i], "pg_sequences") {
-				seqSQL = argv[i]
-			}
+		if strings.Contains(stdin, "pg_sequences") {
+			seqSQL = stdin
 		}
 		return origRun(ctx, env, argv, stdin)
 	}
@@ -106,7 +104,7 @@ func TestSeqWidenSkipsLockBusyAndReadOnlyAndDisabled(t *testing.T) {
 		{Substr: "inspect", Out: "true"},
 		{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
 		{Substr: "pg_sequences", Out: "20|kine_id_seq\n1500000000|2147483647|integer\n"},
-		{Substr: "ON_ERROR_STOP", Out: kdeps.LockBusyMarker + "\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: kdeps.LockBusyMarker + "\n"},
 	})
 	res := k.Cycle(context.Background())
 	if res.seqWidened {

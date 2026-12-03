@@ -883,3 +883,30 @@ func TestBtrfsDeleteSubvol(t *testing.T) {
 		t.Fatal("plain dir want show-guard error")
 	}
 }
+
+func TestWorkerInitReplacesNonDirPRAndDirMarkerAndDeletedExe(t *testing.T) {
+	cfg := testConfig(t, nil)
+	sc := filepath.Join(cfg.WorkDir, SharedCacheName)
+	// Plant a regular file at shared-cache/pr and a non-empty directory at .host-pruned.
+	mustFile(t, filepath.Join(sc, "pr"), "not-a-dir")
+	mustFile(t, filepath.Join(sc, HostPrunedMarker, "stale"), "dir-marker")
+
+	if err := WorkerInit(context.Background(), cfg); err != nil {
+		t.Fatalf("WorkerInit failed with non-dir pr / dir marker: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(sc, "pr"))
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("shared-cache/pr stat=%v isDir=%v err=%v want directory", fi, fi != nil && fi.IsDir(), err)
+	}
+	mfi, err := os.Lstat(filepath.Join(sc, HostPrunedMarker))
+	if err != nil || !mfi.Mode().IsRegular() {
+		t.Fatalf(".host-pruned stat=%v err=%v want regular file", mfi, err)
+	}
+
+	got, err := resolveWrapperSource("", func() (string, error) {
+		return "/usr/local/bin/node-host-agent (deleted)", nil
+	})
+	if err != nil || got != "/proc/self/exe" {
+		t.Fatalf("resolveWrapperSource(deleted) = (%q, %v), want (/proc/self/exe, nil)", got, err)
+	}
+}

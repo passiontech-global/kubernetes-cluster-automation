@@ -174,6 +174,7 @@ func (c *GuardCheck) Run(ctx context.Context) {
 	// has garbage to drop. Cutoff keeps the apiserver's own 1h event
 	// TTL: only GC debt is deleted, fresh events survive.
 	perr := c.d.Cfg.EvpurgeRunFn(gctx, eventpurge.Config{
+		Client:   c.d.EnsureClient(),
 		API:      "https://" + c.d.Cfg.Hub.SelfEndpoint,
 		CAFile:   c.d.Cfg.AdminCA,
 		CertFile: c.d.Cfg.AdminCert,

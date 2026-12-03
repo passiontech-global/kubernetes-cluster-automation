@@ -427,16 +427,25 @@ func TestPsqlArgsAndPassEnv(t *testing.T) {
 
 func TestPsqlQueryAndScript(t *testing.T) {
 	d, fr, _ := fixture(t, []testutil.ExecRule{
-		{Substr: "-tAc", Out: "42\n"},
-		{Substr: "ON_ERROR_STOP", Out: "done\n"},
+		{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "42\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "done\n"},
 	})
 	out, err := d.PsqlQuery(context.Background(), "kine-postgres", "postgres", "pw", AppNameMaint, "select 1")
 	if err != nil || out != "42\n" {
 		t.Fatalf("PsqlQuery=%q err=%v", out, err)
 	}
 	joined := fr.Joined()
-	if !strings.Contains(joined, "-tAc select 1") {
-		t.Fatalf("query argv missing -tAc: %s", joined)
+	if strings.Contains(joined, "-tAc") {
+		t.Fatalf("PsqlQuery must not pass -tAc (loses multi-stmt result sets): %s", joined)
+	}
+	if !strings.Contains(joined, "-tA -v ON_ERROR_STOP=1 -f -") {
+		t.Fatalf("query argv missing -tA -v ON_ERROR_STOP=1 -f -: %s", joined)
+	}
+	if strings.Contains(joined, "select 1") {
+		t.Fatalf("query SQL must travel via stdin, not argv: %s", joined)
+	}
+	if gotStdin := fr.LastStdin(); !strings.Contains(gotStdin, "select 1") || !strings.HasSuffix(strings.TrimSpace(gotStdin), ";") {
+		t.Fatalf("query stdin=%q want select 1 terminated with ;", gotStdin)
 	}
 	if !strings.Contains(joined, "-e PGOPTIONS") {
 		t.Fatalf("query argv missing -e PGOPTIONS: %s", joined)
@@ -458,6 +467,34 @@ func TestPsqlQueryAndScript(t *testing.T) {
 			t.Fatalf("script argv missing %q: %s", want, last)
 		}
 	}
+}
+
+func TestPsqlDirectQueryAndWithMaintLock(t *testing.T) {
+	d, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "1\n"},
+	})
+	// WireAddr set to an unreachable address must NOT be used by PsqlDirectQuery.
+	d.Cfg.WireAddr = "127.0.0.1:1"
+	d.Cfg.UseWire = true
+	out, err := d.PsqlDirectQuery(context.Background(), "kine-postgres", "postgres", "pw", AppNameProbe, "select 1")
+	if err != nil || out != "1\n" {
+		t.Fatalf("PsqlDirectQuery=%q err=%v", out, err)
+	}
+	if fr.Count() != 1 {
+		t.Fatalf("expected direct CLI execution, got %d calls", fr.Count())
+	}
+
+	// WithMaintLock unlocks via defer even if fn panics.
+	func() {
+		defer func() { _ = recover() }()
+		d.WithMaintLock(func() {
+			panic("boom")
+		})
+	}()
+	if !d.MaintMu.TryLock() {
+		t.Fatal("MaintMu remained locked after panic inside WithMaintLock")
+	}
+	d.MaintMu.Unlock()
 }
 
 func TestEmitTextfile(t *testing.T) {
@@ -650,7 +687,7 @@ func TestReapOrphanedMaintSessions(t *testing.T) {
 	ctx := context.Background()
 
 	d, _, _ := fixture(t, []testutil.ExecRule{
-		{Substr: "pg_terminate_backend", Out: "t\nf\n t \n\n"},
+		{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "t\nf\n t \n\n"},
 	})
 	n, err := d.ReapOrphanedMaintSessions(ctx, "pg", "postgres", "secret", AppNameMaint, "pg_repack")
 	if err != nil || n != 2 {
@@ -658,7 +695,7 @@ func TestReapOrphanedMaintSessions(t *testing.T) {
 	}
 
 	d, _, _ = fixture(t, []testutil.ExecRule{
-		{Substr: "pg_terminate_backend", Err: errors.New("exec timeout")},
+		{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Err: errors.New("exec timeout")},
 	})
 	if n, err := d.ReapOrphanedMaintSessions(ctx, "pg", "postgres", "secret", AppNameMaint, "pg_repack"); err == nil || n != 0 {
 		t.Fatalf("ReapOrphanedMaintSessions on err = %d, %v; want 0, err", n, err)

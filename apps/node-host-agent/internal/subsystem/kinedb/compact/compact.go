@@ -151,24 +151,28 @@ func (g *Guard) buildChunkDeleteScript(cur, target int64, advanceMarker bool) st
 		if next > target {
 			next = target
 		}
+		loOp := ">"
+		if !advanceMarker && chunks == 0 {
+			loOp = ">="
+		}
 		b.WriteString("DO $$\nDECLARE n int;\nBEGIN\n")
 		if advanceMarker {
-			fmt.Fprintf(&b, "  UPDATE %s SET prev_revision = %d WHERE name = '%s';\n",
+			fmt.Fprintf(&b, "  UPDATE %s SET prev_revision = GREATEST(prev_revision, %d) WHERE name = '%s';\n",
 				t, next, kdeps.CompactRevKey)
 		}
 		fmt.Fprintf(&b, `  DELETE FROM %s AS kv USING (
       SELECT kp.prev_revision AS id FROM %s AS kp
       WHERE kp.name != '%s' AND kp.prev_revision != 0
-        AND kp.id > %d AND kp.id <= %d
+        AND kp.id %s %d AND kp.id <= %d
       UNION ALL
       SELECT kd.id AS id FROM %s AS kd
-      WHERE kd.deleted != 0 AND kd.id > %d AND kd.id <= %d
+      WHERE kd.deleted != 0 AND kd.id %s %d AND kd.id <= %d
   ) AS ks WHERE kv.id = ks.id;
   GET DIAGNOSTICS n = ROW_COUNT;
   INSERT INTO kcg_deleted VALUES (n);
   RAISE NOTICE 'deleted=%%', n;
 END $$;
-`, t, t, kdeps.CompactRevKey, cur, next, t, cur, next)
+`, t, t, kdeps.CompactRevKey, loOp, cur, next, t, loOp, cur, next)
 		cur = next
 	}
 	b.WriteString("SELECT 'deleted=' || n AS deleted FROM kcg_deleted;\n")

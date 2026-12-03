@@ -96,7 +96,7 @@ func probeBatchSQL(table string) string {
 		"SELECT 'seqcliff', COALESCE(MAX(last_value),0), COALESCE(MAX(max_value),0), " +
 		"COALESCE(MAX(data_type::text),'') FROM pg_sequences " +
 		"WHERE schemaname = current_schema() AND sequencename = " + seqNameExpr + "; " +
-		"SELECT 'px', gid FROM pg_prepared_xacts " +
+		"SELECT 'px', database, gid FROM pg_prepared_xacts " +
 		"WHERE database IN ('postgres','kine') " +
 		"AND prepared < now() - interval '" + preparedXactOrphanAge + "'; " +
 		"SELECT 'xmin', 'activity', COALESCE(MAX(age(backend_xmin)), 0) FROM pg_stat_activity " +
@@ -138,7 +138,7 @@ func parseProbeBatch(out string) *probeBatch {
 			b.archLine, b.archSeen, b.hasTags = rest, true, true
 		case "slot":
 			b.slotLines = append(b.slotLines, rest)
-			b.hasTags = true
+			b.slotsSeen, b.hasTags = true, true
 		case "mxid":
 			b.mxidLine, b.mxidSeen, b.hasTags = rest, true, true
 		case "invidx":
@@ -151,13 +151,13 @@ func parseProbeBatch(out string) *probeBatch {
 			b.seqcliffLine, b.seqcliffSeen, b.hasTags = rest, true, true
 		case "px":
 			b.pxLines = append(b.pxLines, rest)
-			b.hasTags = true
+			b.pxSeen, b.hasTags = true, true
 		case "xmin":
 			b.xminLines = append(b.xminLines, rest)
 			b.xminSeen, b.hasTags = true, true
 		}
 	}
-	if b.hasTags {
+	if b.revSeen && b.xminSeen {
 		b.slotsSeen = true
 		b.pxSeen = true
 	}

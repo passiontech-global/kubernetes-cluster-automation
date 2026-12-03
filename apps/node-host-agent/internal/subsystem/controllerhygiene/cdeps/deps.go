@@ -55,6 +55,10 @@ type Deps struct {
 	// the state-journal-unreadable latch on persistent blindness.
 	JournalReads journalwatch.Tracker
 
+	// journalMu guards journalCache for the active Hygiene.Cycle.
+	journalMu    sync.Mutex
+	journalCache map[journalCacheKey]journalCacheEntry
+
 	// WdApplied records the watchdogconf parse the conf-derived knobs
 	// were last refreshed from — BUG-H9's "only move fields that
 	// still carry the previous conf value" rule needs the previous

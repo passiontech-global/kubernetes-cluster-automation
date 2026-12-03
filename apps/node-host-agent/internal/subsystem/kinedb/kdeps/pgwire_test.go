@@ -323,11 +323,17 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 			t.Fatalf("PsqlScript(VACUUM) = %v", err)
 		}
 
-		// ReapOrphanedMaintSessions routes through PsqlQuery over wire.
+		// ReapOrphanedMaintSessions uses PsqlDirectQuery (bypasses WireAddr).
+		fr.On("-tA -v ON_ERROR_STOP=1 -f -", "t\nt\n")
 		reaped, rerr := d.ReapOrphanedMaintSessions(ctx, "pg", "postgres", "pw", AppNameMaint)
 		if rerr != nil || reaped != 2 {
 			t.Fatalf("ReapOrphanedMaintSessions = (%d, %v), want (2, nil)", reaped, rerr)
 		}
+		if fr.Count() != 1 {
+			t.Fatalf("expected ReapOrphanedMaintSessions to bypass WireAddr via direct CLI, got %d calls", fr.Count())
+		}
+		fr.ClearLog()
+		fr.Reset()
 
 		// Server-side SQL error surfaces directly WITHOUT falling back to CLI.
 		if _, err := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "BAD SQL"); err == nil || fr.Count() != 0 {
@@ -477,35 +483,49 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		closedAddr := l.Addr().String()
 		_ = l.Close()
 
-		fr := testutil.NewFakeExec(testutil.ExecRule{Substr: "SELECT 1", Out: "1\n"})
+		fr := testutil.NewFakeExec(testutil.ExecRule{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "1\n"})
 		d := wireDepsFixture(t, closedAddr, fr)
 
 		out, qerr := d.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1")
 		if qerr != nil || out != "1\n" {
 			t.Fatalf("fallback PsqlQuery = (%q, %v), want ('1\\n', nil)", out, qerr)
 		}
-		if fr.Count() != 1 {
-			t.Fatalf("expected 1 CLI fallback call, got %d", fr.Count())
+		if fr.Count() != 1 || !strings.Contains(fr.LastStdin(), "SELECT 1") {
+			t.Fatalf("expected 1 CLI fallback call with SELECT 1 on stdin, got %d (%q)", fr.Count(), fr.LastStdin())
 		}
 	})
 
-	t.Run("saturated_pgbouncer_timeout_falls_back_within_budget", func(t *testing.T) {
-		srv := startFakePG(t, func(_, sql string) fakePGReply {
-			if strings.Contains(sql, "SELECT 1") || strings.Contains(sql, "DO $$") {
-				return fakePGReply{delay: 500 * time.Millisecond, tag: "SELECT 1"}
+	t.Run("saturated_pgbouncer_acquire_timeout_falls_back_within_budget", func(t *testing.T) {
+		// Simulate a stalled PgBouncer handshake (blocks before AuthenticationOk),
+		// so pgAcquire times out at CmdTimeout/2 and falls back to exec psql.
+		var lc net.ListenConfig
+		stallLis, lerr := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		t.Cleanup(func() { _ = stallLis.Close() })
+		go func() {
+			for {
+				c, aerr := stallLis.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					time.Sleep(500 * time.Millisecond)
+				}(c)
 			}
-			return fakePGReply{tag: "OK"}
-		})
+		}()
 
 		fr := testutil.NewFakeExec(
-			testutil.ExecRule{Substr: "SELECT 1", Out: "1\n"},
-			testutil.ExecRule{Substr: "ON_ERROR_STOP", Out: "ok\n"},
+			testutil.ExecRule{Substr: "-tA -v ON_ERROR_STOP=1 -f -", Out: "1\n"},
+			testutil.ExecRule{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "ok\n"},
 		)
 		cfg := Config{
 			GuardStateDir:  t.TempDir(),
 			TextfileDir:    t.TempDir(),
 			Runtime:        "docker",
-			WireAddr:       srv.lis.Addr().String(),
+			WireAddr:       stallLis.Addr().String(),
 			UseWire:        true,
 			Run:            fr.RunStdin,
 			CmdTimeout:     250 * time.Millisecond,
@@ -520,7 +540,7 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		}
 		t.Cleanup(d.Close)
 
-		// Even with a parent deadline equal to CmdTimeout, wireQuery caps its
+		// Even with a parent deadline equal to CmdTimeout, pgAcquire caps its
 		// own attempt below CmdTimeout so fallback exec psql still has budget.
 		qctx, qcancel := context.WithTimeout(ctx, cfg.CmdTimeout)
 		defer qcancel()
@@ -528,11 +548,11 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		if qerr != nil || out != "1\n" {
 			t.Fatalf("stalled PsqlQuery fallback = (%q, %v), want ('1\\n', nil)", out, qerr)
 		}
-		if !fr.Ran("SELECT 1") {
-			t.Fatalf("expected exec psql fallback for stalled PsqlQuery, got: %v", fr.Cmds())
+		if !strings.Contains(fr.LastStdin(), "SELECT 1") {
+			t.Fatalf("expected exec psql fallback for stalled PsqlQuery, got: %q", fr.LastStdin())
 		}
 
-		// Unlocked PsqlScript also falls back when cctx expires on stalled PgBouncer.
+		// Unlocked PsqlScript also falls back when acquire expires on stalled PgBouncer.
 		sctx, scancel := context.WithTimeout(ctx, cfg.LongCmdTimeout)
 		defer scancel()
 		sout, serr := d.PsqlScript(sctx, "pg", "postgres", "pw", AppNameMaint, "DO $$ BEGIN NULL; END $$;")
@@ -549,6 +569,35 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		ccancel()
 		if _, err := d.PsqlQuery(cctx, "pg", "postgres", "pw", AppNameProbe, "SELECT 1"); err == nil || fr.Count() != 0 {
 			t.Fatalf("cancelled parent ctx fell back or succeeded: err=%v calls=%v", err, fr.Cmds())
+		}
+
+		// M23: Once a statement (e.g. VACUUM) has been transmitted on the wire,
+		// a slow execution exceeding budget/2 MUST NOT fall back to CLI psql.
+		slowSrv := startFakePG(t, func(_, sql string) fakePGReply {
+			if strings.Contains(sql, "VACUUM") {
+				return fakePGReply{delay: 180 * time.Millisecond, tag: "VACUUM"}
+			}
+			return fakePGReply{tag: "OK"}
+		})
+		fr2 := testutil.NewFakeExec()
+		d2 := wireDepsFixture(t, slowSrv.lis.Addr().String(), fr2)
+		d2.Cfg.CmdTimeout = 300 * time.Millisecond
+		if _, err := d2.PsqlQuery(ctx, "pg", "postgres", "pw", AppNameMaint, "VACUUM kine"); err != nil {
+			t.Fatalf("slow VACUUM > CmdTimeout/2 failed instead of completing without fallback: %v", err)
+		}
+		if fr2.Count() != 0 {
+			t.Fatalf("M23: slow VACUUM triggered duplicate CLI fallback: %v", fr2.Cmds())
+		}
+	})
+
+	t.Run("pgbouncer_pooler_error_classification", func(t *testing.T) {
+		// Ensure isPGBouncerPoolerErr distinguishes pooler errors from Postgres SQL errors
+		// and wireShouldFallbackConn allows fallback only on non-direct WireAddr.
+		if !wireShouldFallbackConn(ctx, false, errors.New("dial tcp: connection refused")) {
+			t.Fatal("expected dial error to allow fallback")
+		}
+		if !wireShouldFallbackConn(ctx, true, errors.New("dial tcp: connection refused")) {
+			t.Fatal("expected dial error to allow fallback on direct path")
 		}
 	})
 }

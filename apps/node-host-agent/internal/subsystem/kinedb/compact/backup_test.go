@@ -86,7 +86,7 @@ func TestBackupVerifyCreatesWhenStale(t *testing.T) {
 	note := func(s string) { notes = append(notes, s) }
 	k.backupVerify(context.Background(), "pg", "postgres", "secret", res, note)
 	j := fr.Joined()
-	if !strings.Contains(j, "pg_dump -Fc") ||
+	if !strings.Contains(j, "pg_dump -Fc -h 127.0.0.1") ||
 		!strings.Contains(j, "pg_restore -l") ||
 		!strings.Contains(j, "cp pg:") {
 		t.Fatalf("backup pipeline not run:\n%s", j)
@@ -436,9 +436,9 @@ func TestBackupVerifyPassesPGAppNameAndReleasesLock(t *testing.T) {
 		case strings.Contains(stdin, "pg_try_advisory_lock"):
 			<-ctx.Done()
 			return "", ctx.Err()
-		case strings.Contains(joined, "pg_locks"):
+		case strings.Contains(stdin, "pg_locks"):
 			return "1\n", nil
-		case strings.Contains(joined, "pg_terminate_backend"):
+		case strings.Contains(stdin, "pg_terminate_backend"):
 			termDone = true
 			return "t\n", nil
 		case strings.Contains(joined, "pg_dump"):
@@ -535,12 +535,12 @@ func TestBackupVerifyReleasesLockAndReapsOrphanOnDumpTimeout(t *testing.T) {
 		case strings.Contains(stdin, "pg_try_advisory_lock"):
 			<-ctx.Done()
 			return "", ctx.Err()
-		case strings.Contains(joined, "pg_locks"):
+		case strings.Contains(stdin, "pg_locks"):
 			return "1\n", nil
-		case strings.Contains(joined, "pg_terminate_backend") && strings.Contains(joined, "-hold-"):
+		case strings.Contains(stdin, "pg_terminate_backend") && strings.Contains(stdin, "-hold-"):
 			termSawApp = true
 			return "t\n", nil
-		case strings.Contains(joined, "pg_terminate_backend") && strings.Contains(joined, "'pg_dump'"):
+		case strings.Contains(stdin, "pg_terminate_backend") && strings.Contains(stdin, "'pg_dump'"):
 			reapSawPgDump = true
 			return "t\n", nil
 		case strings.Contains(joined, "pg_dump -Fc"):
@@ -695,7 +695,7 @@ func TestBackupVerifyRejectsInvalidMktempAndUsesUmaskAndWithoutCancelCleanup(t *
 			case strings.Contains(stdin, "pg_try_advisory_lock"):
 				<-cctx.Done()
 				return "", cctx.Err()
-			case strings.Contains(joined, "pg_locks"):
+			case strings.Contains(stdin, "pg_locks"):
 				return "1\n", nil
 			case strings.Contains(joined, "sh -c") && strings.Contains(joined, "pg_dump -Fc"):
 				dumpArgv = append([]string(nil), argv...)

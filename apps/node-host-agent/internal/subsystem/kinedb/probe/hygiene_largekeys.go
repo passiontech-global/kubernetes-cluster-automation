@@ -31,7 +31,7 @@ func (p *Probe) hygieneLargeKeys(ctx context.Context, pg, user, pass string,
 	if p.d.Cfg.ReadOnly {
 		return
 	}
-	if !p.d.GuardRateOK(largeKeysFile, largeKeysBudget) {
+	if !p.d.GuardRateTrySpend(largeKeysFile, largeKeysBudget) {
 		return // inside the 15m window — cached rows still emit
 	}
 	// `bytes|name` field order: name lands LAST so a key containing
@@ -47,7 +47,6 @@ func (p *Probe) hygieneLargeKeys(ctx context.Context, pg, user, pass string,
 		note(fmt.Sprintf("large-keys-fail: %v", err))
 		return
 	}
-	p.d.GuardRateSpend(largeKeysFile)
 	var rows []largeKeyRow
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		if line == "" {

@@ -362,9 +362,10 @@ func (c *StorageCheck) runLargeObjectScan(ctx context.Context) {
 func sqlite3KineLargeObjects(ctx context.Context, dbPath string) ([]KineLargeObject, error) {
 	r, hostDB := sqlite3Host(hostRootFromCtx(ctx), dbPath)
 	out, err := r.ExecCombinedBounded(ctx, hostexec.NSAll,
-		kineLargeObjectsBudget, "sqlite3", hostDB,
-		"PRAGMA busy_timeout=5000; SELECT name, length(value) "+
-			"FROM kine WHERE deleted = 0 ORDER BY length(value) DESC LIMIT 10;")
+		kineLargeObjectsBudget, "sqlite3", "-readonly", hostDB,
+		"PRAGMA busy_timeout=5000; "+
+			"WITH latest AS (SELECT name, value, deleted, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS rn FROM kine) "+
+			"SELECT length(value), name FROM latest WHERE rn = 1 AND deleted = 0 ORDER BY length(value) DESC LIMIT 10;")
 	if err != nil {
 		if sqlite3Missing(err, out) {
 			return nil, ErrNoSQLite3
@@ -377,7 +378,7 @@ func sqlite3KineLargeObjects(ctx context.Context, dbPath string) ([]KineLargeObj
 		if line == "" {
 			continue
 		}
-		name, size, ok := strings.Cut(line, "|")
+		size, name, ok := strings.Cut(line, "|")
 		if !ok {
 			continue
 		}

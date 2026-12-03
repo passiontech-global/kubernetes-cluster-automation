@@ -38,6 +38,7 @@ func RunCheckCLI(ctx context.Context, cfg Config, out io.Writer) int {
 		_, _ = fmt.Fprintln(out, "check-kine-db: init:", err)
 		return 1
 	}
+	defer k.Close()
 	host, _ := os.Hostname()
 	_, _ = fmt.Fprintf(out, "== kine DB probe on %s (runtime=%s) ==\n",
 		host, k.Cfg.Runtime)

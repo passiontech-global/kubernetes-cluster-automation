@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
@@ -65,15 +66,30 @@ func (c *DriftCheck) emitSAPubFingerprint() {
 }
 
 // DriftCheck is the pki-cert-drift PKI reload drift detector as a
-// Check — stateless: per-pair streaks live in the
-// consecutive-cp-cert-stale-<i> counters.
+// Check — per-pair streaks live in consecutive-cp-cert-stale-<i>
+// counters, while pinnedPairs remembers which pairs drifted in an
+// active episode so an unrelated dead socket cannot pin the latch.
 type DriftCheck struct {
-	d         *cdeps.Deps
-	certCache procfs.PinnedFileCache[*x509.Certificate]
+	d           *cdeps.Deps
+	certCache   procfs.PinnedFileCache[*x509.Certificate]
+	pinnedPairs map[int]bool
 }
 
 // Name returns the check label / log context.
 func (c *DriftCheck) Name() string { return cdeps.CheckPKIDrift }
+
+func (c *DriftCheck) skipPort2379Pair(pair cdeps.PKIDriftPair) bool {
+	if !strings.HasSuffix(pair.Addr, ":2379") {
+		return false
+	}
+	etcdPID := c.d.Proc.FindByCommInCgroup("etcd", cdeps.K0sControllerCgroupSubstr)
+	kineStandalonePID := c.d.Proc.FindByCommInCgroup("kine", cdeps.KineServiceCgroupSubstr)
+	kineEmbeddedPID := c.d.Proc.FindByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
+	if pair.Unit == cdeps.KineServiceCgroupSubstr {
+		return etcdPID != 0 && kineStandalonePID == 0
+	}
+	return etcdPID == 0 && (kineStandalonePID != 0 || kineEmbeddedPID != 0)
+}
 
 // Run — pki-cert-drift. For each pair: read the on-disk leaf and the
 // socket-presented leaf; drift means the file describes a NEWER cert
@@ -85,14 +101,23 @@ func (c *DriftCheck) Name() string { return cdeps.CheckPKIDrift }
 // when a pair fails early.
 func (c *DriftCheck) Run(ctx context.Context) {
 	c.emitSAPubFingerprint()
+	if c.pinnedPairs == nil {
+		c.pinnedPairs = make(map[int]bool)
+	}
 	anyDrift := false
-	anyInconclusive := false
+	anyPinnedInconclusive := false
 	for i, pair := range c.d.Cfg.PKIDrift.Pairs {
 		ctr := cdeps.FileCtrPKIDriftPre + strconv.Itoa(i)
+		if c.skipPort2379Pair(pair) {
+			delete(c.pinnedPairs, i)
+			c.d.State.ResetCounter(ctr)
+			continue
+		}
 		disk, err := c.readLeafCertCached(pair.CertFile)
 		if err != nil {
 			// Cert absent — not a controller / pair not deployed on
 			// this host. Reset rather than carry a stale count.
+			delete(c.pinnedPairs, i)
 			c.d.State.ResetCounter(ctr)
 			continue
 		}
@@ -100,15 +125,20 @@ func (c *DriftCheck) Run(ctx context.Context) {
 		if err != nil {
 			// Socket down is someone else's check — the drift
 			// comparison is inconclusive, not evidence; preserve the
-			// streak counter and avoid clearing an active latch.
-			anyInconclusive = true
+			// streak counter and only keep an active latch pinned if
+			// THIS pair already drifted or holds an active streak.
+			if c.pinnedPairs[i] || c.d.State.Counter(ctr) > 0 {
+				anyPinnedInconclusive = true
+			}
 			continue
 		}
 		if !CertNewerThan(disk, sock) {
+			delete(c.pinnedPairs, i)
 			c.d.State.ResetCounter(ctr)
 			continue
 		}
 		anyDrift = true
+		c.pinnedPairs[i] = true
 		n := c.d.State.Incr(ctr)
 		if n < c.d.StreakCycles(c.d.Cfg.PKIDrift.Cycles) {
 			continue
@@ -142,7 +172,7 @@ func (c *DriftCheck) Run(ctx context.Context) {
 			BeforeRestart: func() { c.d.State.ResetCounter(ctr) },
 		})
 	}
-	if !anyDrift && !anyInconclusive {
+	if !anyDrift && !anyPinnedInconclusive {
 		c.d.StateExit(cdeps.StatePKIReloadStale)
 	}
 	c.d.Cycles.WithLabelValues(cdeps.CheckPKIDrift, "ok").Inc()

@@ -239,9 +239,9 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 		return err
 	}
 	prDir := filepath.Join(sc, "pr")
-	if fi, err := os.Lstat(prDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	if fi, err := os.Lstat(prDir); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
 		if err := os.Remove(prDir); err != nil {
-			return fmt.Errorf("remove symlink %s: %w", prDir, err)
+			return fmt.Errorf("remove non-dir %s: %w", prDir, err)
 		}
 	}
 	if err := wipeExcept(ctx, prDir, persistentSet); err != nil {
@@ -269,9 +269,9 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 	// Signal in-container ci-tool cache_evict that host concoursecache
 	// owns eviction asynchronously.
 	markerPath := filepath.Join(sc, HostPrunedMarker)
-	if fi, err := os.Lstat(markerPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if err := os.Remove(markerPath); err != nil {
-			return fmt.Errorf("remove marker symlink %s: %w", markerPath, err)
+	if fi, err := os.Lstat(markerPath); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir()) {
+		if err := os.RemoveAll(markerPath); err != nil {
+			return fmt.Errorf("remove marker %s: %w", markerPath, err)
 		}
 	}
 	if err := fsx.WriteFile(markerPath, []byte("host-pruned\n"), fsx.Opts{Mode: 0o644}); err != nil {
@@ -289,24 +289,32 @@ func WorkerInit(ctx context.Context, cfg Config) error {
 		filepath.Join(cfg.RuncDir, "runc.real"), 0o755); err != nil {
 		return fmt.Errorf("install runc.real: %w", err)
 	}
-	src := cfg.WrapperSource
-	if src == "" {
-		var err error
-		if src, err = os.Executable(); err != nil {
-			return fmt.Errorf("resolve wrapper source: %w", err)
-		}
-		// A binary deleted while running (upgrade + exec of the new
-		// build, or a tmpfs BinaryPluginDir) reports
-		// "/path/runc (deleted)" via /proc/self/exe — copying that
-		// literal path fails. Strip the kernel annotation; the fd
-		// still reads the live inode.
-		src = strings.TrimSuffix(src, " (deleted)")
+	src, err := resolveWrapperSource(cfg.WrapperSource, os.Executable)
+	if err != nil {
+		return fmt.Errorf("resolve wrapper source: %w", err)
 	}
 	if err := copyFileAtomic(src,
 		filepath.Join(cfg.RuncDir, "runc"), 0o755); err != nil {
 		return fmt.Errorf("install runc wrapper: %w", err)
 	}
 	return nil
+}
+
+func resolveWrapperSource(override string, exeFn func() (string, error)) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	src, err := exeFn()
+	if err != nil {
+		return "", err
+	}
+	// A binary deleted/replaced while running reports "<path> (deleted)"
+	// via /proc/self/exe. Stripping " (deleted)" would read the new/absent
+	// path on disk instead of the running inode; open /proc/self/exe directly.
+	if strings.HasSuffix(src, " (deleted)") {
+		return "/proc/self/exe", nil
+	}
+	return src, nil
 }
 
 // wipeExcept is `for d in <dir>/*; keep || rm -rf "$d"`: removes every

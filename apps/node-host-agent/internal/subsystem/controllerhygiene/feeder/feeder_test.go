@@ -638,3 +638,54 @@ func TestRemediateG4bHoldCancelsPromptly(t *testing.T) {
 		t.Fatalf("restarted after cancelled hold: %d", e.RstN())
 	}
 }
+
+func TestRemediateG4AndG4bUseHubPeerAPIWithoutPeerFile(t *testing.T) {
+	t.Run("G4_peer_alive", func(t *testing.T) {
+		e := fixture(t)
+		_ = os.Remove(e.H.Cfg.Feeder.RemediatePeerFile)
+		e.H.Cfg.Hub.PeerAPI = "10.0.0.2:6443"
+		e.SetActive("k0scontroller.service", "active")
+		e.SetUnitStart("k0scontroller.service", time.Hour)
+		e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
+		e.Alive["https://10.0.0.2:6443/readyz"] = true
+
+		e.H.Feeder().RunRemediate(context.Background())
+		if e.RstN() != 1 {
+			t.Fatalf("restarts=%d want 1", e.RstN())
+		}
+		if e.CountLogLines("G4: peer https://10.0.0.2:6443/readyz alive") == 0 {
+			t.Fatalf("G4 Hub.PeerAPI fallback not logged:\n%s", e.LogLines())
+		}
+	})
+
+	t.Run("G4b_secondary_holds_via_HubPeerAPI", func(t *testing.T) {
+		e := fixture(t)
+		_ = os.Remove(e.H.Cfg.Feeder.RemediatePeerFile)
+		e.H.Cfg.Hub.SelfAPI = "https://10.0.0.9:6443"
+		e.H.Cfg.Hub.PeerAPI = "https://10.0.0.2:6443"
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		held := false
+		e.H.Cfg.SleepFn = func(d time.Duration) {
+			if d >= 30*time.Second {
+				held = true
+				cancel()
+			}
+		}
+		e.SetActive("k0scontroller.service", "active")
+		e.SetUnitStart("k0scontroller.service", time.Hour)
+		e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
+		e.Alive["https://10.0.0.2:6443/readyz"] = false
+
+		e.H.Feeder().RunRemediate(ctx)
+		if !held {
+			t.Fatalf("G4b hold did not run:\n%s", e.LogLines())
+		}
+		if e.RstN() != 0 {
+			t.Fatalf("restarted after cancelled G4b Hub.PeerAPI hold: %d", e.RstN())
+		}
+		if e.CountLogLines("G4b: secondary controller") == 0 {
+			t.Fatalf("G4b hold did not engage without peer file:\n%s", e.LogLines())
+		}
+	})
+}

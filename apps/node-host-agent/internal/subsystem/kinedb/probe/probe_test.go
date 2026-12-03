@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -462,7 +464,7 @@ func countDirectReadOnlyPsqlCalls(cmds [][]string) int {
 	n := 0
 	for _, argv := range cmds {
 		joined := strings.Join(argv, " ")
-		if strings.Contains(joined, "psql -h 127.0.0.1 -U postgres -d postgres -tAc ") &&
+		if strings.Contains(joined, "psql -h 127.0.0.1 -U postgres -d postgres -tA -v ON_ERROR_STOP=1 -f -") &&
 			!strings.Contains(joined, "pg_terminate_backend") &&
 			!strings.Contains(joined, "FROM pg_stat_activity WHERE datname IN ('postgres', 'kine') AND ((application_name") &&
 			!strings.Contains(joined, "FROM pg_stat_activity WHERE datname IN ('postgres', 'kine') AND (((") {
@@ -579,12 +581,18 @@ func TestProbeBatchPartialFailureFallbackAndNoBackendEnvRetry(t *testing.T) {
 }
 
 func TestParseProbeBatchEdgeCases(t *testing.T) {
-	b := parseProbeBatch("rev|100|50|90\npx|gid|with|pipes\n")
+	b := parseProbeBatch("rev|100|50|90\npx|postgres|gid|with|pipes\nxmin|activity|1\n")
 	if !b.hasTags || !b.slotsSeen || !b.pxSeen {
 		t.Fatalf("expected tagged empty-slot/px flags set: %+v", b)
 	}
-	if len(b.pxLines) != 1 || b.pxLines[0] != "gid|with|pipes" {
+	if len(b.pxLines) != 1 || b.pxLines[0] != "postgres|gid|with|pipes" {
 		t.Fatalf("Strings.Cut failed to preserve pipe in GID: %v", b.pxLines)
+	}
+	// C3: xmin-only output (simulating truncated psql -c last-statement output)
+	// must NOT mark zero-row sections (slotsSeen, pxSeen) as seen.
+	xminOnly := parseProbeBatch("xmin|activity|10\nxmin|replication|0\n")
+	if !xminOnly.xminSeen || xminOnly.slotsSeen || xminOnly.pxSeen || xminOnly.revSeen {
+		t.Fatalf("xmin-only output falsely marked zero-row sections seen: %+v", xminOnly)
 	}
 	untagged := parseProbeBatch("1000|200|290\n")
 	if untagged.hasTags || untagged.revSeen || untagged.slotsSeen || untagged.pxSeen {
@@ -672,4 +680,108 @@ func TestPgbouncerCreds(t *testing.T) {
 			t.Fatalf("got (%q, %q, %v), want (pgb_stats, secret123, true)", u, pass, ok)
 		}
 	})
+}
+
+// H15: When PgBouncer (WireAddr) returns a *pgconn.PgError (e.g. query_wait_timeout),
+// CheckBackendEnv must bypass WireAddr via PsqlDirectQuery so direct Postgres health
+// still reports 1 and self-heal triggers (saturated, authWedge, starved) remain armed.
+func TestCheckBackendEnvDirectBypassPgBouncer(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, aerr := lis.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n < 4 || n > 65536 {
+						return
+					}
+					pay := make([]byte, n)
+					if _, rerr := io.ReadFull(r, pay); rerr != nil {
+						return
+					}
+					if binary.BigEndian.Uint32(pay[:4]) == 80877103 {
+						_, _ = conn.Write([]byte{'N'})
+						continue
+					}
+					break
+				}
+				// AuthOK + ReadyForQuery, then fail every query with PgBouncer PgError.
+				writeMsg := func(typ byte, body []byte) {
+					var hdr [5]byte
+					hdr[0] = typ
+					binary.BigEndian.PutUint32(hdr[1:], uint32(len(body)+4))
+					_, _ = conn.Write(hdr[:])
+					_, _ = conn.Write(body)
+				}
+				writeMsg('R', []byte{0, 0, 0, 0})
+				writeMsg('Z', []byte{'I'})
+				for {
+					mt, rerr := r.ReadByte()
+					if rerr != nil {
+						return
+					}
+					var lb [4]byte
+					if _, rerr := io.ReadFull(r, lb[:]); rerr != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint32(lb[:])) - 4
+					if n > 0 {
+						if _, rerr := io.CopyN(io.Discard, r, int64(n)); rerr != nil {
+							return
+						}
+					}
+					if mt == 'X' {
+						return
+					}
+					var eb []byte
+					eb = append(eb, 'S')
+					eb = append(eb, "ERROR\x00"...)
+					eb = append(eb, 'C')
+					eb = append(eb, "08P01\x00"...)
+					eb = append(eb, 'M')
+					eb = append(eb, "query_wait_timeout\x00"...)
+					eb = append(eb, 0)
+					writeMsg('E', eb)
+					writeMsg('Z', []byte{'I'})
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = lis.Close()
+		wg.Wait()
+	})
+
+	cfg, _, _ := kdepstest.Config(t, kdepstest.ProbeOKRules)
+	cfg.WireAddr = lis.Addr().String()
+	cfg.UseWire = true
+	d := kdepstest.Deps(t, cfg)
+	t.Cleanup(d.Close)
+	p := New(d)
+
+	res := &Result{Checks: map[string]int64{}}
+	p.probeAppChecks(context.Background(), "pg", "pgb", "postgres", "secret", res, func(string) {})
+	if res.Checks[CheckBackendEnv] != 1 {
+		t.Fatalf("expected CheckBackendEnv=1 via PsqlDirectQuery despite PgBouncer query_wait_timeout on WireAddr, got %d",
+			res.Checks[CheckBackendEnv])
+	}
 }

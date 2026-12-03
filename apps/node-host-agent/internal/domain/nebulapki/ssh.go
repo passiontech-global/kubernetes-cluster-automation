@@ -93,6 +93,9 @@ func KnownHostsVerify(keyPath string, insecure bool) (func(hostname string, key 
 // FetchHostPub connects to j over SSH (via j.ProxyJump when set) and
 // reads /etc/nebula/<nebulaNet>/host.pub.
 func FetchHostPub(ctx context.Context, j SignJob, nebulaNet, keyPath string, insecure bool) (string, error) {
+	if !nebulaNetRe.MatchString(nebulaNet) {
+		return "", fmt.Errorf("invalid nebula net %q", nebulaNet)
+	}
 	if j.IP == "" {
 		return "", errors.New("no ip in registry")
 	}

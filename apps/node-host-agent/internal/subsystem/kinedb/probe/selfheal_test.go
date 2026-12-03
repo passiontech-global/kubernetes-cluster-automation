@@ -128,7 +128,7 @@ func TestPGBSaturationSkipsRestartWhenBackendEnvFails(t *testing.T) {
 		"postgres|postgres|10|50|5|0|0|0|0|15|0|transaction\n"
 	k, fr, _ := starveFixture(t, satPoolsOut)
 	// Direct backend_env login fails (max_connections exhausted on :5432).
-	fr.FailOn("-h 127.0.0.1 -U postgres -d postgres -tAc select 1",
+	fr.FailOn("-h 127.0.0.1 -U postgres -d postgres -tA -v ON_ERROR_STOP=1 -f - select 1",
 		errors.New("FATAL: sorry, too many clients already"))
 	res := k.Cycle(context.Background())
 	if res.Checks[CheckBackendEnv] != 0 {
@@ -156,9 +156,9 @@ func TestPGBStarveOnQueueWithNoActiveConns(t *testing.T) {
 func TestPGBStarveNotCountedWhenBackendBroken(t *testing.T) {
 	k, fr, _ := starveFixture(t, starvePoolsOut)
 	// The backend-env check is the ONLY query ending in
-	// `-tAc select 1` over the loopback psql path — fail it alone
+	// `select 1` over the loopback psql path — fail it alone
 	// (e2e through the pooler keeps succeeding).
-	fr.FailOn("-h 127.0.0.1 -U postgres -d postgres -tAc select 1",
+	fr.FailOn("-h 127.0.0.1 -U postgres -d postgres -tA -v ON_ERROR_STOP=1 -f - select 1",
 		errors.New("password authentication failed"))
 	for i := 0; i < 3; i++ {
 		k.Cycle(context.Background())

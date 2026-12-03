@@ -797,3 +797,49 @@ func TestRunUIDPreconditionsAndMultiPageStop(t *testing.T) {
 		t.Fatalf("DELETE missing UID precondition body: %s", deleteBody)
 	}
 }
+
+func TestRunTrimsTrailingSlashAndPreservesTargetsOn410Continue(t *testing.T) {
+	var deletedPaths []string
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.RequestURI(), "//") {
+			t.Errorf("double slash in request URI: %s", r.URL.RequestURI())
+		}
+		switch {
+		case r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet:
+			if r.URL.Query().Get("continue") == "expired-token" {
+				w.WriteHeader(http.StatusGone)
+				_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":410}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{
+				"metadata": map[string]any{"continue": "expired-token"},
+				"items": []any{
+					map[string]any{"metadata": map[string]any{
+						"namespace": "default", "name": "page1-old", "uid": "uid-1",
+						"creationTimestamp": "2020-01-01T00:00:00Z"}},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") && r.Method == http.MethodDelete:
+			mu.Lock()
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	cutoff, _ := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
+	if err := Run(context.Background(), Config{
+		API: srv.URL + "/", Client: srv.Client(), Workers: 1,
+	}, cutoff, &out); err != nil {
+		t.Fatalf("Run failed on mid-pagination 410 Gone: %v", err)
+	}
+	if len(deletedPaths) != 1 || deletedPaths[0] != "/api/v1/namespaces/default/events/page1-old" {
+		t.Fatalf("deletedPaths=%v want page1-old preserved and deleted", deletedPaths)
+	}
+}

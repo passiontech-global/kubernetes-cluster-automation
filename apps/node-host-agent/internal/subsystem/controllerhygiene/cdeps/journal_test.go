@@ -281,3 +281,30 @@ func TestJournalSinceLayout(t *testing.T) {
 		t.Fatalf("since layout rendered %q", got)
 	}
 }
+
+func TestJournalCycleCacheDeduplicatesIdenticalReads(t *testing.T) {
+	d, script, calls := newJournalDeps(t)
+	script("cached-output\n", nil, "", nil)
+	since := time.Date(2026, 3, 4, 5, 6, 7, 123, time.UTC)
+
+	d.BeginJournalCycle()
+	out1, err1 := d.JournalTextGrep(context.Background(), since, "needle")
+	out2, err2 := d.JournalTextGrep(context.Background(), since, "needle")
+	out3, err3 := d.JournalTextGrep(context.Background(), since, "other")
+	d.EndJournalCycle()
+
+	if err1 != nil || err2 != nil || err3 != nil || out1 != "cached-output\n" || out2 != out1 {
+		t.Fatalf("got (%q,%v), (%q,%v), (%q,%v)", out1, err1, out2, err2, out3, err3)
+	}
+	if len(calls()) != 2 {
+		t.Fatalf("host exec calls=%d want 2 (cached same pattern + separate pattern)", len(calls()))
+	}
+
+	// After EndJournalCycle, reads bypass the old cycle cache.
+	if _, err := d.JournalTextGrep(context.Background(), since, "needle"); err != nil {
+		t.Fatalf("post-cycle read failed: %v", err)
+	}
+	if len(calls()) != 3 {
+		t.Fatalf("post-cycle host exec calls=%d want 3", len(calls()))
+	}
+}

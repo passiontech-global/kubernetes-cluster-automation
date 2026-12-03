@@ -191,7 +191,7 @@ func TestMaintCycleReindexFailure(t *testing.T) {
 		{Substr: "inspect", Out: "true"},
 		// The reindex rides the locked psql script — a script failure
 		// (lock timeout etc.) aborts via ON_ERROR_STOP.
-		{Substr: "ON_ERROR_STOP", Err: errors.New("lock timeout")},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Err: errors.New("lock timeout")},
 		{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
 	})
 	res := k.Cycle(context.Background())
@@ -279,15 +279,15 @@ func TestMaintReapsInvalidIndexes(t *testing.T) {
 		if strings.Contains(s, "DROP INDEX CONCURRENTLY") && dropIdx < 0 {
 			dropIdx = i
 		}
-		if strings.Contains(s, "ON_ERROR_STOP") && reindexIdx < 0 {
+		if strings.Contains(s, "REINDEX TABLE CONCURRENTLY") && reindexIdx < 0 {
 			reindexIdx = i
 		}
 	}
 	if dropIdx < 0 || reindexIdx < 0 || dropIdx > reindexIdx {
 		t.Fatalf("reaper ordering wrong (drop=%d reindex=%d)", dropIdx, reindexIdx)
 	}
-	if !strings.Contains(fr.LastStdin(), `REINDEX TABLE CONCURRENTLY "kine"`) {
-		t.Fatalf("heavy script missing reindex:\n%s", fr.LastStdin())
+	if !strings.Contains(fr.Joined(), `REINDEX TABLE CONCURRENTLY "kine"`) {
+		t.Fatalf("heavy script missing reindex:\n%s", fr.Joined())
 	}
 }
 
@@ -346,12 +346,8 @@ func TestMaintEpochFreshSkipsHeavyBlock(t *testing.T) {
 	if res.heapBytes != 300000000 || !res.statsOK {
 		t.Fatalf("cheap stats must still land: %+v", res)
 	}
-	// The heavy script rides psql stdin — LastStdin() empty proves no
-	// REINDEX/FREEZE script ran; the repack exec would show on argv.
-	if ls := fr.LastStdin(); ls != "" {
-		t.Fatalf("heavy psql script ran inside the 24h window:\n%s", ls)
-	}
-	if j := fr.Joined(); strings.Contains(j, "pg_repack") ||
+	if j := fr.Joined(); strings.Contains(j, "REINDEX TABLE CONCURRENTLY") ||
+		strings.Contains(j, "pg_repack") ||
 		strings.Contains(j, "VACUUM (") {
 		t.Fatalf("heavy exec ran inside the 24h window:\n%s", j)
 	}
@@ -378,8 +374,8 @@ func TestMaintEpochStaleRunsAndStamps(t *testing.T) {
 	if !res.okReindex || res.repackState != "skipped" {
 		t.Fatalf("res=%+v", res)
 	}
-	if ls := fr.LastStdin(); !strings.Contains(ls, `REINDEX TABLE CONCURRENTLY "kine"`) {
-		t.Fatalf("stale epoch must not gate the heavy block:\n%s", ls)
+	if j := fr.Joined(); !strings.Contains(j, `REINDEX TABLE CONCURRENTLY "kine"`) {
+		t.Fatalf("stale epoch must not gate the heavy block:\n%s", j)
 	}
 	sec, err := kdeps.ReadIntFile(epochPath(t, dir))
 	if err != nil || sec != kdepstest.TestNow {
@@ -399,8 +395,8 @@ func TestMaintEpochMissingRunsHeavy(t *testing.T) {
 	if !res.okReindex {
 		t.Fatalf("res=%+v", res)
 	}
-	if ls := fr.LastStdin(); !strings.Contains(ls, `REINDEX TABLE CONCURRENTLY "kine"`) {
-		t.Fatalf("first run must go heavy:\n%s", ls)
+	if j := fr.Joined(); !strings.Contains(j, `REINDEX TABLE CONCURRENTLY "kine"`) {
+		t.Fatalf("first run must go heavy:\n%s", j)
 	}
 	sec, err := kdeps.ReadIntFile(epochPath(t, dir))
 	if err != nil || sec != kdepstest.TestNow {
@@ -451,7 +447,7 @@ func TestMaintEpochStampsAfterRepack(t *testing.T) {
 func TestMaintEpochNotStampedOnReindexFailure(t *testing.T) {
 	k, _, dir := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Err: errors.New("lock timeout")},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Err: errors.New("lock timeout")},
 		{Substr: "pg_indexes_size", Out: "100000000|4857600|10|90\n"},
 	})
 	res := k.Cycle(context.Background())
@@ -484,8 +480,8 @@ func TestMaintEpochGraceRunsNearBoundary(t *testing.T) {
 	if !res.okReindex || res.repackState != "skipped" {
 		t.Fatalf("res=%+v", res)
 	}
-	if ls := fr.LastStdin(); !strings.Contains(ls, `REINDEX TABLE CONCURRENTLY "kine"`) {
-		t.Fatalf("grace-band epoch must not gate the heavy block:\n%s", ls)
+	if j := fr.Joined(); !strings.Contains(j, `REINDEX TABLE CONCURRENTLY "kine"`) {
+		t.Fatalf("grace-band epoch must not gate the heavy block:\n%s", j)
 	}
 	// Running it re-stamps — the boundary restart cannot loop.
 	sec, err := kdeps.ReadIntFile(epochPath(t, dir))
@@ -500,8 +496,8 @@ func TestMaintEpochGraceRunsNearBoundary(t *testing.T) {
 	if res2.repackState != "skipped" || res2.freezeState != "skipped" {
 		t.Fatalf("inside-window run must skip: %+v", res2)
 	}
-	if ls := fr2.LastStdin(); ls != "" {
-		t.Fatalf("heavy script ran inside the skip window:\n%s", ls)
+	if j := fr2.Joined(); strings.Contains(j, "REINDEX TABLE CONCURRENTLY") {
+		t.Fatalf("heavy script ran inside the skip window:\n%s", j)
 	}
 }
 
@@ -567,7 +563,7 @@ func TestMaintFallbackVacuumFail(t *testing.T) {
 // repack still runs this cycle.
 func TestMaintLockProbeFailContinues(t *testing.T) {
 	k, fr, _ := fixture(t, maintBloatRules)
-	fr.FailOn("ON_ERROR_STOP", errors.New("psql died"))
+	fr.FailOn("-d postgres -v ON_ERROR_STOP=1", errors.New("psql died"))
 	res := k.Cycle(context.Background())
 	if res.repackState != "done" || !res.okRepack {
 		t.Fatalf("res=%+v", res)
@@ -581,7 +577,7 @@ func TestMaintLockProbeFailContinues(t *testing.T) {
 // untouched, repack state skipped-lock-busy, okRepack stays true.
 func TestMaintLockBusySkipsRepack(t *testing.T) {
 	k, fr, _ := fixture(t, maintBloatRules)
-	fr.On("ON_ERROR_STOP", kdeps.LockBusyMarker+"\n")
+	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
 	res := k.Cycle(context.Background())
 	if res.repackState != "skipped-lock-busy" || !res.okRepack {
 		t.Fatalf("res=%+v notes=%v", res, res.notes)
@@ -821,15 +817,15 @@ func TestMaintCooldownBackwardClockSelfHeals(t *testing.T) {
 		// Advance past maintEpochWindow (22h + 1s, still < 48h): heavy block must run.
 		now = now.Add(maintEpochWindow + time.Second)
 		k.Cycle(context.Background())
-		if !strings.Contains(fr.LastStdin(), `REINDEX TABLE CONCURRENTLY "kine"`) {
-			t.Fatalf("healed epoch stayed starved after maintEpochWindow:\n%s", fr.LastStdin())
+		if !strings.Contains(fr.Joined(), `REINDEX TABLE CONCURRENTLY "kine"`) {
+			t.Fatalf("healed epoch stayed starved after maintEpochWindow:\n%s", fr.Joined())
 		}
 	})
 
 	t.Run("urgentReindex", func(t *testing.T) {
 		now := time.Unix(kdepstest.TestNow, 0)
 		k, _, dir := fixture(t, []testutil.ExecRule{
-			{Substr: "ON_ERROR_STOP", Out: "REINDEX\n"},
+			{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "REINDEX\n"},
 		})
 		k.d.Cfg.Clock.Set(func() time.Time { return now })
 		ep := filepath.Join(dir, "guard", urgentReindexFile)
@@ -897,7 +893,7 @@ func TestMaintDropRepackLeftoversOrderAndGuard(t *testing.T) {
 	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
 		joined := strings.Join(argv, " ")
 		switch {
-		case strings.Contains(joined, "pg_locks"):
+		case strings.Contains(stdin, "pg_locks"):
 			record("hold-lock")
 		case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
 			record("drop-leftovers")
@@ -947,13 +943,12 @@ func TestMaintTimeoutCleanupSurvivesExpiredParentCtx(t *testing.T) {
 		reaped, dropped := false, false
 		next := k.d.Cfg.Run
 		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-			joined := strings.Join(argv, " ")
 			switch {
 			case strings.Contains(stdin, "REINDEX TABLE CONCURRENTLY"):
 				now = now.Add(11 * time.Second)
 				parentCancel()
 				return "", context.DeadlineExceeded
-			case strings.Contains(joined, "pg_terminate_backend"):
+			case strings.Contains(stdin, "pg_terminate_backend"):
 				reaped = true
 				reapErr = ctx.Err()
 			case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
@@ -995,7 +990,7 @@ func TestMaintTimeoutCleanupSurvivesExpiredParentCtx(t *testing.T) {
 				now = now.Add(11 * time.Second)
 				parentCancel()
 				return "", context.DeadlineExceeded
-			case strings.Contains(joined, "pg_terminate_backend"):
+			case strings.Contains(stdin, "pg_terminate_backend"):
 				reaped = true
 				reapErr = ctx.Err()
 			case strings.Contains(stdin, "DROP EXTENSION IF EXISTS pg_repack CASCADE"):
@@ -1029,13 +1024,12 @@ func TestMaintTimeoutCleanupSurvivesExpiredParentCtx(t *testing.T) {
 		reaped := false
 		next := k.d.Cfg.Run
 		k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
-			joined := strings.Join(argv, " ")
 			switch {
 			case strings.Contains(stdin, "REINDEX TABLE CONCURRENTLY"):
 				now = now.Add(11 * time.Second)
 				parentCancel()
 				return "", context.DeadlineExceeded
-			case strings.Contains(joined, "pg_terminate_backend"):
+			case strings.Contains(stdin, "pg_terminate_backend"):
 				reaped = true
 				reapErr = ctx.Err()
 			}
@@ -1059,5 +1053,26 @@ func TestIndexBloatExcessiveOverflowSafe(t *testing.T) {
 	}
 	if !indexBloatExcessive(1<<20, 2<<30) {
 		t.Fatal("expected excessive bloat for 2GiB index vs 1MiB heap")
+	}
+}
+
+func TestMaintSkipsUrgentReindexRightAfterHeavyReindex(t *testing.T) {
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "pg_indexes_size", Out: "100000000|2147483648|10|90\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "REINDEX\n"},
+	})
+	res := k.Cycle(context.Background())
+	if !res.okReindex || !res.okUrgent || res.urgentState != "off" {
+		t.Fatalf("expected urgentState=off right after heavy REINDEX, got %+v", res)
+	}
+	reindexCount := 0
+	for _, argv := range fr.Cmds() {
+		if strings.Contains(strings.Join(argv, " "), "REINDEX TABLE CONCURRENTLY") {
+			reindexCount++
+		}
+	}
+	if reindexCount != 1 {
+		t.Fatalf("expected exactly 1 heavy REINDEX (no back-to-back urgentReindex), got %d", reindexCount)
 	}
 }

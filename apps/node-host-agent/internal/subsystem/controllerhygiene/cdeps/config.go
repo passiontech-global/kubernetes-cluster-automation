@@ -19,6 +19,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
 
 // Autofix modes — the shell *_AUTOFIX knobs are preserved verbatim:
@@ -156,6 +157,9 @@ type Config struct {
 	// programmatic overrides) and the clock cell splice
 	// (subframe.FromDeps).
 	subframe.Base
+	// StartupWatchdog records the watchdogconf snapshot used by
+	// ConfigFromEnv so New seeds Deps.WdApplied from startup state.
+	StartupWatchdog *watchdogconf.Config
 	// CycleTimeout is the per-Cycle deadline Run applies around each
 	// Cycle: every spawned command and HTTP probe is ctx-aware, so
 	// a stalled check is aborted instead of starving the

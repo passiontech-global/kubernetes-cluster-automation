@@ -386,9 +386,11 @@ func (c *FreezeCheck) decideFreeze(ctx context.Context) (bool, string, bool) {
 	if !frozen {
 		body, err := c.d.Cfg.KCMMetricsFn(ctx, c.d.Cfg.CPFreeze.KCMMetricsURL)
 		stalled := false
+		scrapeOK := false
 		if err == nil {
 			if snap, parsed := ParseKCMQueueSnapshot(
 				body, c.d.Cfg.Clock.Now().Unix()); parsed {
+				scrapeOK = true
 				stalled = KCMQueueStalled(c.loadKCMSnapshot(), snap)
 				c.saveKCMSnapshot(snap)
 			}
@@ -403,7 +405,7 @@ func (c *FreezeCheck) decideFreeze(ctx context.Context) (bool, string, bool) {
 				reason = fmt.Sprintf("kcm workqueue stalled >%s",
 					c.d.Cfg.CPFreeze.QuietFor)
 			}
-		} else {
+		} else if scrapeOK {
 			c.kcmQuietSince = time.Time{}
 			c.d.State.ResetCounter(cdeps.FileCtrKCMQuiet)
 		}

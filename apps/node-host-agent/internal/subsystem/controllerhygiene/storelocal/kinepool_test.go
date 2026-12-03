@@ -430,3 +430,26 @@ func TestKinePoolHoldSuspectLogWithStuckConnsAndExitClear(t *testing.T) {
 		t.Fatalf("expected fresh holding kill log on new episode, got %d:\n%s", n, e.LogLines())
 	}
 }
+
+func TestKinePoolDetectsStandaloneKineService(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.KinePool.Cycles = 1
+	e.MkProc(t, 1002, "kine",
+		[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+	if err := os.WriteFile(filepath.Join(e.Proc, "1002", "cgroup"),
+		[]byte("0::/system.slice/kine.service\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 80 {
+		e.MkSock(t, 1002, 100+i, strconv.Itoa(52000+i), 6432)
+	}
+
+	cdepstest.Check[*storelocal.PoolCheck](e.H, cdeps.CheckKinePool).
+		Run(context.Background())
+	if len(e.Kills) != 0 {
+		t.Fatalf("standalone kine killed directly instead of unit restart: %v", e.Kills)
+	}
+	if e.RstN() != 1 || e.RstAt(0) != cdeps.KineServiceCgroupSubstr {
+		t.Fatalf("restarts=%d unit=%v want kine.service", e.RstN(), e.RstN())
+	}
+}

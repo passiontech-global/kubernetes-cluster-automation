@@ -58,8 +58,9 @@ func ConfigFromEnv(d EnvDeps) Config {
 		wd = *d.Watchdog
 	}
 	cfg := Config{
-		Base:  subframe.FromDeps(d.Deps),
-		Coord: d.Coord,
+		Base:            subframe.FromDeps(d.Deps),
+		StartupWatchdog: d.Watchdog,
+		Coord:           d.Coord,
 		// No env knob — PathJoin-derived like the Admin* paths.
 		K0sControllerUnitFile: d.PathJoin("/etc/systemd/system/k0scontroller.service"),
 		// The snapshot verifier's second default dir is a host path —

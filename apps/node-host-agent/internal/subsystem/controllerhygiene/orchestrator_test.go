@@ -176,3 +176,36 @@ func TestConfigFromEnvForwarding(t *testing.T) {
 			cfg.K0sControllerUnitFile)
 	}
 }
+
+func TestRunRespawnsFeederOnSupervisorRestart(t *testing.T) {
+	e := fixture(t)
+	e.SetProp("k0scontroller.service", "MainPID", "123")
+	e.Alive["https://127.0.0.1:6443/readyz"] = true
+	e.H.Cfg.Feeder.Enabled = true
+
+	for attempt := range 2 {
+		before := e.NotifN()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			e.H.Run(ctx)
+			close(done)
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && e.NotifN() == before {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if e.NotifN() == before {
+			cancel()
+			<-done
+			t.Fatalf("attempt %d: feeder did not emit WATCHDOG=1", attempt+1)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("attempt %d: Run did not exit after cancel", attempt+1)
+		}
+	}
+}

@@ -88,7 +88,7 @@ func TestBuildCompactScript(t *testing.T) {
 	for _, want := range []string{
 		"pg_try_advisory_lock(20260921)",
 		"\\gset", "\\if :kcg_locked",
-		`UPDATE "kine" SET prev_revision = 150100 WHERE name = 'compact_rev_key'`,
+		`UPDATE "kine" SET prev_revision = GREATEST(prev_revision, 150100) WHERE name = 'compact_rev_key'`,
 		"kp.prev_revision != 0",
 		"kd.deleted != 0",
 		`VACUUM (ANALYZE) "kine";`,
@@ -155,7 +155,7 @@ func TestClampStepTarget(t *testing.T) {
 func TestGuardCycleStepCap(t *testing.T) {
 	k, fr, _ := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Out: "NOTICE:  deleted=10\nUPDATE 1\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=10\nUPDATE 1\n"},
 		guardAfterRule,
 		guardStatsRule,
 	})
@@ -166,15 +166,15 @@ func TestGuardCycleStepCap(t *testing.T) {
 	if !res.ok || !res.fired {
 		t.Fatalf("res=%+v", res)
 	}
-	if !strings.Contains(fr.LastStdin(), "prev_revision = 100100") {
-		t.Fatalf("step cap not applied in compact script:\n%s", fr.LastStdin())
+	if !strings.Contains(fr.Joined(), "GREATEST(prev_revision, 100100)") {
+		t.Fatalf("step cap not applied in compact script:\n%s", fr.Joined())
 	}
 }
 
 func TestGuardCycleFiresAndLocks(t *testing.T) {
 	k, fr, dir := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Out: "NOTICE:  deleted=10\nNOTICE:  deleted=5\nUPDATE 1\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=10\nNOTICE:  deleted=5\nUPDATE 1\n"},
 		guardAfterRule,
 		guardStatsRule,
 	})
@@ -183,11 +183,16 @@ func TestGuardCycleFiresAndLocks(t *testing.T) {
 		t.Fatalf("res=%+v", res)
 	}
 	// retained = 599900 > 150000 → fired; target = head-1000.
-	script := fr.LastStdin()
+	var script string
+	for _, argv := range fr.Cmds() {
+		if s := strings.Join(argv, " "); strings.Contains(s, "pg_try_advisory_lock(20260921)") {
+			script = s
+		}
+	}
 	if !strings.Contains(script, "pg_try_advisory_lock(20260921)") {
 		t.Fatalf("no advisory lock in session:\n%s", script)
 	}
-	if !strings.Contains(script, "prev_revision = 150100") {
+	if !strings.Contains(script, "GREATEST(prev_revision, 150100)") {
 		t.Fatalf("first chunk window wrong:\n%s", script)
 	}
 	if strings.Count(script, "DO $$") != 4 {
@@ -231,7 +236,7 @@ func TestGuardCycleFiresAndLocks(t *testing.T) {
 func TestGuardCycleLockBusy(t *testing.T) {
 	k, _, _ := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Out: kdeps.LockBusyMarker + "\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: kdeps.LockBusyMarker + "\n"},
 		guardStatsRule,
 	})
 	res := k.Cycle(context.Background())
@@ -281,7 +286,7 @@ func TestGuardCycleQuiet(t *testing.T) {
 func TestGuardCycleScriptError(t *testing.T) {
 	k, _, dir := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Err: errors.New("psql error")},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Err: errors.New("psql error")},
 		guardStatsRule,
 	})
 	res := k.Cycle(context.Background())
@@ -379,7 +384,7 @@ func TestGuardCycleTargetHoldAndNeverCompacted(t *testing.T) {
 	for _, tc := range cases {
 		k, fr, _ := fixture(t, []testutil.ExecRule{
 			{Substr: "inspect", Out: "true"},
-			{Substr: "ON_ERROR_STOP", Out: "NOTICE:  deleted=7\n"},
+			{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=7\n"},
 			guardAfterRule,
 			{Substr: "MAX(id)", Out: tc.stats},
 		})
@@ -387,7 +392,12 @@ func TestGuardCycleTargetHoldAndNeverCompacted(t *testing.T) {
 		if !res.fired || !res.ok {
 			t.Fatalf("%s: res=%+v notes=%v", tc.name, res, res.notes)
 		}
-		script := fr.LastStdin()
+		var script string
+		for _, argv := range fr.Cmds() {
+			if s := strings.Join(argv, " "); strings.Contains(s, "pg_try_advisory_lock(20260921)") {
+				script = s
+			}
+		}
 		got := strings.Count(script, "DO $$")
 		if got != tc.wantChunks ||
 			(tc.wantPrevTarget != "" && !strings.Contains(script, tc.wantPrevTarget)) {
@@ -405,7 +415,7 @@ func TestGuardCycleTargetHoldAndNeverCompacted(t *testing.T) {
 func TestGuardCycleBelowHorizonSweep(t *testing.T) {
 	k, fr, _ := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Out: "NOTICE:  deleted=42\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=42\n"},
 		guardAfterRule,
 		// head=5000 crev=4900 rows=500000 (>RowsMax) min_id=100
 		// (<crev) → target 4000 <= crev → sweep [100,4900].
@@ -415,8 +425,13 @@ func TestGuardCycleBelowHorizonSweep(t *testing.T) {
 	if !res.ok || !res.fired {
 		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	script := fr.LastStdin()
-	if !strings.Contains(script, "kp.id > 100 AND kp.id <= 4900") {
+	var script string
+	for _, argv := range fr.Cmds() {
+		if s := strings.Join(argv, " "); strings.Contains(s, "pg_try_advisory_lock(20260921)") {
+			script = s
+		}
+	}
+	if !strings.Contains(script, "kp.id >= 100 AND kp.id <= 4900") {
 		t.Fatalf("sweep window wrong:\n%s", script)
 	}
 	if strings.Contains(script, "SET prev_revision") {
@@ -433,7 +448,7 @@ func TestGuardCycleBelowHorizonSweep(t *testing.T) {
 func TestGuardCycleHoldAtCrevNoBacklog(t *testing.T) {
 	k, fr, _ := fixture(t, []testutil.ExecRule{
 		{Substr: "inspect", Out: "true"},
-		{Substr: "ON_ERROR_STOP", Out: "NOTICE:  deleted=7\n"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=7\n"},
 		guardAfterRule,
 		// min_id == crev → nothing below the horizon to sweep.
 		{Substr: "MAX(id)", Out: "5000|4900|500000|4900\n"},
@@ -442,8 +457,8 @@ func TestGuardCycleHoldAtCrevNoBacklog(t *testing.T) {
 	if !res.fired || !res.ok {
 		t.Fatalf("res=%+v notes=%v", res, res.notes)
 	}
-	if got := strings.Count(fr.LastStdin(), "DO $$"); got != 0 {
-		t.Fatalf("chunks=%d want 0:\n%s", got, fr.LastStdin())
+	if got := strings.Count(fr.Joined(), "DO $$"); got != 0 {
+		t.Fatalf("chunks=%d want 0:\n%s", got, fr.Joined())
 	}
 }
 
@@ -465,7 +480,7 @@ func TestGuardCycleHeadWithinTailSkips(t *testing.T) {
 	if !containsGuardNote(res.notes, "nothing safely deletable") {
 		t.Fatalf("missing skip note: %v", res.notes)
 	}
-	if script := fr.LastStdin(); strings.Contains(script, "ON_ERROR_STOP") {
+	if script := fr.LastStdin(); strings.Contains(script, "pg_try_advisory_lock") {
 		t.Fatalf("compact script must not run when head<=tail:\n%s", script)
 	}
 }
@@ -534,7 +549,7 @@ func TestCompactReapOrphanedSessionsSurvivesExpiredParentCtx(t *testing.T) {
 			parentCancel()
 			return "", context.DeadlineExceeded
 		}
-		if strings.Contains(joined, "pg_terminate_backend") {
+		if strings.Contains(stdin, "pg_terminate_backend") {
 			reapCtxErr = ctx.Err()
 		}
 		return next(ctx, env, argv, stdin)
@@ -551,5 +566,33 @@ func TestCompactReapOrphanedSessionsSurvivesExpiredParentCtx(t *testing.T) {
 		if strings.Contains(line, "pg_terminate_backend") && strings.Contains(line, "pg_dump") {
 			t.Fatalf("compact reap must not target pg_dump:\n%s", line)
 		}
+	}
+}
+
+func TestGuardReReadsCompactRevInsideMaintLock(t *testing.T) {
+	k, fr, _ := fixture(t, []testutil.ExecRule{
+		{Substr: "inspect", Out: "true"},
+		{Substr: "-d postgres -v ON_ERROR_STOP=1", Out: "NOTICE:  deleted=0\n"},
+		guardAfterRule,
+	})
+	var statsCalls int
+	origRun := k.d.Cfg.Run
+	k.d.Cfg.Run = func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if strings.Contains(stdin, "COALESCE(MIN(id),0)") {
+			statsCalls++
+			if statsCalls == 1 {
+				return "600000|100|1000|1\n", nil // initially triggers compact (target 599000)
+			}
+			// Kine's own compactor advanced compact_rev_key past 599000 before MaintMu!
+			return "600000|599500|1000|599500\n", nil
+		}
+		return origRun(ctx, env, argv, stdin)
+	}
+	res := k.Cycle(context.Background())
+	if !res.ok || res.fired {
+		t.Fatalf("expected compact skipped when compact_rev advanced past target: res=%+v notes=%v", res, res.notes)
+	}
+	if strings.Contains(fr.Joined(), "pg_try_advisory_lock") {
+		t.Fatalf("compact script ran even though compact_rev already advanced past target:\n%s", fr.Joined())
 	}
 }

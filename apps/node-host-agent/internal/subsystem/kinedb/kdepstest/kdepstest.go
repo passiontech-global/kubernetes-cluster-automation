@@ -17,6 +17,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +30,17 @@ import (
 // epoch the pre-split tests asserted last-run/last-compact
 // timestamps against.
 const TestNow = 1700000000
+
+// RunWithStdin adapts a *testutil.FakeExec to kdeps.Config.Run so
+// FakeExec substring rules and fr.Joined() see SQL sent via stdin.
+func RunWithStdin(fr *testutil.FakeExec) func(context.Context, []string, []string, string) (string, error) {
+	return func(ctx context.Context, env, argv []string, stdin string) (string, error) {
+		if stdin != "" {
+			argv = append(slices.Clone(argv), stdin)
+		}
+		return fr.RunStdin(ctx, env, argv, stdin)
+	}
+}
 
 // Config builds a kinedb-ready kdeps.Config over a fresh tempdir:
 // a stack .env with postgres/secret creds, per-dir textfile/guard
@@ -52,7 +64,7 @@ func Config(t *testing.T, rules []testutil.ExecRule) (kdeps.Config, *testutil.Fa
 		Runtime:         "podman",
 		SeqWidenEnabled: true,
 		Clock:           timex.NewCell(func() time.Time { return time.Unix(TestNow, 0) }),
-		Run:             fr.RunStdin,
+		Run:             RunWithStdin(fr),
 		// The combined seam shares the fake: rules match argv either
 		// way, and stderr-folding only differs on the real exec.
 		RunCombined: fr.RunStdin,

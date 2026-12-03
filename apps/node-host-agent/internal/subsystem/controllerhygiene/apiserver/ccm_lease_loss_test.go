@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -304,6 +305,26 @@ func TestCCMLeaseLossLastStandingFenceAndFailClosed(t *testing.T) {
 		}
 		if e.H.State.ReadString(cdeps.FileCCMLeaseDrained) != "ctl-01" {
 			t.Fatal("drain marker cleared on transient HAProxy error")
+		}
+	})
+
+	t.Run("uses_JournalTextGrep", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.CCMLeaseLoss.Enabled = true
+		var gotArgs []string
+		orig := e.H.Cfg.HostExecFn
+		e.H.Cfg.HostExecFn = func(ctx context.Context, combined bool, timeout time.Duration,
+			name string, args ...string) (string, error) {
+			if name == "journalctl" && len(args) > 0 && args[0] == "-u" {
+				gotArgs = append([]string(nil), args...)
+			}
+			return orig(ctx, combined, timeout, name, args...)
+		}
+		check := apiserver.NewCCMLeaseLoss(e.H.Deps)
+		check.Run(context.Background())
+		joined := strings.Join(gotArgs, " ")
+		if !strings.Contains(joined, "--grep=Failed to renew lease") {
+			t.Fatalf("ccm_lease_loss did not use JournalTextGrep: args=%v", gotArgs)
 		}
 	})
 }

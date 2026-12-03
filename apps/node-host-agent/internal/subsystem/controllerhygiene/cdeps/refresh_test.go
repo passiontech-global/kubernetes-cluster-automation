@@ -220,3 +220,51 @@ func TestRefreshWatchdogConfClearsCCMServersWhenRemoved(t *testing.T) {
 		t.Fatalf("stale CCMLeaseLoss.Servers remained after reload: %v", d.Cfg.CCMLeaseLoss.Servers)
 	}
 }
+
+func TestRefreshWatchdogConfNormalizesModesAndBackend(t *testing.T) {
+	rel := newReloader(t, "APISERVER_STALE_MIN_ERRS=15\n")
+	d := &Deps{
+		Cfg: Config{
+			WatchdogSrc: rel,
+		},
+		WdApplied: rel.Get(),
+	}
+	d.Cfg.ApplyDefaults()
+	// Mode fields default to ModeOff and BackendName defaults to api_local_back.
+	if d.Cfg.Sig13.Mode != ModeOff || d.Cfg.CCMLeaseLoss.BackendName != defaultCCMLeaseLossBackend {
+		t.Fatalf("unexpected defaults: sig13=%q backend=%q", d.Cfg.Sig13.Mode, d.Cfg.CCMLeaseLoss.BackendName)
+	}
+
+	// Conf reload adds SIG13_AUTOFIX/KINE_TTL_AUTOFIX/KINE_POOL_AUTOFIX/OOMLOOP_AUTOFIX and API_LB_BACKEND.
+	if err := os.WriteFile(rel.Path, []byte(
+		"SIG13_AUTOFIX=enforce\n"+
+			"KINE_TTL_AUTOFIX=dry-run\n"+
+			"KINE_POOL_AUTOFIX=enforce\n"+
+			"K0S_OOMLOOP_AUTOFIX=dry-run\n"+
+			"API_LB_BACKEND=custom_back\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.RefreshWatchdogConf()
+	if d.Cfg.Sig13.Mode != ModeEnforce ||
+		d.Cfg.KineTTL.Mode != ModeDryRun ||
+		d.Cfg.KinePool.Mode != ModeEnforce ||
+		d.Cfg.OOMLoop.Mode != ModeDryRun ||
+		d.Cfg.CCMLeaseLoss.BackendName != "custom_back" {
+		t.Fatalf("normalized modes did not update from empty initial conf: sig13=%q ttl=%q pool=%q oom=%q back=%q",
+			d.Cfg.Sig13.Mode, d.Cfg.KineTTL.Mode, d.Cfg.KinePool.Mode, d.Cfg.OOMLoop.Mode, d.Cfg.CCMLeaseLoss.BackendName)
+	}
+
+	// Clearing them reverts back to package defaults rather than getting stuck.
+	if err := os.WriteFile(rel.Path, []byte("APISERVER_STALE_MIN_ERRS=15\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.RefreshWatchdogConf()
+	if d.Cfg.Sig13.Mode != ModeOff ||
+		d.Cfg.KineTTL.Mode != ModeOff ||
+		d.Cfg.KinePool.Mode != ModeOff ||
+		d.Cfg.OOMLoop.Mode != ModeOff ||
+		d.Cfg.CCMLeaseLoss.BackendName != defaultCCMLeaseLossBackend {
+		t.Fatalf("cleared modes did not revert to defaults: sig13=%q ttl=%q pool=%q oom=%q back=%q",
+			d.Cfg.Sig13.Mode, d.Cfg.KineTTL.Mode, d.Cfg.KinePool.Mode, d.Cfg.OOMLoop.Mode, d.Cfg.CCMLeaseLoss.BackendName)
+	}
+}

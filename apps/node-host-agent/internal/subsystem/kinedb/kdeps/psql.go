@@ -21,7 +21,7 @@ import (
 // own environment (PsqlPassEnv on the child), keeping it off
 // /proc/<pid>/cmdline where any host process could read it.
 func (d *Deps) PsqlArgs(pg, user string, interactive bool, extra ...string) []string {
-	return d.psqlExecArgs(pg, user, interactive,
+	return d.psqlExecArgsDB(pg, user, "postgres", interactive,
 		[]string{"PGPASSWORD", "PGAPPNAME"}, extra...)
 }
 
@@ -33,12 +33,21 @@ func (d *Deps) PsqlArgs(pg, user string, interactive bool, extra ...string) []st
 // reach psql/libpq inside the container without this flag — the
 // server-side statement/lock timeouts would silently never apply.
 func (d *Deps) PsqlMaintArgs(pg, user string, interactive bool, extra ...string) []string {
-	return d.psqlExecArgs(pg, user, interactive,
+	return d.PsqlMaintArgsDB(pg, user, "postgres", interactive, extra...)
+}
+
+// PsqlMaintArgsDB is PsqlMaintArgs targeting an explicit database db
+// (defaulting to "postgres" when empty).
+func (d *Deps) PsqlMaintArgsDB(pg, user, db string, interactive bool, extra ...string) []string {
+	return d.psqlExecArgsDB(pg, user, db, interactive,
 		[]string{"PGPASSWORD", "PGAPPNAME", "PGOPTIONS"}, extra...)
 }
 
-func (d *Deps) psqlExecArgs(pg, user string, interactive bool,
+func (d *Deps) psqlExecArgsDB(pg, user, db string, interactive bool,
 	envForward []string, extra ...string) []string {
+	if db == "" {
+		db = "postgres"
+	}
 	argv := []string{d.Cfg.Runtime, "exec"}
 	if interactive {
 		argv = append(argv, "-i")
@@ -47,7 +56,7 @@ func (d *Deps) psqlExecArgs(pg, user string, interactive bool,
 		argv = append(argv, "-e", v)
 	}
 	argv = append(argv, pg,
-		"psql", "-h", "127.0.0.1", "-U", user, "-d", "postgres")
+		"psql", "-h", "127.0.0.1", "-U", user, "-d", db)
 	return append(argv, extra...)
 }
 
@@ -139,14 +148,61 @@ func (d *Deps) PsqlMaintEnv(pass, appName string) []string {
 	return append(PsqlPassEnv(pass, appName), "PGOPTIONS="+d.maintPGOptions())
 }
 
-// PsqlQuery runs one statement with -tAc (unaligned, tuples only),
-// using the direct pgx/v5 wire pool over WireAddr when available and
-// falling back to `runtime exec psql` otherwise.
+// ensureSQLStdin terminates sql with a semicolon and newline so `psql -f -`
+// always executes the final statement even when callers omit a trailing `;`.
+func ensureSQLStdin(sql string) string {
+	trimmed := strings.TrimRight(sql, " \t\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(trimmed, ";") {
+		if strings.HasSuffix(sql, "\n") {
+			return sql
+		}
+		return sql + "\n"
+	}
+	return trimmed + "\n;\n"
+}
+
+// PsqlQuery runs one statement (or multi-statement read batch) with -tA
+// (unaligned, tuples only), using PsqlPoolQuery (pgwire over WireAddr when
+// available, falling back to `runtime exec psql -f -` via stdin).
 func (d *Deps) PsqlQuery(ctx context.Context, pg, user, pass, appName, sql string) (string, error) {
-	if out, used, err := d.wireQuery(ctx, user, pass, appName, sql); used {
+	return d.PsqlPoolQuery(ctx, pg, user, pass, appName, sql)
+}
+
+// PsqlPoolQuery runs sql against the default database using the pgwire pool
+// (DirectWireAddr for non-tx queries when set, else WireAddr) and falls back
+// to `runtime exec psql -tA -v ON_ERROR_STOP=1 -f -` via stdin.
+func (d *Deps) PsqlPoolQuery(ctx context.Context, pg, user, pass, appName, sql string) (string, error) {
+	return d.PsqlQueryDB(ctx, pg, user, pass, pgWireDatabase, appName, sql)
+}
+
+// PsqlQueryDB runs sql against db using the pgwire pool and falls back to
+// `runtime exec psql -d <db> -tA -v ON_ERROR_STOP=1 -f -` via stdin.
+func (d *Deps) PsqlQueryDB(ctx context.Context, pg, user, pass, db, appName, sql string) (string, error) {
+	if db == "" {
+		db = pgWireDatabase
+	}
+	if out, used, err := d.wireQueryDB(ctx, db, user, pass, appName, sql); used {
 		return out, err
 	}
-	return d.ExecEnv(ctx, d.PsqlQueryEnv(pass, appName), d.PsqlMaintArgs(pg, user, false, "-tAc", sql), "")
+	return d.ExecEnv(ctx, d.PsqlQueryEnv(pass, appName),
+		d.PsqlMaintArgsDB(pg, user, db, true, "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-"),
+		ensureSQLStdin(sql))
+}
+
+// PsqlDirectQuery bypasses PgBouncer (WireAddr) completely, using DirectWireAddr
+// when configured or direct `runtime exec psql -h 127.0.0.1` inside pg via stdin.
+// Backend-health probes, session reapers, and advisory-lock polling must use
+// this so a wedged PgBouncer pooler cannot mask healthy or wedged Postgres.
+func (d *Deps) PsqlDirectQuery(ctx context.Context, pg, user, pass, appName, sql string) (string, error) {
+	if out, used, err := d.wireDirectQuery(ctx, pgWireDatabase, user, pass, appName, sql); used {
+		return out, err
+	}
+	return d.ExecEnv(ctx, d.PsqlQueryEnv(pass, appName),
+		d.PsqlMaintArgs(pg, user, true, "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-"),
+		ensureSQLStdin(sql))
 }
 
 // PsqlScript runs a multi-statement script in ONE psql session —
@@ -193,7 +249,7 @@ func (d *Deps) ReapOrphanedMaintSessions(ctx context.Context, pg, user, pass str
 	for i, a := range apps {
 		quoted[i] = "'" + strings.ReplaceAll(a, "'", "''") + "'"
 	}
-	out, err := d.PsqlQuery(ctx, pg, user, pass, AppNameMaint,
+	out, err := d.PsqlDirectQuery(ctx, pg, user, pass, AppNameMaint,
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "+
 			"WHERE datname IN ('postgres', 'kine') "+
 			"AND application_name IN ("+strings.Join(quoted, ", ")+") "+
@@ -308,7 +364,7 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 	terminateHold := func() {
 		tctx, tcancel := context.WithTimeout(context.WithoutCancel(ctx), d.Cfg.CmdTimeout)
 		defer tcancel()
-		_, _ = d.PsqlQuery(tctx, pg, user, pass,
+		_, _ = d.PsqlDirectQuery(tctx, pg, user, pass,
 			AppNameMaint, fmt.Sprintf(
 				"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "+
 					"WHERE application_name = '%s' AND pid <> pg_backend_pid()",
@@ -340,7 +396,7 @@ func (d *Deps) holdAdvisoryLock(ctx context.Context, pg, user, pass,
 	classID := uint32(lockKey >> 32)
 	objID := uint32(lockKey)
 	lockHeld := func() bool {
-		out, qerr := d.PsqlQuery(ctx, pg, user, pass, AppNameMaint, fmt.Sprintf(
+		out, qerr := d.PsqlDirectQuery(ctx, pg, user, pass, AppNameMaint, fmt.Sprintf(
 			"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a "+
 				"ON l.pid = a.pid WHERE l.locktype = 'advisory' "+
 				"AND l.classid = %d AND l.objid = %d AND l.objsubid = 1 "+

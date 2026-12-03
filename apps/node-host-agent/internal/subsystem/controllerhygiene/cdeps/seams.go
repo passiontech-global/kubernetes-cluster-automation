@@ -182,7 +182,7 @@ func (s *Seams) applyDefaults(c *Config) {
 	}
 	if s.SockDestroyFn == nil {
 		s.SockDestroyFn = func(port uint16) (int, error) {
-			return netlinkx.DestroyListenersOnPort(1, port)
+			return netlinkx.DestroyConnectedBySport(1, port)
 		}
 	}
 	if s.PgWireFn == nil {
@@ -300,6 +300,7 @@ var kcmMetricsPrefixes = [][]byte{
 	[]byte("workqueue_adds_total"),
 	[]byte("workqueue_retries_total"),
 	[]byte("konnectivity_network_proxy_server_ready_backend_connections"),
+	[]byte("go_goroutines"),
 }
 
 // keepKCMetricsLine is the KCMMetricsFn stream filter. The prefix

@@ -76,17 +76,19 @@ func (c *PoolCheck) Run(ctx context.Context) {
 	// kine.service hosts are covered without altering subframe order.
 	c.checkKineRSS(ctx)
 
-	// cgroup-scoped lookup: a same-named process outside
-	// k0scontroller.service (foreign daemon, recycled pid) must
-	// never inherit the kill trust.
-	kpid := c.d.Proc.FindByCommInCgroup("kine", cdeps.K0sControllerCgroupSubstr)
+	// cgroup-scoped lookup covering both embedded kine (k0scontroller) and
+	// Phase-3 split standalone kine.service.
+	kpid, standalone, kstart := c.findKineForRSS()
 	if kpid == 0 {
 		// No kine process: etcd controller or k0s not initialised —
 		// the probe is a silent no-op (the shell exited the same way).
 		c.d.Cycles.WithLabelValues(cdeps.CheckKinePool, "no_kine").Inc()
 		return
 	}
-	kcomm, kstart, _ := c.d.Proc.Identity(kpid)
+	kcomm, idStart, _ := c.d.Proc.Identity(kpid)
+	if kstart == "" {
+		kstart = idStart
+	}
 	// Shutdown between the discovery scan and the fd/net-table scan:
 	// an aborted cycle must not publish half-read gauges.
 	if err := ctx.Err(); err != nil {
@@ -166,20 +168,37 @@ func (c *PoolCheck) Run(ctx context.Context) {
 
 	switch c.d.Cfg.KinePool.Mode {
 	case cdeps.ModeEnforce:
-		c.d.State.AppendLog(fmt.Sprintf(
-			"ACTION: kill kine pid=%d — conns-to-db=%d > %d x%d (k0s supervisor respawns with a clean pool)",
-			kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
 		c.d.State.RateSpend(cdeps.FileRatePoolKill)
 		c.d.State.ResetCounter(cdeps.FileCtrPool)
-		if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
-			c.d.State.AppendLogWarn(fmt.Sprintf(
-				"suspect: kill kine pid=%d failed: %v", kpid, err))
+		if standalone {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: restart %s (pid=%d) — conns-to-db=%d > %d x%d",
+				cdeps.KineServiceCgroupSubstr, kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
+			if err := c.d.Restart(ctx, cdeps.KineServiceCgroupSubstr); err != nil {
+				c.d.State.AppendLogWarn(fmt.Sprintf(
+					"suspect: restart %s failed: %v", cdeps.KineServiceCgroupSubstr, err))
+			}
+			c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine").Inc()
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"ACTION: kill kine pid=%d — conns-to-db=%d > %d x%d (k0s supervisor respawns with a clean pool)",
+				kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
+			if err := c.d.KillPIDVerified(kpid, syscall.SIGTERM, kcomm, kstart); err != nil {
+				c.d.State.AppendLogWarn(fmt.Sprintf(
+					"suspect: kill kine pid=%d failed: %v", kpid, err))
+			}
+			c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine").Inc()
 		}
-		c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "kill_kine").Inc()
 	case cdeps.ModeDryRun:
-		c.d.State.AppendLog(fmt.Sprintf(
-			"DRY-RUN: would kill kine pid=%d — conns-to-db=%d > %d x%d",
-			kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
+		if standalone {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"DRY-RUN: would restart %s (pid=%d) — conns-to-db=%d > %d x%d",
+				cdeps.KineServiceCgroupSubstr, kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
+		} else {
+			c.d.State.AppendLog(fmt.Sprintf(
+				"DRY-RUN: would kill kine pid=%d — conns-to-db=%d > %d x%d",
+				kpid, conns, c.d.Cfg.KinePool.MaxConns, n))
+		}
 		c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "dryrun_kill").Inc()
 	}
 	c.d.Cycles.WithLabelValues(cdeps.CheckKinePool, "ok").Inc()

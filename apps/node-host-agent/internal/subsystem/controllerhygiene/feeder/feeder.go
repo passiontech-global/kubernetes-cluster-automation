@@ -327,7 +327,12 @@ func (f *Feeder) RunRemediate(ctx context.Context) {
 	// G4: optional peer fence — WARN only, never blocks (a dead
 	// local apiserver is not made worse by restarting it).
 	peerDead := false
-	if peer := f.PeerAPIServer(); peer != "" {
+	peer := f.PeerAPIServer()
+	if peer == "" && f.d.Cfg.Hub.PeerAPI != "" {
+		peerHost := strings.TrimPrefix(strings.TrimPrefix(f.d.Cfg.Hub.PeerAPI, "https://"), "http://")
+		peer = "https://" + peerHost + "/readyz"
+	}
+	if peer != "" {
 		if f.d.Cfg.ProbeFn(ctx, peer) {
 			f.d.State.AppendLog(fmt.Sprintf("G4: peer %s alive — wedge is local-only", peer))
 		} else {

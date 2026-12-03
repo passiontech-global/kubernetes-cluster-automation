@@ -74,7 +74,7 @@ func TestHoldAdvisoryLock(t *testing.T) {
 			<-ctx.Done()
 			return "", ctx.Err()
 		}
-		if strings.Contains(strings.Join(argv, " "), "pg_locks") {
+		if strings.Contains(stdin, "pg_locks") {
 			return "1\n", nil
 		}
 		return "t\n", nil
@@ -87,8 +87,8 @@ func TestHoldAdvisoryLock(t *testing.T) {
 
 	// Case 2: hold session exits immediately without lock -> false, nil.
 	d2, _, _ := fixture(t, nil)
-	d2.Cfg.Run = func(_ context.Context, _ []string, argv []string, _ string) (string, error) {
-		if strings.Contains(strings.Join(argv, " "), "pg_locks") {
+	d2.Cfg.Run = func(_ context.Context, _ []string, argv []string, stdin string) (string, error) {
+		if strings.Contains(stdin, "pg_locks") {
 			return "0\n", nil
 		}
 		return "advisory-lock-busy\n", nil
@@ -177,9 +177,8 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 						<-ctx.Done()
 						return "", ctx.Err()
 					}
-					joined := strings.Join(argv, " ")
-					if strings.Contains(joined, "pg_locks") {
-						sawSQL = joined
+					if strings.Contains(stdin, "pg_locks") {
+						sawSQL = stdin
 						return "1\n", nil
 					}
 					return "t\n", nil
@@ -207,11 +206,10 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 				<-ctx.Done()
 				return "", ctx.Err()
 			}
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				termCtxActive.Store(ctx.Err() == nil)
 				return "t\n", nil
@@ -240,11 +238,10 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 				<-ctx.Done()
 				return "", ctx.Err()
 			}
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				return "t\n", nil
 			}
@@ -263,11 +260,10 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 		d, _, _ := fixture(t, nil)
 		var termRan atomic.Bool
 		d.Cfg.Run = func(_ context.Context, _ []string, argv []string, stdin string) (string, error) {
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				return "t\n", nil
 			}
@@ -296,11 +292,10 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 				<-ctx.Done()
 				return "", ctx.Err()
 			}
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				termCtxActive.Store(ctx.Err() == nil)
 				return "t\n", nil
@@ -333,12 +328,11 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 				<-polled
 				return "", wantErr
 			}
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				polledOnce.Do(func() { close(polled) })
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				return "t\n", nil
 			}
@@ -363,12 +357,11 @@ func TestHoldAdvisoryLockClassObjSplitAndCleanup(t *testing.T) {
 				<-polled
 				return "advisory-lock-busy\n", nil
 			}
-			joined := strings.Join(argv, " ")
-			if strings.Contains(joined, "pg_locks") {
+			if strings.Contains(stdin, "pg_locks") {
 				polledOnce.Do(func() { close(polled) })
 				return "0\n", nil
 			}
-			if strings.Contains(joined, "pg_terminate_backend") {
+			if strings.Contains(stdin, "pg_terminate_backend") {
 				termRan.Store(true)
 				return "t\n", nil
 			}

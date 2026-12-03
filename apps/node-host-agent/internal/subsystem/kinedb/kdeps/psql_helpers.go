@@ -42,6 +42,31 @@ func WrapAdvisoryLockScript(lockID int64, varName, body string) string {
 	return b.String()
 }
 
+// WithMaintLock runs fn while holding MaintMu, always releasing via defer.
+func (d *Deps) WithMaintLock(fn func()) {
+	d.MaintMu.Lock()
+	defer d.MaintMu.Unlock()
+	fn()
+}
+
+// WithAdvisoryLock acquires MaintMu and HoldAdvisoryLock, invokes fn while
+// both are held, and guarantees release() + MaintMu.Unlock() via defer even
+// on early return or panic.
+func (d *Deps) WithAdvisoryLock(ctx context.Context, pg, user, pass, appName string,
+	holdTimeout time.Duration, fn func() error) (held bool, lockErr error, fnErr error) {
+	d.MaintMu.Lock()
+	defer d.MaintMu.Unlock()
+	release, ok, herr := d.HoldAdvisoryLock(ctx, pg, user, pass, appName, holdTimeout)
+	if herr != nil {
+		return false, herr, nil
+	}
+	if !ok {
+		return false, nil, nil
+	}
+	defer release()
+	return true, nil, fn()
+}
+
 // QueryXidAge reads COALESCE(MAX(age(datfrozenxid)), 0) across pg_database.
 func (d *Deps) QueryXidAge(ctx context.Context, pg, user, pass, appName string) (int64, error) {
 	out, err := d.PsqlQuery(ctx, pg, user, pass, appName,

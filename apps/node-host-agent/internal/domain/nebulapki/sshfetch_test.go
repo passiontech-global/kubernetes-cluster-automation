@@ -325,3 +325,12 @@ func TestSSHFetchHostPubKnownHostsThroughBastion(t *testing.T) {
 		t.Fatal("mismatched target host key accepted with insecure=false")
 	}
 }
+
+func TestSSHFetchHostPubRejectsInvalidNebulaNet(t *testing.T) {
+	for _, bad := range []string{"", "interdc;id", "../etc", "a b"} {
+		_, err := FetchHostPub(context.Background(), fetchJob(22), bad, "", true)
+		if err == nil || !strings.Contains(err.Error(), "invalid nebula net") {
+			t.Fatalf("nebulaNet=%q err=%v want invalid nebula net error", bad, err)
+		}
+	}
+}

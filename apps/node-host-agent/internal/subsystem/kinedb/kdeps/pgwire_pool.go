@@ -59,14 +59,43 @@ func (d *Deps) wireAttemptTimeout(budget time.Duration) time.Duration {
 	return budget
 }
 
-// wireShouldFallback reports whether err should trigger `exec psql` fallback.
-// Only server SQL errors (PgError) and parent ctx cancellation/expiration
-// suppress fallback; local attempt timeouts (cctx) and transport errors fall back.
-func wireShouldFallback(ctx context.Context, err error) bool {
-	if isWireQueryServerErr(err) || ctx.Err() != nil {
+// wireShouldFallbackConn reports whether err should trigger `exec psql` fallback.
+// Only dial/conn-acquire errors before a statement/commit has been transmitted
+// on the wire may fall back; server SQL errors (except PgBouncer pooler errors
+// on non-direct WireAddr) and parent ctx cancellation suppress fallback.
+func wireShouldFallbackConn(ctx context.Context, isDirect bool, err error) bool {
+	if ctx.Err() != nil {
 		return false
 	}
+	if isWireQueryServerErr(err) {
+		return !isDirect && isPGBouncerPoolerErr(err)
+	}
 	return true
+}
+
+func isPGBouncerPoolerErr(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	msg := strings.ToLower(pgErr.Message)
+	for _, needle := range []string{
+		"pgbouncer",
+		"query_wait_timeout",
+		"server login failed",
+		"server_login_retry",
+		"cannot connect to server",
+		"no more connections allowed",
+		"client_login_timeout",
+		"server_connect_timeout",
+		"server conn crashed",
+		"closing because:",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Deps) closePGPools() {
@@ -111,6 +140,13 @@ func (d *Deps) maintTimeoutsMS() (stmtMS, lockMS int64) {
 }
 
 func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfig, error) {
+	return d.buildConnConfigDB(addr, pgWireDatabase, user, pass, appName)
+}
+
+func (d *Deps) buildConnConfigDB(addr, db, user, pass, appName string) (*pgx.ConnConfig, error) {
+	if db == "" {
+		db = pgWireDatabase
+	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -127,7 +163,7 @@ func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfi
 	cfg.Port = uint16(port)
 	cfg.User = user
 	cfg.Password = pass
-	cfg.Database = pgWireDatabase
+	cfg.Database = db
 	cfg.ConnectTimeout = pgWireDialTimeout
 	// Simple protocol matches `psql -tAc`: no server prepared statement
 	// state (PgBouncer transaction-pool safe) and raw PostgreSQL wire
@@ -140,10 +176,17 @@ func (d *Deps) buildConnConfig(addr, user, pass, appName string) (*pgx.ConnConfi
 }
 
 func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Pool, error) {
+	return d.pgPoolDB(addr, pgWireDatabase, user, pass, appName, isMaint, isDirect)
+}
+
+func (d *Deps) pgPoolDB(addr, db, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Pool, error) {
+	if db == "" {
+		db = pgWireDatabase
+	}
 	key := pgPoolKey{
 		addr:     addr,
 		user:     user,
-		db:       pgWireDatabase,
+		db:       db,
 		appName:  appName,
 		isMaint:  isMaint,
 		isDirect: isDirect,
@@ -167,7 +210,7 @@ func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) 
 		superseded = nil
 	}
 
-	connCfg, err := d.buildConnConfig(addr, user, pass, appName)
+	connCfg, err := d.buildConnConfigDB(addr, db, user, pass, appName)
 	if err != nil {
 		return nil, err
 	}
@@ -220,8 +263,12 @@ func (d *Deps) pgPool(addr, user, pass, appName string, isMaint, isDirect bool) 
 }
 
 func (d *Deps) pgAcquire(cctx context.Context, addr, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Conn, error) {
+	return d.pgAcquireDB(cctx, addr, pgWireDatabase, user, pass, appName, isMaint, isDirect)
+}
+
+func (d *Deps) pgAcquireDB(cctx context.Context, addr, db, user, pass, appName string, isMaint, isDirect bool) (*pgxpool.Conn, error) {
 	return pgAcquireWith(cctx, func() (*pgxpool.Pool, error) {
-		return d.pgPool(addr, user, pass, appName, isMaint, isDirect)
+		return d.pgPoolDB(addr, db, user, pass, appName, isMaint, isDirect)
 	})
 }
 
@@ -300,10 +347,6 @@ func rollbackOrCloseTx(ctx, cctx context.Context, conn *pgxpool.Conn, tx pgx.Tx)
 }
 
 func (d *Deps) wireHandleErr(ctx context.Context, err error) (string, bool, error) {
-	if wireShouldFallback(ctx, err) {
-		d.warnWireFallback(err)
-		return "", false, nil
-	}
 	if ctx.Err() != nil && !isWireQueryServerErr(err) {
 		return "", true, ctx.Err()
 	}

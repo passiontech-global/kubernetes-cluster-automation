@@ -85,7 +85,8 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 
 	peerHost := strings.TrimPrefix(strings.TrimPrefix(peer, "https://"), "http://")
 	peerURL := "https://" + peerHost + "/readyz"
-	if !c.d.Cfg.ProbeFn(ctx, peerURL) || !c.d.ControllerQuorumReady(ctx) {
+	ready, ok := c.d.APIServerReadyEndpoints(ctx)
+	if !c.d.Cfg.CPHealthFn(ctx, peerURL) || !ok || ready < 2 {
 		if c.d.State.RateTrySpend("last-suspect-"+kineRSSHaGateLogKey, c.d.Cfg.SuspectLogCadence) {
 			c.d.State.AppendLogWarn(fmt.Sprintf(
 				"WARN: kine pid=%d rss_mib=%d > %d (%dx) but peer controller %s unhealthy — observe-only, heal suppressed",

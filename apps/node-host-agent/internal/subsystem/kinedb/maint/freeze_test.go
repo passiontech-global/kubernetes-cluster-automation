@@ -30,7 +30,7 @@ func TestMaintCycleXIDFreezeFires(t *testing.T) {
 	if !res.xidSeen || res.freezeState != "done" || !res.okFreeze {
 		t.Fatalf("res=%+v", res)
 	}
-	script := fr.LastStdin()
+	script := fr.Joined()
 	for _, want := range []string{
 		"pg_try_advisory_lock(20260921)",
 		`REINDEX TABLE CONCURRENTLY "kine";`,
@@ -53,8 +53,8 @@ func TestMaintCycleXIDFreezeSkipped(t *testing.T) {
 	if res.freezeState != "skipped" || !res.okFreeze {
 		t.Fatalf("res=%+v", res)
 	}
-	if strings.Contains(fr.LastStdin(), "FREEZE") {
-		t.Fatalf("freeze vacuum ran below threshold:\n%s", fr.LastStdin())
+	if strings.Contains(fr.Joined(), "FREEZE") {
+		t.Fatalf("freeze vacuum ran below threshold:\n%s", fr.Joined())
 	}
 	content := kdepstest.ReadText(t, dir, "kine-db-maint.prom")
 	if !strings.Contains(content, `kine_db_maint_ok{check="vacuum_freeze"} 1`) {
@@ -66,7 +66,7 @@ func TestMaintCycleXIDFreezeFailure(t *testing.T) {
 	// ON_ERROR_STOP aborts the locked heavy script — the reindex and
 	// the freeze both fail with it.
 	k, fr, dir := fixture(t, append(append([]testutil.ExecRule{}, maintXIDRules...),
-		testutil.ExecRule{Substr: "ON_ERROR_STOP", Err: errors.New("lock timeout")},
+		testutil.ExecRule{Substr: "-d postgres -v ON_ERROR_STOP=1", Err: errors.New("lock timeout")},
 	))
 	fr.On("datfrozenxid", "200000000\n")
 	res := k.Cycle(context.Background())
@@ -85,12 +85,12 @@ func TestMaintCycleXIDFreezeFailure(t *testing.T) {
 func TestMaintHeavyBlockLockBusy(t *testing.T) {
 	k, fr, dir := fixture(t, maintXIDRules)
 	fr.On("datfrozenxid", "200000000\n")
-	fr.On("ON_ERROR_STOP", kdeps.LockBusyMarker+"\n")
+	fr.On("-d postgres -v ON_ERROR_STOP=1", kdeps.LockBusyMarker+"\n")
 	res := k.Cycle(context.Background())
 	if !res.okReindex || !res.okFreeze || res.freezeState != "skipped" {
 		t.Fatalf("busy lock must skip without failing: %+v", res)
 	}
-	script := fr.LastStdin()
+	script := fr.Joined()
 	if !strings.Contains(script, "pg_try_advisory_lock(20260921)") ||
 		!strings.Contains(script, kdeps.LockBusyMarker) {
 		t.Fatalf("script missing lock guard/marker:\n%s", script)
@@ -109,7 +109,7 @@ func TestMaintHeavyScriptAlwaysLocked(t *testing.T) {
 	if !res.okReindex {
 		t.Fatalf("res=%+v", res)
 	}
-	script := fr.LastStdin()
+	script := fr.Joined()
 	for _, want := range []string{
 		"pg_try_advisory_lock(20260921)",
 		`REINDEX TABLE CONCURRENTLY "kine";`,

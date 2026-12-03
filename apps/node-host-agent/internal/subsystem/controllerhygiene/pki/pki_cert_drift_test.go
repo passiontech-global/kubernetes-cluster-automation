@@ -409,3 +409,80 @@ func TestDriftRunInconclusivePreservesLatchAndStreak(t *testing.T) {
 		t.Fatal("transient TLSCertFn error falsely exited state-cp-cert-reload-stale")
 	}
 }
+
+func TestDriftRunPerPairInconclusiveAndPort2379Disambiguation(t *testing.T) {
+	t.Run("unrelated_dead_pair_does_not_pin_latch", func(t *testing.T) {
+		sock0, _ := mintLeafPEM(t, 1, time.Now().Add(24*time.Hour))
+		_, diskPEM0 := mintLeafPEM(t, 2, time.Now().Add(48*time.Hour))
+		sock0Rotated, _ := mintLeafPEM(t, 2, time.Now().Add(48*time.Hour))
+		_, diskPEM1 := mintLeafPEM(t, 10, time.Now().Add(24*time.Hour))
+
+		e := fixture(t)
+		p0 := filepath.Join(t.TempDir(), "api.crt")
+		p1 := filepath.Join(t.TempDir(), "konn.crt")
+		testutil.WriteFile(t, p0, string(diskPEM0))
+		testutil.WriteFile(t, p1, string(diskPEM1))
+		e.H.Cfg.PKIDrift.Pairs = []cdeps.PKIDriftPair{
+			{CertFile: p0, Addr: "127.0.0.1:6443", Unit: "k0scontroller.service"},
+			{CertFile: p1, Addr: "127.0.0.1:8132", Unit: "k0scontroller.service"},
+		}
+		currentSock0 := sock0
+		e.H.Cfg.TLSCertFn = func(_ context.Context, addr string) (*x509.Certificate, error) {
+			if addr == "127.0.0.1:8132" {
+				return nil, errors.New("connection refused")
+			}
+			return currentSock0, nil
+		}
+
+		check := cdepstest.Check[*pki.DriftCheck](e.H, cdeps.CheckPKIDrift)
+		for range e.H.StreakCycles(e.H.Cfg.PKIDrift.Cycles) {
+			check.Run(context.Background())
+		}
+		if !e.HasState(cdeps.StatePKIReloadStale) {
+			t.Fatal("pair 0 drift did not latch")
+		}
+
+		// Pair 0 reloads while pair 1 stays down (never drifted): latch must exit.
+		currentSock0 = sock0Rotated
+		check.Run(context.Background())
+		if e.HasState(cdeps.StatePKIReloadStale) {
+			t.Fatal("unrelated dead pair 1 pinned state-cp-cert-reload-stale forever")
+		}
+	})
+
+	t.Run("port_2379_skips_non_owner_pair", func(t *testing.T) {
+		kineSock, _ := mintLeafPEM(t, 1, time.Now().Add(24*time.Hour))
+		_, kineDiskPEM := mintLeafPEM(t, 1, time.Now().Add(24*time.Hour))
+		_, etcdStaleDiskPEM := mintLeafPEM(t, 99, time.Now().Add(72*time.Hour))
+
+		e := fixture(t)
+		root := t.TempDir()
+		e.H.Cfg.K0sDir = filepath.Join(root, "k0s")
+		e.H.Cfg.PKIDrift.KinePKIDir = filepath.Join(root, "kine-pki")
+		e.H.Cfg.TextfileDir = filepath.Join(root, "textfile")
+		// Standalone kine owns :2379; leftover etcd/server.crt on disk is newer than kine's cert.
+		e.MkProc(t, 3001, "kine", []string{"kine"}, 1000)
+		testutil.WriteFile(t, filepath.Join(e.Proc, "3001", "cgroup"),
+			"0::/system.slice/kine.service\n")
+		etcdCert := filepath.Join(e.H.Cfg.K0sDir, "pki", "etcd", "server.crt")
+		kineCert := filepath.Join(e.H.Cfg.PKIDrift.KinePKIDir, "server.crt")
+		testutil.WriteFile(t, etcdCert, string(etcdStaleDiskPEM))
+		testutil.WriteFile(t, kineCert, string(kineDiskPEM))
+		e.H.Cfg.PKIDrift.Pairs = []cdeps.PKIDriftPair{
+			{CertFile: etcdCert, Addr: "127.0.0.1:2379", Unit: "k0scontroller.service"},
+			{CertFile: kineCert, Addr: "127.0.0.1:2379", Unit: "kine.service"},
+		}
+		e.H.Cfg.TLSCertFn = func(context.Context, string) (*x509.Certificate, error) {
+			return kineSock, nil
+		}
+
+		check := cdepstest.Check[*pki.DriftCheck](e.H, cdeps.CheckPKIDrift)
+		for range e.H.StreakCycles(e.H.Cfg.PKIDrift.Cycles) {
+			check.Run(context.Background())
+		}
+		if e.HasState(cdeps.StatePKIReloadStale) || e.RstN() != 0 {
+			t.Fatalf("etcd pair falsely fired when kine owns :2379: state=%v rst=%d",
+				e.HasState(cdeps.StatePKIReloadStale), e.RstN())
+		}
+	})
+}

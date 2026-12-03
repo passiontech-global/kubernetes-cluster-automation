@@ -74,7 +74,7 @@ func (c *CCMLeaseLossCheck) Run(ctx context.Context) {
 	}
 
 	now := c.d.Cfg.Clock.Now()
-	text, err := c.d.JournalText(ctx, now.Add(-cfg.Window))
+	text, err := c.d.JournalTextGrep(ctx, now.Add(-cfg.Window), ccmLeaseRenewFailSubstr)
 	if err != nil {
 		// Unreadable journal is inconclusive — fail closed (do not clear
 		// an active latch or re-enable a drained backend blindly).

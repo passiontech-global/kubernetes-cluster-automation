@@ -21,6 +21,50 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
 )
 
+type journalCacheKey struct {
+	unit    string
+	since   string
+	pattern string
+}
+
+type journalCacheEntry struct {
+	out string
+	err error
+}
+
+// BeginJournalCycle enables per-cycle deduplication of identical
+// journalctl window reads across controllerhygiene checks.
+func (d *Deps) BeginJournalCycle() {
+	d.journalMu.Lock()
+	d.journalCache = make(map[journalCacheKey]journalCacheEntry)
+	d.journalMu.Unlock()
+}
+
+// EndJournalCycle clears the per-cycle journal read cache.
+func (d *Deps) EndJournalCycle() {
+	d.journalMu.Lock()
+	d.journalCache = nil
+	d.journalMu.Unlock()
+}
+
+func (d *Deps) cachedJournalGet(key journalCacheKey) (journalCacheEntry, bool) {
+	d.journalMu.Lock()
+	defer d.journalMu.Unlock()
+	if d.journalCache == nil {
+		return journalCacheEntry{}, false
+	}
+	ent, ok := d.journalCache[key]
+	return ent, ok
+}
+
+func (d *Deps) cachedJournalPut(key journalCacheKey, out string, err error) {
+	d.journalMu.Lock()
+	if d.journalCache != nil {
+		d.journalCache[key] = journalCacheEntry{out: out, err: err}
+	}
+	d.journalMu.Unlock()
+}
+
 // journalRead returns the unit journal window since `since` —
 // `timeout 15 journalctl -u <unit> --since <ts> --no-pager` parity
 // over the HostExecFn seam. stderr is folded in (combined=true) so
@@ -28,11 +72,17 @@ import (
 // to classifyJournalRead; hostexec's 16MiB capture cap is the old
 // maxJournalBytes bound.
 func (d *Deps) journalRead(ctx context.Context, unit string, since time.Time) (string, error) {
+	sinceStr := since.Format(journalwatch.SinceLayout)
+	key := journalCacheKey{unit: unit, since: sinceStr}
+	if ent, ok := d.cachedJournalGet(key); ok {
+		return ent.out, ent.err
+	}
 	cctx, cancel := context.WithTimeout(ctx, defaultJournalTimeout)
 	defer cancel()
-	argv := journalwatch.UnitWindowArgv(unit,
-		since.Format(journalwatch.SinceLayout))
-	return d.Cfg.HostExecFn(cctx, true, 0, argv[0], argv[1:]...)
+	argv := journalwatch.UnitWindowArgv(unit, sinceStr)
+	out, err := d.Cfg.HostExecFn(cctx, true, 0, argv[0], argv[1:]...)
+	d.cachedJournalPut(key, out, err)
+	return out, err
 }
 
 // journalGrepRead is journalRead with a server-side MESSAGE filter —
@@ -41,18 +91,23 @@ func (d *Deps) journalRead(ctx context.Context, unit string, since time.Time) (s
 // window. Same stderr-fold + timeout contract.
 func (d *Deps) journalGrepRead(ctx context.Context, unit string,
 	since time.Time, pattern string) (string, error) {
+	sinceStr := since.Format(journalwatch.SinceLayout)
+	key := journalCacheKey{unit: unit, since: sinceStr, pattern: pattern}
+	if ent, ok := d.cachedJournalGet(key); ok {
+		return ent.out, ent.err
+	}
 	cctx, cancel := context.WithTimeout(ctx, defaultJournalTimeout)
 	defer cancel()
-	argv := journalwatch.UnitWindowGrepArgv(unit,
-		since.Format(journalwatch.SinceLayout), pattern)
+	argv := journalwatch.UnitWindowGrepArgv(unit, sinceStr, pattern)
 	out, err := d.Cfg.HostExecFn(cctx, true, 0, argv[0], argv[1:]...)
 	// systemd >=255 `journalctl --grep=...` exits 1 with "-- No entries --"
 	// when zero log lines match the filter (healthy state), unlike real read
 	// errors or missing journal files. Treat it as a successful empty match
 	// so healthy controllers do not trip state-journal-unreadable.
 	if err != nil && isGrepNoEntries(out, err) {
-		return out, nil
+		err = nil
 	}
+	d.cachedJournalPut(key, out, err)
 	return out, err
 }
 

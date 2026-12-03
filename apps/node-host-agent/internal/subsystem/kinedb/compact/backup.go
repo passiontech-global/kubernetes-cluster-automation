@@ -93,32 +93,42 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 	// outlasts the 2-minute ExecEnv cap (same class of work as
 	// VACUUM/REINDEX). Cleanup runs under WithoutCancel so a cancelled
 	// caller ctx never leaks the container dump.
-	g.d.MaintMu.Lock()
-	release, held, herr := g.d.HoldAdvisoryLock(ctx, pg, user, pass,
-		kdeps.AppNameCompact, 30*time.Second)
-	if herr != nil {
-		g.d.MaintMu.Unlock()
-		note(fmt.Sprintf("backup-lock-hold-fail: %v", herr))
+	var (
+		tmpDir  string
+		tmp     string
+		t0      time.Time
+		dumpErr error
+	)
+	held, lockErr, fnErr := g.d.WithAdvisoryLock(ctx, pg, user, pass,
+		kdeps.AppNameCompact, 30*time.Second, func() error {
+			tmpDirOut, mkErr := g.d.Exec(ctx, []string{g.d.Cfg.Runtime, "exec", pg,
+				"mktemp", "-d", "/tmp/kine-backup.XXXXXX"}, "")
+			if mkErr != nil {
+				note(fmt.Sprintf("backup-mktemp-fail: %v", mkErr))
+				return mkErr
+			}
+			tmpDir = strings.TrimSpace(tmpDirOut)
+			if !backupTmpDirRe.MatchString(tmpDir) {
+				note(fmt.Sprintf("backup-mktemp-invalid: %q", tmpDir))
+				return fmt.Errorf("invalid mktemp output: %q", tmpDir)
+			}
+			tmp = tmpDir + "/kine.dump"
+			t0 = g.d.Cfg.Clock.Now()
+			_, dumpErr = g.d.ExecLongEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameCompact), []string{g.d.Cfg.Runtime,
+				"exec", "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
+				"sh", "-c", `umask 077 && exec pg_dump -Fc -h 127.0.0.1 -U "$1" -d postgres -f "$2"`,
+				"pg_dump", user, tmp}, "")
+			return nil
+		})
+	if lockErr != nil {
+		note(fmt.Sprintf("backup-lock-hold-fail: %v", lockErr))
 		return
 	}
 	if !held {
-		g.d.MaintMu.Unlock()
 		note("backup skipped: advisory lock busy")
 		return
 	}
-	tmpDirOut, mkErr := g.d.Exec(ctx, []string{g.d.Cfg.Runtime, "exec", pg,
-		"mktemp", "-d", "/tmp/kine-backup.XXXXXX"}, "")
-	if mkErr != nil {
-		release()
-		g.d.MaintMu.Unlock()
-		note(fmt.Sprintf("backup-mktemp-fail: %v", mkErr))
-		return
-	}
-	tmpDir := strings.TrimSpace(tmpDirOut)
-	if !backupTmpDirRe.MatchString(tmpDir) {
-		release()
-		g.d.MaintMu.Unlock()
-		note(fmt.Sprintf("backup-mktemp-invalid: %q", tmpDir))
+	if fnErr != nil {
 		return
 	}
 	defer func() {
@@ -126,14 +136,6 @@ func (g *Guard) backupVerify(ctx context.Context, pg, user, pass string,
 		defer rcancel()
 		_, _ = g.d.Exec(rctx, []string{g.d.Cfg.Runtime, "exec", pg, "rm", "-rf", tmpDir}, "")
 	}()
-	tmp := tmpDir + "/kine.dump"
-	t0 := g.d.Cfg.Clock.Now()
-	_, dumpErr := g.d.ExecLongEnv(ctx, kdeps.PsqlPassEnv(pass, kdeps.AppNameCompact), []string{g.d.Cfg.Runtime,
-		"exec", "-e", "PGPASSWORD", "-e", "PGAPPNAME", pg,
-		"sh", "-c", `umask 077 && exec pg_dump -Fc -U "$1" -d postgres -f "$2"`,
-		"pg_dump", user, tmp}, "")
-	release()
-	g.d.MaintMu.Unlock()
 	if dumpErr != nil {
 		if g.d.LongBudgetExceeded(t0, dumpErr) {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), g.d.Cfg.CmdTimeout)

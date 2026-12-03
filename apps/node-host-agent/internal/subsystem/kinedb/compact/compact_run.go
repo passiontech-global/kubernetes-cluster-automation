@@ -97,22 +97,60 @@ func (g *Guard) guardRun(ctx context.Context, pg, user, pass string,
 				rows, minID, crev))
 		}
 	}
-	// compact-step-cap: never step the whole window in one cycle.
-	target = g.clampStepTarget(crev, target)
-	t0 := g.d.Cfg.Clock.Now()
-	var script string
-	if sweepBelow {
-		script = g.buildSweepScript(minID, crev)
-	} else {
-		script = g.buildCompactScript(crev, target)
-	}
 	// MaintMu serializes this advisory-locked session against the
 	// maint loop's heavy window on this host — the pg advisory
 	// lock remains the cross-session arbiter; the mutex just keeps
 	// the two local loops from racing to discover it.
-	g.d.MaintMu.Lock()
-	sout, err := g.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameCompact, script)
-	g.d.MaintMu.Unlock()
+	// Re-read compact_rev_key/minID inside MaintMu so waiting behind
+	// a long maint REINDEX/pg_repack never builds a stale target.
+	var (
+		t0      = g.d.Cfg.Clock.Now()
+		sout    string
+		skipped bool
+	)
+	g.d.WithMaintLock(func() {
+		if lout, lerr := g.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameCompact, fmt.Sprintf(
+			"SELECT COALESCE((SELECT MAX(id) FROM %s),0), "+
+				"COALESCE((SELECT MAX(prev_revision) FROM %s WHERE name='%s'),0), "+
+				"COUNT(*), COALESCE(MIN(id),0) FROM %[1]s",
+			kdeps.SQLIdent(g.d.Cfg.Table), kdeps.SQLIdent(g.d.Cfg.Table), kdeps.CompactRevKey)); lerr == nil {
+			if lhead, lcrev, lrows, lminID, lperr := kdeps.ParseQuad(lout); lperr == nil {
+				head, crev, rows, minID = lhead, lcrev, lrows, lminID
+				res.head, res.compact, res.rows = head, crev, rows
+				if head <= g.d.Cfg.Tail {
+					skipped = true
+					res.fired = false
+					note(fmt.Sprintf("compact skipped: head=%d <= tail=%d — nothing safely deletable",
+						head, g.d.Cfg.Tail))
+					return
+				}
+				target = head - g.d.Cfg.Tail
+				sweepBelow = false
+				if target <= crev {
+					target = crev
+					sweepBelow = rows > g.d.Cfg.RowsMax && minID < crev
+				}
+				target = g.clampStepTarget(crev, target)
+				if !sweepBelow && crev >= target && rows <= g.d.Cfg.RowsMax {
+					skipped = true
+					res.fired = false
+					note(fmt.Sprintf("compact skipped: compact_rev=%d already >= target=%d", crev, target))
+					return
+				}
+			}
+		}
+		var script string
+		if sweepBelow {
+			script = g.buildSweepScript(minID, crev)
+		} else {
+			script = g.buildCompactScript(crev, target)
+		}
+		t0 = g.d.Cfg.Clock.Now()
+		sout, err = g.d.PsqlScript(ctx, pg, user, pass, kdeps.AppNameCompact, script)
+	})
+	if skipped {
+		return
+	}
 	if err != nil && g.d.LongBudgetExceeded(t0, err) {
 		// The client kill can orphan the server-side session —
 		// still holding the advisory lock. Reap it now.

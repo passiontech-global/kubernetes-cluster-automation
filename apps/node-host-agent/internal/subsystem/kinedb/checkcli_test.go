@@ -27,9 +27,9 @@ func cliConfig(t *testing.T, rules []testutil.ExecRule) (Config, *testutil.FakeE
 	return Config{
 		EnvFile: envFile,
 		Runtime: "podman",
-		Run:     fr.RunStdin,
+		Run:     kdepstest.RunWithStdin(fr),
 		// Combined shares the fake — rules match argv either way.
-		RunCombined: fr.RunStdin,
+		RunCombined: kdepstest.RunWithStdin(fr),
 		WireFn:      func(context.Context, string) bool { return true },
 	}, fr
 }

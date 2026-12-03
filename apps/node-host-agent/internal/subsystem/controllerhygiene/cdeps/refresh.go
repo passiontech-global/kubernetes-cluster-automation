@@ -23,9 +23,16 @@ func applyField[T comparable](dst *T, prev, next T) {
 	}
 }
 
-func applyNonEmpty(dst *string, prev, next string) {
-	if next != "" && *dst == prev {
-		*dst = next
+func strOf(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func applyNormalized(dst *string, prevRaw, nextRaw, def string) {
+	if *dst == strOf(prevRaw, def) {
+		*dst = strOf(nextRaw, def)
 	}
 }
 
@@ -51,10 +58,10 @@ func (d *Deps) RefreshWatchdogConf() {
 	applyField(&d.Cfg.Hub.PeerAPI, old.APIPeer, wd.APIPeer)
 	applyField(&d.Cfg.Hub.KineDBProbe, old.KineDBProbe, wd.KineDBProbe)
 	d.hubMu.Unlock()
-	applyNonEmpty(&d.Cfg.Sig13.Mode, old.Sig13Autofix, wd.Sig13Autofix)
-	applyNonEmpty(&d.Cfg.KineTTL.Mode, old.KineTTLAutofix, wd.KineTTLAutofix)
-	applyNonEmpty(&d.Cfg.KinePool.Mode, old.KinePoolAutofix, wd.KinePoolAutofix)
-	applyNonEmpty(&d.Cfg.OOMLoop.Mode, old.OOMLoopAutofix, wd.OOMLoopAutofix)
+	applyNormalized(&d.Cfg.Sig13.Mode, old.Sig13Autofix, wd.Sig13Autofix, ModeOff)
+	applyNormalized(&d.Cfg.KineTTL.Mode, old.KineTTLAutofix, wd.KineTTLAutofix, ModeOff)
+	applyNormalized(&d.Cfg.KinePool.Mode, old.KinePoolAutofix, wd.KinePoolAutofix, ModeOff)
+	applyNormalized(&d.Cfg.OOMLoop.Mode, old.OOMLoopAutofix, wd.OOMLoopAutofix, ModeOff)
 
 	// Ints / int64 — conf 0 derives to the package default.
 	intOf := func(v, def int) int {
@@ -114,8 +121,8 @@ func (d *Deps) RefreshWatchdogConf() {
 			d.Cfg.CCMLeaseLoss.Mode = ModeObserve
 		}
 	}
-	if wd.APILBBackend != "" && d.Cfg.CCMLeaseLoss.BackendName == old.APILBBackend {
-		d.Cfg.CCMLeaseLoss.BackendName = wd.APILBBackend
+	if d.Cfg.CCMLeaseLoss.BackendName == strOf(old.APILBBackend, defaultCCMLeaseLossBackend) {
+		d.Cfg.CCMLeaseLoss.BackendName = strOf(wd.APILBBackend, defaultCCMLeaseLossBackend)
 	}
 	if len(wd.APILBServers) > 0 {
 		d.Cfg.CCMLeaseLoss.Servers = append([]watchdogconf.APIBackend(nil), wd.APILBServers...)

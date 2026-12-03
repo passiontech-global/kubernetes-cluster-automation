@@ -33,7 +33,7 @@ func (p *Probe) hygienePreparedXactsWithBatch(ctx context.Context, pg, user, pas
 	case batch == nil || batch.canFallback(ctx, backendEnv):
 		var err error
 		out, err = p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe, fmt.Sprintf(
-			"SELECT gid FROM pg_prepared_xacts "+
+			"SELECT database, gid FROM pg_prepared_xacts "+
 				"WHERE database IN ('postgres','kine') "+
 				"AND prepared < now() - interval '%s'", preparedXactOrphanAge))
 		if err != nil {
@@ -45,12 +45,25 @@ func (p *Probe) hygienePreparedXactsWithBatch(ctx context.Context, pg, user, pas
 		return
 	}
 	h.preparedSeen = true // a successful empty read = no orphans
-	for _, gid := range kdeps.ParseGIDs(out) {
+	for _, row := range kdeps.ParseGIDs(out) {
+		db, gid, ok := strings.Cut(row, "|")
+		if !ok {
+			db, gid = "postgres", row
+		} else {
+			db = strings.TrimSpace(db)
+			gid = strings.TrimSpace(gid)
+			if db == "" {
+				db = "postgres"
+			}
+		}
+		if gid == "" {
+			continue
+		}
 		h.preparedXacts++
 		if p.d.Cfg.ReadOnly {
 			continue // diagnostics only — no ROLLBACK PREPARED
 		}
-		if _, rerr := p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe,
+		if _, rerr := p.d.PsqlQueryDB(ctx, pg, user, pass, db, kdeps.AppNameProbe,
 			"ROLLBACK PREPARED "+kdeps.SQLQuote(gid)); rerr != nil {
 			note(fmt.Sprintf("rollback-prepared-%s-fail: %v", gid, rerr))
 			continue
@@ -58,7 +71,7 @@ func (p *Probe) hygienePreparedXactsWithBatch(ctx context.Context, pg, user, pas
 		h.preparedRolled++
 		p.preparedXactRolledBack.Add(1)
 		logger().Warn("kinedb: rolled back orphaned prepared transaction",
-			"gid", gid)
+			"database", db, "gid", gid)
 	}
 	if p.d.Cfg.ReadOnly && h.preparedXacts > 0 {
 		note(fmt.Sprintf("read-only: %d orphaned prepared xact(s) left in place",

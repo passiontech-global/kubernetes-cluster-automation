@@ -313,3 +313,42 @@ func TestKCMSnapshotRoundTripTriggersStall(t *testing.T) {
 		t.Fatal("cp-component-frozen not latched after NoSync snapshot round-trip")
 	}
 }
+
+func TestCPFreezeTransientScrapeErrorPreservesKCMQuietStreak(t *testing.T) {
+	e := fixture(t)
+	e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+	e.H.Cfg.Sig13.Mode = cdeps.ModeObserve
+	e.Alive["https://10.0.0.2:6443/readyz"] = true
+
+	var scrapeErr error
+	e.H.Cfg.KCMMetricsFn = func(context.Context, string) (string, error) {
+		if scrapeErr != nil {
+			return "", scrapeErr
+		}
+		return stalledKCMBody, nil
+	}
+
+	// Cycle 1: baseline snapshot; Cycle 2: arms kcmQuietSince + FileCtrKCMQuiet=1.
+	e.H.Cycle(context.Background())
+	e.Now = e.Now.Add(time.Minute)
+	e.H.Cycle(context.Background())
+	if got := e.H.State.Counter(cdeps.FileCtrKCMQuiet); got != 1 {
+		t.Fatalf("FileCtrKCMQuiet=%d want 1 after stalled cycle", got)
+	}
+
+	// Transient scrape failure must NOT wipe FileCtrKCMQuiet / kcmQuietSince.
+	scrapeErr = context.DeadlineExceeded
+	e.Now = e.Now.Add(2 * time.Minute)
+	e.H.Cycle(context.Background())
+	if got := e.H.State.Counter(cdeps.FileCtrKCMQuiet); got != 1 {
+		t.Fatalf("transient scrape error reset FileCtrKCMQuiet to %d, want 1", got)
+	}
+
+	// Next valid stalled scrape > QuietFor latches using the preserved start timestamp.
+	scrapeErr = nil
+	e.Now = e.Now.Add(9 * time.Minute)
+	e.H.Cycle(context.Background())
+	if !e.HasState(cdeps.StateCPComponentFrozen) {
+		t.Fatal("cp-component-frozen did not latch across preserved kcmQuietSince")
+	}
+}

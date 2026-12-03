@@ -3,6 +3,8 @@ package storelocal_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -122,6 +124,7 @@ func TestKineRSSHADeadPeerBlocksKill(t *testing.T) {
 			name: "peer_readyz_false",
 			mut: func(e *env) {
 				e.Alive["https://10.0.0.2:6443/readyz"] = false
+				e.EPReady = map[string]int{"10.0.0.2:6443": 2}
 			},
 		},
 		{
@@ -134,7 +137,7 @@ func TestKineRSSHADeadPeerBlocksKill(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := fixture(t)
-			e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+			e.H.Cfg.CPHealthFn = func(_ context.Context, u string) bool { return e.Alive[u] }
 			tc.mut(e)
 			e.MkProc(t, 2001, "kine",
 				[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
@@ -277,4 +280,48 @@ func TestKineRSSModeOffObserveOnlyNoKill(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKineRSSFailClosedHTTP503AndUnreadableEndpoints(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	peerHost := strings.TrimPrefix(srv.URL, "https://")
+
+	t.Run("http_503_readyz_blocks_heal", func(t *testing.T) {
+		e := fixture(t)
+		// Default CPHealthFn (probee.HTTP2xx) must reject HTTP 503.
+		e.H.Cfg.Hub.PeerAPI = peerHost
+		e.EPReady = map[string]int{peerHost: 2}
+		e.MkProc(t, 2001, "kine",
+			[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+		e.SetProcRSS(t, 2001, kineLeak2850MiB)
+
+		for range 4 {
+			e.H.Cycle(context.Background())
+		}
+		if len(e.Kills) != 0 || e.RstN() != 0 {
+			t.Fatalf("HTTP 503 /readyz allowed kine heal: kills=%v rst=%d", e.Kills, e.RstN())
+		}
+		if !strings.Contains(e.LogLines(), "unhealthy") {
+			t.Fatalf("expected unhealthy-peer WARN log:\n%s", e.LogLines())
+		}
+	})
+
+	t.Run("unreadable_endpoints_fail_closed", func(t *testing.T) {
+		e := fixture(t)
+		e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+		e.EPReady = nil // APIServerReadyEndpoints returns (0, false)
+		e.MkProc(t, 2001, "kine",
+			[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+		e.SetProcRSS(t, 2001, kineLeak2850MiB)
+
+		for range 4 {
+			e.H.Cycle(context.Background())
+		}
+		if len(e.Kills) != 0 || e.RstN() != 0 {
+			t.Fatalf("unreadable endpoints allowed kine heal: kills=%v rst=%d", e.Kills, e.RstN())
+		}
+	})
 }

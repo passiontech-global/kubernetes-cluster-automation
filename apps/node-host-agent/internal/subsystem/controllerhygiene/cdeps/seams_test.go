@@ -44,6 +44,9 @@ func TestSeamsApplyDefaults(t *testing.T) {
 	if c.NotifyFn != nil {
 		t.Fatal("NotifyFn armed without a notify socket")
 	}
+	if c.SockDestroyFn == nil {
+		t.Fatal("SockDestroyFn default missing")
+	}
 }
 
 func TestSeamsHostExecFnDefaultNilClient(t *testing.T) {
@@ -189,8 +192,9 @@ func TestKeepKCMetricsLine(t *testing.T) {
 	}{
 		{"leader_election_master_status{name=\"kube-controller-manager\"} 1", true},
 		{"  \tkonnectivity_network_proxy_server_ready_backend_connections 3", true},
+		{"go_goroutines 100", true},
 		{"# HELP apiserver_storage_objects ...", false},
-		{"go_goroutines 100", false},
+		{"go_threads 12", false},
 		{"", false},
 	}
 	for _, tc := range cases {

@@ -93,8 +93,9 @@ func (p *Probe) probeAppChecks(ctx context.Context, pg, pgb, user, pass string,
 	}
 
 	// (d) backend env drift — the .env credentials must still log
-	// into the backend postgres role (initdb-skip trap).
-	out, err = p.d.PsqlQuery(ctx, pg, user, pass, kdeps.AppNameProbe, "select 1")
+	// into the backend postgres role (initdb-skip trap). Must bypass
+	// PgBouncer so a pooler wedge does not mask a healthy backend.
+	out, err = p.d.PsqlDirectQuery(ctx, pg, user, pass, kdeps.AppNameProbe, "select 1")
 	if err == nil && strings.TrimSpace(out) == "1" {
 		res.Checks[CheckBackendEnv] = 1
 	} else {
