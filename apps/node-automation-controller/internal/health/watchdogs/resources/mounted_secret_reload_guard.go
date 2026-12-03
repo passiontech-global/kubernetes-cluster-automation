@@ -106,7 +106,7 @@ func (c *mountedSecretReloadGuardCheck) Run(ctx context.Context) probefw.Result 
 }
 
 func (c *mountedSecretReloadGuardCheck) runScan(ctx context.Context, log logr.Logger, now time.Time) probefw.Result {
-	workloads, _, err := collectDriftWorkloads(ctx, c.Deps, false)
+	workloads, _, err := collectDriftWorkloads(ctx, c.Deps, true)
 	if err != nil {
 		return probefw.Result{Infra: err}
 	}

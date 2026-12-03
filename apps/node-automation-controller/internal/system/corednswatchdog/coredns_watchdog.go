@@ -124,13 +124,14 @@ type coreDNSWatchdog struct {
 	// dnsExchangeFn is the per-transport seam dnsProbe loops over
 	// (udp, tcp) — a listener wedged on one protocol is the same
 	// stale signature. nil → dnsExchange (real net.Resolver dial).
-	dnsExchangeFn      func(ctx context.Context, network, podIP, fqdn string) ([]string, error)
-	panicsFn           func(ctx context.Context, podIP string) (float64, bool)
-	metricsFn          func(ctx context.Context, podIP string) (podMetrics, bool)
-	reloadFailedPrev   map[string]float64
-	reloadFailedActive map[string]bool
-	reloadFailedLedger state.GaugeLedger[string]
-	reloadFailedEvents state.CooldownSet
+	dnsExchangeFn          func(ctx context.Context, network, podIP, fqdn string) ([]string, error)
+	panicsFn               func(ctx context.Context, podIP string) (float64, bool)
+	metricsFn              func(ctx context.Context, podIP string) (podMetrics, bool)
+	reloadFailedPrev       map[string]float64
+	reloadFailedActive     map[string]bool
+	reloadFailedZeroStreak map[string]int
+	reloadFailedLedger     state.GaugeLedger[string]
+	reloadFailedEvents     state.CooldownSet
 	// podHeals is the per-UID/pod cooldown for PARTIAL recovery
 	// passes: the Deployment-level 30m stamp only lands when every
 	// suspect was evicted in one pass, so a capped/PDB-refused/
@@ -365,6 +366,11 @@ func (w *coreDNSWatchdog) run(ctx context.Context) error {
 	for name := range w.reloadFailedActive {
 		if _, ok := podIP[name]; !ok {
 			delete(w.reloadFailedActive, name)
+		}
+	}
+	for name := range w.reloadFailedZeroStreak {
+		if _, ok := podIP[name]; !ok {
+			delete(w.reloadFailedZeroStreak, name)
 		}
 	}
 	stale := map[string]bool{}

@@ -166,3 +166,60 @@ func TestCoreDNSCorefileAudit403AndTransientError(t *testing.T) {
 		t.Fatalf("expected carried gauge=1 on transient error, got (%v, %v)", v, ok)
 	}
 }
+
+func TestAnalyzeCorefilePostureSingleLineAndOpeningBraceBlocks(t *testing.T) {
+	tests := []struct {
+		name     string
+		corefile string
+		want     []string
+	}{
+		{
+			name:     "single-line block with forward and loop is safe",
+			corefile: `.:53 { forward . /etc/resolv.conf; loop }`,
+			want:     nil,
+		},
+		{
+			name:     "opening-line loop with multiline forward is safe",
+			corefile: ".:53 { loop\n  forward . /etc/resolv.conf {\n    max_concurrent 1000\n  }\n}",
+			want:     nil,
+		},
+		{
+			name:     "single-line block with nested forward block and trailing loop is safe",
+			corefile: `.:53 { forward . /etc/resolv.conf { max_concurrent 1000 } loop }`,
+			want:     nil,
+		},
+		{
+			name:     "single-line block missing loop flags forward_resolv_conf_missing_loop",
+			corefile: `.:53 { forward . /etc/resolv.conf }`,
+			want:     []string{corefileReasonForwardNoLoop},
+		},
+		{
+			name:     "single-line block with autopath @kubernetes flags autopath_kubernetes",
+			corefile: `example.org:53 { autopath @kubernetes }`,
+			want:     []string{corefileReasonAutopath},
+		},
+		{
+			name:     "sub-block directive inside single-line server block not confused as server loop",
+			corefile: `.:53 { forward . /etc/resolv.conf; health.:8080 { lameduck 5s } }`,
+			want:     []string{corefileReasonForwardNoLoop},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			risks := analyzeCorefilePosture(tc.corefile)
+			var got []string
+			for _, r := range risks {
+				got = append(got, r.reason)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("analyzeCorefilePosture(%q) = %v, want %v", tc.corefile, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("analyzeCorefilePosture(%q)[%d] = %q, want %q", tc.corefile, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -1319,6 +1320,39 @@ func TestCronJobCatchupHardeningH28M25M26L13(t *testing.T) {
 		stale, ok := c.stale(logr.Discard(), cj)
 		if !ok || !stale {
 			t.Fatalf("stale = (%v,%v), want (true,true) without time.Duration overflow", stale, ok)
+		}
+	})
+
+	t.Run("unfreeze skips PartitionGuard during cluster partition freeze", func(t *testing.T) {
+		now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+		pol := heal.NewPolicy()
+		pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+		workers := []corev1.Node{
+			*testutil.Node("w1", corev1.ConditionTrue, nil),
+			*testutil.Node("w2", corev1.ConditionTrue, nil),
+			*testutil.Node("w3", corev1.ConditionTrue, nil),
+		}
+		pol.ObserveClusterNodes(workers, now)
+		workers[0] = *testutil.Node("w1", corev1.ConditionFalse, nil)
+		workers[1] = *testutil.Node("w2", corev1.ConditionFalse, nil)
+		pol.ObserveClusterNodes(workers, now.Add(time.Minute))
+		if frozen, _ := pol.PartitionFrozen(); !frozen {
+			t.Fatal("expected PartitionGuard frozen")
+		}
+
+		cj := ccCronJob("ops", "nightly", "0 * * * *", nil)
+		cj.CreationTimestamp = metav1.NewTime(now.Add(-200 * time.Hour))
+		cs := fake.NewSimpleClientset(cj)
+		c := &cronJobCatchup{
+			cs: cs, dyn: testutil.NewDynamicClient(), verdict: &maintenance.Verdict{},
+			now: func() time.Time { return now.Add(time.Minute) },
+		}
+		if err := c.run(heal.WithPolicy(ctx, pol)); err != nil {
+			t.Fatal(err)
+		}
+		gotCJ, _ := cs.BatchV1().CronJobs("ops").Get(ctx, "nightly", metav1.GetOptions{})
+		if gotCJ.Spec.StartingDeadlineSeconds == nil {
+			t.Fatal("expected cronjobcatchup unfreeze to bypass PartitionGuard and patch startingDeadlineSeconds")
 		}
 	})
 }

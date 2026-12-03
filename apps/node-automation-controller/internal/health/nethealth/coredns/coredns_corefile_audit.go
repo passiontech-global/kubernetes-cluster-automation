@@ -106,7 +106,7 @@ func analyzeCorefilePosture(corefile string) []corefileRisk {
 	var (
 		hasAutopath bool
 		hasTopBlock bool
-		topBlock    blockState
+		depth0Stmts [][]string
 		blocks      []blockState
 		cur         blockState
 		depth       int
@@ -144,47 +144,60 @@ func analyzeCorefilePosture(corefile string) []corefileRisk {
 	}
 
 	for rawLine := range strings.SplitSeq(corefile, "\n") {
-		line := stripCorefileComment(rawLine)
-		line = strings.TrimSpace(line)
+		line := strings.TrimSpace(stripCorefileComment(rawLine))
 		if line == "" {
 			continue
 		}
-		// Inspect directive tokens on this line before updating brace depth so
-		// `forward . /etc/resolv.conf {` is evaluated at the enclosing server block depth.
 		tokens := tokenizeCorefileLine(line)
-		evalDepth := depth
-		target := &topBlock
-		if evalDepth >= 1 {
-			target = &cur
+		var stmt []string
+		flushStmt := func() {
+			if len(stmt) == 0 {
+				return
+			}
+			switch depth {
+			case 0:
+				depth0Stmts = append(depth0Stmts, stmt)
+			case 1:
+				checkDirective(stmt, &cur)
+			}
+			stmt = nil
 		}
-		// Only evaluate plugin directives at server-block level (depth 1), or
-		// at depth 0 if the snippet has no braces.
-		if evalDepth == 1 || (evalDepth == 0 && !hasTopBlock && !containsBrace(tokens, "{")) {
-			checkDirective(stripBraces(tokens), target)
-		}
-
 		for _, tok := range tokens {
 			switch tok {
+			case ";":
+				flushStmt()
 			case "{":
 				if depth == 0 {
+					// Tokens preceding a top-level `{` are server block labels.
+					stmt = nil
 					hasTopBlock = true
 					cur = blockState{}
+				} else {
+					flushStmt()
 				}
 				depth++
 			case "}":
+				flushStmt()
 				if depth > 0 {
 					depth--
 					if depth == 0 {
 						blocks = append(blocks, cur)
 					}
 				}
+			default:
+				stmt = append(stmt, tok)
 			}
 		}
+		flushStmt()
 	}
 	if depth > 0 {
 		blocks = append(blocks, cur)
 	}
 	if !hasTopBlock {
+		var topBlock blockState
+		for _, stmt := range depth0Stmts {
+			checkDirective(stmt, &topBlock)
+		}
 		blocks = append(blocks, topBlock)
 	}
 
@@ -237,27 +250,8 @@ func stripCorefileComment(line string) string {
 }
 
 func tokenizeCorefileLine(line string) []string {
-	// Separate '{' and '}' so `forward . /etc/resolv.conf{` or `{loop}` parse cleanly.
-	replacer := strings.NewReplacer("{", " { ", "}", " } ")
+	// Separate '{', '}', and ';' outside quotes so single-line server blocks
+	// such as `.:53 { forward . /etc/resolv.conf; loop }` parse cleanly.
+	replacer := strings.NewReplacer("{", " { ", "}", " } ", ";", " ; ")
 	return strings.Fields(replacer.Replace(line))
-}
-
-func containsBrace(tokens []string, brace string) bool {
-	for _, t := range tokens {
-		if t == brace {
-			return true
-		}
-	}
-	return false
-}
-
-func stripBraces(tokens []string) []string {
-	out := make([]string, 0, len(tokens))
-	for _, t := range tokens {
-		if t == "{" || t == "}" {
-			continue
-		}
-		out = append(out, t)
-	}
-	return out
 }

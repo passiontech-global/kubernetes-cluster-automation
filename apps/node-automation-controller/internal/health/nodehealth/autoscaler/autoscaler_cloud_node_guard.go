@@ -491,7 +491,6 @@ func (c *nodeClaimGuardCheck) reapStrandedCATaints(
 			continue
 		}
 		if !executed {
-			c.RefundGrant(ctx, now)
 			continue
 		}
 		c.Heals.Stamp(healKey, now)

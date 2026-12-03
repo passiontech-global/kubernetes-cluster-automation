@@ -483,3 +483,42 @@ func TestCPUStealM5CrossAxisBreakerIsolationAndM10UntaintMaintenanceHold(t *test
 		t.Fatal("expected cluster-wide maintenance hold to defer cpu-steal untaint")
 	}
 }
+
+func TestCPUStealUntaintBypassesPartitionGuard(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+
+	u1 := stealNode("u1", corev1.ConditionFalse, 15*time.Minute)
+	u1.Spec.Taints = []corev1.Taint{{
+		Key:    kube.TaintCPUSteal,
+		Value:  cpuStealTaintValue,
+		Effect: corev1.TaintEffectPreferNoSchedule,
+	}}
+	u1.Annotations = map[string]string{
+		kube.AnnoFirstSeenCPUStealClear: `{"u1":"` +
+			now.Add(-(cpuStealClearMinAge + time.Minute)).UTC().Format(time.RFC3339) + `"}`,
+	}
+	u2 := stealNode("u2", corev1.ConditionFalse, 15*time.Minute)
+	u3 := stealNode("u3", corev1.ConditionTrue, 15*time.Minute)
+	pol.ObserveClusterNodes([]corev1.Node{*u1, *u2, *u3}, now)
+	// Trip PartitionGuard via 2/3 workers NotReady within window.
+	u2nr := *u2.DeepCopy()
+	u2nr.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	u3nr := *u3.DeepCopy()
+	u3nr.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	pol.ObserveClusterNodes([]corev1.Node{*u1, u2nr, u3nr}, now.Add(time.Minute))
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	cs := fake.NewSimpleClientset(u1, &u2nr, &u3nr)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = pol
+	probetest.FreezeNow(p, now.Add(time.Minute))
+	chk := NewCPUStealTaintSyncCheck(p)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if kube.HasTaint(testutil.GetNode(t, cs, "u1").Spec.Taints, kube.TaintCPUSteal) {
+		t.Fatal("expected cpu-steal untaint to bypass PartitionGuard freeze")
+	}
+}

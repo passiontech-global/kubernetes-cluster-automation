@@ -1820,3 +1820,57 @@ func TestM17PSADriftLevelChangeAndCostEventCarry(t *testing.T) {
 		t.Fatalf("expected cost_budget_events carried=1 on Events list error, got %v", v)
 	}
 }
+
+func TestCELPolicyCircuitBreakerSkipsPartitionGuardOnTripAndRestore(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	workers := []corev1.Node{
+		*testutil.Node("w1", corev1.ConditionTrue, nil),
+		*testutil.Node("w2", corev1.ConditionTrue, nil),
+		*testutil.Node("w3", corev1.ConditionTrue, nil),
+	}
+	pol.ObserveClusterNodes(workers, now)
+	workers[0] = *testutil.Node("w1", corev1.ConditionFalse, nil)
+	workers[1] = *testutil.Node("w2", corev1.ConditionFalse, nil)
+	pol.ObserveClusterNodes(workers, now.Add(time.Minute))
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	vapTrip := testVAP("vap-trip-frozen", ptr.To(admissionv1.Fail), critNSExcludedSelector())
+	vapTrip.Spec.ParamKind = &admissionv1.ParamKind{APIVersion: "example.com/v1", Kind: "PolicyParam"}
+	vapbTrip := &admissionv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "vapb-trip-frozen"},
+		Spec: admissionv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName: "vap-trip-frozen",
+			ParamRef:   &admissionv1.ParamRef{Name: "missing-param", Namespace: "default"},
+		},
+	}
+	vapRestore := testVAP("vap-restore-frozen", ptr.To(admissionv1.Ignore), critNSExcludedSelector())
+	vapRestore.Annotations = map[string]string{kube.AnnoCircuitBrokenCELPolicy: now.Add(-10*time.Minute).UTC().Format(time.RFC3339) + " missing_param_ref"}
+
+	cs := fake.NewSimpleClientset(vapTrip, vapbTrip, vapRestore)
+	s, g, nowPtr := newTestSweeperAndGuard(t, cs)
+	s.tripWindow = time.Minute
+	s.minMissingCycles = 1
+	*nowPtr = now.Add(2 * time.Minute)
+	fctx := heal.WithPolicy(ctx, pol)
+
+	// Sweep 1 arms missing_param_ref + clean cycle 1; Sweep 2 (+2m) trips vapTrip and restores vapRestore!
+	for i := range 2 {
+		*nowPtr = nowPtr.Add(2 * time.Minute)
+		if err := s.Sweep(fctx, makeSnap(fctx, g)); err != nil {
+			t.Fatalf("Sweep %d: %v", i+1, err)
+		}
+	}
+
+	gotTrip, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-trip-frozen", metav1.GetOptions{})
+	if gotTrip.Spec.FailurePolicy == nil || *gotTrip.Spec.FailurePolicy != admissionv1.Ignore {
+		t.Fatalf("expected emergency CEL trip Fail->Ignore to bypass PartitionGuard, got %v", gotTrip.Spec.FailurePolicy)
+	}
+	gotRestore, _ := cs.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(ctx, "vap-restore-frozen", metav1.GetOptions{})
+	if gotRestore.Spec.FailurePolicy == nil || *gotRestore.Spec.FailurePolicy != admissionv1.Fail {
+		t.Fatalf("expected recovery CEL restore Ignore->Fail to bypass PartitionGuard, got %v", gotRestore.Spec.FailurePolicy)
+	}
+}

@@ -1538,3 +1538,39 @@ func TestSubPathConfigMap403ToleratedAndWorkloadListErrorCarried(t *testing.T) {
 		t.Fatalf("expected CarryAsInfra to carry prior finding on deployment list error, got %+v", resErr)
 	}
 }
+
+func TestSubPathConfigDriftSkipsZeroReplicasWorkloads(t *testing.T) {
+	subPathConfigDriftGauge.Reset()
+	t.Cleanup(subPathConfigDriftGauge.Reset)
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	depZero := makeSubPathDep("apps", "scaled-down", "app-cm", "", nil)
+	zero := int32(0)
+	depZero.Spec.Replicas = &zero
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "app-cm"},
+		Data:       map[string]string{"flags.yaml": "v1"},
+	}
+	cs := fake.NewSimpleClientset(depZero, cm)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(d, now)
+	chk := NewSubPathConfigDriftCheck(d).(*subpathConfigDriftCheck)
+
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	cm2 := cm.DeepCopy()
+	cm2.Data["flags.yaml"] = "v2"
+	_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cm2, metav1.UpdateOptions{})
+
+	probetest.FreezeNow(d, now.Add(subPathScanInterval+time.Minute))
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	probetest.FreezeNow(d, now.Add(2*subPathScanInterval+subPathDriftMinAge+2*time.Minute))
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected replicas=0 workload skipped cleanly, got %+v", res)
+	}
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "scaled-down", metav1.GetOptions{})
+	if gotDep.Spec.Template.Annotations[kube.RestartedAtAnno] != "" {
+		t.Fatal("replicas=0 workload must not receive restart-template patch")
+	}
+}

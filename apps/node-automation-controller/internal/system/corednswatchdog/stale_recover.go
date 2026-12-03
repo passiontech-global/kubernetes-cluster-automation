@@ -39,6 +39,10 @@ const corednsLocalRemediationLease = 3 * time.Minute
 const (
 	corednsReloadFailedEventCooldown = 30 * time.Minute
 	corednsReloadFailedEventReason   = "CoreDNSReloadFailed"
+	// corednsReloadFailedClearSweeps is the number of consecutive sweeps with
+	// delta == 0 on coredns_reload_failed_total before clearing the recovery
+	// inhibit, since coredns_reload_failed_total is a cumulative counter.
+	corednsReloadFailedClearSweeps = 2
 )
 
 var coreDNSReloadFailedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -58,30 +62,48 @@ func (w *coreDNSWatchdog) nowTime() time.Time {
 }
 
 func (w *coreDNSWatchdog) observeReloadFailed(log logr.Logger, podName string, reloadFailed float64) {
-	if reloadFailed > 0 {
-		if w.reloadFailedPrev == nil {
-			w.reloadFailedPrev = map[string]float64{}
-		}
-		if w.reloadFailedActive == nil {
-			w.reloadFailedActive = map[string]bool{}
-		}
-		prev, seen := w.reloadFailedPrev[podName]
-		delta := reloadFailed
-		if seen && reloadFailed >= prev {
-			delta = reloadFailed - prev
-		}
-		w.reloadFailedPrev[podName] = reloadFailed
-		w.reloadFailedActive[podName] = true
-		if !seen || delta > 0 {
-			log.Info("metrics: coredns_reload_failed_total > 0 — Corefile reload failed",
-				"pod", podName, "total", reloadFailed, "delta", delta)
-		}
+	if w.reloadFailedPrev == nil {
+		w.reloadFailedPrev = map[string]float64{}
+	}
+	if w.reloadFailedActive == nil {
+		w.reloadFailedActive = map[string]bool{}
+	}
+	if w.reloadFailedZeroStreak == nil {
+		w.reloadFailedZeroStreak = map[string]int{}
+	}
+
+	if reloadFailed <= 0 {
+		w.reloadFailedPrev[podName] = 0
+		delete(w.reloadFailedActive, podName)
+		delete(w.reloadFailedZeroStreak, podName)
 		return
 	}
-	if w.reloadFailedPrev != nil {
-		w.reloadFailedPrev[podName] = 0
+
+	prev, seen := w.reloadFailedPrev[podName]
+	delta := reloadFailed
+	if seen && reloadFailed >= prev {
+		delta = reloadFailed - prev
 	}
-	delete(w.reloadFailedActive, podName)
+	w.reloadFailedPrev[podName] = reloadFailed
+
+	if !seen || delta > 0 {
+		w.reloadFailedZeroStreak[podName] = 0
+		w.reloadFailedActive[podName] = true
+		log.Info("metrics: coredns_reload_failed_total increased — Corefile reload failed",
+			"pod", podName, "total", reloadFailed, "delta", delta)
+		return
+	}
+
+	if !w.reloadFailedActive[podName] {
+		return
+	}
+	w.reloadFailedZeroStreak[podName]++
+	if w.reloadFailedZeroStreak[podName] >= corednsReloadFailedClearSweeps {
+		delete(w.reloadFailedActive, podName)
+		delete(w.reloadFailedZeroStreak, podName)
+		log.Info("metrics: coredns_reload_failed_total stabilized — clearing reload-failure inhibit",
+			"pod", podName, "total", reloadFailed, "quietSweeps", corednsReloadFailedClearSweeps)
+	}
 }
 
 func (w *coreDNSWatchdog) reloadFailedPodNames() []string {

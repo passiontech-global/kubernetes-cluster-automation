@@ -724,3 +724,44 @@ func TestZoneGrayFailureGuardStickyZoneImbalance(t *testing.T) {
 		t.Fatal("expected sticky_zone_imbalance gauge deleted after rebalance")
 	}
 }
+
+func TestZoneGrayUntaintBypassesPartitionGuard(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	workers := []corev1.Node{
+		*zoneGrayTestWorker("w1", "az-a", true),
+		*zoneGrayTestWorker("w2", "az-a", true),
+		*zoneGrayTestWorker("w3", "az-b", true),
+	}
+	pol.ObserveClusterNodes(workers, now)
+	workers[0] = *zoneGrayTestWorker("w1", "az-a", false)
+	workers[1] = *zoneGrayTestWorker("w2", "az-a", false)
+	pol.ObserveClusterNodes(workers, now.Add(time.Minute))
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	tainted := zoneGrayTestWorker("w1", "az-a", true)
+	tainted.Spec.Taints = []corev1.Taint{{
+		Key:    zoneGrayTaintKey,
+		Value:  zoneGrayTaintValue,
+		Effect: corev1.TaintEffectPreferNoSchedule,
+	}}
+	cs := fake.NewSimpleClientset(tainted)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Policy = pol
+	probetest.FreezeNow(p, now.Add(time.Minute))
+	chk := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+
+	ok := chk.zoneGrayUntaintZone(t.Context(), logr.Discard(), &zoneGrayZoneBucket{
+		zone:           "az-a",
+		taintedWorkers: []*corev1.Node{tainted},
+	})
+	if !ok {
+		t.Fatal("expected zoneGrayUntaintZone to succeed while PartitionGuard is frozen")
+	}
+	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, zoneGrayTaintKey) {
+		t.Fatal("expected zoneGrayUntaintZone to remove taint despite PartitionGuard freeze")
+	}
+}

@@ -6,7 +6,9 @@
 package leaderelect
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +30,7 @@ const (
 	DefaultHealStateLeaseName = "node-automation-controller-heal-state"
 
 	defaultHealStateDebounce = 2 * time.Second
+	healStateMaxBackoff      = 30 * time.Second
 	healStateAPITimeout      = 5 * time.Second
 	healStateShutdownTimeout = 3 * time.Second
 )
@@ -46,10 +49,18 @@ type HealStateStore struct {
 	Now       timex.Clock
 	Log       logr.Logger
 
-	mu       sync.Mutex
-	dirty    bool
-	hydrated bool
-	notifyCh chan struct{}
+	// LeaseStolen, LeaderLeaseName, and LeaderIdentity guard shutdown Flush
+	// against overwriting a newly elected leader's persisted state after
+	// leadership loss.
+	LeaseStolen     *atomic.Bool
+	LeaderLeaseName string
+	LeaderIdentity  string
+
+	hydrateMu sync.Mutex
+	mu        sync.Mutex
+	dirty     bool
+	hydrated  bool
+	notifyCh  chan struct{}
 
 	disabled atomic.Bool
 }
@@ -79,6 +90,10 @@ func NewHealStateStore(cs kubernetes.Interface, namespace, leaseName string, pol
 				"lease", leaseName)
 		}
 		s.disabled.Store(true)
+	} else {
+		// Install the change hook pre-start so mutations occurring between
+		// construction and Start/Hydrate still mark dirty for later merge+flush.
+		policy.SetStateChangeHook(s.MarkDirty)
 	}
 	return s
 }
@@ -108,17 +123,17 @@ func (s *HealStateStore) ensureNotifyCh() chan struct{} {
 }
 
 // Hydrate performs a one-shot read of the sibling Lease annotation and
-// restores non-expired Budget/TargetBreaker entries into Policy.
+// merges non-expired remote Budget/TargetBreaker entries into Policy.
 func (s *HealStateStore) Hydrate(ctx context.Context) error {
 	if s.isDisabled() {
 		return nil
 	}
-	s.mu.Lock()
-	if s.hydrated {
-		s.mu.Unlock()
+	s.hydrateMu.Lock()
+	defer s.hydrateMu.Unlock()
+
+	if s.isHydrated() || s.isDisabled() {
 		return nil
 	}
-	s.mu.Unlock()
 
 	rctx, cancel := context.WithTimeout(ctx, healStateAPITimeout)
 	defer cancel()
@@ -134,15 +149,28 @@ func (s *HealStateStore) Hydrate(ctx context.Context) error {
 		}
 		return err
 	}
+	if lease.Annotations != nil {
+		if raw := lease.Annotations[kube.AnnoHealState]; raw != "" {
+			if herr := s.Policy.HydrateState([]byte(raw), s.now()); herr != nil {
+				s.Log.Info("WARN: ignoring unreadable heal-state Lease annotation",
+					"namespace", s.Namespace, "lease", s.LeaseName, "error", herr)
+			}
+		}
+	}
 	s.markHydrated()
-	if lease.Annotations == nil {
-		return nil
-	}
-	raw := lease.Annotations[kube.AnnoHealState]
-	if raw == "" {
-		return nil
-	}
-	return s.Policy.HydrateState([]byte(raw), s.now())
+	return nil
+}
+
+func (s *HealStateStore) isHydrated() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hydrated
+}
+
+func (s *HealStateStore) isDirty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
 }
 
 func (s *HealStateStore) markHydrated() {
@@ -170,9 +198,22 @@ func (s *HealStateStore) MarkDirty() {
 }
 
 // Flush immediately persists pending heal-state changes to the sibling Lease.
+// If initial Hydrate has not yet succeeded, Flush attempts Hydrate first so it
+// merges remote state into RAM and never overwrites persisted windows blind.
 func (s *HealStateStore) Flush(ctx context.Context) error {
 	if s.isDisabled() {
 		return nil
+	}
+	if !s.isHydrated() {
+		if err := s.Hydrate(ctx); err != nil {
+			return err
+		}
+		if s.isDisabled() {
+			return nil
+		}
+		if !s.isHydrated() {
+			return errors.New("heal-state Lease not yet hydrated")
+		}
 	}
 	s.mu.Lock()
 	if !s.dirty {
@@ -278,20 +319,32 @@ func (s *HealStateStore) writeLeaseAnnotation(ctx context.Context, payload strin
 	return nil
 }
 
+func (s *HealStateStore) stillOwnsLeaderLease(ctx context.Context) bool {
+	if s.LeaderIdentity == "" {
+		return true
+	}
+	leaseName := cmp.Or(s.LeaderLeaseName, DefaultLeaseName)
+	gctx, cancel := context.WithTimeout(ctx, healStateShutdownTimeout)
+	defer cancel()
+	lease, err := s.CS.CoordinationV1().Leases(s.Namespace).Get(gctx, leaseName, metav1.GetOptions{})
+	if err != nil || lease == nil || lease.Spec.HolderIdentity == nil {
+		return false
+	}
+	return *lease.Spec.HolderIdentity == s.LeaderIdentity
+}
+
 // NeedLeaderElection returns true so only the active leader writes to
 // the heal-state Lease and standbys hydrate upon acquiring leadership.
 func (s *HealStateStore) NeedLeaderElection() bool { return true }
 
-// Start hydrates persisted state on leader acquire, hooks Policy changes
-// for debounced flushes, and performs a final bounded flush on shutdown.
+// Start hydrates persisted state on leader acquire (retrying with bounded
+// backoff on transient failure), hooks Policy changes for debounced flushes
+// (re-arming with bounded backoff on flush failure), and performs a final
+// bounded flush on graceful shutdown (skipped when leadership was lost).
 func (s *HealStateStore) Start(ctx context.Context) error {
 	if s.isDisabled() {
 		<-ctx.Done()
 		return nil
-	}
-	if err := s.Hydrate(ctx); err != nil {
-		s.Log.Info("WARN: initial heal-state Lease hydration failed — continuing with in-RAM state",
-			"namespace", s.Namespace, "lease", s.LeaseName, "error", err)
 	}
 	s.Policy.SetStateChangeHook(s.MarkDirty)
 	defer s.Policy.SetStateChangeHook(nil)
@@ -300,9 +353,19 @@ func (s *HealStateStore) Start(ctx context.Context) error {
 	if debounce <= 0 {
 		debounce = defaultHealStateDebounce
 	}
+	maxBackoff := max(debounce, healStateMaxBackoff)
+	backoff := debounce
+
 	ch := s.ensureNotifyCh()
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	armTimer := func(d time.Duration) {
+		if timer != nil {
+			return
+		}
+		timer = time.NewTimer(d)
+		timerC = timer.C
+	}
 	stopTimer := func() {
 		if timer != nil {
 			if !timer.Stop() {
@@ -316,28 +379,68 @@ func (s *HealStateStore) Start(ctx context.Context) error {
 		}
 	}
 
+	if err := s.Hydrate(ctx); err != nil {
+		s.Log.Info("WARN: initial heal-state Lease hydration failed — retrying with backoff before flushing",
+			"namespace", s.Namespace, "lease", s.LeaseName, "error", err)
+		if ctx.Err() == nil && !s.isDisabled() {
+			armTimer(backoff)
+			backoff = min(backoff*2, maxBackoff)
+		}
+	} else if s.isDirty() && ctx.Err() == nil && !s.isDisabled() {
+		// Mutations occurred pre-start before Start entered its loop: schedule flush.
+		armTimer(debounce)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			stopTimer()
+			if s.LeaseStolen != nil && s.LeaseStolen.Load() {
+				s.Log.Info("WARN: skipping shutdown heal-state Lease flush after leadership loss",
+					"namespace", s.Namespace, "lease", s.LeaseName)
+				return nil
+			}
 			sctx, cancel := context.WithTimeout(context.Background(), healStateShutdownTimeout)
+			defer cancel()
+			if !s.stillOwnsLeaderLease(sctx) {
+				s.Log.Info("WARN: skipping shutdown heal-state Lease flush — leader Lease no longer held by this instance",
+					"namespace", s.Namespace, "lease", s.LeaseName, "identity", s.LeaderIdentity)
+				return nil
+			}
 			if err := s.Flush(sctx); err != nil {
 				s.Log.Info("WARN: shutdown heal-state Lease flush failed",
 					"namespace", s.Namespace, "lease", s.LeaseName, "error", err)
 			}
-			cancel()
 			return nil
 		case <-ch:
-			if timer == nil {
-				timer = time.NewTimer(debounce)
-				timerC = timer.C
-			}
+			armTimer(debounce)
 		case <-timerC:
 			timer = nil
 			timerC = nil
+			if !s.isHydrated() {
+				if err := s.Hydrate(ctx); err != nil {
+					s.Log.Info("WARN: heal-state Lease hydration retry failed",
+						"namespace", s.Namespace, "lease", s.LeaseName, "error", err)
+					if ctx.Err() == nil && !s.isDisabled() {
+						armTimer(backoff)
+						backoff = min(backoff*2, maxBackoff)
+					}
+					continue
+				}
+				backoff = debounce
+				if !s.isDirty() {
+					continue
+				}
+			}
 			if err := s.Flush(ctx); err != nil {
-				s.Log.Info("WARN: debounced heal-state Lease flush failed",
+				s.Log.Info("WARN: debounced heal-state Lease flush failed — scheduling retry",
 					"namespace", s.Namespace, "lease", s.LeaseName, "error", err)
+				if ctx.Err() == nil && !s.isDisabled() {
+					armTimer(backoff)
+					backoff = min(backoff*2, maxBackoff)
+				}
+			} else {
+				backoff = debounce
 			}
 		}
 	}

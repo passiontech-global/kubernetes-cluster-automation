@@ -53,7 +53,8 @@ func (p *linkerdEndpointSyncCheck) scanDesync(ctx context.Context,
 	// deployed on this cluster.
 	linkerdInstalled := false
 	for i := range nsList {
-		if nsList[i].Labels[kube.LinkerdInjectKey] == "enabled" {
+		if nsList[i].Annotations[kube.LinkerdInjectKey] == "enabled" ||
+			nsList[i].Labels[kube.LinkerdInjectKey] == "enabled" {
 			injected[nsList[i].Name] = true
 		}
 		if nsList[i].Name == kube.LinkerdNS {

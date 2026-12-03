@@ -291,7 +291,7 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 
 	if !g.frozen {
 		notReadyRatio := float64(notReadyInWindow) / float64(total)
-		if notReadyRatio >= g.cfg.TripRatio {
+		if notReadyInWindow >= g.cfg.MinNodes && notReadyRatio >= g.cfg.TripRatio {
 			g.frozen = true
 			g.reason = "not_ready"
 			g.tripCond = ""
@@ -307,7 +307,7 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 			var bestCond corev1.NodeConditionType
 			var bestCount int
 			for ct, cnt := range condInWindowCount {
-				if float64(cnt)/float64(total) >= g.cfg.TripRatio {
+				if cnt >= g.cfg.MinNodes && float64(cnt)/float64(total) >= g.cfg.TripRatio {
 					if cnt > bestCount || (cnt == bestCount && string(ct) < string(bestCond)) {
 						bestCond = ct
 						bestCount = cnt
@@ -328,13 +328,12 @@ func (g *PartitionGuard) ObserveNodes(nodes []corev1.Node, now time.Time) {
 			}
 		}
 	} else {
-		// Hysteresis clear: stay frozen until the active affected ratio
-		// drops strictly below ClearRatio.
+		// Hysteresis clear: evaluate only the condition/signal that tripped
+		// the guard so unrelated pre-existing NotReady nodes cannot pin a
+		// condition:<X> freeze after X clears.
 		activeCount := notReadyNow
 		if g.tripCond != "" {
-			if c := condNowCount[g.tripCond]; c > activeCount {
-				activeCount = c
-			}
+			activeCount = condNowCount[g.tripCond]
 		}
 		activeRatio := float64(activeCount) / float64(total)
 		if activeRatio < g.cfg.ClearRatio {

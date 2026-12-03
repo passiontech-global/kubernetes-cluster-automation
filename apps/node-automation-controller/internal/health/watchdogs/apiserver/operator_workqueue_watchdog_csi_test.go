@@ -18,6 +18,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -182,7 +183,14 @@ func TestCSISidecarWatchdogProvisionerResizerSnapshotterAndProgressReset(t *test
 			"resourceVersion":   "3",
 			"creationTimestamp": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
 		},
+		"spec":   map[string]any{"volumeSnapshotClassName": "snap-class"},
 		"status": map[string]any{"readyToUse": false},
+	}}
+	vscStuck := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshotClass",
+		"metadata":   map[string]any{"name": "snap-class"},
+		"driver":     "csi.driver.io",
 	}}
 
 	lProv := shLease("kube-system", provLease, "prov-0_1", 5*time.Second, base)
@@ -190,7 +198,7 @@ func TestCSISidecarWatchdogProvisionerResizerSnapshotterAndProgressReset(t *test
 	lSnap := shLease("kube-system", snapLease, "snap-0_3", 5*time.Second, base)
 
 	cs := fake.NewSimpleClientset(scImmediate, scWFFC, pvcPendingImmediate, pvcPendingWFFC, pvcResize, lProv, lResz, lSnap)
-	d := probetest.NewDeps(cs, probetest.OpDyn(vsStuck))
+	d := probetest.NewDeps(cs, probetest.OpDyn(vsStuck, vscStuck))
 	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
 
 	// Sweep 1: baseline.
@@ -243,5 +251,167 @@ func TestCSISidecarWatchdogProvisionerResizerSnapshotterAndProgressReset(t *test
 	_ = probetest.Drive(t, t.Context(), d, chk)
 	if v, _ := shOpFrozenGauge(t, provLease, csiReasonProvPVCPending); v != 0 {
 		t.Fatalf("WFFC PVC must not keep provLease frozen, got %v", v)
+	}
+}
+
+func TestCSISidecarWatchdogMultiCSIIsolationAndNilSC(t *testing.T) {
+	ebsProv := "external-provisioner-leader-ebs-csi-aws-com"
+	efsProv := "external-provisioner-leader-efs-csi-com"
+	ebsResz := "external-resizer-leader-ebs-csi-aws-com"
+	efsResz := "external-resizer-leader-efs-csi-com"
+	ebsSnap := "external-snapshotter-leader-ebs-csi-aws-com"
+	efsSnap := "external-snapshotter-leader-efs-csi-com"
+	for _, tc := range []struct{ op, reason string }{
+		{ebsProv, csiReasonProvPVCPending},
+		{efsProv, csiReasonProvPVCPending},
+		{ebsResz, csiReasonResizerStalled},
+		{efsResz, csiReasonResizerStalled},
+		{ebsSnap, csiReasonSnapshotStalled},
+		{efsSnap, csiReasonSnapshotStalled},
+	} {
+		testutil.CleanupMetric(t, operatorWorkqueueFrozenGauge, tc.op, tc.reason)
+	}
+
+	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	scEBS := &storagev1.StorageClass{
+		ObjectMeta:        metav1.ObjectMeta{Name: "ebs-sc"},
+		Provisioner:       "ebs.csi.aws.com",
+		VolumeBindingMode: ptr.To(storagev1.VolumeBindingImmediate),
+	}
+
+	// Stalled PVC on ebs-sc, plus stalled PVCs with missing/nil SC (must NOT blame efs or ebs!).
+	pvcEBSPend := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "pvc-ebs-pend", ResourceVersion: "1", CreationTimestamp: metav1.NewTime(base.Add(-20 * time.Minute))},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("ebs-sc")},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+	}
+	pvcMissingSCPend := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "pvc-missing-sc-pend", ResourceVersion: "1", CreationTimestamp: metav1.NewTime(base.Add(-20 * time.Minute))},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("nonexistent-sc")},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
+	}
+	pvcNilSCResize := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "pvc-nil-sc-resz", ResourceVersion: "2", CreationTimestamp: metav1.NewTime(base.Add(-30 * time.Minute))},
+		Spec:       corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}}},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound, Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}, Conditions: []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimResizing, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(base.Add(-20 * time.Minute))}}},
+	}
+	pvcEBSResize := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "pvc-ebs-resz", ResourceVersion: "2", CreationTimestamp: metav1.NewTime(base.Add(-30 * time.Minute))},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: ptr.To("ebs-sc"), Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}}},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound, Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}, Conditions: []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimResizing, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(base.Add(-20 * time.Minute))}}},
+	}
+
+	// Stalled snapshots: one resolved via VolumeSnapshotClass (ebs), one via VolumeSnapshotContent fallback (ebs), one unresolvable (no class/content).
+	vscEBS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshotClass",
+		"metadata":   map[string]any{"name": "ebs-vsc"},
+		"driver":     "ebs.csi.aws.com",
+	}}
+	vscContentEBS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshotContent",
+		"metadata":   map[string]any{"name": "ebs-content-1"},
+		"spec":       map[string]any{"driver": "ebs.csi.aws.com"},
+	}}
+	vsViaClass := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshot",
+		"metadata": map[string]any{
+			"namespace":         "app",
+			"name":              "snap-ebs-class",
+			"resourceVersion":   "1",
+			"creationTimestamp": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		"spec":   map[string]any{"volumeSnapshotClassName": "ebs-vsc"},
+		"status": map[string]any{"readyToUse": false},
+	}}
+	vsViaContent := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshot",
+		"metadata": map[string]any{
+			"namespace":         "app",
+			"name":              "snap-ebs-content",
+			"resourceVersion":   "1",
+			"creationTimestamp": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		"spec":   map[string]any{},
+		"status": map[string]any{"readyToUse": false, "boundVolumeSnapshotContentName": "ebs-content-1"},
+	}}
+	vsUnresolvable := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "snapshot.storage.k8s.io/v1",
+		"kind":       "VolumeSnapshot",
+		"metadata": map[string]any{
+			"namespace":         "app",
+			"name":              "snap-unknown",
+			"resourceVersion":   "1",
+			"creationTimestamp": base.Add(-20 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		"spec":   map[string]any{"volumeSnapshotClassName": "missing-vsc"},
+		"status": map[string]any{"readyToUse": false},
+	}}
+
+	leases := []runtime.Object{
+		shLease("kube-system", ebsProv, "ebs-prov-0_1", 5*time.Second, base),
+		shLease("kube-system", efsProv, "efs-prov-0_1", 5*time.Second, base),
+		shLease("kube-system", ebsResz, "ebs-resz-0_1", 5*time.Second, base),
+		shLease("kube-system", efsResz, "efs-resz-0_1", 5*time.Second, base),
+		shLease("kube-system", ebsSnap, "ebs-snap-0_1", 5*time.Second, base),
+		shLease("kube-system", efsSnap, "efs-snap-0_1", 5*time.Second, base),
+	}
+
+	objs := append([]runtime.Object{scEBS, pvcEBSPend, pvcMissingSCPend, pvcNilSCResize, pvcEBSResize}, leases...)
+	cs := fake.NewSimpleClientset(objs...)
+	d := probetest.NewDeps(cs, probetest.OpDyn(vscEBS, vscContentEBS, vsViaClass, vsViaContent, vsUnresolvable))
+	chk := NewOperatorWorkqueueCheck(d).(*operatorWorkqueueCheck)
+
+	probetest.FreezeNow(d, base)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+
+	t2 := base.Add(16 * time.Minute)
+	for _, name := range []string{ebsProv, efsProv, ebsResz, efsResz, ebsSnap, efsSnap} {
+		cur, _ := cs.CoordinationV1().Leases("kube-system").Get(t.Context(), name, metav1.GetOptions{})
+		cur.Spec.RenewTime = &metav1.MicroTime{Time: t2.Add(-5 * time.Second)}
+		_, _ = cs.CoordinationV1().Leases("kube-system").Update(t.Context(), cur, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(d, t2)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
+	if res2.Pass {
+		t.Fatal("expected EBS CSI Leases to flag")
+	}
+
+	// EBS leases MUST be frozen; EFS leases MUST remain 0 (isolated from EBS and nil-SC objects).
+	for _, op := range []struct {
+		name, reason string
+		want         float64
+	}{
+		{ebsProv, csiReasonProvPVCPending, 1},
+		{efsProv, csiReasonProvPVCPending, 0},
+		{ebsResz, csiReasonResizerStalled, 1},
+		{efsResz, csiReasonResizerStalled, 0},
+		{ebsSnap, csiReasonSnapshotStalled, 1},
+		{efsSnap, csiReasonSnapshotStalled, 0},
+	} {
+		if v, _ := shOpFrozenGauge(t, op.name, op.reason); v != op.want {
+			t.Fatalf("lease %s (%s) frozen gauge = %v, want %v", op.name, op.reason, v, op.want)
+		}
+	}
+
+	// Remove class-resolved snapshot so only content-fallback EBS snapshot remains; verify fallback works.
+	_ = d.Dyn.Resource(k8smeta.GVRVolumeSnapshot).Namespace("app").Delete(t.Context(), "snap-ebs-class", metav1.DeleteOptions{})
+	t3 := t2.Add(time.Minute)
+	for _, name := range []string{ebsSnap, efsSnap} {
+		cur, _ := cs.CoordinationV1().Leases("kube-system").Get(t.Context(), name, metav1.GetOptions{})
+		cur.Spec.RenewTime = &metav1.MicroTime{Time: t3.Add(-5 * time.Second)}
+		_, _ = cs.CoordinationV1().Leases("kube-system").Update(t.Context(), cur, metav1.UpdateOptions{})
+	}
+	probetest.FreezeNow(d, t3)
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	if v, _ := shOpFrozenGauge(t, ebsSnap, csiReasonSnapshotStalled); v != 1 {
+		t.Fatalf("expected content-fallback snapshot to keep ebsSnap frozen=1, got %v", v)
+	}
+	if v, _ := shOpFrozenGauge(t, efsSnap, csiReasonSnapshotStalled); v != 0 {
+		t.Fatalf("expected efsSnap to remain 0 on content-fallback ebs snapshot, got %v", v)
 	}
 }

@@ -34,13 +34,15 @@ const (
 )
 
 type ifNeededWebhookEntry struct {
-	cfgName  string
-	cfgUID   types.UID
-	hookName string
-	svcNS    string
-	svcName  string
-	nsSel    *metav1.LabelSelector
-	rules    []admissionv1.RuleWithOperations
+	cfgName    string
+	cfgUID     types.UID
+	hookName   string
+	svcNS      string
+	svcName    string
+	nsSel      *metav1.LabelSelector
+	objSel     *metav1.LabelSelector
+	matchConds []admissionv1.MatchCondition
+	rules      []admissionv1.RuleWithOperations
 }
 
 func (s *Sweeper) auditReinvocationIfNeededOverlaps(
@@ -72,13 +74,15 @@ func (s *Sweeper) auditReinvocationIfNeededOverlaps(
 				svcName = w.ClientConfig.Service.Name
 			}
 			entries = append(entries, ifNeededWebhookEntry{
-				cfgName:  cfg.Name,
-				cfgUID:   cfg.UID,
-				hookName: w.Name,
-				svcNS:    svcNS,
-				svcName:  svcName,
-				nsSel:    w.NamespaceSelector,
-				rules:    w.Rules,
+				cfgName:    cfg.Name,
+				cfgUID:     cfg.UID,
+				hookName:   w.Name,
+				svcNS:      svcNS,
+				svcName:    svcName,
+				nsSel:      w.NamespaceSelector,
+				objSel:     w.ObjectSelector,
+				matchConds: w.MatchConditions,
+				rules:      w.Rules,
 			})
 		}
 	}
@@ -155,6 +159,12 @@ func (s *Sweeper) auditReinvocationIfNeededOverlaps(
 
 func ifNeededEntriesOverlap(a, b ifNeededWebhookEntry) (string, bool) {
 	if !labelSelectorsOverlap(a.nsSel, b.nsSel) {
+		return "", false
+	}
+	if !labelSelectorsOverlap(a.objSel, b.objSel) {
+		return "", false
+	}
+	if matchConditionsDisjoint(a.matchConds, b.matchConds) {
 		return "", false
 	}
 	for i := range a.rules {
@@ -355,6 +365,92 @@ func addSelectorConstraints(constraints map[string]*selectorKeyConstraint, sel *
 			c.mustExist = true
 		case metav1.LabelSelectorOpDoesNotExist:
 			c.mustNotExist = true
+		}
+	}
+	return true
+}
+
+// matchConditionsDisjoint returns true when at least one pair of CEL
+// matchConditions across a and b is provably mutually exclusive (every
+// condition in a and b is ANDed by the apiserver). Unrecognized or complex
+// expressions conservatively return false.
+func matchConditionsDisjoint(a, b []admissionv1.MatchCondition) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, ca := range a {
+		ea := strings.TrimSpace(ca.Expression)
+		if ea == "" {
+			continue
+		}
+		for _, cb := range b {
+			eb := strings.TrimSpace(cb.Expression)
+			if eb == "" {
+				continue
+			}
+			if celExprsProvablyDisjoint(ea, eb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func celExprsProvablyDisjoint(a, b string) bool {
+	if isDirectNegation(a, b) || isDirectNegation(b, a) {
+		return true
+	}
+	lhsA, valA, okA := parseSimpleCELEq(a)
+	lhsB, valB, okB := parseSimpleCELEq(b)
+	return okA && okB && lhsA == lhsB && valA != valB
+}
+
+func isDirectNegation(neg, pos string) bool {
+	if !strings.HasPrefix(neg, "!") {
+		return false
+	}
+	inner := strings.TrimSpace(strings.TrimPrefix(neg, "!"))
+	if strings.HasPrefix(inner, "(") && strings.HasSuffix(inner, ")") {
+		inner = strings.TrimSpace(inner[1 : len(inner)-1])
+	}
+	posTrim := strings.TrimSpace(pos)
+	if strings.HasPrefix(posTrim, "(") && strings.HasSuffix(posTrim, ")") {
+		posTrim = strings.TrimSpace(posTrim[1 : len(posTrim)-1])
+	}
+	return inner != "" && inner == posTrim
+}
+
+func parseSimpleCELEq(expr string) (lhs, lit string, ok bool) {
+	if strings.Contains(expr, "&&") || strings.Contains(expr, "||") {
+		return "", "", false
+	}
+	left, right, found := strings.Cut(expr, "==")
+	if !found {
+		return "", "", false
+	}
+	lhs = strings.TrimSpace(left)
+	rhs := strings.TrimSpace(right)
+	if !isSimpleCELFieldPath(lhs) {
+		return "", "", false
+	}
+	if rhs == "true" || rhs == "false" {
+		return lhs, rhs, true
+	}
+	if len(rhs) >= 2 && ((rhs[0] == '\'' && rhs[len(rhs)-1] == '\'') || (rhs[0] == '"' && rhs[len(rhs)-1] == '"')) {
+		return lhs, rhs[1 : len(rhs)-1], true
+	}
+	return "", "", false
+}
+
+func isSimpleCELFieldPath(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' {
+			return false
 		}
 	}
 	return true

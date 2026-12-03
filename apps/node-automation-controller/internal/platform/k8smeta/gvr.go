@@ -390,6 +390,8 @@ var (
 	// IsCRDAbsent) and disables the unstick feature entirely.
 	GVRVolumeSnapshot = schema.GroupVersionResource{
 		Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
+	GVRVolumeSnapshotClass = schema.GroupVersionResource{
+		Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotclasses"}
 	GVRVolumeSnapshotContent = schema.GroupVersionResource{
 		Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotcontents"}
 

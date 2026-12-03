@@ -339,10 +339,11 @@ func (p *cpuStealTaintSyncCheck) reconcileAxis(ctx context.Context, log logr.Log
 					n, axis.clearAnnoKey, n.Name,
 					axis.clearMinAge, now, annoPatch) {
 					proceed, unverifiable := p.HealAllowed(ctx, log, heal.GateOpts{
-						Scope:      heal.ScopeClusterWideOnly,
-						SkipBudget: true,
-						Key:        CheckNameCPUStealTaintSync + "/untaint/" + axis.label + "/" + n.Name,
-						Now:        now,
+						Scope:              heal.ScopeClusterWideOnly,
+						SkipBudget:         true,
+						SkipPartitionGuard: true,
+						Key:                CheckNameCPUStealTaintSync + "/untaint/" + axis.label + "/" + n.Name,
+						Now:                now,
 					})
 					switch {
 					case unverifiable:

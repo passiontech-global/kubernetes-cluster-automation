@@ -1146,3 +1146,36 @@ func TestLinkerdEndpointSyncIgnoresSucceededPodAndUsesDualStackPodIPs(t *testing
 		}
 	})
 }
+
+// Standard Linkerd namespace injection sets linkerd.io/inject=enabled as an
+// annotation rather than a label — verify annotation-only namespaces are scanned.
+func TestLinkerdEndpointSyncScansAnnotationInjectedNamespace(t *testing.T) {
+	base := time.Now()
+	annoNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:        "app-anno",
+		Annotations: map[string]string{kube.LinkerdInjectKey: "enabled"},
+	}}
+	cs := fake.NewSimpleClientset(
+		annoNS,
+		probetest.HeadlessService("app-anno", "headless-svc", map[string]string{"app": "x"}),
+		probetest.ReadyPodWithIP("app-anno", "pod-0", "10.244.0.5", map[string]string{"app": "x"}),
+		probetest.EndpointSliceForService("app-anno", "headless-svc", "10.244.0.9"),
+		probetest.ReadyWorkerNode("w1", "", 0, false),
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p)
+	testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app-anno", "headless-svc")
+
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("first-seen desync must pass: %+v", res)
+	}
+	probetest.FreezeNow(p, base.Add(linkerdEndpointDesyncMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("annotation-injected namespace desync must be scanned and fail past minAge")
+	}
+	if m := probetest.FindMetric(t, "node_automation_linkerd_endpoint_desync",
+		map[string]string{"namespace": "app-anno", "service": "headless-svc"}); m == nil {
+		t.Fatal("expected desync gauge emitted for annotation-injected namespace")
+	}
+}

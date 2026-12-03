@@ -1814,3 +1814,37 @@ func TestDeadNodeSweeperSkipGaugePreservedOnCapAndErrorM31(t *testing.T) {
 		t.Fatalf("sweep 2 skip gauge = %v after cap hit on w1, want 1", got)
 	}
 }
+
+func TestDeadNodeSweeperAbortsFenceDuringPartitionFreeze(t *testing.T) {
+	now := time.Now()
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	workers := []corev1.Node{
+		*testutil.Node("w1", corev1.ConditionTrue, nil),
+		*testutil.Node("w2", corev1.ConditionTrue, nil),
+		*testutil.Node("w3", corev1.ConditionTrue, nil),
+		*testutil.Node("w4", corev1.ConditionTrue, nil),
+	}
+	pol.ObserveClusterNodes(workers, now)
+	workers[0] = *testutil.Node("w1", corev1.ConditionFalse, nil)
+	workers[1] = *testutil.Node("w2", corev1.ConditionFalse, nil)
+	pol.ObserveClusterNodes(workers, now.Add(time.Minute))
+	if frozen, _ := pol.PartitionFrozen(); !frozen {
+		t.Fatal("expected PartitionGuard frozen")
+	}
+
+	cs := fake.NewSimpleClientset(
+		testutil.Node("w1", corev1.ConditionFalse, nil),
+		stuckTerminatingPod("db", "pg-0", "w1", 20*time.Minute),
+	)
+	dyn := deadNodeDynFake(selfNodeRemediation("medik8s", "w1"))
+	s := deadNodeSweeperFor(cs, dyn, nil)
+
+	if err := s.run(heal.WithPolicy(ctx, pol)); err != nil {
+		t.Fatal(err)
+	}
+	got := testutil.GetNode(t, cs, "w1")
+	if kube.HasTaint(got.Spec.Taints, kube.TaintNodeOutOfService) {
+		t.Fatal("deadnodesweeper.fenceNode must abort out-of-service taint while PartitionGuard is frozen")
+	}
+}

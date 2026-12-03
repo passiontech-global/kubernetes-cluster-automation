@@ -391,7 +391,7 @@ func (p *ingressHealthGuardCheck) auditIngressBackends(
 		if readyBySvc[fullSvcKey] {
 			continue
 		}
-		if p.ingressBackendDownscaled(ctx, log, ing, svc, workloadsByNS, workloadsLoaded) {
+		if p.ingressBackendDownscaled(ctx, log, ing, svc, workloadsByNS, workloadsLoaded, rep) {
 			continue
 		}
 		badBackends = append(badBackends, fmt.Sprintf("Service %s has 0 Ready endpoints", fullSvcKey))
@@ -455,6 +455,7 @@ func (p *ingressHealthGuardCheck) ingressBackendDownscaled(
 	svc *corev1.Service,
 	workloadsByNS map[string][]ingressWorkload,
 	workloadsLoaded map[string]bool,
+	rep *probefw.SweepReport,
 ) bool {
 	var zero int32
 	if kube.IsIntentionallyDownscaled(kube.EffectiveAnnos(ctx, ing), &zero) ||
@@ -464,7 +465,7 @@ func (p *ingressHealthGuardCheck) ingressBackendDownscaled(
 	if len(svc.Spec.Selector) == 0 {
 		return false
 	}
-	p.loadIngressNamespaceWorkloads(ctx, log, svc.Namespace, workloadsByNS, workloadsLoaded)
+	p.loadIngressNamespaceWorkloads(ctx, log, svc.Namespace, workloadsByNS, workloadsLoaded, rep)
 	sel := labels.SelectorFromSet(svc.Spec.Selector)
 	matched := false
 	for _, w := range workloadsByNS[svc.Namespace] {
@@ -488,6 +489,7 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	ns string,
 	workloadsByNS map[string][]ingressWorkload,
 	workloadsLoaded map[string]bool,
+	rep *probefw.SweepReport,
 ) {
 	if workloadsLoaded[ns] {
 		return
@@ -529,7 +531,10 @@ func (p *ingressHealthGuardCheck) loadIngressNamespaceWorkloads(
 	if p.Dyn == nil {
 		return
 	}
-	if ros, err := p.AllUnstructured(ctx, k8smeta.GVRArgoRollout); err == nil {
+	if ros, roAvail, roBlocked := p.ListOptionalCRD(ctx, log, k8smeta.GVRArgoRollout, probefw.OptionalCRDOpts{
+		Kind:       "Rollout",
+		SummaryRep: rep,
+	}); roAvail && !roBlocked {
 		for i := range ros {
 			r := &ros[i]
 			if r.GetNamespace() != ns {

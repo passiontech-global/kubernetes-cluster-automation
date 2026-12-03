@@ -196,7 +196,7 @@ func (s *Sweeper) tripPolicyWithFlux(ctx context.Context, snap *guardstate.Snaps
 	// Emergency Fail -> Ignore flip bypasses FluxPatchGate (matches
 	// circuitbreaker/circuit_sweep.go emergencyPatch); cost-budget trips
 	// opt into FluxPatchGate via fluxKind/fluxKey to avoid GitOps ping-pong.
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now})
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now, SkipPartitionGuard: true})
 	if unverifiable {
 		metrics.IncError(g.Queue)
 	}
@@ -267,7 +267,7 @@ func (s *Sweeper) restorePolicy(ctx context.Context, snap *guardstate.Snapshot,
 	gateKey := "cel_breaker_restore/" + p.key()
 	// Recovery Ignore -> Fail bypasses FluxPatchGate so a Flux loop never
 	// strands a healthy policy fail-open.
-	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now})
+	proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{Verdict: g.Verdict, CS: g.CS, Dyn: g.Dyn, Heals: &s.heals, Key: gateKey, Now: now, SkipPartitionGuard: true})
 	if unverifiable {
 		metrics.IncError(g.Queue)
 	}

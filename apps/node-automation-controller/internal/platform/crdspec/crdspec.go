@@ -125,6 +125,7 @@ var Specs = []CRDSpec{
 	{GVR: schema.GroupVersionResource{Group: "core.liqo.io", Version: "v1beta1", Resource: "foreignclusters"}, Kind: "ForeignCluster", ListKind: "ForeignClusterList"},
 	{GVR: schema.GroupVersionResource{Group: "postgresql.cnpg.io", Version: "v1", Resource: "clusters"}, Kind: "Cluster", ListKind: "ClusterList"},
 	{GVR: schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}, Kind: "VolumeSnapshot", ListKind: "VolumeSnapshotList"},
+	{GVR: schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotclasses"}, Kind: "VolumeSnapshotClass", ListKind: "VolumeSnapshotClassList"},
 	{GVR: schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshotcontents"}, Kind: "VolumeSnapshotContent", ListKind: "VolumeSnapshotContentList"},
 	{GVR: schema.GroupVersionResource{Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims"}, Kind: "ResourceClaim", ListKind: "ResourceClaimList"},
 	{GVR: schema.GroupVersionResource{Group: "resource.k8s.io", Version: "v1", Resource: "resourceslices"}, Kind: "ResourceSlice", ListKind: "ResourceSliceList"},

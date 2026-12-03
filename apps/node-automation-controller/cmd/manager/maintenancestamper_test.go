@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -122,5 +123,49 @@ func TestMaintenanceStamperUsesClock(t *testing.T) {
 	want := base.Add(15 * time.Minute)
 	if ts.Sub(want).Abs() > time.Minute {
 		t.Fatalf("stamp = %v, want ~%v (pinned clock + TTL)", ts, want)
+	}
+}
+
+func TestMaintenanceStamperFeedsPartitionGuardIndependentlyOfHealthProbes(t *testing.T) {
+	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	w1 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	w2 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w2"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	w3 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "w3"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	cs := fake.NewSimpleClientset(w1, w2, w3)
+	pol := heal.NewPolicy()
+	pol.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+
+	curTime := base
+	r := &maintenanceStamperRunnable{
+		cs:     cs,
+		dyn:    nil,
+		now:    func() time.Time { return curTime },
+		policy: pol,
+	}
+	r.stamp(t.Context())
+	if frozen, _ := pol.PartitionFrozen(); frozen {
+		t.Fatal("healthy cluster must not freeze PartitionGuard")
+	}
+
+	// Transition 2/3 workers NotReady within window and run stamper pass again.
+	curTime = base.Add(time.Minute)
+	for _, name := range []string{"w1", "w2"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+		n.Status.Conditions[0].Status = corev1.ConditionFalse
+		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(curTime)
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{})
+	}
+	r.stamp(t.Context())
+	if frozen, reason := pol.PartitionFrozen(); !frozen || reason != "not_ready" {
+		t.Fatalf("expected maintenanceStamperRunnable to feed PartitionGuard freeze without cluster-health-probes, got (%v, %q)", frozen, reason)
 	}
 }

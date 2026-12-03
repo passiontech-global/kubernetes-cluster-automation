@@ -314,3 +314,16 @@ func (s *sweepSnapshot) verifyUnmutated() {
 func VerifySweepSnapshotUnmutated(ctx context.Context) {
 	sweepSnap(ctx).verifyUnmutated()
 }
+
+// WaitSweepSnapshotFlights blocks until any background memo flights started on
+// ctx's snapshot finish. Test harnesses call it after check execution so early
+// context cancellations (such as errgroup failures) cannot leave a background
+// flight racing with post-run clock or fake-client mutations.
+func WaitSweepSnapshotFlights(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if s, ok := ctx.Value(sweepCtxKey{}).(*sweepSnapshot); ok && s != nil {
+		s.flightWG.Wait()
+	}
+}

@@ -70,11 +70,12 @@ func (c *cronJobCatchup) unfreezeDeadline(ctx context.Context, log logr.Logger, 
 	budgetGranted := false
 	if c.verdict != nil || c.dyn != nil {
 		proceed, unverifiable := heal.Allowed(ctx, log, heal.GateOpts{
-			Verdict: c.verdict,
-			CS:      c.cs,
-			Dyn:     c.dyn,
-			Key:     "unfreeze/" + liveCJ.Namespace + "/" + liveCJ.Name,
-			Now:     now,
+			Verdict:            c.verdict,
+			CS:                 c.cs,
+			Dyn:                c.dyn,
+			Key:                "unfreeze/" + liveCJ.Namespace + "/" + liveCJ.Name,
+			Now:                now,
+			SkipPartitionGuard: true,
 		})
 		if unverifiable {
 			metrics.IncError(c.queue)

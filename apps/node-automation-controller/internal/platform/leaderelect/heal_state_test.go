@@ -2,12 +2,15 @@ package leaderelect
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -168,4 +171,262 @@ func TestHealStateStoreForbiddenFallbackAndDisabledGuard(t *testing.T) {
 		t.Fatal("sharing leader-election LeaseName must disable HealStateStore")
 	}
 	_ = schema.GroupResource{}
+}
+
+func TestHealStateStoreFailedHydrateRefusesWipeAndMergesOnRetry(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	// Pre-seed sibling Lease with 3 persisted budget grants and 2 breaker hits for mod-a/n1.
+	seedPol := heal.NewPolicy()
+	seedPol.ConfigureBudget(10, 5*time.Minute)
+	seedPol.ConfigureTargetBreaker(3, 3*time.Hour)
+	dyn := testhelp.NewDynamicClient()
+	seedCS := fake.NewSimpleClientset()
+	for i := range 3 {
+		if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
+			Policy: seedPol, CS: seedCS, Dyn: dyn, Key: "seed", Now: now.Add(-time.Duration(10+i) * time.Second),
+		}); !ok {
+			t.Fatalf("seed grant %d failed", i)
+		}
+	}
+	seedPol.TryAcquireTarget("mod-a", "n1", now.Add(-20*time.Second))
+	seedPol.TryAcquireTarget("mod-a", "n1", now.Add(-10*time.Second))
+	seedRaw, err := seedPol.MarshalState(now)
+	if err != nil {
+		t.Fatalf("MarshalState seed: %v", err)
+	}
+
+	sibLease := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   DefaultNamespace,
+			Name:        DefaultHealStateLeaseName,
+			Annotations: map[string]string{kube.AnnoHealState: string(seedRaw)},
+		},
+	}
+	cs := fake.NewSimpleClientset(sibLease)
+	var failGets atomic.Bool
+	failGets.Store(true)
+	var updatesWhileUnhydrated atomic.Int32
+	cs.PrependReactor("get", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failGets.Load() {
+			return true, nil, errors.New("apiserver transient 500")
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("update", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if failGets.Load() {
+			updatesWhileUnhydrated.Add(1)
+		}
+		return false, nil, nil
+	})
+
+	p := heal.NewPolicy()
+	p.ConfigureBudget(10, 5*time.Minute)
+	p.ConfigureTargetBreaker(3, 3*time.Hour)
+	store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+	store.Debounce = 15 * time.Millisecond
+	store.Now = func() time.Time { return now }
+
+	// Pre-start hook must already be installed: mutation before Start marks dirty.
+	p.TryAcquireTarget("mod-b", "n2", now.Add(-5*time.Second))
+	if !store.isDirty() {
+		t.Fatal("expected pre-start SetStateChangeHook to mark store dirty before Start")
+	}
+
+	// Direct Flush while unhydrated must fail without overwriting remote Lease.
+	if ferr := store.Flush(t.Context()); ferr == nil {
+		t.Fatal("expected Flush before successful Hydrate to return error")
+	}
+	if updatesWhileUnhydrated.Load() != 0 {
+		t.Fatalf("expected 0 Lease updates before Hydrate succeeds, got %d", updatesWhileUnhydrated.Load())
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = store.Start(ctx)
+	}()
+
+	// Add another local budget grant while Hydrate is still failing transiently.
+	if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
+		Policy: p, CS: cs, Dyn: dyn, Key: "local", Now: now,
+	}); !ok {
+		t.Fatal("local grant failed")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if updatesWhileUnhydrated.Load() != 0 {
+		t.Fatalf("Start must not flush before initial Hydrate succeeds, got %d updates", updatesWhileUnhydrated.Load())
+	}
+
+	// Recover apiserver GETs -> retry timer hydrates remote state, merges with local, and flushes!
+	failGets.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.isHydrated() && !store.isDirty() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	got, err := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get merged lease: %v", err)
+	}
+	var st heal.PersistedState
+	if err := json.Unmarshal([]byte(got.Annotations[kube.AnnoHealState]), &st); err != nil {
+		t.Fatalf("unmarshal merged state: %v", err)
+	}
+	if len(st.Budget) != 4 {
+		t.Fatalf("expected merged 4 budget stamps (3 remote + 1 local), got %d", len(st.Budget))
+	}
+	if len(st.Breaker) != 2 {
+		t.Fatalf("expected merged 2 breaker targets (mod-a/n1 + mod-b/n2), got %+v", st.Breaker)
+	}
+}
+
+func TestHealStateStoreSkipsShutdownFlushOnLeadershipLoss(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	const newLeaderPayload = `{"v":1,"b":[1700000001000000000]}`
+
+	t.Run("leaseStolen flag skips shutdown flush", func(t *testing.T) {
+		sibLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   DefaultNamespace,
+				Name:        DefaultHealStateLeaseName,
+				Annotations: map[string]string{kube.AnnoHealState: newLeaderPayload},
+			},
+		}
+		cs := fake.NewSimpleClientset(sibLease)
+		p := heal.NewPolicy()
+		p.ConfigureBudget(10, 5*time.Minute)
+
+		var stolen atomic.Bool
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Debounce = time.Hour // keep dirty until shutdown
+		store.Now = func() time.Time { return now }
+		store.LeaseStolen = &stolen
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = store.Start(ctx)
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		// Deposed leader gets dirty local state, then loses leadership.
+		p.TryAcquireTarget("x", "y", now)
+		store.MarkDirty()
+		stolen.Store(true)
+		cancel()
+		<-done
+
+		got, _ := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+		if got.Annotations[kube.AnnoHealState] != newLeaderPayload {
+			t.Fatalf("deposed leader overwrote sibling lease: got %q, want %q", got.Annotations[kube.AnnoHealState], newLeaderPayload)
+		}
+	})
+
+	t.Run("foreign leader lease HolderIdentity skips shutdown flush", func(t *testing.T) {
+		leaderLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Namespace: DefaultNamespace, Name: DefaultLeaseName},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: ptr("pod-new-leader")},
+		}
+		sibLease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   DefaultNamespace,
+				Name:        DefaultHealStateLeaseName,
+				Annotations: map[string]string{kube.AnnoHealState: newLeaderPayload},
+			},
+		}
+		cs := fake.NewSimpleClientset(leaderLease, sibLease)
+		p := heal.NewPolicy()
+		p.ConfigureBudget(10, 5*time.Minute)
+
+		store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+		store.Debounce = time.Hour
+		store.Now = func() time.Time { return now }
+		store.LeaderLeaseName = DefaultLeaseName
+		store.LeaderIdentity = "pod-old-leader"
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = store.Start(ctx)
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		store.MarkDirty()
+		cancel()
+		<-done
+
+		got, _ := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+		if got.Annotations[kube.AnnoHealState] != newLeaderPayload {
+			t.Fatalf("old holder overwrote new leader sibling lease: got %q, want %q", got.Annotations[kube.AnnoHealState], newLeaderPayload)
+		}
+	})
+}
+
+func TestHealStateStoreRetriesFailedDebouncedFlushWithBackoff(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	cs := fake.NewSimpleClientset()
+	var writeAttempts atomic.Int32
+	cs.PrependReactor("create", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if writeAttempts.Add(1) <= 2 {
+			return true, nil, errors.New("transient 429")
+		}
+		return false, nil, nil
+	})
+
+	p := heal.NewPolicy()
+	p.ConfigureBudget(10, 5*time.Minute)
+	store := NewHealStateStore(cs, DefaultNamespace, DefaultHealStateLeaseName, p, logr.Discard())
+	store.Debounce = 15 * time.Millisecond
+	store.Now = func() time.Time { return now }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = store.Start(ctx)
+	}()
+
+	// Wait for initial hydrate, then mutate ONCE.
+	deadline := time.Now().Add(time.Second)
+	for !store.isHydrated() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	dyn := testhelp.NewDynamicClient()
+	if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
+		Policy: p, CS: cs, Dyn: dyn, Key: "once", Now: now,
+	}); !ok {
+		t.Fatal("grant failed")
+	}
+
+	// Without any second MarkDirty, timer backoff must retry failed Flush and succeed on 3rd attempt.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if writeAttempts.Load() >= 3 && !store.isDirty() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if writeAttempts.Load() < 3 {
+		t.Fatalf("expected >= 3 debounced flush attempts via backoff retry, got %d", writeAttempts.Load())
+	}
+	got, err := cs.CoordinationV1().Leases(DefaultNamespace).Get(t.Context(), DefaultHealStateLeaseName, metav1.GetOptions{})
+	if err != nil || got.Annotations[kube.AnnoHealState] == "" {
+		t.Fatalf("expected persisted heal-state after backoff retry, err=%v lease=%+v", err, got)
+	}
 }

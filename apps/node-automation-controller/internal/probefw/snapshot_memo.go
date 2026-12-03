@@ -69,6 +69,7 @@ type memo[T any] struct {
 	// callers coalesce on the same wire call while still honoring
 	// their own ctx.Done() without holding m.mu across slow reads.
 	inflight *memoFlight[T]
+	wg       *sync.WaitGroup
 }
 
 // get returns the memoized (items, err), running load on the first
@@ -113,6 +114,9 @@ func (m *memo[T]) doGet(ctx context.Context, memoizeErr bool, load func(forceCS 
 		forceCS := m.forceCS
 		m.inflight = flight
 		m.mu.Unlock()
+		if m.wg != nil {
+			m.wg.Add(1)
+		}
 		go m.runFlight(flight, forceCS, memoizeErr, load)
 	} else {
 		m.mu.Unlock()
@@ -131,6 +135,9 @@ func (m *memo[T]) doGet(ctx context.Context, memoizeErr bool, load func(forceCS 
 }
 
 func (m *memo[T]) runFlight(flight *memoFlight[T], forceCS, memoizeErr bool, load func(forceCS bool) (T, error)) {
+	if m.wg != nil {
+		defer m.wg.Done()
+	}
 	var pan any
 	defer func() {
 		if r := recover(); r != nil {
@@ -168,6 +175,7 @@ func (m *memo[T]) nowTime() time.Time {
 // setNow arms the fetch stamp — newSweepSnapshot calls it on every
 // declared memo so they share the sweep's clock.
 func (m *memo[T]) setNow(fn func() time.Time) { m.now = fn }
+func (m *memo[T]) setWG(wg *sync.WaitGroup)   { m.wg = wg }
 
 // verifyLocked re-checks the load-time fingerprint — caller MUST
 // hold m.mu.
@@ -236,6 +244,7 @@ type memoMember interface {
 	reset()
 	verify()
 	setNow(func() time.Time)
+	setWG(*sync.WaitGroup)
 }
 
 type obsTargetMemo struct {
@@ -251,7 +260,7 @@ func (s *sweepSnapshot) promMemo(key string) *memo[[]promq.Sample] {
 	}
 	m, ok := s.promQueries[key]
 	if !ok {
-		m = &memo[[]promq.Sample]{now: s.nowFn}
+		m = &memo[[]promq.Sample]{now: s.nowFn, wg: &s.flightWG}
 		s.promQueries[key] = m
 	}
 	return m

@@ -192,17 +192,43 @@ func TestReloadFailedInhibitsPodDeletionAndRolloutRestart(t *testing.T) {
 			t.Fatalf("expected 30m cooldown to dedup CoreDNSReloadFailed event, got %d", len(events.Items))
 		}
 
-		// Clear reload failure -> gauge deleted on reconcile.
-		reloadFailing = false
-		w.metricsFn = func(_ context.Context, _ string) (podMetrics, bool) {
-			return podMetrics{}, true
-		}
+		// Corefile is fixed: cumulative Prometheus counter remains non-decreasing at 2
+		// (delta == 0) across consecutive sweeps -> clears inhibit and deletes gauge,
+		// allowing stale-pod recovery to proceed without manual pod deletion.
 		now = now.Add(31 * time.Minute)
 		if err := w.run(t.Context()); err != nil {
 			t.Fatalf("run 3: %v", err)
 		}
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_reload_failed", map[string]string{"pod": "cdns-a"}); ok {
-			t.Fatal("expected node_automation_coredns_reload_failed series deleted once counter is 0")
+			t.Fatal("expected node_automation_coredns_reload_failed series deleted once counter stabilized (delta == 0)")
 		}
+		dep = getCDNSDeployment(t, cs)
+		if dep.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] == "" {
+			t.Fatal("expected stale recovery rollout-restart to run once reload-failure inhibit cleared")
+		}
+
+		// Subsequent counter re-increment (2 -> 3) must re-inhibit recovery and re-emit gauge.
+		w.metricsFn = func(_ context.Context, podIP string) (podMetrics, bool) {
+			if podIP == "10.0.0.1" {
+				return podMetrics{panics: 3, reloadFailed: 3}, true
+			}
+			if podIP == "10.0.0.2" {
+				return podMetrics{panics: 1}, true
+			}
+			return podMetrics{}, true
+		}
+		now = now.Add(31 * time.Minute)
+		beforeRestart := getCDNSDeployment(t, cs).Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"]
+		if err := w.run(t.Context()); err != nil {
+			t.Fatalf("run 4: %v", err)
+		}
+		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_coredns_reload_failed", map[string]string{"pod": "cdns-a"}); !ok || v != 1 {
+			t.Fatalf("expected re-increment (2 -> 3) to re-emit reload_failed=1, got (%v, %v)", v, ok)
+		}
+		afterRestart := getCDNSDeployment(t, cs).Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"]
+		if afterRestart != beforeRestart {
+			t.Fatal("expected re-increment (2 -> 3) to re-inhibit recovery rollout-restart")
+		}
+		_ = reloadFailing
 	})
 }

@@ -3,11 +3,13 @@
 package autoscaler
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -387,7 +389,7 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 		}
 	})
 
-	t.Run("dry-run suppresses live untaint", func(t *testing.T) {
+	t.Run("dry-run suppresses live untaint without double-refunding budget", func(t *testing.T) {
 		n1 := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "n1",
@@ -402,15 +404,37 @@ func TestCloudNodeOptInStrandedCATaintReapGuardsAndCap(t *testing.T) {
 			},
 		}
 		cs := fake.NewSimpleClientset(n1)
-		p := probetest.NewDeps(cs, probetest.OpDyn())
+		dyn := probetest.OpDyn()
+		pol := heal.NewPolicy()
+		pol.ConfigureBudget(2, time.Hour)
+		// Consume 1 grant at base before dry-run untaint; double refund at the same
+		// timestamp would wrongly erase this pre-existing grant.
+		if ok, unv := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{
+			CS: cs, Dyn: dyn, Policy: pol, Key: "prior-heal", Now: base,
+		}); !ok || unv {
+			t.Fatalf("prior grant failed: (%v, %v)", ok, unv)
+		}
+
+		p := probetest.NewDeps(cs, dyn)
+		p.Policy = pol
 		probetest.FreezeNow(p, base)
 		chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
-		_ = probetest.Drive(t, t.Context(), p, chk)
+		_ = probetest.Drive(t, heal.WithPolicy(t.Context(), pol), p, chk)
 
 		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "n1", metav1.GetOptions{})
 		if !kube.HasTaint(got.Spec.Taints, cloudNodeCATaintToBeDeleted) {
 			t.Fatal("expected dry-run annotation to suppress untaint")
 		}
-		_ = heal.PolicyFromContext(t.Context())
+		raw, err := pol.MarshalState(base)
+		if err != nil {
+			t.Fatalf("MarshalState: %v", err)
+		}
+		var st heal.PersistedState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("Unmarshal state: %v", err)
+		}
+		if len(st.Budget) != 1 {
+			t.Fatalf("expected exactly 1 grant remaining in budget (single refund on dry-run), got %d (%+v)", len(st.Budget), st.Budget)
+		}
 	})
 }

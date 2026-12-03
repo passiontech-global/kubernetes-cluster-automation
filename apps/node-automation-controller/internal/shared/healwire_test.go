@@ -201,9 +201,10 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 	}
 	heal.ObserveClusterNodes(workers, now)
 
-	// Trip >=30% NotReady.
+	// Trip >=30% NotReady with >= MinNodes (2/3 workers).
 	before := promtest.ToFloat64(metrics.HealPartitionGuardTripsTotal.WithLabelValues("not_ready"))
 	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes(workers, now.Add(time.Minute))
 
 	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
@@ -219,11 +220,13 @@ func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
 
 	// Recover -> unfreezes; trip again inside cooldown -> counter increments, event is deduped.
 	workers[0].Status.Conditions[0].Status = corev1.ConditionTrue
+	workers[1].Status.Conditions[0].Status = corev1.ConditionTrue
 	heal.ObserveClusterNodes(workers, now.Add(2*time.Minute))
 	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
 		t.Fatalf("HealPartitionGuardFrozen after clear = %v, want 0", got)
 	}
 	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	workers[1].Status.Conditions[0].Status = corev1.ConditionFalse
 	heal.ObserveClusterNodes(workers, now.Add(3*time.Minute))
 	evs2, _ := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
 	if len(evs2.Items) != 1 {

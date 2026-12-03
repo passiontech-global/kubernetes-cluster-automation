@@ -314,3 +314,48 @@ func TestMountedSecretReloadGuardStoredHashDryRunAnd403(t *testing.T) {
 		t.Fatal("expected stored hash updated after rollout")
 	}
 }
+
+func TestMountedSecretReloadGuardSkipsZeroReplicasWorkloads(t *testing.T) {
+	mountedSecretDriftGauge.Reset()
+	t.Cleanup(mountedSecretDriftGauge.Reset)
+
+	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api-secret"},
+		Data:       map[string][]byte{"token": []byte("v2")},
+	}
+	zero := int32(0)
+	depZero := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "apps",
+			Name:      "scaled-down",
+			Annotations: map[string]string{
+				annoReloadOnSecretChange: "true",
+				annoMountedSecretHash:    "stale-hash-from-previous-pod",
+			},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &zero,
+			Template: corev1.PodTemplateSpec{
+				Spec: makeSecretMountPodSpec("api-secret", ""),
+			},
+		},
+	}
+
+	cs := fake.NewSimpleClientset(sec, depZero)
+	d := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMountedSecretReloadGuardCheck(d)
+	probetest.FreezeNow(d, base)
+
+	res := probetest.Drive(t, t.Context(), d, chk)
+	if !res.Pass || res.Infra != nil {
+		t.Fatalf("expected replicas=0 workload skipped cleanly, got %+v", res)
+	}
+	if got := testutil.ToFloat64(mountedSecretDriftGauge.WithLabelValues("apps", "Deployment", "scaled-down")); got != 0 {
+		t.Fatalf("expected drift gauge=0 for replicas=0 workload, got %v", got)
+	}
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "scaled-down", metav1.GetOptions{})
+	if gotDep.Spec.Template.Annotations[kube.RestartedAtAnno] != "" {
+		t.Fatal("replicas=0 workload must not be patched")
+	}
+}

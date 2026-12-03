@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/maintenance"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -59,6 +60,7 @@ type maintenanceStamperRunnable struct {
 	now     shared.Clock
 	log     logr.Logger
 	tracker maintenance.StampTracker
+	policy  *heal.Policy
 }
 
 func (r *maintenanceStamperRunnable) Start(ctx context.Context) error {
@@ -86,5 +88,13 @@ func (r *maintenanceStamperRunnable) stamp(ctx context.Context) {
 	if r.log.GetSink() != nil {
 		ctx = logf.IntoContext(ctx, r.log)
 	}
-	r.tracker.StampMaintenanceTargets(ctx, r.cs, r.dyn, r.nodeReader, r.now.Now())
+	now := r.now.Now()
+	r.tracker.StampMaintenanceTargets(ctx, r.cs, r.dyn, r.nodeReader, now)
+	// Feed the centralized PartitionGuard on every 30s pass (independent of
+	// cluster-health-probes being enabled or its 5m sweep cadence).
+	if r.cs != nil || r.nodeReader != nil {
+		if nodes, err := kube.ListNodesCached(ctx, r.nodeReader, r.cs); err == nil {
+			heal.ResolvePolicy(ctx, r.policy).ObserveClusterNodes(nodes, now)
+		}
+	}
 }

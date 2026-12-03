@@ -52,7 +52,7 @@ func (d *Deps) AllUnstructured(ctx context.Context,
 	}
 	m, ok := s.unstructReads[gvr]
 	if !ok {
-		m = &memo[[]unstructured.Unstructured]{now: s.nowFn}
+		m = &memo[[]unstructured.Unstructured]{now: s.nowFn, wg: &s.flightWG}
 		s.unstructReads[gvr] = m
 	}
 	s.muUnstructs.Unlock()

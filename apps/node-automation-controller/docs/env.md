@@ -30,7 +30,7 @@ Parsing rules (`libs/hostkit/envx` — the strict `Getenv*`/`Gate` family):
 | `NODE_AUTOMATION_PROBE_CLIENT_BURST` | manager | `40` | client-go burst paired with the probe QPS knob above; shares the per-request timeout inherited from the direct clients. |
 | `POD_NAME` | manager (leader election) | downward-API pod name | Preferred prefix for the leader-election `HolderIdentity` (`<pod>_<uuid>`) over `os.Hostname()` — `spec.hostname` can differ from `metadata.name`, and the lease preemptor parses the pod name back out of the holder identity, so a mismatched hostname would make a live leader read as `pod_missing`. Not a `NODE_AUTOMATION_*` knob — the standard Kubernetes downward-API variable. |
 | `POD_NAMESPACE` | manager / kms-secret-canary-guard | `node-ops` | Controller pod namespace from the Kubernetes downward API; used by `kms-secret-canary-guard` as fallback when `NODE_AUTOMATION_KMS_CANARY_NAMESPACE` is unset. |
-| `NODE_AUTOMATION_PPROF_BIND_ADDRESS` | manager | `127.0.0.1:9116` | Default loopback-only bind address for `/debug/pprof/*` (`httpx` + `pprofx`). Unset or empty `NODE_AUTOMATION_PPROF_BIND_ADDRESS` uses the default `127.0.0.1:9116` (`envx.String`); pass `-pprof-bind-address=""` to disable the pprof listener. Non-loopback addresses are rejected at startup. |
+| `NODE_AUTOMATION_PPROF_BIND_ADDRESS` | manager | `127.0.0.1:9116` | Default loopback-only bind address for `/debug/pprof/*` (`httpx` + `pprofx`). Unset `NODE_AUTOMATION_PPROF_BIND_ADDRESS` uses the default `127.0.0.1:9116` (`envx.LookupString`); explicit empty `NODE_AUTOMATION_PPROF_BIND_ADDRESS=""` (or `-pprof-bind-address=""`) disables the pprof listener. Non-loopback addresses are rejected at startup. |
 
 ## Global heal budget
 
@@ -138,7 +138,7 @@ knobs (always-on, no gates).
 
 | Env var | Module | Default | Notes |
 |---|---|---|---|
-| `CLUSTER_HEALTH_PROBES_ENABLED` | cluster-health-probes | on unless `"false"` | Registration gate — the 124-check cluster-health sweep. |
+| `CLUSTER_HEALTH_PROBES_ENABLED` | cluster-health-probes | on unless `"false"` | Registration gate — the 145-check cluster-health sweep. |
 | `CLUSTER_HEALTH_PROBES_INTERVAL` | cluster-health-probes | `5m` | Sweep interval for the whole check roster. |
 | `HEALTH_CHECK_PARALLELISM` | cluster-health-probes | `8` (clamped `[1, 16]`) | Worker-pool concurrency for the cluster-health sweep; also sizes `runTimeout` from wave count. |
 | `HEALTH_CHECK_TIMEOUT` | cluster-health-probes | `30s` | Timeout wrapping each remote call (probe, PromQL query). |

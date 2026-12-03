@@ -582,3 +582,97 @@ func TestPostureAuditReinvocationIfNeededOverlap(t *testing.T) {
 		t.Fatalf("expected 0 gauges after overlap resolved, got %d", n)
 	}
 }
+
+func TestPostureAuditReinvocationDisjointObjectSelectorAndMatchConditions(t *testing.T) {
+	t.Cleanup(func() { metrics.WebhookPostureRisk.Reset() })
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	ifNeeded := admissionv1.IfNeededReinvocationPolicy
+	podRules := []admissionv1.RuleWithOperations{{
+		Operations: []admissionv1.OperationType{admissionv1.Create},
+		Rule:       admissionv1.Rule{APIGroups: []string{""}, Resources: []string{"pods"}},
+	}}
+
+	// Disjoint ObjectSelectors -> MUST NOT flag overlap.
+	mwcObjA := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-obj-a", UID: "uid-obj-a"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "obj-a.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			ObjectSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/part-of": "payments"}},
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-a"}},
+		}},
+	}
+	mwcObjB := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-obj-b", UID: "uid-obj-b"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "obj-b.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			ObjectSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/part-of": "telemetry"}},
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-b"}},
+		}},
+	}
+	// Disjoint MatchConditions (same ObjectSelector, disjoint CEL equality / negation) -> MUST NOT flag overlap.
+	mwcCelA := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-cel-a", UID: "uid-cel-a"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "cel-a.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "staging"}},
+			ObjectSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"inject": "enabled"}},
+			MatchConditions:    []admissionv1.MatchCondition{{Name: "op", Expression: "request.operation == 'CREATE'"}},
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-c"}},
+		}},
+	}
+	mwcCelB := &admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "mwc-cel-b", UID: "uid-cel-b"},
+		Webhooks: []admissionv1.MutatingWebhook{{
+			Name:               "cel-b.example.com",
+			FailurePolicy:      ptr.To(admissionv1.Ignore),
+			ReinvocationPolicy: &ifNeeded,
+			NamespaceSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "staging"}},
+			ObjectSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"inject": "enabled"}},
+			MatchConditions:    []admissionv1.MatchCondition{{Name: "op", Expression: "request.operation == 'UPDATE'"}},
+			Rules:              podRules,
+			ClientConfig:       admissionv1.WebhookClientConfig{Service: &admissionv1.ServiceReference{Namespace: "webhook-ns", Name: "svc-d"}},
+		}},
+	}
+
+	cs := fake.NewSimpleClientset(mwcObjA, mwcObjB, mwcCelA, mwcCelB)
+	g := &guardstate.Guard{CS: cs, Queue: "admission-webhook-guard", Now: func() time.Time { return now }}
+	var s Sweeper
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 0 {
+		t.Fatalf("expected 0 overlap gauges for disjoint objectSelectors and matchConditions, got %d", n)
+	}
+
+	// Now make mwcObjB's ObjectSelector overlap mwcObjA -> MUST flag overlap!
+	mwcObjB.Webhooks[0].ObjectSelector = &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key:      "app.kubernetes.io/part-of",
+			Operator: metav1.LabelSelectorOpIn,
+			Values:   []string{"payments", "billing"},
+		}},
+	}
+	if _, err := cs.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, mwcObjB, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Minute)
+	if err := s.Sweep(ctx, g.TakeSnapshot(ctx)); err != nil {
+		t.Fatalf("Sweep 2: %v", err)
+	}
+	if n := ptestutil.CollectAndCount(metrics.WebhookPostureRisk); n != 2 {
+		t.Fatalf("expected 2 overlap gauges when ObjectSelectors overlap, got %d", n)
+	}
+}

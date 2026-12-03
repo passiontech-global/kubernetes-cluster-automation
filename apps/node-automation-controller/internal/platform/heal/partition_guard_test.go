@@ -168,3 +168,106 @@ func TestPartitionGuardSharedConditionAndMinNodes(t *testing.T) {
 		t.Fatal("expected partition freeze to clear after shared condition cleared")
 	}
 }
+
+func TestPartitionGuardConditionClearNotPinnedByPreExistingNotReady(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	p := NewPolicy()
+	p.ConfigurePartitionGuard(DefaultPartitionGuardConfig())
+
+	// 10 workers: 2 (20% >= 15% ClearRatio) are pre-existing NotReady from well
+	// before the 5m Window, so cold-boot does not trip not_ready.
+	oldNotReady := corev1.NodeCondition{
+		Type:               corev1.NodeReady,
+		Status:             corev1.ConditionFalse,
+		LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Hour)),
+	}
+	nodes := make([]corev1.Node, 10)
+	for i := range 2 {
+		nodes[i] = corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: string(rune('a' + i))},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{oldNotReady}},
+		}
+	}
+	for i := 2; i < 10; i++ {
+		nodes[i] = makePartitionWorker(string(rune('a'+i)), true)
+	}
+	p.ObserveClusterNodes(nodes, now)
+	if frozen, _ := p.PartitionFrozen(); frozen {
+		t.Fatal("pre-existing NotReady outside window must not trip partition guard")
+	}
+
+	// 3 healthy workers transiently assert NebulaIsolated inside window (30% >= TripRatio).
+	cond := corev1.NodeCondition{Type: "NebulaIsolated", Status: corev1.ConditionTrue}
+	for i := 2; i < 5; i++ {
+		nodes[i] = makePartitionWorker(string(rune('a'+i)), true, cond)
+	}
+	p.ObserveClusterNodes(nodes, now.Add(time.Minute))
+	if frozen, reason := p.PartitionFrozen(); !frozen || reason != "condition:NebulaIsolated" {
+		t.Fatalf("PartitionFrozen = (%v, %q), want (true, condition:NebulaIsolated)", frozen, reason)
+	}
+
+	// NebulaIsolated clears completely (0% < 15%) while the 2 unrelated pre-existing
+	// NotReady workers remain NotReady -> guard MUST unfreeze!
+	for i := 2; i < 5; i++ {
+		nodes[i] = makePartitionWorker(string(rune('a'+i)), true)
+	}
+	p.ObserveClusterNodes(nodes, now.Add(2*time.Minute))
+	if frozen, reason := p.PartitionFrozen(); frozen {
+		t.Fatalf("expected condition:NebulaIsolated freeze to clear despite unrelated pre-existing NotReady workers, still frozen (%q)", reason)
+	}
+}
+
+func TestPartitionGuardRequiresMinAffectedNodesAndSkipPartitionGuardGate(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// 3-worker cluster: 1 worker down (33.3% >= 30%) must NOT freeze because affected=1 < MinNodes=2.
+	p3 := NewPolicy()
+	p3.ConfigurePartitionGuard(DefaultPartitionGuardConfig())
+	three := []corev1.Node{
+		makePartitionWorker("w0", true),
+		makePartitionWorker("w1", true),
+		makePartitionWorker("w2", true),
+	}
+	p3.ObserveClusterNodes(three, now)
+	three[0] = makePartitionWorker("w0", false)
+	p3.ObserveClusterNodes(three, now.Add(time.Minute))
+	if frozen, reason := p3.PartitionFrozen(); frozen {
+		t.Fatalf("1/3 worker down (affected=1 < MinNodes=2) must not freeze, got %q", reason)
+	}
+
+	// 2nd worker down (affected=2 >= 2, 66.7% >= 30%) -> freezes!
+	three[1] = makePartitionWorker("w1", false)
+	p3.ObserveClusterNodes(three, now.Add(2*time.Minute))
+	if frozen, reason := p3.PartitionFrozen(); !frozen || reason != "not_ready" {
+		t.Fatalf("2/3 workers down must freeze, got (%v, %q)", frozen, reason)
+	}
+
+	// 2-worker cluster: 1 worker down (50% >= 30%) must NOT freeze; 2/2 DOES freeze.
+	p2 := NewPolicy()
+	p2.ConfigurePartitionGuard(DefaultPartitionGuardConfig())
+	two := []corev1.Node{makePartitionWorker("w0", true), makePartitionWorker("w1", true)}
+	p2.ObserveClusterNodes(two, now)
+	two[0] = makePartitionWorker("w0", false)
+	p2.ObserveClusterNodes(two, now.Add(time.Minute))
+	if frozen, _ := p2.PartitionFrozen(); frozen {
+		t.Fatal("1/2 worker down (affected=1 < MinNodes=2) must not freeze")
+	}
+
+	// Allowed blocks when frozen by default, but allows when SkipPartitionGuard=true.
+	cs := fake.NewSimpleClientset()
+	dyn := testhelp.NewDynamicClient()
+	if ok, unver := Allowed(t.Context(), logr.Discard(), GateOpts{
+		Policy: p3, CS: cs, Dyn: dyn, Key: "normal-heal", Now: now.Add(2 * time.Minute),
+	}); ok || unver {
+		t.Fatalf("normal Allowed during freeze = (%v, %v), want (false, false)", ok, unver)
+	}
+	if ok, unver := Allowed(t.Context(), logr.Discard(), GateOpts{
+		Policy: p3, CS: cs, Dyn: dyn, Key: "emergency-recovery", Now: now.Add(2 * time.Minute), SkipPartitionGuard: true,
+	}); !ok || unver {
+		t.Fatalf("SkipPartitionGuard=true Allowed during freeze = (%v, %v), want (true, false)", ok, unver)
+	}
+}

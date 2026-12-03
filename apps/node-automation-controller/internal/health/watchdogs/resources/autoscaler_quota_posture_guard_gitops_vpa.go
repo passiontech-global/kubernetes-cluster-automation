@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
@@ -34,6 +35,7 @@ const (
 	autoscalerGitOpsActiveClampMinAge = 10 * time.Minute
 	autoscalerGitOpsRecentSyncMaxAge  = 10 * time.Minute
 	autoscalerVPAEvictionWindow       = time.Hour
+	autoscalerVPAEvictionFutureSkew   = time.Minute
 	autoscalerVPAEvictionThreshold    = 5
 
 	vpaReasonCPUExceedsAlloc = "cpu_exceeds_node_allocatable"
@@ -130,6 +132,17 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 
 	liveClampKeys := map[string]bool{}
 	coveredByAutoscaler := map[autoscalerPostureTargetKey]bool{}
+	if hpaBlocked {
+		for _, lv := range c.gitopsEmitted.Last() {
+			if len(lv) >= 5 && strings.HasPrefix(lv[4], "HPA/") {
+				coveredByAutoscaler[autoscalerPostureTargetKey{
+					namespace: lv[0],
+					kind:      lv[2],
+					name:      lv[1],
+				}] = true
+			}
+		}
+	}
 
 	if !hpaBlocked {
 		for i := range hpas {
@@ -165,7 +178,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditGitOpsConflicts(
 					liveClampKeys[clampKey] = true
 					first, ready := c.gitopsClampFirstSeen.Observe(clampKey, now)
 					latestSync := maxTime(argoC.syncTime, mfGitopsTime)
-					recentSyncOK := latestSync.IsZero() || now.Sub(latestSync) <= autoscalerGitOpsRecentSyncMaxAge
+					recentSyncOK := !latestSync.IsZero() && now.Sub(latestSync) <= autoscalerGitOpsRecentSyncMaxAge
 					if ready && now.Sub(first) >= autoscalerGitOpsActiveClampMinAge && recentSyncOK {
 						activeClamping = true
 					}
@@ -723,7 +736,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 	for i := range events {
 		ev := &events[i]
 		ts := vpaEventTimestamp(ev)
-		if ts.IsZero() || now.Sub(ts) > autoscalerVPAEvictionWindow {
+		if ts.IsZero() || now.Sub(ts) > autoscalerVPAEvictionWindow || ts.Sub(now) > autoscalerVPAEvictionFutureSkew {
 			continue
 		}
 		ns := ev.Namespace
@@ -735,7 +748,7 @@ func (c *autoscalerPostureCheck) autoscalerPostureAuditVPAUnschedulable(
 		}
 		vpaName, workloadLabel := c.resolveVPAThrashAttribution(ctx, ns, ev.InvolvedObject, vpaRefs)
 		key := ns + "/" + vpaName
-		cnt := max(int(ev.Count), 1)
+		cnt := vpaEventCountInWindow(ev, now)
 		evictCounts[key] += cnt
 		if _, ok := evictDisplay[key]; !ok {
 			evictDisplay[key] = struct{ ns, vpaName, workload string }{
@@ -819,13 +832,30 @@ func vpaTargetRecommendationSums(vpa *unstructured.Unstructured) (cpuSum, memSum
 }
 
 func vpaEventTimestamp(ev *corev1.Event) time.Time {
-	if !ev.EventTime.IsZero() {
-		return ev.EventTime.Time
+	return k8sevents.EventTime(ev)
+}
+
+func vpaEventCountInWindow(ev *corev1.Event, now time.Time) int {
+	var seriesCount int32
+	if ev.Series != nil {
+		seriesCount = ev.Series.Count
 	}
-	if !ev.LastTimestamp.IsZero() {
-		return ev.LastTimestamp.Time
+	cnt := max(int(ev.Count), int(seriesCount), 1)
+	if cnt <= 1 {
+		return cnt
 	}
-	return ev.CreationTimestamp.Time
+	// Cumulative ev.Count / Series.Count over days must not be counted as >=5
+	// evictions within the trailing 1h window when FirstTimestamp (or EventTime
+	// for an events.k8s.io Series) predates the window; count only the latest
+	// in-window occurrence.
+	firstSeen := ev.FirstTimestamp.Time
+	if firstSeen.IsZero() && ev.Series != nil {
+		firstSeen = ev.EventTime.Time
+	}
+	if !firstSeen.IsZero() && now.Sub(firstSeen) > autoscalerVPAEvictionWindow {
+		return 1
+	}
+	return cnt
 }
 
 func (c *autoscalerPostureCheck) resolveVPAThrashAttribution(

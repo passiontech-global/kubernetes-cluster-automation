@@ -152,7 +152,7 @@ func fetchDriftRefs(
 			if egctx.Err() != nil {
 				return nil
 			}
-			cm, gerr := d.GetConfigMap(ctx, ref.ns, ref.name)
+			cm, gerr := d.GetConfigMap(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}
@@ -193,7 +193,7 @@ func fetchDriftRefs(
 			if egctx.Err() != nil {
 				return nil
 			}
-			sec, gerr := d.GetSecret(ctx, ref.ns, ref.name)
+			sec, gerr := d.GetSecret(egctx, ref.ns, ref.name)
 			if apierrors.IsNotFound(gerr) {
 				return nil
 			}

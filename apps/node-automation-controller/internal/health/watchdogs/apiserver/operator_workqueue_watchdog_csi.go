@@ -182,17 +182,30 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 		}
 	}
 
-	var snaps []unstructured.Unstructured
+	var snaps, snapClasses, snapContents []unstructured.Unstructured
 	snapAvail := false
 	snapBlocked := false
+	snapClassBlocked := false
 	if needSnapshot {
 		snaps, snapAvail, snapBlocked = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshot, probefw.OptionalCRDOpts{
 			Kind:       "VolumeSnapshot",
 			SummaryRep: rep,
 		})
+		if snapAvail && !snapBlocked && len(snaps) > 0 {
+			snapClasses, _, snapClassBlocked = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshotClass, probefw.OptionalCRDOpts{
+				Kind:       "VolumeSnapshotClass",
+				SummaryRep: rep,
+			})
+			snapContents, _, _ = p.ListOptionalCRD(ctx, log, k8smeta.GVRVolumeSnapshotContent, probefw.OptionalCRDOpts{
+				Kind:       "VolumeSnapshotContent",
+				SummaryRep: rep,
+			})
+		}
 	}
 
 	scByName, defaultSC := indexCSIStorageClasses(scs)
+	vscDriverByName, defaultVSCDriver := indexCSIVolumeSnapshotClasses(snapClasses)
+	vsContentDriverByName := indexCSIVolumeSnapshotContents(snapContents)
 
 	for _, entry := range active {
 		var stalled []csiStalledItem
@@ -218,10 +231,10 @@ func (p *operatorWorkqueueCheck) scanCSISidecarLeases(
 				stalled = p.csiStalledResizePVCs(now, entry, pvcs, scByName, defaultSC, liveObjFSKeys)
 			}
 		case csiKindSnapshotter:
-			if snapBlocked {
+			if snapBlocked || snapClassBlocked {
 				evalFailed = true
 			} else if snapAvail {
-				stalled = p.csiStalledSnapshots(now, entry, snaps, liveObjFSKeys)
+				stalled = p.csiStalledSnapshots(now, entry, snaps, vscDriverByName, defaultVSCDriver, vsContentDriverByName, liveObjFSKeys)
 			}
 		}
 
@@ -334,13 +347,14 @@ func (p *operatorWorkqueueCheck) csiStalledPendingPVCs(
 			continue
 		}
 		sc := resolvePVCStorageClass(pvc, scByName, defaultSC)
-		if sc != nil {
-			if sc.VolumeBindingMode != nil && *sc.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
-				continue
-			}
-			if !csiDriverMatchesLease(sc.Provisioner, entry.suffix) {
-				continue
-			}
+		if sc == nil {
+			continue
+		}
+		if sc.VolumeBindingMode != nil && *sc.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
+			continue
+		}
+		if !csiDriverMatchesLease(sc.Provisioner, entry.suffix) {
+			continue
 		}
 		fsKey := "csi/pvc-pending/" + pvc.Namespace + "/" + pvc.Name
 		if !p.csiObjectStalledAtLeast(fsKey, pvc.CreationTimestamp.Time, now, csiObjectStallMinAge, liveObjFSKeys) {
@@ -383,7 +397,7 @@ func (p *operatorWorkqueueCheck) csiStalledResizePVCs(
 			continue
 		}
 		sc := resolvePVCStorageClass(pvc, scByName, defaultSC)
-		if sc != nil && !csiDriverMatchesLease(sc.Provisioner, entry.suffix) {
+		if sc == nil || !csiDriverMatchesLease(sc.Provisioner, entry.suffix) {
 			continue
 		}
 		fsKey := "csi/pvc-resize/" + pvc.Namespace + "/" + pvc.Name
@@ -414,6 +428,9 @@ func (p *operatorWorkqueueCheck) csiStalledSnapshots(
 	now time.Time,
 	entry csiLeaseEntry,
 	snaps []unstructured.Unstructured,
+	vscDriverByName map[string]string,
+	defaultVSCDriver string,
+	vsContentDriverByName map[string]string,
 	liveObjFSKeys map[string]bool,
 ) []csiStalledItem {
 	var out []csiStalledItem
@@ -426,17 +443,20 @@ func (p *operatorWorkqueueCheck) csiStalledSnapshots(
 		if found && ready {
 			continue
 		}
+		driver := resolveVolumeSnapshotDriver(vs, vscDriverByName, defaultVSCDriver, vsContentDriverByName)
+		if !csiDriverMatchesLease(driver, entry.suffix) {
+			continue
+		}
 		fsKey := "csi/vs/" + vs.GetNamespace() + "/" + vs.GetName()
 		if !p.csiObjectStalledAtLeast(fsKey, vs.GetCreationTimestamp().Time, now, csiSnapshotStallMinAge, liveObjFSKeys) {
 			continue
 		}
-		_ = entry
 		sig := vs.GetResourceVersion() + "|readyToUse=false"
 		out = append(out, csiStalledItem{
 			objKey: "vs/" + vs.GetNamespace() + "/" + vs.GetName(),
 			sig:    sig,
 			reason: csiReasonSnapshotStalled,
-			desc:   fmt.Sprintf("VolumeSnapshot %s/%s readyToUse!=true", vs.GetNamespace(), vs.GetName()),
+			desc:   fmt.Sprintf("VolumeSnapshot %s/%s readyToUse!=true (driver=%s)", vs.GetNamespace(), vs.GetName(), driver),
 			regarding: corev1.ObjectReference{
 				APIVersion: "snapshot.storage.k8s.io/v1",
 				Kind:       "VolumeSnapshot",
@@ -447,6 +467,62 @@ func (p *operatorWorkqueueCheck) csiStalledSnapshots(
 		})
 	}
 	return out
+}
+
+func indexCSIVolumeSnapshotClasses(vscs []unstructured.Unstructured) (map[string]string, string) {
+	byName := make(map[string]string, len(vscs))
+	var defDriver string
+	for i := range vscs {
+		vsc := &vscs[i]
+		driver, _, _ := unstructured.NestedString(vsc.Object, "driver")
+		if driver == "" {
+			continue
+		}
+		byName[vsc.GetName()] = driver
+		annos := vsc.GetAnnotations()
+		if annos["snapshot.storage.kubernetes.io/is-default-class"] == "true" && defDriver == "" {
+			defDriver = driver
+		}
+	}
+	return byName, defDriver
+}
+
+func indexCSIVolumeSnapshotContents(contents []unstructured.Unstructured) map[string]string {
+	byName := make(map[string]string, len(contents))
+	for i := range contents {
+		c := &contents[i]
+		if driver, _, _ := unstructured.NestedString(c.Object, "spec", "driver"); driver != "" {
+			byName[c.GetName()] = driver
+		}
+	}
+	return byName
+}
+
+func resolveVolumeSnapshotDriver(
+	vs *unstructured.Unstructured,
+	vscDriverByName map[string]string,
+	defaultVSCDriver string,
+	vsContentDriverByName map[string]string,
+) string {
+	className, _, _ := unstructured.NestedString(vs.Object, "spec", "volumeSnapshotClassName")
+	if className != "" {
+		if d := vscDriverByName[className]; d != "" {
+			return d
+		}
+	} else if defaultVSCDriver != "" {
+		return defaultVSCDriver
+	}
+	if boundName, _, _ := unstructured.NestedString(vs.Object, "status", "boundVolumeSnapshotContentName"); boundName != "" {
+		if d := vsContentDriverByName[boundName]; d != "" {
+			return d
+		}
+	}
+	if srcName, _, _ := unstructured.NestedString(vs.Object, "spec", "source", "volumeSnapshotContentName"); srcName != "" {
+		if d := vsContentDriverByName[srcName]; d != "" {
+			return d
+		}
+	}
+	return ""
 }
 
 func (p *operatorWorkqueueCheck) csiObjectStalledAtLeast(
@@ -589,7 +665,7 @@ func isCSIOperatorName(key string) bool {
 
 func csiDriverMatchesLease(driver, leaseSuffix string) bool {
 	if driver == "" || leaseSuffix == "" {
-		return true
+		return false
 	}
 	norm := func(s string) string {
 		s = strings.ToLower(s)

@@ -649,3 +649,149 @@ func TestAutoscalerQuotaPostureGuardVPAUnschedulableAndThrash(t *testing.T) {
 		t.Fatalf("expected 6h Warning Event dedup, got %d events", len(evs2.Items))
 	}
 }
+
+func TestAutoscalerQuotaPostureGuardVPASeriesWindowAndSkew(t *testing.T) {
+	autoscalerPostureVPAUnschedGauge.Reset()
+	t.Cleanup(autoscalerPostureVPAUnschedGauge.Reset)
+	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	vpaSeries := autoscalerPostureTestVPA("ml", "vpa-series", "Auto", "Deployment", "series-app", nil)
+	vpaMultiDay := autoscalerPostureTestVPA("ml", "vpa-multiday", "Auto", "Deployment", "multiday-app", nil)
+	vpaFuture := autoscalerPostureTestVPA("ml", "vpa-future", "Auto", "Deployment", "future-app", nil)
+
+	// 1. events.k8s.io Series within 1h with Series.Count=5 -> MUST fire eviction_thrash.
+	evSeries := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-series"},
+		Reason:         "EvictedByVPA",
+		EventTime:      metav1.MicroTime{Time: base.Add(-45 * time.Minute)},
+		Series:         &corev1.EventSeries{Count: 5, LastObservedTime: metav1.MicroTime{Time: base.Add(-5 * time.Minute)}},
+		InvolvedObject: corev1.ObjectReference{Kind: "VerticalPodAutoscaler", Namespace: "ml", Name: "vpa-series"},
+	}
+	// 2. Multi-day legacy Event with Count=12 and FirstTimestamp 3 days ago -> counts as 1, NOT >=5.
+	evMultiDay := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-multiday"},
+		Reason:         "EvictedByVPA",
+		Count:          12,
+		FirstTimestamp: metav1.NewTime(base.Add(-72 * time.Hour)),
+		LastTimestamp:  metav1.NewTime(base.Add(-5 * time.Minute)),
+		InvolvedObject: corev1.ObjectReference{Kind: "VerticalPodAutoscaler", Namespace: "ml", Name: "vpa-multiday"},
+	}
+	// 3. Future-skewed Event (> now + 1m) -> rejected.
+	evFuture := &corev1.Event{
+		ObjectMeta:     metav1.ObjectMeta{Namespace: "ml", Name: "ev-future"},
+		Reason:         "EvictedByVPA",
+		Count:          10,
+		EventTime:      metav1.MicroTime{Time: base.Add(10 * time.Minute)},
+		InvolvedObject: corev1.ObjectReference{Kind: "VerticalPodAutoscaler", Namespace: "ml", Name: "vpa-future"},
+	}
+
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), vpaSeries, vpaMultiDay, vpaFuture)
+	cs := fake.NewSimpleClientset(evSeries, evMultiDay, evFuture)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass {
+		t.Fatal("expected FAIL for vpa-series")
+	}
+	if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", map[string]string{
+		"namespace": "ml", "vpa": "vpa-series", "reason": vpaReasonEvictionThrash,
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected Series.Count=5 + LastObservedTime to trigger eviction_thrash, got %v", m)
+	}
+	for _, vpaName := range []string{"vpa-multiday", "vpa-future"} {
+		if m := probetest.FindMetric(t, "node_automation_vpa_unschedulable_recommendation", map[string]string{
+			"namespace": "ml", "vpa": vpaName, "reason": vpaReasonEvictionThrash,
+		}); m != nil {
+			t.Fatalf("expected %s NOT to trigger eviction_thrash, got %v", vpaName, m)
+		}
+	}
+}
+
+func TestAutoscalerQuotaPostureGuardRecentSyncAndHPABlockedNoDuplicate(t *testing.T) {
+	autoscalerPostureGitOpsConflictGauge.Reset()
+	t.Cleanup(autoscalerPostureGitOpsConflictGauge.Reset)
+	base := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "prod",
+			Name:      "web",
+			UID:       "dep-web",
+			ManagedFields: []metav1.ManagedFieldsEntry{
+				{
+					Manager:    "argocd-controller",
+					FieldsType: "FieldsV1",
+					FieldsV1:   metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+				{
+					Manager:     "kube-controller-manager",
+					Subresource: "scale",
+					FieldsType:  "FieldsV1",
+					FieldsV1:    metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+				},
+			},
+		},
+		Status: appsv1.DeploymentStatus{Replicas: 1},
+	}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "web-hpa", UID: "hpa-web"},
+		Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+			ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{Kind: "Deployment", Name: "web"},
+			MinReplicas:    ptr.To(int32(1)),
+			MaxReplicas:    10,
+		},
+		Status: autoscalingv2.HorizontalPodAutoscalerStatus{CurrentReplicas: 1, DesiredReplicas: 4},
+	}
+	// ArgoCD app with ZERO finishedAt and ZERO managedFields time -> must NOT escalate active_clamping.
+	argoNoSync := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"namespace": "argocd", "name": "web-app"},
+		"spec": map[string]any{
+			"destination": map[string]any{"namespace": "prod"},
+			"syncPolicy":  map[string]any{"automated": map[string]any{"selfHeal": true}},
+		},
+		"status": map[string]any{
+			"resources": []any{
+				map[string]any{"group": "apps", "kind": "Deployment", "namespace": "prod", "name": "web"},
+			},
+		},
+	}}
+
+	dyn := testutil.NewFakeDyn(testutil.DynListKinds(), argoNoSync)
+	cs := fake.NewSimpleClientset(dep, hpa)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+
+	// Sweep 1 + Sweep 2 (+12m) with zero sync timestamp -> conflict fires, active_clamping MUST NOT fire.
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
+	if res2.Pass {
+		t.Fatal("expected static conflict FAIL")
+	}
+	if strings.Contains(res2.Why, `reason="active_clamping"`) {
+		t.Fatalf("zero latestSync must not trigger active_clamping: %s", res2.Why)
+	}
+
+	// Sweep 3: HPA list fails 403 (hpaBlocked=true) -> carried HPA/web-hpa series must NOT duplicate into kube-controller-manager.
+	cs.PrependReactor("list", "horizontalpodautoscalers", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "autoscaling", Resource: "horizontalpodautoscalers"}, "", errors.New("forbidden"))
+	})
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+
+	if m := probetest.FindMetric(t, "node_automation_gitops_autoscaler_conflict", map[string]string{
+		"namespace": "prod", "workload": "web", "kind": "Deployment", "gitops": "argocd", "autoscaler": "HPA/web-hpa",
+	}); m == nil || m.GetGauge().GetValue() != 1 {
+		t.Fatalf("expected carried HPA/web-hpa conflict gauge=1, got %v", m)
+	}
+	if dup := probetest.FindMetric(t, "node_automation_gitops_autoscaler_conflict", map[string]string{
+		"namespace": "prod", "workload": "web", "kind": "Deployment", "gitops": "argocd-controller", "autoscaler": "kube-controller-manager",
+	}); dup != nil {
+		t.Fatalf("hpaBlocked must not emit duplicate extraKeys series: %v", dup)
+	}
+}

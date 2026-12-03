@@ -336,7 +336,11 @@ func run(sigCtx context.Context, args []string) error {
 	if healStateLeaseName != "" {
 		healStateStore = leaderelect.NewHealStateStore(cs, leaderNS, healStateLeaseName,
 			heal.DefaultPolicy(), ctrl.Log.WithName("heal-state-lease"))
-		if !leaderElect {
+		if leaderElect {
+			healStateStore.LeaseStolen = &leaseStolen
+			healStateStore.LeaderLeaseName = leaderElectionID
+			healStateStore.LeaderIdentity = leaderLock.Identity()
+		} else {
 			if err := healStateStore.Hydrate(sigCtx); err != nil {
 				log.Info("WARN: boot heal-state Lease hydration failed — continuing in-RAM",
 					"namespace", leaderNS, "lease", healStateLeaseName, "error", err)

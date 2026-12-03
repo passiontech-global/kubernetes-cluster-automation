@@ -115,7 +115,7 @@ func (p *subpathConfigDriftCheck) Run(ctx context.Context) probefw.Result {
 }
 
 func (p *subpathConfigDriftCheck) runScan(ctx context.Context, log logr.Logger, now time.Time, rep *probefw.SweepReport) probefw.Result {
-	workloads, errLabel, err := collectDriftWorkloads(ctx, p.Deps, false)
+	workloads, errLabel, err := collectDriftWorkloads(ctx, p.Deps, true)
 	if err != nil {
 		rep.CarryAsInfra(&p.emitted, errLabel, err)
 		return rep.Result(&p.emitted, subPathConfigDriftGauge.DeleteLabelValues,

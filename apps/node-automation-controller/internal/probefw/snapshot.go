@@ -293,8 +293,9 @@ type sweepSnapshot struct {
 	// at construction: InvalidateSweep resets both, and verifyUnmutated
 	// walks memos so new census fields can never drift between invalidation
 	// and fingerprint verification.
-	memos  []memoMember
-	resets []func()
+	memos    []memoMember
+	resets   []func()
+	flightWG sync.WaitGroup
 }
 
 // detachCallerCtx returns a context preserving caller's sweep values (snapshot,
@@ -340,12 +341,15 @@ func newSweepSnapshot(ctx context.Context, nowFn func() time.Time) *sweepSnapsho
 	}
 	for _, mm := range s.memos {
 		mm.setNow(nowFn)
+		mm.setWG(&s.flightWG)
 	}
 	// obsTarget and promBackend persist across InvalidateSweep: apiserver
 	// mutations do not change which Prometheus backend is in use, so keep
 	// their detection memoized for the whole sweep while still arming nowFn.
 	s.obsTarget.setNow(nowFn)
+	s.obsTarget.setWG(&s.flightWG)
 	s.promBackend.setNow(nowFn)
+	s.promBackend.setWG(&s.flightWG)
 	s.resets = []func(){
 		s.deploymentsIdx.reset, s.statefulSetsIdx.reset,
 		s.daemonSetsIdx.reset, s.replicaSetsIdx.reset,
@@ -398,7 +402,7 @@ func (s *sweepSnapshot) configMapMemo(key types.NamespacedName) *memo[*corev1.Co
 	}
 	m, ok := s.configMaps[key]
 	if !ok {
-		m = &memo[*corev1.ConfigMap]{now: s.nowFn}
+		m = &memo[*corev1.ConfigMap]{now: s.nowFn, wg: &s.flightWG}
 		s.configMaps[key] = m
 	}
 	return m
@@ -412,7 +416,7 @@ func (s *sweepSnapshot) secretMemo(key types.NamespacedName) *memo[*corev1.Secre
 	}
 	m, ok := s.secrets[key]
 	if !ok {
-		m = &memo[*corev1.Secret]{now: s.nowFn}
+		m = &memo[*corev1.Secret]{now: s.nowFn, wg: &s.flightWG}
 		s.secrets[key] = m
 	}
 	return m

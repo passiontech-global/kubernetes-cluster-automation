@@ -295,6 +295,12 @@ func (s *deadNodeSweeper) fenceNode(ctx context.Context, node *corev1.Node,
 	log := logf.FromContext(ctx)
 	nodeName := node.Name
 
+	if frozen, why := heal.ResolvePolicy(ctx, nil).PartitionFrozen(); frozen {
+		log.Info("SKIP: cluster partition guard frozen — out-of-service taint aborted",
+			"node", nodeName, "stuckPods", count, "reason", why)
+		return false, nil
+	}
+
 	// Live-GET confirmation (C2): never stamp out-of-service from an
 	// informer-cached Node snapshot if the node vanished or recovered to
 	// Ready=True while probes or holder checks ran.

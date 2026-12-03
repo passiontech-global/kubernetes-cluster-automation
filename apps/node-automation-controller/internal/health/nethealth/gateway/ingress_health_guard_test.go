@@ -23,14 +23,17 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8smeta"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -311,4 +314,76 @@ func TestIngressHealthGuardOptionalNginxConfigReloadSustained(t *testing.T) {
 	if res403 := probetest.Drive(t, t.Context(), p403, chk403); !res403.Pass || res403.Infra != nil {
 		t.Fatalf("expected clean Pass on 403 Ingress list, got %+v", res403)
 	}
+}
+
+func TestIngressHealthGuardRolloutListOptionalCRD(t *testing.T) {
+	base := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
+	validCrt, validKey := makeTestCertPEM(t, base.Add(-24*time.Hour), base.Add(60*24*time.Hour))
+
+	ing := makeTestIngress("apps", "web-ro", "tls-ok", "svc-ro")
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "tls-ok", UID: "sec-ok", ResourceVersion: "1"},
+		Data:       map[string][]byte{"tls.crt": validCrt, "tls.key": validKey},
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "svc-ro"},
+		Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "ro"}},
+	}
+
+	t.Run("downscaled Argo Rollout exempts 0-endpoint backend", func(t *testing.T) {
+		ro := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Rollout",
+			"metadata": map[string]any{
+				"namespace": "apps",
+				"name":      "web-ro",
+			},
+			"spec": map[string]any{
+				"replicas": int64(0),
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": map[string]any{"app": "ro"},
+					},
+				},
+			},
+		}}
+		scheme := runtime.NewScheme()
+		dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			k8smeta.GVRArgoRollout: "RolloutList",
+		}, ro)
+		cs := fake.NewSimpleClientset(ing, sec, svc)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, NewIngressHealthGuardCheck(p))
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected downscaled Rollout to exempt 0-endpoint backend, got %+v", res)
+		}
+	})
+
+	t.Run("unregistered Rollout CRD does not panic and transient Rollout error surfaces Infra", func(t *testing.T) {
+		// Fake dynamic client without Rollout registered panics without ListOptionalCRD.
+		unregDyn := dynfake.NewSimpleDynamicClient(runtime.NewScheme())
+		cs := fake.NewSimpleClientset(ing, sec, svc)
+		p := probetest.NewDeps(cs, unregDyn)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, NewIngressHealthGuardCheck(p))
+		if res.Infra != nil {
+			t.Fatalf("expected absent Rollout CRD handled cleanly without Infra error, got %+v", res)
+		}
+
+		// Transient error listing Rollouts must propagate to Infra via ListOptionalCRD.
+		scheme := runtime.NewScheme()
+		errDyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			k8smeta.GVRArgoRollout: "RolloutList",
+		})
+		errDyn.PrependReactor("list", "rollouts", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("rollout apiserver timeout")
+		})
+		pErr := probetest.NewDeps(cs, errDyn)
+		probetest.FreezeNow(pErr, base)
+		resErr := probetest.Drive(t, t.Context(), pErr, NewIngressHealthGuardCheck(pErr))
+		if resErr.Infra == nil {
+			t.Fatalf("expected transient Rollout list error to surface Infra, got %+v", resErr)
+		}
+	})
 }

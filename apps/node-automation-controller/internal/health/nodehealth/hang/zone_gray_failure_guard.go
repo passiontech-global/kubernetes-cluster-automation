@@ -516,10 +516,11 @@ func (c *zoneGrayFailureGuardCheck) zoneGrayUntaintZone(
 	ctx = heal.WithModuleIfUnset(ctx, CheckNameZoneGrayFailureGuard)
 	now := c.Now()
 	proceed, unverifiable := c.HealAllowed(ctx, log, heal.GateOpts{
-		Scope:      heal.ScopeClusterWideOnly,
-		SkipBudget: true,
-		Key:        probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "untaint/"+b.zone),
-		Now:        now,
+		Scope:              heal.ScopeClusterWideOnly,
+		SkipBudget:         true,
+		SkipPartitionGuard: true,
+		Key:                probefw.SelfHealKey(CheckNameZoneGrayFailureGuard, "untaint/"+b.zone),
+		Now:                now,
 	})
 	if unverifiable {
 		c.IncError(ctx)

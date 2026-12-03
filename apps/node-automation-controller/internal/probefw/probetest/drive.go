@@ -28,6 +28,7 @@ func Drive(t *testing.T, ctx context.Context, d *probefw.Deps, chk probefw.Check
 	}
 	sctx := probefw.WithSweepSnapshot(ctx, d)
 	res := chk.Run(sctx)
+	probefw.WaitSweepSnapshotFlights(sctx)
 	probefw.VerifySweepSnapshotUnmutated(sctx)
 	return res
 }
