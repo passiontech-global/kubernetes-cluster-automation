@@ -209,15 +209,7 @@ func joinDockerfileContinuations(content string) []string {
 	for rawLine := range strings.SplitSeq(content, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if trimmed == "" {
-			if inCont {
-				logical = append(logical, cur.String())
-				cur.Reset()
-				inCont = false
-			}
+		if strings.HasPrefix(trimmed, "#") || trimmed == "" {
 			continue
 		}
 		if inCont {
@@ -299,24 +291,33 @@ func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]
 			continue
 		}
 		var args []string
+		fromStage := false
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "--") && len(args) == 0 {
+				if strings.HasPrefix(strings.ToLower(f), "--from=") {
+					fromStage = true
+					break
+				}
 				continue
 			}
 			args = append(args, f)
 		}
-		if len(args) < 2 {
+		if fromStage || len(args) < 2 {
 			continue
 		}
 		srcs := args[:len(args)-1]
 		for _, src := range srcs {
-			if src == "libs/hostkit" || src == "libs/hostkit/" {
+			trimmed := src
+			for strings.HasPrefix(trimmed, "./") {
+				trimmed = strings.TrimPrefix(trimmed, "./")
+			}
+			if trimmed == "libs/hostkit" || trimmed == "libs/hostkit/" {
 				return fmt.Errorf("wholesale COPY %s copies unrelated hostkit packages; copy libs/hostkit/go.* and per-subpackage dirs instead", src)
 			}
-			if !strings.HasPrefix(src, "libs/hostkit/") {
+			if !strings.HasPrefix(trimmed, "libs/hostkit/") {
 				continue
 			}
-			clean := path.Clean(src)
+			clean := path.Clean(trimmed)
 			if clean == "libs/hostkit" || !strings.HasPrefix(clean, "libs/hostkit/") {
 				return fmt.Errorf("wholesale COPY %s copies unrelated hostkit packages; copy libs/hostkit/go.* and per-subpackage dirs instead", src)
 			}

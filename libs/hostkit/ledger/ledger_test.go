@@ -753,3 +753,35 @@ func TestTimedSeenSetNormalizesMonotonicClockAndRecoversFromBackwardStep(t *test
 		t.Fatalf("expected empty set and zero maxAt after PruneExpired, Len=%d maxAt=%v", s.Len(), s.maxAt)
 	}
 }
+
+func TestTimedSeenSetBackwardOverwriteRecomputesMaxAt(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	var s TimedSeenSet
+	s.SetTTL(10 * time.Minute)
+
+	// Single-key backward overwrite must drop s.maxAt down to steppedNow.
+	s.Add("a", t0)
+	stepped := t0.Add(-5 * time.Minute)
+	if !s.Add("a", stepped) {
+		t.Fatal("expected backward-step overwrite of 'a' to report new")
+	}
+	if !s.maxAt.Equal(stepped) {
+		t.Fatalf("single-key backward overwrite maxAt = %v, want %v", s.maxAt, stepped)
+	}
+
+	// Multi-key backward overwrite of the maxAt holder must recompute maxAt
+	// to the highest remaining entry rather than leaving the old t0.
+	s.Clear()
+	tMid := t0.Add(-30 * time.Second)
+	s.Add("b", tMid)
+	s.Add("a", t0)
+	if !s.maxAt.Equal(t0) {
+		t.Fatalf("maxAt = %v, want %v", s.maxAt, t0)
+	}
+	if !s.Add("a", stepped) {
+		t.Fatal("expected backward-step overwrite of 'a' to report new")
+	}
+	if !s.maxAt.Equal(tMid) {
+		t.Fatalf("multi-key backward overwrite maxAt = %v, want %v", s.maxAt, tMid)
+	}
+}

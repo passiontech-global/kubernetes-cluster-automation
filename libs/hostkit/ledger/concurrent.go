@@ -96,6 +96,14 @@ func (s *TimedSeenSet) addLocked(key string, now time.Time) bool {
 		s.idx.upsert(key, now)
 		if s.maxAt.IsZero() || now.After(s.maxAt) {
 			s.maxAt = now
+		} else if prev.Equal(s.maxAt) {
+			var newMax time.Time
+			for _, at := range s.seen {
+				if newMax.IsZero() || at.After(newMax) {
+					newMax = at
+				}
+			}
+			s.maxAt = newMax
 		}
 		return true
 	}
@@ -274,9 +282,8 @@ func (s *TimedSeenSet) pruneExpiredLocked(now time.Time, maxAge time.Duration) i
 				pruned++
 				continue
 			}
-			wall := at.Round(0)
-			if newMax.IsZero() || wall.After(newMax) {
-				newMax = wall
+			if newMax.IsZero() || at.After(newMax) {
+				newMax = at
 			}
 		}
 		s.maxAt = newMax

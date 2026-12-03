@@ -109,6 +109,23 @@ COPY libs/hostkit/envx/.. /src/libs/hostkit/
 	if err := checkDockerfileHostkitCopies(parentTraversal, imported); err == nil {
 		t.Fatal("parent-traversal COPY libs/hostkit/envx/.. was accepted, want error")
 	}
+
+	dotSlashWholesale := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY ./libs/hostkit/ /src/libs/hostkit/
+`
+	if err := checkDockerfileHostkitCopies(dotSlashWholesale, imported); err == nil {
+		t.Fatal("wholesale COPY ./libs/hostkit/ was accepted, want error")
+	}
+
+	dotSlashSubpkgs := `
+COPY ./libs/hostkit/go.* libs/hostkit/
+COPY ./libs/hostkit/envx/ /src/libs/hostkit/envx/
+COPY ././libs/hostkit/logx/ /src/libs/hostkit/logx/
+`
+	if err := checkDockerfileHostkitCopies(dotSlashSubpkgs, imported); err != nil {
+		t.Fatalf("dot-slash prefixed COPY rejected: %v", err)
+	}
 }
 
 func TestCheckDockerfileHostkitCopiesSubpackagesAndContinuations(t *testing.T) {
@@ -193,14 +210,26 @@ COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
 			"COPY \\\r\n" +
 			"  libs/hostkit/go.* \\\n" +
 			"  libs/hostkit/\n" +
-			"COPY --from=build \\\n" +
+			"COPY --chown=1000:1000 \\\n" +
 			"  # comment inside continuation\n" +
 			"  libs/hostkit/envx/ \\\n" +
+			"\n" +
+			"   \t\r\n" +
 			"  libs/hostkit/httpx/ \\\n" +
 			"  libs/hostkit/logx/ \\\n" +
-			"  /src/libs/hostkit/\n"
+			"  /src/libs/hostkit/\n" +
+			"COPY --from=build libs/hostkit/ /out/libs/hostkit/\n" +
+			"COPY --from=build libs/hostkit/fsx/ /out/libs/hostkit/fsx/\n"
 		if err := checkDockerfileHostkitCopies(df, imported); err != nil {
 			t.Fatalf("continued COPY lines rejected: %v", err)
+		}
+
+		dfFromStageOnly := "COPY libs/hostkit/go.* libs/hostkit/\n" +
+			"COPY --from=build libs/hostkit/envx/ /out/envx/\n" +
+			"COPY --from=build libs/hostkit/httpx/ /out/httpx/\n" +
+			"COPY --from=build libs/hostkit/logx/ /out/logx/\n"
+		if err := checkDockerfileHostkitCopies(dfFromStageOnly, imported); err == nil {
+			t.Fatal("COPY --from=build must not satisfy build-context libs/hostkit copies")
 		}
 
 		dfMissingOnCont := "COPY \\\n" +

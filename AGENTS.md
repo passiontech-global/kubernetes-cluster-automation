@@ -11,7 +11,7 @@ per-module there).
 |--------|------|------|
 | `apps/fence-agents` | Go module | ClusterLabs-compatible fence agents (`fence_contabo`, `fence_datahub`, `fence_virtualizor`) |
 | `apps/holmesgpt-bridge` | Go module | Alertmanager/Flux -> HolmesGPT `/api/chat` -> Telegram bridge + `search-runbook` CLI |
-| `apps/node-automation-controller` | Go module | controller-runtime operator: 32 modules + 142-check cluster-health sweep |
+| `apps/node-automation-controller` | Go module | controller-runtime operator: 32 modules + 145-check cluster-health sweep |
 | `apps/node-host-agent` | Go module | per-node agent (DaemonSet + standalone systemd unit) |
 | `apps/webhook-dispatcher` | Go module | GitHub org webhook → Concourse check fan-out |
 | `libs/hostkit` | Go module, stdlib-only leaf | `envx` (env knobs), `envdoc` (AST env-coverage scanner), `releaseglob` (workflow/glob drift guard), `concourseauth` (ATC dual-mode auth), `logx`, `timex`, `nodecond`, `fsx` (atomic file IO), `ledger` (cooldown/first-seen/streak/seen ledgers), `httpx` (+`pprofx`) |
