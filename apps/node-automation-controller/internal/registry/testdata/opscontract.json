@@ -967,6 +967,8 @@
     "node_automation_headless_service_missing_publish_not_ready",
     "node_automation_heal_budget_exhausted_total",
     "node_automation_heal_gitops_conflict_total",
+    "node_automation_heal_partition_guard_frozen",
+    "node_automation_heal_partition_guard_trips_total",
     "node_automation_heal_target_circuit_broken_total",
     "node_automation_helm_hook_jobs_cleaned_total",
     "node_automation_helm_release_secrets_excess",
@@ -1485,6 +1487,10 @@
     {
       "key": "AnnoLastFluxImageRepoNudge",
       "value": "passiontech.dev/last-flux-imagerepo-nudge"
+    },
+    {
+      "key": "AnnoHealState",
+      "value": "passiontech.dev/heal-state"
     },
     {
       "key": "TaintKubeletUnresponsive",

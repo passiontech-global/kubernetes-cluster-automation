@@ -288,6 +288,9 @@ const (
 	// AnnoLastFluxImageRepoNudge records the RFC3339 timestamp of the
 	// last reconcile nudge stamped on a recovered ImageRepository.
 	AnnoLastFluxImageRepoNudge = "passiontech.dev/last-flux-imagerepo-nudge"
+	// AnnoHealState stores the compact JSON snapshot of heal.Budget and
+	// heal.TargetBreaker on the dedicated sibling heal-state Lease.
+	AnnoHealState = "passiontech.dev/heal-state"
 )
 
 // ---------------------------------------------------------------------------

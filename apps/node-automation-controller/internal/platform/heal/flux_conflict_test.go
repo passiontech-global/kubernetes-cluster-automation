@@ -33,6 +33,9 @@ func TestFluxManagerOf(t *testing.T) {
 		// the contains match must catch the spelling.
 		{"helm-controller-linkerd-control-plane", "helm-controller-linkerd-control-plane"},
 		{"kustomize-controller-infra-deployments", "kustomize-controller-infra-deployments"},
+		{"argocd-controller", "argocd-controller"},
+		{"argocd-application-controller", "argocd-application-controller"},
+		{"argocd-application-controller-shard-1", "argocd-application-controller-shard-1"},
 		{"kube-controller-manager", ""}, // substring bait: NOT a flux manager
 		{"kured", ""},
 		{"", ""},

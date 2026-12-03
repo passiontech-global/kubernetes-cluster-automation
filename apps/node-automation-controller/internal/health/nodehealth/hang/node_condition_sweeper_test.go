@@ -1067,3 +1067,23 @@ func TestNodeCondSweeperRetiresDeletedNodeCounters(t *testing.T) {
 		t.Fatalf("expected w-sweep-gone counter series retired after 2nd consecutive missed sweep, got %+v", m)
 	}
 }
+
+func TestNodeCondSweeperClearsStaleDaemonFDPressure(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	n := probetest.ReadyWorkerNode("w-fd-zombie", corev1.NodeConditionType(nodecond.CondDaemonFDPressure),
+		nodeCondSweepHeartbeatMaxAge+5*time.Minute, false)
+	n.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(base.Add(-nodeCondSweepHeartbeatMaxAge - 5*time.Minute))
+	cs := fake.NewSimpleClientset(n)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewNodeConditionSweeperCheck(p)
+
+	res := probetest.Drive(t, t.Context(), p, chk)
+	if res.Pass || res.Infra != nil {
+		t.Fatalf("stale DaemonFDPressure sweep = %+v, want Pass=false (finding) and Infra=nil", res)
+	}
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fd-zombie", metav1.GetOptions{})
+	if c := kube.NodeCondition(got, corev1.NodeConditionType(nodecond.CondDaemonFDPressure)); c == nil || c.Status != corev1.ConditionFalse {
+		t.Fatalf("stale DaemonFDPressure = %+v, want Status=False", c)
+	}
+}

@@ -44,6 +44,27 @@ func IsControlPlane(n *corev1.Node) bool {
 	return cp || m
 }
 
+// IsVirtualNode reports whether n represents a virtual-kubelet or Liqo
+// virtual node rather than a physical/VM worker node.
+func IsVirtualNode(n *corev1.Node) bool {
+	if n == nil {
+		return false
+	}
+	return n.Labels["liqo.io/type"] == "virtual-node" ||
+		n.Labels["virtual-kubelet.io/provider"] != "" ||
+		n.Labels["type"] == "virtual-kubelet"
+}
+
+// IsWorkerNode reports whether n is a physical/VM worker node (not
+// control-plane/master and not a virtual node).
+func IsWorkerNode(n *corev1.Node) bool {
+	if n == nil || IsControlPlane(n) || IsVirtualNode(n) {
+		return false
+	}
+	return !HasTaint(n.Spec.Taints, "node-role.kubernetes.io/control-plane") &&
+		!HasTaint(n.Spec.Taints, "node-role.kubernetes.io/master")
+}
+
 // HasTaint reports whether taints contains an entry with the given key
 // (any effect — `kubectl taint node <n> <key>-` removes all effects).
 func HasTaint(taints []corev1.Taint, key string) bool {

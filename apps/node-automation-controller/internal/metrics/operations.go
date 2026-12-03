@@ -241,6 +241,21 @@ var SucceededJobsCollectedTotal = prometheus.NewCounter(prometheus.CounterOpts{
 	Help: "Total Complete Jobs without ttlSecondsAfterFinished older than 7d deleted by failed-jobs-janitor.",
 })
 
+// HealPartitionGuardFrozen marks (1) when the centralized cluster
+// partition guard (internal/platform/heal) has frozen destructive heals
+// cluster-wide due to correlated worker NotReady or NodeCondition transitions.
+var HealPartitionGuardFrozen = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "node_automation_heal_partition_guard_frozen",
+	Help: "1 while the centralized platform/heal cluster partition guard freezes destructive heals cluster-wide.",
+})
+
+// HealPartitionGuardTripsTotal counts centralized cluster partition
+// guard freeze trips, by trigger reason.
+var HealPartitionGuardTripsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "node_automation_heal_partition_guard_trips_total",
+	Help: "Centralized platform/heal cluster partition guard freeze trips, by trigger reason.",
+}, []string{"reason"})
+
 // operationsCollectors lists every vector declared in this file, in
 // declaration order; the single init() below registers the table, so
 // registration order stays byte-stable and adding a metric touches
@@ -260,6 +275,7 @@ var operationsCollectors = []prometheus.Collector{
 	DryRunActionsTotal,
 	PDBUnhealthyPolicyPatchedTotal, PDBOverlapping,
 	OrphanedRunsCancelledTotal, SucceededJobsCollectedTotal,
+	HealPartitionGuardFrozen, HealPartitionGuardTripsTotal,
 }
 
 func init() {

@@ -68,6 +68,15 @@ type targetHistory struct {
 	open   bool
 }
 
+// PersistedBreakerEntry is the compact serialized form of one
+// (module, target) circuit breaker ledger entry.
+type PersistedBreakerEntry struct {
+	Module string  `json:"m"`
+	Target string  `json:"t"`
+	Stamps []int64 `json:"s"`
+	Open   bool    `json:"o,omitempty"`
+}
+
 // TargetBreaker is the per-(module,targetKey) sliding-window circuit
 // breaker. Mutex-guarded: module sweeps run on shared.AddPeriodic
 // serially per module, but the process-global instance is consulted
@@ -79,6 +88,7 @@ type TargetBreaker struct {
 	targets    map[breakerTarget]*targetHistory
 	openHook   func(module, target, reason string)
 	forgetHook func(module, target string)
+	onChange   func()
 }
 
 // NewTargetBreaker returns a breaker granting at most limit grants
@@ -129,6 +139,123 @@ func (b *TargetBreaker) SetForgetHook(fn func(module, target string)) {
 	b.forgetHook = fn
 }
 
+// SetChangeHook registers fn to run outside the mutex whenever a target's
+// breaker history mutates (grant, open transition, RecordTargetHealthy, or
+// Refund). Passing nil clears it.
+func (b *TargetBreaker) SetChangeHook(fn func()) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onChange = fn
+}
+
+// Snapshot returns active breaker entries inside the trailing window as
+// of now, sorted newest-activity-first so bounded truncation drops the
+// stalest targets first.
+func (b *TargetBreaker) Snapshot(now time.Time) []PersistedBreakerEntry {
+	if b == nil {
+		return nil
+	}
+	cut := now.Add(-b.window)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]PersistedBreakerEntry, 0, len(b.targets))
+	for k, h := range b.targets {
+		h.stamps = trimWindow(h.stamps, cut)
+		if len(h.stamps) == 0 {
+			delete(b.targets, k)
+			continue
+		}
+		ns := make([]int64, len(h.stamps))
+		for i, t := range h.stamps {
+			ns[i] = t.UnixNano()
+		}
+		out = append(out, PersistedBreakerEntry{
+			Module: k.module,
+			Target: k.target,
+			Stamps: ns,
+			Open:   h.open,
+		})
+	}
+	slices.SortFunc(out, func(a, c PersistedBreakerEntry) int {
+		aMax := a.Stamps[len(a.Stamps)-1]
+		cMax := c.Stamps[len(c.Stamps)-1]
+		if aMax > cMax {
+			return -1
+		}
+		if aMax < cMax {
+			return 1
+		}
+		if a.Module != c.Module {
+			return cmpStr(a.Module, c.Module)
+		}
+		return cmpStr(a.Target, c.Target)
+	})
+	return out
+}
+
+func cmpStr(a, b string) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// Hydrate merges persisted breaker entries whose stamps are still
+// inside the trailing window as of now without firing hooks.
+func (b *TargetBreaker) Hydrate(entries []PersistedBreakerEntry, now time.Time) {
+	if b == nil {
+		return
+	}
+	cut := now.Add(-b.window)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, e := range entries {
+		if e.Module == "" || e.Target == "" || len(e.Stamps) == 0 {
+			continue
+		}
+		k := breakerTarget{module: e.Module, target: e.Target}
+		existing := b.targets[k]
+		seen := make(map[int64]struct{}, len(e.Stamps))
+		var stamps []time.Time
+		if existing != nil {
+			existing.stamps = trimWindow(existing.stamps, cut)
+			for _, s := range existing.stamps {
+				ns := s.UnixNano()
+				if _, ok := seen[ns]; !ok {
+					seen[ns] = struct{}{}
+					stamps = append(stamps, s)
+				}
+			}
+		}
+		for _, ns := range e.Stamps {
+			t := time.Unix(0, ns).UTC()
+			if t.After(cut) {
+				if _, ok := seen[ns]; !ok {
+					seen[ns] = struct{}{}
+					stamps = append(stamps, t)
+				}
+			}
+		}
+		if len(stamps) == 0 {
+			continue
+		}
+		slices.SortFunc(stamps, func(a, c time.Time) int {
+			return a.Compare(c)
+		})
+		wasOpen := existing != nil && existing.open
+		b.targets[k] = &targetHistory{
+			stamps: stamps,
+			open:   (wasOpen || e.Open) && len(stamps) >= b.limit,
+		}
+	}
+}
+
 // TryAcquireTarget records one node-action grant for
 // (module,targetKey) at now and reports whether it was allowed. When
 // limit grants already sit inside the trailing window the request is
@@ -161,6 +288,7 @@ func (b *TargetBreaker) TryAcquireTarget(module, targetKey string, now time.Time
 	}
 	forgetHook := b.forgetHook
 	var fire func(module, target, reason string)
+	var changed bool
 	allowed := true
 	reason := ""
 	if h != nil && len(h.stamps) >= b.limit {
@@ -169,6 +297,7 @@ func (b *TargetBreaker) TryAcquireTarget(module, targetKey string, now time.Time
 		if !h.open {
 			h.open = true // one announcement per open episode
 			fire = b.openHook
+			changed = true
 		}
 	} else {
 		if h == nil {
@@ -177,7 +306,9 @@ func (b *TargetBreaker) TryAcquireTarget(module, targetKey string, now time.Time
 		}
 		h.open = false
 		h.stamps = append(h.stamps, now)
+		changed = true
 	}
+	onChange := b.onChange
 	b.mu.Unlock()
 	if forgetHook != nil {
 		for _, f := range forgotten {
@@ -186,6 +317,9 @@ func (b *TargetBreaker) TryAcquireTarget(module, targetKey string, now time.Time
 	}
 	if fire != nil {
 		fire(module, targetKey, reason)
+	}
+	if (changed || len(forgotten) > 0) && onChange != nil {
+		onChange()
 	}
 	return allowed, reason
 }
@@ -229,9 +363,13 @@ func (b *TargetBreaker) RecordTargetHealthy(module, targetKey string) {
 	_, had := b.targets[breakerTarget{module: module, target: targetKey}]
 	delete(b.targets, breakerTarget{module: module, target: targetKey})
 	forget := b.forgetHook
+	onChange := b.onChange
 	b.mu.Unlock()
 	if had && forget != nil {
 		forget(module, targetKey)
+	}
+	if had && onChange != nil {
+		onChange()
 	}
 }
 
@@ -249,20 +387,28 @@ func (b *TargetBreaker) Refund(module, targetKey string, now time.Time) {
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	k := breakerTarget{module: module, target: targetKey}
 	h := b.targets[k]
 	if h == nil {
+		b.mu.Unlock()
 		return
 	}
+	var onChange func()
+	removed := false
 	for i := len(h.stamps) - 1; i >= 0; i-- {
 		if h.stamps[i].Equal(now) {
 			h.stamps = append(h.stamps[:i], h.stamps[i+1:]...)
 			if len(h.stamps) == 0 && !h.open {
 				delete(b.targets, k)
 			}
-			return
+			removed = true
+			onChange = b.onChange
+			break
 		}
+	}
+	b.mu.Unlock()
+	if removed && onChange != nil {
+		onChange()
 	}
 }
 

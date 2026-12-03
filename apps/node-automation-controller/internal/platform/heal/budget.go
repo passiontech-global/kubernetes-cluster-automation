@@ -43,15 +43,76 @@ import (
 // trailing window. Mutex-guarded — reconcilers may call AllowedV
 // from more than one goroutine even though sweeps are serial.
 type Budget struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	grants []time.Time // grant stamps inside the window, ascending
+	mu       sync.Mutex
+	max      int
+	window   time.Duration
+	grants   []time.Time // grant stamps inside the window, ascending
+	onChange func()
 }
 
 // NewBudget returns a limiter granting at most max heals per window.
 func NewBudget(max int, window time.Duration) *Budget {
 	return &Budget{max: max, window: window}
+}
+
+// SetChangeHook registers fn to run outside the mutex whenever Allow or
+// Refund mutates the active grant window. Passing nil clears it.
+func (b *Budget) SetChangeHook(fn func()) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onChange = fn
+}
+
+// Snapshot returns a copy of active grant stamps inside the trailing
+// window as of now, trimming expired stamps first.
+func (b *Budget) Snapshot(now time.Time) []time.Time {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.grants = trimWindow(b.grants, now.Add(-b.window))
+	out := make([]time.Time, len(b.grants))
+	copy(out, b.grants)
+	return out
+}
+
+// Hydrate merges persisted grant stamps that are still inside the
+// trailing window as of now, deduplicating by nanosecond timestamp and
+// sorting ascending without firing onChange.
+func (b *Budget) Hydrate(stamps []time.Time, now time.Time) {
+	if b == nil {
+		return
+	}
+	cut := now.Add(-b.window)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.grants = trimWindow(b.grants, cut)
+	seen := make(map[int64]struct{}, len(b.grants)+len(stamps))
+	kept := make([]time.Time, 0, len(b.grants)+len(stamps))
+	for _, s := range b.grants {
+		ns := s.UnixNano()
+		if _, ok := seen[ns]; !ok {
+			seen[ns] = struct{}{}
+			kept = append(kept, s)
+		}
+	}
+	for _, s := range stamps {
+		if s.After(cut) {
+			ns := s.UnixNano()
+			if _, ok := seen[ns]; !ok {
+				seen[ns] = struct{}{}
+				kept = append(kept, s)
+			}
+		}
+	}
+	slices.SortFunc(kept, func(a, c time.Time) int {
+		return a.Compare(c)
+	})
+	b.grants = kept
 }
 
 // trimWindow drops every timestamp NOT after cut. slices.DeleteFunc
@@ -69,15 +130,20 @@ func trimWindow(stamps []time.Time, cut time.Time) []time.Time {
 // room. Stamps older than window expire out of the count first.
 func (b *Budget) Allow(now time.Time) bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	cut := now.Add(-b.window)
 	// Grants append in time order, so the expired prefix drops with
 	// one slice trim — a full scan only on clock skew.
 	b.grants = trimWindow(b.grants, cut)
 	if len(b.grants) >= b.max {
+		b.mu.Unlock()
 		return false
 	}
 	b.grants = append(b.grants, now)
+	hook := b.onChange
+	b.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return true
 }
 
@@ -97,12 +163,19 @@ func (b *Budget) Allow(now time.Time) bool {
 // Refund) keeps the slice's ascending order.
 func (b *Budget) Refund(now time.Time) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var hook func()
+	removed := false
 	for i := len(b.grants) - 1; i >= 0; i-- {
 		if b.grants[i].Equal(now) {
 			b.grants = append(b.grants[:i], b.grants[i+1:]...)
-			return
+			removed = true
+			hook = b.onChange
+			break
 		}
+	}
+	b.mu.Unlock()
+	if removed && hook != nil {
+		hook()
 	}
 }
 

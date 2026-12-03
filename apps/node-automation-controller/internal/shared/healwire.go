@@ -23,6 +23,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/metrics"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/k8sevents"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 )
 
 // eventReasonRemediationCircuitBreakerOpen is the Warning event
@@ -192,5 +194,59 @@ func WireDryRun(cs kubernetes.Interface) {
 	heal.SetDryRunEventCS(cs)
 	heal.SetDryRunHook(func(sig heal.DryRunSignal) {
 		metrics.DryRunActionsTotal.WithLabelValues(sig.Module, sig.Action).Inc()
+	})
+}
+
+const (
+	eventReasonClusterPartitionFreeze = "ClusterPartitionFreeze"
+	partitionEventCooldown            = 15 * time.Minute
+)
+
+// WirePartitionGuard installs the process-global partition guard hook
+// bridging platform/heal's correlated cluster freeze transitions to
+// Prometheus metrics and a deduped Warning Event.
+func WirePartitionGuard(cs kubernetes.Interface, namespace string) {
+	var eventDedupe state.CooldownSet
+	if namespace == "" {
+		namespace = metav1.NamespaceDefault
+	}
+	heal.SetPartitionGuardHook(func(sig heal.PartitionGuardSignal) {
+		if !sig.Frozen {
+			metrics.HealPartitionGuardFrozen.Set(0)
+			ctrl.Log.WithName("heal").Info("cluster partition guard cleared — destructive heals resumed",
+				"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
+			return
+		}
+		metrics.HealPartitionGuardFrozen.Set(1)
+		metrics.HealPartitionGuardTripsTotal.WithLabelValues(sig.Reason).Inc()
+		ctrl.Log.WithName("heal").Info("WARN: cluster partition guard tripped — freezing destructive heals cluster-wide",
+			"reason", sig.Reason, "affected", sig.Affected, "total", sig.Total, "ratio", sig.Ratio)
+		if cs == nil {
+			return
+		}
+		now := time.Now()
+		if eventDedupe.CooledDown("trip:"+sig.Reason, partitionEventCooldown, now) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := k8sevents.EmitWarningEvent(ctx, cs, k8sevents.WarningEvent{
+			Namespace:         namespace,
+			Name:              fmt.Sprintf("cluster-partition-freeze.%x", uint64(now.UnixNano())),
+			Reason:            eventReasonClusterPartitionFreeze,
+			Note:              fmt.Sprintf("Centralized cluster partition guard froze destructive heals (%s: %d/%d workers, %.0f%%)", sig.Reason, sig.Affected, sig.Total, sig.Ratio*100),
+			ReportingInstance: "platform/heal",
+			Regarding: corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Namespace",
+				Name:       namespace,
+			},
+			Now: now,
+		})
+		if err != nil {
+			ctrl.Log.Error(err, "ClusterPartitionFreeze event create failed", "reason", sig.Reason)
+			return
+		}
+		eventDedupe.Stamp("trip:"+sig.Reason, now)
 	})
 }

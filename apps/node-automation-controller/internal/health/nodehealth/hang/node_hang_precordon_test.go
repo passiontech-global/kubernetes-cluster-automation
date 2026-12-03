@@ -1505,3 +1505,84 @@ func TestCheckNodeHangStorageFabricCordonAndAutoUncordon(t *testing.T) {
 		t.Fatal("pre-cordon stamp not removed on auto-uncordon")
 	}
 }
+
+// P0-5: DaemonFDPressure=True triggers pre-cordon only after 5m (not 2m),
+// respects the 35% fleet cap, and auto-uncordons on recovery.
+func TestCheckNodeHangDaemonFDPressurePreCordonAndRecovery(t *testing.T) {
+	testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-fd-old")
+	testutil.CleanupMetric(t, nodeHangUncordonsTotal, "w-fd-old")
+
+	condFD := corev1.NodeConditionType(nodecond.CondDaemonFDPressure)
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w-fd-old", condFD, 6*time.Minute, false),
+		probetest.ReadyWorkerNode("w-fd-fresh", condFD, 3*time.Minute, false),
+		probetest.ReadyWorkerNode("w-ok-1", "", 0, false),
+		probetest.ReadyWorkerNode("w-ok-2", "", 0, false),
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+
+	// >=5m cordons + stamps; <5m (3m) does not cordon; 1/4 = 25% <= 35% cap.
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("sustained DaemonFDPressure did not fail the check")
+	}
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fd-old", metav1.GetOptions{})
+	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
+		t.Fatalf("sustained DaemonFDPressure not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
+	}
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fd-fresh", metav1.GetOptions{})
+	if fresh.Spec.Unschedulable {
+		t.Fatal("DaemonFDPressure cordoned inside the 5m fuse window")
+	}
+
+	// Clearing DaemonFDPressure to False auto-uncordons w-fd-old and removes the stamp.
+	for _, name := range []string{"w-fd-old", "w-fd-fresh"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+		for i := range n.Status.Conditions {
+			if n.Status.Conditions[i].Type == condFD {
+				n.Status.Conditions[i].Status = corev1.ConditionFalse
+				n.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now())
+				n.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
+			}
+		}
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
+		t.Fatalf("cleared DaemonFDPressure must pass: %+v", res)
+	}
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fd-old", metav1.GetOptions{})
+	if got.Spec.Unschedulable {
+		t.Fatal("node stayed cordoned after DaemonFDPressure cleared")
+	}
+	if _, ok := got.Annotations[nodeHangPreCordonAnno]; ok {
+		t.Fatal("pre-cordon stamp not removed on DaemonFDPressure recovery")
+	}
+}
+
+func TestCheckNodeHangDaemonFDPressureRespects35PctFleetCap(t *testing.T) {
+	condFD := corev1.NodeConditionType(nodecond.CondDaemonFDPressure)
+	cs := fake.NewSimpleClientset(
+		probetest.ReadyWorkerNode("w-1", condFD, 6*time.Minute, false),
+		probetest.ReadyWorkerNode("w-2", condFD, 6*time.Minute, false),
+		probetest.ReadyWorkerNode("w-3", "", 0, false),
+	)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
+		t.Fatal("expected check FAIL with DaemonFDPressure active")
+	}
+	// 1/3 = 33.3% <= 35% cap -> 1st cordoned, 2nd would be 66.7% > 35% -> blocked!
+	cordoned := 0
+	for _, name := range []string{"w-1", "w-2", "w-3"} {
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
+		if n.Spec.Unschedulable {
+			cordoned++
+		}
+	}
+	if cordoned != 1 {
+		t.Fatalf("cordoned = %d, want 1 under 35%% fleet cap", cordoned)
+	}
+}

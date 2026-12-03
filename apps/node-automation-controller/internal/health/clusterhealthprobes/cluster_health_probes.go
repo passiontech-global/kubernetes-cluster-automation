@@ -306,6 +306,11 @@ func (p *clusterHealthProber) run(ctx context.Context) error {
 	if p.Cfg.StaggerHeavy {
 		ctx = probefw.WithSweepStagger(ctx)
 	}
+	if len(p.checks) > 0 && (p.Deps.CS != nil || p.Deps.NodeReader != nil) {
+		if nodes, nerr := p.Deps.AllNodes(ctx); nerr == nil {
+			heal.ResolvePolicy(ctx, p.Deps.Policy).ObserveClusterNodes(nodes, p.Now())
+		}
+	}
 	// Deps.Heals accumulates one stamp per healed target under keys
 	// that outlive the object (pod/controller names) — bound the
 	// shared ledger once per sweep at the widest cooldown it serves.

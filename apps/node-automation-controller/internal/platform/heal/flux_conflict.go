@@ -40,13 +40,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The Flux GitOps controllers' SSA field-manager names. Flux
+// The GitOps controllers' SSA field-manager names. Flux and ArgoCD
 // versions spell them bare or suffixed ("helm-controller",
-// "kustomize-controller", release/revision suffixes), so the match
-// is a contains on the lower-cased manager string.
+// "kustomize-controller", "argocd-controller",
+// "argocd-application-controller", release/revision suffixes), so
+// the match is a contains on the lower-cased manager string.
 const (
 	fluxHelmManager      = "helm-controller"
 	fluxKustomizeManager = "kustomize-controller"
+	argoCDManager        = "argocd-controller"
+	argoCDAppManager     = "argocd-application-controller"
 )
 
 // fluxConflictLoopMax is the Heal-Revert-Loop threshold (roadmap:
@@ -96,15 +99,18 @@ func SetFluxConflictHook(fn func(FluxConflictSignal)) {
 	defaultPolicy.SetFluxConflictHook(fn)
 }
 
-// FluxManagerOf returns the Flux GitOps manager present in obj's
-// managedFields ("helm-controller"/"kustomize-controller", as
-// spelled on the object), or "" when none — the caller's signal the
-// object is not Git-owned and the patch needs no loop defense.
+// FluxManagerOf returns the GitOps manager present in obj's
+// managedFields ("helm-controller"/"kustomize-controller"/
+// "argocd-controller"/"argocd-application-controller", as spelled
+// on the object), or "" when none — the caller's signal the object
+// is not Git-owned and the patch needs no loop defense.
 func FluxManagerOf(obj metav1.Object) string {
 	for _, mf := range obj.GetManagedFields() {
 		m := strings.ToLower(mf.Manager)
 		if strings.Contains(m, fluxHelmManager) ||
-			strings.Contains(m, fluxKustomizeManager) {
+			strings.Contains(m, fluxKustomizeManager) ||
+			strings.Contains(m, argoCDManager) ||
+			strings.Contains(m, argoCDAppManager) {
 			return mf.Manager
 		}
 	}

@@ -183,3 +183,50 @@ func TestEmitCircuitOpenEventSanitizesTargetInName(t *testing.T) {
 		t.Fatalf("ev.Regarding.Name = %q, want raw loop-node/worker-7", ev.Regarding.Name)
 	}
 }
+
+func TestWirePartitionGuardEmitsMetricAndDedupedWarningEvent(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	heal.ConfigurePartitionGuard(heal.DefaultPartitionGuardConfig())
+	WirePartitionGuard(cs, "node-ops")
+	t.Cleanup(func() {
+		heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{})
+		metrics.HealPartitionGuardFrozen.Set(0)
+	})
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	workers := []corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "w0"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "w2"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}},
+	}
+	heal.ObserveClusterNodes(workers, now)
+
+	// Trip >=30% NotReady.
+	before := promtest.ToFloat64(metrics.HealPartitionGuardTripsTotal.WithLabelValues("not_ready"))
+	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	heal.ObserveClusterNodes(workers, now.Add(time.Minute))
+
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 1 {
+		t.Fatalf("HealPartitionGuardFrozen = %v, want 1", got)
+	}
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardTripsTotal.WithLabelValues("not_ready")); got != before+1 {
+		t.Fatalf("HealPartitionGuardTripsTotal = %v, want %v", got, before+1)
+	}
+	evs, err := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != eventReasonClusterPartitionFreeze {
+		t.Fatalf("events = (%+v, %v), want 1 %s", evs, err, eventReasonClusterPartitionFreeze)
+	}
+
+	// Recover -> unfreezes; trip again inside cooldown -> counter increments, event is deduped.
+	workers[0].Status.Conditions[0].Status = corev1.ConditionTrue
+	heal.ObserveClusterNodes(workers, now.Add(2*time.Minute))
+	if got := promtest.ToFloat64(metrics.HealPartitionGuardFrozen); got != 0 {
+		t.Fatalf("HealPartitionGuardFrozen after clear = %v, want 0", got)
+	}
+	workers[0].Status.Conditions[0].Status = corev1.ConditionFalse
+	heal.ObserveClusterNodes(workers, now.Add(3*time.Minute))
+	evs2, _ := cs.EventsV1().Events("node-ops").List(t.Context(), metav1.ListOptions{})
+	if len(evs2.Items) != 1 {
+		t.Fatalf("expected deduped Warning Event within 15m cooldown, got %d", len(evs2.Items))
+	}
+}

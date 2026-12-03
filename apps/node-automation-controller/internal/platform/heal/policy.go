@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -33,6 +34,13 @@ type Policy struct {
 	breaker       atomic.Pointer[TargetBreaker]
 	breakerOpen   func(module, target, reason string)
 	breakerForget func(module, target string)
+
+	stateMu         sync.Mutex
+	stateChangeHook func()
+
+	partitionMu   sync.Mutex
+	partition     atomic.Pointer[PartitionGuard]
+	partitionHook func(PartitionGuardSignal)
 
 	fluxConflicts atomic.Pointer[fluxConflictLoop]
 	fluxHook      atomic.Pointer[func(FluxConflictSignal)]
@@ -92,11 +100,19 @@ func ResolvePolicy(ctx context.Context, explicit *Policy) *Policy {
 // ConfigureBudget installs a sliding-window fleet heal limiter on p.
 // max <= 0 or window <= 0 clears it.
 func (p *Policy) ConfigureBudget(max int, window time.Duration) {
+	p.stateMu.Lock()
+	hook := p.stateChangeHook
 	if max <= 0 || window <= 0 {
 		p.budget.Store(nil)
+		p.stateMu.Unlock()
 		return
 	}
-	p.budget.Store(NewBudget(max, window))
+	b := NewBudget(max, window)
+	if hook != nil {
+		b.SetChangeHook(hook)
+	}
+	p.budget.Store(b)
+	p.stateMu.Unlock()
 }
 
 // SetBudgetExhaustedHook registers fn to run once per budget-denied grant on p.
@@ -142,7 +158,73 @@ func (p *Policy) ConfigureTargetBreaker(limit int, window time.Duration) {
 	if p.breakerForget != nil {
 		b.SetForgetHook(p.breakerForget)
 	}
+	p.stateMu.Lock()
+	hook := p.stateChangeHook
+	p.stateMu.Unlock()
+	if hook != nil {
+		b.SetChangeHook(hook)
+	}
 	p.breaker.Store(b)
+}
+
+// SetStateChangeHook registers fn to run whenever p's Budget or
+// TargetBreaker state mutates (Allow, Refund, TryAcquireTarget,
+// RecordTargetHealthy). Passing nil clears it.
+func (p *Policy) SetStateChangeHook(fn func()) {
+	p.stateMu.Lock()
+	p.stateChangeHook = fn
+	b := p.budget.Load()
+	br := p.breaker.Load()
+	p.stateMu.Unlock()
+	if b != nil {
+		b.SetChangeHook(fn)
+	}
+	if br != nil {
+		br.SetChangeHook(fn)
+	}
+}
+
+// ConfigurePartitionGuard installs the centralized cluster partition
+// freeze guard on p.
+func (p *Policy) ConfigurePartitionGuard(cfg PartitionGuardConfig) {
+	p.partitionMu.Lock()
+	defer p.partitionMu.Unlock()
+	if !cfg.Enabled {
+		p.partition.Store(nil)
+		return
+	}
+	g := NewPartitionGuard(cfg)
+	if p.partitionHook != nil {
+		g.SetHook(p.partitionHook)
+	}
+	p.partition.Store(g)
+}
+
+// SetPartitionGuardHook registers fn to run on partition guard trip and
+// clear transitions on p.
+func (p *Policy) SetPartitionGuardHook(fn func(PartitionGuardSignal)) {
+	p.partitionMu.Lock()
+	defer p.partitionMu.Unlock()
+	p.partitionHook = fn
+	if g := p.partition.Load(); g != nil {
+		g.SetHook(fn)
+	}
+}
+
+// ObserveClusterNodes feeds a live node snapshot into p's partition guard.
+func (p *Policy) ObserveClusterNodes(nodes []corev1.Node, now time.Time) {
+	if g := p.partition.Load(); g != nil {
+		g.ObserveNodes(nodes, now)
+	}
+}
+
+// PartitionFrozen reports whether p's partition guard currently freezes
+// destructive heals cluster-wide.
+func (p *Policy) PartitionFrozen() (bool, string) {
+	if g := p.partition.Load(); g != nil {
+		return g.Status()
+	}
+	return false, ""
 }
 
 // SetTargetCircuitOpenHook registers fn to run once per open transition on p.

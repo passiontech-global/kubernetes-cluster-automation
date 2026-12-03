@@ -42,14 +42,15 @@ const (
 // optional object self-heal dry-run check, maintenance-mutex Scope evaluation,
 // and optional fleet Budget gate (unless SkipBudget is true).
 type GateOpts struct {
-	Scope      MaintenanceScope
-	NodeName   string
-	Obj        metav1.Object
-	AnnoKey    string
-	Heals      *state.CooldownSet
-	Key        string
-	Cooldown   time.Duration
-	SkipBudget bool
+	Scope              MaintenanceScope
+	NodeName           string
+	Obj                metav1.Object
+	AnnoKey            string
+	Heals              *state.CooldownSet
+	Key                string
+	Cooldown           time.Duration
+	SkipBudget         bool
+	SkipPartitionGuard bool
 
 	Verdict *maintenance.Verdict
 	CS      kubernetes.Interface
@@ -121,6 +122,14 @@ func Allowed(ctx context.Context, log logr.Logger, opts GateOpts) (proceed bool,
 		if held {
 			log.Info("maintenance in progress — heal deferred",
 				"target", opts.Key, "why", why)
+			return false, false
+		}
+	}
+
+	if !opts.SkipPartitionGuard {
+		if frozen, why := pol.PartitionFrozen(); frozen {
+			log.Info("cluster partition guard frozen — heal deferred",
+				"target", opts.Key, "reason", why)
 			return false, false
 		}
 	}

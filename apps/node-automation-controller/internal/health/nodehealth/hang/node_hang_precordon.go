@@ -100,6 +100,12 @@ const (
 	// pod shedding) until load subsides and auto-uncordon lifts it.
 	nodeOverloadedCordonAge = 15 * time.Minute
 
+	// daemon-fd-pressure-precordon (P0-5) — DaemonFDPressure gets a
+	// 5-minute fuse: 3-tick hysteresis already confirms sustained FD
+	// pressure or >1GiB meta.db bloat before asserting, and a 5m fuse
+	// stops new pod churn from pushing containerd into EMFILE.
+	nodeDaemonFDPressureCordonAge = 5 * time.Minute
+
 	// nodeHangCondHeartbeatMaxAge is how old a condition's
 	// lastHeartbeatTime may be before the value stops being cordon
 	// evidence: the writer (nodereporter refreshes it every ~2m on
@@ -239,7 +245,11 @@ func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNo
 			if skipNebula && string(t) == nodecond.NebulaIsolated {
 				continue
 			}
-			if c := fused(t, fuse); c != nil {
+			condFuse := fuse
+			if string(t) == nodecond.CondDaemonFDPressure {
+				condFuse = nodeDaemonFDPressureCordonAge
+			}
+			if c := fused(t, condFuse); c != nil {
 				if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
 					return string(t)
 				}

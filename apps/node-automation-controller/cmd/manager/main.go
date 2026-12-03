@@ -314,6 +314,40 @@ func run(sigCtx context.Context, args []string) error {
 	// healthy (RecordTargetHealthy from each module's recovery path).
 	shared.WireTargetBreaker(cs)
 
+	// Centralized Cluster Partition Guard (platform/heal): tracks
+	// worker NotReady and shared newly-asserted NodeCondition
+	// transitions across sweeps and freezes destructive heals when
+	// >=30% of workers (min 2) degrade inside 5m until <15% remain.
+	heal.ConfigurePartitionGuard(heal.PartitionGuardConfig{
+		Enabled:    envx.Gate("NODE_AUTOMATION_PARTITION_GUARD_ENABLED", true),
+		TripRatio:  envx.GetenvFloat("NODE_AUTOMATION_PARTITION_GUARD_TRIP_RATIO", heal.DefaultPartitionTripRatio),
+		ClearRatio: envx.GetenvFloat("NODE_AUTOMATION_PARTITION_GUARD_CLEAR_RATIO", heal.DefaultPartitionClearRatio),
+		Window:     envx.GetenvDuration("NODE_AUTOMATION_PARTITION_GUARD_WINDOW", heal.DefaultPartitionWindow),
+		MinNodes:   envx.GetenvInt("NODE_AUTOMATION_PARTITION_GUARD_MIN_NODES", heal.DefaultPartitionMinNodes),
+	})
+	shared.WirePartitionGuard(cs, leaderNS)
+
+	// Sibling Lease persistence for heal.Budget and heal.TargetBreaker:
+	// survives controller restarts and leader failovers without touching
+	// the active leader-election Lease. Empty disables persistence.
+	healStateLeaseName := envx.LookupString("NODE_AUTOMATION_HEAL_STATE_LEASE_NAME",
+		leaderelect.DefaultHealStateLeaseName)
+	var healStateStore *leaderelect.HealStateStore
+	if healStateLeaseName != "" {
+		healStateStore = leaderelect.NewHealStateStore(cs, leaderNS, healStateLeaseName,
+			heal.DefaultPolicy(), ctrl.Log.WithName("heal-state-lease"))
+		if !leaderElect {
+			if err := healStateStore.Hydrate(sigCtx); err != nil {
+				log.Info("WARN: boot heal-state Lease hydration failed — continuing in-RAM",
+					"namespace", leaderNS, "lease", healStateLeaseName, "error", err)
+			}
+		}
+		if err := mgr.Add(healStateStore); err != nil {
+			log.Error(err, "unable to add heal state Lease persistence")
+			return err
+		}
+	}
+
 	dryRunRaw := envx.Getenv("NODE_AUTOMATION_DRY_RUN_MODULES", "")
 	dryRunSel, err := registry.ResolveDryRunModules(dryRunRaw)
 	if err != nil {
