@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
@@ -118,7 +118,7 @@ func (c *NetworkMountHungCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			n := c.streaks.Hit(target.Mountpoint)
 			if n < consecNeeded {
 				c.d.State.AppendLog(fmt.Sprintf("suspect: network mount hung mount=%s fstype=%s%s",
-					target.Mountpoint, target.FSType, checkkit.Progress(n, consecNeeded)))
+					target.Mountpoint, target.FSType, subframe.Progress(n, consecNeeded)))
 			} else {
 				confirmed = append(confirmed, target)
 			}

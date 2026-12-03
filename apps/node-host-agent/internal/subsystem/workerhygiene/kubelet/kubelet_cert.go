@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -163,7 +163,7 @@ func (c *CertCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	if driftNow {
 		needed := max(c.d.Cfg.ConsecNeeded, 2)
-		if checkkit.Pending(needed, &c.DriftFails,
+		if subframe.Pending(needed, &c.DriftFails,
 			"suspect: kubelet-cert reload drift - "+driftEvidence, c.d.State.AppendLog) {
 			c.d.CycleResult(wdeps.CheckKubeletCert, "ok")
 			return

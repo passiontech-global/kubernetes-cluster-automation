@@ -8,7 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
 const (
@@ -58,7 +58,7 @@ func (n *NetHealth) checkClockSync(ctx context.Context) {
 		n.cycles.WithLabelValues(checkClock, "ok").Inc()
 		return
 	}
-	if checkkit.Pending(n.cfg.ConsecNeeded, &n.clockFails,
+	if subframe.Pending(n.cfg.ConsecNeeded, &n.clockFails,
 		"suspect: clock-unsync "+bad, n.state.AppendLog) {
 		n.cycles.WithLabelValues(checkClock, "ok").Inc()
 		return

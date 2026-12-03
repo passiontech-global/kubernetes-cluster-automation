@@ -58,8 +58,8 @@ type FakeRunner struct {
 	mu      sync.Mutex
 	calls   []string
 	dls     map[string]time.Duration
-	replies []RunnerRule
-	fails   []RunnerRule
+	replies RuleMatcher[RunnerRule]
+	fails   RuleMatcher[RunnerRule]
 	miss    error
 }
 
@@ -69,9 +69,9 @@ func NewFakeRunner(rules ...RunnerRule) *FakeRunner {
 	f := &FakeRunner{}
 	for _, r := range rules {
 		if r.Err != nil || r.Hang {
-			f.fails = append(f.fails, r)
+			f.fails.Set(r.Substr, r)
 		} else {
-			f.replies = append(f.replies, r)
+			f.replies.Set(r.Substr, r)
 		}
 	}
 	return f
@@ -82,7 +82,8 @@ func NewFakeRunner(rules ...RunnerRule) *FakeRunner {
 func (f *FakeRunner) On(substr, out string) *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.set(&f.replies, RunnerRule{Substr: substr, Out: out})
+	f.replies.Set(substr, RunnerRule{Substr: substr, Out: out})
+	return f
 }
 
 // FailOn adds (or replaces) the canned failure for commands carrying
@@ -94,7 +95,8 @@ func (f *FakeRunner) FailOn(substr string, err error) *FakeRunner {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.set(&f.fails, RunnerRule{Substr: substr, Err: err})
+	f.fails.Set(substr, RunnerRule{Substr: substr, Err: err})
+	return f
 }
 
 // HangOn adds (or replaces) the hang-until-ctx-done rule for
@@ -102,15 +104,16 @@ func (f *FakeRunner) FailOn(substr string, err error) *FakeRunner {
 func (f *FakeRunner) HangOn(substr string) *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.set(&f.fails, RunnerRule{Substr: substr, Hang: true})
+	f.fails.Set(substr, RunnerRule{Substr: substr, Hang: true})
+	return f
 }
 
 // Clear drops every rule (reply AND fail) keyed on substr.
 func (f *FakeRunner) Clear(substr string) *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.replies = dropSubstr(f.replies, substr)
-	f.fails = dropSubstr(f.fails, substr)
+	f.replies.Clear(substr)
+	f.fails.Clear(substr)
 	return f
 }
 
@@ -119,7 +122,7 @@ func (f *FakeRunner) Clear(substr string) *FakeRunner {
 func (f *FakeRunner) ClearFails() *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.fails = nil
+	f.fails.Reset()
 	return f
 }
 
@@ -127,8 +130,8 @@ func (f *FakeRunner) ClearFails() *FakeRunner {
 func (f *FakeRunner) Reset() *FakeRunner {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.replies = nil
-	f.fails = nil
+	f.replies.Reset()
+	f.fails.Reset()
 	return f
 }
 
@@ -141,47 +144,13 @@ func (f *FakeRunner) Miss(err error) *FakeRunner {
 	return f
 }
 
-func (f *FakeRunner) set(list *[]RunnerRule, r RunnerRule) *FakeRunner {
-	for i := range *list {
-		if (*list)[i].Substr == r.Substr {
-			(*list)[i] = r
-			return f
-		}
-	}
-	*list = append(*list, r)
-	return f
-}
-
-func dropSubstr(list []RunnerRule, substr string) []RunnerRule {
-	kept := list[:0]
-	for _, r := range list {
-		if r.Substr != substr {
-			kept = append(kept, r)
-		}
-	}
-	return kept
-}
-
 // lookup answers joined: longest matching fail rule first, then the
 // longest matching reply rule, else the miss. Caller holds mu.
 func (f *FakeRunner) lookup(joined string) RunnerRule {
-	best := RunnerRule{}
-	bestLen := -1
-	for _, r := range f.fails {
-		if len(r.Substr) > bestLen && strings.Contains(joined, r.Substr) {
-			best, bestLen = r, len(r.Substr)
-		}
-	}
-	if bestLen >= 0 {
+	if best, ok := f.fails.Lookup(joined); ok {
 		return best
 	}
-	best, bestLen = RunnerRule{}, -1
-	for _, r := range f.replies {
-		if len(r.Substr) > bestLen && strings.Contains(joined, r.Substr) {
-			best, bestLen = r, len(r.Substr)
-		}
-	}
-	if bestLen >= 0 {
+	if best, ok := f.replies.Lookup(joined); ok {
 		return best
 	}
 	return RunnerRule{Err: f.miss}

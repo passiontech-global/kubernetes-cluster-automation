@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
 const (
@@ -203,7 +203,7 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 		n.State.SuspectLog(strings.SplitN(reason, " ", 2)[0],
 			msg, suspectLogCadence)
 	}
-	if checkkit.Pending(n.ConsecNeeded(), fails,
+	if subframe.Pending(n.ConsecNeeded(), fails,
 		"suspect: "+reason, suspect) {
 		n.Cycles.WithLabelValues(checkNebula, "ok").Inc()
 		return
@@ -233,7 +233,7 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 		// Confirmed streak but the restart budget is spent — the
 		// suspect line still re-reminds at cadence.
 		suspect("suspect: " + reason +
-			checkkit.Progress(*fails, n.ConsecNeeded()))
+			subframe.Progress(*fails, n.ConsecNeeded()))
 	}
 	n.Cycles.WithLabelValues(checkNebula, "ok").Inc()
 }

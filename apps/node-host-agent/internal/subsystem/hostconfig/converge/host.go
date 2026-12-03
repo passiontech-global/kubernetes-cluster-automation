@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -34,7 +34,7 @@ func (h Host) WriteManaged(path string, content []byte, mode os.FileMode) (bool,
 	// Streamed hash + pagecache drop: dst can be a staged binary in
 	// the tens of MB (self-stage) — os.ReadFile would pull it into
 	// the pod's charged page cache every cycle.
-	if oldHex, err := pagecache.Sha256File(dst); err == nil {
+	if oldHex, err := hostexec.Sha256FileNoCache(dst); err == nil {
 		nsum := sha256.Sum256(content)
 		if oldHex == hex.EncodeToString(nsum[:]) {
 			return false, nil
@@ -74,7 +74,7 @@ func (h Host) WriteManaged(path string, content []byte, mode os.FileMode) (bool,
 	if err := fsx.WriteFile(dst, content, fsx.Opts{
 		Stage:     fsx.StageTempPattern(filepath.Base(dst) + ".converge.tmp-*"),
 		Mode:      mode,
-		AfterSync: pagecache.Drop,
+		AfterSync: hostexec.DropPageCache,
 		DirSync:   true,
 	}); err != nil {
 		return fail(err)

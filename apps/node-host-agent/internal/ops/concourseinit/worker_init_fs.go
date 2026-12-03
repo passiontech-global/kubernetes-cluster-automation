@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -225,6 +225,6 @@ func copyFileAtomic(src, dst string, perm os.FileMode) error {
 	return fsx.Promote(out, dst, fsx.Opts{
 		Mode:      perm,
 		DirSync:   true,
-		AfterSync: pagecache.Drop,
+		AfterSync: hostexec.DropPageCache,
 	})
 }

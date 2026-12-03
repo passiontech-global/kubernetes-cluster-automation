@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -101,7 +101,7 @@ func (c *SnapshotterWedgeCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			continue
 		}
 		fails := c.failsBySock[t.socket]
-		pending := checkkit.Pending(snapshotterConsecNeeded, &fails, fmt.Sprintf(
+		pending := subframe.Pending(snapshotterConsecNeeded, &fails, fmt.Sprintf(
 			"suspect: containerd-snapshotter-wedged probe %s (%s) failed: %v",
 			t.socket, t.snapshotter, err), c.d.State.AppendLog)
 		c.failsBySock[t.socket] = fails

@@ -18,7 +18,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -138,7 +138,7 @@ func (c *CiliumFQDNCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 
 	waitingConfirmed := false
 	if waitingToRegen > 0 {
-		if !checkkit.Pending(fqdnConsecNeeded, &c.fails,
+		if !subframe.Pending(fqdnConsecNeeded, &c.fails,
 			fmt.Sprintf("suspect: cilium-fqdn-pressure waiting_to_regenerate=%d fqdn_gc_del_delta=%.0f",
 				waitingToRegen, gcDelta),
 			c.d.State.AppendLog) {

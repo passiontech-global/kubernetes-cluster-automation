@@ -9,7 +9,7 @@ import (
 	"strconv"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -108,7 +108,7 @@ func (c *ZombieStormCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		default:
 			c.d.State.AppendLog(fmt.Sprintf(
 				"suspect: zombie-storm ppid=%d zombies=%d%s",
-				ppid, n, checkkit.Progress(streak, c.d.Cfg.ConsecNeeded)))
+				ppid, n, subframe.Progress(streak, c.d.Cfg.ConsecNeeded)))
 		}
 	}
 	if storm {

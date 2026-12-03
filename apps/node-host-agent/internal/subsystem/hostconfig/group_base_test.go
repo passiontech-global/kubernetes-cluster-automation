@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -756,7 +756,7 @@ func TestSelfStageBinaryModeRetighten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum, err := pagecache.Sha256File(src)
+	sum, err := hostexec.Sha256FileNoCache(src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +777,7 @@ func TestSelfStageBinaryModeRetighten(t *testing.T) {
 	if fi.Mode().Perm() != 0o755 {
 		t.Fatalf("staged binary mode = %v, want re-tightened 0755", fi.Mode().Perm())
 	}
-	got, err := pagecache.Sha256File(filepath.Join(r.cfg.HostRoot, "/usr/local/bin/node-host-agent"))
+	got, err := hostexec.Sha256FileNoCache(filepath.Join(r.cfg.HostRoot, "/usr/local/bin/node-host-agent"))
 	if err != nil || got != sum {
 		t.Fatalf("staged binary content churned (sha %v err %v)", got, err)
 	}

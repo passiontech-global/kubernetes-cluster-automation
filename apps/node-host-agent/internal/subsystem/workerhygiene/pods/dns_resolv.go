@@ -31,7 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -583,7 +583,7 @@ func (c *DNSResolvCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 		c.fails = 0
 	default:
 		c.d.State.AppendLog(fmt.Sprintf("suspect: dns-resolv-stale %s%s",
-			staleStr, checkkit.Progress(c.fails, c.d.Cfg.ConsecNeeded)))
+			staleStr, subframe.Progress(c.fails, c.d.Cfg.ConsecNeeded)))
 	}
 	c.d.CycleResult(wdeps.CheckDNS, "ok")
 }

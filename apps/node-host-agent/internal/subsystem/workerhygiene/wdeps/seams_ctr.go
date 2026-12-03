@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/logx"
 )
 
@@ -34,7 +33,7 @@ type Ctr struct {
 	ExecOut func(ctx context.Context, argv ...string) (string, error)
 	// Client is the native containerd gRPC client wired from Cfg.CtrSocket
 	// when ApplyDefaults runs (nil-safe).
-	Client *ctrclient.Client
+	Client *CtrClient
 
 	clock             func() time.Time
 	defaultExecPC     uintptr
@@ -43,7 +42,7 @@ type Ctr struct {
 	fallbackWarnOnce  *sync.Once
 }
 
-func (s *Ctr) grpcClient() *ctrclient.Client {
+func (s *Ctr) grpcClient() *CtrClient {
 	if s.Client == nil {
 		return nil
 	}
@@ -61,7 +60,7 @@ func (s *Ctr) grpcClient() *ctrclient.Client {
 }
 
 func (s *Ctr) shouldFallback(err error) bool {
-	if !errors.Is(err, ctrclient.ErrUnavailable) {
+	if !errors.Is(err, ErrCtrUnavailable) {
 		return false
 	}
 	if s.fallbackWarnOnce != nil {
@@ -130,12 +129,8 @@ type CtrLease struct {
 // `k0s ctr -n k8s.io leases ls` + ParseCtrLeases fallback.
 func (s *Ctr) Leases(ctx context.Context) ([]CtrLease, error) {
 	if c := s.grpcClient(); c != nil {
-		raw, err := c.Leases(ctx)
+		out, err := c.Leases(ctx)
 		if err == nil {
-			out := make([]CtrLease, len(raw))
-			for i, l := range raw {
-				out[i] = CtrLease{ID: l.ID, Created: l.Created, HasGCExp: l.HasGCExp}
-			}
 			return out, nil
 		}
 		if !s.shouldFallback(err) {
@@ -187,12 +182,8 @@ type CtrSnapshot struct {
 // `k0s ctr -n k8s.io snapshots ls` + ParseCtrSnapshots fallback.
 func (s *Ctr) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
 	if c := s.grpcClient(); c != nil {
-		raw, err := c.Snapshots(ctx)
+		out, err := c.Snapshots(ctx)
 		if err == nil {
-			out := make([]CtrSnapshot, len(raw))
-			for i, sn := range raw {
-				out[i] = CtrSnapshot{Key: sn.Key, Parent: sn.Parent, Kind: sn.Kind}
-			}
 			return out, nil
 		}
 		if !s.shouldFallback(err) {
@@ -297,12 +288,8 @@ type CtrImage struct {
 // first with `k0s ctr -n k8s.io images ls` + ParseCtrImages fallback.
 func (s *Ctr) Images(ctx context.Context) ([]CtrImage, error) {
 	if c := s.grpcClient(); c != nil {
-		raw, err := c.Images(ctx)
+		out, err := c.Images(ctx)
 		if err == nil {
-			out := make([]CtrImage, len(raw))
-			for i, im := range raw {
-				out[i] = CtrImage{Ref: im.Name, Type: im.MediaType, Digest: im.Digest}
-			}
 			return out, nil
 		}
 		if !s.shouldFallback(err) {
@@ -464,7 +451,7 @@ func (s *Ctr) applyDefaults(c *Config) {
 		s.defaultOutPC = reflect.ValueOf(s.ExecOut).Pointer()
 	}
 	if s.Client == nil && c.CtrSocket != "" {
-		s.Client = ctrclient.New(c.CtrSocket)
+		s.Client = NewCtrClient(c.CtrSocket)
 		s.clientFromDefault = true
 	}
 }

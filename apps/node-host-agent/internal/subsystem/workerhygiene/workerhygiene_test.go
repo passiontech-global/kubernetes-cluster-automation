@@ -31,7 +31,6 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/systemd"
@@ -1029,7 +1028,7 @@ func TestRunClosesCtrClientAndAllowsCleanRestart(t *testing.T) {
 
 	f := wdepstest.New(t)
 	f.Cfg.Interval = time.Hour
-	f.Cfg.Seams.Ctr.Client = ctrclient.New(sock)
+	f.Cfg.Seams.Ctr.Client = wdeps.NewCtrClient(sock)
 	h, err := New(f.Cfg, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)

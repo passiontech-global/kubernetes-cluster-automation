@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/fileconf"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -224,7 +224,7 @@ func (n *NetHealth) checkDNSFallback(ctx context.Context) {
 		if fails < n.cfg.ConsecNeeded && curIP == "" {
 			n.state.AppendLog("suspect: dns-resolve " + e.Name +
 				" fail via resolv.conf" +
-				checkkit.Progress(fails, n.cfg.ConsecNeeded))
+				subframe.Progress(fails, n.cfg.ConsecNeeded))
 			continue
 		}
 		// Over threshold or already pinned: keep a live pin, probe a

@@ -1,4 +1,4 @@
-package checkkit
+package subframe
 
 import "testing"
 

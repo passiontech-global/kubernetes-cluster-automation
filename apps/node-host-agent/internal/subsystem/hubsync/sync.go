@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -137,7 +137,7 @@ func (s *Syncer) syncTarget(ctx context.Context, t Target, token, ca []byte, loc
 		err = putAtomic(tctx, conn, cfg.RemoteBinary, f, "0755")
 		// The streamed binary's pages were only needed for the put —
 		// same every-cycle charge problem as sha256File below.
-		pagecache.Drop(f)
+		hostexec.DropPageCache(f)
 		_ = f.Close()
 		if err != nil {
 			return err

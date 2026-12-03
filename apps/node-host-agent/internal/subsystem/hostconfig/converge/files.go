@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -89,7 +89,7 @@ func Sha256FileOK(path, wantHex string) bool {
 	if wantHex == "" {
 		return true
 	}
-	sum, err := pagecache.Sha256File(path)
+	sum, err := hostexec.Sha256FileNoCache(path)
 	if err != nil {
 		return false
 	}
@@ -169,7 +169,7 @@ func downloadFileBounded(ctx context.Context, url, dst, wantSHA256 string,
 	return fsx.Promote(f, dst, fsx.Opts{
 		Mode:      mode,
 		DirSync:   true,
-		AfterSync: pagecache.Drop,
+		AfterSync: hostexec.DropPageCache,
 	})
 }
 
@@ -203,7 +203,7 @@ func untarInstallVerifiedBounded(tgz, wantSHA256, member, dst string, mode os.Fi
 	}
 	// Drop the archive's read-behind pages on the way out — the tgz
 	// is only scanned once per install.
-	defer func() { pagecache.Drop(f); _ = f.Close() }()
+	defer func() { hostexec.DropPageCache(f); _ = f.Close() }()
 	if wantSHA256 != "" {
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
@@ -274,6 +274,6 @@ func installMember(r io.Reader, dst string, mode os.FileMode, maxBytes int64) er
 	return fsx.Promote(tmp, dst, fsx.Opts{
 		Mode:      mode,
 		DirSync:   true,
-		AfterSync: pagecache.Drop,
+		AfterSync: hostexec.DropPageCache,
 	})
 }

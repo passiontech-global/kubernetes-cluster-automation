@@ -18,8 +18,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -402,7 +402,7 @@ func (c *KonnCheck) Run(ctx context.Context, e *wdeps.CycleEnv) {
 			"suspect: "+latchdefs.ReasonKonnectivityStaleID+
 				" host=%s != node-ip=%s%s",
 			agentHost, nodeIP,
-			checkkit.Progress(c.Fails, c.d.Cfg.ConsecNeeded)))
+			subframe.Progress(c.Fails, c.d.Cfg.ConsecNeeded)))
 	}
 	c.d.CycleResult(wdeps.CheckKonn, "ok")
 }

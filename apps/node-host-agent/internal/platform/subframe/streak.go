@@ -1,14 +1,11 @@
-// Package checkkit is the shared per-check bookkeeping primitives
-// the subsystem checks used to hand-roll: the consecutive-failure
-// streak advance with the standard " (check n/needed)" progress
-// suffix every suspect line carries, plus the plain Progress
-// formatter for the sites whose streak counters or log shapes are
-// too bespoke for the full Pending path (per-key maps, file-backed
+// streak.go — shared per-check consecutive-failure streak bookkeeping
+// (folded from platform/checkkit into subframe): the streak advance with
+// the standard " (check n/needed)" progress suffix every suspect line
+// carries, plus the plain Progress formatter for sites whose streak
+// counters or log shapes are bespoke (per-key maps, file-backed
 // consecutive-* counters, mid-line suffix positions, mutex-guarded
 // per-peer state).
-//
-// Platform packages stay leaf: fmt only.
-package checkkit
+package subframe
 
 import "fmt"
 

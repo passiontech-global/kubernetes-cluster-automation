@@ -16,7 +16,7 @@
 package wdeps
 
 import (
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
 // Gated applies the WD_REQUIRES: k0sworker head gate. When the
@@ -41,7 +41,7 @@ func (d *Deps) CycleResult(check, result string) {
 }
 
 // StreakPending advances the consecutive-fail streak one cycle —
-// checkkit.Pending with this subsystem's ConsecNeeded and the
+// subframe.Pending with this subsystem's ConsecNeeded and the
 // state store's AppendLog. While the streak is still below
 // ConsecNeeded it appends the suspect line suffixed with the
 // shared " (check %d/%d)" progress marker and reports true — the
@@ -54,6 +54,6 @@ func (d *Deps) CycleResult(check, result string) {
 // ExitFrom, which of several latches, the counter bump order)
 // differently enough that a StreakClear would obscure, not dedupe.
 func (d *Deps) StreakPending(fails *int, line string) bool {
-	return checkkit.Pending(d.Cfg.ConsecNeeded, fails, line,
+	return subframe.Pending(d.Cfg.ConsecNeeded, fails, line,
 		d.State.AppendLog)
 }

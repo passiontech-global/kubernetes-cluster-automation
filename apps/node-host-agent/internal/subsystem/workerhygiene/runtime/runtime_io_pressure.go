@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -293,7 +293,7 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: disk-slow-io max_await=%.1fms psi_avg60=%.1f%s",
 			maxAwait, avg60,
-			checkkit.Progress(c.diskSlowFails, diskSlowIOConsecNeeded)))
+			subframe.Progress(c.diskSlowFails, diskSlowIOConsecNeeded)))
 	}
 	if c.inflightFreezeFails >= diskSlowIOConsecNeeded {
 		c.d.State.Enter(latchdefs.LatchDiskSlowIO, fmt.Sprintf(
@@ -304,7 +304,7 @@ func (c *IOPressureCheck) Run(_ context.Context, e *wdeps.CycleEnv) {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: disk-inflight-freeze frozen_disks=%d inflight=%d ios_delta=0%s",
 			freezeDisks, freezeInflight,
-			checkkit.Progress(c.inflightFreezeFails, diskSlowIOConsecNeeded)))
+			subframe.Progress(c.inflightFreezeFails, diskSlowIOConsecNeeded)))
 	}
 	// The latch clears only when BOTH detectors' streaks have reset —
 	// a freeze must not be masked by the slow-IO path going quiet.

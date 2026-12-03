@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/journalwatch"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -159,7 +159,7 @@ func newJournaldIntegrity(c *JournaldCheck) *journalwatch.Integrity {
 			StreakPending: func(v journalwatch.Verdict, n, needed int) {
 				d.State.AppendLog(fmt.Sprintf(
 					"suspect: journald-integrity journal corrupt=%v empty=%v err=%v while k0sworker active%s",
-					v.Corrupt, v.Empty, v.Err, checkkit.Progress(n, needed)))
+					v.Corrupt, v.Empty, v.Err, subframe.Progress(n, needed)))
 			},
 			BudgetSkipped: func() {
 				d.State.AppendLog("suspect: journald-integrity confirmed but vacuum " +

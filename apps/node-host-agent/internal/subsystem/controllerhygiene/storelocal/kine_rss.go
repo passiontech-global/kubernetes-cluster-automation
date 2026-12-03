@@ -22,7 +22,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 )
 
@@ -67,7 +67,7 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 	if n < cycles {
 		c.d.State.AppendLog(fmt.Sprintf(
 			"suspect: kine pid=%d rss_mib=%d > %d%s",
-			kpid, rssMiB, maxRSSMiB, checkkit.Progress(n, cycles)))
+			kpid, rssMiB, maxRSSMiB, subframe.Progress(n, cycles)))
 		return
 	}
 

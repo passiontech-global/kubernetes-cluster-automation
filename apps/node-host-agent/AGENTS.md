@@ -49,23 +49,22 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
   `nodereporter`'s 85-entry `conditionOrder`;
   `TestHeartbeatSweptCoversLatchBackedExactly` pins the same 85
   (plus `ReadonlyFilesystem`, 86 in `HeartbeatSweptNames`).
-  Stdlib-only; both the platform leaf (`hoststate` imports it for
+  `Stdlib+nodecond`-only; both the platform leaf (`hoststate` imports it for
   shared-owner validation) and every producing subsystem import it.
 - `internal/platform/*` — leaf libraries: cycle (period loop +
   loop liveness registry), subframe (the shared ordered-check
-  dispatcher — declared check/group order is load-bearing),
-  checkkit (shared streak/progress bookkeeping — the
-  ` (check n/m)` suspect suffix and the RAM pending-streak advance
-  every check used to hand-roll), hoststate (`state-*`/`last-*`
+  dispatcher — declared check/group order is load-bearing — plus
+  shared streak/progress bookkeeping `Pending`/`Progress`),
+  hoststate (`state-*`/`last-*`
   latch files; the latch NAMES' registry lives in
   `internal/latchdefs`), hostexec (host command exec with
-  systemd-env scrubbing), procfs (/proc + sysfs readers — the
+  systemd-env scrubbing + page-cache eviction helpers), procfs (/proc + sysfs readers — the
   old hostutil's surviving half; fs helpers moved to
   libs/hostkit/fsx), systemd (D-Bus client + CLI fallback),
   watchdogconf, probee (http/dns/postgres/unix probes),
   journalwatch (the shared journalctl Multiplexer +
   ClassifyRead), promfile (node-exporter textfile writer),
-  kmsg (/dev/kmsg drain), pagecache (page-cache eviction),
+  kmsg (/dev/kmsg drain),
   kubeutil (UID-preconditioned delete/evict options — the
   controller's `kube.UIDDeleteOptions` parity),
   sshclient (ctx-aware SSH dial/handshake), netlinkx (netlink
@@ -157,7 +156,7 @@ env-gated behind `NODE_HOST_AGENT_ENABLE_*` knobs.
 - Check dispatch goes through `platform/subframe` — declared
   check order and group order are LOAD-BEARING (state latch
   producers/consumers assume it). Consecutive-failure streak
-  bookkeeping goes through `platform/checkkit` (`Pending` for the
+  bookkeeping goes through `platform/subframe` (`Pending` for the
   RAM-counter shape, `Progress` for the ` (check n/m)` suffix) —
   never hand-type the suffix; file-backed `consecutive-*` counters
   stay on `hoststate.Store.Incr/ResetCounter` (apiprober's `apibe-*`

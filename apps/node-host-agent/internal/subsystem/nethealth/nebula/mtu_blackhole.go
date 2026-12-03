@@ -19,10 +19,10 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
 
@@ -216,7 +216,7 @@ func (n *Deps) CheckNebulaMTUBlackhole(ctx context.Context,
 		st.Mu.Unlock()
 		n.State.SuspectLog(latchdefs.LatchNebulaMTUBlackhole, fmt.Sprintf(
 			"suspect: nebula-mtu-blackhole df_probe_failed peer=%s size=%s%s: %v (%s)",
-			peer, mtuDFSize, checkkit.Progress(fails, mtuBlackholeNeeded),
+			peer, mtuDFSize, subframe.Progress(fails, mtuBlackholeNeeded),
 			err, n.TrimRunErr(out)), suspectLogCadence)
 		if fails >= mtuBlackholeNeeded {
 			// NPD contract: the ACTION entry line feeds

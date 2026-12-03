@@ -1,4 +1,4 @@
-package pagecache
+package hostexec
 
 import (
 	"crypto/sha256"
@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestDropOnOpenFile(t *testing.T) {
+func TestDropPageCacheOnOpenFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.bin")
 	if err := os.WriteFile(p, []byte("payload"), 0o644); err != nil {
 		t.Fatal(err)
@@ -18,28 +18,28 @@ func TestDropOnOpenFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	Drop(f) // must not panic / must be callable on a regular file
+	DropPageCache(f) // must not panic / must be callable on a regular file
 }
 
-func TestReadFileReturnsContent(t *testing.T) {
+func TestReadFileNoCacheReturnsContent(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.bin")
 	want := []byte("hello pagecache")
 	if err := os.WriteFile(p, want, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReadFile(p)
+	got, err := ReadFileNoCache(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(got) != string(want) {
-		t.Fatalf("ReadFile = %q, want %q", got, want)
+		t.Fatalf("ReadFileNoCache = %q, want %q", got, want)
 	}
-	if _, err := ReadFile(filepath.Join(t.TempDir(), "missing")); !os.IsNotExist(err) {
-		t.Fatalf("ReadFile missing err = %v, want ENOENT", err)
+	if _, err := ReadFileNoCache(filepath.Join(t.TempDir(), "missing")); !os.IsNotExist(err) {
+		t.Fatalf("ReadFileNoCache missing err = %v, want ENOENT", err)
 	}
 }
 
-func TestSha256FileMatchesDigest(t *testing.T) {
+func TestSha256FileNoCacheMatchesDigest(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f.bin")
 	payload := make([]byte, 3<<20)
 	for i := range payload {
@@ -48,15 +48,15 @@ func TestSha256FileMatchesDigest(t *testing.T) {
 	if err := os.WriteFile(p, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sum, err := Sha256File(p)
+	sum, err := Sha256FileNoCache(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := sha256.Sum256(payload)
 	if sum != hex.EncodeToString(want[:]) {
-		t.Fatalf("Sha256File = %s, want %s", sum, hex.EncodeToString(want[:]))
+		t.Fatalf("Sha256FileNoCache = %s, want %s", sum, hex.EncodeToString(want[:]))
 	}
-	if _, err := Sha256File(filepath.Join(t.TempDir(), "missing")); !os.IsNotExist(err) {
-		t.Fatalf("Sha256File missing err = %v, want ENOENT", err)
+	if _, err := Sha256FileNoCache(filepath.Join(t.TempDir(), "missing")); !os.IsNotExist(err) {
+		t.Fatalf("Sha256FileNoCache missing err = %v, want ENOENT", err)
 	}
 }

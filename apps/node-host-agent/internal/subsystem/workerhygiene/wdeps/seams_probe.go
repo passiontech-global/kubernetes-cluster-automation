@@ -11,7 +11,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
 )
 
@@ -136,7 +135,7 @@ func (s *Probe) applyDefaults(c *Config) {
 		s.TLSPeerCertFn = tlsDialPeerCert
 	}
 	if s.SnapshotterProbeFn == nil {
-		s.SnapshotterProbeFn = ctrclient.ProbeSnapshotter
+		s.SnapshotterProbeFn = ProbeSnapshotter
 	}
 	if s.PodLogFn == nil {
 		s.PodLogFn = func(ctx context.Context, ns, name string, tail int64) (string, error) {

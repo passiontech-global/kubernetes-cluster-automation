@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
 // goBuildIndexLen is the exact record size of a Go build-cache index
@@ -92,7 +92,7 @@ func goBuildReferencedOutputRoot(dirRoot *os.Root, indexRel string) (string, boo
 		if st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return fmt.Errorf("%s: not a regular file", indexRel)
 		}
-		defer pagecache.DropFD(fd)
+		defer hostexec.DropPageCacheFD(fd)
 		for n < len(buf) {
 			r, rerr := unix.Read(fd, buf[n:])
 			if r > 0 {

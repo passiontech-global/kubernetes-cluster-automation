@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -274,5 +274,5 @@ func (s *Syncer) localBinarySum(p string) (string, error) {
 // drops its page-cache pages afterwards so the recurring hash does
 // not pin the file in the pod's charged cache (pagecache pkg doc).
 func sha256File(p string) (string, error) {
-	return pagecache.Sha256File(p)
+	return hostexec.Sha256FileNoCache(p)
 }

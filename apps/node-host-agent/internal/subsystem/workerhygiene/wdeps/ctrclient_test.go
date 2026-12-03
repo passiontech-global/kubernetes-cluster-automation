@@ -1,7 +1,7 @@
 // ctrclient_test.go — unix-socket gRPC server tests verifying
 // containerd-namespace metadata, Images/Content/Leases/Snapshots RPCs,
-// and ErrUnavailable classification on missing sockets / Unimplemented.
-package ctrclient
+// and ErrCtrUnavailable classification on missing sockets / Unimplemented.
+package wdeps
 
 import (
 	"context"
@@ -154,7 +154,7 @@ type fakeSnapshots struct {
 
 func (fs fakeSnapshots) List(req *snapshotsv1.ListSnapshotsRequest, srv snapshotsv1.Snapshots_ListServer) error {
 	fs.s.recordNS(srv.Context())
-	if req.GetSnapshotter() != DefaultSnapshotter {
+	if req.GetSnapshotter() != DefaultCtrSnapshotter {
 		return status.Errorf(codes.InvalidArgument, "snapshotter=%q", req.GetSnapshotter())
 	}
 	return srv.Send(&snapshotsv1.ListSnapshotsResponse{
@@ -173,7 +173,7 @@ func (fs fakeSnapshots) Remove(ctx context.Context, req *snapshotsv1.RemoveSnaps
 	return &emptypb.Empty{}, nil
 }
 
-func TestClientUnixSocketRPCs(t *testing.T) {
+func TestCtrClientUnixSocketRPCs(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "containerd.sock")
 	var lc net.ListenConfig
 	lis, err := lc.Listen(context.Background(), "unix", sock)
@@ -192,7 +192,7 @@ func TestClientUnixSocketRPCs(t *testing.T) {
 	go func() { _ = gs.Serve(lis) }()
 	defer gs.Stop()
 
-	c := New(sock)
+	c := NewCtrClient(sock)
 	defer func() { _ = c.Close() }()
 	ctx := context.Background()
 
@@ -236,22 +236,22 @@ func TestClientUnixSocketRPCs(t *testing.T) {
 		t.Fatalf("unexpected server state: %+v", srvState)
 	}
 	for i, ns := range srvState.namespaces {
-		if ns != DefaultNamespace {
-			t.Fatalf("rpc[%d] namespace = %q, want %q", i, ns, DefaultNamespace)
+		if ns != DefaultCtrNamespace {
+			t.Fatalf("rpc[%d] namespace = %q, want %q", i, ns, DefaultCtrNamespace)
 		}
 	}
 }
 
-func TestClientUnavailableAndUnimplemented(t *testing.T) {
+func TestCtrClientUnavailableAndUnimplemented(t *testing.T) {
 	ctx := context.Background()
 
-	// Missing unix socket -> ErrUnavailable.
-	missing := New(filepath.Join(t.TempDir(), "missing.sock"))
-	if _, err := missing.Leases(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("missing socket err = %v, want ErrUnavailable", err)
+	// Missing unix socket -> ErrCtrUnavailable.
+	missing := NewCtrClient(filepath.Join(t.TempDir(), "missing.sock"))
+	if _, err := missing.Leases(ctx); !errors.Is(err, ErrCtrUnavailable) {
+		t.Fatalf("missing socket err = %v, want ErrCtrUnavailable", err)
 	}
 
-	// Empty gRPC server (no services registered) -> codes.Unimplemented -> ErrUnavailable.
+	// Empty gRPC server (no services registered) -> codes.Unimplemented -> ErrCtrUnavailable.
 	sock := filepath.Join(t.TempDir(), "unimpl.sock")
 	var lc net.ListenConfig
 	lis, err := lc.Listen(ctx, "unix", sock)
@@ -263,9 +263,9 @@ func TestClientUnavailableAndUnimplemented(t *testing.T) {
 	go func() { _ = gs.Serve(lis) }()
 	defer gs.Stop()
 
-	c := New(sock)
+	c := NewCtrClient(sock)
 	defer func() { _ = c.Close() }()
-	if _, err := c.Images(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("unimplemented Images err = %v, want ErrUnavailable", err)
+	if _, err := c.Images(ctx); !errors.Is(err, ErrCtrUnavailable) {
+		t.Fatalf("unimplemented Images err = %v, want ErrCtrUnavailable", err)
 	}
 }

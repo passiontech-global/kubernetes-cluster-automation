@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/ctrclient"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest"
@@ -177,7 +176,7 @@ func TestProbeSnapshotterGRPCDeadline(t *testing.T) {
 	go func() { _ = srv.Serve(lis) }()
 	defer srv.Stop()
 
-	if err := ctrclient.ProbeSnapshotter(context.Background(), liveSock, "stargz", 2*time.Second); err != nil {
+	if err := wdeps.ProbeSnapshotter(context.Background(), liveSock, "stargz", 2*time.Second); err != nil {
 		t.Fatalf("ProbeSnapshotter healthy = %v, want nil", err)
 	}
 
@@ -191,7 +190,7 @@ func TestProbeSnapshotterGRPCDeadline(t *testing.T) {
 	go func() { _ = hsrv.Serve(hlis) }()
 	defer hsrv.Stop()
 
-	err = ctrclient.ProbeSnapshotter(context.Background(), hungSock, "nydus", 80*time.Millisecond)
+	err = wdeps.ProbeSnapshotter(context.Background(), hungSock, "nydus", 80*time.Millisecond)
 	if err == nil || (!errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "DeadlineExceeded")) {
 		t.Fatalf("ProbeSnapshotter hung = %v, want DeadlineExceeded", err)
 	}

@@ -9,7 +9,7 @@ import (
 	"fmt"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 )
 
@@ -70,7 +70,7 @@ func (n *Deps) checkNebulaPMTU(ctx context.Context,
 		n.PMTUFails++
 		n.State.SuspectLog(latchdefs.LatchNebulaPMTUBlackhole, fmt.Sprintf(
 			"suspect: nebula-pmtu-blackhole df_probe_failed target=%s size=1200%s: %v (%s)",
-			target, checkkit.Progress(n.PMTUFails, n.ConsecNeeded()),
+			target, subframe.Progress(n.PMTUFails, n.ConsecNeeded()),
 			err, n.TrimRunErr(out)), suspectLogCadence)
 		if n.PMTUFails >= n.ConsecNeeded() {
 			n.State.Enter(latchdefs.LatchNebulaPMTUBlackhole,

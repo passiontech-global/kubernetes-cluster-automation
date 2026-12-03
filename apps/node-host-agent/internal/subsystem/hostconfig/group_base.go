@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
 const (
@@ -400,17 +400,17 @@ func (c *cyc) selfStageBinary() {
 	// Streamed sha + pagecache drop for BOTH sides of the compare:
 	// hashing ~30 MB through os.ReadFile every cycle pinned ~60 MB
 	// of page cache inside the pod cgroup permanently.
-	srcSum, err := pagecache.Sha256File(src)
+	srcSum, err := hostexec.Sha256FileNoCache(src)
 	if err != nil && src != hostctx.DefaultLocalBinary {
 		src = hostctx.DefaultLocalBinary
-		srcSum, err = pagecache.Sha256File(src)
+		srcSum, err = hostexec.Sha256FileNoCache(src)
 	}
 	if err != nil {
 		c.err("self-stage: cannot read running binary", "path", src, "error", err)
 		return
 	}
 	dst := "/usr/local/bin/node-host-agent"
-	if oldSum, err := pagecache.Sha256File(r.hp(dst)); err == nil &&
+	if oldSum, err := hostexec.Sha256FileNoCache(r.hp(dst)); err == nil &&
 		oldSum == srcSum {
 		// host already carries this exact build — still re-tighten a
 		// drifted mode: the hostPath consumer needs the exec bit.
@@ -421,7 +421,7 @@ func (c *cyc) selfStageBinary() {
 		}
 		return
 	}
-	srcb, err := pagecache.ReadFile(src)
+	srcb, err := hostexec.ReadFileNoCache(src)
 	if err != nil {
 		c.err("self-stage: cannot read running binary", "path", src, "error", err)
 		return

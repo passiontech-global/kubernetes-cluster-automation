@@ -1,9 +1,11 @@
-// Package ctrclient provides a native gRPC client to containerd's Unix
-// socket (Images, Content, Leases, Snapshots), scoping every call to the
+// ctrclient.go — native gRPC client to containerd's Unix socket
+// (Images, Content, Leases, Snapshots), scoping every call to the
 // configured containerd namespace (default "k8s.io"). Transport and
-// Unimplemented failures wrap ErrUnavailable so callers can fall back to
-// `k0s ctr` CLI cleanly while keeping method-level errors visible.
-package ctrclient
+// Unimplemented failures wrap ErrCtrUnavailable so callers can fall
+// back to `k0s ctr` CLI cleanly while keeping method-level errors
+// visible. (Moved into wdeps as workerhygiene/wdeps is the sole
+// consumer.)
+package wdeps
 
 import (
 	"context"
@@ -27,62 +29,41 @@ import (
 )
 
 const (
-	// DefaultNamespace is the Kubernetes containerd namespace.
-	DefaultNamespace = "k8s.io"
-	// DefaultSnapshotter is the k0s default containerd snapshotter.
-	DefaultSnapshotter = "overlayfs"
-	defaultRPCTimeout  = 15 * time.Second
+	// DefaultCtrNamespace is the Kubernetes containerd namespace.
+	DefaultCtrNamespace = "k8s.io"
+	// DefaultCtrSnapshotter is the k0s default containerd snapshotter.
+	DefaultCtrSnapshotter = "overlayfs"
+	defaultCtrRPCTimeout  = 15 * time.Second
 )
 
-// ErrUnavailable marks connection, missing-socket, or unimplemented-RPC
+// ErrCtrUnavailable marks connection, missing-socket, or unimplemented-RPC
 // failures — callers should fall back to `k0s ctr` CLI only when
-// errors.Is(err, ErrUnavailable).
-var ErrUnavailable = errors.New("ctrclient: containerd gRPC unavailable")
+// errors.Is(err, ErrCtrUnavailable).
+var ErrCtrUnavailable = errors.New("ctrclient: containerd gRPC unavailable")
 
-// Lease mirrors one row of `ctr -n <ns> leases ls`.
-type Lease struct {
-	ID       string
-	Created  time.Time
-	HasGCExp bool
-}
+// CtrOption configures a CtrClient beyond the socket path.
+type CtrOption func(*CtrClient)
 
-// Image mirrors one row of `ctr -n <ns> images ls`.
-type Image struct {
-	Name      string
-	MediaType string
-	Digest    string
-}
-
-// Snapshot mirrors one row of `ctr -n <ns> snapshots ls`.
-type Snapshot struct {
-	Key    string
-	Parent string
-	Kind   string
-}
-
-// Option configures a Client beyond the socket path.
-type Option func(*Client)
-
-// WithNamespace overrides the containerd-namespace gRPC metadata header.
-func WithNamespace(ns string) Option {
-	return func(c *Client) {
+// WithCtrNamespace overrides the containerd-namespace gRPC metadata header.
+func WithCtrNamespace(ns string) CtrOption {
+	return func(c *CtrClient) {
 		if ns != "" {
 			c.namespace = ns
 		}
 	}
 }
 
-// WithSnapshotter overrides the snapshotter passed to Snapshots RPCs.
-func WithSnapshotter(name string) Option {
-	return func(c *Client) {
+// WithCtrSnapshotter overrides the snapshotter passed to Snapshots RPCs.
+func WithCtrSnapshotter(name string) CtrOption {
+	return func(c *CtrClient) {
 		if name != "" {
 			c.snapshotter = name
 		}
 	}
 }
 
-// Client is a lazy containerd gRPC client bound to a Unix socket.
-type Client struct {
+// CtrClient is a lazy containerd gRPC client bound to a Unix socket.
+type CtrClient struct {
 	socket      string
 	namespace   string
 	snapshotter string
@@ -92,13 +73,13 @@ type Client struct {
 	conn *grpc.ClientConn
 }
 
-// New returns a Client dialing socket lazily on first RPC.
-func New(socket string, opts ...Option) *Client {
-	c := &Client{
+// NewCtrClient returns a CtrClient dialing socket lazily on first RPC.
+func NewCtrClient(socket string, opts ...CtrOption) *CtrClient {
+	c := &CtrClient{
 		socket:      socket,
-		namespace:   DefaultNamespace,
-		snapshotter: DefaultSnapshotter,
-		timeout:     defaultRPCTimeout,
+		namespace:   DefaultCtrNamespace,
+		snapshotter: DefaultCtrSnapshotter,
+		timeout:     defaultCtrRPCTimeout,
 	}
 	for _, o := range opts {
 		if o != nil {
@@ -109,7 +90,7 @@ func New(socket string, opts ...Option) *Client {
 }
 
 // Close closes the underlying gRPC connection if dialed.
-func (c *Client) Close() error {
+func (c *CtrClient) Close() error {
 	c.mu.Lock()
 	conn := c.conn
 	c.conn = nil
@@ -120,12 +101,12 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) getConn() (*grpc.ClientConn, error) {
+func (c *CtrClient) getConn() (*grpc.ClientConn, error) {
 	if c == nil || c.socket == "" {
-		return nil, fmt.Errorf("%w: empty containerd socket path", ErrUnavailable)
+		return nil, fmt.Errorf("%w: empty containerd socket path", ErrCtrUnavailable)
 	}
 	if _, err := os.Stat(c.socket); err != nil {
-		return nil, fmt.Errorf("%w: stat %s: %w", ErrUnavailable, c.socket, err)
+		return nil, fmt.Errorf("%w: stat %s: %w", ErrCtrUnavailable, c.socket, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,13 +116,13 @@ func (c *Client) getConn() (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient("unix://"+c.socket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return nil, fmt.Errorf("%w: dial %s: %w", ErrUnavailable, c.socket, err)
+		return nil, fmt.Errorf("%w: dial %s: %w", ErrCtrUnavailable, c.socket, err)
 	}
 	c.conn = conn
 	return conn, nil
 }
 
-func (c *Client) dropConn(conn *grpc.ClientConn) {
+func (c *CtrClient) dropConn(conn *grpc.ClientConn) {
 	c.mu.Lock()
 	if c.conn == conn {
 		c.conn = nil
@@ -152,7 +133,7 @@ func (c *Client) dropConn(conn *grpc.ClientConn) {
 	}
 }
 
-func (c *Client) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+func (c *CtrClient) rpcCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	cancel := func() {}
 	if _, has := ctx.Deadline(); !has && c.timeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
@@ -160,7 +141,7 @@ func (c *Client) rpcCtx(ctx context.Context) (context.Context, context.CancelFun
 	return metadata.AppendToOutgoingContext(ctx, "containerd-namespace", c.namespace), cancel
 }
 
-func (c *Client) wrapErr(conn *grpc.ClientConn, op string, err error) error {
+func (c *CtrClient) wrapErr(conn *grpc.ClientConn, op string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -169,13 +150,13 @@ func (c *Client) wrapErr(conn *grpc.ClientConn, op string, err error) error {
 		if st.Code() == codes.Unavailable {
 			c.dropConn(conn)
 		}
-		return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
+		return fmt.Errorf("%w: %s: %w", ErrCtrUnavailable, op, err)
 	}
 	return fmt.Errorf("ctrclient %s: %w", op, err)
 }
 
 // Images lists all images in the configured containerd namespace.
-func (c *Client) Images(ctx context.Context) ([]Image, error) {
+func (c *CtrClient) Images(ctx context.Context) ([]CtrImage, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
@@ -186,24 +167,24 @@ func (c *Client) Images(ctx context.Context) ([]Image, error) {
 	if err != nil {
 		return nil, c.wrapErr(conn, "images.List", err)
 	}
-	out := make([]Image, 0, len(resp.GetImages()))
+	out := make([]CtrImage, 0, len(resp.GetImages()))
 	for _, im := range resp.GetImages() {
 		var mt, dig string
 		if tgt := im.GetTarget(); tgt != nil {
 			mt = tgt.GetMediaType()
 			dig = tgt.GetDigest()
 		}
-		out = append(out, Image{
-			Name:      im.GetName(),
-			MediaType: mt,
-			Digest:    dig,
+		out = append(out, CtrImage{
+			Ref:    im.GetName(),
+			Type:   mt,
+			Digest: dig,
 		})
 	}
 	return out, nil
 }
 
 // RmImage deletes one image synchronously in the configured namespace.
-func (c *Client) RmImage(ctx context.Context, image string) error {
+func (c *CtrClient) RmImage(ctx context.Context, image string) error {
 	conn, err := c.getConn()
 	if err != nil {
 		return err
@@ -218,7 +199,7 @@ func (c *Client) RmImage(ctx context.Context, image string) error {
 }
 
 // RmContent deletes one committed content blob by digest.
-func (c *Client) RmContent(ctx context.Context, digest string) error {
+func (c *CtrClient) RmContent(ctx context.Context, digest string) error {
 	conn, err := c.getConn()
 	if err != nil {
 		return err
@@ -232,7 +213,7 @@ func (c *Client) RmContent(ctx context.Context, digest string) error {
 }
 
 // AbortIngest aborts one active content ingest reference.
-func (c *Client) AbortIngest(ctx context.Context, ref string) error {
+func (c *CtrClient) AbortIngest(ctx context.Context, ref string) error {
 	conn, err := c.getConn()
 	if err != nil {
 		return err
@@ -246,7 +227,7 @@ func (c *Client) AbortIngest(ctx context.Context, ref string) error {
 }
 
 // ContentAges streams content store metadata and computes age relative to now.
-func (c *Client) ContentAges(ctx context.Context, now time.Time) (map[string]time.Duration, error) {
+func (c *CtrClient) ContentAges(ctx context.Context, now time.Time) (map[string]time.Duration, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
@@ -278,7 +259,7 @@ func (c *Client) ContentAges(ctx context.Context, now time.Time) (map[string]tim
 }
 
 // Leases lists all leases in the configured namespace.
-func (c *Client) Leases(ctx context.Context) ([]Lease, error) {
+func (c *CtrClient) Leases(ctx context.Context) ([]CtrLease, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
@@ -289,14 +270,14 @@ func (c *Client) Leases(ctx context.Context) ([]Lease, error) {
 	if err != nil {
 		return nil, c.wrapErr(conn, "leases.List", err)
 	}
-	out := make([]Lease, 0, len(resp.GetLeases()))
+	out := make([]CtrLease, 0, len(resp.GetLeases()))
 	for _, l := range resp.GetLeases() {
 		var created time.Time
 		if l.GetCreatedAt() != nil {
 			created = l.GetCreatedAt().AsTime()
 		}
 		_, hasGCExp := l.GetLabels()["containerd.io/gc.expire"]
-		out = append(out, Lease{
+		out = append(out, CtrLease{
 			ID:       l.GetID(),
 			Created:  created,
 			HasGCExp: hasGCExp,
@@ -306,7 +287,7 @@ func (c *Client) Leases(ctx context.Context) ([]Lease, error) {
 }
 
 // RmLease deletes one lease by ID.
-func (c *Client) RmLease(ctx context.Context, id string) error {
+func (c *CtrClient) RmLease(ctx context.Context, id string) error {
 	conn, err := c.getConn()
 	if err != nil {
 		return err
@@ -320,7 +301,7 @@ func (c *Client) RmLease(ctx context.Context, id string) error {
 }
 
 // Snapshots streams snapshot metadata for the configured snapshotter.
-func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, error) {
+func (c *CtrClient) Snapshots(ctx context.Context) ([]CtrSnapshot, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
@@ -333,7 +314,7 @@ func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, error) {
 	if err != nil {
 		return nil, c.wrapErr(conn, "snapshots.List", err)
 	}
-	var out []Snapshot
+	var out []CtrSnapshot
 	for {
 		msg, rerr := stream.Recv()
 		if errors.Is(rerr, io.EOF) {
@@ -343,7 +324,7 @@ func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, error) {
 			return nil, c.wrapErr(conn, "snapshots.List.Recv", rerr)
 		}
 		for _, info := range msg.GetInfo() {
-			out = append(out, Snapshot{
+			out = append(out, CtrSnapshot{
 				Key:    info.GetName(),
 				Parent: info.GetParent(),
 				Kind:   formatSnapshotKind(info.GetKind()),
@@ -353,7 +334,7 @@ func (c *Client) Snapshots(ctx context.Context) ([]Snapshot, error) {
 }
 
 // RmSnapshot removes one snapshot key from the configured snapshotter.
-func (c *Client) RmSnapshot(ctx context.Context, key string) error {
+func (c *CtrClient) RmSnapshot(ctx context.Context, key string) error {
 	conn, err := c.getConn()
 	if err != nil {
 		return err
@@ -373,10 +354,10 @@ func (c *Client) RmSnapshot(ctx context.Context, key string) error {
 // which still proves the daemon's event loop is not wedged).
 func ProbeSnapshotter(ctx context.Context, socket, snapshotter string, timeout time.Duration) error {
 	if socket == "" {
-		return fmt.Errorf("%w: empty snapshotter socket path", ErrUnavailable)
+		return fmt.Errorf("%w: empty snapshotter socket path", ErrCtrUnavailable)
 	}
 	if _, err := os.Stat(socket); err != nil {
-		return fmt.Errorf("%w: stat %s: %w", ErrUnavailable, socket, err)
+		return fmt.Errorf("%w: stat %s: %w", ErrCtrUnavailable, socket, err)
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -386,10 +367,10 @@ func ProbeSnapshotter(ctx context.Context, socket, snapshotter string, timeout t
 	conn, err := grpc.NewClient("unix://"+socket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return fmt.Errorf("%w: dial %s: %w", ErrUnavailable, socket, err)
+		return fmt.Errorf("%w: dial %s: %w", ErrCtrUnavailable, socket, err)
 	}
 	defer func() { _ = conn.Close() }()
-	rctx = metadata.AppendToOutgoingContext(rctx, "containerd-namespace", DefaultNamespace)
+	rctx = metadata.AppendToOutgoingContext(rctx, "containerd-namespace", DefaultCtrNamespace)
 	stream, err := snapshotsv1.NewSnapshotsClient(conn).List(rctx, &snapshotsv1.ListSnapshotsRequest{
 		Snapshotter: snapshotter,
 	})

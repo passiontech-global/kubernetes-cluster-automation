@@ -16,7 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
 // defaultPKIHostPaths are the PKI sources scanned for *.crt/*.pem —
@@ -72,7 +72,7 @@ func (c *Collector) collectSAPubFingerprint(ch chan<- prometheus.Metric) {
 	// sa.pub is hashed whole (not parsed): a drifted file must
 	// change the fingerprint even when the drift is a stray byte,
 	// not a different key.
-	sum, err := pagecache.Sha256File(filepath.Join(
+	sum, err := hostexec.Sha256FileNoCache(filepath.Join(
 		c.cfg.HostRoot, defaultSAPubHostPath))
 	if err != nil {
 		return

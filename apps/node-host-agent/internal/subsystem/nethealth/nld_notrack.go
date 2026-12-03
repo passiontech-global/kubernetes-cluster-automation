@@ -27,9 +27,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
 const (
@@ -161,7 +161,7 @@ func (n *NetHealth) checkNodeLocalDNSNoTrack(ctx context.Context) {
 	}
 	detail := "missing=" + strings.Join(missing, ",")
 
-	if checkkit.Pending(n.cfg.ConsecNeeded, &n.nldNoTrackFails,
+	if subframe.Pending(n.cfg.ConsecNeeded, &n.nldNoTrackFails,
 		"suspect: nodelocaldns-notrack "+detail, n.state.AppendLog) {
 		n.cycles.WithLabelValues(checkNLDNoTrack, "ok").Inc()
 		return

@@ -1,5 +1,5 @@
-// Package pagecache drops bulk file I/O back out of the kernel page
-// cache (POSIX_FADV_DONTNEED) after the caller is done with it.
+// pagecache.go — POSIX_FADV_DONTNEED page-cache eviction helpers
+// (folded from platform/pagecache into hostexec).
 //
 // Why this exists — cgroup memory accounting: every page the agent
 // faults into the page cache is charged to ITS cgroup, hostPath or
@@ -22,7 +22,7 @@
 // schedules writeback). For verify reads the pages were pulled in
 // solely for the hash — re-faulting them on the rare mismatch costs
 // one disk read.
-package pagecache
+package hostexec
 
 import (
 	"crypto/sha256"
@@ -31,23 +31,24 @@ import (
 	"os"
 )
 
-// Drop evicts f's clean page-cache pages (whole file). Best-effort:
-// fadvise is an advisory hint — errors (non-Linux, unsupported fs)
-// are ignored. Call after fsync for files just written.
-func Drop(f *os.File) {
+// DropPageCache evicts f's clean page-cache pages (whole file).
+// Best-effort: fadvise is an advisory hint — errors (non-Linux,
+// unsupported fs) are ignored. Call after fsync for files just written.
+func DropPageCache(f *os.File) {
 	dontNeed(f)
 }
 
-// DropFD evicts an open file descriptor's clean page-cache pages
-// (POSIX_FADV_DONTNEED). Best-effort; errors are ignored.
-func DropFD(fd int) {
+// DropPageCacheFD evicts an open file descriptor's clean page-cache
+// pages (POSIX_FADV_DONTNEED). Best-effort; errors are ignored.
+func DropPageCacheFD(fd int) {
 	dontNeedFD(fd)
 }
 
-// ReadFile is os.ReadFile that drops the file's pages afterwards —
-// for reads done once per cycle purely to hash/compare/stage, where
-// keeping the bytes cached only inflates the cgroup charge.
-func ReadFile(p string) ([]byte, error) {
+// ReadFileNoCache is os.ReadFile that drops the file's pages
+// afterwards — for reads done once per cycle purely to
+// hash/compare/stage, where keeping the bytes cached only inflates the
+// cgroup charge.
+func ReadFileNoCache(p string) ([]byte, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
@@ -56,11 +57,11 @@ func ReadFile(p string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// Sha256File streams p's sha256 without holding it in memory and
-// drops its pages afterwards — the every-cycle binary-verify path
+// Sha256FileNoCache streams p's sha256 without holding it in memory
+// and drops its pages afterwards — the every-cycle binary-verify path
 // (~30 MiB agent binary) would otherwise keep the whole file in the
 // pod's charged page cache permanently.
-func Sha256File(p string) (string, error) {
+func Sha256FileNoCache(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return "", err

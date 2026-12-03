@@ -36,13 +36,17 @@ type FakeExec struct {
 	cmds   [][]string
 	envs   [][]string
 	stdins []string
-	rules  []ExecRule
+	rules  RuleMatcher[ExecRule]
 	miss   error
 }
 
 // NewFakeExec returns a recorder preloaded with rules.
 func NewFakeExec(rules ...ExecRule) *FakeExec {
-	return &FakeExec{rules: append([]ExecRule(nil), rules...)}
+	f := &FakeExec{}
+	for _, r := range rules {
+		f.rules.Set(r.Substr, r)
+	}
+	return f
 }
 
 // On adds (or replaces) the canned success reply for commands
@@ -62,13 +66,7 @@ func (f *FakeExec) FailOn(substr string, err error) *FakeExec {
 func (f *FakeExec) Clear(substr string) *FakeExec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	kept := f.rules[:0]
-	for _, r := range f.rules {
-		if r.Substr != substr {
-			kept = append(kept, r)
-		}
-	}
-	f.rules = kept
+	f.rules.Clear(substr)
 	return f
 }
 
@@ -76,7 +74,7 @@ func (f *FakeExec) Clear(substr string) *FakeExec {
 func (f *FakeExec) Reset() *FakeExec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.rules = nil
+	f.rules.Reset()
 	return f
 }
 
@@ -92,28 +90,16 @@ func (f *FakeExec) Miss(err error) *FakeExec {
 func (f *FakeExec) set(r ExecRule) *FakeExec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i := range f.rules {
-		if f.rules[i].Substr == r.Substr {
-			f.rules[i] = r
-			return f
-		}
-	}
-	f.rules = append(f.rules, r)
+	f.rules.Set(r.Substr, r)
 	return f
 }
 
 // lookup answers joined via the longest-matching rule. Caller holds mu.
 func (f *FakeExec) lookup(joined string) (string, error) {
-	best, bestLen := ExecRule{}, -1
-	for _, r := range f.rules {
-		if len(r.Substr) > bestLen && strings.Contains(joined, r.Substr) {
-			best, bestLen = r, len(r.Substr)
-		}
+	if best, ok := f.rules.Lookup(joined); ok {
+		return best.Out, best.Err
 	}
-	if bestLen < 0 {
-		return "", f.miss
-	}
-	return best.Out, best.Err
+	return "", f.miss
 }
 
 // Run is the hostexec.Config.RunCmd/RunCmdCombined drop-in: logs argv

@@ -23,7 +23,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/pagecache"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
@@ -54,7 +54,7 @@ func (c *DriftCheck) emitSAPubFingerprint() {
 	// sa.pub is hashed whole (not parsed): a drifted file must
 	// change the fingerprint even when the drift is a stray byte,
 	// not a different key.
-	sum, err := pagecache.Sha256File(filepath.Join(c.d.Cfg.K0sDir, "pki", "sa.pub"))
+	sum, err := hostexec.Sha256FileNoCache(filepath.Join(c.d.Cfg.K0sDir, "pki", "sa.pub"))
 	if err != nil {
 		p.Header(SAPubMetric, saPubHashHelp)
 	} else {

@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/checkkit"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -317,7 +317,7 @@ func (n *NetHealth) applyEgressProbeResult(
 	if ctr < need {
 		n.state.SuspectLog("egress-probe-"+r, fmt.Sprintf(
 			"suspect: egress %s probe=%s cur=%s%s", r, probe, comm,
-			checkkit.Progress(ctr, need)), suspectLogCadence)
+			subframe.Progress(ctr, need)), suspectLogCadence)
 		return live
 	}
 	n.egressCtr.Reset(r)
