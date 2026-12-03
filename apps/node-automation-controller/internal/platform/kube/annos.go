@@ -322,6 +322,9 @@ const (
 	// PreferNoSchedule taint applied to worker nodes experiencing
 	// AWS VPC CNI subnet IP exhaustion (auto-removed on recovery).
 	TaintAWSCNIIPAMExhausted = "passiontech.dev/aws-cni-ipam-exhausted"
+	// TaintZoneGrayFailure is zone-gray-failure-guard's PreferNoSchedule
+	// taint applied to workers in a degraded availability zone.
+	TaintZoneGrayFailure = "passiontech.dev/zone-gray-failure"
 )
 
 // RemediationTaints is the canonical list of EVERY remediation

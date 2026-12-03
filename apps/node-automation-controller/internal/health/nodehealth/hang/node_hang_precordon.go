@@ -1,0 +1,729 @@
+// node_hang_precordon.go — the node-hang-precordon check
+// (node-hang-precordon/clock-skew-precordon/kubelet-watch-wedge): patches spec.unschedulable onto worker
+// nodes carrying a sustained hang latch before NHC/SNR reboots
+// them, stamps the cordon, and auto-uncordons once every latch
+// clears.
+package hang
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+// nodeHangCheck is the node-hang pre-cordon watchdog.
+type nodeHangCheck struct {
+	*probefw.Deps
+	// hangCounters is the {node} counter-series bookkeeping for the
+	// cordon/uncordon vecs — see hangCounterLedger.
+	hangCounters hangCounterLedger
+
+	// overloadEvictEnabled gates the guarded stateless pod shedding pass
+	// for sustained NodeOverloaded workers (NODE_OVERLOADED_EVICT_ENABLED).
+	overloadEvictEnabled bool
+	// overloadShedCooldown enforces the 10m per-node shedding cooldown.
+	overloadShedCooldown state.CooldownSet
+}
+
+// NewNodeHangCheck builds the node-hang-precordon watchdog — resolves
+// NODE_OVERLOADED_EVICT_ENABLED at construction; ledgers arm lazily on
+// first use (zero value ready, the platform/state convention).
+func NewNodeHangCheck(d *probefw.Deps) probefw.Check {
+	return &nodeHangCheck{
+		Deps:                 d,
+		overloadEvictEnabled: envx.Gate("NODE_OVERLOADED_EVICT_ENABLED", true),
+	}
+}
+
+// hangCounterLedger tracks which {node} series the check has emitted
+// into nodeHangCordonsTotal / nodeHangUncordonsTotal so node churn
+// (pool rotation deleting the node object) cannot grow the two vecs
+// monotonically — a counter Inc is never undone by the code path that
+// created it, so only this sweep-side ledger can retire the series.
+// The check lists every node each sweep, so the retire rule is
+// census-based carry-forward: a node missing from one complete sweep
+// is carried in missed rather than deleted (a list that just missed a
+// node must not erase evidence), and a node missing from two
+// consecutive sweeps has both its series deleted — the vecs share the
+// single {node} label, so one delete call each retires the node
+// entirely. Plain maps, deliberately not state.GaugeLedger/
+// StreakLedger: counter series are never re-emitted per sweep, and
+// the delete-on-second-miss rule needs the one-generation carry this
+// shape gives.
+type hangCounterLedger struct {
+	live   map[string]struct{} // nodes carrying at least one series
+	missed map[string]struct{} // live nodes absent from the previous complete sweep
+}
+
+// mark books node as carrying counter series — the Inc sites call it
+// right after WithLabelValues(...).Inc(). Seeing the node again
+// restarts its absence streak.
+func (h *hangCounterLedger) mark(node string) {
+	if h.live == nil {
+		h.live = map[string]struct{}{}
+	}
+	h.live[node] = struct{}{}
+	delete(h.missed, node)
+}
+
+// reconcile folds one complete sweep's node census into the ledger:
+// seen nodes re-arm, a first absence is carried into missed, and a
+// second consecutive absence deletes the node's series through del.
+// Returns the number of nodes retired. Call exactly once per complete
+// sweep, after the sweep's patch loops — a failed node list must skip
+// it (the ledger cannot tell "node gone" from "sweep never ran"), the
+// same incomplete-sweep contract as the platform ledgers' Prune.
+func (h *hangCounterLedger) reconcile(present map[string]bool,
+	del func(labelValues ...string) bool) int {
+	retired := 0
+	for node := range h.live {
+		if present[node] {
+			delete(h.missed, node)
+			continue
+		}
+		if _, missedBefore := h.missed[node]; missedBefore {
+			del(node)
+			retired++
+			delete(h.live, node)
+			delete(h.missed, node)
+			continue
+		}
+		if h.missed == nil {
+			h.missed = map[string]struct{}{}
+		}
+		h.missed[node] = struct{}{}
+	}
+	return retired
+}
+
+const (
+	// node-hang-precordon — node-hang-precordon knobs.
+	CheckNameNodeHang        = "node-hang-precordon"
+	nodeHangCondMinAge       = 2 * time.Minute
+	nodeHangMaxCordonedRatio = 0.35
+
+	// clock-skew-precordon — clock-skew pre-cordon: the clock conditions get a
+	// longer fuse than the hang latches — the NTP daemon needs
+	// restart time to resync before the node counts as hanging.
+	// ClockSkewDetected (node-hang-extra-conds) is the host-agent's >2s-offset
+	// latch (chrony still reports a source, so ClockUnsynchronized
+	// never trips) — skewed mTLS/Raft leases harm every pod that
+	// lands on the node, same blast radius.
+	nodeClockSkewCordonAge = 10 * time.Minute
+
+	// disk-pre-fail-precordon — the DiskPreFail condition (ext4
+	// metadata error / NVMe SMART pre-fail) gets its own longer
+	// fuse: the disk may still be serving, so the node earns 15
+	// minutes of corroboration before new pods are kept off it —
+	// longer than the clock fuse because a pre-fail disk often
+	// recovers (remount, controller reset) inside that window.
+	nodeDiskPreFailCordonAge = 15 * time.Minute
+
+	// network-mount-hung-precordon — NetworkMountHung gets a 5-minute
+	// fuse: transient NFS/CIFS/FUSE blips can clear within a couple of
+	// agent cycles, whereas a sustained hung mount stalls new pods in
+	// D-state ContainerCreating and needs pre-cordon + auto-uncordon.
+	nodeNetworkMountHungCordonAge = 5 * time.Minute
+
+	// thin-pool-precordon — StorageThinPoolPressure gets a 5-minute
+	// fuse: LVM thin-pool or ZFS capacity exhaustion stalls all
+	// container/LocalPV I/O, so the node is pre-cordoned after 5m of
+	// sustained pressure before workloads wedge on ENOSPC.
+	nodeThinPoolCordonAge = 5 * time.Minute
+
+	// storage-fabric-precordon — StorageFabricDegraded gets a 5-minute
+	// fuse: transient iSCSI/NVMe-oF reconnects clear within a couple of
+	// agent cycles, whereas a sustained fabric outage stalls block volume
+	// I/O on the affected worker, so the node is pre-cordoned after 5m
+	// (guarded fleet-wide against shared SAN outages).
+	nodeStorageFabricCordonAge = 5 * time.Minute
+
+	// node-overloaded-precordon — sustained NodeOverloaded gets a 15-minute
+	// fuse: transient CPU/IO/memory spikes clear on their own, whereas a
+	// worker overloaded for >=15m needs pre-cordon (and guarded stateless
+	// pod shedding) until load subsides and auto-uncordon lifts it.
+	nodeOverloadedCordonAge = 15 * time.Minute
+
+	// nodeHangCondHeartbeatMaxAge is how old a condition's
+	// lastHeartbeatTime may be before the value stops being cordon
+	// evidence: the writer (nodereporter refreshes it every ~2m on
+	// a live agent; kubelet refreshes its own conditions on every
+	// status post) may be dead and the True a zombie — 2026-11-06
+	// all six node-host-agents wedged mid-Cycle during an apiserver
+	// flap and a frozen ~70m-old KubeletPLEGUnhealthy latch
+	// precordoned half the fleet. 10m tolerates several missed
+	// heartbeat refreshes (apiserver flap, agent restart) while
+	// still catching a dead writer far inside the observed freeze.
+	nodeHangCondHeartbeatMaxAge = 10 * time.Minute
+
+	// nodeHangPreCordonAnno stamps every cordon this check applies so
+	// the auto-uncordon path only ever lifts cordons IT created — a
+	// kubectl cordon or an NHC fence carries no stamp and is never
+	// touched.
+	nodeHangPreCordonAnno  = kube.AnnoPreCordonedBy
+	nodeHangPreCordonValue = "node-hang-precordon"
+)
+
+// nodeHangConds are the NPD/node-agent latches that precede a node
+// reboot — patching unschedulable early keeps new pods off the dying
+// node. The set lives in nodecond.HangPreCordonNames (libs/hostkit) —
+// the single source of truth shared with the node-host-agent, so the
+// controller can no longer drift from the names the agent actually
+// emits. All members are custom NodeConditionTypes written by the
+// node stack (FilesystemReadOnly/KernelHungTasks/KernelSlabLeak/
+// KernelResourceExhaustion/CgroupDyingLeak by hostmetrics+workerhygiene,
+// KubeletRuntimeStall/KubeletWatchWedge/PodTeardownWedged by
+// nodereporter, MemoryPSIThrashing by the PSI monitor;
+// InodePressure is the one kubelet-native member — nodefs/imagefs
+// inode exhaustion, no agent latch involved; the Cilium*/CalicoFelixDown
+// latches are the CNI death signals a pre-reboot node carries;
+// NebulaIsolated is the overlay partition latch;
+// KubeletPLEGUnhealthy — node-hang-extra-conds — is the PLEG relist stall that
+// precedes the kubelet dying outright).
+// The clock conditions are deliberately NOT here: they carry their
+// own longer fuse (nodeClockSkewCordonAge) and are checked
+// separately.
+var nodeHangConds = kube.CondTypes(nodecond.HangPreCordonNames)
+
+// nodeClockSkewConds are the clock-health latches on the longer
+// fuse (nodecond.ClockSkewPreCordonNames) — ClockUnsynchronized
+// (no sync source) and ClockSkewDetected (synchronized but >2s
+// offset, node-hang-extra-conds).
+var nodeClockSkewConds = kube.CondTypes(nodecond.ClockSkewPreCordonNames)
+
+// nodeDiskPreFailConds is the pre-fail disk latch on its own
+// 15-minute fuse (nodecond.DiskPreFailPreCordonNames) — kept out of
+// nodeHangConds for the same reason the clock conditions are: the
+// fuse differs.
+var nodeDiskPreFailConds = kube.CondTypes(nodecond.DiskPreFailPreCordonNames)
+
+// nodeNetworkMountHungConds is the hung network filesystem latch on
+// its own 5-minute fuse (nodecond.NetworkMountHungPreCordonNames).
+var nodeNetworkMountHungConds = kube.CondTypes(nodecond.NetworkMountHungPreCordonNames)
+
+// nodeThinPoolConds is the storage thin-pool / ZFS pool exhaustion
+// latch on its own 5-minute fuse (nodecond.ThinPoolPreCordonNames).
+var nodeThinPoolConds = kube.CondTypes(nodecond.ThinPoolPreCordonNames)
+
+// nodeStorageFabricConds is the storage-fabric degradation latch on
+// its own 5-minute fuse (nodecond.StorageFabricPreCordonNames).
+var nodeStorageFabricConds = kube.CondTypes(nodecond.StorageFabricPreCordonNames)
+
+// nodeOverloadedConds is the sustained PSI load latch on its own
+// 15-minute fuse (nodecond.NodeOverloadedPreCordonNames).
+var nodeOverloadedConds = kube.CondTypes(nodecond.NodeOverloadedPreCordonNames)
+
+var (
+	// node-hang-precordon — worker nodes patched spec.unschedulable after a
+	// sustained hang condition (delivered cordons only).
+	nodeHangCordonsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_automation_node_hang_cordons_total",
+		Help: "Worker nodes patched spec.unschedulable after a sustained hang condition.",
+	}, []string{"node"})
+
+	// node-hang-precordon — worker nodes patched schedulable after the
+	// pre-cordon hang latch cleared (delivered uncordons only).
+	nodeHangUncordonsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "node_automation_node_hang_uncordons_total",
+		Help: "Worker nodes patched schedulable after the pre-cordon hang latch cleared.",
+	}, []string{"node"})
+)
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(
+		nodeHangCordonsTotal,
+		nodeHangUncordonsTotal)
+}
+
+// ---------------------------------------------------------------------------
+// node-hang-precordon — node-hang-precordon
+// ---------------------------------------------------------------------------
+
+// nodeHangLatch reports the first hang latch past its cordon fuse on
+// the node whose lastHeartbeatTime is still fresh — "" when none
+// qualifies. Every nodeHangConds entry fuses at nodeHangCondMinAge;
+// the nodeClockSkewConds latches (clock-skew-precordon) get
+// nodeClockSkewCordonAge so an NTP daemon restart has time to
+// resync before the node counts as hanging, and the
+// nodeDiskPreFailConds latch (disk-pre-fail-precordon) gets
+// nodeDiskPreFailCordonAge so a recoverable pre-fail disk earns 15
+// minutes of corroboration. stale returns the first fused latch the
+// heartbeat-freshness gate rejected — a frozen or absent heartbeat
+// means the writer may be dead and the True value a zombie, so it
+// warns instead of cordoning.
+//
+// When ignoreNebulaIsolated is true (mesh-wide NebulaIsolated partition,
+// >=2 workers and >=50% of workers affected), NebulaIsolated is skipped
+// so an upstream overlay outage cannot cordon healthy workers serving
+// traffic over underlay (2026-11-27 cicd DataHub UDP/45670 incident).
+//
+// When ignoreNodeOverloaded is true (small <=2-worker fleet or fleet-wide
+// NodeOverloaded with >=2 workers and >=50% of workers affected — e.g.
+// correlated hypervisor CPU steal or both workers of a 2-node cluster
+// saturated), NodeOverloaded is skipped so cordoning a worker cannot remove
+// >=50% of cluster capacity (exceeding nodeHangMaxCordonedRatio=0.35),
+// cause 2-node cordon/uncordon ping-pong, or strand local-PV StatefulSets
+// on restart. Real pre-reboot hang latches still cordon normally.
+// When ignoreStorageFabric is true (single-worker fleet <=1 worker or
+// fleet-wide SAN outage with >=2 workers and >=50% of workers affected),
+// StorageFabricDegraded is skipped so a shared SAN outage cannot cordon
+// the whole cluster.
+func nodeHangLatch(n *corev1.Node, now time.Time, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) (latch, stale string) {
+	fused := func(t corev1.NodeConditionType, fuse time.Duration) *corev1.NodeCondition {
+		c := kube.NodeCondition(n, t)
+		if c == nil || c.Status != corev1.ConditionTrue ||
+			c.LastTransitionTime.IsZero() ||
+			now.Sub(c.LastTransitionTime.Time) < fuse {
+			return nil
+		}
+		return c
+	}
+	checkBand := func(conds []corev1.NodeConditionType, fuse time.Duration, skipNebula bool) string {
+		for _, t := range conds {
+			if skipNebula && string(t) == nodecond.NebulaIsolated {
+				continue
+			}
+			if c := fused(t, fuse); c != nil {
+				if kube.CondHeartbeatLive(c, nodeHangCondHeartbeatMaxAge, now) {
+					return string(t)
+				}
+				if stale == "" {
+					stale = string(t)
+				}
+			}
+		}
+		return ""
+	}
+	bands := []struct {
+		conds      []corev1.NodeConditionType
+		fuse       time.Duration
+		skip       bool
+		skipNebula bool
+	}{
+		{nodeHangConds, nodeHangCondMinAge, false, ignoreNebulaIsolated},
+		{nodeClockSkewConds, nodeClockSkewCordonAge, false, false},
+		{nodeDiskPreFailConds, nodeDiskPreFailCordonAge, false, false},
+		{nodeNetworkMountHungConds, nodeNetworkMountHungCordonAge, false, false},
+		{nodeThinPoolConds, nodeThinPoolCordonAge, false, false},
+		{nodeStorageFabricConds, nodeStorageFabricCordonAge, ignoreStorageFabric, false},
+		{nodeOverloadedConds, nodeOverloadedCordonAge, ignoreNodeOverloaded, false},
+	}
+	for _, b := range bands {
+		if b.skip {
+			continue
+		}
+		if match := checkBand(b.conds, b.fuse, b.skipNebula); match != "" {
+			return match, stale
+		}
+	}
+	return "", stale
+}
+
+// nodeHangLatchActive reports whether ANY hang latch is currently
+// True on the node — the auto-uncordon guard. Status only, no age
+// floor and NO heartbeat-freshness gate: a latch that just
+// re-asserted still means the node is hanging, so the pre-cordon
+// stays — and a frozen-True zombie latch holds it too, deliberately
+// conservative (a dead reporter can't prove the node recovered;
+// lifting the cordon on stale data would reschedule onto a node
+// that may still be hung).
+func nodeHangLatchActive(n *corev1.Node, ignoreNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric bool) bool {
+	bands := []struct {
+		conds      []corev1.NodeConditionType
+		skip       bool
+		skipNebula bool
+	}{
+		{nodeHangConds, false, ignoreNebulaIsolated},
+		{nodeClockSkewConds, false, false},
+		{nodeDiskPreFailConds, false, false},
+		{nodeNetworkMountHungConds, false, false},
+		{nodeThinPoolConds, false, false},
+		{nodeStorageFabricConds, ignoreStorageFabric, false},
+		{nodeOverloadedConds, ignoreNodeOverloaded, false},
+	}
+	for _, b := range bands {
+		if b.skip {
+			continue
+		}
+		for _, t := range b.conds {
+			if b.skipNebula && string(t) == nodecond.NebulaIsolated {
+				continue
+			}
+			if c := kube.NodeCondition(n, t); c != nil &&
+				c.Status == corev1.ConditionTrue {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkNodeHangPreCordon patches spec.unschedulable=true onto worker
+// nodes carrying a sustained hang latch (any nodeHangConds entry
+// >=2m — which includes the HardwareCorrupted/GPUHardwareError/
+// InotifyPressure wave conditions — a nodeClockSkewConds latch
+// >=10m, a nodeDiskPreFailConds latch >=15m, and a lastHeartbeatTime
+// fresh enough that the condition's writer is provably alive —
+// a frozen heartbeat warns instead of cordoning) — NHC/SNR will
+// reboot the node, but pods keep scheduling onto it until then. The
+// cordon is stamped passiontech.dev/precordoned-by=node-hang-precordon and
+// the same sweep AUTO-UNCORDONS a stamped node once every latch has
+// cleared — transient recovery, or a post-SNR reboot that came back
+// healthy but kept spec.unschedulable. A stale stamp on a schedulable
+// node (manual uncordon) is dropped so a later deliberate cordon can
+// never inherit the auto-uncordon. The 35% cap stops the guard from
+// unnoding the fleet during a correlated event (bad kernel rollout,
+// storage backend outage).
+func (p *nodeHangCheck) Run(ctx context.Context) probefw.Result {
+	log := logf.FromContext(ctx)
+	now := p.Now()
+	nodes, err := p.AllNodes(ctx)
+	if err != nil {
+		return probefw.Result{Infra: fmt.Errorf("list nodes: %w", err)}
+	}
+	workers, cordoned, nebulaIsolated, nodeOverloaded, storageFabric := 0, 0, 0, 0, 0
+	for i := range nodes {
+		n := &nodes[i]
+		if kube.IsControlPlane(n) {
+			continue
+		}
+		workers++
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NebulaIsolated)); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			nebulaIsolated++
+		}
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.NodeOverloaded)); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			nodeOverloaded++
+		}
+		if c := kube.NodeCondition(n, corev1.NodeConditionType(nodecond.StorageFabricDegraded)); c != nil &&
+			c.Status == corev1.ConditionTrue {
+			storageFabric++
+		}
+	}
+	meshWideNebulaIsolated := nebulaIsolated >= 2 && nebulaIsolated*2 >= workers
+	if meshWideNebulaIsolated {
+		log.Info("mesh-wide NebulaIsolated partition — ignoring NebulaIsolated for node-hang-precordon",
+			"nebulaIsolated", nebulaIsolated, "workers", workers)
+	}
+	smallFleetNodeOverloaded := workers <= 2
+	fleetWideNodeOverloaded := nodeOverloaded >= 2 && nodeOverloaded*2 >= workers
+	if fleetWideNodeOverloaded {
+		log.Info("fleet-wide NodeOverloaded — ignoring NodeOverloaded for node-hang-precordon",
+			"nodeOverloaded", nodeOverloaded, "workers", workers)
+	} else if smallFleetNodeOverloaded && nodeOverloaded > 0 {
+		log.Info("small fleet (<=2 workers) — ignoring NodeOverloaded for node-hang-precordon",
+			"nodeOverloaded", nodeOverloaded, "workers", workers)
+	}
+	ignoreNodeOverloaded := smallFleetNodeOverloaded || fleetWideNodeOverloaded
+	smallFleetStorageFabric := workers <= 1
+	fleetWideStorageFabric := storageFabric >= 2 && storageFabric*2 >= workers
+	if fleetWideStorageFabric {
+		log.Info("fleet-wide StorageFabricDegraded — ignoring StorageFabricDegraded for node-hang-precordon",
+			"storageFabric", storageFabric, "workers", workers)
+	} else if smallFleetStorageFabric && storageFabric > 0 {
+		log.Info("single-worker fleet (<=1 worker) — ignoring StorageFabricDegraded for node-hang-precordon",
+			"storageFabric", storageFabric, "workers", workers)
+	}
+	ignoreStorageFabric := smallFleetStorageFabric || fleetWideStorageFabric
+	var rep probefw.SweepReport
+	var uncordon, staleStamp []string
+	// The full node census backs the counter-series carry-forward —
+	// control-plane nodes are skipped by the check logic but still
+	// count as "exists" for the retire rule.
+	present := make(map[string]bool, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		present[n.Name] = true
+		if kube.IsControlPlane(n) {
+			continue
+		}
+		if n.Spec.Unschedulable {
+			cordoned++
+		}
+		// Auto-uncordon / stale-stamp sweep — only nodes THIS check
+		// cordoned carry the stamp; everything else is left alone.
+		if kube.EffectiveAnno(ctx, n, nodeHangPreCordonAnno) == nodeHangPreCordonValue {
+			switch {
+			case n.Spec.Unschedulable && !nodeHangLatchActive(n, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric):
+				uncordon = append(uncordon, n.Name)
+			case !n.Spec.Unschedulable:
+				staleStamp = append(staleStamp, n.Name)
+			}
+		}
+		latch, stale := nodeHangLatch(n, now, meshWideNebulaIsolated, ignoreNodeOverloaded, ignoreStorageFabric)
+		if stale != "" {
+			// Stale heartbeat = the condition's writer may be dead —
+			// the True value is not cordon evidence, but a dead
+			// reporter is itself worth surfacing (the 2026-11-06
+			// wedge froze these heartbeats fleet-wide).
+			log.Info("WARN: ignoring stale hang condition — "+
+				"condition heartbeat frozen, not cordon evidence",
+				"node", n.Name, "condition", stale,
+				"maxHeartbeatAge", nodeHangCondHeartbeatMaxAge)
+		}
+		if latch != "" {
+			rep.Find(n.Name + ":" + latch)
+		}
+	}
+
+	// Write passes (node_hang_writes.go) — lift our own cordons
+	// first so freed capacity counts toward the 35% ratio, clean
+	// stale stamps, then the ratio-capped cordon pass, then guarded
+	// stateless pod shedding on sustained NodeOverloaded workers.
+	cordoned = p.uncordonCleared(ctx, log, uncordon, cordoned, nodes)
+	p.clearStaleStamps(ctx, log, staleStamp, nodes)
+	p.cordonLatched(ctx, log, &rep, nodes, workers, cordoned, now)
+	p.shedOverloadedNodes(ctx, log, nodes, now)
+	// Complete sweep — retire cordon/uncordon series whose node has
+	// now missed two consecutive censuses (the churn guard; see
+	// hangCounterLedger).
+	p.hangCounters.reconcile(present, func(lv ...string) bool {
+		nodeHangCordonsTotal.DeleteLabelValues(lv[0])
+		return nodeHangUncordonsTotal.DeleteLabelValues(lv[0])
+	})
+	return rep.Verdict("nodes hanging with a pre-reboot latch: ", ", ")
+}
+
+// uncordonCleared lifts the cordon this check stamped on nodes
+// whose latches all cleared (transient recovery, or a post-SNR
+// reboot that came back healthy but kept spec.unschedulable). Runs
+// BEFORE the cordon pass so freed capacity counts toward the 35%
+// ratio. Returns the updated cordoned-worker count.
+func (p *nodeHangCheck) uncordonCleared(ctx context.Context, log logr.Logger,
+	uncordon []string, cordoned int, nodes []corev1.Node) int {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	now := p.Now()
+	slices.Sort(uncordon)
+	nodesDirty := false
+	for _, name := range uncordon {
+		target := kube.NodeByName(nodes, name)
+		payload, err := kube.MergePatchAnnos(map[string]any{
+			nodeHangPreCordonAnno: nil, // merge-patch delete — lift our stamp
+		})
+		if err == nil {
+			// The spec half rides ahead of the annotations doc so
+			// the cordon lift and the stamp delete land in ONE merge
+			// patch — bytes identical to the hand-marshalled shape.
+			payload = append([]byte(`{"spec":{"unschedulable":false},`),
+				payload[1:]...)
+		}
+		if err != nil {
+			p.IncError(ctx)
+			log.Error(err, "hang precordon uncordon patch marshal failed", "node", name)
+			continue
+		}
+		var obj metav1.Object
+		if target != nil {
+			obj = target
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    obj,
+			Action: "node-hang-uncordon",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
+			p.IncError(ctx)
+			log.Error(perr, "hang precordon uncordon patch failed", "node", name)
+			continue
+		}
+		if !executed {
+			continue
+		}
+		nodesDirty = true
+		if target != nil {
+			// Record the stamp lift on the sweep overlay — a later
+			// check reading EffectiveAnno must not resurrect the
+			// cleared stamp off the pre-patch snapshot.
+			kube.RecordAnnoPatch(ctx, target, payload)
+		}
+		cordoned--
+		nodeHangUncordonsTotal.WithLabelValues(name).Inc()
+		p.hangCounters.mark(name)
+		log.Info("UNCORDON: node hang condition cleared",
+			"node", name)
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+	}
+	return cordoned
+}
+
+// clearStaleStamps drops the precordon stamp from schedulable
+// nodes — a stamp left behind by a manual `kubectl uncordon` is
+// ours to clean, otherwise a later deliberate cordon would inherit
+// the auto-uncordon.
+func (p *nodeHangCheck) clearStaleStamps(ctx context.Context, log logr.Logger,
+	staleStamp []string, nodes []corev1.Node) {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	now := p.Now()
+	slices.Sort(staleStamp)
+	nodesDirty := false
+	for _, name := range staleStamp {
+		target := kube.NodeByName(nodes, name)
+		payload, err := kube.MergePatchAnnos(map[string]any{
+			nodeHangPreCordonAnno: nil,
+		})
+		if err != nil {
+			p.IncError(ctx)
+			log.Error(err, "hang precordon stale-stamp patch marshal failed", "node", name)
+			continue
+		}
+		var obj metav1.Object
+		if target != nil {
+			obj = target
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    obj,
+			Action: "node-hang-clear-stale-stamp",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
+			p.IncError(ctx)
+			log.Error(perr, "hang precordon stale-stamp patch failed", "node", name)
+			continue
+		}
+		if !executed {
+			continue
+		}
+		nodesDirty = true
+		if target != nil {
+			kube.RecordAnnoPatch(ctx, target, payload)
+		}
+		log.Info("CORDON STAMP CLEARED: schedulable node carried a stale pre-cordon annotation",
+			"node", name)
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node annotations changed — drop the node census, arm a CS re-read
+	}
+}
+
+// nodeHangLocalRemediationLease matches node-host-agent's
+// LocalRemediationLease / heal.localRemediationLease: L3 yields
+// precordoning while L1 is actively remediating within its 3m lease.
+const nodeHangLocalRemediationLease = 3 * time.Minute
+
+func nodeLocalRemediationActive(ctx context.Context, n *corev1.Node, now time.Time) bool {
+	if until, ok := kube.AnnoTimeCtx(ctx, n, nodecond.AnnoLocalRemediationUntil); ok &&
+		until.After(now) {
+		return true
+	}
+	if c := kube.NodeCondition(n, nodecond.CondLocalRemediation); c != nil &&
+		c.Status == corev1.ConditionTrue &&
+		kube.CondHeartbeatLive(c, nodeHangLocalRemediationLease, now) {
+		return true
+	}
+	return false
+}
+
+// cordonLatched patches spec.unschedulable=true + the precordon
+// stamp onto every latch-positive, still-schedulable worker —
+// bounded by the 35% cordoned-worker ratio so the guard cannot
+// unnode the fleet during a correlated event (bad kernel rollout,
+// storage backend outage). Returns the updated cordoned count.
+func (p *nodeHangCheck) cordonLatched(ctx context.Context, log logr.Logger,
+	rep *probefw.SweepReport, nodes []corev1.Node, workers, cordoned int,
+	now time.Time) int {
+	ctx = heal.WithModuleIfUnset(ctx, CheckNameNodeHang)
+	nodesDirty := false
+	for _, entry := range rep.Sorted() {
+		name, _, _ := strings.Cut(entry, ":")
+		target := kube.NodeByName(nodes, name)
+		if target == nil || target.Spec.Unschedulable {
+			continue
+		}
+		if nodeLocalRemediationActive(ctx, target, now) {
+			log.Info("YIELD: node-host-agent local remediation in flight — precordon deferred",
+				"node", name, "condition", entry)
+			continue
+		}
+		// Cap invariant: after this cordon at most
+		// max(1, floor(nodeHangMaxCordonedRatio*workers)) workers
+		// are cordoned. The post-increment count (cordoned+1) is
+		// what must stay inside the ratio — testing the
+		// pre-increment count with >= let the fleet reach exactly
+		// 35%+one, over-cap by one. The cordoned==0 exception lets
+		// the FIRST cordon through regardless of ratio, so a
+		// 2-worker cluster (floor(0.35*2)=0) keeps pre-cordon
+		// ability: without it a 2-node fleet could never precordon.
+		if workers > 0 && cordoned > 0 &&
+			float64(cordoned+1)/float64(workers) > nodeHangMaxCordonedRatio {
+			log.Info("skip precordon: cordoned-worker ratio at cap — refusing to unnode the fleet",
+				"cordoned", cordoned, "workers", workers)
+			continue
+		}
+		payload, err := kube.MergePatchAnnos(map[string]any{
+			nodeHangPreCordonAnno: nodeHangPreCordonValue,
+		})
+		if err == nil {
+			// Same one-patch shape as the uncordon half — the spec
+			// write ahead of the annotations doc keeps the ported
+			// byte order.
+			payload = append([]byte(`{"spec":{"unschedulable":true},`),
+				payload[1:]...)
+		}
+		if err != nil {
+			p.IncError(ctx)
+			log.Error(err, "hang precordon patch marshal failed", "node", name)
+			continue
+		}
+		executed, perr := heal.PatchObject(ctx, heal.MutationOpts{
+			CS:     p.CS,
+			Obj:    target,
+			Action: "node-hang-precordon",
+			Now:    now,
+		}, func(pctx context.Context) error {
+			_, err := p.CS.CoreV1().Nodes().Patch(pctx, name,
+				types.MergePatchType, payload, metav1.PatchOptions{})
+			return err
+		})
+		if perr != nil {
+			p.IncError(ctx)
+			log.Error(perr, "hang precordon patch failed", "node", name)
+			continue
+		}
+		if !executed {
+			continue
+		}
+		nodesDirty = true
+		// Record the landed stamp on the sweep overlay — later
+		// checks must see the cordon evidence this pass wrote.
+		kube.RecordAnnoPatch(ctx, target, payload)
+		cordoned++
+		nodeHangCordonsTotal.WithLabelValues(name).Inc()
+		p.hangCounters.mark(name)
+		log.Info("CORDON: node carrying a sustained hang latch — unschedulable before NHC/SNR reboots it",
+			"node", name, "condition", entry)
+	}
+	if nodesDirty {
+		p.InvalidateNodes(ctx) // node spec changed — drop the node census, arm a CS re-read
+	}
+	return cordoned
+}

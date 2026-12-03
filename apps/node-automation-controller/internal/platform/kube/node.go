@@ -256,6 +256,16 @@ func PatchNodeLabels(ctx context.Context, cs kubernetes.Interface, name string, 
 	return err
 }
 
+// NodeByName returns a pointer to the named node in nodes, or nil.
+func NodeByName(nodes []corev1.Node, name string) *corev1.Node {
+	for i := range nodes {
+		if nodes[i].Name == name {
+			return &nodes[i]
+		}
+	}
+	return nil
+}
+
 // ListNodes is the single place node listing happens (RBAC: cluster
 // get/list/watch on nodes). Paged like every cluster-wide list —
 // Node objects are the fattest typed payload any module pulls.

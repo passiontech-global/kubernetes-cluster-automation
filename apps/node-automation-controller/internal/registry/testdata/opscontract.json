@@ -1511,6 +1511,10 @@
       "value": "passiontech.dev/aws-cni-ipam-exhausted"
     },
     {
+      "key": "TaintZoneGrayFailure",
+      "value": "passiontech.dev/zone-gray-failure"
+    },
+    {
       "key": "AnnoFluentConfigHash",
       "value": "fluent.io/config-hash"
     },

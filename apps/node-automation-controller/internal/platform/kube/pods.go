@@ -212,3 +212,18 @@ func PodStartupSince(pod *corev1.Pod) time.Time {
 	}
 	return since
 }
+
+// IsDNSPod reports whether pod is a CoreDNS or node-local-dns pod by name
+// prefix or standard Kubernetes DNS app labels.
+func IsDNSPod(pod *corev1.Pod) bool {
+	if strings.HasPrefix(pod.Name, "coredns-") ||
+		strings.HasPrefix(pod.Name, "node-local-dns-") {
+		return true
+	}
+	switch pod.Labels["k8s-app"] {
+	case "kube-dns", "node-local-dns":
+		return true
+	}
+	return pod.Labels["app.kubernetes.io/name"] == "coredns" ||
+		pod.Labels["app.kubernetes.io/name"] == "node-local-dns"
+}

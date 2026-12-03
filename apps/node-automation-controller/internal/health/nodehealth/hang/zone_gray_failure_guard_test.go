@@ -1,0 +1,511 @@
+package hang
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
+)
+
+func zoneGrayTestWorker(name, zone string, ready bool, extraConds ...corev1.NodeCondition) *corev1.Node {
+	readyStatus := corev1.ConditionTrue
+	if !ready {
+		readyStatus = corev1.ConditionFalse
+	}
+	conds := []corev1.NodeCondition{{Type: corev1.NodeReady, Status: readyStatus}}
+	conds = append(conds, extraConds...)
+	labels := map[string]string{}
+	if zone != "" {
+		labels[corev1.LabelTopologyZone] = zone
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		Status:     corev1.NodeStatus{Conditions: conds},
+	}
+}
+
+func zoneGrayTestCP(name, zone string) *corev1.Node {
+	n := zoneGrayTestWorker(name, zone, false)
+	n.Labels["node-role.kubernetes.io/control-plane"] = ""
+	return n
+}
+
+func TestZoneGrayFailureGuardDetectionAndHoldoff(t *testing.T) {
+	t.Run("fewer than 2 zones skipped gracefully", func(t *testing.T) {
+		w1 := zoneGrayTestWorker("w1", "az-a", false)
+		w2 := zoneGrayTestWorker("w2", "az-a", false)
+		cs := fake.NewSimpleClientset(w1, w2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		chk := chkPZoneGrayFailureGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if !res.Pass || res.Infra != nil {
+			t.Fatalf("expected PASS on single-zone cluster, got %+v", res)
+		}
+	})
+
+	t.Run("below 50 percent degraded ratio in zone skipped", func(t *testing.T) {
+		// az-a has 1/3 degraded (33% < 50%); az-b & az-c healthy.
+		nodes := []corev1.Node{
+			*zoneGrayTestWorker("a1", "az-a", false),
+			*zoneGrayTestWorker("a2", "az-a", true),
+			*zoneGrayTestWorker("a3", "az-a", true),
+			*zoneGrayTestWorker("b1", "az-b", true),
+			*zoneGrayTestWorker("c1", "az-c", true),
+		}
+		cs := fake.NewSimpleClientset(&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4])
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(15*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected PASS when degraded ratio < 50%%, got %+v", res)
+		}
+	})
+
+	t.Run("holdoff below 10m passes, >=10m triggers alert and Warning event", func(t *testing.T) {
+		// az-a has 2/2 degraded (DiskSlowIO + CoreDNSUpstreamDegraded), az-b & az-c healthy.
+		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
+			Type: corev1.NodeConditionType(nodecond.DiskSlowIO), Status: corev1.ConditionTrue,
+		})
+		a2 := zoneGrayTestWorker("a2", "az-a", true, corev1.NodeCondition{
+			Type: corev1.NodeConditionType("CoreDNSUpstreamDegraded"), Status: corev1.ConditionTrue,
+		})
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		cs := fake.NewSimpleClientset(a1, a2, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		// t=0: first seen -> PASS.
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("t=0 expected PASS during holdoff, got %+v", res)
+		}
+		// t=9m: still inside 10m holdoff -> PASS.
+		probetest.FreezeNow(p, base.Add(9*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
+			t.Fatalf("t=9m expected PASS during holdoff, got %+v", res)
+		}
+		// t=10m: sustained -> FAIL + ZoneGrayFailureDetected Warning event.
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatal("t=10m expected FAIL for sustained zone gray failure")
+		}
+		if !strings.Contains(res.Why, "az-a (2/2 workers degraded)") {
+			t.Fatalf("unexpected Why: %s", res.Why)
+		}
+		if m := probetest.FindMetric(t, "node_automation_zone_gray_failure", map[string]string{"zone": "az-a"}); m == nil || m.GetGauge().GetValue() != 1 {
+			t.Fatalf("expected zone_gray_failure=1 for az-a, got %v", m)
+		}
+		evs, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
+		if len(evs.Items) != 1 || evs.Items[0].Reason != zoneGrayEventReason {
+			t.Fatalf("expected 1 ZoneGrayFailureDetected event, got %+v", evs.Items)
+		}
+	})
+
+	t.Run("fewer than 2 healthy zones remaining does NOT trigger zone gray-failure", func(t *testing.T) {
+		// 3 zones, but 2 zones degraded -> only 1 healthy zone (<2) -> fleet issue, not zone gray-failure.
+		a1 := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", false)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		cs := fake.NewSimpleClientset(a1, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(15*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if !res.Pass {
+			t.Fatalf("expected PASS when <2 healthy zones exist, got %+v", res)
+		}
+	})
+
+	t.Run("PromQL per-node error correlation and CrashLoop pod ratio", func(t *testing.T) {
+		// a1 degraded via PromQL error sample, a2 degraded via 2/2 CrashLoop pods.
+		a1 := zoneGrayTestWorker("a1", "az-a", true)
+		a2 := zoneGrayTestWorker("a2", "az-a", true)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		p1 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "p1"},
+			Spec:       corev1.PodSpec{NodeName: "a2"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "c",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				}},
+			},
+		}
+		p2 := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "p2"},
+			Spec:       corev1.PodSpec{NodeName: "a2"},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"node":"a1"},"value":[1700000000,"5.2"]}]}}`))
+		}))
+		defer srv.Close()
+
+		cs := fake.NewSimpleClientset(a1, a2, b1, c1, p1, p2)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		p.Cfg.HTTPContent.URL = srv.URL + "/health"
+		base := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass || !strings.Contains(res.Why, "az-a (2/2 workers degraded)") {
+			t.Fatalf("expected az-a degraded via PromQL + pod ratio, got %+v", res)
+		}
+	})
+}
+
+func TestZoneGrayFailureGuardSheddingAndRecovery(t *testing.T) {
+	t.Run("default-on shedding taints workers ONLY (never CP), enforces max-1-zone cap, auto-untaints after 15m recovery", func(t *testing.T) {
+		cpA := zoneGrayTestCP("cp-a", "az-a")
+		a1 := zoneGrayTestWorker("a1", "az-a", true, corev1.NodeCondition{
+			Type: corev1.NodeConditionType(nodecond.NebulaSlowpath), Status: corev1.ConditionTrue,
+		})
+		a2 := zoneGrayTestWorker("a2", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		cs := fake.NewSimpleClientset(cpA, a1, a2, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL at t=10m")
+		}
+
+		// Control plane must NEVER be tainted; workers in az-a MUST be tainted PreferNoSchedule.
+		gotCP, _ := cs.CoreV1().Nodes().Get(t.Context(), "cp-a", metav1.GetOptions{})
+		if kube.HasTaint(gotCP.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("control-plane node must NEVER receive zone-gray-failure taint")
+		}
+		for _, wName := range []string{"a1", "a2"} {
+			gotW, _ := cs.CoreV1().Nodes().Get(t.Context(), wName, metav1.GetOptions{})
+			if !kube.HasTaint(gotW.Spec.Taints, zoneGrayTaintKey) {
+				t.Fatalf("expected worker %s in az-a to carry taint %s", wName, zoneGrayTaintKey)
+			}
+			for _, tt := range gotW.Spec.Taints {
+				if tt.Key == zoneGrayTaintKey && tt.Effect != corev1.TaintEffectPreferNoSchedule {
+					t.Fatalf("expected PreferNoSchedule effect, got %s", tt.Effect)
+				}
+			}
+		}
+
+		// Now add az-d healthy and degrade az-b: max-1-zone cap must block shedding az-b while az-a is tainted!
+		d1 := zoneGrayTestWorker("d1", "az-d", true)
+		_, _ = cs.CoreV1().Nodes().Create(t.Context(), d1, metav1.CreateOptions{})
+		gotB1, _ := cs.CoreV1().Nodes().Get(t.Context(), "b1", metav1.GetOptions{})
+		gotB1.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotB1, metav1.UpdateOptions{})
+
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(22*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		gotB1, _ = cs.CoreV1().Nodes().Get(t.Context(), "b1", metav1.GetOptions{})
+		if kube.HasTaint(gotB1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("max-1-zone cap must prevent shedding az-b while az-a is still tainted")
+		}
+
+		// Recover az-a workers and disable SHED_ENABLED -> auto-untaint MUST still recover after 15m!
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "false")
+		chk2 := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		// Carry over az-a recovery test on a check with shedEnabled=false.
+		for _, wName := range []string{"a1", "a2"} {
+			gotW, _ := cs.CoreV1().Nodes().Get(t.Context(), wName, metav1.GetOptions{})
+			gotW.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotW, metav1.UpdateOptions{})
+		}
+		// Restore b1 healthy too.
+		gotB1.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotB1, metav1.UpdateOptions{})
+
+		recoverBase := base.Add(30 * time.Minute)
+		probetest.FreezeNow(p, recoverBase)
+		_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+
+		// At +14m, taint must still remain.
+		probetest.FreezeNow(p, recoverBase.Add(14*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if !kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("taint should remain before 15m recovery duration")
+		}
+
+		// At +15m, taint MUST be removed even with SHED_ENABLED=false.
+		probetest.FreezeNow(p, recoverBase.Add(15*time.Minute))
+		res = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		if !res.Pass {
+			t.Fatalf("expected PASS after recovery, got %+v", res)
+		}
+		for _, wName := range []string{"a1", "a2"} {
+			gotW, _ := cs.CoreV1().Nodes().Get(t.Context(), wName, metav1.GetOptions{})
+			if kube.HasTaint(gotW.Spec.Taints, zoneGrayTaintKey) {
+				t.Fatalf("expected taint removed from %s after >=15m recovery", wName)
+			}
+		}
+	})
+
+	t.Run("shedding blocked when cluster has fewer than 3 zones", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+
+		// Only 2 zones (az-a degraded, az-b healthy) -> alert allowed? Wait: <2 healthy zones
+		// won't even alert, and even if 2 healthy zones were somehow counted, <3 zones blocks shedding.
+		a1 := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		cs := fake.NewSimpleClientset(a1, b1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 14, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(15*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("2-zone cluster must NEVER shed a zone")
+		}
+	})
+
+	t.Run("taint-only control-plane node excluded and unrelated worker taints preserved", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+
+		// Control-plane identified by taint only (no node-role label).
+		cpTaintOnly := zoneGrayTestWorker("cp-taint", "az-a", false)
+		cpTaintOnly.Spec.Taints = []corev1.Taint{{
+			Key:    "node-role.kubernetes.io/control-plane",
+			Effect: corev1.TaintEffectNoSchedule,
+		}}
+		a1 := zoneGrayTestWorker("a1", "az-a", false)
+		a1.Spec.Taints = []corev1.Taint{{Key: "dedicated", Value: "gpu", Effect: corev1.TaintEffectNoSchedule}}
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		cs := fake.NewSimpleClientset(cpTaintOnly, a1, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		base := time.Date(2026, 11, 25, 15, 0, 0, 0, time.UTC)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if !chk.shedEnabled {
+			t.Fatal("expected NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED default true")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		gotCP, _ := cs.CoreV1().Nodes().Get(t.Context(), "cp-taint", metav1.GetOptions{})
+		if kube.HasTaint(gotCP.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("taint-only control-plane node must NEVER receive zone-gray-failure taint")
+		}
+		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if !kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) || !kube.HasTaint(gotA1.Spec.Taints, "dedicated") {
+			t.Fatalf("expected both dedicated and zone-gray-failure taints on a1, got %+v", gotA1.Spec.Taints)
+		}
+
+		// Recover a1 and verify dedicated taint remains after zone-gray-failure untaints.
+		gotA1.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotA1, metav1.UpdateOptions{})
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(27*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+
+		gotA1, _ = cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) || !kube.HasTaint(gotA1.Spec.Taints, "dedicated") {
+			t.Fatalf("expected zone-gray-failure removed while preserving dedicated taint, got %+v", gotA1.Spec.Taints)
+		}
+	})
+
+	t.Run("single broken app rollout CrashLoopBackOff does not degrade workers; 403 taint refunds fleet grant", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+		base := time.Date(2026, 11, 25, 16, 0, 0, 0, time.UTC)
+
+		a1 := zoneGrayTestWorker("a1", "az-a", true)
+		a2 := zoneGrayTestWorker("a2", "az-a", true)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+
+		mkCrashPod := func(ns, name, node, rsName string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: ns,
+					Name:      name,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rsName,
+						UID: "rs-uid", Controller: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{NodeName: node},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name:  "app",
+						State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+					}},
+				},
+			}
+		}
+
+		// Two CrashLoop pods on each worker in az-a, but ALL from ONE broken Deployment rollout ("web").
+		p1 := mkCrashPod("apps", "web-1", "a1", "web-7b9c4d8f")
+		p2 := mkCrashPod("apps", "web-2", "a1", "web-8c9d5e1a")
+		p3 := mkCrashPod("apps", "web-3", "a2", "web-7b9c4d8f")
+		p4 := mkCrashPod("apps", "web-4", "a2", "web-8c9d5e1a")
+
+		csSingle := fake.NewSimpleClientset(a1, a2, b1, c1, p1, p2, p3, p4)
+		pSingle := probetest.NewDeps(csSingle, probetest.OpDyn())
+		probetest.FreezeNow(pSingle, base)
+		chkSingle := NewZoneGrayFailureGuardCheck(pSingle).(*zoneGrayFailureGuardCheck)
+		_ = probetest.Drive(t, t.Context(), chkSingle.Deps, chkSingle)
+		probetest.FreezeNow(pSingle, base.Add(15*time.Minute))
+		if res := probetest.Drive(t, t.Context(), chkSingle.Deps, chkSingle); !res.Pass {
+			t.Fatalf("single broken app rollout must NOT taint/flag zone, got %+v", res)
+		}
+
+		// Now test 403 on all node taint patches refunds fleet grant.
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		a1Cond := zoneGrayTestWorker("a1", "az-a", false)
+		cs403 := fake.NewSimpleClientset(a1Cond, b1, c1)
+		cs403.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("nodes"), "a1", errors.New("forbidden"))
+		})
+		p403 := probetest.NewDeps(cs403, probetest.OpDyn())
+		probetest.FreezeNow(p403, base)
+		chk403 := NewZoneGrayFailureGuardCheck(p403).(*zoneGrayFailureGuardCheck)
+
+		_ = probetest.Drive(t, t.Context(), chk403.Deps, chk403)
+		probetest.FreezeNow(p403, base.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk403.Deps, chk403)
+
+		proceed, _ := chk403.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: base.Add(11 * time.Minute)})
+		if !proceed {
+			t.Fatal("expected fleet budget refunded when patched == 0 (all patches returned 403)")
+		}
+	})
+
+	t.Run("real 500 API error does not refund fleet grant and increments error", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "true")
+		base := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
+		heal.ConfigureBudget(1, time.Hour)
+		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
+
+		a1Cond := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		cs500 := fake.NewSimpleClientset(a1Cond, b1, c1)
+		cs500.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd timeout"))
+		})
+		p500 := probetest.NewDeps(cs500, probetest.OpDyn())
+		probetest.FreezeNow(p500, base)
+		chk500 := NewZoneGrayFailureGuardCheck(p500).(*zoneGrayFailureGuardCheck)
+
+		_ = probetest.Drive(t, t.Context(), chk500.Deps, chk500)
+		t2 := base.Add(11 * time.Minute)
+		probetest.FreezeNow(p500, t2)
+		beforeErrs := probetest.CounterSnapshot(t, p500.Name)
+		_ = probetest.Drive(t, t.Context(), chk500.Deps, chk500)
+
+		probetest.AssertCounterDelta(t, p500.Name, beforeErrs, 1)
+		if proceed, _ := chk500.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: t2}); proceed {
+			t.Fatal("real 500 API error must NOT refund fleet budget grant")
+		}
+	})
+
+	t.Run("shedding disabled via false detects gray failure without tainting", func(t *testing.T) {
+		t.Setenv("NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED", "false")
+		base := time.Date(2026, 11, 25, 18, 0, 0, 0, time.UTC)
+
+		a1 := zoneGrayTestWorker("a1", "az-a", false)
+		b1 := zoneGrayTestWorker("b1", "az-b", true)
+		c1 := zoneGrayTestWorker("c1", "az-c", true)
+		cs := fake.NewSimpleClientset(a1, b1, c1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPZoneGrayFailureGuardCheck := NewZoneGrayFailureGuardCheck(p).(*zoneGrayFailureGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPZoneGrayFailureGuardCheck
+		if chk.shedEnabled {
+			t.Fatal("expected shedEnabled=false when opted out")
+		}
+
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if res.Pass {
+			t.Fatal("expected FAIL even when shedding opted out")
+		}
+		gotA1, _ := cs.CoreV1().Nodes().Get(t.Context(), "a1", metav1.GetOptions{})
+		if kube.HasTaint(gotA1.Spec.Taints, zoneGrayTaintKey) {
+			t.Fatal("must NOT taint worker when NODE_AUTOMATION_ZONE_GRAY_SHED_ENABLED=false")
+		}
+	})
+}

@@ -101,17 +101,16 @@ byte-stable with the shell-operator alerts).
   `errors.Join` of the duty errors). Check-side, the `health/`
   domains split per product once a family is self-contained:
   `health/datastore/{dragonfly,kafka,nats,percona,postgres,rabbitmq,scylla}`,
-  `health/gitops/olm`, `health/nethealth/{cilium,cloudflared,gateway,linkerd,liqo}`,
+  `health/gitops/olm`, `health/nethealth/{cilium,cloudflared,connectionskew,coredns,gateway,linkerd,liqo,routing,services}`,
+  `health/nodehealth/{aiworkload,autoscaler,hang,lifecycle}`,
   `health/storage/{localpv,pvc}`, `health/watchdogs/{apiserver,cronjob,leases,resources,rollout,security,sprawl}`,
-  plus the direct `health/nodehealth` and `health/ported` domains;
+  plus the direct `health/ported` domain;
   `health/clusterhealthprobes` is the sweep module itself and
   `health/probetest` is sanctioned test scaffolding shared across
-  sibling packages. Each product subpackage holds its checks + a
-  mini `harness_test.go` (own `harnessChecks` roster) behind the
-  registry rows, while the parent package keeps the shared helpers
-  (downscaler/site-skew/db-operator/masterless in datastore;
-  config + tunnel/linkerd-guard/coredns/zone-starvation checks in
-  nethealth); `health/nethealth/linkerd` is the oldest such
+  sibling packages. Each domain subpackage holds its checks
+  behind the registry rows, while the parent package keeps any shared helpers
+  (downscaler/site-skew/db-operator/masterless in datastore);
+  `health/nethealth/linkerd` is the oldest such
   subpackage (the linkerd checks + their shared markers behind one
   facade with `NewX` constructors — registry rows point there, duty
   logic stays out of the nethealth root). The 32 Setup rows and 142
