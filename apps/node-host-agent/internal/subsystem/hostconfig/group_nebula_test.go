@@ -1437,3 +1437,124 @@ func TestNebulaRoutingNeverFlushesKernelReservedTables(t *testing.T) {
 		t.Fatalf("flushed tables = %v, want ONLY [188] (must never flush 254/main or 255/local)", st.flushed)
 	}
 }
+
+func TestNebulaRoutingRefusesReservedConfiguredTables(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  string
+	}{
+		{"pub=254(main)", "interdc_nebula_table_pub: \"254\"\n"},
+		{"marker=255(local)", "interdc_nebula_table_marker: \"255\"\n"},
+		{"pub=0(unspec)", "interdc_nebula_table_pub: \"0\"\n"},
+		{"marker=253(default)", "interdc_nebula_table_marker: \"253\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := writeVarsDir(t, tc.cfg)
+			sr := newScripted(nil, nil)
+			nl, st := newFakeNebulaNetlink()
+			r, err := New(Config{
+				NodeName: "node-b", HostRoot: t.TempDir(),
+				VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := loadCyc(t, r, vars, "node-b")
+			c.nebulaRouting()
+			c.sweepDisabledNebulaNetlink(c.tablePub(), c.tableMark(), c.markerBase())
+			if len(st.flushed) != 0 || len(st.defaultAdds) != 0 || len(st.added) != 0 || len(st.deleted) != 0 {
+				t.Fatalf("reserved table config mutated netlink: flushed=%v defaultAdds=%v added=%v deleted=%v",
+					st.flushed, st.defaultAdds, st.added, st.deleted)
+			}
+		})
+	}
+}
+
+func TestNebulaRoutingStaleRuleCleanupPreservesReservedTables(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	seedRules := []netlinkx.Rule{
+		newIPv4Rule(0, 255),     // kernel local
+		newIPv4Rule(32766, 254), // kernel main
+		newIPv4Rule(32767, 253), // kernel default
+		func() netlinkx.Rule {
+			ru := newIPv4Rule(1500, 254)
+			ru.Dst = parseIPv4Net("10.0.1.10")
+			return ru
+		}(),
+		func() netlinkx.Rule {
+			ru := newIPv4Rule(1490, 254)
+			ru.Dst = parseIPv4Net("172.29.0.0/24")
+			return ru
+		}(),
+		func() netlinkx.Rule {
+			ru := newIPv4Rule(1500, 102)
+			ru.Dst = parseIPv4Net("10.0.1.10")
+			return ru
+		}(),
+		func() netlinkx.Rule {
+			ru := newIPv4Rule(1490, 103)
+			ru.Dst = parseIPv4Net("172.29.0.0/24")
+			return ru
+		}(),
+	}
+	nl, st := newFakeNebulaNetlink(seedRules...)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").nebulaRouting()
+
+	var del102, del103 bool
+	for _, ru := range st.deleted {
+		if netlinkx.IsReservedRouteTable(ru.Table) {
+			t.Fatalf("deleted rule targeting kernel reserved table: %+v", ru)
+		}
+		if ru.Priority == 0 || ru.Priority == 32766 || ru.Priority == 32767 {
+			t.Fatalf("deleted kernel built-in rule: %+v", ru)
+		}
+		if ru.Priority == 1500 && ru.Table == 102 {
+			del102 = true
+		}
+		if ru.Priority == 1490 && ru.Table == 103 {
+			del103 = true
+		}
+	}
+	if !del102 || !del103 {
+		t.Fatalf("stale custom-table rules not pruned: del102=%v del103=%v deleted=%+v", del102, del103, st.deleted)
+	}
+}
+
+func TestNebulaUpScriptGuardsReservedTableFlush(t *testing.T) {
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").groupNebula()
+	up := hostRead(t, r, "/etc/nebula/interdc/nebula-up.sh")
+	if !strings.Contains(up, `0|252|253|254|255|"$PUB"|"$MARK"`) {
+		t.Fatalf("nebula-up.sh missing reserved-table flush guard:\n%s", up)
+	}
+}
+
+func TestSameTCPRuleChecksTable(t *testing.T) {
+	a := tcpPortBypassRules("22")[0]
+	b := a
+	if !sameTCPRule(a, b) {
+		t.Fatal("identical TCP bypass rules did not match")
+	}
+	b.Table = 100
+	if sameTCPRule(a, b) {
+		t.Fatal("TCP bypass rules with different tables falsely matched")
+	}
+}

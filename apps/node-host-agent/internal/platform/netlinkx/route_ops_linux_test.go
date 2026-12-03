@@ -1,12 +1,15 @@
-// route_ops_linux_test.go — tests guarding Linux kernel reserved routing tables
-// (unspec, compat, default, main, local) against flush or overwrite.
+// route_ops_linux_test.go — tests guarding Linux kernel reserved routing
+// tables (unspec, compat, default, main, local), built-in policy rules,
+// host route deletes, and loopback interface protection.
 package netlinkx
 
 import (
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +33,129 @@ func TestReservedRouteTablesRefused(t *testing.T) {
 			t.Fatalf("RouteReplaceDefault(1, %d) = %v, want refusal error", tbl, err)
 		}
 	}
-	for _, custom := range []int{100, 101, 251, 256, 1000} {
+	for _, custom := range []int{1, 100, 101, 251, 256, 1000} {
 		if IsReservedRouteTable(custom) {
 			t.Fatalf("IsReservedRouteTable(%d) = true, want false", custom)
+		}
+	}
+}
+
+func TestFilterCustomDevTablesExcludesReserved(t *testing.T) {
+	// Realistic Linux netlink route dump for a Nebula tunnel interface (neb1):
+	// kernel always attaches connected/local routes in main(254) and local(255)
+	// alongside custom policy routing tables (100, 101, stale 102, 188).
+	dump := []netlink.Route{
+		{Table: unix.RT_TABLE_UNSPEC},
+		{Table: unix.RT_TABLE_MAIN},
+		{Table: unix.RT_TABLE_LOCAL},
+		{Table: unix.RT_TABLE_DEFAULT},
+		{Table: unix.RT_TABLE_COMPAT},
+		{Table: 188},
+		{Table: 100},
+		{Table: 102},
+		{Table: 101},
+		{Table: 102}, // duplicate
+		{Table: unix.RT_TABLE_MAIN},
+	}
+	got := filterCustomDevTables(dump)
+	want := []int{100, 101, 102, 188}
+	if !slices.Equal(got, want) {
+		t.Fatalf("filterCustomDevTables() = %v, want %v", got, want)
+	}
+}
+
+func TestProtectedKernelRulesRefused(t *testing.T) {
+	mkRule := func(prio, table int) Rule {
+		r := *NewRule()
+		r.Family = unix.AF_INET
+		r.Priority = prio
+		r.Table = table
+		return r
+	}
+
+	protected := []struct {
+		name string
+		rule Rule
+	}{
+		{"pref 0 lookup local", mkRule(0, unix.RT_TABLE_LOCAL)},
+		{"pref 32766 lookup main", mkRule(32766, unix.RT_TABLE_MAIN)},
+		{"pref 32767 lookup default", mkRule(32767, unix.RT_TABLE_DEFAULT)},
+		{"custom pref lookup local", func() Rule {
+			r := mkRule(1500, unix.RT_TABLE_LOCAL)
+			r.Dst = &net.IPNet{IP: net.ParseIP("10.0.0.1").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+		{"unqualified lookup main", mkRule(1400, unix.RT_TABLE_MAIN)},
+		{"unqualified lookup unspec", mkRule(1400, unix.RT_TABLE_UNSPEC)},
+	}
+	for _, tc := range protected {
+		if !IsProtectedKernelRule(tc.rule) {
+			t.Errorf("%s: IsProtectedKernelRule = false, want true", tc.name)
+		}
+		if err := RuleDel(1, tc.rule); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("%s: RuleDel = %v, want refusal error", tc.name, err)
+		}
+	}
+
+	// Legitimate targeted rules that hostconfig manages must NOT be blocked.
+	allowed := []struct {
+		name string
+		rule Rule
+	}{
+		{"pref 1499 tcp dport bypass", func() Rule {
+			r := mkRule(1499, unix.RT_TABLE_MAIN)
+			r.IPProto = unix.IPPROTO_TCP
+			r.Dport = NewRulePortRange(22, 22)
+			return r
+		}()},
+		{"pref 1400 fwmark bypass", func() Rule {
+			r := mkRule(1400, unix.RT_TABLE_MAIN)
+			r.Mark = 0x1000
+			return r
+		}()},
+		{"pref 1500 overlay target", func() Rule {
+			r := mkRule(1500, 100)
+			r.Dst = &net.IPNet{IP: net.ParseIP("10.0.1.10").To4(), Mask: net.CIDRMask(32, 32)}
+			return r
+		}()},
+		{"pref 1490 marker cidr", func() Rule {
+			r := mkRule(1490, 101)
+			r.Dst = &net.IPNet{IP: net.ParseIP("172.29.0.0").To4(), Mask: net.CIDRMask(24, 32)}
+			return r
+		}()},
+	}
+	for _, tc := range allowed {
+		if IsProtectedKernelRule(tc.rule) {
+			t.Errorf("%s: IsProtectedKernelRule = true, want false", tc.name)
+		}
+	}
+}
+
+func TestRouteDelHostGuards(t *testing.T) {
+	cases := []struct {
+		name  string
+		ip    net.IP
+		table int
+	}{
+		{"local table", net.ParseIP("10.0.1.10"), unix.RT_TABLE_LOCAL},
+		{"unspec table", net.ParseIP("10.0.1.10"), unix.RT_TABLE_UNSPEC},
+		{"negative table", net.ParseIP("10.0.1.10"), -1},
+		{"zero ip", net.IPv4zero, unix.RT_TABLE_MAIN},
+		{"loopback ip", net.ParseIP("127.0.0.1"), unix.RT_TABLE_MAIN},
+		{"ipv6", net.ParseIP("::1"), unix.RT_TABLE_MAIN},
+		{"nil ip", nil, unix.RT_TABLE_MAIN},
+	}
+	for _, tc := range cases {
+		if err := RouteDelHost(1, tc.ip, tc.table); err == nil {
+			t.Errorf("%s: RouteDelHost(%v, %d) = nil, want error", tc.name, tc.ip, tc.table)
+		}
+	}
+}
+
+func TestLinkDelRefusesLoopbackAndEmpty(t *testing.T) {
+	for _, name := range []string{"", "lo"} {
+		if err := LinkDel(1, name); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("LinkDel(1, %q) = %v, want refusal error", name, err)
 		}
 	}
 }

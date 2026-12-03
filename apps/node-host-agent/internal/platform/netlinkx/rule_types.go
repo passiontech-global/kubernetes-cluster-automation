@@ -4,11 +4,16 @@ package netlinkx
 
 import "github.com/vishvananda/netlink"
 
-// Linux kernel reserved IPv4 routing table IDs (uapi/linux/rtnetlink.h):
-// 0=unspec, 252=compat, 253=default, 254=main, 255=local.
+// Linux kernel reserved IPv4 routing table IDs (uapi/linux/rtnetlink.h)
+// and built-in policy-rule priorities:
+// 0=unspec, 252=compat, 253=default, 254=main, 255=local;
+// priorities 0 (lookup local), 32766 (lookup main), 32767 (lookup default).
 const (
 	rtTableCompat = 252
 	rtTableLocal  = 255
+	rtPrioLocal   = 0
+	rtPrioMain    = 32766
+	rtPrioDefault = 32767
 )
 
 // IsReservedRouteTable reports whether table is one of Linux's built-in
@@ -17,6 +22,31 @@ const (
 // never modify.
 func IsReservedRouteTable(table int) bool {
 	return table <= 0 || (table >= rtTableCompat && table <= rtTableLocal)
+}
+
+// IsProtectedKernelRule reports whether rule matches one of Linux's
+// built-in catch-all policy routing rules (pref 0 lookup local, pref
+// 32766 lookup main, pref 32767 lookup default), targets table local
+// (255), or is an unqualified catch-all targeting any reserved table.
+// Targeted overlay bypass rules (e.g. pref 1400 fwmark 0x1000 lookup
+// main or pref 1499 ipproto tcp dport/sport lookup main) carry explicit
+// selectors and custom priorities, so they return false.
+func IsProtectedKernelRule(rule Rule) bool {
+	if rule.Priority == rtPrioLocal || rule.Priority == rtPrioMain || rule.Priority == rtPrioDefault {
+		return true
+	}
+	if rule.Table == rtTableLocal {
+		return true
+	}
+	unqualified := rule.Dst == nil &&
+		rule.Src == nil &&
+		rule.Mark == 0 &&
+		rule.IPProto == 0 &&
+		rule.Dport == nil &&
+		rule.Sport == nil &&
+		rule.IifName == "" &&
+		rule.OifName == ""
+	return unqualified && IsReservedRouteTable(rule.Table)
 }
 
 // Rule aliases netlink.Rule so subsystems configure policy rules

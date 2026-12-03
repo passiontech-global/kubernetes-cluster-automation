@@ -46,7 +46,12 @@ func RuleAdd(pid int, rule netlink.Rule) error {
 }
 
 // RuleDel deletes a policy routing rule in pid's netns (ignoring ENOENT).
+// Refuses kernel built-in rules (pref 0/32766/32767, table local, or
+// unqualified catch-all rules targeting reserved tables).
 func RuleDel(pid int, rule netlink.Rule) error {
+	if IsProtectedKernelRule(rule) {
+		return fmt.Errorf("rule del: refusing to delete kernel protected rule (pref=%d table=%d)", rule.Priority, rule.Table)
+	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		err := h.RuleDel(&rule)
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
@@ -57,10 +62,18 @@ func RuleDel(pid int, rule netlink.Rule) error {
 }
 
 // RouteDelHost deletes a /32 host route in table from pid's netns.
+// Refuses RT_TABLE_LOCAL (255), non-positive/unspec tables, 0.0.0.0,
+// and loopback destinations.
 func RouteDelHost(pid int, dst net.IP, table int) error {
+	if table <= 0 || table == unix.RT_TABLE_LOCAL {
+		return fmt.Errorf("route del host: refusing to delete from protected table %d", table)
+	}
 	ip4 := dst.To4()
 	if ip4 == nil {
 		return fmt.Errorf("route del host: invalid IPv4 %v", dst)
+	}
+	if ip4.Equal(net.IPv4zero) || ip4.IsLoopback() {
+		return fmt.Errorf("route del host: refusing to delete protected IPv4 %s", ip4)
 	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		err := h.RouteDel(&netlink.Route{
@@ -144,17 +157,27 @@ func RouteTablesForDev(pid int, dev string) ([]int, error) {
 		if rerr != nil {
 			return rerr
 		}
-		seen := map[int]bool{}
-		for i := range routes {
-			tbl := routes[i].Table
-			if IsReservedRouteTable(tbl) || seen[tbl] {
-				continue
-			}
-			seen[tbl] = true
-			tables = append(tables, tbl)
-		}
-		slices.Sort(tables)
+		tables = filterCustomDevTables(routes)
 		return nil
 	})
 	return tables, err
+}
+
+// filterCustomDevTables extracts sorted, unique, non-reserved routing
+// table IDs from a netlink route dump. Keeping the filter pure lets
+// non-root unit tests verify realistic kernel dumps containing main(254)
+// and local(255) routes alongside custom overlay tables.
+func filterCustomDevTables(routes []netlink.Route) []int {
+	var tables []int
+	seen := map[int]bool{}
+	for i := range routes {
+		tbl := routes[i].Table
+		if IsReservedRouteTable(tbl) || seen[tbl] {
+			continue
+		}
+		seen[tbl] = true
+		tables = append(tables, tbl)
+	}
+	slices.Sort(tables)
+	return tables
 }

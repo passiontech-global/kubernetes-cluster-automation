@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -50,7 +51,7 @@ func ruleTablesFor(rules []netlink.Rule, ip string) []int {
 	}
 	var out []int
 	for _, r := range rules {
-		if r.Priority != 1500 || r.Dst == nil || r.Table == 0 {
+		if r.Priority != 1500 || r.Dst == nil || netlinkx.IsReservedRouteTable(r.Table) {
 			continue
 		}
 		ones, bits := r.Dst.Mask.Size()

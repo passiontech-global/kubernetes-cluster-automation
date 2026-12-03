@@ -5,6 +5,7 @@ package nethealth
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -350,5 +351,22 @@ func TestEgressEPERMProbeFallbackRestoresRuleOnCancelledCtx(t *testing.T) {
 	}
 	if !e.host.Ran("rule add pref 1500 to 8.8.8.8/32 lookup 100") {
 		t.Fatalf("rule restore did not survive cancelled ctx via WithoutCancel: %v", e.host.Cmds())
+	}
+}
+
+func TestRuleTablesForExcludesReservedTables(t *testing.T) {
+	_, dst, _ := net.ParseCIDR("8.8.8.8/32")
+	rules := []netlink.Rule{
+		{Priority: 1500, Dst: dst, Table: 0},
+		{Priority: 1500, Dst: dst, Table: 252},
+		{Priority: 1500, Dst: dst, Table: 253},
+		{Priority: 1500, Dst: dst, Table: 254},
+		{Priority: 1500, Dst: dst, Table: 255},
+		{Priority: 1500, Dst: dst, Table: 100},
+		{Priority: 1500, Dst: dst, Table: 102},
+	}
+	got := ruleTablesFor(rules, "8.8.8.8")
+	if len(got) != 2 || got[0] != 100 || got[1] != 102 {
+		t.Fatalf("ruleTablesFor() = %v, want [100 102]", got)
 	}
 }

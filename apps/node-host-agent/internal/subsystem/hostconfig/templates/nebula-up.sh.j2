@@ -82,9 +82,14 @@ if [ "$OVERLAY" = nebula ]; then
         || ip rule add pref 1490 to {{ interdc_marker_base }}.0/24 lookup $MARK ;;
   esac
   # Flush moi table co route dev $DEV ngoai {pub, marker} — don table
-  # cu sau renumber (102/103 -> 100/101).
+  # cu sau renumber (102/103 -> 100/101). Guard kernel reserved tables
+  # (0=unspec, 252=compat, 253=default, 254=main, 255=local) in case
+  # /etc/iproute2/rt_tables is absent and ip prints numeric IDs.
   ip -o route show table all dev $DEV 2>/dev/null | sed -n "s|.* table \([0-9]*\) .*|\1|p" | sort -u | while read -r t; do
-    [ "$t" = "$PUB" ] || [ "$t" = "$MARK" ] || ip route flush table "$t" 2>/dev/null
+    case "$t" in
+      0|252|253|254|255|"$PUB"|"$MARK") continue ;;
+    esac
+    ip route flush table "$t" 2>/dev/null
   done
 fi
 

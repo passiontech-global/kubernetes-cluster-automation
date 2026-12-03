@@ -219,7 +219,11 @@ func LinkAddrs(pid int, name string) ([]netlink.Addr, error) {
 // LinkDel deletes one interface by name in pid's netns —
 // `ip link delete <name>` parity for the calico orphan-veth GC,
 // minus the fork+exec the shell-out cost every confirmed delete.
+// Refuses empty names and the loopback interface ("lo").
 func LinkDel(pid int, name string) error {
+	if name == "" || name == "lo" {
+		return fmt.Errorf("link del: refusing to delete protected interface %q", name)
+	}
 	return withRouteHandle(pid, func(h *netlink.Handle) error {
 		l, err := h.LinkByName(name)
 		if err != nil {

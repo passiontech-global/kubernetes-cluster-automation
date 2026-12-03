@@ -105,14 +105,23 @@ func (c *cyc) nebulaRouting() {
 	// Populate overlay tables ALWAYS (warm standby even when overlay=tinc).
 	if nl != nil && devExists {
 		if ip := net.ParseIP(pubIP); ip != nil && nl.RouteReplaceDefault != nil {
-			_ = nl.RouteReplaceDefault(dev, ip, pubID)
+			if err := nl.RouteReplaceDefault(dev, ip, pubID); err != nil {
+				logger().Warn("T5b: route replace default failed",
+					"dev", dev, "src", pubIP, "table", pubID, "error", err)
+			}
 		}
 		if strings.HasPrefix(nodeIPV, mb+".") {
 			if ip := net.ParseIP(nodeIPV); ip != nil && nl.RouteReplaceDefault != nil {
-				_ = nl.RouteReplaceDefault(dev, ip, markID)
+				if err := nl.RouteReplaceDefault(dev, ip, markID); err != nil {
+					logger().Warn("T5b: route replace default failed",
+						"dev", dev, "src", nodeIPV, "table", markID, "error", err)
+				}
 			}
 		} else if nl.RouteFlushTable != nil {
-			_ = nl.RouteFlushTable(markID)
+			if err := nl.RouteFlushTable(markID); err != nil {
+				logger().Warn("T5b: route flush marker table failed",
+					"table", markID, "error", err)
+			}
 		}
 	}
 
@@ -197,7 +206,7 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 			continue
 		}
 		for _, ru := range rules {
-			if ru.Priority == 1500 && ru.Table != pubID && sameIPNet(ru.Dst, dst) {
+			if ru.Priority == 1500 && ru.Table != pubID && !netlinkx.IsReservedRouteTable(ru.Table) && sameIPNet(ru.Dst, dst) {
 				del := newIPv4Rule(1500, ru.Table)
 				del.Dst = dst
 				ruleDelBestEffort(nl, del)
@@ -217,7 +226,7 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 
 	if mbCIDR != nil {
 		for _, ru := range rules {
-			if ru.Priority == 1490 && ru.Table != markID && sameIPNet(ru.Dst, mbCIDR) {
+			if ru.Priority == 1490 && ru.Table != markID && !netlinkx.IsReservedRouteTable(ru.Table) && sameIPNet(ru.Dst, mbCIDR) {
 				del := newIPv4Rule(1490, ru.Table)
 				del.Dst = mbCIDR
 				ruleDelBestEffort(nl, del)
@@ -236,7 +245,10 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 		if tables, err := nl.RouteTablesForDev(dev); err == nil {
 			for _, tbl := range tables {
 				if tbl != pubID && tbl != markID && !netlinkx.IsReservedRouteTable(tbl) {
-					_ = nl.RouteFlushTable(tbl)
+					if ferr := nl.RouteFlushTable(tbl); ferr != nil {
+						logger().Warn("T5b: foreign route table flush failed",
+							"dev", dev, "table", tbl, "error", ferr)
+					}
 				}
 			}
 		}
@@ -270,8 +282,12 @@ func (c *cyc) sweepDisabledNebulaNetlink(pub, mark, mb string) {
 		ruleDelBestEffort(nl, del)
 	}
 	if nl.RouteFlushTable != nil {
-		_ = nl.RouteFlushTable(pubID)
-		_ = nl.RouteFlushTable(markID)
+		if err := nl.RouteFlushTable(pubID); err != nil {
+			logger().Warn("T5b/disable: route flush pub table failed", "table", pubID, "error", err)
+		}
+		if err := nl.RouteFlushTable(markID); err != nil {
+			logger().Warn("T5b/disable: route flush marker table failed", "table", markID, "error", err)
+		}
 	}
 }
 
@@ -408,13 +424,19 @@ func ensureDstRule(nl *NebulaNetlink, existing []netlinkx.Rule, prio int, cidrOr
 
 func ruleAddBestEffort(nl *NebulaNetlink, ru netlinkx.Rule) {
 	if nl != nil && nl.RuleAdd != nil {
-		_ = nl.RuleAdd(ru)
+		if err := nl.RuleAdd(ru); err != nil {
+			logger().Warn("T5b: netlink rule add failed",
+				"pref", ru.Priority, "table", ru.Table, "error", err)
+		}
 	}
 }
 
 func ruleDelBestEffort(nl *NebulaNetlink, ru netlinkx.Rule) {
 	if nl != nil && nl.RuleDel != nil {
-		_ = nl.RuleDel(ru)
+		if err := nl.RuleDel(ru); err != nil {
+			logger().Warn("T5b: netlink rule del failed",
+				"pref", ru.Priority, "table", ru.Table, "error", err)
+		}
 	}
 }
 
@@ -428,7 +450,7 @@ func hasRuleMatching(rules []netlinkx.Rule, pred func(netlinkx.Rule) bool) bool 
 }
 
 func sameTCPRule(a, b netlinkx.Rule) bool {
-	if a.Priority != b.Priority || a.IPProto != b.IPProto {
+	if a.Priority != b.Priority || a.Table != b.Table || a.IPProto != b.IPProto {
 		return false
 	}
 	samePort := func(x, y *netlinkx.RulePortRange) bool {
