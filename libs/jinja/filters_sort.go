@@ -185,8 +185,7 @@ func sortKeyRank(v any) int {
 	if _, ok := v.(string); ok {
 		return 1
 	}
-	switch v.(type) {
-	case *List, []any, []string:
+	if _, ok := asSeq(v); ok {
 		return 2
 	}
 	return 3
@@ -252,19 +251,8 @@ func newSortKey(v any) sortKey {
 // seqSortFirst returns the first element of a sequence sort key, or
 // ok=false for an empty one.
 func seqSortFirst(v any) (any, bool) {
-	switch t := v.(type) {
-	case *List:
-		if t != nil && len(t.V) > 0 {
-			return t.V[0], true
-		}
-	case []any:
-		if len(t) > 0 {
-			return t[0], true
-		}
-	case []string:
-		if len(t) > 0 {
-			return t[0], true
-		}
+	if sv, ok := asSeq(v); ok && sv.len() > 0 {
+		return sv.at(0), true
 	}
 	return nil, false
 }

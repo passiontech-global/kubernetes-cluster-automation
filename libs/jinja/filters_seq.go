@@ -4,8 +4,6 @@ package jinja
 
 import (
 	"fmt"
-	"maps"
-	"slices"
 )
 
 // filterUnique keeps the first occurrence of each element —
@@ -283,26 +281,23 @@ func containsDeepEqBudget(list []any, v any, ops *int, filter string) (bool, err
 // filterDict2Items renders a mapping as [key,value] pair items —
 // *OMap in insertion order, plain Go maps sorted (deterministic).
 func filterDict2Items(v any) (any, error) {
-	switch t := v.(type) {
-	case *OMap:
-		return &List{t.Items()}, nil
-	case map[string]any:
-		return dict2ItemsMap(t), nil
-	case map[string]string:
-		return dict2ItemsMap(t), nil
+	mv, ok := asMap(v)
+	if !ok {
+		return &List{}, nil
 	}
-	return &List{}, nil
-}
-
-func dict2ItemsMap[V any](m map[string]V) *List {
-	out := make([]any, 0, len(m))
-	for _, k := range slices.Sorted(maps.Keys(m)) {
+	if mv.kind == mapOMap {
+		return &List{mv.om.Items()}, nil
+	}
+	keys := mv.keys()
+	out := make([]any, 0, len(keys))
+	for _, k := range keys {
 		p := NewOMapCap(2)
 		p.Set("key", k)
-		p.Set("value", m[k])
+		val, _ := mv.get(k)
+		p.Set("value", val)
 		out = append(out, p)
 	}
-	return &List{out}
+	return &List{out}, nil
 }
 
 // filterItems2Dict is ansible items2dict(items, key_name='key',
@@ -347,29 +342,15 @@ func filterFlattenBudget(v any, steps *int) (any, error) {
 		// Only real lists nest. ToIter char-splits strings and
 		// dumps map keys, so routing everything through it
 		// turned ["ab","cd"] into [a b c d]; a dict is an atom.
-		var items []any
-		switch t := x.(type) {
-		case *List:
-			if t == nil {
-				// A typed-nil *List is an EMPTY list — it
-				// contributes no elements, not a nil atom.
-				return nil
-			}
-			items = t.V
-		case []any:
-			items = t
-		case []string:
-			items = make([]any, len(t))
-			for i, x := range t {
-				items[i] = x
-			}
-		default:
+		sv, ok := asSeq(x)
+		if !ok {
 			if len(out) >= flattenMaxOut {
 				return fmt.Errorf("flatten: output exceeds %d elements", flattenMaxOut)
 			}
 			out = append(out, x)
 			return nil
 		}
+		items := sv.sliceAny()
 		if depth >= flattenMaxDepth {
 			// Depth cap keeps a self-referential list from
 			// recursing forever — keep the tail unexpanded.

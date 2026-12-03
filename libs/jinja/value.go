@@ -10,7 +10,6 @@ package jinja
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -34,19 +33,12 @@ func Truthy(v any) bool {
 		return t != 0
 	case string:
 		return t != ""
-	case []any:
-		return len(t) > 0
-	case []string:
-		return len(t) > 0
-	case *List:
-		// A typed-nil *List is an empty list, not a panic.
-		return t != nil && len(t.V) > 0
-	case *OMap:
-		return t.Len() > 0
-	case map[string]any:
-		return len(t) > 0
-	case map[string]string:
-		return len(t) > 0
+	}
+	if sv, ok := asSeq(v); ok {
+		return sv.len() > 0
+	}
+	if mv, ok := asMap(v); ok {
+		return mv.len() > 0
 	}
 	if i, ok := asInt64(v); ok {
 		return i != 0
@@ -80,34 +72,13 @@ func stepBudgetExhausted(steps *int) bool {
 }
 
 func ToIter(v any) []any {
-	switch t := v.(type) {
-	case *List:
-		if t == nil {
-			return nil
-		}
-		return t.V
-	case []any:
-		return t
-	case []string:
-		out := make([]any, len(t))
-		for i, x := range t {
-			out[i] = x
-		}
-		return out
-	case *OMap:
-		if t == nil {
-			return nil
-		}
-		out := make([]any, 0, t.Len())
-		for _, k := range t.Keys() {
-			out = append(out, k)
-		}
-		return out
-	case map[string]any:
-		return sortedMapKeys(t)
-	case map[string]string:
-		return sortedMapKeys(t)
-	case string:
+	if sv, ok := asSeq(v); ok {
+		return sv.sliceAny()
+	}
+	if mv, ok := asMap(v); ok {
+		return mv.keysAny()
+	}
+	if t, ok := v.(string); ok {
 		// Bound string iteration against maxSeqElems so a 16 MiB string
 		// cannot pre-allocate a 256 MiB []any slice before callers check caps.
 		capLen := min(len(t), maxSeqElems+1)
@@ -126,64 +97,25 @@ func ToIter(v any) []any {
 // toIterBounded converts v to []any while enforcing maxElems BEFORE
 // allocating a multi-megabyte element slice for huge strings or containers.
 func toIterBounded(v any, maxElems int) ([]any, error) {
-	switch t := v.(type) {
-	case *List:
-		if t == nil {
-			return nil, nil
-		}
-		if len(t.V) > maxElems {
+	if sv, ok := asSeq(v); ok {
+		if sv.len() > maxElems {
 			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
 		}
-		return t.V, nil
-	case []any:
-		if len(t) > maxElems {
+		return sv.sliceAny(), nil
+	}
+	if mv, ok := asMap(v); ok {
+		if mv.len() > maxElems {
 			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
 		}
-		return t, nil
-	case []string:
-		if len(t) > maxElems {
-			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
-		}
-		return ToIter(t), nil
-	case *OMap:
-		if t == nil {
-			return nil, nil
-		}
-		if t.Len() > maxElems {
-			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
-		}
-		return ToIter(t), nil
-	case map[string]any:
-		if len(t) > maxElems {
-			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
-		}
-		return ToIter(t), nil
-	case map[string]string:
-		if len(t) > maxElems {
-			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
-		}
-		return ToIter(t), nil
-	case string:
+		return mv.keysAny(), nil
+	}
+	if t, ok := v.(string); ok {
 		if len(t) > maxElems && utf8.RuneCountInString(t) > maxElems {
 			return nil, fmt.Errorf("sequence exceeds max %d elements", maxElems)
 		}
 		return ToIter(t), nil
 	}
 	return nil, nil
-}
-
-// sortedMapKeys yields a plain Go map's keys in sorted order — jinja
-// iterates a mapping's keys, and Go's random map order would make
-// `for k in map` / `| join` / `| sort` output nondeterministic.
-func sortedMapKeys[V any](m map[string]V) []any {
-	out := make([]any, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.SortFunc(out, func(a, b any) int {
-		return strings.Compare(a.(string), b.(string))
-	})
-	return out
 }
 
 func ToInt(v any) (int64, bool) {
@@ -292,34 +224,6 @@ func IsNilOrUndef(v any) bool {
 // seqLen reports whether v is a list-like sequence (*List, []any,
 // []string) and its length, without boxing []string to []any.
 func seqLen(v any) (int, bool) {
-	switch t := v.(type) {
-	case *List:
-		if t == nil {
-			return 0, true
-		}
-		return len(t.V), true
-	case []any:
-		return len(t), true
-	case []string:
-		return len(t), true
-	}
-	return 0, false
-}
-
-// appendSeq appends every element of a sequence (*List, []any, []string)
-// onto dst without allocating an intermediate []any for []string.
-func appendSeq(dst []any, v any) []any {
-	switch t := v.(type) {
-	case *List:
-		if t != nil {
-			return append(dst, t.V...)
-		}
-	case []any:
-		return append(dst, t...)
-	case []string:
-		for _, x := range t {
-			dst = append(dst, x)
-		}
-	}
-	return dst
+	sv, ok := asSeq(v)
+	return sv.len(), ok
 }

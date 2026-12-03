@@ -795,7 +795,8 @@ func TestWriteJSONMapBoundedKeyStopsEarly(t *testing.T) {
 	k := strings.Repeat("\x00", 4<<20)
 	var b strings.Builder
 	steps := 0
-	err := writeJSONMap([]string{k}, map[string]any{k: 1}, &b, 0, &steps)
+	mv, _ := asMap(map[string]any{k: 1})
+	err := writeJSONMap(mv, &b, 0, &steps)
 	if err == nil {
 		t.Fatal("expected writeJSONMap to fail on >maxStringBytes escaped key")
 	}

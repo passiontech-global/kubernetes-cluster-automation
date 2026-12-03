@@ -27,26 +27,19 @@ func binOp(op string, l, r any) (any, error) {
 	case "+":
 		// seq+seq concatenates across *List, []any, and []string
 		// without boxing []string into an intermediate []any.
-		if ls, ok := l.([]string); ok {
-			if rs, ok := r.([]string); ok {
-				if len(ls)+len(rs) > maxSeqElems {
-					return nil, fmt.Errorf("+: concatenated sequence exceeds %d elements", maxSeqElems)
-				}
-				return slices.Concat(ls, rs), nil
-			}
-		}
-		if ln, ok := seqLen(l); ok {
-			if rn, ok := seqLen(r); ok {
+		if ls, lok := asSeq(l); lok {
+			if rs, rok := asSeq(r); rok {
+				ln, rn := ls.len(), rs.len()
 				if ln+rn > maxSeqElems {
 					return nil, fmt.Errorf("+: concatenated sequence exceeds %d elements", maxSeqElems)
 				}
-				out := make([]any, 0, ln+rn)
-				out = appendSeq(out, l)
-				out = appendSeq(out, r)
-				if _, isList := l.(*List); isList {
-					return &List{out}, nil
+				if ls.kind == seqStr && rs.kind == seqStr {
+					return slices.Concat(ls.strVal, rs.strVal), nil
 				}
-				if _, isList := r.(*List); isList {
+				out := make([]any, 0, ln+rn)
+				out = ls.appendTo(out)
+				out = rs.appendTo(out)
+				if ls.isList || rs.isList {
 					return &List{out}, nil
 				}
 				return out, nil
@@ -275,47 +268,22 @@ func binOp(op string, l, r any) (any, error) {
 			return ls >= rs, nil
 		}
 	case "in":
-		switch rt := r.(type) {
-		case string:
+		if rt, ok := r.(string); ok {
 			// Undefined stringifies to "", which must never match as a
 			// substring in strings (matching undef == "" being false).
 			if _, isUndef := l.(Undefined); isUndef {
 				return false, nil
 			}
 			return strings.Contains(rt, Stringify(l)), nil
-		case *List:
-			var rv []any
-			if rt != nil {
-				rv = rt.V
-			}
-			return binOp("in", l, rv)
-		case []any:
-			for _, it := range rt {
-				if deepEq(it, l) {
-					return true, nil
-				}
-			}
-			return false, nil
-		case []string:
-			for _, it := range rt {
-				if deepEq(it, l) {
-					return true, nil
-				}
-			}
-			return false, nil
-		case *OMap:
-			// Undefined must never match an empty-string map key "".
-			if _, isUndef := l.(Undefined); isUndef {
-				return false, nil
-			}
-			_, ok := rt.Get(Stringify(l))
-			return ok, nil
 		}
-		// Plain Go maps get the same membership test *OMap has —
-		// "k" in map[string]any was a silent false while deepEq
-		// already treats all three mapping shapes equivalently.
-		// mapLookup keeps the hit case O(1): asMapping's sorted-key
-		// view bought nothing for a single membership probe.
+		if rs, ok := asSeq(r); ok {
+			for i := range rs.len() {
+				if deepEq(rs.at(i), l) {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
 		if _, isUndef := l.(Undefined); isUndef {
 			return false, nil
 		}

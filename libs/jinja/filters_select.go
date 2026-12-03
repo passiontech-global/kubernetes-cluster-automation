@@ -11,21 +11,6 @@ import (
 	"strings"
 )
 
-func seqElemLen(v any) int {
-	switch t := v.(type) {
-	case *List:
-		if t == nil {
-			return 0
-		}
-		return len(t.V)
-	case []any:
-		return len(t)
-	case []string:
-		return len(t)
-	}
-	return 0
-}
-
 func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
@@ -74,7 +59,7 @@ func filterMap(v any, args []any, kw map[string]any, s *scope) (any, error) {
 			if totalBytes > maxStringBytes {
 				return nil, fmt.Errorf("map(%s): cumulative output exceeds %d bytes", name, maxStringBytes)
 			}
-		} else if n := seqElemLen(fv); n > 0 {
+		} else if n, ok := seqLen(fv); ok && n > 0 {
 			totalElems += n
 			if totalElems > maxSeqElems {
 				return nil, fmt.Errorf("map(%s): cumulative nested elements exceed %d", name, maxSeqElems)

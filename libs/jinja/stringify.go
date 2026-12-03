@@ -11,9 +11,7 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
-	"maps"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -129,15 +127,30 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 		}
 		b.WriteString(t)
 		return
-	case []string:
-		// Fast path ahead of the generic fallthrough: a Go-native
-		// string slice renders exactly like []any of strings
-		// (verbatim elements, ", " joined) — previously it fell to
-		// fmt.Sprint's "[a b]" repr, inconsistent with every other
-		// sequence shape. Elements bypass writeStringifyAt, so the
-		// byte budget is checked per element here.
+	}
+	if sv, ok := asSeq(v); ok {
+		writeStringifySeq(sv, b, depth, steps)
+		return
+	}
+	if mv, ok := asMap(v); ok {
+		writeStringifyMap(mv, b, depth, steps)
+		return
+	}
+	if i, ok := asInt64(v); ok {
+		b.WriteString(strconv.FormatInt(i, 10))
+		return
+	}
+	if u, ok := asUint64(v); ok {
+		b.WriteString(strconv.FormatUint(u, 10))
+		return
+	}
+	b.WriteString(fmt.Sprint(v))
+}
+
+func writeStringifySeq(sv seqView, b *strings.Builder, depth int, steps *int) {
+	if sv.kind == seqStr {
 		b.WriteByte('[')
-		for i, x := range t {
+		for i, x := range sv.strVal {
 			if b.Len() > maxStringBytes || b.Len()+len(x) > maxStringBytes {
 				if i > 0 {
 					b.WriteString(", ")
@@ -152,72 +165,28 @@ func writeStringifyAt(v any, b *strings.Builder, depth int, steps *int) {
 		}
 		b.WriteByte(']')
 		return
-	case []any:
-		b.WriteByte('[')
-		for i, x := range t {
-			if b.Len() > maxStringBytes {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				b.WriteString("[...]")
-				break
-			}
+	}
+	b.WriteByte('[')
+	for i, x := range sv.anyVal {
+		if b.Len() > maxStringBytes {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			writeStringifyAt(x, b, depth+1, steps)
+			b.WriteString("[...]")
+			break
 		}
-		b.WriteByte(']')
-		return
-	case *List:
-		if t == nil {
-			b.WriteString("[]")
-			return
+		if i > 0 {
+			b.WriteString(", ")
 		}
-		writeStringifyAt(t.V, b, depth+1, steps)
-		return
-	case *OMap:
-		b.WriteByte('{')
-		for i, k := range t.Keys() {
-			if b.Len() > maxStringBytes || b.Len()+len(k)+4 > maxStringBytes {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				b.WriteString("[...]")
-				break
-			}
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteByte('\'')
-			b.WriteString(k)
-			b.WriteString("': ")
-			writeStringifyAt(t.vals[k], b, depth+1, steps)
-		}
-		b.WriteByte('}')
-		return
-	case map[string]any:
-		writeStringifyMap(t, b, depth, steps)
-		return
-	case map[string]string:
-		writeStringifyMap(t, b, depth, steps)
-		return
+		writeStringifyAt(x, b, depth+1, steps)
 	}
-	if i, ok := asInt64(v); ok {
-		b.WriteString(strconv.FormatInt(i, 10))
-		return
-	}
-	if u, ok := asUint64(v); ok {
-		b.WriteString(strconv.FormatUint(u, 10))
-		return
-	}
-	b.WriteString(fmt.Sprint(v))
+	b.WriteByte(']')
 }
 
-// writeStringifyMap renders a plain Go string map like an *OMap —
-// keys sorted for deterministic output (Go map order is random).
-func writeStringifyMap[V any](m map[string]V, b *strings.Builder, depth int, steps *int) {
-	keys := slices.Sorted(maps.Keys(m))
+// writeStringifyMap renders any mapping shape like python repr —
+// *OMap in insertion order, plain Go maps sorted for deterministic output.
+func writeStringifyMap(mv mapView, b *strings.Builder, depth int, steps *int) {
+	keys := mv.keys()
 	b.WriteByte('{')
 	for i, k := range keys {
 		if b.Len() > maxStringBytes || b.Len()+len(k)+4 > maxStringBytes {
@@ -233,7 +202,8 @@ func writeStringifyMap[V any](m map[string]V, b *strings.Builder, depth int, ste
 		b.WriteByte('\'')
 		b.WriteString(k)
 		b.WriteString("': ")
-		writeStringifyAt(m[k], b, depth+1, steps)
+		val, _ := mv.get(k)
+		writeStringifyAt(val, b, depth+1, steps)
 	}
 	b.WriteByte('}')
 }
@@ -262,29 +232,13 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 	if b.Len() > maxStringBytes {
 		return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 	}
-	switch t := v.(type) {
-	case *OMap:
-		var vals map[string]any
-		if t != nil {
-			vals = t.vals
-		}
-		return writeJSONMap(t.Keys(), vals, b, depth, steps)
-	case *List:
-		if t == nil {
-			return writeJSONList([]any(nil), b, depth, steps)
-		}
-		return writeJSONList(t.V, b, depth, steps)
-	case []any:
-		return writeJSONList(t, b, depth, steps)
-	case []string:
-		return writeJSONList(t, b, depth, steps)
-	case map[string]any:
-		// Plain Go maps carry no order — sort keys for deterministic
-		// output, same as encoding/json did.
-		return writeJSONMap(slices.Sorted(maps.Keys(t)), t, b, depth, steps)
-	case map[string]string:
-		return writeJSONMap(slices.Sorted(maps.Keys(t)), t, b, depth, steps)
-	case Undefined:
+	if mv, ok := asMap(v); ok {
+		return writeJSONMap(mv, b, depth, steps)
+	}
+	if sv, ok := asSeq(v); ok {
+		return writeJSONList(sv, b, depth, steps)
+	}
+	if _, ok := v.(Undefined); ok {
 		b.WriteString("null")
 		return nil
 	}
@@ -352,10 +306,10 @@ func writeJSONAt(v any, b *strings.Builder, depth int, steps *int) error {
 	return nil
 }
 
-// writeJSONMap emits {"k":v,...} walking keys in the given order.
-func writeJSONMap[V any](keys []string, vals map[string]V, b *strings.Builder, depth int, steps *int) error {
+// writeJSONMap emits {"k":v,...} walking keys in mapView order.
+func writeJSONMap(mv mapView, b *strings.Builder, depth int, steps *int) error {
 	b.WriteByte('{')
-	for i, k := range keys {
+	for i, k := range mv.keys() {
 		if b.Len() > maxStringBytes {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
@@ -371,7 +325,8 @@ func writeJSONMap[V any](keys []string, vals map[string]V, b *strings.Builder, d
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
 		b.WriteByte(':')
-		if err := writeJSONAt(vals[k], b, depth+1, steps); err != nil {
+		val, _ := mv.get(k)
+		if err := writeJSONAt(val, b, depth+1, steps); err != nil {
 			return err
 		}
 	}
@@ -379,16 +334,16 @@ func writeJSONMap[V any](keys []string, vals map[string]V, b *strings.Builder, d
 	return nil
 }
 
-func writeJSONList[T any](items []T, b *strings.Builder, depth int, steps *int) error {
+func writeJSONList(sv seqView, b *strings.Builder, depth int, steps *int) error {
 	b.WriteByte('[')
-	for i, x := range items {
+	for i := range sv.len() {
 		if b.Len() > maxStringBytes {
 			return fmt.Errorf("json: output exceeds %d bytes", maxStringBytes)
 		}
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		if err := writeJSONAt(x, b, depth+1, steps); err != nil {
+		if err := writeJSONAt(sv.at(i), b, depth+1, steps); err != nil {
 			return err
 		}
 	}

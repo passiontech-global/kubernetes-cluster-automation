@@ -26,11 +26,13 @@ func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 	case "mapping":
 		return isMappingValue(v), nil
 	case "iterable", "sequence":
-		switch v.(type) {
-		case []any, []string, *List, *OMap, map[string]any, map[string]string, string:
+		if _, ok := v.(string); ok {
 			return true, nil
 		}
-		return false, nil
+		if _, ok := asSeq(v); ok {
+			return true, nil
+		}
+		return isMappingValue(v), nil
 	case "string":
 		_, ok := v.(string)
 		return ok, nil

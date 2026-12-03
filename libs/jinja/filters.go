@@ -283,27 +283,17 @@ func filterList(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
 }
 
 func filterLength(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
-	switch t := v.(type) {
-	case string:
+	if t, ok := v.(string); ok {
 		// Rune count, not bytes — s[i] indexing and for-loops
 		// already operate in runes, so len() must agree or a
 		// multibyte string reports ~3x its real length.
 		return int64(utf8.RuneCountInString(t)), nil
-	case []any:
-		return int64(len(t)), nil
-	case []string:
-		return int64(len(t)), nil
-	case *List:
-		if t == nil {
-			return int64(0), nil
-		}
-		return int64(len(t.V)), nil
-	case *OMap:
-		return int64(t.Len()), nil
-	case map[string]any:
-		return int64(len(t)), nil
-	case map[string]string:
-		return int64(len(t)), nil
+	}
+	if sv, ok := asSeq(v); ok {
+		return int64(sv.len()), nil
+	}
+	if mv, ok := asMap(v); ok {
+		return int64(mv.len()), nil
 	}
 	return int64(0), nil
 }

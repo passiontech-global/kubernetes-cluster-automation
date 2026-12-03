@@ -153,8 +153,6 @@ func scalarStrAt(v any, depth int, steps *int) string {
 			return "true"
 		}
 		return ""
-	case []any, *List, *OMap, map[string]any, map[string]string:
-		return ""
 	case []byte:
 		// A byte slice is a byte string, not a list of scalars —
 		// element-wise treatment would print "110,111" for "no".
@@ -164,8 +162,14 @@ func scalarStrAt(v any, depth int, steps *int) string {
 		// string slice coerces element-wise like []any (','-joined)
 		// but its elements are already scalar — no per-element
 		// scalarStr call needed. map[string]string needs no twin:
-		// it stays a container in the "" group above.
+		// it stays a container in the "" group below.
 		return strings.Join(t, ",")
+	}
+	if _, ok := asSeq(v); ok {
+		return ""
+	}
+	if isMappingValue(v) {
+		return ""
 	}
 	// Integer types beyond int64 (int, int32, uint, ...) stringify
 	// decimal BEFORE the reflect walk — an int can never have
@@ -276,14 +280,8 @@ func (m *OMap) Slice(k string) []any {
 	if m == nil {
 		return nil
 	}
-	switch t := m.vals[k].(type) {
-	case []any:
-		return t
-	case *List:
-		if t == nil {
-			return nil
-		}
-		return t.V
+	if sv, ok := asSeq(m.vals[k]); ok && sv.isLiveAlias() {
+		return sv.anyVal
 	}
 	return nil
 }

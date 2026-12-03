@@ -285,8 +285,7 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	// a fresh slice. Clone before the `if` filter pass too so an
 	// inline mutation inside a condition (e.g. l.pop()) cannot
 	// shift the backing array mid-pass.
-	switch v.(type) {
-	case *List, []any:
+	if sv, ok := asSeq(v); ok && sv.isLiveAlias() {
 		items = slices.Clone(items)
 	}
 	var kept []any

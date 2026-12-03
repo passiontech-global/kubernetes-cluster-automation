@@ -44,155 +44,96 @@ func deepEqAt(l, r any, depth int, steps *int) bool {
 	if stepBudgetExhausted(steps) || depth > walkMaxDepth {
 		return false
 	}
-	switch lt := l.(type) {
-	case *List:
-		if lt == nil {
-			// Typed-nil unwraps to an EMPTY slice — same shape
-			// (*OMap)(nil) takes through asMapping — so it compares
-			// equal to [] and unequal to None, like python's [].
-			l = []any(nil)
-		} else {
-			if lt == r {
-				return true
-			}
-			l = lt.V
-		}
-	case *OMap:
-		if lt == r {
-			return true
-		}
+	if lt, ok := l.(*List); ok && lt == r {
+		return true
 	}
-	switch rt := r.(type) {
-	case *List:
-		if rt == nil {
-			r = []any(nil)
-		} else {
-			if rt == l {
-				return true
-			}
-			r = rt.V
-		}
+	if lt, ok := l.(*OMap); ok && lt == r {
+		return true
 	}
 	// Mappings compare order-insensitively across *OMap,
-	// map[string]any and map[string]string — a vars-file OMap and a
-	// Go-native map with the same entries are the same value.
-	// Iterate directly without asMapping's sorted-key copy so equality
-	// stays allocation-free.
-	switch lt := l.(type) {
-	case *OMap:
-		rn, rok := mappingLen(r)
-		if !rok || lt.Len() != rn {
+	// map[string]any and map[string]string without allocating sorted
+	// key slices.
+	if lm, lok := asMap(l); lok {
+		rm, rok := asMap(r)
+		if !rok || lm.len() != rm.len() {
 			return false
 		}
-		for _, k := range lt.Keys() {
-			lv, _ := lt.Get(k)
-			rv, ok := mapLookup(r, k)
-			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		rn, rok := mappingLen(r)
-		if !rok || len(lt) != rn {
-			return false
-		}
-		for k, lv := range lt {
-			rv, ok := mapLookup(r, k)
-			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
-				return false
-			}
-		}
-		return true
-	case map[string]string:
-		rn, rok := mappingLen(r)
-		if !rok || len(lt) != rn {
-			return false
-		}
-		if rt, ok := r.(map[string]string); ok {
-			for k, lv := range lt {
-				if stepBudgetExhausted(steps) || depth+1 > walkMaxDepth {
-					return false
-				}
-				rv, ok := rt[k]
-				if !ok || lv != rv {
-					return false
-				}
-			}
-			return true
-		}
-		for k, lv := range lt {
-			rv, ok := mapLookup(r, k)
-			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
-				return false
-			}
-		}
-		return true
+		return deepEqMap(lm, rm, depth, steps)
 	}
 	if isMappingValue(r) {
 		return false
 	}
-	switch lt := l.(type) {
-	case []any:
-		switch rt := r.(type) {
-		case []any:
-			if len(lt) != len(rt) {
-				return false
-			}
-			for i := range lt {
-				if !deepEqAt(lt[i], rt[i], depth+1, steps) {
-					return false
-				}
-			}
-			return true
-		case []string:
-			if len(lt) != len(rt) {
-				return false
-			}
-			for i := range lt {
-				if !deepEqAt(lt[i], rt[i], depth+1, steps) {
-					return false
-				}
-			}
-			return true
-		default:
+	if ls, lok := asSeq(l); lok {
+		rs, rok := asSeq(r)
+		if !rok || ls.len() != rs.len() {
 			return false
 		}
-	case []string:
-		switch rt := r.(type) {
-		case []string:
-			if len(lt) != len(rt) {
-				return false
-			}
-			for i := range lt {
+		if ls.kind == seqStr && rs.kind == seqStr {
+			for i := range ls.strVal {
 				if stepBudgetExhausted(steps) || depth+1 > walkMaxDepth {
 					return false
 				}
-				if lt[i] != rt[i] {
+				if ls.strVal[i] != rs.strVal[i] {
 					return false
 				}
 			}
 			return true
-		case []any:
-			if len(lt) != len(rt) {
+		}
+		for i := range ls.len() {
+			if !deepEqAt(ls.at(i), rs.at(i), depth+1, steps) {
 				return false
 			}
-			for i := range lt {
-				if !deepEqAt(lt[i], rt[i], depth+1, steps) {
-					return false
-				}
-			}
-			return true
-		default:
-			return false
 		}
+		return true
 	}
-	switch r.(type) {
-	case []any, []string:
+	if _, rok := asSeq(r); rok {
 		return false
 	}
 	if IsNilOrUndef(l) || IsNilOrUndef(r) {
 		return IsNilOrUndef(l) && IsNilOrUndef(r)
 	}
 	return numEq(l, r)
+}
+
+func deepEqMap(lm, rm mapView, depth int, steps *int) bool {
+	switch lm.kind {
+	case mapOMap:
+		for _, k := range lm.om.Keys() {
+			lv, _ := lm.om.Get(k)
+			rv, ok := rm.get(k)
+			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
+				return false
+			}
+		}
+		return true
+	case mapAny:
+		for k, lv := range lm.anyM {
+			rv, ok := rm.get(k)
+			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
+				return false
+			}
+		}
+		return true
+	case mapStr:
+		if rm.kind == mapStr {
+			for k, lv := range lm.strM {
+				if stepBudgetExhausted(steps) || depth+1 > walkMaxDepth {
+					return false
+				}
+				rv, ok := rm.strM[k]
+				if !ok || lv != rv {
+					return false
+				}
+			}
+			return true
+		}
+		for k, lv := range lm.strM {
+			rv, ok := rm.get(k)
+			if !ok || !deepEqAt(lv, rv, depth+1, steps) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

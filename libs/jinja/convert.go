@@ -12,9 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,42 +110,25 @@ func yamlValueBudgetAt(v any, depth int, steps, bytes *int) (*yaml3.Node, error)
 			Value: "[...]",
 		}, nil
 	}
-	switch t := v.(type) {
-	case *OMap:
-		var vals map[string]any
-		if t != nil {
-			vals = t.vals
-		}
-		return yamlMapNode(t.Keys(), vals, depth, steps, bytes)
-	case *List:
-		if t == nil {
-			return yamlSeqNode(nil, depth, steps, bytes)
-		}
-		return yamlSeqNode(t.V, depth, steps, bytes)
-	case []any:
-		return yamlSeqNode(t, depth, steps, bytes)
-	case []string:
-		return yamlSeqNodeN(len(t), func(i int) any { return t[i] }, depth, steps, bytes)
-	case map[string]any:
-		if steps != nil && len(t) > walkMaxSteps-*steps {
+	if mv, ok := asMap(v); ok {
+		if steps != nil && mv.len() > walkMaxSteps-*steps {
 			return nil, fmt.Errorf("yaml: value walk exceeds %d steps (exponentially branching value?)", walkMaxSteps)
 		}
-		return yamlMapNode(slices.Sorted(maps.Keys(t)), t, depth, steps, bytes)
-	case map[string]string:
-		if steps != nil && len(t) > walkMaxSteps-*steps {
-			return nil, fmt.Errorf("yaml: value walk exceeds %d steps (exponentially branching value?)", walkMaxSteps)
-		}
-		return yamlMapNode(slices.Sorted(maps.Keys(t)), t, depth, steps, bytes)
-	case Undefined:
-		return yamlLeafNodeBudget(nil, bytes)
-	default:
-		return yamlLeafNodeBudget(v, bytes)
+		return yamlMapNode(mv, depth, steps, bytes)
 	}
+	if sv, ok := asSeq(v); ok {
+		return yamlSeqNode(sv, depth, steps, bytes)
+	}
+	if _, ok := v.(Undefined); ok {
+		return yamlLeafNodeBudget(nil, bytes)
+	}
+	return yamlLeafNodeBudget(v, bytes)
 }
 
 // yamlMapNode emits a block MappingNode whose Content alternates
-// key,value in the given key order.
-func yamlMapNode[V any](keys []string, vals map[string]V, depth int, steps, bytes *int) (*yaml3.Node, error) {
+// key,value in the given mapView key order.
+func yamlMapNode(mv mapView, depth int, steps, bytes *int) (*yaml3.Node, error) {
+	keys := mv.keys()
 	if len(keys) == 0 {
 		if err := addYAMLBudget(bytes, 2); err != nil {
 			return nil, err
@@ -172,7 +153,8 @@ func yamlMapNode[V any](keys []string, vals map[string]V, depth int, steps, byte
 		if err != nil {
 			return nil, err
 		}
-		vn, err := yamlValueBudgetAt(vals[k], depth+1, steps, bytes)
+		val, _ := mv.get(k)
+		vn, err := yamlValueBudgetAt(val, depth+1, steps, bytes)
 		if err != nil {
 			return nil, err
 		}
@@ -181,11 +163,8 @@ func yamlMapNode[V any](keys []string, vals map[string]V, depth int, steps, byte
 	return n, nil
 }
 
-func yamlSeqNode(items []any, depth int, steps, bytes *int) (*yaml3.Node, error) {
-	return yamlSeqNodeN(len(items), func(i int) any { return items[i] }, depth, steps, bytes)
-}
-
-func yamlSeqNodeN(count int, at func(int) any, depth int, steps, bytes *int) (*yaml3.Node, error) {
+func yamlSeqNode(sv seqView, depth int, steps, bytes *int) (*yaml3.Node, error) {
+	count := sv.len()
 	if count == 0 {
 		if err := addYAMLBudget(bytes, 2); err != nil {
 			return nil, err
@@ -206,7 +185,7 @@ func yamlSeqNodeN(count int, at func(int) any, depth int, steps, bytes *int) (*y
 		if err := addYAMLBudget(bytes, 2); err != nil {
 			return nil, err
 		}
-		vn, err := yamlValueBudgetAt(at(i), depth+1, steps, bytes)
+		vn, err := yamlValueBudgetAt(sv.at(i), depth+1, steps, bytes)
 		if err != nil {
 			return nil, err
 		}

@@ -7,7 +7,6 @@ package jinja
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -32,37 +31,22 @@ var strMethodNames = map[string]bool{
 }
 
 func getAttr(v any, key string) any {
-	switch t := v.(type) {
-	case *OMap:
-		if val, ok := t.Get(key); ok {
+	if mv, ok := asMap(v); ok {
+		if val, found := mv.get(key); found {
 			return val
 		}
 		if mapMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
-	case map[string]any:
-		if val, ok := t[key]; ok {
-			return val
-		}
-		if mapMethodNames[key] {
-			return boundMethod{v, key}
-		}
-		return Undefined{key}
-	case map[string]string:
-		if val, ok := t[key]; ok {
-			return val
-		}
-		if mapMethodNames[key] {
-			return boundMethod{v, key}
-		}
-		return Undefined{key}
-	case *List, []any, []string:
+	}
+	if _, ok := asSeq(v); ok {
 		if listMethodNames[key] {
 			return boundMethod{v, key}
 		}
 		return Undefined{key}
-	case string:
+	}
+	if _, ok := v.(string); ok {
 		if strMethodNames[key] {
 			return boundMethod{v, key}
 		}
@@ -72,52 +56,28 @@ func getAttr(v any, key string) any {
 }
 
 func getIndex(v any, k any) (any, error) {
-	switch t := v.(type) {
-	case *OMap:
-		if val, ok := t.Get(Stringify(k)); ok {
+	if mv, ok := asMap(v); ok {
+		key := Stringify(k)
+		if val, found := mv.get(key); found {
 			return val, nil
 		}
-		return Undefined{Stringify(k)}, nil
-	case map[string]any:
-		if val, ok := t[Stringify(k)]; ok {
-			return val, nil
-		}
-		return Undefined{Stringify(k)}, nil
-	case map[string]string:
-		if val, ok := t[Stringify(k)]; ok {
-			return val, nil
-		}
-		return Undefined{Stringify(k)}, nil
-	case *List:
-		if t == nil {
-			return Undefined{"index"}, nil
-		}
-		return getIndex(t.V, k)
-	case []any:
+		return Undefined{key}, nil
+	}
+	if sv, ok := asSeq(v); ok {
 		i, ok := ToInt(k)
 		if !ok {
 			return nil, fmt.Errorf("non-integer index %v", k)
 		}
+		n := int64(sv.len())
 		if i < 0 {
-			i += int64(len(t))
+			i += n
 		}
-		if i < 0 || i >= int64(len(t)) {
+		if i < 0 || i >= n {
 			return Undefined{"index"}, nil
 		}
-		return t[i], nil
-	case []string:
-		i, ok := ToInt(k)
-		if !ok {
-			return nil, fmt.Errorf("non-integer index %v", k)
-		}
-		if i < 0 {
-			i += int64(len(t))
-		}
-		if i < 0 || i >= int64(len(t)) {
-			return Undefined{"index"}, nil
-		}
-		return t[i], nil
-	case string:
+		return sv.at(int(i)), nil
+	}
+	if t, ok := v.(string); ok {
 		i, ok := ToInt(k)
 		if !ok {
 			return Undefined{"index"}, nil
@@ -160,24 +120,17 @@ type builtinFunc func(args []any, kw map[string]any, s *scope) (any, error)
 func (m boundMethod) call(args []any, _ *scope) (any, error) {
 	switch m.name {
 	case "items":
-		// asMapping covers *OMap (insertion order via Keys()) and the
-		// plain map shapes DecodeYAML/Go callers produce (sorted keys)
-		// — .items() on a map[string]any used to be uncallable.
-		if mv, ok := asMapping(m.obj); ok {
-			pairs := make([]any, 0, mv.n)
-			for _, k := range mv.keys {
+		if mv, ok := asMap(m.obj); ok {
+			keys := mv.keys()
+			pairs := make([]any, 0, len(keys))
+			for _, k := range keys {
 				v, _ := mv.get(k)
 				pairs = append(pairs, &List{[]any{k, v}})
 			}
 			return &List{pairs}, nil
 		}
 	case "append":
-		switch l := m.obj.(type) {
-		case []string:
-			return nil, errors.New("append: cannot mutate a []string value")
-		case []any:
-			return nil, errors.New("append: cannot mutate an immutable []any sequence (convert with | list first)")
-		case *List:
+		if l, ok := m.obj.(*List); ok {
 			if l == nil {
 				return nil, errors.New("append: cannot mutate a nil *List")
 			}
@@ -187,16 +140,17 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			l.V = append(l.V, args...)
 			return nil, nil
 		}
+		if sv, ok := asSeq(m.obj); ok {
+			if sv.kind == seqStr {
+				return nil, errors.New("append: cannot mutate a []string value")
+			}
+			return nil, errors.New("append: cannot mutate an immutable []any sequence (convert with | list first)")
+		}
 	case "extend":
 		if len(args) != 1 {
 			return nil, errors.New("extend: expected exactly one iterable argument")
 		}
-		switch l := m.obj.(type) {
-		case []string:
-			return nil, errors.New("extend: cannot mutate a []string value")
-		case []any:
-			return nil, errors.New("extend: cannot mutate an immutable []any sequence (convert with | list first)")
-		case *List:
+		if l, ok := m.obj.(*List); ok {
 			if l == nil {
 				return nil, errors.New("extend: cannot mutate a nil *List")
 			}
@@ -210,18 +164,21 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			l.V = append(l.V, exts...)
 			return nil, nil
 		}
-	case "keys":
-		if mv, ok := asMapping(m.obj); ok {
-			out := make([]any, 0, mv.n)
-			for _, k := range mv.keys {
-				out = append(out, k)
+		if sv, ok := asSeq(m.obj); ok {
+			if sv.kind == seqStr {
+				return nil, errors.New("extend: cannot mutate a []string value")
 			}
-			return &List{out}, nil
+			return nil, errors.New("extend: cannot mutate an immutable []any sequence (convert with | list first)")
+		}
+	case "keys":
+		if mv, ok := asMap(m.obj); ok {
+			return &List{mv.keysAny()}, nil
 		}
 	case "values":
-		if mv, ok := asMapping(m.obj); ok {
-			out := make([]any, 0, mv.n)
-			for _, k := range mv.keys {
+		if mv, ok := asMap(m.obj); ok {
+			keys := mv.keys()
+			out := make([]any, 0, len(keys))
+			for _, k := range keys {
 				v, _ := mv.get(k)
 				out = append(out, v)
 			}
@@ -287,8 +244,7 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			}
 			return int64(utf8.RuneCountInString(str[:idx])), nil
 		}
-		switch m.obj.(type) {
-		case *List, []any, []string:
+		if _, ok := asSeq(m.obj); ok {
 			items, err := toIterBounded(m.obj, maxSeqElems)
 			if err != nil {
 				return nil, fmt.Errorf("index: %w", err)
@@ -301,12 +257,7 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			return nil, errors.New("index: not found")
 		}
 	case "pop":
-		switch l := m.obj.(type) {
-		case []string:
-			return nil, errors.New("pop: cannot mutate a []string value")
-		case []any:
-			return nil, errors.New("pop: cannot mutate an immutable []any sequence (convert with | list first)")
-		case *List:
+		if l, ok := m.obj.(*List); ok {
 			if l == nil {
 				return nil, errors.New("pop: cannot mutate a nil *List")
 			}
@@ -331,6 +282,12 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			v := l.V[i]
 			l.V = slices.Delete(l.V, int(i), int(i)+1)
 			return v, nil
+		}
+		if sv, ok := asSeq(m.obj); ok {
+			if sv.kind == seqStr {
+				return nil, errors.New("pop: cannot mutate a []string value")
+			}
+			return nil, errors.New("pop: cannot mutate an immutable []any sequence (convert with | list first)")
 		}
 	}
 	return nil, fmt.Errorf("unknown method %q on %T", m.name, m.obj)
@@ -377,85 +334,23 @@ func splitAnyBounded(s, sep string) ([]any, error) {
 	return splitAny(s, sep), nil
 }
 
-// mappingView is the Len/Get surface shared by *OMap, map[string]any
-// and map[string]string for order-insensitive deep equality.
-type mappingView struct {
-	n    int
-	keys []string
-	get  func(string) (any, bool)
-}
-
 // isMappingValue reports whether v is any mapping shape the engine
-// understands (*OMap, map[string]any, map[string]string) — used by
-// the for-loop unpack guards. A plain type switch: the predicate
-// must not build asMapping's sorted-key view just to say "yes".
+// understands (*OMap, map[string]any, map[string]string).
 func isMappingValue(v any) bool {
-	switch v.(type) {
-	case *OMap, map[string]any, map[string]string:
-		return true
-	}
-	return false
+	_, ok := asMap(v)
+	return ok
 }
 
-// mapLookup resolves one key on any mapping shape WITHOUT the
-// sorted-keys view asMapping builds — direct indexing sorts nothing
-// and allocates nothing on a hit, so single-key reads (`key in dict`,
-// .get(key)) stay O(1) however large the mapping. Typed-nil *OMap
-// reads as an empty map (Get is nil-receiver safe), matching
-// asMapping. The three shapes are exactly asMapping's.
+// mapLookup resolves one key on any mapping shape without allocating.
 func mapLookup(v any, key string) (any, bool) {
-	switch t := v.(type) {
-	case *OMap:
-		return t.Get(key)
-	case map[string]any:
-		x, ok := t[key]
-		return x, ok
-	case map[string]string:
-		x, ok := t[key]
-		return x, ok
+	if mv, ok := asMap(v); ok {
+		return mv.get(key)
 	}
 	return nil, false
 }
 
-// mappingLen reports the entry count for any mapping shape — the
-// size half of mappingView, without building the sorted-key view.
-// False for every non-mapping.
+// mappingLen reports the entry count for any mapping shape without allocating.
 func mappingLen(v any) (int, bool) {
-	switch t := v.(type) {
-	case *OMap:
-		return t.Len(), true
-	case map[string]any:
-		return len(t), true
-	case map[string]string:
-		return len(t), true
-	}
-	return 0, false
-}
-
-func asMapping(v any) (mappingView, bool) {
-	switch t := v.(type) {
-	case *OMap:
-		return mappingView{n: t.Len(), keys: t.Keys(), get: t.Get}, true
-	case map[string]any:
-		keys := slices.Sorted(maps.Keys(t))
-		return mappingView{
-			n:    len(t),
-			keys: keys,
-			get: func(k string) (any, bool) {
-				x, ok := t[k]
-				return x, ok
-			},
-		}, true
-	case map[string]string:
-		keys := slices.Sorted(maps.Keys(t))
-		return mappingView{
-			n:    len(t),
-			keys: keys,
-			get: func(k string) (any, bool) {
-				x, ok := t[k]
-				return x, ok
-			},
-		}, true
-	}
-	return mappingView{}, false
+	mv, ok := asMap(v)
+	return mv.len(), ok
 }
