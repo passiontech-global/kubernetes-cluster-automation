@@ -6,6 +6,7 @@ package hostconfig
 import (
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -55,9 +56,16 @@ func (c *cyc) groupCoreDNS() {
 		}
 		return v
 	}
+	cnetgate := func(what, v string) string {
+		if !c.cfgNetScalar("coredns: "+what, v) {
+			cfgOK = false
+			return ""
+		}
+		return v
+	}
 	zone = cgate("zone", zone)
-	upstream = cgate("interdc_stub_public_upstream", upstream)
-	pub1 = cgate("interdc_stub_public_upstream[0]", pub1)
+	upstream = cnetgate("interdc_stub_public_upstream", upstream)
+	pub1 = cnetgate("interdc_stub_public_upstream[0]", pub1)
 	// nebNet is consumed only through afterUnit (rendered above, gated
 	// there) — gate it for the refusal accounting without re-binding
 	// the variable (an assignment nothing reads is a lint failure).
@@ -70,12 +78,12 @@ func (c *cyc) groupCoreDNS() {
 	// marker is interpolated ONLY in the hub Corefile (bind line) —
 	// workers legitimately carry no marker and don't reference it.
 	if isHub {
-		marker = cgate("marker", marker)
+		marker = cnetgate("marker", marker)
 		// Hub resolv.conf's fallback nameserver line interpolates one
 		// DNSResolvers element — the join gate covers every element
 		// (workers gate the same join for their resolv.conf branch).
 		if len(t.DNSResolvers) > 0 {
-			if !c.cfgScalar("coredns: interdc_dns_resolvers",
+			if !c.cfgNetScalar("coredns: interdc_dns_resolvers",
 				strings.Join(t.DNSResolvers, " ")) {
 				cfgOK = false
 			}
@@ -91,7 +99,7 @@ func (c *cyc) groupCoreDNS() {
 		// Gate optional underlay fallback scalars only when api_lb_vip_ip
 		// is configured so workers without it keep exact existing behavior.
 		if vip != "" {
-			vip = cgate("api_lb_vip_ip", vip)
+			vip = cnetgate("api_lb_vip_ip", vip)
 		}
 		if vip != "" && cpEndpoint != "" {
 			cpEndpoint = cgate("cp_endpoint", cpEndpoint)
@@ -131,7 +139,7 @@ func (c *cyc) groupCoreDNS() {
 	} else {
 		desc = "CoreDNS local stub (" + zone + " + cache)"
 		resolvers := strings.Join(t.DNSResolvers, " ")
-		if !c.cfgScalar("coredns: interdc_dns_resolvers", resolvers) {
+		if !c.cfgNetScalar("coredns: interdc_dns_resolvers", resolvers) {
 			logger().Warn("coredns: render skipped — unsafe value refused, keeping previous config")
 			return
 		}
@@ -274,9 +282,8 @@ WantedBy=multi-user.target
 // resolved-managed symlink, and writes the static stub resolv.conf
 // (worker + hub variants).
 func (c *cyc) writeResolvConf(isHub bool, pub1 string) {
-	r, ctx, t := c.r, c.ctx, c.t
-	extra, _ := r.run(ctx, "sh", "-c",
-		`grep -E '^(search|domain|options)' /etc/resolv.conf | grep -vFx 'options timeout:2 attempts:2' || true`)
+	r, t := c.r, c.t
+	extra := readResolvConfExtras(r.hp("/etc/resolv.conf"), r.cfg.HostRoot)
 	// The resolved-managed symlink needs no pre-remove: writeManaged's
 	// tmp+os.Rename replaces the LINK itself atomically (rename(2)
 	// never follows the final component), while a remove-then-write
@@ -306,6 +313,27 @@ nameserver %s
 	}
 	fmt.Fprintf(&rc, "options timeout:2 attempts:2\n%s\n", extra)
 	_, _ = r.writeManaged("/etc/resolv.conf", []byte(rc.String()), 0o644)
+}
+
+func readResolvConfExtras(path, hostRoot string) string {
+	if target, err := os.Readlink(path); err == nil && filepath.IsAbs(target) && hostRoot != "" && hostRoot != "/" {
+		path = filepath.Join(hostRoot, target)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var lines []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if (strings.HasPrefix(line, "search") ||
+			strings.HasPrefix(line, "domain") ||
+			strings.HasPrefix(line, "options")) &&
+			line != "options timeout:2 attempts:2" {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // pinZoneRecords — hub_converge blockinfile parity: full zone records

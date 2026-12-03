@@ -217,6 +217,13 @@ func (r *Reconciler) fileExists(path string) bool {
 	return r.host().FileExists(path)
 }
 
+func (r *Reconciler) unitFileExists(unit string) bool {
+	return r.fileExists("/etc/systemd/system/"+unit) ||
+		r.fileExists("/etc/systemd/system/multi-user.target.wants/"+unit) ||
+		r.fileExists("/usr/lib/systemd/system/"+unit) ||
+		r.fileExists("/lib/systemd/system/"+unit)
+}
+
 // watchdogStateDir is the shared latch dir every subsystem writes
 // state-*/last-* files into (nethealth latches, workerhygiene rate
 // budgets) — groupWatchdog ensures it on the converge path. The

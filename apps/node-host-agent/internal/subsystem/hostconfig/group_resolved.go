@@ -15,7 +15,7 @@ func (c *cyc) groupResolved() {
 		// gate it like every other rendered scalar (empty stays allowed:
 		// an unset var renders FallbackDNS= exactly as before).
 		dns := c.v("fallback_dns")
-		if dns == "" || c.cfgScalar("fallback_dns", dns) {
+		if dns == "" || c.cfgNetScalar("fallback_dns", dns) {
 			_ = c.r.ensureDir("/etc/systemd/resolved.conf.d", 0o755)
 			if ch, _ := c.r.writeManaged("/etc/systemd/resolved.conf.d/99-fallback.conf",
 				[]byte(fmt.Sprintf(`# Managed by node-config-agent - diverse public fallback upstreams

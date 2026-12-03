@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/cycle"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -260,4 +261,68 @@ func TestLeaseLoopDropsFullCycleSignal(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("leaseLoop did not return after cancel")
 	}
+}
+
+// TestRunSupervisorRestartRespawnsLeaseLoop verifies H3: when the
+// supervisor cancels attempt 1's per-attempt runCtx and starts attempt 2
+// with a fresh runCtx, hubsync.Run respawns leaseLoop cleanly.
+func TestRunSupervisorRestartRespawnsLeaseLoop(t *testing.T) {
+	var spawns atomic.Int32
+	cs := testutil.FakeKube()
+	cfg := testConfig(t, cs, newFakeDialer(), []byte("bin"))
+	cfg.RenewInterval = 5 * time.Millisecond
+	cfg.SyncInterval = time.Hour
+	cfg.WatchInterval = time.Hour
+	cfg.SpawnFn = func(ctx context.Context, name string, fn func(context.Context)) func() {
+		spawns.Add(1)
+		return cycle.Spawn(ctx, name, fn)
+	}
+	s, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	touches := leaseTouchCh(cs, "update")
+
+	// Attempt 1 under runCtx1.
+	runCtx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		s.Run(runCtx1)
+	}()
+	select {
+	case <-touches:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attempt 1 leaseLoop never touched lease")
+	}
+	cancel1()
+	<-done1
+
+	// Drain buffered touches from attempt 1.
+	for drained := false; !drained; {
+		select {
+		case <-touches:
+		default:
+			drained = true
+		}
+	}
+
+	// Attempt 2 under a distinct runCtx2 — must respawn leaseLoop.
+	runCtx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		s.Run(runCtx2)
+	}()
+	select {
+	case <-touches:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attempt 2 did not respawn leaseLoop after runCtx1 cancel")
+	}
+	if got := spawns.Load(); got != 2 {
+		t.Fatalf("spawns = %d, want 2 across two supervisor runCtx restarts", got)
+	}
+	cancel2()
+	<-done2
 }

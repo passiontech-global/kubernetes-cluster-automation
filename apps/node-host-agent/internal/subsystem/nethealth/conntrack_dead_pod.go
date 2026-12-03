@@ -32,7 +32,7 @@ const (
 // holdEmergencyHeal(ctx); never flushes the whole table.
 func (n *NetHealth) checkDeadPodUDPConntrackDNAT(ctx context.Context) {
 	n.state.PruneExpiredBudgets("last-conntrack-dead-pod-", 2*conntrackFlushCooldown)
-	if !n.cfg.ConntrackDeadPodUDPFlush || n.cfg.Client == nil {
+	if !n.cfg.ConntrackDeadPodUDPFlush || (n.cfg.Client == nil && n.cfg.Census == nil) {
 		return
 	}
 	dnatTargets, ok := n.readUDPConntrackDNATTargets(ctx)
@@ -196,16 +196,108 @@ func (n *NetHealth) recordDeadPodCensusErr(resource string, err error) {
 		"resource", resource, "error", err)
 }
 
-func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[string]bool) (map[string]bool, bool) {
+type deadPodClusterCensus struct {
+	livePodIPs      map[string]bool
+	terminalPodIPs  map[string]bool
+	liveEndpointIPs map[string]bool
+	nodeIPs         map[string]bool
+	nonHostPodIPs   []string
+	podCIDRs        []netip.Prefix
+}
+
+func (n *NetHealth) loadDeadPodCensus(ctx context.Context) (deadPodClusterCensus, bool) {
+	if n.cfg.Census != nil {
+		return n.loadDeadPodCensusFromReflector(ctx)
+	}
+	return n.loadDeadPodCensusFromClient(ctx)
+}
+
+func (n *NetHealth) loadDeadPodCensusFromReflector(ctx context.Context) (deadPodClusterCensus, bool) {
+	pods, ok := n.cfg.Census.Pods(ctx)
+	if !ok {
+		return deadPodClusterCensus{}, false
+	}
+	nodes, ok := n.cfg.Census.Nodes(ctx)
+	if !ok {
+		return deadPodClusterCensus{}, false
+	}
+	slicesList, ok := n.cfg.Census.EndpointSlices(ctx)
+	if !ok {
+		return deadPodClusterCensus{}, false
+	}
+
+	c := deadPodClusterCensus{
+		livePodIPs:      make(map[string]bool),
+		terminalPodIPs:  make(map[string]bool),
+		liveEndpointIPs: make(map[string]bool),
+		nodeIPs:         make(map[string]bool),
+	}
+	for i := range pods {
+		p := &pods[i]
+		isTerminal := p.Phase == corev1.PodSucceeded || p.Phase == corev1.PodFailed
+		recordPodIP := func(raw string) {
+			ip, _, ok := canonicalIP(raw)
+			if !ok {
+				return
+			}
+			if !p.HostNetwork {
+				c.nonHostPodIPs = append(c.nonHostPodIPs, ip)
+			}
+			if isTerminal {
+				c.terminalPodIPs[ip] = true
+			} else {
+				c.livePodIPs[ip] = true
+			}
+		}
+		recordPodIP(p.PodIP)
+		for _, pip := range p.PodIPs {
+			recordPodIP(pip)
+		}
+	}
+	for i := range nodes {
+		nd := &nodes[i]
+		for _, a := range nd.Addresses {
+			if ip, _, ok := canonicalIP(a); ok {
+				c.nodeIPs[ip] = true
+			}
+		}
+		if pfx, perr := netip.ParsePrefix(strings.TrimSpace(nd.PodCIDR)); perr == nil {
+			c.podCIDRs = append(c.podCIDRs, pfx)
+		}
+		for _, cidr := range nd.PodCIDRs {
+			if pfx, perr := netip.ParsePrefix(strings.TrimSpace(cidr)); perr == nil {
+				c.podCIDRs = append(c.podCIDRs, pfx)
+			}
+		}
+	}
+	for i := range slicesList {
+		for _, ep := range slicesList[i].Endpoints {
+			for _, raw := range ep.Addresses {
+				if ip, _, ok := canonicalIP(raw); ok {
+					c.liveEndpointIPs[ip] = true
+				}
+			}
+		}
+	}
+	return c, true
+}
+
+func (n *NetHealth) loadDeadPodCensusFromClient(ctx context.Context) (deadPodClusterCensus, bool) {
 	now := n.cfg.Clock.Now()
 	if !n.deadPodForbiddenUntil.IsZero() && now.Before(n.deadPodForbiddenUntil) &&
 		n.deadPodForbiddenUntil.Sub(now) <= deadPodForbiddenBackoff {
-		return nil, false
+		return deadPodClusterCensus{}, false
+	}
+	if n.cfg.Client == nil {
+		return deadPodClusterCensus{}, false
 	}
 
-	livePodIPs := make(map[string]bool)
-	terminalPodIPs := make(map[string]bool)
-	var nonHostPodIPs []string
+	c := deadPodClusterCensus{
+		livePodIPs:      make(map[string]bool),
+		terminalPodIPs:  make(map[string]bool),
+		liveEndpointIPs: make(map[string]bool),
+		nodeIPs:         make(map[string]bool),
+	}
 
 	// Use ResourceVersion="0" (apiserver watch-cache read) with Limit/Continue
 	// pagination across Pods, Nodes, and EndpointSlices to avoid quorum reads
@@ -215,7 +307,7 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 		podList, err := n.cfg.Client.CoreV1().Pods("").List(ctx, podOpts)
 		if err != nil {
 			n.recordDeadPodCensusErr("pods", err)
-			return nil, false
+			return deadPodClusterCensus{}, false
 		}
 		for i := range podList.Items {
 			p := &podList.Items[i]
@@ -226,12 +318,12 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 					return
 				}
 				if !p.Spec.HostNetwork {
-					nonHostPodIPs = append(nonHostPodIPs, ip)
+					c.nonHostPodIPs = append(c.nonHostPodIPs, ip)
 				}
 				if isTerminal {
-					terminalPodIPs[ip] = true
+					c.terminalPodIPs[ip] = true
 				} else {
-					livePodIPs[ip] = true
+					c.livePodIPs[ip] = true
 				}
 			}
 			recordPodIP(p.Status.PodIP)
@@ -246,28 +338,26 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 		podOpts.ResourceVersion = ""
 	}
 
-	nodeIPs := make(map[string]bool)
-	var podCIDRs []netip.Prefix
 	nodeOpts := metav1.ListOptions{ResourceVersion: "0", Limit: deadPodListPageLimit}
 	for {
 		nodeList, err := n.cfg.Client.CoreV1().Nodes().List(ctx, nodeOpts)
 		if err != nil {
 			n.recordDeadPodCensusErr("nodes", err)
-			return nil, false
+			return deadPodClusterCensus{}, false
 		}
 		for i := range nodeList.Items {
 			nd := &nodeList.Items[i]
 			for _, a := range nd.Status.Addresses {
 				if ip, _, ok := canonicalIP(a.Address); ok {
-					nodeIPs[ip] = true
+					c.nodeIPs[ip] = true
 				}
 			}
 			if pfx, perr := netip.ParsePrefix(strings.TrimSpace(nd.Spec.PodCIDR)); perr == nil {
-				podCIDRs = append(podCIDRs, pfx)
+				c.podCIDRs = append(c.podCIDRs, pfx)
 			}
-			for _, c := range nd.Spec.PodCIDRs {
-				if pfx, perr := netip.ParsePrefix(strings.TrimSpace(c)); perr == nil {
-					podCIDRs = append(podCIDRs, pfx)
+			for _, cidr := range nd.Spec.PodCIDRs {
+				if pfx, perr := netip.ParsePrefix(strings.TrimSpace(cidr)); perr == nil {
+					c.podCIDRs = append(c.podCIDRs, pfx)
 				}
 			}
 		}
@@ -278,19 +368,18 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 		nodeOpts.ResourceVersion = ""
 	}
 
-	liveEndpointIPs := make(map[string]bool)
 	sliceOpts := metav1.ListOptions{ResourceVersion: "0", Limit: deadPodListPageLimit}
 	for {
 		sliceList, err := n.cfg.Client.DiscoveryV1().EndpointSlices("").List(ctx, sliceOpts)
 		if err != nil {
 			n.recordDeadPodCensusErr("endpointslices", err)
-			return nil, false
+			return deadPodClusterCensus{}, false
 		}
 		for i := range sliceList.Items {
 			for _, ep := range sliceList.Items[i].Endpoints {
 				for _, raw := range ep.Addresses {
 					if ip, _, ok := canonicalIP(raw); ok {
-						liveEndpointIPs[ip] = true
+						c.liveEndpointIPs[ip] = true
 					}
 				}
 			}
@@ -301,6 +390,21 @@ func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[stri
 		sliceOpts.Continue = sliceList.Continue
 		sliceOpts.ResourceVersion = ""
 	}
+	return c, true
+}
+
+func (n *NetHealth) confirmedDeadPodIPs(ctx context.Context, candidates map[string]bool) (map[string]bool, bool) {
+	census, ok := n.loadDeadPodCensus(ctx)
+	if !ok {
+		return nil, false
+	}
+	now := n.cfg.Clock.Now()
+	livePodIPs := census.livePodIPs
+	terminalPodIPs := census.terminalPodIPs
+	liveEndpointIPs := census.liveEndpointIPs
+	nodeIPs := census.nodeIPs
+	nonHostPodIPs := census.nonHostPodIPs
+	podCIDRs := census.podCIDRs
 
 	if n.knownPodIPs == nil {
 		n.knownPodIPs = make(map[string]time.Time)

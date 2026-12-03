@@ -5,6 +5,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostctx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
@@ -21,6 +22,7 @@ type EnvDeps struct {
 	hostctx.Deps
 	Coord  *nodecoord.Coord
 	Client kubernetes.Interface
+	Census *kubeutil.ClusterCensus
 }
 
 // ConfigFromEnv resolves every NODE_HOST_AGENT_* knob nethealth reads
@@ -36,6 +38,7 @@ func ConfigFromEnv(d EnvDeps) Config {
 		TextfileDir: d.TextfileDir,
 		Coord:       d.Coord,
 		Client:      d.Client,
+		Census:      d.Census,
 	}
 	// The env surface, one row per knob in declaration order.
 	envx.Apply([]envx.Knob{

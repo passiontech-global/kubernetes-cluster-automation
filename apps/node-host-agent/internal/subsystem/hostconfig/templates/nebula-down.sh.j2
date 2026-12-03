@@ -5,14 +5,24 @@
 # direct-underlay TCP bypass (giu lookup main xuyen suot restart;
 # rollback overlay=tinc don pref 1499 trong nebulaRouting).
 DEV={{ interdc_nebula_dev }}
+PUB={{ interdc_nebula_table_pub }}
+MARK={{ interdc_nebula_table_marker }}
+for t in "$PUB" "$MARK"; do
+  case "$t" in
+    ""|0|252|253|254|255|unspec|compat|default|main|local)
+      echo "nebula-down: refusing reserved or empty route table '$t'" >&2
+      exit 1
+      ;;
+  esac
+done
 ip link set $DEV down 2>/dev/null
 nft delete table ip nebnat 2>/dev/null
-ip route flush table {{ interdc_nebula_table_pub }} 2>/dev/null
-ip route flush table {{ interdc_nebula_table_marker }} 2>/dev/null
+ip route flush table "$PUB" 2>/dev/null
+ip route flush table "$MARK" 2>/dev/null
 ip rule list pref 1500 | sed -n 's/.*to \([0-9./]*\).*/\1/p' | while read -r d; do
-  ip rule del pref 1500 to "$d" lookup {{ interdc_nebula_table_pub }} 2>/dev/null
+  ip rule del pref 1500 to "$d" lookup "$PUB" 2>/dev/null
 done
-ip rule del pref 1490 to {{ interdc_marker_base }}.0/24 lookup {{ interdc_nebula_table_marker }} 2>/dev/null
+ip rule del pref 1490 to {{ interdc_marker_base }}.0/24 lookup "$MARK" 2>/dev/null
 for p in dport sport; do
   iptables -w 5 -t mangle -D OUTPUT -p udp --$p {{ interdc_nebula_port }} -j MARK --set-mark 0x1000 2>/dev/null
   iptables -w 5 -t mangle -D PREROUTING -p udp --$p {{ interdc_nebula_port }} -j MARK --set-mark 0x1000 2>/dev/null

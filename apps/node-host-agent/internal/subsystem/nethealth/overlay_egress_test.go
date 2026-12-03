@@ -370,3 +370,17 @@ func TestRuleTablesForExcludesReservedTables(t *testing.T) {
 		t.Fatalf("ruleTablesFor() = %v, want [100 102]", got)
 	}
 }
+
+func TestEgressRefusesReservedRouteTable(t *testing.T) {
+	for _, tbl := range []int{252, 253, 254, 255, -1} {
+		e := overlayEnv(t, nil)
+		e.n.cfg.Watchdog.OverlayEgressTable = tbl
+		e.n.checkOverlayEgress(context.Background())
+		if e.host.Ran("rule ") {
+			t.Fatalf("table %d mutated ip rules: %v", tbl, e.host.Cmds())
+		}
+		if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkEgress, "abort")); got != 1 {
+			t.Fatalf("table %d abort=%v want 1", tbl, got)
+		}
+	}
+}

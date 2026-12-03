@@ -103,6 +103,13 @@ func (n *NetHealth) checkOverlayEgress(ctx context.Context) {
 	if table == 0 {
 		table = 100
 	}
+	if netlinkx.IsReservedRouteTable(table) {
+		n.state.SuspectLog("egress-reserved-table", fmt.Sprintf(
+			"overlay-egress: refusing reserved route table %d — cycle aborted", table),
+			suspectLogCadence)
+		n.cycles.WithLabelValues(checkEgress, "abort").Inc()
+		return
+	}
 	up := n.overlayUp(ctx)
 	allTables := []int{table, 100, 102, 103}
 

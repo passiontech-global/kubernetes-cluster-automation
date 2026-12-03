@@ -55,6 +55,16 @@ func (c *cyc) groupNebula() {
 		_, _ = r.run(ctx, "nft", "delete", "table", "ip", "nebnat")
 		return
 	}
+	// Validate shell tokens and policy route table IDs BEFORE rendering
+	// nebula-{up,down}.sh or starting/restarting nebula@<net>.service
+	// (prevents ExecStartPost/ExecStopPost flushing reserved kernel tables
+	// 0/252..255 or executing injected tokens).
+	if !c.shToken("interdc_nebula_net", net) {
+		return
+	}
+	if _, _, _, _, _, _, _, _, _, ok := c.validateNebulaRoutingVars(); !ok {
+		return
+	}
 	// T5b: kernel TUN device required (ansible assert) — stat through
 	// HostRoot: the pod's own /dev/net/tun says nothing about the
 	// host kernel module the nebula daemon actually needs.

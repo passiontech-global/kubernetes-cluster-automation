@@ -44,6 +44,7 @@ func TestNebulaMTUBlackholeLatch(t *testing.T) {
 	// Small ping OK, DF ping fails → 3 consecutive → latch + clamp.
 	e.pingOK["10.128.0.2|false"] = true
 	e.host.FailOn("-M do -s 1252", errCmdFail)
+	e.host.FailOn("-C POSTROUTING", errCmdFail)
 	for i := 0; i < nebula.MTUBlackholeNeeded; i++ {
 		n.checkNebulaMTUBlackhole(ctx, st)
 	}
@@ -70,6 +71,38 @@ func TestNebulaMTUBlackholeLatch(t *testing.T) {
 	}
 	if strings.Contains(logLines(t, e), "MSS unclamp failed") {
 		t.Fatalf("unclamp failed:\n%s", logLines(t, e))
+	}
+}
+
+// TestNebulaMTUBlackholePreservesProactiveHostconfigClamp: when -C
+// succeeds during latch (proactive POSTROUTING clamp already owned by
+// hostconfig), recovery must NEVER delete hostconfig's clamp rules on
+// neb1 or cilium_wg0.
+func TestNebulaMTUBlackholePreservesProactiveHostconfigClamp(t *testing.T) {
+	e := mtuEnv(t)
+	n := e.n
+	ctx := context.Background()
+	st := n.mtuState()
+	e.pingOK["10.128.0.2|false"] = true
+	e.host.FailOn("-M do -s 1252", errCmdFail)
+	// -C POSTROUTING succeeds (default in fake) -> hostconfig already owns the rules.
+	for range nebula.MTUBlackholeNeeded {
+		n.checkNebulaMTUBlackhole(ctx, st)
+	}
+	if _, err := os.Stat(filepath.Join(e.state, "state-nebula-mtu-blackhole")); err != nil {
+		t.Fatal("latch missing after DF fails")
+	}
+	if e.host.Ran("-A POSTROUTING") {
+		t.Fatalf("unexpected -A when -C succeeded: %v", e.host.Cmds())
+	}
+	e.host.ClearLog()
+	e.host.Clear("-M do -s 1252")
+	n.checkNebulaMTUBlackhole(ctx, st)
+	if _, err := os.Stat(filepath.Join(e.state, "state-nebula-mtu-blackhole")); !os.IsNotExist(err) {
+		t.Fatal("latch not cleared after DF ping recovers")
+	}
+	if e.host.Ran("-D POSTROUTING") {
+		t.Fatalf("recovery deleted proactive hostconfig POSTROUTING TCPMSS clamp: %v", e.host.Cmds())
 	}
 }
 

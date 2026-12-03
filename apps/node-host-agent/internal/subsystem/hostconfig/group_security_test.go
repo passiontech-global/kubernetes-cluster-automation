@@ -104,13 +104,24 @@ func TestSecurityFail2BanPurgePath(t *testing.T) {
 	hostWrite(t, r, "/etc/fail2ban/jail.d/90-cluster-sshd.conf", "[sshd]\n")
 	hostWrite(t, r, "/etc/fail2ban/jail.d/cluster.conf", "[sshd]\n")
 	c := loadCyc(t, r, vars, "node-b")
+	// When dpkg-query reports fail2ban is not installed, apt-get purge is skipped.
 	c.groupSecurity()
 	if hostExists(r, "/etc/fail2ban/jail.d/90-cluster-sshd.conf") ||
 		hostExists(r, "/etc/fail2ban/jail.d/cluster.conf") {
 		t.Fatal("jails not removed on the disabled-defined path")
 	}
+	if len(sr.CallsMatching("apt-get purge -y fail2ban")) != 0 {
+		t.Fatalf("unexpected apt-get purge when fail2ban is not installed: %v", sr.CallsMatching("apt-get purge"))
+	}
+	if c.errs != 0 {
+		t.Fatalf("clean purge skip counted errors: %d", c.errs)
+	}
+
+	// When fail2ban IS installed, apt-get purge runs; a purge failure counts.
+	sr.On("dpkg-query -W -f=${db:Status-Status} fail2ban", "installed")
+	c.groupSecurity()
 	if len(sr.CallsMatching("apt-get purge -y fail2ban")) == 0 {
-		t.Fatal("package not purged on the disabled-defined path")
+		t.Fatal("package not purged when installed on the disabled-defined path")
 	}
 	if c.errs != 0 {
 		t.Fatalf("clean purge counted errors: %d", c.errs)
@@ -250,5 +261,36 @@ node-b: gateway-vm
 	got := c.fail2banIgnoreIP()
 	if got != "127.0.0.1/8 ::1 10.0.1.10" {
 		t.Fatalf("ignoreip = %q, want localhost + the single mapped node", got)
+	}
+}
+
+// TestSecurityIPv6IgnoreIPAndFail2BanErrorContinuesToSSH verifies M3:
+// IPv6 CIDRs in fail2ban_ignoreip_extra are accepted, and a fail2ban
+// install failure never skips ssh_hardening_enabled convergence.
+func TestSecurityIPv6IgnoreIPAndFail2BanErrorContinuesToSSH(t *testing.T) {
+	vars := writeVarsDir(t, "fail2ban_ignoreip_extra: \"2001:db8::/32\"\n")
+	sr := newScripted(map[string]string{
+		"sshd -T": "passwordauthentication no",
+	}, nil)
+	sr.FailOn("apt-get install -y fail2ban", nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	if got := c.fail2banIgnoreIP(); !strings.Contains(got, "2001:db8::/32") {
+		t.Fatalf("IPv6 fail2ban_ignoreip_extra rejected: %q", got)
+	}
+	if c.errs != 0 {
+		t.Fatalf("IPv6 ignoreip counted unexpected error: %d", c.errs)
+	}
+
+	c.groupSecurity()
+	if c.errs != 1 {
+		t.Fatalf("errs = %d, want 1 (fail2ban install failure only)", c.errs)
+	}
+	if !hostExists(r, "/etc/ssh/sshd_config.d/00-passiontech-hardening.conf") {
+		t.Fatal("ssh_hardening_enabled skipped after fail2ban install failure")
 	}
 }

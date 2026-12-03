@@ -17,7 +17,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/nethealth/nebula"
@@ -388,7 +390,7 @@ func TestMinRTTKeepsSmallestSample(t *testing.T) {
 // check's only deployment gate) and an empty netlink rule dump.
 func directTCPEnv(t *testing.T) *env {
 	t.Helper()
-	e := fixture(t, &watchdogconf.Config{NebulaNet: "interdc"})
+	e := fixture(t, &watchdogconf.Config{NebulaNet: "interdc", OverlayActive: "nebula"})
 	root := t.TempDir()
 	e.n.cfg.HostRoot = root
 	testutil.WriteFile(t, filepath.Join(root, "etc/nebula/interdc/nebula-up.sh"),
@@ -442,8 +444,8 @@ func TestDirectTCPSkipsPresentRules(t *testing.T) {
 	e := directTCPEnv(t)
 	e.n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
 		return []netlink.Rule{
-			{Priority: 1499, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
-			{Priority: 1499, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
 		}, nil
 	}
 	e.n.cfg.NebulaDirectTCPPorts = []int{22, 6443}
@@ -474,6 +476,55 @@ func TestDirectTCPAddFailureLogged(t *testing.T) {
 	if !strings.Contains(logLines(t, e), "dport 22 failed") ||
 		!strings.Contains(logLines(t, e), "sport 22 failed") {
 		t.Fatalf("missing add-failure log:\n%s", logLines(t, e))
+	}
+}
+
+func TestDirectTCPGatedWhenOverlayNotNebula(t *testing.T) {
+	e := directTCPEnv(t)
+	e.n.cfg.Watchdog.OverlayActive = "tinc"
+	e.n.checkNebulaDirectTCP(context.Background())
+	if e.host.Ran("rule add pref 1499") {
+		t.Fatalf("pref-1499 rule added during tinc rollback: %v", e.host.Cmds())
+	}
+	if got := promtest.ToFloat64(e.n.cycles.WithLabelValues(checkNebTCP, "gated")); got != 1 {
+		t.Fatalf("gated=%v want 1", got)
+	}
+}
+
+func TestDirectTCPRejectsMismatchedProtoTableAndOppositePort(t *testing.T) {
+	e := directTCPEnv(t)
+	e.n.cfg.rulesFn = func(int) ([]netlink.Rule, error) {
+		return []netlink.Rule{
+			// Wrong IPProto (UDP instead of TCP)
+			{Priority: 1499, IPProto: unix.IPPROTO_UDP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}},
+			// Wrong Table (100 instead of main/254)
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: 100, Sport: &netlink.RulePortRange{Start: 22, End: 22}},
+			// Opposite port set (Sport != nil on Dport rule)
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 22, End: 22}, Sport: &netlink.RulePortRange{Start: 9999, End: 9999}},
+		}, nil
+	}
+	e.n.cfg.NebulaDirectTCPPorts = []int{22}
+	e.n.checkNebulaDirectTCP(context.Background())
+	if !e.host.Ran("rule add pref 1499 ipproto tcp dport 22 lookup main") ||
+		!e.host.Ran("rule add pref 1499 ipproto tcp sport 22 lookup main") {
+		t.Fatalf("mismatched rules suppressed valid pref-1499 add: %v", e.host.Cmds())
+	}
+}
+
+func TestNebulaLocalDaemonFailurePreservesDataplaneLatches(t *testing.T) {
+	e := nebulaEnv(t, nil)
+	e.n.state.Enter(latchdefs.LatchNebulaIsolated, "existing isolation")
+	e.n.state.Enter(latchdefs.LatchNebulaDegraded, "existing degradation")
+	// Trigger local daemon failure (NebulaStatsURL unreachable -> reason != "").
+	e.n.cfg.probeHTTP = func(context.Context, string, time.Duration) error {
+		return errors.New("stats connection refused")
+	}
+	e.n.Cycle(context.Background())
+	if !e.n.state.Exists(latchdefs.LatchNebulaIsolated) {
+		t.Fatal("local daemon error cleared LatchNebulaIsolated")
+	}
+	if !e.n.state.Exists(latchdefs.LatchNebulaDegraded) {
+		t.Fatal("local daemon error cleared LatchNebulaDegraded")
 	}
 }
 

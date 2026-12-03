@@ -4,7 +4,12 @@ package hostconfig
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -70,5 +75,53 @@ func TestVerifyProbesAreInformational(t *testing.T) {
 	addrs, err := rHosts.cfg.ResolveHostFn(context.Background(), "api.test.internal")
 	if err != nil || len(addrs) != 1 || addrs[0] != "203.0.113.14" {
 		t.Fatalf("default ResolveHostFn = (%v, %v), want ([203.0.113.14], nil)", addrs, err)
+	}
+}
+
+func TestParseResolvNameserversAndProbeDNSServer(t *testing.T) {
+	hostRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(hostRoot, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostRoot, "run/systemd/resolve"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubPath := filepath.Join(hostRoot, "run/systemd/resolve/stub-resolv.conf")
+	if err := os.WriteFile(stubPath, []byte("# comment\nnameserver 10.96.0.10 ; inline\nnameserver 10.96.0.10\nnameserver 2001:db8::53\nnameserver bogus\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolvPath := filepath.Join(hostRoot, "etc/resolv.conf")
+	if err := os.Symlink("/run/systemd/resolve/stub-resolv.conf", resolvPath); err != nil {
+		t.Fatal(err)
+	}
+	got := parseResolvNameservers(resolvPath, hostRoot)
+	want := []string{"10.96.0.10", "2001:db8::53"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseResolvNameservers = %v, want %v", got, want)
+	}
+
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	go func() {
+		buf := make([]byte, 512)
+		n, addr, rerr := pc.ReadFrom(buf)
+		if rerr != nil || n < 12 {
+			return
+		}
+		resp := make([]byte, n+16)
+		copy(resp, buf[:n])
+		resp[2] = 0x81 // QR=1
+		resp[3] = 0x80
+		binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT=1
+		copy(resp[n:], []byte{0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 198, 51, 100, 7})
+		_, _ = pc.WriteTo(resp[:n+16], addr)
+	}()
+	addrs, err := probeDNSServer(context.Background(), pc.LocalAddr().String(), "api.test.internal")
+	if err != nil || !slices.Equal(addrs, []string{"198.51.100.7"}) {
+		t.Fatalf("probeDNSServer = (%v, %v), want ([198.51.100.7], nil)", addrs, err)
 	}
 }

@@ -690,3 +690,38 @@ func TestJSONPlainFlattens(t *testing.T) {
 		t.Fatalf("[]any input not flattened: %v", out)
 	}
 }
+
+// TestCoreDNSAcceptsIPv6ResolversAndReadsResolvConfDirectly verifies M3
+// and OPT-3.1.9: IPv6 resolvers/ports pass the scalar gate, and
+// writeResolvConf reads <HostRoot>/etc/resolv.conf without forking sh -c grep.
+func TestCoreDNSAcceptsIPv6ResolversAndReadsResolvConfDirectly(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_stub_public_upstream: \"[2001:4860:4860::8888]:53 1.1.1.1\"\n")
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/coredns -version": "CoreDNS-1.14.7",
+	}, nil)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr,
+		DownloadDir: t.TempDir(), DNSProbe: dnsProbeAnyOK(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/resolv.conf", "search example.internal\noptions timeout:2 attempts:2\noptions ndots:5\n")
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupCoreDNS()
+	if c.errs != 0 {
+		t.Fatalf("IPv6 upstream counted errors: %d", c.errs)
+	}
+	if len(sr.CallsMatching("sh -c")) > 0 {
+		t.Fatalf("writeResolvConf forked sh -c grep: %v", sr.CallsMatching("sh -c"))
+	}
+	corefile := hostRead(t, r, "/etc/coredns/Corefile")
+	if !strings.Contains(corefile, "forward . [2001:4860:4860::8888]:53 1.1.1.1") {
+		t.Fatalf("Corefile missing IPv6 upstream:\n%s", corefile)
+	}
+	rc := hostRead(t, r, "/etc/resolv.conf")
+	if !strings.Contains(rc, "search example.internal\noptions ndots:5") {
+		t.Fatalf("resolv.conf extras not preserved:\n%s", rc)
+	}
+}

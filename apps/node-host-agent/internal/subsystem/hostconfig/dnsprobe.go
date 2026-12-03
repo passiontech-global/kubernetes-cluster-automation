@@ -39,11 +39,18 @@ var dnsStubAddr = "127.0.0.1:53"
 // answered" signal callers test. NXDOMAIN reads as an empty list
 // (dig +short parity); transport/servfail errors propagate.
 func probeLocalDNS(ctx context.Context, name string) ([]string, error) {
+	return probeDNSServer(ctx, dnsStubAddr, name)
+}
+
+// probeDNSServer resolves name's A records against addr (host:port)
+// synchronously on the calling goroutine without consulting /etc/hosts
+// or spawning Go resolver goroutines.
+func probeDNSServer(ctx context.Context, addr, name string) ([]string, error) {
 	q, err := dnsQueryPacket(name)
 	if err != nil {
 		return nil, err
 	}
-	ips, truncated, err := dnsExchange(ctx, "udp", q)
+	ips, truncated, err := dnsExchangeAddr(ctx, "udp", addr, q)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +58,7 @@ func probeLocalDNS(ctx context.Context, name string) ([]string, error) {
 		// TC=1: the stub truncated the UDP answer — re-ask over
 		// TCP where the 16-bit length prefix carries the full
 		// datagram (dig does the same fallback).
-		ips, _, err = dnsExchange(ctx, "tcp", q)
+		ips, _, err = dnsExchangeAddr(ctx, "tcp", addr, q)
 		if err != nil {
 			return nil, err
 		}
@@ -92,9 +99,13 @@ func dnsQueryPacket(name string) ([]byte, error) {
 // dnsExchange writes q to the stub over network ("udp"/"tcp") and
 // returns the parsed A records plus the response's TC flag.
 func dnsExchange(ctx context.Context, network string, q []byte) ([]net.IP, bool, error) {
+	return dnsExchangeAddr(ctx, network, dnsStubAddr, q)
+}
+
+func dnsExchangeAddr(ctx context.Context, network, addr string, q []byte) ([]net.IP, bool, error) {
 	var d net.Dialer
 	d.Timeout = dnsProbeTimeout
-	conn, err := d.DialContext(ctx, network, dnsStubAddr)
+	conn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, false, err
 	}

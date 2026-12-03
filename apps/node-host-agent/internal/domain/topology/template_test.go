@@ -73,3 +73,28 @@ node-b:
 		t.Fatalf("nebula_direct_tcp_ports = %v", portStrs)
 	}
 }
+
+func TestTemplateContextRejectsReservedNebulaTables(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("defaults.yaml", "interdc_nebula_enabled: true\ninterdc_nebula_table_pub: 254\ninterdc_nebula_table_marker: main\n")
+	mustWrite("cluster.yaml", "{}\n")
+	mustWrite("interdc_nodes.yaml", "node-a:\n  name: a\n  ip: 10.0.1.10\n  site: s1\n")
+	mustWrite("interdc_dns_zone.yaml", "zone: mesh.internal\n")
+	top, err := Load(Config{VarsDir: dir, NodeName: "node-a"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	m := top.TemplateContext(TemplateOptions{}).ToMap()
+	if m["interdc_nebula_table_pub"] != "" {
+		t.Fatalf("reserved table pub leaked into TemplateView: %#v", m["interdc_nebula_table_pub"])
+	}
+	if m["interdc_nebula_table_marker"] != "" {
+		t.Fatalf("reserved table marker leaked into TemplateView: %#v", m["interdc_nebula_table_marker"])
+	}
+}

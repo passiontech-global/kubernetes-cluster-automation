@@ -11,9 +11,16 @@ import (
 	"maps"
 	"math/big"
 	"slices"
+	"strconv"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
+
+func isValidPolicyTableID(s string) bool {
+	v, err := strconv.Atoi(s)
+	return err == nil && !netlinkx.IsReservedRouteTable(v)
+}
 
 // TemplateOptions carries caller-supplied / runtime-sanitized inputs
 // layered onto Topology.TemplateContext. Zero values fall back to
@@ -181,6 +188,15 @@ func (t *Topology) TemplateContext(opts TemplateOptions) *TemplateView {
 		probeList = &jinja.List{}
 	}
 
+	pubTable := strDef("interdc_nebula_table_pub", "100")
+	if !isValidPolicyTableID(pubTable) {
+		pubTable = ""
+	}
+	markTable := strDef("interdc_nebula_table_marker", "101")
+	if !isValidPolicyTableID(markTable) {
+		markTable = ""
+	}
+
 	return &TemplateView{
 		InterDCNode:          t.Node,
 		InterDCNodes:         t.Nodes,
@@ -191,8 +207,8 @@ func (t *Topology) TemplateContext(opts TemplateOptions) *TemplateView {
 		NebulaMTU:            get("interdc_nebula_mtu"),
 		NebulaTXQueue:        txQueue,
 		NebulaStatsListen:    strDef("interdc_nebula_stats_listen", "127.0.0.1:9800"),
-		NebulaTablePub:       get("interdc_nebula_table_pub"),
-		NebulaTableMarker:    get("interdc_nebula_table_marker"),
+		NebulaTablePub:       pubTable,
+		NebulaTableMarker:    markTable,
 		MarkerBase:           strDef("interdc_marker_base", "172.29.0"),
 		Lighthouses:          lh,
 		AmLighthouse:         t.AmLighthouse,

@@ -488,3 +488,39 @@ func TestKubeletCfgPathFromProc(t *testing.T) {
 		t.Fatalf("kubeletCfgPathFromProc = %q, want /etc/kubelet/custom.yaml", got)
 	}
 }
+
+// TestGroupPullsWriteFailureDoesNotDoubleCount verifies L1: when
+// writeManaged fails for the patched kubelet config, c.errs increments once.
+func TestGroupPullsWriteFailureDoesNotDoubleCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0555 does not block root writes")
+	}
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	hostRoot := t.TempDir()
+	r, err := New(Config{NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), WatchdogScriptsDir: t.TempDir(),
+		Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostWrite(t, r, "/etc/systemd/system/k0sworker.service",
+		"[Service]\nExecStart=/usr/bin/k0s worker --kubelet-extra-args=\"--foo=1\"\n")
+	hostWrite(t, r, "/var/lib/k0s/kubelet-config.yaml",
+		"apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nserializeImagePulls: true\n")
+	// Pre-create /etc/k0s/containerd.d so ensureDir succeeds, then make /var/lib/k0s read-only.
+	if err := os.MkdirAll(filepath.Join(hostRoot, "etc/k0s/containerd.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	k0sDir := filepath.Join(hostRoot, "var/lib/k0s")
+	if err := os.Chmod(k0sDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(k0sDir, 0o755) })
+
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupPulls()
+	if c.errs != 1 {
+		t.Fatalf("c.errs = %d, want 1 (must not double-count writeManaged failure)", c.errs)
+	}
+}

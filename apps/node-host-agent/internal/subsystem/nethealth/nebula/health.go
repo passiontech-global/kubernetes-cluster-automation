@@ -163,13 +163,14 @@ func (n *Deps) CheckNebulaHealth(ctx context.Context) {
 		(len(wd.OverlayProbeTargets)+len(wd.OverlayProbeMarkers)) > 0 {
 		targets, results := n.ProbeNebulaOverlay(ctx, wd)
 		reason, dpFail = n.evalNebulaOverlay(ctx, wd, targets, results)
-	} else {
+	} else if reason == "" {
 		if wd.OverlayActive != "nebula" {
 			n.clearAlivePeers()
 			n.resetDPRestartStreak()
 		}
 		// overlay != nebula (or no probe config): don't probe through
 		// the other overlay — clear leftover dataplane states.
+		// Local daemon errors (reason != "") must NOT clear dataplane latches.
 		n.NebulaDeg = 0
 		n.PMTUFails = 0
 		n.SiteedgeRun = 0

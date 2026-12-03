@@ -38,6 +38,7 @@ const (
 	routeGuardTableMark  = 101
 	routeGuardPrefFwmark = 1400
 	routeGuardPrefMarker = 1490
+	routeGuardPrefDirect = 1499
 	routeGuardPrefPub    = 1500
 )
 
@@ -78,6 +79,7 @@ func (n *NetHealth) nebulaRouteFilter() *routeEventFilter {
 		prefs: map[uint32]bool{
 			routeGuardPrefFwmark: true,
 			routeGuardPrefMarker: true,
+			routeGuardPrefDirect: true,
 			routeGuardPrefPub:    true,
 		},
 	}

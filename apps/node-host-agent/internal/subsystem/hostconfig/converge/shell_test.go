@@ -214,6 +214,32 @@ func TestCfgScalar(t *testing.T) {
 	}
 }
 
+func TestCfgNetScalar(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"", false},
+		{"value", true},
+		{"2001:db8::/32", true},
+		{"[2001:4860:4860::8888]:53 1.1.1.1", true},
+		{"a#b", false},
+		{"a\"b", false},
+		{"a'b", false},
+		{"a;b", false},
+		{"a$b", false},
+		{"a`b", false},
+		{"a{b", false},
+		{"a}b", false},
+		{"a\nb", false},
+		{"café", false},
+	} {
+		if got := CfgNetScalar(tc.in); got != tc.want {
+			t.Errorf("CfgNetScalar(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestCfgShellVal(t *testing.T) {
 	for _, tc := range []struct {
 		in   string

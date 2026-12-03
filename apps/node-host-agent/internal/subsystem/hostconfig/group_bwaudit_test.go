@@ -19,6 +19,7 @@ func TestBwAuditRulesetRendersPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostWrite(t, r, "/etc/systemd/system/interdc-bw-audit.service", "[Unit]\n")
 	c := loadCyc(t, r, vars, "node-b")
 	c.groupBwAudit()
 
@@ -64,5 +65,40 @@ func TestBwAuditSkipsWhenDisabled(t *testing.T) {
 	c.groupBwAudit()
 	if hostExists(r, "/etc/interdc-acct.nft") {
 		t.Fatal("bw-audit table deployed with nebula disabled")
+	}
+}
+
+// TestBwAuditRefusesUnsafeDevWithEmptyTargets verifies M5 and OPT-3.1.9:
+// an unsafe interdc_nebula_dev is rejected even when BwAuditTargets is empty,
+// and DisableNow is skipped when interdc-bw-audit.service does not exist.
+func TestBwAuditRefusesUnsafeDevWithEmptyTargets(t *testing.T) {
+	vars := writeVarsDir(t, "interdc_nebula_dev: \"neb1\\n# evil\"\n")
+	sr := newScripted(nil, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.t.BwAuditTargets = nil
+	c.groupBwAudit()
+	if c.errs == 0 {
+		t.Fatal("unsafe interdc_nebula_dev not counted when BwAuditTargets is empty")
+	}
+	if hostExists(r, "/etc/interdc-acct.nft") {
+		t.Fatal("nft file written despite unsafe interdc_nebula_dev")
+	}
+
+	// Valid dev + absent unit -> zero DisableNow forks.
+	varsOK := writeVarsDir(t, "")
+	srOK := newScripted(nil, nil)
+	rOK, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: varsOK, NebulaCertsDir: t.TempDir(), Runner: srOK}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, rOK, varsOK, "node-b").groupBwAudit()
+	if len(srOK.CallsMatching("systemctl disable --now interdc-bw-audit.service")) != 0 {
+		t.Fatalf("unexpected DisableNow when unit absent: %v", srOK.CallsMatching("systemctl"))
 	}
 }

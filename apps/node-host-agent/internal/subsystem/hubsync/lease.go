@@ -228,6 +228,7 @@ func (l *lease) renew(ctx context.Context) (bool, time.Time, error) {
 // Cycle, so a slow WAN sync can't drop the 60s lease. A fresh hold
 // kicks an immediate converge through cycleCh.
 func (s *Syncer) leaseLoop(ctx context.Context) {
+	defer s.leaseArmed.Store(false)
 	defer func() {
 		// Same single-flight reasoning as the feeder panic-recovery
 		// in controllerhygiene — a defect here must not kill the

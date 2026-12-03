@@ -47,8 +47,26 @@ func resolveHostAHosts(ctx context.Context, hostRoot, name string) ([]string, er
 	if addrs := lookupEtcHosts(filepath.Join(hostRoot, "etc", "hosts"), name); len(addrs) > 0 {
 		return addrs, nil
 	}
+	servers := parseResolvNameservers(filepath.Join(hostRoot, "etc", "resolv.conf"), hostRoot)
+	if len(servers) == 0 {
+		servers = []string{"127.0.0.1"}
+	}
 	lookup := func() ([]string, error) {
-		return net.DefaultResolver.LookupHost(ctx, name)
+		var lastErr error
+		for _, ns := range servers {
+			addr := net.JoinHostPort(ns, "53")
+			addrs, err := probeDNSServer(ctx, addr, name)
+			if err == nil && len(addrs) > 0 {
+				return addrs, nil
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("dns lookup returned no addresses")
 	}
 	if hostRoot != "/" {
 		var addrs []string
@@ -60,6 +78,38 @@ func resolveHostAHosts(ctx context.Context, hostRoot, name string) ([]string, er
 		return addrs, err
 	}
 	return lookup()
+}
+
+func parseResolvNameservers(path, hostRoot string) []string {
+	if target, err := os.Readlink(path); err == nil && filepath.IsAbs(target) && hostRoot != "" && hostRoot != "/" {
+		path = filepath.Join(hostRoot, target)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var servers []string
+	seen := make(map[string]struct{})
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		if i := strings.IndexByte(line, ';'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		if ip := net.ParseIP(fields[1]); ip != nil {
+			s := ip.String()
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				servers = append(servers, s)
+			}
+		}
+	}
+	return servers
 }
 
 func lookupEtcHosts(path, target string) []string {

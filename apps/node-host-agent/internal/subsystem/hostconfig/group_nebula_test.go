@@ -1558,3 +1558,165 @@ func TestSameTCPRuleChecksTable(t *testing.T) {
 		t.Fatal("TCP bypass rules with different tables falsely matched")
 	}
 }
+
+// TestGroupNebulaRefusesReservedTablesAndShellMetachars verifies C4:
+// calling c.groupNebula() directly with reserved kernel tables (254/255/0/253/main)
+// or shell metacharacters refuses convergence BEFORE rendering scripts
+// or starting/restarting nebula@interdc.service.
+func TestGroupNebulaRefusesReservedTablesAndShellMetachars(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  string
+	}{
+		{"pub=254(main)", "interdc_nebula_table_pub: \"254\"\n"},
+		{"marker=255(local)", "interdc_nebula_table_marker: \"255\"\n"},
+		{"pub=0(unspec)", "interdc_nebula_table_pub: \"0\"\n"},
+		{"marker=253(default)", "interdc_nebula_table_marker: \"253\"\n"},
+		{"pub=main(symbolic)", "interdc_nebula_table_pub: \"main\"\n"},
+		{"pub=shell_injection", "interdc_nebula_table_pub: \"100;rm -rf /\"\n"},
+		{"net=shell_injection", "interdc_nebula_net: \"interdc;id\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+			dp := filepath.Join(vars, "defaults.yaml")
+			db, err := os.ReadFile(dp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db = append(db, []byte("\n"+tc.cfg)...)
+			if err := os.WriteFile(dp, db, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sr := newScripted(map[string]string{
+				"/usr/local/bin/nebula -version": "Version: 1.11.2",
+			}, nil)
+			r, err := New(Config{
+				NodeName: "node-b", HostRoot: hostRoot,
+				VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := loadCyc(t, r, vars, "node-b")
+			c.groupNebula()
+			if c.errs == 0 {
+				t.Fatal("expected cycle error for invalid/reserved nebula table or token")
+			}
+			if hostExists(r, "/etc/nebula/interdc/nebula-up.sh") ||
+				hostExists(r, "/etc/nebula/interdc/nebula-down.sh") ||
+				hostExists(r, "/etc/nebula/interdc/config.yaml") ||
+				hostExists(r, "/etc/systemd/system/nebula@interdc.service") {
+				t.Fatal("nebula scripts/config/unit were written despite reserved/unsafe var")
+			}
+			for _, call := range sr.Calls() {
+				if strings.Contains(call, "nebula@") {
+					t.Fatalf("systemctl touched nebula service despite reserved/unsafe var: %v", call)
+				}
+			}
+		})
+	}
+}
+
+// TestNebulaUpAndDownScriptsGuardReservedTables verifies C4 defense-in-depth:
+// both rendered nebula-up.sh and nebula-down.sh explicitly reject reserved
+// kernel tables (0|252|253|254|255|unspec|compat|default|main|local).
+func TestNebulaUpAndDownScriptsGuardReservedTables(t *testing.T) {
+	vars, certs, hostRoot, dl := nebulaConvergeFixture(t)
+	sr := newScripted(map[string]string{
+		"/usr/local/bin/nebula -version": "Version: 1.11.2",
+	}, nil)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: hostRoot,
+		VarsDir: vars, NebulaCertsDir: certs, Runner: sr, DownloadDir: dl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").groupNebula()
+	want := `""|0|252|253|254|255|unspec|compat|default|main|local`
+	for _, p := range []string{"/etc/nebula/interdc/nebula-up.sh", "/etc/nebula/interdc/nebula-down.sh"} {
+		body := hostRead(t, r, p)
+		if !strings.Contains(body, want) {
+			t.Fatalf("%s missing reserved-table rejection guard %q:\n%s", p, want, body)
+		}
+	}
+}
+
+// TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError verifies M1.
+func TestNebnatNFTReaddsDeletedOifSnatAndAbortsOnListError(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(map[string]string{
+		"nft -a list chain ip nebnat post": `table ip nebnat {
+	chain post {
+		type nat hook postrouting priority srcnat - 11; policy accept;
+		oifname "neb1" ip saddr 172.29.0.0/24 return # handle 5
+		oifname "neb1" snat to 10.0.2.20 # handle 7
+	}
+}`,
+	}, nil)
+	r, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loadCyc(t, r, vars, "node-b")
+	c.convergeNebnatNFT("neb1", "10.0.2.20", "172.29.0.20", "172.29.0")
+	calls := sr.Calls()
+	delIdx, markIdx, oifIdx := -1, -1, -1
+	for i, call := range calls {
+		switch {
+		case strings.Contains(call, "nft delete rule ip nebnat post handle 7"):
+			delIdx = i
+		case strings.Contains(call, "nft add rule ip nebnat post oifname neb1 ip daddr 172.29.0.0/24 snat to 172.29.0.20"):
+			markIdx = i
+		case strings.Contains(call, "nft add rule ip nebnat post oifname neb1 snat to 10.0.2.20"):
+			oifIdx = i
+		}
+	}
+	if delIdx < 0 || markIdx < 0 || oifIdx < 0 || !(delIdx < markIdx && markIdx < oifIdx) {
+		t.Fatalf("expected delete(7) -> add(marker snat) -> re-add(oif snat), calls=%v", calls)
+	}
+
+	// List error must abort convergeNebnatNFT without adding duplicate rules.
+	sr2 := newScripted(nil, map[string]bool{"nft -a list chain ip nebnat post": true})
+	r2, err := New(Config{NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, Runner: sr2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r2, vars, "node-b").convergeNebnatNFT("neb1", "10.0.2.20", "172.29.0.20", "172.29.0")
+	if len(sr2.CallsMatching("nft add rule")) != 0 || len(sr2.CallsMatching("nft insert rule")) != 0 {
+		t.Fatalf("unexpected nft mutations after list error: %v", sr2.Calls())
+	}
+}
+
+// TestNebulaRoutingPrunesStalePref1500Targets verifies M2.
+func TestNebulaRoutingPrunesStalePref1500Targets(t *testing.T) {
+	vars := writeVarsDir(t, "")
+	sr := newScripted(nil, nil)
+	stale1 := newIPv4Rule(1500, 100)
+	stale1.Dst = parseIPv4Net("10.99.99.99")
+	keep1 := newIPv4Rule(1500, 100)
+	keep1.Dst = parseIPv4Net("10.0.1.10")
+	nl, st := newFakeNebulaNetlink(stale1, keep1)
+	r, err := New(Config{
+		NodeName: "node-b", HostRoot: t.TempDir(),
+		VarsDir: vars, NebulaCertsDir: t.TempDir(), Runner: sr, NebulaNetlink: nl,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadCyc(t, r, vars, "node-b").nebulaRouting()
+	deletedStale := false
+	for _, ru := range st.deleted {
+		if ru.Priority == 1500 && ru.Table == 100 && sameIPNet(ru.Dst, stale1.Dst) {
+			deletedStale = true
+		}
+		if ru.Priority == 1500 && ru.Table == 100 && sameIPNet(ru.Dst, keep1.Dst) {
+			t.Fatalf("active target rule unexpectedly deleted: %+v", ru)
+		}
+	}
+	if !deletedStale {
+		t.Fatalf("stale pref-1500 target rule not pruned: deleted=%+v", st.deleted)
+	}
+}

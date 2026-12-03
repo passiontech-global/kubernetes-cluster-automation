@@ -20,13 +20,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/jinja"
 )
 
-// nebulaRouting ports the live ip rule/route/nft converge of T5b
-// (tasks/interdc_nebula.yaml: mangle fwmark, populate overlay tables,
-// flip ip rules to nebula, nebnat SNAT). SNAT/route source is the
-// node's PUBLIC ip (interdc_nebula_node.ip); the marker table + the
-// marker-daddr snat use the marker (--node-ip / registry marker).
-func (c *cyc) nebulaRouting() {
-	r, t := c.r, c.t
+func (c *cyc) validateNebulaRoutingVars() (string, string, string, string, string, string, string, int, int, bool) {
+	t := c.t
 	dev := c.nebDev()
 	pub, mark, mb := c.tablePub(), c.tableMark(), c.markerBase()
 	pubIP := nodeIPStr(t.Node, "ip") // interdc_nebula_node.ip (public)
@@ -48,19 +43,35 @@ func (c *cyc) nebulaRouting() {
 		safe = c.shIPCIDR("relay ip", e.IP) && safe
 	}
 	if !safe {
+		return "", "", "", "", "", "", "", 0, 0, false
+	}
+
+	pubID, pubOK := parseRouteTableID(pub)
+	markID, markOK := parseRouteTableID(mark)
+	if !pubOK || !markOK {
+		c.err("T5b: invalid or reserved policy route table ID — refusing nebula converge",
+			"pub", pub, "mark", mark)
+		return "", "", "", "", "", "", "", 0, 0, false
+	}
+	return dev, pub, mark, mb, pubIP, mkIP, nodeIPV, pubID, markID, true
+}
+
+// nebulaRouting ports the live ip rule/route/nft converge of T5b
+// (tasks/interdc_nebula.yaml: mangle fwmark, populate overlay tables,
+// flip ip rules to nebula, nebnat SNAT). SNAT/route source is the
+// node's PUBLIC ip (interdc_nebula_node.ip); the marker table + the
+// marker-daddr snat use the marker (--node-ip / registry marker).
+func (c *cyc) nebulaRouting() {
+	r := c.r
+	dev, pub, mark, mb, pubIP, mkIP, nodeIPV, pubID, markID, ok := c.validateNebulaRoutingVars()
+	if !ok {
 		return
 	}
+	_, _ = pub, mark
 
 	c.pruneHubHairpins()
 
 	nl := r.cfg.NebulaNetlink
-	pubID, pubOK := parseRouteTableID(pub)
-	markID, markOK := parseRouteTableID(mark)
-	if !pubOK || !markOK {
-		logger().Warn("T5b: non-numeric policy table ID — skipping netlink rule/route converge",
-			"pub", pub, "mark", mark)
-		nl = nil
-	}
 
 	// Transport fwmark for Nebula UDP packets.
 	nebPort := port(c)
@@ -198,6 +209,35 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 		}
 	}
 
+	var activeRelays []string
+	for _, d := range c.t.EgressRelays {
+		raw, err := os.ReadFile(c.r.hp("/var/lib/node-watchdog/egress-state-" + d))
+		if err == nil && strings.TrimSpace(string(raw)) == "relay" {
+			activeRelays = append(activeRelays, d)
+		}
+	}
+
+	wantDst := make(map[string]bool, len(c.t.Targets)+len(activeRelays)+1)
+	for _, d := range append(append([]string{}, c.t.Targets...), activeRelays...) {
+		if dst := parseIPv4Net(d); dst != nil {
+			wantDst[dst.String()] = true
+		}
+	}
+	if mbCIDR != nil {
+		wantDst[mbCIDR.String()] = true
+	}
+
+	// Prune stale pref-1500 rules pointing into pubID for targets no longer
+	// in wantDst (removed mesh nodes or deactivated relays), mirroring
+	// nebula-up.sh.j2.
+	for _, ru := range rules {
+		if ru.Priority == 1500 && ru.Table == pubID && ru.Dst != nil && !wantDst[ru.Dst.String()] {
+			del := newIPv4Rule(1500, pubID)
+			del.Dst = ru.Dst
+			ruleDelBestEffort(nl, del)
+		}
+	}
+
 	allTargets := append(append([]string{}, c.t.Targets...), c.t.EgressRelays...)
 	allTargets = append(allTargets, mb+".0/24")
 	for _, d := range allTargets {
@@ -217,11 +257,8 @@ func (c *cyc) convergeNebulaPolicyRules(nl *NebulaNetlink, rules []netlinkx.Rule
 	for _, d := range append(append([]string{}, c.t.Targets...), mb+".0/24") {
 		ensureDstRule(nl, rules, 1500, d, pubID)
 	}
-	for _, d := range c.t.EgressRelays {
-		raw, err := os.ReadFile(c.r.hp("/var/lib/node-watchdog/egress-state-" + d))
-		if err == nil && strings.TrimSpace(string(raw)) == "relay" {
-			ensureDstRule(nl, rules, 1500, d, pubID)
-		}
+	for _, d := range activeRelays {
+		ensureDstRule(nl, rules, 1500, d, pubID)
 	}
 
 	if mbCIDR != nil {
@@ -309,7 +346,11 @@ func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
 	_, _ = r.run(ctx, "nft", "add", "table", "ip", "nebnat")
 	_, _ = r.run(ctx, "nft", "add", "chain", "ip", "nebnat", "post",
 		"{ type nat hook postrouting priority srcnat - 11; }")
-	out, _ := r.run(ctx, "nft", "-a", "list", "chain", "ip", "nebnat", "post")
+	out, err := r.run(ctx, "nft", "-a", "list", "chain", "ip", "nebnat", "post")
+	if err != nil {
+		logger().Warn("T5b: nft list nebnat post failed — skipping nebnat converge", "error", err)
+		return
+	}
 
 	for _, h := range nftHandlesMatching(out, "ip daddr "+mb+".0/24 return") {
 		_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", h)
@@ -319,14 +360,16 @@ func (c *cyc) convergeNebnatNFT(dev, pubIP, mkIP, mb string) {
 			"oifname", dev, "ip", "saddr", mb+".0/24", "return")
 	}
 	oifSnat := fmt.Sprintf(`oifname %q snat to %s`, dev, pubIP)
+	deletedOifSnat := false
 	if !strings.Contains(out, "daddr "+mb+".0/24 snat") {
 		if handles := nftHandlesMatching(out, oifSnat); len(handles) > 0 {
 			_, _ = r.run(ctx, "nft", "delete", "rule", "ip", "nebnat", "post", "handle", handles[0])
+			deletedOifSnat = true
 		}
 		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
 			"oifname", dev, "ip", "daddr", mb+".0/24", "snat", "to", mkIP)
 	}
-	if !strings.Contains(out, oifSnat) {
+	if deletedOifSnat || !strings.Contains(out, oifSnat) {
 		_, _ = r.run(ctx, "nft", "add", "rule", "ip", "nebnat", "post",
 			"oifname", dev, "snat", "to", pubIP)
 	}

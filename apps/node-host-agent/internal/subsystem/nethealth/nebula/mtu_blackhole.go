@@ -101,6 +101,10 @@ type MTUProbeState struct {
 	// operator-flushed rule is re-installed on agent restart.
 	WGClampKnown     bool
 	WGClampCheckedAt time.Time
+	// ClampedDevs tracks interfaces on which mtu_blackhole itself
+	// installed the POSTROUTING TCPMSS clamp (because -C was absent),
+	// so reset() never deletes hostconfig's proactive clamp rules.
+	ClampedDevs map[string]bool
 }
 
 // SpawnMTUProber single-flights the MTU prober goroutine — the
@@ -178,23 +182,22 @@ func (n *Deps) CheckNebulaMTUBlackhole(ctx context.Context,
 			return
 		}
 		n.StateExit(latchdefs.LatchNebulaMTUBlackhole)
-		n.UnclampMSSOn(ctx, dev)
-		// maybeClampNebulaMSS clamped cilium_wg0 alongside the
-		// overlay dev — recovery must remove that rule too, or the
-		// double-encapsulation path keeps its clamp forever. The
-		// exception is WGClampKnown: the rule then belongs to the
-		// cilium_wg0 MTU invariant (config drift — iptables can't
-		// fix sysfs), which stays installed and is re-checked every
-		// probe cycle; unclamping it would just re-clamp next tick.
 		st.Mu.Lock()
 		wgKnown := st.WGClampKnown
-		st.Mu.Unlock()
-		if !wgKnown {
-			n.UnclampMSSOn(ctx, "cilium_wg0")
-		}
-		st.Mu.Lock()
+		clampDev := st.ClampedDevs[dev]
+		clampWG := st.ClampedDevs["cilium_wg0"]
+		st.ClampedDevs = nil
 		st.LastClamp = time.Time{} // a re-latch clamps immediately
 		st.Mu.Unlock()
+		if clampDev {
+			n.UnclampMSSOn(ctx, dev)
+		}
+		// Only unclamp cilium_wg0 if mtu_blackhole itself installed
+		// the rule (not hostconfig's proactive rule) and the
+		// cilium_wg0 MTU invariant does not own it.
+		if clampWG && !wgKnown {
+			n.UnclampMSSOn(ctx, "cilium_wg0")
+		}
 	}
 	if wd == nil || wd.NebulaNet == "" ||
 		!n.UnitEnabledActive(ctx, "nebula@"+wd.NebulaNet) ||
@@ -418,7 +421,8 @@ func (n *Deps) MaybeClampNebulaMSS(ctx context.Context,
 	// a failed iptables run keeps lastClamp untouched so the next
 	// tick retries immediately instead of waiting out
 	// mtuClampEvery while flows still blackhole.
-	if err := n.clampMSSOn(ctx, dev); err != nil {
+	devInstalled, err := n.clampMSSOn(ctx, dev)
+	if err != nil {
 		return
 	}
 	// The double-encapsulation path also blackholes on the
@@ -426,18 +430,27 @@ func (n *Deps) MaybeClampNebulaMSS(ctx context.Context,
 	// A cilium_wg0 failure must not re-open the (successful)
 	// overlay clamp rate limit every tick — only the overlay
 	// dev's outcome spends the budget.
-	_ = n.clampMSSOn(ctx, "cilium_wg0")
+	wgInstalled, _ := n.clampMSSOn(ctx, "cilium_wg0")
 	st.Mu.Lock()
+	if devInstalled || wgInstalled {
+		if st.ClampedDevs == nil {
+			st.ClampedDevs = make(map[string]bool)
+		}
+		if devInstalled {
+			st.ClampedDevs[dev] = true
+		}
+		if wgInstalled {
+			st.ClampedDevs["cilium_wg0"] = true
+		}
+	}
 	st.LastClamp = n.nowTime()
 	st.Mu.Unlock()
 }
 
 // clampMSSOn idempotently installs the TCPMSS --clamp-mss-to-pmtu
 // rule on one interface (the -C existence probe keeps it idempotent).
-// The error is the rate-limit gate's success signal: the clamp budget
-// (LastClamp) must only be spent once the rule actually landed —
-// a failed iptables run would otherwise mute retries for a full
-// mtuClampEvery while the blackhole persists.
+// Returns installed=true only when -C was absent and -A succeeded, so
+// reset() never removes proactive rules owned by hostconfig.
 func iptablesMSSArgs(op, dev string) []string {
 	return []string{"iptables", "-w", "5", "-t", "mangle", op, "POSTROUTING",
 		"-o", dev, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
@@ -445,21 +458,21 @@ func iptablesMSSArgs(op, dev string) []string {
 }
 
 // clampMSSOn installs the TCPMSS --clamp-mss-to-pmtu rule on dev (idempotent via -C).
-func (n *Deps) clampMSSOn(ctx context.Context, dev string) error {
+func (n *Deps) clampMSSOn(ctx context.Context, dev string) (bool, error) {
 	if _, err := n.RunMountCmd(ctx, iptablesMSSArgs("-C", dev)); err == nil {
 		// Rule already present — nothing to do.
-		return nil
+		return false, nil
 	}
 	out, err := n.RunMountCmd(ctx, iptablesMSSArgs("-A", dev))
 	if err != nil {
 		n.State.AppendLog(fmt.Sprintf(
 			"suspect: nebula-mtu-blackhole MSS clamp failed on %s: %v (%s)",
 			dev, err, n.TrimRunErr(out)))
-		return err
+		return false, err
 	}
 	n.Actions.WithLabelValues(mtuCheckName, "mss_clamp").Inc()
 	n.State.AppendLog("ACTION: nebula-mtu-blackhole clamped TCP MSS to PMTU on " + dev)
-	return nil
+	return true, nil
 }
 
 // UnclampMSSOn removes the TCPMSS --clamp-mss-to-pmtu rule from dev (idempotent via -C).
@@ -527,7 +540,7 @@ func (n *Deps) CheckCiliumWGMTUInvariant(ctx context.Context, nebDev string, st 
 	n.State.AppendLog(fmt.Sprintf(
 		"warn: cilium_wg0 MTU %d exceeds nebula invariant (nebula %s MTU %d, max %d) — clamping TCP MSS on cilium_wg0",
 		cilMTU, nebDev, nebMTU, nebMTU-mtuCiliumWGOverhead))
-	if err := n.clampMSSOn(ctx, "cilium_wg0"); err != nil {
+	if _, err := n.clampMSSOn(ctx, "cilium_wg0"); err != nil {
 		// Unclamped drift keeps blackholing WG traffic — the next
 		// probe cycle retries (WGClampKnown stays false).
 		n.State.AppendLog("warn: cilium_wg0 MSS clamp failed: " + err.Error())

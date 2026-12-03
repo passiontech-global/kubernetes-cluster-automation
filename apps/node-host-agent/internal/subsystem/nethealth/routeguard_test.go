@@ -1052,3 +1052,44 @@ func TestRouteGuardRestoreInactiveUnit(t *testing.T) {
 		t.Fatalf("restored=%v want 0", got)
 	}
 }
+
+// TestRouteGuardCancelRealAFNetlinkSocket verifies H2: cancelling a real
+// non-blocking AF_NETLINK NETLINK_ROUTE socket (no unix.Socketpair peer-close)
+// unblocks routeGuardRead cleanly via SetReadDeadline+Close without leaking
+// goroutines or closing the FD out from under an active read.
+func TestRouteGuardCancelRealAFNetlinkSocket(t *testing.T) {
+	e := routeGuardFixture(t)
+	origInit := routewatch.InitNetns
+	routewatch.InitNetns = "/proc/self/ns/net"
+	t.Cleanup(func() { routewatch.InitNetns = origInit })
+	fd, err := routewatch.Bind(t.TempDir())
+	if err != nil {
+		t.Fatalf("routewatch.Bind failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		e.n.routeGuardRead(ctx, fd, 20*time.Millisecond, 20*time.Millisecond)
+	}()
+	waitForCond(t, 2*time.Second, func() bool { return restoredCount(e) >= 1 })
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("routeGuardRead stalled after cancel on real AF_NETLINK socket")
+	}
+}
+
+// TestNebulaRouteFilterIncludesPref1499 verifies M8: pref-1499 direct TCP
+// rule deletions wake the route guard immediately.
+func TestNebulaRouteFilterIncludesPref1499(t *testing.T) {
+	n := &NetHealth{}
+	f := n.nebulaRouteFilter()
+	if !f.prefs[1499] {
+		t.Fatalf("routeGuardFilter prefs=%v missing 1499", f.prefs)
+	}
+	if !f.scanDeleteEvents(delRule(unix.AF_INET, rtattrU32(unix.FRA_PRIORITY, 1499))) {
+		t.Fatal("pref-1499 DELRULE did not match nebulaRouteFilter")
+	}
+}

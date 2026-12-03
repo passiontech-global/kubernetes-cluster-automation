@@ -67,7 +67,7 @@ var ErrSetns = errors.New("setns")
 // bash `ip monitor rule route` without the forked process.
 func bindRouteSocket() (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK,
-		unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
+		unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_ROUTE)
 	if err != nil {
 		return -1, err
 	}

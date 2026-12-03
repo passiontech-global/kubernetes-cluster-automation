@@ -61,6 +61,13 @@ func (c *cyc) cfgScalar(what, s string) bool {
 	return c.gate(what, s, "hostconfig: unsafe value refused for config render", converge.CfgScalar)
 }
 
+// cfgNetScalar is cfgScalar for IPv6/port-capable addresses and
+// resolver lists: permits ':' while blocking control bytes, quotes,
+// comments, and shell/block metacharacters.
+func (c *cyc) cfgNetScalar(what, s string) bool {
+	return c.gate(what, s, "hostconfig: unsafe network value refused for config render", converge.CfgNetScalar)
+}
+
 // cfgShellVal is the shell-sourced-conf sibling of cfgScalar: it
 // gates a vars-derived/topology scalar rendered into a double-quoted
 // KEY="..." line of /etc/node-watchdog.conf (see converge.CfgShellVal

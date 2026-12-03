@@ -21,6 +21,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
@@ -482,5 +483,78 @@ func TestConntrackDeadPod403ForbiddenBackoffAndPagination(t *testing.T) {
 	e.n.Cycle(context.Background())
 	if listCalls != 2 {
 		t.Fatalf("listCalls=%d want 2 after 15m backoff", listCalls)
+	}
+}
+
+func TestConntrackDeadPodUsesClusterCensusWithZeroLists(t *testing.T) {
+	cs := testutil.FakeKube(
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Spec:       corev1.NodeSpec{PodCIDR: "10.244.0.0/16"},
+			Status: corev1.NodeStatus{
+				Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.244.9.9"}},
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "live-pod", Namespace: "default"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.244.1.10"},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "failed-pod", Namespace: "default"},
+			Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "10.244.1.20"},
+		},
+		&discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc-abc", Namespace: "default"},
+			Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.244.1.30"}}},
+		},
+	)
+	census := kubeutil.NewClusterCensus(cs, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	census.Start(ctx)
+	// Wait for initial reflector sync before counting any further LISTs.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := census.Pods(ctx); ok {
+			if _, ok := census.Nodes(ctx); ok {
+				if _, ok := census.EndpointSlices(ctx); ok {
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var postSyncLists int
+	cs.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		postSyncLists++
+		return true, nil, errors.New("unexpected LIST after census sync")
+	})
+
+	e := fixture(t, nil)
+	e.n.cfg.ConntrackDeadPodUDPFlush = true
+	e.n.cfg.Census = census
+	e.n.cfg.Client = nil // prove Client is unnecessary when Census is wired
+	e.n.cfg.ConntrackTableFile = filepath.Join(t.TempDir(), "nf_conntrack")
+	table := conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.10", "10.244.1.5") +
+		conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.20", "10.244.1.5") +
+		conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.30", "10.244.1.5") +
+		conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.1.40", "10.244.1.5") +
+		conntrackDNATRow("10.244.1.5", "10.96.0.10", "10.244.9.9", "10.244.1.5")
+	testutil.WriteFile(t, e.n.cfg.ConntrackTableFile, table)
+
+	e.n.Cycle(ctx)
+	e.n.Cycle(ctx)
+	if postSyncLists != 0 {
+		t.Fatalf("postSyncLists = %d, want 0", postSyncLists)
+	}
+	if !e.host.Ran("conntrack -D -p udp --reply-src 10.244.1.20") ||
+		!e.host.Ran("conntrack -D -p udp --reply-src 10.244.1.40") {
+		t.Fatalf("expected census-driven dead-pod flushes, cmds=%v", e.host.Cmds())
+	}
+	for _, protected := range []string{"10.244.1.10", "10.244.1.30", "10.244.9.9"} {
+		if e.host.Ran("--reply-src " + protected) {
+			t.Fatalf("protected IP %s was flushed: %v", protected, e.host.Cmds())
+		}
 	}
 }

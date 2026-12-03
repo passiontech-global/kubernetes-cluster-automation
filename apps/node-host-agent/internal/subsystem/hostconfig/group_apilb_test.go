@@ -117,6 +117,7 @@ func TestAPILBPinHostsHappyPath(t *testing.T) {
 	vars := lbVars(t)
 	sr := lbRunner()
 	r := newLBHost(t, vars, sr)
+	hostWrite(t, r, "/lib/systemd/system/haproxy.service", "[Unit]\n")
 	c := loadCyc(t, r, vars, "node-b")
 	c.groupAPILB()
 
@@ -810,5 +811,20 @@ func TestAPILBExtraLanesStrictJinjaNoneDefined(t *testing.T) {
 	}
 	if !strings.Contains(out, "frontend konnectivity_local") {
 		t.Fatalf("valid konnectivity extra lane missing from haproxy.cfg:\n%s", out)
+	}
+}
+
+// TestAPILBSkipsDisableNowWhenLegacyUnitsAbsent verifies OPT-3.1.9.
+func TestAPILBSkipsDisableNowWhenLegacyUnitsAbsent(t *testing.T) {
+	vars := lbVars(t)
+	sr := lbRunner()
+	r := newLBHost(t, vars, sr)
+	c := loadCyc(t, r, vars, "node-b")
+	c.groupAPILB()
+	if len(sr.CallsMatching("systemctl disable --now haproxy.service")) != 0 {
+		t.Fatalf("unexpected DisableNow for absent haproxy.service: %v", sr.CallsMatching("systemctl"))
+	}
+	if len(sr.CallsMatching("systemctl disable --now api-lb-dnat.service")) != 0 {
+		t.Fatalf("unexpected DisableNow for absent api-lb-dnat.service: %v", sr.CallsMatching("systemctl"))
 	}
 }

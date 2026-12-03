@@ -141,10 +141,10 @@ func (n *NetHealth) checkCNIInterfaceReclaimed(ctx context.Context) {
 	n.cycles.WithLabelValues(checkCNIReclaim, "ok").Inc()
 }
 
-func findVerifiedCiliumAgentPID(pfs procfs.FS) int {
+func findVerifiedCiliumAgentPID(pfs procfs.FS) (int, string) {
 	pids, err := pfs.PIDs()
 	if err != nil {
-		return 0
+		return 0, ""
 	}
 	slices.Sort(pids)
 	hostNetNS, hasHostNetNS := readNetNS(pfs, 1)
@@ -171,9 +171,13 @@ func findVerifiedCiliumAgentPID(pfs procfs.FS) int {
 				continue
 			}
 		}
-		return pid
+		startTime := ""
+		if len(st.Fields) > 19 {
+			startTime = st.Fields[19]
+		}
+		return pid, startTime
 	}
-	return 0
+	return 0, ""
 }
 
 func isValidCiliumCgroup(cgroupPath string) bool {
@@ -227,19 +231,13 @@ func (n *NetHealth) recoverCiliumAgent(evidence string) {
 		killFn = syscall.Kill
 	}
 	pfs := procfs.New(procRoot)
-	pid := findVerifiedCiliumAgentPID(pfs)
+	pid, startTime := findVerifiedCiliumAgentPID(pfs)
 	if pid <= 0 {
 		n.state.AppendLog(fmt.Sprintf(
 			"suspect: cni-interface-reclaimed (%s) — no verified live cilium-agent pid to kill", evidence))
 		return
 	}
-	comm, startTime, ok := pfs.Identity(pid)
-	if !ok {
-		n.state.AppendLog(fmt.Sprintf(
-			"suspect: cni-interface-reclaimed (%s) — cilium-agent pid=%d identity unreadable", evidence, pid))
-		return
-	}
-	if err := pfs.KillPIDVerified(killFn, pid, syscall.SIGKILL, comm, startTime); err != nil {
+	if err := pfs.KillPIDVerified(killFn, pid, syscall.SIGKILL, ciliumAgentComm, startTime); err != nil {
 		n.state.AppendLog(fmt.Sprintf(
 			"suspect: cni-interface-reclaimed (%s) — kill cilium-agent pid=%d failed: %v", evidence, pid, err))
 		return

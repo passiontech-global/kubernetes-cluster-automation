@@ -14,6 +14,9 @@ func (c *cyc) groupBwAudit() {
 		return
 	}
 	dev := defStr(c.v("interdc_nebula_dev"), "neb1")
+	if !c.cfgScalar("interdc_nebula_dev", dev) {
+		return
+	}
 	var in, out strings.Builder
 	for _, a := range c.t.BwAuditTargets {
 		// The values land verbatim inside an nft ruleset — an
@@ -21,8 +24,7 @@ func (c *cyc) groupBwAudit() {
 		// arbitrary rules in. Refused values count via the gate and
 		// skip the whole ruleset (fail closed, partial renders never
 		// deploy).
-		if !c.cfgScalar("interdc_nebula_dev", dev) ||
-			!c.shIPCIDR("bwaudit addr "+a.Label, a.Addr) ||
+		if !c.shIPCIDR("bwaudit addr "+a.Label, a.Addr) ||
 			!c.cfgScalar("bwaudit label "+a.Label, a.Label) {
 			return
 		}
@@ -46,7 +48,9 @@ table inet interdc_acct {
 	c.applyNftUnit("interdc-acct", "/etc/interdc-acct.nft",
 		[]byte(nft), "interdc per-peer bandwidth accounting (nft counters)")
 	// sweep the invented first-port deployment (wrong table + paths)
-	_ = c.r.sysd().DisableNow(c.ctx, "interdc-bw-audit.service")
+	if c.r.unitFileExists("interdc-bw-audit.service") {
+		_ = c.r.sysd().DisableNow(c.ctx, "interdc-bw-audit.service")
+	}
 	_, _ = c.r.removeManaged("/etc/systemd/system/interdc-bw-audit.service")
 	_, _ = c.r.removeManaged("/etc/nftables.d/interdc-bw-audit.nft")
 }

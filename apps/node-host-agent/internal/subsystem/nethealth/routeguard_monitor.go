@@ -10,6 +10,7 @@ package nethealth
 import (
 	"context"
 	"errors"
+	"os"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -17,16 +18,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// routeGuardRead monitors fd: a reader goroutine turns datagrams into
-// event signals and closes done on exit (read error, EOF or fd
-// close), a watcher closes fd on ctx cancel to unblock Read, and the
-// debounce loop drives the restore. done is BROADCAST via close() so
-// the reader's exit reaches BOTH the watcher and the debounce loop —
-// a send-once error channel let whichever select won consume it, and
-// the other side then stalled silently forever. Returns on reader
+// routeGuardRead monitors fd: wraps fd in a non-blocking *os.File so
+// Go's refcounted netpoller drives Read and SetReadDeadline+Close
+// unblocks it cleanly on cancel without FD-reuse hijacking. A reader
+// goroutine turns datagrams into event signals and closes done on
+// exit (read error, EOF or fd close), a watcher closes the file on ctx
+// cancel, and the debounce loop drives the restore. Returns on reader
 // exit or cancel (the outer loop then reopens after the backoff).
 func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 	debounce, minRestore time.Duration) {
+	if fd < 0 {
+		return
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		logger().Debug("route-guard: setnonblock failed — closing socket", "error", err)
+		_ = unix.Close(fd)
+		return
+	}
+	f := os.NewFile(uintptr(fd), "netlink-route")
+	if f == nil {
+		_ = unix.Close(fd)
+		return
+	}
 	// The delete filter arms once per socket session: a rebuilt
 	// nebula dev (tun recreate) or a watchdog-conf table renumber
 	// only re-reads on the next socket reopen. The ifindex read
@@ -36,13 +49,23 @@ func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 	events := make(chan struct{}, 16)
 	done := make(chan struct{})
 	var closeOnce sync.Once
-	closeFd := func() { closeOnce.Do(func() { _ = unix.Close(fd) }) }
-	defer closeFd()
+	closeFile := func() {
+		closeOnce.Do(func() {
+			_ = f.SetReadDeadline(time.Now())
+			_ = f.Close()
+		})
+	}
+	var wg sync.WaitGroup
+	// LIFO defers: closeFile unblocks f.Read first, then wg.Wait
+	// ensures both goroutines finish before routeGuardRead returns.
+	defer wg.Wait()
+	defer closeFile()
+	wg.Add(2)
 	go func() {
-		// Registered first so it runs LAST on unwind: done and the
-		// fd close first so the monitor still unwinds, then the
-		// panic is logged and swallowed — a defect in the reader
-		// must not crash the whole daemon.
+		defer wg.Done()
+		// Registered before close(done) so it runs AFTER close(done) on
+		// panic unwind — done and the file close first so the monitor
+		// still unwinds, then the panic is logged and swallowed.
 		defer func() {
 			if r := recover(); r != nil {
 				logger().Error("route-guard: netlink reader panicked — "+
@@ -51,29 +74,16 @@ func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 			}
 		}()
 		defer close(done)
-		defer closeFd()
+		defer closeFile()
 		buf := make([]byte, 64*1024)
 		enobufs := 0 // overruns seen on THIS socket — warn throttle
 		for {
-			nr, err := unix.Read(fd, buf)
+			nr, err := f.Read(buf)
 			if errors.Is(err, unix.EINTR) {
-				// Interrupted syscall (a signal landing in the
-				// blocking read) — the fd itself is fine; retrying
-				// keeps the session instead of tearing it down and
-				// paying the reopen+backoff for nothing.
 				continue
 			}
 			if errors.Is(err, unix.ENOBUFS) {
 				enobufs++
-				// Receive queue overrun: DEL events were dropped —
-				// the silent-loss mode the SO_RCVBUF bump shrinks
-				// but can't remove. Count the window as a delete
-				// burst so the debounced restore heals whatever
-				// was missed instead of pretending all is well;
-				// the socket itself is still good. The warn is
-				// throttled like the open-fail counter: first
-				// overrun + every Nth, so a sustained flood can't
-				// emit a line per read while staying visible.
 				if enobufs == 1 || enobufs%routeGuardErrEvery == 0 {
 					logger().Warn("route-guard: netlink receive queue "+
 						"overrun — events lost, forcing a restore",
@@ -86,9 +96,6 @@ func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 				continue
 			}
 			if err != nil || nr == 0 {
-				// err: closed/failing fd; nr==0: peer EOF. A close
-				// triggered by ctx cancel is the normal shutdown —
-				// only unexpected read failures are worth a trail.
 				if err != nil && ctx.Err() == nil {
 					logger().Debug("route-guard: netlink read failed — "+
 						"socket will reopen",
@@ -105,6 +112,7 @@ func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 		}
 	}()
 	go func() {
+		defer wg.Done()
 		defer func() {
 			if r := recover(); r != nil {
 				logger().Error("route-guard: cancel watcher panicked",
@@ -113,7 +121,7 @@ func (n *NetHealth) routeGuardRead(ctx context.Context, fd int,
 		}()
 		select {
 		case <-ctx.Done():
-			closeFd() // unblock the Read → reader exits → done closes
+			closeFile() // unblock f.Read via SetReadDeadline+Close → reader exits → done closes
 		case <-done:
 		}
 	}()

@@ -9,24 +9,28 @@ import (
 	"strconv"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 type tcpPortDirection struct {
-	dir     string
-	getPort func(netlink.Rule) *netlink.RulePortRange
-	setPort func(*netlink.Rule, *netlink.RulePortRange)
+	dir          string
+	getPort      func(netlink.Rule) *netlink.RulePortRange
+	getOtherPort func(netlink.Rule) *netlink.RulePortRange
+	setPort      func(*netlink.Rule, *netlink.RulePortRange)
 }
 
 var directTCPDirections = []tcpPortDirection{
 	{
-		dir:     "dport",
-		getPort: func(r netlink.Rule) *netlink.RulePortRange { return r.Dport },
-		setPort: func(r *netlink.Rule, pr *netlink.RulePortRange) { r.Dport = pr },
+		dir:          "dport",
+		getPort:      func(r netlink.Rule) *netlink.RulePortRange { return r.Dport },
+		getOtherPort: func(r netlink.Rule) *netlink.RulePortRange { return r.Sport },
+		setPort:      func(r *netlink.Rule, pr *netlink.RulePortRange) { r.Dport = pr },
 	},
 	{
-		dir:     "sport",
-		getPort: func(r netlink.Rule) *netlink.RulePortRange { return r.Sport },
-		setPort: func(r *netlink.Rule, pr *netlink.RulePortRange) { r.Sport = pr },
+		dir:          "sport",
+		getPort:      func(r netlink.Rule) *netlink.RulePortRange { return r.Sport },
+		getOtherPort: func(r netlink.Rule) *netlink.RulePortRange { return r.Dport },
+		setPort:      func(r *netlink.Rule, pr *netlink.RulePortRange) { r.Sport = pr },
 	},
 }
 
@@ -37,10 +41,10 @@ var directTCPDirections = []tcpPortDirection{
 // kernel lost between converges (same failure mode the netlink route
 // guard covers for the overlay tables). Both dport and sport are
 // required so return TCP traffic never asymmetric-routes over neb1.
-// Only runs where the nebula dataplane is actually deployed.
+// Only runs where the nebula dataplane is actively owned (overlay=nebula).
 func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 	wd := n.WatchdogConf()
-	if wd == nil || !n.NebulaUpExists(wd) {
+	if wd == nil || wd.OverlayActive != "nebula" || !n.NebulaUpExists(wd) {
 		n.Cycles.WithLabelValues(checkNebTCP, "gated").Inc()
 		return
 	}
@@ -62,7 +66,7 @@ func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 		}
 		p := strconv.Itoa(port)
 		for _, spec := range directTCPDirections {
-			if hasDirectTCPRule(rules, port, spec.getPort) {
+			if hasDirectTCPRule(rules, port, spec.getPort, spec.getOtherPort) {
 				continue
 			}
 			if _, err := n.IP(ctx, "rule", "add", "pref", "1499",
@@ -77,7 +81,11 @@ func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 			n.State.AppendLog(fmt.Sprintf(
 				"ACTION: re-added pref-1499 direct-underlay tcp %s %s rule", spec.dir, p))
 			// Fold the new rule into the snapshot.
-			added := netlink.Rule{Priority: 1499}
+			added := netlink.Rule{
+				Priority: 1499,
+				IPProto:  unix.IPPROTO_TCP,
+				Table:    unix.RT_TABLE_MAIN,
+			}
 			spec.setPort(&added, &netlink.RulePortRange{Start: uint16(port), End: uint16(port)})
 			rules = append(rules, added)
 		}
@@ -86,15 +94,17 @@ func (n *Deps) CheckNebulaDirectTCP(ctx context.Context) {
 }
 
 // hasDirectTCPRule reports whether the pref-1499 rule set already
-// carries an exact single-port rule matching port via extract — the
-// structural reading of the old `strings.Contains(out, "<dir> <p>")`
-// text match: the kernel prints a start==end range as the bare port
-// (which the text match DID hit), while a true range prints
-// "<dir> <lo>-<hi>" and never text-matched, so exact equality is
-// the faithful translation.
-func hasDirectTCPRule(rules []netlink.Rule, port int, extract func(netlink.Rule) *netlink.RulePortRange) bool {
+// carries an exact single-port TCP lookup-main rule matching port via
+// extract (with opposite-port unset).
+func hasDirectTCPRule(rules []netlink.Rule, port int, extract, other func(netlink.Rule) *netlink.RulePortRange) bool {
 	for _, r := range rules {
-		if pr := extract(r); r.Priority == 1499 && pr != nil &&
+		if r.Priority != 1499 || r.IPProto != unix.IPPROTO_TCP || r.Table != unix.RT_TABLE_MAIN {
+			continue
+		}
+		if other != nil && other(r) != nil {
+			continue
+		}
+		if pr := extract(r); pr != nil &&
 			int(pr.Start) == port && int(pr.End) == port {
 			return true
 		}

@@ -233,6 +233,9 @@ func (c *cyc) ensureSwapfile(path string, mb int64, sw string) {
 	_, _ = r.writeManaged("/etc/sysctl.d/99-kine-swap.conf",
 		[]byte("# Managed by node-config-agent - swap safety-net (node_tuning_swap.yaml)\n"+
 			"vm.swappiness = "+sw+"\n"), 0o644)
+	if cur, ok := r.readHostKernelFile("/proc/sys/vm/swappiness"); ok && cur == sw {
+		return
+	}
 	r.actions.WithLabelValues("sysctl -w vm.swappiness").Inc()
 	if _, err := r.run(ctx, "sysctl", "-w", "vm.swappiness="+sw); err != nil {
 		c.err("swap: sysctl -w vm.swappiness failed — drop-in converged, live value unchanged",

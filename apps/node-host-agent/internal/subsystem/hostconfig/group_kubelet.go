@@ -449,7 +449,8 @@ func (c *cyc) groupPulls() {
 			// through silently to the containerd drop-ins with the
 			// summary unable to tell patched from skipped.
 			if ch, err := r.writeManaged(cfgPath, []byte(s), 0o644); err != nil {
-				c.err("T7: kubelet config write failed", "path", cfgPath, "error", err)
+				// writeManaged already counted the failure via noteErr.
+				logger().Warn("T7: kubelet config write failed", "path", cfgPath, "error", err)
 			} else if ch {
 				logger().Info("T7: kubelet config live-patched", "path", cfgPath)
 			}

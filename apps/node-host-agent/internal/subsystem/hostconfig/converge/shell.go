@@ -128,6 +128,15 @@ func CfgScalar(s string) bool {
 	return printableASCII(s) && !strings.ContainsAny(s, `:#"'`)
 }
 
+// CfgNetScalar is CfgScalar for IPv6/port-capable network endpoints
+// and resolver lists (fail2ban ignoreip, CoreDNS bind/forward,
+// systemd-resolved FallbackDNS): keeps ':' for IPv6 colons and
+// host:port while rejecting control bytes (newlines, tabs, NUL),
+// comments, quotes, and shell/block metacharacters.
+func CfgNetScalar(s string) bool {
+	return printableASCII(s) && !strings.ContainsAny(s, "#\"'$;`|\\{}&<>")
+}
+
 // CfgEnvVal gates a scalar rendered as KEY=value into a systemd
 // EnvironmentFile (kine.env's KINE_ENDPOINT — a DSN legitimately
 // carries :/?&= so CfgScalar's separator bans would refuse it):

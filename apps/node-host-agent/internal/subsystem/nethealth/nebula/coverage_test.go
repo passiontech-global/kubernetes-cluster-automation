@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
@@ -137,8 +138,8 @@ func TestDirectTCPAndHasRule(t *testing.T) {
 	// Partial rule present + restore error + restore ok.
 	env.deps.Rules = func(int) ([]netlink.Rule, error) {
 		return []netlink.Rule{
-			{Priority: 1499, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
-			{Priority: 1499, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 443, End: 443}},
+			{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Sport: &netlink.RulePortRange{Start: 443, End: 443}},
 		}, nil
 	}
 	ipCalls := 0
@@ -159,7 +160,7 @@ func TestDirectTCPAndHasRule(t *testing.T) {
 		t.Fatalf("expected 4 IP add calls total, got %d", ipCalls)
 	}
 
-	if hasDirectTCPRule([]netlink.Rule{{Priority: 1499, Dport: &netlink.RulePortRange{Start: 100, End: 200}}}, 100, directTCPDirections[0].getPort) {
+	if hasDirectTCPRule([]netlink.Rule{{Priority: 1499, IPProto: unix.IPPROTO_TCP, Table: unix.RT_TABLE_MAIN, Dport: &netlink.RulePortRange{Start: 100, End: 200}}}, 100, directTCPDirections[0].getPort, directTCPDirections[0].getOtherPort) {
 		t.Fatal("range rule should not match single-port check")
 	}
 }

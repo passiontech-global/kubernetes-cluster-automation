@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/nodecond"
 )
@@ -353,5 +354,17 @@ func TestCNIReclaimRejectsSpoofedCiliumAgentAndKillsVerifiedPID(t *testing.T) {
 
 	if len(c.kills) != 1 || c.kills[0] != 5000 {
 		t.Fatalf("kills = %v, want [5000] (decoys skipped)", c.kills)
+	}
+}
+
+func TestFindVerifiedCiliumAgentPIDCapturesStartTime(t *testing.T) {
+	c := newCNIReclaimEnv(t)
+	pfs := procfs.New(c.procRoot)
+	pid, startTime := findVerifiedCiliumAgentPID(pfs)
+	if pid != 4242 {
+		t.Fatalf("pid = %d, want 4242", pid)
+	}
+	if startTime == "" {
+		t.Fatal("expected non-empty startTime captured during verification")
 	}
 }

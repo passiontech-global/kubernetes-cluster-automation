@@ -809,6 +809,18 @@ func TestEnsureSwapfileChmodAndFstabReadArms(t *testing.T) {
 			t.Fatal("swapfile created despite overflowing MB")
 		}
 	})
+
+	t.Run("skips_sysctl_when_swappiness_matches", func(t *testing.T) {
+		r, sr, c := swapFixture(t, "")
+		sr.On("swapon --show", "/swapfile file 64M 0B -2\n")
+		swapFileSized(t, r, 64)
+		sr.On("blkid -o value -s TYPE /swapfile", "swap")
+		hostWrite(t, r, "/proc/sys/vm/swappiness", "10\n")
+		c.ensureSwapfile("/swapfile", 64, "10")
+		if len(sr.CallsMatching("sysctl -w vm.swappiness")) > 0 {
+			t.Fatalf("unexpected sysctl -w fork when swappiness already matches: %v", sr.CallsMatching("sysctl"))
+		}
+	})
 }
 
 // exitErr — a REAL *exec.ExitError with the given code (local shell,

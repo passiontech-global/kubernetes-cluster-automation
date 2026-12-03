@@ -94,16 +94,13 @@ type Syncer struct {
 	// target mid-flight).
 	cycleCancel context.CancelFunc
 
-	// leaseArmed keeps the lease heartbeater single-flight: the
-	// agent supervisor re-invokes Run on the SAME ctx after a Cycle
-	// panic, and a bare `go s.leaseLoop(ctx)` stacked another
-	// renewer per restart — two loops racing the same Lease update
-	// (the resourceVersion-conflict loser reads it as lease loss →
-	// spurious "lost lease" + an extra converge). CompareAndSwap
-	// arming, never reset — the renewer outlives Run like the
-	// SpawnFn child it starts (spawnRouteGuard's single-flight
-	// shape; feederOnce parity in controllerhygiene).
-	leaseArmed atomic.Bool
+	// leaseArmed / leaseDone keep the lease heartbeater single-flight
+	// while a live ctx holds it, AND allow clean respawn when the
+	// supervisor cancels per-attempt runCtx on restart.
+	leaseArmed  atomic.Bool
+	leaseMu     sync.Mutex
+	leaseCtxErr func() error
+	leaseDone   chan struct{}
 
 	// lastTargets caches the target names of the last successful
 	// loadTargets — a parse failure must drive every known
@@ -195,21 +192,7 @@ func (s *Syncer) Run(ctx context.Context) {
 	if s.cfg.Watcher != nil {
 		s.cfg.Watcher.Changed()
 	}
-	// BUG-H3: the lease heartbeater runs on its OWN goroutine. Before
-	// this split the renew tick shared this select with Cycle — a
-	// slow SSH/SCP converge (up to ~3min/target over WAN) starved it
-	// past the 60s LeaseDurationSeconds, letting a second pod claim
-	// the lease mid-cycle (two holders converging the same targets).
-	if s.leaseArmed.CompareAndSwap(false, true) {
-		// Spawn's stop is DELIBERATELY never called: the supervisor
-		// passes the same live ctx on every restart, so the renewer
-		// already outlived Run — the CAS just stops re-entries
-		// stacking duplicates. Tying its lifetime to Run would let a
-		// crash-looping Cycle lapse the 60s Lease through the
-		// restart backoff (5s doubling to 5m in agent.go) and hand
-		// the converge singleton to a second pod mid-flap.
-		s.cfg.SpawnFn(ctx, "hubsync lease renewer", s.leaseLoop)
-	}
+	s.ensureLeaseLoop(ctx)
 	syncT := time.NewTicker(s.cfg.SyncInterval)
 	watch := time.NewTicker(s.cfg.WatchInterval)
 	defer syncT.Stop()
@@ -238,6 +221,45 @@ func (s *Syncer) Run(ctx context.Context) {
 		// that only heartbeats while holding the Lease would look
 		// wedged to /healthz and get the whole DaemonSet killed.
 		cycle.Heartbeat(ctx)
+	}
+}
+
+// ensureLeaseLoop starts the lease heartbeater single-flight while its
+// spawning ctx remains live, and respawns cleanly if the supervisor
+// cancelled the previous attempt's runCtx (or if leaseLoop panicked).
+func (s *Syncer) ensureLeaseLoop(ctx context.Context) {
+	for {
+		s.leaseMu.Lock()
+		done := s.leaseDone
+		prevCtxErr := s.leaseCtxErr
+		if done != nil {
+			select {
+			case <-done:
+			default:
+				if prevCtxErr == nil || prevCtxErr() == nil {
+					s.leaseMu.Unlock()
+					return
+				}
+				s.leaseMu.Unlock()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
+		}
+		newDone := make(chan struct{})
+		s.leaseDone = newDone
+		s.leaseCtxErr = ctx.Err
+		s.leaseArmed.Store(true)
+		s.leaseMu.Unlock()
+		s.cfg.SpawnFn(ctx, "hubsync lease renewer", func(lctx context.Context) {
+			defer close(newDone)
+			defer s.leaseArmed.Store(false)
+			s.leaseLoop(lctx)
+		})
+		return
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/probee"
@@ -110,6 +111,11 @@ type Config struct {
 	// Client is the optional Kubernetes clientset used by
 	// cluster-aware checks such as dead-pod UDP conntrack DNAT flush.
 	Client kubernetes.Interface
+	// Census is the shared minimal-projection ClusterCensus reflector
+	// cache (OPT-1). When non-nil, confirmedDeadPodIPs reads Pods,
+	// Nodes, and EndpointSlices from Census without issuing periodic
+	// cluster-wide LIST calls.
+	Census *kubeutil.ClusterCensus
 	// ConntrackTableFile is /proc/1/net/nf_conntrack (falls back to
 	// `conntrack -L -p udp` when missing).
 	ConntrackTableFile string
