@@ -3,11 +3,13 @@
 package clusterhealthprobes
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -62,12 +64,19 @@ func TestSetupRunTimeoutCovers124CheckWorstCase(t *testing.T) {
 	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
 	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
 	m := testutil.NewStubManager()
+	regs := make([]shared.CheckReg, 142)
+	for i := range regs {
+		regs[i] = shared.CheckReg{
+			Name: fmt.Sprintf("synthetic-check-%d", i),
+			New:  func(*probefw.Deps) probefw.Check { return nil },
+		}
+	}
 	if err := Setup(shared.Deps{
 		Name:      "cluster-health-probes",
 		Mgr:       m,
 		CS:        fake.NewSimpleClientset(),
 		Dyn:       testutil.NewDynamicClient(),
-		CheckRegs: fleetCheckRegs(),
+		CheckRegs: regs,
 	}); err != nil {
 		t.Fatalf("setup: %v", err)
 	}

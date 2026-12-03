@@ -1,6 +1,12 @@
 package testhelp
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	resourcev1 "k8s.io/api/resource/v1"
@@ -187,4 +193,130 @@ func TestDynListKindsWave5(t *testing.T) {
 			t.Fatalf("NewFakeDyn.Resource(%v).List: %v", gvr, err)
 		}
 	}
+}
+
+// TestCRDSpecsCompleteness parses internal/platform/kube/gvr.go via AST and
+// verifies every declared GroupVersionResource in gvr.go is present in
+// kube.CRDSpecs, every CRDSpec is well-formed and unique, and testhelp's
+// DynListKinds/DynScheme/NewDynamicClientWithCRDs cover the full catalog.
+func TestCRDSpecsCompleteness(t *testing.T) {
+	fset := token.NewFileSet()
+	gvrPath := filepath.Join("..", "kube", "gvr.go")
+	f, err := parser.ParseFile(fset, gvrPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", gvrPath, err)
+	}
+
+	declaredGVRs := map[string]schema.GroupVersionResource{}
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, ident := range vs.Names {
+				if !ident.IsExported() || i >= len(vs.Values) {
+					continue
+				}
+				cl, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				sel, ok := cl.Type.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "GroupVersionResource" {
+					continue
+				}
+				gvr := parseGVRLiteral(t, ident.Name, cl)
+				declaredGVRs[ident.Name] = gvr
+			}
+		}
+	}
+	if len(declaredGVRs) == 0 {
+		t.Fatalf("found 0 GroupVersionResource declarations in %s", gvrPath)
+	}
+
+	byGVR := make(map[schema.GroupVersionResource]kube.CRDSpec, len(kube.CRDSpecs))
+	for i, spec := range kube.CRDSpecs {
+		if spec.GVR.Group == "" || spec.GVR.Version == "" || spec.GVR.Resource == "" {
+			t.Fatalf("CRDSpecs[%d] has incomplete GVR: %+v", i, spec)
+		}
+		if spec.Kind == "" || spec.ListKind == "" {
+			t.Fatalf("CRDSpecs[%d] missing Kind/ListKind: %+v", i, spec)
+		}
+		if !strings.HasSuffix(spec.ListKind, "List") {
+			t.Fatalf("CRDSpecs[%d] ListKind %q does not end with List", i, spec.ListKind)
+		}
+		if prev, dup := byGVR[spec.GVR]; dup {
+			t.Fatalf("duplicate CRDSpec for GVR %v: %+v and %+v", spec.GVR, prev, spec)
+		}
+		byGVR[spec.GVR] = spec
+	}
+
+	for varName, gvr := range declaredGVRs {
+		if _, ok := byGVR[gvr]; !ok {
+			t.Errorf("%s (%v) in internal/platform/kube/gvr.go is missing from kube.CRDSpecs", varName, gvr)
+		}
+	}
+
+	kinds := DynListKinds()
+	if _, hasCRD := kinds[CRDGVR]; hasCRD {
+		t.Fatal("DynListKinds() must omit CustomResourceDefinition so NewDynamicClient keeps its panic guard")
+	}
+	scheme := DynScheme()
+	dynWithCRDs := NewDynamicClientWithCRDs()
+	ctx := t.Context()
+	for _, spec := range kube.CRDSpecs {
+		if spec.GVR != CRDGVR {
+			if got := kinds[spec.GVR]; got != spec.ListKind {
+				t.Errorf("DynListKinds[%v] = %q, want %q", spec.GVR, got, spec.ListKind)
+			}
+			gvk := spec.GVR.GroupVersion().WithKind(spec.Kind)
+			if !scheme.Recognizes(gvk) {
+				t.Errorf("DynScheme() does not recognize %v", gvk)
+			}
+			listGVK := spec.GVR.GroupVersion().WithKind(spec.ListKind)
+			if !scheme.Recognizes(listGVK) {
+				t.Errorf("DynScheme() does not recognize %v", listGVK)
+			}
+		}
+		if _, err := dynWithCRDs.Resource(spec.GVR).List(ctx, metav1.ListOptions{}); err != nil {
+			t.Errorf("NewDynamicClientWithCRDs().Resource(%v).List: %v", spec.GVR, err)
+		}
+	}
+}
+
+func parseGVRLiteral(t *testing.T, varName string, cl *ast.CompositeLit) schema.GroupVersionResource {
+	t.Helper()
+	var gvr schema.GroupVersionResource
+	for _, elt := range cl.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			t.Fatalf("%s: expected keyed GroupVersionResource literal", varName)
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			t.Fatalf("%s: unexpected key expr %T", varName, kv.Key)
+		}
+		bl, ok := kv.Value.(*ast.BasicLit)
+		if !ok || bl.Kind != token.STRING {
+			t.Fatalf("%s.%s: expected string literal, got %T", varName, key.Name, kv.Value)
+		}
+		val, err := strconv.Unquote(bl.Value)
+		if err != nil {
+			t.Fatalf("%s.%s: unquote: %v", varName, key.Name, err)
+		}
+		switch key.Name {
+		case "Group":
+			gvr.Group = val
+		case "Version":
+			gvr.Version = val
+		case "Resource":
+			gvr.Resource = val
+		}
+	}
+	return gvr
 }

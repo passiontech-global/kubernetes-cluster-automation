@@ -14,7 +14,20 @@
 // consumer.
 package kube
 
-import "k8s.io/apimachinery/pkg/runtime/schema"
+import (
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/crdspec"
+)
+
+// CRDSpec pairs a dynamic-client GVR with its Kubernetes Kind and ListKind so
+// production GVR lookups and testhelp's fake dynamic client derive from one
+// catalog.
+type CRDSpec = crdspec.CRDSpec
+
+// CRDSpecs is the canonical catalog of every CRD/dynamic-client GVR alongside
+// its singular Kind and ListKind.
+var CRDSpecs = crdspec.Specs
 
 var (
 	// ---------------------------------------------------------------
@@ -53,6 +66,9 @@ var (
 	GVRFluxHelmRepository = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "helmrepositories"}
 	GVRFluxOCIRepository  = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "ocirepositories"}
 	GVRFluxBucket         = schema.GroupVersionResource{Group: "source.toolkit.fluxcd.io", Version: "v1", Resource: "buckets"}
+	GVRFluxAlert          = schema.GroupVersionResource{Group: "notification.toolkit.fluxcd.io", Version: "v1beta3", Resource: "alerts"}
+	GVRFluxProvider       = schema.GroupVersionResource{Group: "notification.toolkit.fluxcd.io", Version: "v1beta3", Resource: "providers"}
+	GVRFluxReceiver       = schema.GroupVersionResource{Group: "notification.toolkit.fluxcd.io", Version: "v1beta3", Resource: "receivers"}
 	// Flux Operator (fluxcd.controlplane.io/v1) — operator-workqueue-watchdog.
 	GVRFluxInstance                 = schema.GroupVersionResource{Group: "fluxcd.controlplane.io", Version: "v1", Resource: "fluxinstances"}
 	GVRFluxResourceSet              = schema.GroupVersionResource{Group: "fluxcd.controlplane.io", Version: "v1", Resource: "resourcesets"}
@@ -119,6 +135,8 @@ var (
 		Group: "cilium.io", Version: "v2", Resource: "ciliumbgpnodeconfigs"}
 	GVRCiliumBGPNodeConfigV2Alpha1 = schema.GroupVersionResource{
 		Group: "cilium.io", Version: "v2alpha1", Resource: "ciliumbgpnodeconfigs"}
+	GVRCiliumNode = schema.GroupVersionResource{
+		Group: "cilium.io", Version: "v2", Resource: "ciliumnodes"}
 	// CiliumBGPNodeConfigGVRs is the probe order: stable v2 first, then v2alpha1.
 	CiliumBGPNodeConfigGVRs = []schema.GroupVersionResource{
 		GVRCiliumBGPNodeConfigV2, GVRCiliumBGPNodeConfigV2Alpha1}
@@ -230,6 +248,8 @@ var (
 		Group: "argoproj.io", Version: "v1beta1", Resource: "argocds"}
 	GVRArgoCDApplication = schema.GroupVersionResource{
 		Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
+	GVRArgoCDApplicationSet = schema.GroupVersionResource{
+		Group: "argoproj.io", Version: "v1alpha1", Resource: "applicationsets"}
 	GVRKargoStage = schema.GroupVersionResource{
 		Group: "kargo.akuity.io", Version: "v1alpha1", Resource: "stages"}
 	GVRKargoWarehouse = schema.GroupVersionResource{
@@ -287,6 +307,8 @@ var (
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "clusterserviceversions"}
 	GVROLMSubscription = schema.GroupVersionResource{
 		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "subscriptions"}
+	GVROLMInstallPlan = schema.GroupVersionResource{
+		Group: "operators.coreos.com", Version: "v1alpha1", Resource: "installplans"}
 
 	// ---------------------------------------------------------------
 	// Gateway API (cluster-health-probes cilium-operator signature —
@@ -479,4 +501,6 @@ var (
 		Group: "sparkoperator.k8s.io", Version: "v1beta2", Resource: "sparkapplications"}
 	GVRFlinkDeployment = schema.GroupVersionResource{
 		Group: "flink.apache.org", Version: "v1beta1", Resource: "flinkdeployments"}
+	GVRVerticalPodAutoscaler = schema.GroupVersionResource{
+		Group: "autoscaling.k8s.io", Version: "v1", Resource: "verticalpodautoscalers"}
 )

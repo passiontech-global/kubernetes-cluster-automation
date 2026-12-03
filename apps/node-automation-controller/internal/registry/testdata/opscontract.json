@@ -1,0 +1,1550 @@
+{
+  "registryRows": [
+    {
+      "name": "konnectivity-patcher",
+      "group": "system"
+    },
+    {
+      "name": "fluent-bit-config-roller",
+      "group": "system"
+    },
+    {
+      "name": "coredns-stale-watchdog",
+      "group": "system"
+    },
+    {
+      "name": "coredns-patcher",
+      "group": "system"
+    },
+    {
+      "name": "metrics-server-patcher",
+      "group": "system"
+    },
+    {
+      "name": "cf-tunnel-proxy-watchdog",
+      "group": "system"
+    },
+    {
+      "name": "statefulset-ondelete-roller",
+      "group": "system"
+    },
+    {
+      "name": "calico-controllers-patcher",
+      "group": "system"
+    },
+    {
+      "name": "cilium-taint-reaper",
+      "group": "node"
+    },
+    {
+      "name": "descheduler-storm-gate",
+      "group": "node"
+    },
+    {
+      "name": "node-labeler",
+      "group": "node"
+    },
+    {
+      "name": "kubelet-liveness-reaper",
+      "group": "node"
+    },
+    {
+      "name": "partition-pod-evictor",
+      "group": "node"
+    },
+    {
+      "name": "dead-node-sweeper",
+      "group": "node"
+    },
+    {
+      "name": "csr-watcher",
+      "group": "node"
+    },
+    {
+      "name": "pdb-deadlock-watchdog",
+      "group": "node"
+    },
+    {
+      "name": "admission-webhook-guard",
+      "group": "apiserver"
+    },
+    {
+      "name": "apiserver-endpoint-guard",
+      "group": "apiserver"
+    },
+    {
+      "name": "apiservice-guard",
+      "group": "apiserver"
+    },
+    {
+      "name": "failed-jobs-janitor",
+      "group": "janitors"
+    },
+    {
+      "name": "evicted-pod-janitor",
+      "group": "janitors"
+    },
+    {
+      "name": "cronjob-catchup",
+      "group": "janitors"
+    },
+    {
+      "name": "concourse-workdir-janitor",
+      "group": "janitors"
+    },
+    {
+      "name": "volumeattachment-cleaner",
+      "group": "janitors"
+    },
+    {
+      "name": "zombie-sidecar-reaper",
+      "group": "janitors"
+    },
+    {
+      "name": "orphan-endpointslice-cleaner",
+      "group": "janitors"
+    },
+    {
+      "name": "helmrelease-unlocker",
+      "group": "integration"
+    },
+    {
+      "name": "externalsecret-nudge",
+      "group": "integration"
+    },
+    {
+      "name": "certmanager-reaper",
+      "group": "integration"
+    },
+    {
+      "name": "cilium-identity-auditor",
+      "group": "integration"
+    },
+    {
+      "name": "cert-drift-auditor",
+      "group": "integration"
+    },
+    {
+      "name": "velero-backup-auditor",
+      "group": "integration"
+    },
+    {
+      "name": "dns-status-internal",
+      "group": "health"
+    },
+    {
+      "name": "http-content-check",
+      "group": "health"
+    },
+    {
+      "name": "pod-restarts",
+      "group": "health"
+    },
+    {
+      "name": "pod-status-check",
+      "group": "health"
+    },
+    {
+      "name": "resource-quota-check",
+      "group": "health"
+    },
+    {
+      "name": "kcm-workqueue-watchdog",
+      "group": "health"
+    },
+    {
+      "name": "operator-workqueue-watchdog",
+      "group": "health"
+    },
+    {
+      "name": "stateful-masterless-services",
+      "group": "health"
+    },
+    {
+      "name": "rabbitmq-suspended-listener",
+      "group": "health"
+    },
+    {
+      "name": "localpv-stranded-pods",
+      "group": "health"
+    },
+    {
+      "name": "olm-subscription-health",
+      "group": "health"
+    },
+    {
+      "name": "scheduler-watchdog",
+      "group": "health"
+    },
+    {
+      "name": "mesh-controlplane-watchdog",
+      "group": "health"
+    },
+    {
+      "name": "node-hang-precordon",
+      "group": "health"
+    },
+    {
+      "name": "linkerd-endpoint-sync",
+      "group": "health"
+    },
+    {
+      "name": "scylla-cluster-health",
+      "group": "health"
+    },
+    {
+      "name": "flux-helmrelease-retries",
+      "group": "health"
+    },
+    {
+      "name": "percona-cluster-quorum",
+      "group": "health"
+    },
+    {
+      "name": "cilium-bpf-map-pressure",
+      "group": "health"
+    },
+    {
+      "name": "linkerd-protocol-detection-stall",
+      "group": "health"
+    },
+    {
+      "name": "coredns-upstream",
+      "group": "health"
+    },
+    {
+      "name": "cilium-node-ipam-exhaustion",
+      "group": "health"
+    },
+    {
+      "name": "namespace-terminating-wedged",
+      "group": "health"
+    },
+    {
+      "name": "argocd-app-stuck",
+      "group": "health"
+    },
+    {
+      "name": "kargo-promotion-health",
+      "group": "health"
+    },
+    {
+      "name": "rabbitmq-quorum-health",
+      "group": "health"
+    },
+    {
+      "name": "dragonfly-replica-sync-storm",
+      "group": "health"
+    },
+    {
+      "name": "image-pull-storm",
+      "group": "health"
+    },
+    {
+      "name": "api-object-sprawl-report-gc",
+      "group": "health"
+    },
+    {
+      "name": "cpu-steal-taint-sync",
+      "group": "health"
+    },
+    {
+      "name": "cilium-missing-endpoint",
+      "group": "health"
+    },
+    {
+      "name": "linkerd-h2-stream-guard",
+      "group": "health"
+    },
+    {
+      "name": "cloudflared-tunnel-health",
+      "group": "health"
+    },
+    {
+      "name": "liqo-tunnel-health",
+      "group": "health"
+    },
+    {
+      "name": "konnectivity-tunnel-health",
+      "group": "health"
+    },
+    {
+      "name": "postgres-wal-archive-guard",
+      "group": "health"
+    },
+    {
+      "name": "scylla-compaction-schema-guard",
+      "group": "health"
+    },
+    {
+      "name": "nats-jetstream-health",
+      "group": "health"
+    },
+    {
+      "name": "keda-scaledobject-guard",
+      "group": "health"
+    },
+    {
+      "name": "gateway-route-health",
+      "group": "health"
+    },
+    {
+      "name": "controller-lease-guard",
+      "group": "health"
+    },
+    {
+      "name": "pvc-resize-stall-guard",
+      "group": "health"
+    },
+    {
+      "name": "endpointslice-zone-starvation",
+      "group": "health"
+    },
+    {
+      "name": "linkerd-outlier-guard",
+      "group": "health"
+    },
+    {
+      "name": "node-condition-sweeper",
+      "group": "health"
+    },
+    {
+      "name": "onepassword-connect-sync-probe",
+      "group": "health"
+    },
+    {
+      "name": "linkerd-sidecar-oom-guard",
+      "group": "health"
+    },
+    {
+      "name": "cilium-datapath-map-guard",
+      "group": "health"
+    },
+    {
+      "name": "cilium-l2-lease-guard",
+      "group": "health"
+    },
+    {
+      "name": "observability-pipeline-guard",
+      "group": "health"
+    },
+    {
+      "name": "apiserver-relist-storm-breaker",
+      "group": "health"
+    },
+    {
+      "name": "flux-kustomization-health",
+      "group": "health"
+    },
+    {
+      "name": "workload-scale-flapping",
+      "group": "health"
+    },
+    {
+      "name": "imagepull-secret-auditor",
+      "group": "health"
+    },
+    {
+      "name": "cluster-health-probes",
+      "group": "health"
+    },
+    {
+      "name": "argocd-agent-spin",
+      "group": "health"
+    },
+    {
+      "name": "apiserver-node-reachability",
+      "group": "health"
+    },
+    {
+      "name": "apf-selfheal-shield",
+      "group": "health"
+    },
+    {
+      "name": "statefulset-rollout-unstick",
+      "group": "health"
+    },
+    {
+      "name": "daemonset-rollout-wedge",
+      "group": "health"
+    },
+    {
+      "name": "cronjob-forbid-zombie",
+      "group": "health"
+    },
+    {
+      "name": "apiserver-write-storm-breaker",
+      "group": "health"
+    },
+    {
+      "name": "critical-daemonset-starvation",
+      "group": "health"
+    },
+    {
+      "name": "coredns-forward-saturation",
+      "group": "health"
+    },
+    {
+      "name": "hpa-scaling-guard",
+      "group": "health"
+    },
+    {
+      "name": "deployment-rollout-wedge",
+      "group": "health"
+    },
+    {
+      "name": "subpath-config-drift",
+      "group": "health"
+    },
+    {
+      "name": "service-selector-blackhole",
+      "group": "health"
+    },
+    {
+      "name": "topology-spread-zone-deadlock",
+      "group": "health"
+    },
+    {
+      "name": "admission-security-guard",
+      "group": "health"
+    },
+    {
+      "name": "cilium-policy-bgp-guard",
+      "group": "health"
+    },
+    {
+      "name": "service-traffic-policy-guard",
+      "group": "health"
+    },
+    {
+      "name": "pvc-lifecycle-guard",
+      "group": "health"
+    },
+    {
+      "name": "workload-admission-block-guard",
+      "group": "health"
+    },
+    {
+      "name": "gitops-mass-prune-guard",
+      "group": "health"
+    },
+    {
+      "name": "image-resilience-auditor",
+      "group": "health"
+    },
+    {
+      "name": "volumesnapshot-lifecycle-guard",
+      "group": "health"
+    },
+    {
+      "name": "dra-claim-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "pod-resize-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "ingress-nginx-retirement-guard",
+      "group": "health"
+    },
+    {
+      "name": "workload-connection-skew-guard",
+      "group": "health"
+    },
+    {
+      "name": "pvc-auto-expand",
+      "group": "health"
+    },
+    {
+      "name": "oom-inplace-resize-guard",
+      "group": "health"
+    },
+    {
+      "name": "netpol-egress-lockout-guard",
+      "group": "health"
+    },
+    {
+      "name": "service-cidr-exhaustion-guard",
+      "group": "health"
+    },
+    {
+      "name": "root-ca-drift-guard",
+      "group": "health"
+    },
+    {
+      "name": "kms-secret-canary-guard",
+      "group": "health"
+    },
+    {
+      "name": "crd-stored-versions-guard",
+      "group": "health"
+    },
+    {
+      "name": "autoscaler-quota-posture-guard",
+      "group": "health"
+    },
+    {
+      "name": "zone-gray-failure-guard",
+      "group": "health"
+    },
+    {
+      "name": "init-container-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "readiness-gate-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "scheduling-gate-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "workload-dangling-refs-guard",
+      "group": "health"
+    },
+    {
+      "name": "service-lb-lifecycle-guard",
+      "group": "health"
+    },
+    {
+      "name": "apiserver-admission-token-guard",
+      "group": "health"
+    },
+    {
+      "name": "k8s-upgrade-gang-guard",
+      "group": "health"
+    },
+    {
+      "name": "cluster-hygiene-guard",
+      "group": "health"
+    },
+    {
+      "name": "csi-stale-volume-inuse-guard",
+      "group": "health"
+    },
+    {
+      "name": "autoscaler-runaway-breaker",
+      "group": "health"
+    },
+    {
+      "name": "pod-terminating-sigkill-guard",
+      "group": "health"
+    },
+    {
+      "name": "service-endpoints-hygiene-guard",
+      "group": "health"
+    },
+    {
+      "name": "env-secret-config-drift",
+      "group": "health"
+    },
+    {
+      "name": "cronjob-allow-runaway-guard",
+      "group": "health"
+    },
+    {
+      "name": "apiserver-event-churn-guard",
+      "group": "health"
+    },
+    {
+      "name": "kyverno-updaterequest-guard",
+      "group": "health"
+    },
+    {
+      "name": "kms-secret-migrator",
+      "group": "health"
+    },
+    {
+      "name": "liveness-probe-cascade-guard",
+      "group": "health"
+    },
+    {
+      "name": "cpu-cfs-throttle-guard",
+      "group": "health"
+    },
+    {
+      "name": "autoscaler-nodeclaim-guard",
+      "group": "health"
+    },
+    {
+      "name": "externaldns-health-guard",
+      "group": "health"
+    },
+    {
+      "name": "argo-rollouts-guard",
+      "group": "health"
+    },
+    {
+      "name": "flux-image-automation-guard",
+      "group": "health"
+    },
+    {
+      "name": "distributed-csi-lock-guard",
+      "group": "health"
+    },
+    {
+      "name": "datastore-wedge-guard",
+      "group": "health"
+    },
+    {
+      "name": "apf-quarantine-breaker",
+      "group": "health"
+    },
+    {
+      "name": "k8s-version-skew-api-guard",
+      "group": "health"
+    },
+    {
+      "name": "native-sidecar-health-guard",
+      "group": "health"
+    },
+    {
+      "name": "workload-graceful-shutdown-auditor",
+      "group": "health"
+    },
+    {
+      "name": "kube-proxy-sync-guard",
+      "group": "health"
+    },
+    {
+      "name": "etcd-cluster-health-guard",
+      "group": "health"
+    },
+    {
+      "name": "mounted-secret-reload-guard",
+      "group": "health"
+    },
+    {
+      "name": "multicluster-mesh-trust-guard",
+      "group": "health"
+    },
+    {
+      "name": "crossplane-resilience-guard",
+      "group": "health"
+    },
+    {
+      "name": "gpu-fleet-straggler-guard",
+      "group": "health"
+    },
+    {
+      "name": "ssa-field-manager-war-guard",
+      "group": "health"
+    },
+    {
+      "name": "sa-token-cert-lifecycle-guard",
+      "group": "health"
+    },
+    {
+      "name": "ai-training-gang-guard",
+      "group": "health"
+    },
+    {
+      "name": "istio-ambient-envoy-guard",
+      "group": "health"
+    },
+    {
+      "name": "volsync-dr-rpo-guard",
+      "group": "health"
+    },
+    {
+      "name": "spot-termination-coord-guard",
+      "group": "health"
+    },
+    {
+      "name": "cilium-egress-gateway-guard",
+      "group": "health"
+    },
+    {
+      "name": "vip-bgp-speaker-guard",
+      "group": "health"
+    },
+    {
+      "name": "scheduler-preemption-storm-guard",
+      "group": "health"
+    },
+    {
+      "name": "otel-collector-pipeline-guard",
+      "group": "health"
+    },
+    {
+      "name": "ai-inference-lws-guard",
+      "group": "health"
+    },
+    {
+      "name": "vault-secrets-sync-guard",
+      "group": "health"
+    },
+    {
+      "name": "kubevirt-vmi-migration-guard",
+      "group": "health"
+    },
+    {
+      "name": "inference-pool-epp-guard",
+      "group": "health"
+    },
+    {
+      "name": "kafka-connect-rebalance-guard",
+      "group": "health"
+    },
+    {
+      "name": "workflow-compute-guard",
+      "group": "health"
+    },
+    {
+      "name": "cloud-workload-identity-guard",
+      "group": "health"
+    },
+    {
+      "name": "cloud-cni-nat-guard",
+      "group": "health"
+    }
+  ],
+  "checkSweepOrder": [
+    "dns-status-internal",
+    "http-content-check",
+    "pod-restarts",
+    "pod-status-check",
+    "resource-quota-check",
+    "kcm-workqueue-watchdog",
+    "operator-workqueue-watchdog",
+    "stateful-masterless-services",
+    "rabbitmq-suspended-listener",
+    "localpv-stranded-pods",
+    "olm-subscription-health",
+    "scheduler-watchdog",
+    "mesh-controlplane-watchdog",
+    "node-hang-precordon",
+    "linkerd-endpoint-sync",
+    "scylla-cluster-health",
+    "flux-helmrelease-retries",
+    "percona-cluster-quorum",
+    "cilium-bpf-map-pressure",
+    "linkerd-protocol-detection-stall",
+    "coredns-upstream",
+    "cilium-node-ipam-exhaustion",
+    "namespace-terminating-wedged",
+    "argocd-app-stuck",
+    "kargo-promotion-health",
+    "rabbitmq-quorum-health",
+    "dragonfly-replica-sync-storm",
+    "image-pull-storm",
+    "api-object-sprawl-report-gc",
+    "cpu-steal-taint-sync",
+    "cilium-missing-endpoint",
+    "linkerd-h2-stream-guard",
+    "cloudflared-tunnel-health",
+    "liqo-tunnel-health",
+    "konnectivity-tunnel-health",
+    "postgres-wal-archive-guard",
+    "scylla-compaction-schema-guard",
+    "nats-jetstream-health",
+    "keda-scaledobject-guard",
+    "gateway-route-health",
+    "controller-lease-guard",
+    "pvc-resize-stall-guard",
+    "endpointslice-zone-starvation",
+    "linkerd-outlier-guard",
+    "node-condition-sweeper",
+    "onepassword-connect-sync-probe",
+    "linkerd-sidecar-oom-guard",
+    "cilium-datapath-map-guard",
+    "cilium-l2-lease-guard",
+    "observability-pipeline-guard",
+    "apiserver-relist-storm-breaker",
+    "flux-kustomization-health",
+    "workload-scale-flapping",
+    "imagepull-secret-auditor",
+    "argocd-agent-spin",
+    "apiserver-node-reachability",
+    "apf-selfheal-shield",
+    "statefulset-rollout-unstick",
+    "daemonset-rollout-wedge",
+    "cronjob-forbid-zombie",
+    "apiserver-write-storm-breaker",
+    "critical-daemonset-starvation",
+    "coredns-forward-saturation",
+    "hpa-scaling-guard",
+    "deployment-rollout-wedge",
+    "subpath-config-drift",
+    "service-selector-blackhole",
+    "topology-spread-zone-deadlock",
+    "admission-security-guard",
+    "cilium-policy-bgp-guard",
+    "service-traffic-policy-guard",
+    "pvc-lifecycle-guard",
+    "workload-admission-block-guard",
+    "gitops-mass-prune-guard",
+    "image-resilience-auditor",
+    "volumesnapshot-lifecycle-guard",
+    "dra-claim-wedge-guard",
+    "pod-resize-wedge-guard",
+    "ingress-nginx-retirement-guard",
+    "workload-connection-skew-guard",
+    "pvc-auto-expand",
+    "oom-inplace-resize-guard",
+    "netpol-egress-lockout-guard",
+    "service-cidr-exhaustion-guard",
+    "root-ca-drift-guard",
+    "kms-secret-canary-guard",
+    "crd-stored-versions-guard",
+    "autoscaler-quota-posture-guard",
+    "zone-gray-failure-guard",
+    "init-container-wedge-guard",
+    "readiness-gate-wedge-guard",
+    "scheduling-gate-wedge-guard",
+    "workload-dangling-refs-guard",
+    "service-lb-lifecycle-guard",
+    "apiserver-admission-token-guard",
+    "k8s-upgrade-gang-guard",
+    "cluster-hygiene-guard",
+    "csi-stale-volume-inuse-guard",
+    "autoscaler-runaway-breaker",
+    "pod-terminating-sigkill-guard",
+    "service-endpoints-hygiene-guard",
+    "env-secret-config-drift",
+    "cronjob-allow-runaway-guard",
+    "apiserver-event-churn-guard",
+    "kyverno-updaterequest-guard",
+    "kms-secret-migrator",
+    "liveness-probe-cascade-guard",
+    "cpu-cfs-throttle-guard",
+    "autoscaler-nodeclaim-guard",
+    "externaldns-health-guard",
+    "argo-rollouts-guard",
+    "flux-image-automation-guard",
+    "distributed-csi-lock-guard",
+    "datastore-wedge-guard",
+    "apf-quarantine-breaker",
+    "k8s-version-skew-api-guard",
+    "native-sidecar-health-guard",
+    "workload-graceful-shutdown-auditor",
+    "kube-proxy-sync-guard",
+    "etcd-cluster-health-guard",
+    "mounted-secret-reload-guard",
+    "multicluster-mesh-trust-guard",
+    "crossplane-resilience-guard",
+    "gpu-fleet-straggler-guard",
+    "ssa-field-manager-war-guard",
+    "sa-token-cert-lifecycle-guard",
+    "ai-training-gang-guard",
+    "istio-ambient-envoy-guard",
+    "volsync-dr-rpo-guard",
+    "spot-termination-coord-guard",
+    "cilium-egress-gateway-guard",
+    "vip-bgp-speaker-guard",
+    "scheduler-preemption-storm-guard",
+    "otel-collector-pipeline-guard",
+    "ai-inference-lws-guard",
+    "vault-secrets-sync-guard",
+    "kubevirt-vmi-migration-guard",
+    "inference-pool-epp-guard",
+    "kafka-connect-rebalance-guard",
+    "workflow-compute-guard",
+    "cloud-workload-identity-guard",
+    "cloud-cni-nat-guard"
+  ],
+  "metricFamilies": [
+    "node_automation_admission_webhook_exposed",
+    "node_automation_ai_inference_degraded",
+    "node_automation_ai_training_gang_stall",
+    "node_automation_analysisrun_stuck",
+    "node_automation_anonymous_rbac_binding",
+    "node_automation_apf_quarantine_active",
+    "node_automation_apf_quarantine_storm",
+    "node_automation_apf_shield_degraded",
+    "node_automation_api_object_count",
+    "node_automation_api_object_sprawl_count",
+    "node_automation_apiserver_admission_token_anomaly",
+    "node_automation_apiserver_cluster_events_total",
+    "node_automation_apiserver_event_flooder",
+    "node_automation_apiserver_jwks_kid_skew",
+    "node_automation_apiserver_node_dark",
+    "node_automation_apiserver_quarantined",
+    "node_automation_apiserver_relist_storm",
+    "node_automation_apiserver_rv_gap",
+    "node_automation_apiserver_write_churn_rps",
+    "node_automation_apiserver_write_storm",
+    "node_automation_apiservice_unavailable",
+    "node_automation_apiservice_unblock_heals_total",
+    "node_automation_argo_rollout_unhealthy",
+    "node_automation_argocd_agent_spin",
+    "node_automation_argocd_app_stuck",
+    "node_automation_autoscaler_nodeclaim_stuck",
+    "node_automation_autoscaler_runaway",
+    "node_automation_boot_webhook_failopen_total",
+    "node_automation_capi_control_degraded",
+    "node_automation_capi_paused_forgotten",
+    "node_automation_cel_policy_actions_total",
+    "node_automation_cel_policy_binding_dangling",
+    "node_automation_cel_policy_circuit_broken",
+    "node_automation_cel_policy_critical_ns_exposed",
+    "node_automation_cel_policy_expression_error",
+    "node_automation_ceph_cluster_degraded",
+    "node_automation_cert_drift_cainjector_bounces_total",
+    "node_automation_certmanager_acme_solvers_collected_total",
+    "node_automation_certmanager_issuer_unhealthy",
+    "node_automation_cftunnel_gateway_sync_error",
+    "node_automation_cftunnel_gateway_sync_heals_total",
+    "node_automation_cftunnel_wedge_pods_deleted_total",
+    "node_automation_cilium_active_identities",
+    "node_automation_cilium_bgp_peer_down",
+    "node_automation_cilium_bpf_map_pressure",
+    "node_automation_cilium_datapath_degraded",
+    "node_automation_cilium_egress_gateway_degraded",
+    "node_automation_cilium_identities_collected_total",
+    "node_automation_cilium_ipam_free_ratio",
+    "node_automation_cilium_l2_stale_lease",
+    "node_automation_cilium_linkerd_socklb_conflict",
+    "node_automation_cilium_missing_cep_pods",
+    "node_automation_cilium_policy_error",
+    "node_automation_cloud_cni_nat_degraded",
+    "node_automation_cloud_network_quota_exhausted",
+    "node_automation_cloud_workload_identity_degraded",
+    "node_automation_cloudflared_endpoint_bounced_total",
+    "node_automation_cloudflared_tunnel_degraded",
+    "node_automation_cluster_hygiene_issue",
+    "node_automation_clustermesh_degraded",
+    "node_automation_cnpg_cluster_unhealthy",
+    "node_automation_cnpg_standby_reseeds_total",
+    "node_automation_controller_lease_thrashing",
+    "node_automation_controller_lease_unhealthy",
+    "node_automation_controlplane_pod_heals_total",
+    "node_automation_coredns_forward_saturation",
+    "node_automation_coredns_nxdomain_ratio",
+    "node_automation_coredns_upstream_failing",
+    "node_automation_cpu_cfs_throttled",
+    "node_automation_cpu_thermal_tainted",
+    "node_automation_crd_conversion_webhook_unhealthy",
+    "node_automation_crd_stored_versions_drift",
+    "node_automation_critical_daemonset_starvation",
+    "node_automation_cronjob_allow_runaway",
+    "node_automation_cronjob_forbid_stalled",
+    "node_automation_cronjob_too_many_missed_starts",
+    "node_automation_crossplane_mass_delete_detected",
+    "node_automation_crossplane_provider_degraded",
+    "node_automation_csi_stale_volume_inuse",
+    "node_automation_csi_storage_capacity_issue",
+    "node_automation_csinode_volume_pressure",
+    "node_automation_daemonset_rollout_deadlock",
+    "node_automation_daemonset_rollout_wedged",
+    "node_automation_datastore_wedge",
+    "node_automation_db_backup_unhealthy",
+    "node_automation_dead_node_fenced_without_snr_total",
+    "node_automation_dead_node_unfenced_stateful_skipped",
+    "node_automation_deployment_antiaffinity_wedge",
+    "node_automation_deployment_rollout_wedge",
+    "node_automation_distributed_csi_lock_wedged",
+    "node_automation_dra_claim_heals_total",
+    "node_automation_dra_claim_wedged",
+    "node_automation_dra_resourceslice_stale",
+    "node_automation_dragonfly_masterless_pod_heals_total",
+    "node_automation_dragonfly_replica_sync_storm",
+    "node_automation_dry_run_actions_total",
+    "node_automation_endpointslice_terminating_stuck",
+    "node_automation_env_secret_config_drift",
+    "node_automation_ephemeral_reports_deleted_total",
+    "node_automation_ephemeral_reports_orphaned",
+    "node_automation_eso_store_ratelimited",
+    "node_automation_etcd_cluster_issue",
+    "node_automation_externaldns_unhealthy",
+    "node_automation_externalsecret_empty_key",
+    "node_automation_externalsecret_short_refresh_interval",
+    "node_automation_externalsecret_storm_suppressed",
+    "node_automation_flux_image_automation_unhealthy",
+    "node_automation_flux_kustomization_stuck",
+    "node_automation_flux_source_reconciles_triggered_total",
+    "node_automation_gateway_route_conflict",
+    "node_automation_gateway_route_unhealthy",
+    "node_automation_gateway_route_zero_endpoints",
+    "node_automation_ghost_ephemeral_storage_risk",
+    "node_automation_gitops_applicationset_unhealthy",
+    "node_automation_gitops_mass_prune_alert",
+    "node_automation_gitops_mass_prune_suspends_total",
+    "node_automation_gpu_straggler_node",
+    "node_automation_gpu_zombie_workload",
+    "node_automation_headless_service_missing_publish_not_ready",
+    "node_automation_heal_budget_exhausted_total",
+    "node_automation_heal_gitops_conflict_total",
+    "node_automation_heal_target_circuit_broken_total",
+    "node_automation_helm_hook_jobs_cleaned_total",
+    "node_automation_helm_release_secrets_excess",
+    "node_automation_helm_release_secrets_pruned_total",
+    "node_automation_helm_removed_api",
+    "node_automation_helm_secrets_pruned_total",
+    "node_automation_helm_stall_unwedges_total",
+    "node_automation_hpa_max_replicas_saturated",
+    "node_automation_hpa_scaling_unhealthy",
+    "node_automation_image_pull_backoff",
+    "node_automation_image_pull_ratelimit",
+    "node_automation_image_pull_recovery_deletes_total",
+    "node_automation_imagepull_missing_secret",
+    "node_automation_imagepull_secret_unhealthy",
+    "node_automation_inference_pool_degraded",
+    "node_automation_ingress_nginx_retirement_detected",
+    "node_automation_init_container_wedged",
+    "node_automation_istio_envoy_issue",
+    "node_automation_job_tracking_wedge",
+    "node_automation_k8s_upgrade_gang_issue",
+    "node_automation_k8s_version_skew",
+    "node_automation_kafka_connect_degraded",
+    "node_automation_kargo_promotion_stuck",
+    "node_automation_kargo_warehouse_unhealthy",
+    "node_automation_karpenter_consolidation_thrash",
+    "node_automation_karpenter_nodeclass_drift",
+    "node_automation_karpenter_nodepool_limit_saturated",
+    "node_automation_kcm_workqueue_frozen",
+    "node_automation_keda_scaledobject_unhealthy",
+    "node_automation_kine_large_object_bytes",
+    "node_automation_kms_secret_canary_unhealthy",
+    "node_automation_kms_secret_migration_progress",
+    "node_automation_kms_secrets_unmigrated",
+    "node_automation_konnectivity_agent_half_open",
+    "node_automation_kube_proxy_nft_comment_risk",
+    "node_automation_kube_proxy_sync_degraded",
+    "node_automation_kubevirt_migration_degraded",
+    "node_automation_kyverno_updaterequests_stuck",
+    "node_automation_lb_ippool_exhausted",
+    "node_automation_lb_ippool_warning",
+    "node_automation_leader_lease_preemptions_total",
+    "node_automation_linkerd_endpoint_desync",
+    "node_automation_linkerd_gitops_opaque_drift",
+    "node_automation_linkerd_h2_stream_stalled",
+    "node_automation_linkerd_init_deadlock_pods",
+    "node_automation_linkerd_opaque_port_missing",
+    "node_automation_linkerd_outbound_balancer_wedged",
+    "node_automation_linkerd_outlier_pods",
+    "node_automation_linkerd_proxy_identity_stalled",
+    "node_automation_linkerd_proxy_oomkilled",
+    "node_automation_linkerd_sidecar_oom",
+    "node_automation_linkerd_trust_anchor_skew",
+    "node_automation_liqo_endpoint_changed_total",
+    "node_automation_liqo_peer_unhealthy",
+    "node_automation_liveness_probe_cascade",
+    "node_automation_localpv_ephemeral_heals_total",
+    "node_automation_localpv_stranded_pods",
+    "node_automation_localpv_stranded_stateful_pod",
+    "node_automation_mesh_trust_bundle_unhealthy",
+    "node_automation_mounted_secret_drift",
+    "node_automation_namespace_terminating_wedged",
+    "node_automation_native_sidecar_unhealthy",
+    "node_automation_nats_jetstream_unhealthy",
+    "node_automation_nebula_cert_rotator_triggers_total",
+    "node_automation_netpol_egress_lockout",
+    "node_automation_node_condition_sweeps_total",
+    "node_automation_node_cpu_steal_tainted",
+    "node_automation_node_hang_cordons_total",
+    "node_automation_node_hang_uncordons_total",
+    "node_automation_observability_pipeline_degraded",
+    "node_automation_observability_ring_peers_forgotten_total",
+    "node_automation_observability_ring_stale_peers",
+    "node_automation_olm_operator_heals_total",
+    "node_automation_olm_unhealthy_resources",
+    "node_automation_onepassword_connect_sync_unhealthy",
+    "node_automation_oom_inplace_resize_burst",
+    "node_automation_operator_workqueue_frozen",
+    "node_automation_operator_workqueue_heals_total",
+    "node_automation_orphan_endpointslices_cleaned_total",
+    "node_automation_orphan_scrape_crd_count",
+    "node_automation_orphaned_runs_cancelled_total",
+    "node_automation_otel_collector_degraded",
+    "node_automation_pdb_drain_blocked",
+    "node_automation_pdb_overlapping",
+    "node_automation_pdb_unhealthy_policy_patched_total",
+    "node_automation_percona_cluster_degraded",
+    "node_automation_pod_fsgroup_stall",
+    "node_automation_pod_non_oom_sigkill",
+    "node_automation_pod_readiness_gate_wedged",
+    "node_automation_pod_resize_wedged",
+    "node_automation_pod_scheduling_gate_wedged",
+    "node_automation_pod_terminating_stuck",
+    "node_automation_postgres_idle_in_tx_long",
+    "node_automation_postgres_inactive_slot_wal_bloat",
+    "node_automation_postgres_wal_archive_unhealthy",
+    "node_automation_postgres_xid_pressure",
+    "node_automation_preemption_loop_active",
+    "node_automation_prometheus_cardinality_culprit",
+    "node_automation_prometheus_head_series",
+    "node_automation_psa_drift_violations",
+    "node_automation_pv_released_stale",
+    "node_automation_pv_zone_affinity_stranded",
+    "node_automation_pvc_low_free_inodes",
+    "node_automation_pvc_low_free_space",
+    "node_automation_pvc_orphan_sts",
+    "node_automation_pvc_pending_deadlock",
+    "node_automation_pvc_populator_missing",
+    "node_automation_pvc_provisioner_heals_total",
+    "node_automation_pvc_provisioning_stalled",
+    "node_automation_pvc_resize_stalled",
+    "node_automation_pvc_volume_attributes_modify_stuck",
+    "node_automation_quota_without_limitrange",
+    "node_automation_rabbitmq_quorum_unhealthy",
+    "node_automation_rabbitmq_suspended_heals_total",
+    "node_automation_reconcile_errors_total",
+    "node_automation_registry_pull_outage",
+    "node_automation_replicated_secret_drift",
+    "node_automation_root_ca_drift",
+    "node_automation_rwo_rollingupdate_deadlock",
+    "node_automation_sa_token_cert_issue",
+    "node_automation_scheduler_frozen",
+    "node_automation_scheduler_preemption_storm",
+    "node_automation_scheduler_preemption_storm_guard",
+    "node_automation_scylla_compaction_backlog",
+    "node_automation_scylla_overload_stall",
+    "node_automation_scylla_schema_split",
+    "node_automation_scylla_shard_imbalance",
+    "node_automation_scylla_unhealthy",
+    "node_automation_service_blackhole",
+    "node_automation_service_cidr_exhaustion",
+    "node_automation_service_endpoints_over_capacity",
+    "node_automation_service_lb_lifecycle_stuck",
+    "node_automation_service_lb_vip_conflict",
+    "node_automation_service_topology_zone_starved",
+    "node_automation_service_traffic_policy_degraded",
+    "node_automation_spot_termination_active",
+    "node_automation_sprawl_history_deleted_total",
+    "node_automation_ssa_field_manager_war",
+    "node_automation_stateful_master_site_skew",
+    "node_automation_stateful_service_multiple_masters",
+    "node_automation_stateful_service_zero_endpoints",
+    "node_automation_statefulset_ondelete_dragonfly_unsynced_skipped_total",
+    "node_automation_statefulset_ondelete_pods_rolled_total",
+    "node_automation_statefulset_rollout_wedged",
+    "node_automation_storage_version_migration_stalled",
+    "node_automation_storageclass_default_anomaly",
+    "node_automation_stuck_terminating_resources",
+    "node_automation_subpath_config_drift",
+    "node_automation_succeeded_jobs_collected_total",
+    "node_automation_system_priorityclass_abuse",
+    "node_automation_tls_live_socket_drift",
+    "node_automation_tls_secret_days_to_expiry",
+    "node_automation_topology_zone_deadlock",
+    "node_automation_trust_bundle_days_to_expiry",
+    "node_automation_unbounded_emptydir",
+    "node_automation_unmeshed_pods",
+    "node_automation_unmeshed_pods_recreated_total",
+    "node_automation_vault_secrets_degraded",
+    "node_automation_velero_backup_empty_or_errored",
+    "node_automation_velero_backup_stuck",
+    "node_automation_velero_bsl_unavailable",
+    "node_automation_velero_data_movement_wedged",
+    "node_automation_velero_podvolumebackup_wedged",
+    "node_automation_velero_podvolumerestore_wedged",
+    "node_automation_velero_repo_unhealthy",
+    "node_automation_velero_restore_stuck",
+    "node_automation_velero_schedule_paused",
+    "node_automation_velero_wedged_objects_cleaned_total",
+    "node_automation_vip_speaker_degraded",
+    "node_automation_vmagent_queue_evictions_total",
+    "node_automation_volsync_dr_issue",
+    "node_automation_volumeattachment_finalizers_removed_total",
+    "node_automation_volumeattachments_cleaned_total",
+    "node_automation_volumesnapshot_failed",
+    "node_automation_volumesnapshot_stuck",
+    "node_automation_vpa_hpa_conflict",
+    "node_automation_webhook_admission_degraded",
+    "node_automation_webhook_ca_bundle_days_to_expiry",
+    "node_automation_webhook_ca_bundle_mismatch",
+    "node_automation_webhook_circuit_breaker_trips_total",
+    "node_automation_webhook_circuit_broken",
+    "node_automation_webhook_excessive_timeout",
+    "node_automation_webhook_heartbeat_resource_exposed",
+    "node_automation_webhook_missing_critical_ns_exclusion",
+    "node_automation_webhook_posture_risk",
+    "node_automation_workflow_compute_degraded",
+    "node_automation_workload_admission_blocked",
+    "node_automation_workload_connection_skew",
+    "node_automation_workload_dangling_ref",
+    "node_automation_workload_graceful_shutdown_hazard",
+    "node_automation_workload_image_resilience_risk",
+    "node_automation_workload_missing_prestop",
+    "node_automation_workload_scale_flapping",
+    "node_automation_zombie_sidecar_pods_reaped_total",
+    "node_automation_zone_gray_failure",
+    "node_automation_zone_gray_shed",
+    "shell_operator_hook_run_errors_total"
+  ],
+  "annoKeys": [
+    {
+      "key": "AnnoLastHelmUnlock",
+      "value": "passiontech.dev/last-helm-unlock"
+    },
+    {
+      "key": "AnnoLastHelmStallUnwedge",
+      "value": "passiontech.dev/last-helm-stall-unwedge"
+    },
+    {
+      "key": "AnnoLastImmutableJobHeal",
+      "value": "passiontech.dev/last-immutable-job-heal"
+    },
+    {
+      "key": "AnnoLastSourceNudge",
+      "value": "passiontech.dev/last-source-nudge"
+    },
+    {
+      "key": "AnnoLastESNudge",
+      "value": "passiontech.dev/last-es-nudge"
+    },
+    {
+      "key": "AnnoLastOperatorHeal",
+      "value": "passiontech.dev/last-operator-heal"
+    },
+    {
+      "key": "AnnoLastDragonflyOperatorHeal",
+      "value": "passiontech.dev/last-dragonfly-operator-heal"
+    },
+    {
+      "key": "AnnoLastDragonflyPodHeal",
+      "value": "passiontech.dev/last-dragonfly-pod-heal"
+    },
+    {
+      "key": "AnnoACMEOrderResets",
+      "value": "passiontech.dev/acme-order-resets"
+    },
+    {
+      "key": "AnnoStartingDeadlinePatched",
+      "value": "passiontech.dev/starting-deadline-patched"
+    },
+    {
+      "key": "AnnoEphemeralLocalPV",
+      "value": "passiontech.dev/ephemeral-localpv"
+    },
+    {
+      "key": "AnnoPreCordonedBy",
+      "value": "passiontech.dev/precordoned-by"
+    },
+    {
+      "key": "AnnoAutoRollOnDelete",
+      "value": "passiontech.dev/auto-roll-ondelete"
+    },
+    {
+      "key": "AnnoEvictOnPartition",
+      "value": "passiontech.dev/evict-on-partition"
+    },
+    {
+      "key": "AnnoQuarantinedEndpoints",
+      "value": "passiontech.dev/quarantined-endpoints"
+    },
+    {
+      "key": "AnnoCircuitBrokenWebhooks",
+      "value": "passiontech.dev/circuit-broken-webhooks"
+    },
+    {
+      "key": "AnnoLastCoreDNSRestart",
+      "value": "passiontech.dev/last-coredns-restart"
+    },
+    {
+      "key": "AnnoCatchup",
+      "value": "passiontech.dev/catchup"
+    },
+    {
+      "key": "AnnoWriteStormSuspendedBy",
+      "value": "passiontech.dev/write-storm-suspended-by"
+    },
+    {
+      "key": "AnnoWriteStormExempt",
+      "value": "passiontech.dev/write-storm-exempt"
+    },
+    {
+      "key": "AnnoCoreDNSBoostUntil",
+      "value": "passiontech.dev/coredns-boost-until"
+    },
+    {
+      "key": "AnnoCoreDNSBoostBase",
+      "value": "passiontech.dev/coredns-boost-base"
+    },
+    {
+      "key": "AnnoLastHPAHeal",
+      "value": "passiontech.dev/last-hpa-heal"
+    },
+    {
+      "key": "AnnoLastDeploymentUnstick",
+      "value": "passiontech.dev/last-deployment-unstick"
+    },
+    {
+      "key": "AnnoSubPathReloadOptOut",
+      "value": "passiontech.dev/subpath-reload-opt-out"
+    },
+    {
+      "key": "AnnoLastSubPathReload",
+      "value": "passiontech.dev/last-subpath-reload"
+    },
+    {
+      "key": "LabelMissedCatchup",
+      "value": "passiontech.dev/missed-catchup"
+    },
+    {
+      "key": "AnnoCronJobMaxActiveDuration",
+      "value": "passiontech.dev/max-active-duration"
+    },
+    {
+      "key": "AnnoConcourseBaselineNodeFSGiB",
+      "value": "passiontech.dev/baseline-nodefs-gib"
+    },
+    {
+      "key": "AnnoWatchdogForceResync",
+      "value": "passiontech.dev/force-resync"
+    },
+    {
+      "key": "AnnoStormGateHold",
+      "value": "passiontech.dev/storm-gate-hold"
+    },
+    {
+      "key": "AnnoStormGateDecision",
+      "value": "passiontech.dev/storm-gate-decision"
+    },
+    {
+      "key": "AnnoFirstSeenKSMWedge",
+      "value": "passiontech.dev/first-seen-ksm-wedge"
+    },
+    {
+      "key": "AnnoFirstSeenCPUStealClear",
+      "value": "passiontech.dev/first-seen-cpu-steal-clear"
+    },
+    {
+      "key": "AnnoFirstSeenKedaScaledObject",
+      "value": "passiontech.dev/first-seen-keda-scaledobject"
+    },
+    {
+      "key": "AnnoFirstSeenRabbitQuorum",
+      "value": "passiontech.dev/first-seen-rabbitmq-quorum"
+    },
+    {
+      "key": "AnnoFirstSeenRabbitSuspended",
+      "value": "passiontech.dev/first-seen-rabbitmq-suspended"
+    },
+    {
+      "key": "AnnoFirstSeenDragonflyLinkStorm",
+      "value": "passiontech.dev/first-seen-dragonfly-linkstorm"
+    },
+    {
+      "key": "AnnoFirstSeenOLMUnhealthy",
+      "value": "passiontech.dev/first-seen-olm-unhealthy"
+    },
+    {
+      "key": "AnnoFirstSeenStatefulMasterless",
+      "value": "passiontech.dev/first-seen-stateful-masterless"
+    },
+    {
+      "key": "AnnoFirstSeenOperatorWorkqueue",
+      "value": "passiontech.dev/first-seen-operator-workqueue"
+    },
+    {
+      "key": "AnnoFirstSeenLinkerdEndpointSync",
+      "value": "passiontech.dev/first-seen-linkerd-endpoint-sync"
+    },
+    {
+      "key": "AnnoFirstSeenArgoCDAppStuck",
+      "value": "passiontech.dev/first-seen-argocd-app-stuck"
+    },
+    {
+      "key": "AnnoFirstSeenHPA",
+      "value": "passiontech.dev/first-seen-hpa-scaling"
+    },
+    {
+      "key": "AnnoFirstSeenStormGateHold",
+      "value": "passiontech.dev/first-seen-storm-gate-hold"
+    },
+    {
+      "key": "AnnoFirstSeenNHCPause",
+      "value": "passiontech.dev/first-seen-nhc-pause"
+    },
+    {
+      "key": "AnnoLastLinkerdOpaquePatch",
+      "value": "passiontech.dev/last-linkerd-opaque-patch"
+    },
+    {
+      "key": "AnnoLastLinkerdIssuerRollout",
+      "value": "passiontech.dev/last-linkerd-issuer-rollout"
+    },
+    {
+      "key": "AnnoLastKargoRefresh",
+      "value": "passiontech.dev/last-kargo-refresh"
+    },
+    {
+      "key": "AnnoLastLinkerdEndpointSyncHeal",
+      "value": "passiontech.dev/last-linkerd-endpoint-sync-heal"
+    },
+    {
+      "key": "AnnoLastOLMOperatorHeal",
+      "value": "passiontech.dev/last-olm-operator-heal"
+    },
+    {
+      "key": "AnnoLastLocalPVProvisionerHeal",
+      "value": "passiontech.dev/last-localpv-provisioner-heal"
+    },
+    {
+      "key": "AnnoAllowEmptySecretKey",
+      "value": "passiontech.dev/allow-empty-secret-key"
+    },
+    {
+      "key": "AnnoRolledConfigHash",
+      "value": "passiontech.dev/rolled-config-hash"
+    },
+    {
+      "key": "AnnoWebhookNeverFailOpen",
+      "value": "passiontech.dev/webhook-never-fail-open"
+    },
+    {
+      "key": "AnnoLastCertDriftRollout",
+      "value": "passiontech.dev/last-cert-drift-rollout"
+    },
+    {
+      "key": "AnnoCertDriftReloadOptOut",
+      "value": "passiontech.dev/cert-drift-reload-opt-out"
+    },
+    {
+      "key": "AnnoCertDriftReloadOptIn",
+      "value": "passiontech.dev/cert-drift-reload-opt-in"
+    },
+    {
+      "key": "AnnoTopologyRelaxedBy",
+      "value": "passiontech.dev/topology-relaxed-by"
+    },
+    {
+      "key": "AnnoTopologyRelaxOptOut",
+      "value": "passiontech.dev/topology-relax-opt-out"
+    },
+    {
+      "key": "AnnoTopologyRelaxOptIn",
+      "value": "passiontech.dev/topology-relax-opt-in"
+    },
+    {
+      "key": "AnnoCircuitBrokenCELPolicy",
+      "value": "passiontech.dev/circuit-broken-cel-policy"
+    },
+    {
+      "key": "AnnoMassPruneGuard",
+      "value": "passiontech.dev/mass-prune-guard"
+    },
+    {
+      "key": "AnnoMassPruneExpected",
+      "value": "passiontech.dev/mass-prune-expected"
+    },
+    {
+      "key": "AnnoMassPruneSuspendedBy",
+      "value": "passiontech.dev/mass-prune-suspended-by"
+    },
+    {
+      "key": "AnnoMutableImageExempt",
+      "value": "passiontech.dev/mutable-image-exempt"
+    },
+    {
+      "key": "AnnoLastVeleroBackupRetry",
+      "value": "passiontech.dev/last-velero-backup-retry"
+    },
+    {
+      "key": "LabelVeleroRetryOf",
+      "value": "passiontech.dev/retry-of"
+    },
+    {
+      "key": "AnnoSelfHeal",
+      "value": "passiontech.dev/self-heal"
+    },
+    {
+      "key": "AnnoLastCNPGReseed",
+      "value": "passiontech.dev/last-cnpg-reseed"
+    },
+    {
+      "key": "AnnoLastNebulaRotatorTrigger",
+      "value": "passiontech.dev/last-nebula-rotator-trigger"
+    },
+    {
+      "key": "AnnoKMSKeyGeneration",
+      "value": "passiontech.dev/kms-key-generation"
+    },
+    {
+      "key": "AnnoLivenessCascadeHold",
+      "value": "passiontech.dev/liveness-cascade-hold"
+    },
+    {
+      "key": "AnnoLivenessCascadePausedBy",
+      "value": "passiontech.dev/liveness-cascade-paused-by"
+    },
+    {
+      "key": "AnnoLivenessCascadeBreakOptIn",
+      "value": "passiontech.dev/liveness-cascade-break"
+    },
+    {
+      "key": "AnnoCPUCFSResizeOptIn",
+      "value": "passiontech.dev/cpu-cfs-resize"
+    },
+    {
+      "key": "AnnoCPUCFSResizeOrigLimit",
+      "value": "passiontech.dev/cpu-cfs-resize-orig-limit"
+    },
+    {
+      "key": "AnnoFluxImageAutoBreakOptIn",
+      "value": "passiontech.dev/flux-image-auto-break"
+    },
+    {
+      "key": "AnnoFluxImageAutoSuspendedBy",
+      "value": "passiontech.dev/flux-image-auto-suspended-by"
+    },
+    {
+      "key": "AnnoLastFluxImageRepoNudge",
+      "value": "passiontech.dev/last-flux-imagerepo-nudge"
+    },
+    {
+      "key": "TaintKubeletUnresponsive",
+      "value": "passiontech.dev/kubelet-unresponsive"
+    },
+    {
+      "key": "TaintNetworkPartitioned",
+      "value": "passiontech.dev/network-partitioned"
+    },
+    {
+      "key": "TaintCPUSteal",
+      "value": "passiontech.dev/cpu-steal"
+    },
+    {
+      "key": "TaintNodeHangPreCordon",
+      "value": "passiontech.dev/node-hang-precordon"
+    },
+    {
+      "key": "TaintApiserverUnreachable",
+      "value": "passiontech.dev/apiserver-unreachable"
+    },
+    {
+      "key": "TaintAWSCNIIPAMExhausted",
+      "value": "passiontech.dev/aws-cni-ipam-exhausted"
+    },
+    {
+      "key": "AnnoFluentConfigHash",
+      "value": "fluent.io/config-hash"
+    },
+    {
+      "key": "TaintKuredNodeReboot",
+      "value": "weave.works/kured-node-reboot"
+    },
+    {
+      "key": "AnnoFluxRequestedAt",
+      "value": "reconcile.fluxcd.io/requestedAt"
+    },
+    {
+      "key": "AnnoFluxResetAt",
+      "value": "reconcile.fluxcd.io/resetAt"
+    },
+    {
+      "key": "AnnoFluxForceAt",
+      "value": "reconcile.fluxcd.io/forceAt"
+    },
+    {
+      "key": "AnnoKargoRefresh",
+      "value": "kargo.akuity.io/refresh"
+    },
+    {
+      "key": "AnnoVolumeSelectedNode",
+      "value": "volume.kubernetes.io/selected-node"
+    },
+    {
+      "key": "AnnoRelistStormSuspend",
+      "value": "passiontech.dev/relist-storm-suspend"
+    },
+    {
+      "key": "AnnoRelistStormSuspendedBy",
+      "value": "passiontech.dev/relist-storm-suspended-by"
+    }
+  ]
+}

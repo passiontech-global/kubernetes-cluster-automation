@@ -95,6 +95,10 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 	}}
 
 	kinds := testutil.DynListKinds()
+	// Exercise v1beta2 fallback when image.toolkit.fluxcd.io/v1 CRDs are absent.
+	delete(kinds, kube.GVRFluxImageRepositoryV1)
+	delete(kinds, kube.GVRFluxImagePolicyV1)
+	delete(kinds, kube.GVRFluxImageUpdateAutomationV1)
 	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
 	kinds[kube.GVRFluxImagePolicyV1Beta2] = "ImagePolicyList"
 	kinds[kube.GVRFluxImageUpdateAutomationV1Beta2] = "ImageUpdateAutomationList"
@@ -179,6 +183,8 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 		},
 	}}
 	kinds := testutil.DynListKinds()
+	// Exercise v1beta2 fallback when image.toolkit.fluxcd.io/v1 CRD is absent.
+	delete(kinds, kube.GVRFluxImageRepositoryV1)
 	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
 	dyn := testutil.NewFakeDyn(kinds, repo)
 	cs := fake.NewSimpleClientset()

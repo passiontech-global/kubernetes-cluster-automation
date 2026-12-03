@@ -10,6 +10,9 @@ package registry
 import (
 	"slices"
 	"testing"
+	"time"
+
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -62,176 +65,7 @@ func TestCheckRegContract(t *testing.T) {
 // the sweep; this list is the migration-time checkDefs sequence
 // kept as the explicit contract.
 func TestCheckRegSweepOrder(t *testing.T) {
-	want := []string{
-		"dns-status-internal",
-		"http-content-check",
-		"pod-restarts",
-		"pod-status-check",
-		"resource-quota-check",
-		"kcm-workqueue-watchdog",
-		"operator-workqueue-watchdog",
-		"stateful-masterless-services",
-		"rabbitmq-suspended-listener",
-		"localpv-stranded-pods",
-		"olm-subscription-health",
-		"scheduler-watchdog",
-		"mesh-controlplane-watchdog",
-		"node-hang-precordon",
-		"linkerd-endpoint-sync",
-		"scylla-cluster-health",
-		"flux-helmrelease-retries",
-		"percona-cluster-quorum",
-		"cilium-bpf-map-pressure",
-		"linkerd-protocol-detection-stall",
-		"coredns-upstream",
-		"cilium-node-ipam-exhaustion",
-		"namespace-terminating-wedged",
-		"argocd-app-stuck",
-		"kargo-promotion-health",
-		"rabbitmq-quorum-health",
-		"dragonfly-replica-sync-storm",
-		"image-pull-storm",
-		"api-object-sprawl-report-gc",
-		"cpu-steal-taint-sync",
-		"cilium-missing-endpoint",
-		"linkerd-h2-stream-guard",
-		"cloudflared-tunnel-health",
-		"liqo-tunnel-health",
-		"konnectivity-tunnel-health",
-		"postgres-wal-archive-guard",
-		"scylla-compaction-schema-guard",
-		"nats-jetstream-health",
-		"keda-scaledobject-guard",
-		"gateway-route-health",
-		"controller-lease-guard",
-		"pvc-resize-stall-guard",
-		"endpointslice-zone-starvation",
-		"linkerd-outlier-guard",
-		"node-condition-sweeper",
-		"onepassword-connect-sync-probe",
-		"linkerd-sidecar-oom-guard",
-		"cilium-datapath-map-guard",
-		"cilium-l2-lease-guard",
-		"observability-pipeline-guard",
-		"apiserver-relist-storm-breaker",
-		// The three gated gitops rows close out the roster —
-		// they landed after the always-on sequence when checks first
-		// became registry rows, so they stay last.
-		"flux-kustomization-health",
-		"workload-scale-flapping",
-		"imagepull-secret-auditor",
-		// argocd-agent-spin — the argocd-agent spin healer is the newest row.
-		"argocd-agent-spin",
-		// apiserver-node-reachability — the apiserver-dark detector is
-		// the newest row; appended last so existing order is stable.
-		"apiserver-node-reachability",
-		// apf-selfheal-shield — the APF shield converge check;
-		// appended after apiserver-node-reachability per the
-		// self-healing wave's roster order.
-		"apf-selfheal-shield",
-		// The three L3 workload/drain unstickers close the roster.
-		"statefulset-rollout-unstick",
-		"daemonset-rollout-wedge",
-		"cronjob-forbid-zombie",
-		// The six self-healing wave-2 checks — appended after the
-		// existing roster per the plan.
-		"apiserver-write-storm-breaker",
-		"critical-daemonset-starvation",
-		"coredns-forward-saturation",
-		"hpa-scaling-guard",
-		"deployment-rollout-wedge",
-		"subpath-config-drift",
-		// Self-healing wave-3 checks — appended after the wave-2 roster.
-		"service-selector-blackhole",
-		"topology-spread-zone-deadlock",
-		// Wave 4A checks — appended at end of healthRows.
-		"admission-security-guard",
-		// Wave 4B checks — appended at end of healthRows.
-		"cilium-policy-bgp-guard",
-		"service-traffic-policy-guard",
-		"pvc-lifecycle-guard",
-		"workload-admission-block-guard",
-		// Wave 4C checks — appended at end of healthRows.
-		"gitops-mass-prune-guard",
-		"image-resilience-auditor",
-		// Wave 5 checks — appended at end of healthRows.
-		"volumesnapshot-lifecycle-guard",
-		"dra-claim-wedge-guard",
-		"pod-resize-wedge-guard",
-		"ingress-nginx-retirement-guard",
-		"workload-connection-skew-guard",
-		// Wave 6 checks — appended at end of healthRows.
-		"pvc-auto-expand",
-		"oom-inplace-resize-guard",
-		"netpol-egress-lockout-guard",
-		"service-cidr-exhaustion-guard",
-		"root-ca-drift-guard",
-		"kms-secret-canary-guard",
-		"crd-stored-versions-guard",
-		"autoscaler-quota-posture-guard",
-		"zone-gray-failure-guard",
-		"init-container-wedge-guard",
-		// Wave 7 standalone checks — appended at end of healthRows.
-		"readiness-gate-wedge-guard",
-		"scheduling-gate-wedge-guard",
-		"workload-dangling-refs-guard",
-		"service-lb-lifecycle-guard",
-		"apiserver-admission-token-guard",
-		"k8s-upgrade-gang-guard",
-		"cluster-hygiene-guard",
-		// Wave 8 standalone checks — appended at end of healthRows.
-		"csi-stale-volume-inuse-guard",
-		"autoscaler-runaway-breaker",
-		"pod-terminating-sigkill-guard",
-		"service-endpoints-hygiene-guard",
-		"env-secret-config-drift",
-		"cronjob-allow-runaway-guard",
-		"apiserver-event-churn-guard",
-		"kyverno-updaterequest-guard",
-		// Wave 9 standalone checks — appended at end of healthRows.
-		"kms-secret-migrator",
-		"liveness-probe-cascade-guard",
-		"cpu-cfs-throttle-guard",
-		"autoscaler-nodeclaim-guard",
-		"externaldns-health-guard",
-		"argo-rollouts-guard",
-		"flux-image-automation-guard",
-		"distributed-csi-lock-guard",
-		"datastore-wedge-guard",
-		// Wave 10 standalone checks — appended at end of healthRows.
-		"apf-quarantine-breaker",
-		"k8s-version-skew-api-guard",
-		"native-sidecar-health-guard",
-		"workload-graceful-shutdown-auditor",
-		"kube-proxy-sync-guard",
-		"etcd-cluster-health-guard",
-		"mounted-secret-reload-guard",
-		// Wave 11 standalone checks — appended at end of healthRows.
-		"multicluster-mesh-trust-guard",
-		"crossplane-resilience-guard",
-		"gpu-fleet-straggler-guard",
-		// Wave 12 standalone checks — appended at end of healthRows.
-		"ssa-field-manager-war-guard",
-		"sa-token-cert-lifecycle-guard",
-		"ai-training-gang-guard",
-		"istio-ambient-envoy-guard",
-		"volsync-dr-rpo-guard",
-		"spot-termination-coord-guard",
-		// Wave 13 standalone checks — appended at end of healthRows.
-		"cilium-egress-gateway-guard",
-		"vip-bgp-speaker-guard",
-		"scheduler-preemption-storm-guard",
-		"otel-collector-pipeline-guard",
-		"ai-inference-lws-guard",
-		"vault-secrets-sync-guard",
-		"kubevirt-vmi-migration-guard",
-		// Wave 14B standalone checks — appended at end of healthRows.
-		"inference-pool-epp-guard",
-		"kafka-connect-rebalance-guard",
-		"workflow-compute-guard",
-		"cloud-workload-identity-guard",
-		"cloud-cni-nat-guard",
-	}
+	want := loadOpsContractGolden(t).CheckSweepOrder
 	var got []string
 	for _, m := range Modules {
 		if m.CheckReg != nil {
@@ -310,4 +144,48 @@ func TestSetupModulesCheckRegGate(t *testing.T) {
 			t.Fatalf("non-consumer CheckRegs = %+v, want nil", plain)
 		}
 	})
+}
+
+// TestFullFleetClusterHealthProberWiring verifies the entire live 142-check
+// @health registry wires into cluster-health-probes cleanly, computes the
+// expected worst-case RunTimeout, and executes one full sweep against the
+// shared CRD-aware dynamic fake without errors or unregistered-GVR panics.
+func TestFullFleetClusterHealthProberWiring(t *testing.T) {
+	t.Setenv("CLUSTER_HEALTH_PROBES_ENABLED", "true")
+	t.Setenv("CLUSTER_HEALTH_PROBES_INTERVAL", "")
+	t.Setenv("HEALTH_PER_CHECK_TIMEOUT", "")
+	t.Setenv("HEALTH_CHECK_PARALLELISM", "")
+	for _, m := range Modules {
+		if m.Group == groupHealth && m.GateEnv != "" {
+			t.Setenv(m.GateEnv, "true")
+		}
+	}
+
+	healthMods, err := FilterModules([]string{"@health"})
+	if err != nil {
+		t.Fatalf("FilterModules(@health): %v", err)
+	}
+	mgr := testutil.NewStubManager()
+	deps := shared.Deps{
+		Mgr: mgr,
+		CS:  fake.NewSimpleClientset(),
+		Dyn: testutil.NewDynamicClientWithCRDs(),
+		Log: mgr.GetLogger(),
+	}
+	if err := SetupModules(deps, healthMods); err != nil {
+		t.Fatalf("SetupModules(@health): %v", err)
+	}
+	if len(mgr.Added) != 1 {
+		t.Fatalf("registered %d runnables for @health, want 1", len(mgr.Added))
+	}
+	per, ok := mgr.Added[0].(*shared.Periodic)
+	if !ok {
+		t.Fatalf("runnable type = %T, want *shared.Periodic", mgr.Added[0])
+	}
+	if per.RunTimeout != 37*time.Minute {
+		t.Fatalf("142-check RunTimeout = %v, want 37m", per.RunTimeout)
+	}
+	if err := per.Fn(t.Context()); err != nil {
+		t.Fatalf("full 142-check fleet sweep failed: %v", err)
+	}
 }

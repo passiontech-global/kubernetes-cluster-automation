@@ -22,36 +22,11 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/dragonfly"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/kafka"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/nats"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/percona"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/postgres"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/rabbitmq"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/datastore/scylla"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/gitops"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/gitops/olm"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/cilium"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/cloudflared"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/connectionskew"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/gateway"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/linkerd"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nethealth/liqo"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/nodehealth"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/ported"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/localpv"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/storage/pvc"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/apiserver"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/cronjob"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/leases"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/resources"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/rollout"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/security"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/watchdogs/sprawl"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/shared"
@@ -69,12 +44,10 @@ func testProber(cs *fake.Clientset) *clusterHealthProber {
 }
 
 func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProber {
-	// fleetCheckRegs() is valid by construction — an error here is a
-	// refactor bug, not a fixture failure.
 	p, err := newClusterHealthProber(shared.Deps{
 		Name: "cluster-health-probes",
 		CS:   cs, Dyn: dyn,
-		CheckRegs: fleetCheckRegs(),
+		CheckRegs: sampleCheckRegs(),
 	}, probetest.NewDeps(cs, dyn).Cfg)
 	if err != nil {
 		panic(err)
@@ -85,16 +58,10 @@ func testProberDyn(cs *fake.Clientset, dyn dynamic.Interface) *clusterHealthProb
 	return p
 }
 
-// fleetCheckRegs mirrors the health section of registry.Modules —
-// the full 142-check roster in sweep order, which is what
-// SetupModules collects into Deps.CheckRegs on a default boot.
-// clusterhealthprobes may not import internal/registry (depguard:
-// domains never import the wiring layer — and a test-internal
-// import would be an outright cycle since registry imports this
-// package), so the mirror lives here; registry's
-// TestCheckRegSweepOrder pins the canonical sequence this list
-// copies, so drift between them fails THERE, not silently here.
-func fleetCheckRegs() []shared.CheckReg {
+// sampleCheckRegs wires the small representative subset of checks exercised by
+// clusterhealthprobes' unit tests without duplicating the 142-row registry
+// (full 142-check fleet wiring is tested in internal/registry).
+func sampleCheckRegs() []shared.CheckReg {
 	return []shared.CheckReg{
 		{Name: ported.CheckNameDNS, New: ported.NewDNSStatusCheck},
 		{Name: ported.CheckNameHTTPContent, New: ported.NewHTTPContentCheck},
@@ -102,155 +69,8 @@ func fleetCheckRegs() []shared.CheckReg {
 		{Name: ported.CheckNamePodStatus, New: ported.NewPodStatusCheck},
 		{Name: ported.CheckNameResourceQuota, New: ported.NewResourceQuotaCheck},
 		{Name: apiserver.CheckNameKCMWorkqueue, New: apiserver.NewKcmWorkqueueCheck},
-		{Name: apiserver.CheckNameOperatorWorkqueue, New: apiserver.NewOperatorWorkqueueCheck},
-		{Name: datastore.CheckNameStatefulMasterless, New: datastore.NewStatefulMasterlessCheck},
-		{Name: rabbitmq.CheckNameRabbitMQSuspended, New: rabbitmq.NewRabbitMQSuspendedCheck},
-		{Name: localpv.CheckNameLocalPVStranded, New: localpv.NewLocalPVStrandedCheck},
 		{Name: olm.CheckNameOLMHealth, New: olm.NewOlmHealthCheck},
-		{Name: apiserver.CheckNameSchedulerWatchdog, New: apiserver.NewSchedulerWatchdogCheck},
-		{Name: watchdogs.CheckNameMeshWatchdog, New: watchdogs.NewMeshControlPlaneCheck},
-		{Name: nodehealth.CheckNameNodeHang, New: nodehealth.NewNodeHangCheck},
-		{Name: linkerd.CheckNameLinkerdEndpointSync, New: linkerd.NewLinkerdEndpointSyncCheck},
-		{Name: scylla.CheckNameScyllaHealth, New: scylla.NewScyllaHealthCheck},
-		{Name: gitops.CheckNameFluxHRRetries, New: gitops.NewFluxHRRetriesCheck},
-		{Name: percona.CheckNamePerconaQuorum, New: percona.NewPerconaQuorumCheck},
-		{Name: cilium.CheckNameCiliumBPFMapPressure, New: cilium.NewCiliumBPFMapPressureCheck},
-		{Name: linkerd.CheckNameLinkerdOpaqueStall, New: linkerd.NewLinkerdProtocolDetectionStallCheck},
-		{Name: nethealth.CheckNameCoreDNSUpstream, New: nethealth.NewCoreDNSUpstreamCheck},
-		{Name: cilium.CheckNameCiliumNodeIPAM, New: cilium.NewCiliumNodeIPAMExhaustionCheck},
-		{Name: nodehealth.CheckNameNamespaceWedged, New: nodehealth.NewNamespaceTerminatingWedgedCheck},
-		{Name: gitops.CheckNameArgoCDAppStuck, New: gitops.NewArgoCDAppStuckCheck},
-		{Name: gitops.CheckNameKargoPromotionHealth, New: gitops.NewKargoPromotionHealthCheck},
-		{Name: rabbitmq.CheckNameRabbitMQQuorum, New: rabbitmq.NewRabbitMQQuorumHealthCheck},
-		{Name: dragonfly.CheckNameDragonflySyncStorm, New: dragonfly.NewDragonflyReplicaSyncStormCheck},
-		{Name: nodehealth.CheckNameImagePullStorm, New: nodehealth.NewImagePullStormCheck},
-		{Name: sprawl.CheckNameAPIObjectSprawlReportGC, New: sprawl.NewAPIObjectSprawlReportGCCheck},
-		{Name: nodehealth.CheckNameCPUStealTaintSync, New: nodehealth.NewCPUStealTaintSyncCheck},
-		{Name: cilium.CheckNameCiliumMissingEndpoints, New: cilium.NewCiliumMissingEndpointsCheck},
-		{Name: linkerd.CheckNameLinkerdH2StreamGuard, New: linkerd.NewLinkerdH2StreamGuardCheck},
-		{Name: cloudflared.CheckNameCloudflaredTunnelHealth, New: cloudflared.NewCloudflaredTunnelHealthCheck},
-		{Name: liqo.CheckNameLiqoTunnelHealth, New: liqo.NewLiqoTunnelHealthCheck},
-		{Name: nethealth.CheckNameKonnectivityTunnelHealth, New: nethealth.NewKonnectivityTunnelHealthCheck},
-		{Name: postgres.CheckNamePostgresWALArchiveGuard, New: postgres.NewPostgresWALArchiveGuardCheck},
-		{Name: scylla.CheckNameScyllaCompactionSchemaGuard, New: scylla.NewScyllaCompactionSchemaGuardCheck},
-		{Name: nats.CheckNameNatsJetstreamHealth, New: nats.NewNatsJetstreamHealthCheck},
-		{Name: gitops.CheckNameKedaScaledObjectGuard, New: gitops.NewKedaScaledObjectGuardCheck},
-		{Name: gateway.CheckNameGatewayRouteHealth, New: gateway.NewGatewayRouteHealthCheck},
-		{Name: leases.CheckNameControllerLeaseGuard, New: leases.NewControllerLeaseGuardCheck},
-		{Name: pvc.CheckNamePVCResizeStallGuard, New: pvc.NewPVCResizeStallGuardCheck},
-		{Name: nethealth.CheckNameEndpointSliceZoneStarvation, New: nethealth.NewEndpointSliceZoneStarvationCheck},
-		{Name: linkerd.CheckNameLinkerdOutlierGuard, New: linkerd.NewLinkerdOutlierGuardCheck},
-		{Name: nodehealth.CheckNameNodeCondSweeper, New: nodehealth.NewNodeConditionSweeperCheck},
-		{Name: watchdogs.CheckNameOnePasswordConnectSync, New: watchdogs.NewOnePasswordConnectSyncCheck},
-		{Name: linkerd.CheckNameLinkerdSidecarOOMGuard, New: linkerd.NewLinkerdSidecarOOMGuardCheck},
-		{Name: cilium.CheckNameCiliumDatapathMapGuard, New: cilium.NewCiliumDatapathMapGuardCheck},
-		{Name: cilium.CheckNameCiliumL2LeaseGuard, New: cilium.NewCiliumL2LeaseGuardCheck},
-		{Name: watchdogs.CheckNameObservabilityPipelineGuard, New: watchdogs.NewObservabilityPipelineGuardCheck},
-		{Name: apiserver.CheckNameAPIServerRelistStorm, New: apiserver.NewAPIServerRelistStormCheck},
-		// The three gated gitops rows close out the roster —
-		// the sweep-order contract keeps them after the always-on
-		// sequence.
-		{Name: gitops.CheckNameFluxKustomizationHealth, New: gitops.NewFluxKustomizationHealthCheck},
-		{Name: gitops.CheckNameWorkloadScaleFlapping, New: gitops.NewWorkloadScaleFlappingCheck},
 		{Name: gitops.CheckNameImagePullSecretAuditor, New: gitops.NewImagePullSecretAuditorCheck},
-		{Name: gitops.CheckNameArgoCDAgentSpin, New: gitops.NewArgoCDAgentSpinCheck},
-		{Name: nethealth.CheckNameApiserverNodeReachability, New: nethealth.NewApiserverNodeReachabilityCheck},
-		{Name: apiserver.CheckNameAPFSelfHealShield, New: apiserver.NewAPFSelfHealShieldCheck},
-		{Name: rollout.CheckNameStatefulSetRolloutUnstick, New: rollout.NewStatefulSetRolloutUnstickCheck},
-		{Name: rollout.CheckNameDaemonSetRolloutWedge, New: rollout.NewDaemonSetRolloutWedgeCheck},
-		{Name: cronjob.CheckNameCronJobForbidZombie, New: cronjob.NewCronJobForbidZombieCheck},
-		{Name: apiserver.CheckNameAPIServerWriteStorm, New: apiserver.NewAPIServerWriteStormCheck},
-		{Name: rollout.CheckNameCriticalDSStarvation, New: rollout.NewCriticalDaemonSetStarvationCheck},
-		{Name: nethealth.CheckNameCoreDNSForwardSaturation, New: nethealth.NewCoreDNSForwardSaturationCheck},
-		{Name: gitops.CheckNameHPAScalingGuard, New: gitops.NewHPAScalingGuardCheck},
-		{Name: rollout.CheckNameDeploymentRolloutWedge, New: rollout.NewDeploymentRolloutWedgeCheck},
-		{Name: resources.CheckNameSubPathConfigDrift, New: resources.NewSubPathConfigDriftCheck},
-		{Name: nethealth.CheckNameServiceSelectorBlackhole, New: nethealth.NewServiceSelectorBlackholeCheck},
-		{Name: rollout.CheckNameTopologyZoneDeadlock, New: rollout.NewTopologySpreadZoneDeadlockCheck},
-		{Name: security.CheckNameAdmissionSecurityGuard, New: security.NewAdmissionSecurityGuardCheck},
-		{Name: cilium.CheckNameCiliumPolicyBGPGuard, New: cilium.NewCiliumPolicyBGPGuardCheck},
-		{Name: nethealth.CheckNameServiceTrafficPolicyGuard, New: nethealth.NewServiceTrafficPolicyGuardCheck},
-		{Name: pvc.CheckNamePVCLifecycleGuard, New: pvc.NewPVCLifecycleGuardCheck},
-		{Name: security.CheckNameWorkloadAdmissionBlockGuard, New: security.NewWorkloadAdmissionBlockGuardCheck},
-		{Name: gitops.CheckNameGitOpsMassPruneGuard, New: gitops.NewGitOpsMassPruneGuardCheck},
-		{Name: nodehealth.CheckNameImageResilienceAuditor, New: nodehealth.NewImageResilienceAuditorCheck},
-		// Wave 5 checks — appended at end of healthRows.
-		{Name: pvc.CheckNameVolumeSnapshotLifecycleGuard, New: pvc.NewVolumeSnapshotLifecycleGuardCheck},
-		{Name: nodehealth.CheckNameDRAClaimWedgeGuard, New: nodehealth.NewDRAClaimWedgeGuardCheck},
-		{Name: resources.CheckNamePodResizeWedgeGuard, New: resources.NewPodResizeWedgeGuardCheck},
-		{Name: security.CheckNameIngressNginxRetirementGuard, New: security.NewIngressNginxRetirementGuardCheck},
-		{Name: connectionskew.CheckNameWorkloadConnectionSkewGuard, New: connectionskew.NewWorkloadConnectionSkewGuardCheck},
-		// Wave 6 checks — appended at end of healthRows.
-		{Name: pvc.CheckNamePVCAutoExpand, New: pvc.NewPVCAutoExpandCheck},
-		{Name: resources.CheckNameOOMInplaceResizeGuard, New: resources.NewOOMInplaceResizeGuardCheck},
-		{Name: nethealth.CheckNameNetpolEgressLockoutGuard, New: nethealth.NewNetpolEgressLockoutGuardCheck},
-		{Name: nethealth.CheckNameServiceCIDRExhaustionGuard, New: nethealth.NewServiceCIDRExhaustionGuardCheck},
-		{Name: security.CheckNameRootCADriftGuard, New: security.NewRootCADriftGuardCheck},
-		{Name: security.CheckNameKMSCanaryGuard, New: security.NewKMSCanaryGuardCheck},
-		{Name: apiserver.CheckNameCRDStoredVersionsGuard, New: apiserver.NewCRDStoredVersionsGuardCheck},
-		{Name: resources.CheckNameAutoscalerQuotaPostureGuard, New: resources.NewAutoscalerQuotaPostureGuardCheck},
-		{Name: nodehealth.CheckNameZoneGrayFailureGuard, New: nodehealth.NewZoneGrayFailureGuardCheck},
-		{Name: rollout.CheckNameInitContainerWedgeGuard, New: rollout.NewInitContainerWedgeGuardCheck},
-		// Wave 7 standalone checks — appended at end of healthRows.
-		{Name: rollout.CheckNameReadinessGateWedgeGuard, New: rollout.NewReadinessGateWedgeGuardCheck},
-		{Name: rollout.CheckNameSchedulingGateWedgeGuard, New: rollout.NewSchedulingGateWedgeGuardCheck},
-		{Name: resources.CheckNameWorkloadDanglingRefsGuard, New: resources.NewWorkloadDanglingRefsGuardCheck},
-		{Name: nethealth.CheckNameServiceLBLifecycleGuard, New: nethealth.NewServiceLBLifecycleGuardCheck},
-		{Name: apiserver.CheckNameAPIServerAdmissionTokenGuard, New: apiserver.NewAPIServerAdmissionTokenGuardCheck},
-		{Name: resources.CheckNameK8sUpgradeGangGuard, New: resources.NewK8sUpgradeGangGuardCheck},
-		{Name: nodehealth.CheckNameClusterHygieneGuard, New: nodehealth.NewClusterHygieneGuardCheck},
-		// Wave 8 standalone checks — appended at end of healthRows.
-		{Name: pvc.CheckNameCSIStaleVolumeInUseGuard, New: pvc.NewCSIStaleVolumeInUseGuard},
-		{Name: gitops.CheckNameAutoscalerRunawayBreaker, New: gitops.NewAutoscalerRunawayBreaker},
-		{Name: nodehealth.CheckNamePodTerminatingSigkillGuard, New: nodehealth.NewPodTerminatingSigkillGuard},
-		{Name: nethealth.CheckNameServiceEndpointsHygieneGuard, New: nethealth.NewServiceEndpointsHygieneGuard},
-		{Name: resources.CheckNameEnvSecretConfigDrift, New: resources.NewEnvSecretConfigDrift},
-		{Name: cronjob.CheckNameCronJobAllowRunawayGuard, New: cronjob.NewCronJobAllowRunawayGuard},
-		{Name: apiserver.CheckNameAPIServerEventChurnGuard, New: apiserver.NewAPIServerEventChurnGuard},
-		{Name: security.CheckNameKyvernoUpdateRequestGuard, New: security.NewKyvernoUpdateRequestGuard},
-		// Wave 9 standalone checks — appended at end of healthRows.
-		{Name: security.CheckNameKMSSecretMigrator, New: security.NewKMSSecretMigrator},
-		{Name: resources.CheckNameLivenessProbeCascadeGuard, New: resources.NewLivenessProbeCascadeGuard},
-		{Name: resources.CheckNameCPUCFSThrottleGuard, New: resources.NewCPUCFSThrottleGuard},
-		{Name: nodehealth.CheckNameAutoscalerNodeClaimGuard, New: nodehealth.NewAutoscalerNodeClaimGuard},
-		{Name: nethealth.CheckNameExternalDNSHealthGuard, New: nethealth.NewExternalDNSHealthGuard},
-		{Name: gitops.CheckNameArgoRolloutsGuard, New: gitops.NewArgoRolloutsGuard},
-		{Name: gitops.CheckNameFluxImageAutomationGuard, New: gitops.NewFluxImageAutomationGuard},
-		{Name: pvc.CheckNameDistributedCSILockGuard, New: pvc.NewDistributedCSILockGuard},
-		{Name: datastore.CheckNameDatastoreWedgeGuard, New: datastore.NewDatastoreWedgeGuard},
-		// Wave 10 standalone checks — appended at end of healthRows.
-		{Name: apiserver.CheckNameAPFQuarantineBreaker, New: apiserver.NewAPFQuarantineBreakerCheck},
-		{Name: resources.CheckNameK8sVersionSkewAPIGuard, New: resources.NewK8sVersionSkewAPIGuardCheck},
-		{Name: rollout.CheckNameNativeSidecarHealthGuard, New: rollout.NewNativeSidecarHealthGuardCheck},
-		{Name: rollout.CheckNameWorkloadGracefulShutdownAuditor, New: rollout.NewWorkloadGracefulShutdownAuditorCheck},
-		{Name: nethealth.CheckNameKubeProxySyncGuard, New: nethealth.NewKubeProxySyncGuardCheck},
-		{Name: apiserver.CheckNameEtcdClusterHealthGuard, New: apiserver.NewEtcdClusterHealthGuardCheck},
-		{Name: resources.CheckNameMountedSecretReloadGuard, New: resources.NewMountedSecretReloadGuardCheck},
-		// Wave 11 standalone checks — appended at end of healthRows.
-		{Name: nethealth.CheckNameMultiClusterMeshTrustGuard, New: nethealth.NewMultiClusterMeshTrustGuardCheck},
-		{Name: gitops.CheckNameCrossplaneResilienceGuard, New: gitops.NewCrossplaneResilienceGuardCheck},
-		{Name: nodehealth.CheckNameGPUFleetStragglerGuard, New: nodehealth.NewGPUFleetStragglerGuardCheck},
-		// Wave 12 standalone checks — appended at end of healthRows.
-		{Name: apiserver.CheckNameSSAFieldManagerWarGuard, New: apiserver.NewSSAFieldManagerWarGuardCheck},
-		{Name: security.CheckNameSATokenCertLifecycleGuard, New: security.NewSATokenCertLifecycleGuardCheck},
-		{Name: nodehealth.CheckNameAITrainingGangGuard, New: nodehealth.NewAITrainingGangGuardCheck},
-		{Name: nethealth.CheckNameIstioAmbientEnvoyGuard, New: nethealth.NewIstioAmbientEnvoyGuardCheck},
-		{Name: pvc.CheckNameVolSyncDRRPOGuard, New: pvc.NewVolSyncDRRPOGuardCheck},
-		{Name: nodehealth.CheckNameSpotTerminationCoordGuard, New: nodehealth.NewSpotTerminationCoordGuardCheck},
-		// Wave 13 standalone checks — appended at end of healthRows.
-		{Name: cilium.CheckNameCiliumEgressGatewayGuard, New: cilium.NewCiliumEgressGatewayGuardCheck},
-		{Name: nethealth.CheckNameVIPBGPSpeakerGuard, New: nethealth.NewVIPBGPSpeakerGuardCheck},
-		{Name: resources.CheckNameSchedulerPreemptionStormGuard, New: resources.NewSchedulerPreemptionStormGuardCheck},
-		{Name: watchdogs.CheckNameOTelCollectorPipelineGuard, New: watchdogs.NewOTelCollectorPipelineGuardCheck},
-		{Name: nodehealth.CheckNameAIInferenceLWSGuard, New: nodehealth.NewAIInferenceLWSGuardCheck},
-		{Name: security.CheckNameVaultSecretsSyncGuard, New: security.NewVaultSecretsSyncGuardCheck},
-		{Name: nodehealth.CheckNameKubeVirtVMIMigrationGuard, New: nodehealth.NewKubeVirtVMIMigrationGuardCheck},
-		// Wave 14B standalone checks — appended at end of healthRows.
-		{Name: nodehealth.CheckNameInferencePoolEPPGuard, New: nodehealth.NewInferencePoolEPPGuardCheck},
-		{Name: kafka.CheckNameKafkaConnectRebalanceGuard, New: kafka.NewKafkaConnectRebalanceGuardCheck},
-		{Name: nodehealth.CheckNameWorkflowComputeGuard, New: nodehealth.NewWorkflowComputeGuardCheck},
-		{Name: security.CheckNameCloudWorkloadIdentityGuard, New: security.NewCloudWorkloadIdentityGuardCheck},
-		{Name: nethealth.CheckNameCloudCNINATGuard, New: nethealth.NewCloudCNINATGuardCheck},
 	}
 }
 
@@ -352,94 +172,10 @@ func TestRunInfraErrorMarksFail(t *testing.T) {
 	if v, _ := probetest.HealthGauge(t, ported.CheckNamePodStatus, "FAIL"); v != 1 {
 		t.Fatalf("pod-status FAIL gauge = %v, want 1 on List error", v)
 	}
-	// The two pod checks, the rabbitmq-suspended-listener sweep, the
-	// localpv-stranded-pods scan, the cp-freeze-heal scheduler-watchdog
-	// pending-pods List AND the scylla-cluster-health scylla-cluster-health census
-	// all hit the same cluster-wide pods List error -> six run
-	// errors, plus five checks that also census pods:
-	// linkerd-protocol-detection-stall, cilium-node-ipam-exhaustion
-	// (pod-count fallback), rabbitmq-quorum-health,
-	// coredns-upstream (readiness fallback), image-pull-storm, plus
-	// five more pod-census checks added since: cilium-missing-endpoint,
-	// linkerd-h2-stream-guard, cloudflared-tunnel-health,
-	// postgres-wal-archive-guard, scylla-compaction-schema-guard,
-	// controller-lease-guard (KSM wedge scan), plus
-	// endpointslice-zone-starvation (zone-starvation) AND
-	// imagepull-secret-auditor (pullsecret-audit — its pull-secret census
-	// starts at AllPods), plus four more checks added since:
-	// onepassword-connect-sync-probe and linkerd-sidecar-oom-guard
-	// (pod censuses), cilium-datapath-map-guard and
-	// observability-pipeline-guard (their Prometheus queries die on
-	// the health-text stub), plus the mesh-net-guards mesh-controlplane scan
-	// whose pod list is its only input (mesh-net-guards no longer swallows
-	// the failure) -> twenty-four total.
-	// (linkerd-endpoint-sync skips its pod census entirely when no
-	// namespace carries linkerd.io/inject=enabled, and
-	// linkerd-outlier-guard bails on the failed Prometheus query
-	// before ever listing pods.) The dragonfly-operator leader-bounce
-	// heal rides the shared AllPods census now (was a namespaced
-	// list this pods-outage fake never hit), so it meters the same
-	// failure — twenty-five total. The CNPG masterless candidate
-	// census in stateful-masterless-services lists the same pods —
-	// twenty-six total. dragonfly-replica-sync-storm's PRIMARY
-	// master-link query dies on the health-text stub and now reports
-	// Infra instead of passing silently — twenty-seven total.
-	// Plus cilium-l2-lease-guard and apiserver-relist-storm-breaker /
-	// argocd-agent-spin / apiserver-node-reachability added to bring
-	// fleetCheckRegs to parity with the 56-check registry -> twenty-nine total.
-	// cilium-bpf-map-pressure now reports Infra (not silent pass) on
-	// the Prometheus outage this fake produces -> thirty total.
-	// Bringing fleetCheckRegs to full 68-check parity adds the 8 newly
-	// registered checks that census pods or query Prometheus -> thirty-eight total.
-	// Wave 4C image-resilience-auditor reads AllPods -> thirty-nine total.
-	// M4.3 switched deployment-rollout-wedge from eager AllPods in Run()
-	// to lazy per-namespace PodsIn(ctx, ns) inside unwedgeDeployment(),
-	// so an empty cluster with 0 wedged Deployments no longer lists pods
-	// (PodsIn infra-error propagation is covered by
-	// TestRolloutWedgeAllTypedReplicaSetsAndLazyPodsIn in
-	// Internal/health/watchdogs/deployment_rollout_wedge_test.go) ->
-	// thirty-eight total.
-	// Wave 5 checks added to fleetCheckRegs(): pod-resize-wedge-guard and
-	// ingress-nginx-retirement-guard unconditionally call AllPods (+1 each),
-	// while volumesnapshot-lifecycle-guard and dra-claim-wedge-guard return
-	// early on empty OpDyn() (+0) -> forty total.
-	// Wave 6: admission-security-guard (PriorityClass audit),
-	// oom-inplace-resize-guard, netpol-egress-lockout-guard, and
-	// init-container-wedge-guard unconditionally call AllPods (+1 each),
-	// while the other 7 Wave 6 checks skip/return cleanly on empty/Prom-error
-	// fakes (+0) -> forty-four total.
-	// Wave 7: readiness-gate-wedge-guard, scheduling-gate-wedge-guard,
-	// k8s-upgrade-gang-guard, and cluster-hygiene-guard call AllPods (+1 each),
-	// while workload-dangling-refs-guard, service-lb-lifecycle-guard, and
-	// apiserver-admission-token-guard return/skip cleanly on empty/Prom-error
-	// fakes (+0) -> forty-eight total.
-	// Wave 8: csi-stale-volume-inuse-guard, autoscaler-runaway-breaker,
-	// pod-terminating-sigkill-guard, service-endpoints-hygiene-guard, and
-	// kyverno-updaterequest-guard reach AllPods on empty fakes (+1 each), while
-	// env-secret-config-drift, cronjob-allow-runaway-guard, and
-	// apiserver-event-churn-guard skip/return cleanly (+0) -> fifty-three total.
-	// Wave 9: liveness-probe-cascade-guard, externaldns-health-guard, and
-	// distributed-csi-lock-guard reach AllPods on empty fakes (+1 each), while
-	// the other 6 Wave 9 checks skip/return cleanly (+0) -> fifty-six total.
-	// Wave 10: native-sidecar-health-guard and mounted-secret-reload-guard
-	// reach AllPods on empty fakes (+1 each), while the other 5 Wave 10
-	// checks skip/return cleanly (+0) -> fifty-eight total.
-	// Wave 11: multicluster-mesh-trust-guard and crossplane-resilience-guard
-	// reach AllPods on empty fakes (+1 each), gpu-fleet-straggler-guard
-	// skips/returns cleanly on empty nodes (+0), and post-B4 apf-quarantine-breaker
-	// & etcd-cluster-health-guard report Infra on failed PromQuery (+2) -> 62 total.
-	// Wave 12: extended pvc-resize-stall-guard (+1) and Wave 12 checks
-	// (ssa-field-manager-war-guard, istio-ambient-envoy-guard,
-	// spot-termination-coord-guard) (+3) report Infra on failed list -> 66 total.
-	// Round 3 Stage 1: additional presence-gated/B15-B17 check reporting
-	// Infra on failed list/query -> 67 total.
-	// Wave 13: 4 checks reach AllPods/PromQuery on empty fakes -> 71 total.
-	// Wave 14B: cloud-workload-identity-guard and cloud-cni-nat-guard call
-	// AllPods on empty fakes (+2), while inference-pool-epp-guard,
-	// kafka-connect-rebalance-guard, and workflow-compute-guard skip
-	// cleanly on empty fakes (+0) -> 73 total.
-	if got := errCount() - before; got != 73 {
-		t.Fatalf("run errors delta = %v, want 73", got)
+	// In sampleCheckRegs(), pod-restarts, pod-status-check, and
+	// imagepull-secret-auditor all list pods -> 3 run errors.
+	if got := errCount() - before; got != 3 {
+		t.Fatalf("run errors delta = %v, want 3", got)
 	}
 }
 
