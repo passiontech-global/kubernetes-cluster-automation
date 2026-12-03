@@ -20,7 +20,6 @@
 package envx
 
 import (
-	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -91,29 +90,14 @@ func ModeEnv(key string, def Mode) Mode {
 // falls back to def. Unparseable, non-finite (NaN/±Inf), <=0, or >1
 // values warn through Warnf and fall back to def.
 func Float64Ratio(key string, def float64) float64 {
-	if v := os.Getenv(key); v != "" {
-		if f, ok := parseFiniteFloat(v); ok && f > 0 && f <= 1.0 {
-			return f
-		}
-		Warnf("invalid ratio env value (want finite 0 < f <= 1) — using default",
-			"env", key, "value", v, "default", def)
-	}
-	return def
-}
-
-// intValue parses v as an int, falling back to def — the shared tail
-// of Int and IntOr (an unset env never reaches it: IntOr only calls
-// it for a non-empty value, where "" would parse-fail to def anyway).
-func intValue(v string, def int) int {
-	if n, err := strconv.Atoi(v); err == nil {
-		return n
-	}
-	return def
+	return parseFloatBound(key, os.Getenv(key), def,
+		floatBounds{hasMin: true, min: 0, hasMax: true, max: 1.0},
+		lenientWarn, "invalid ratio env value (want finite 0 < f <= 1) — using default")
 }
 
 // Int parses an int env var; unset/empty/non-numeric → def.
 func Int(key string, def int) int {
-	return intValue(os.Getenv(key), def)
+	return parseInt(key, os.Getenv(key), def, false, 0, silentWarn, "")
 }
 
 // int64Value is intValue for int64 knobs.
@@ -159,7 +143,7 @@ func IsSet(key string) bool { return os.Getenv(key) != "" }
 // <=0 = unset). A set-but-non-numeric env yields def, not confVal.
 func IntOr(key string, confVal, def int) int {
 	if v := os.Getenv(key); v != "" {
-		return intValue(v, def)
+		return parseInt(key, v, def, false, 0, silentWarn, "")
 	}
 	if confVal > 0 {
 		return confVal
@@ -178,12 +162,6 @@ func Int64Or(key string, confVal, def int64) int64 {
 	}
 	return def
 }
-
-// maxDurationSeconds is the largest whole-second count a
-// time.Duration can hold — the shared overflow bound for the
-// bare-integer seconds path in durationValue and DurOr's
-// conf-seconds path.
-const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
 
 // DurOr is env → conf-seconds → def for duration knobs (conf carries
 // bare seconds like the shell *_S knobs). A set-but-unparseable or
@@ -208,37 +186,7 @@ func DurOr(key string, confSeconds int, def time.Duration) time.Duration {
 // durationValue parses an already-read env value v as a duration —
 // the shared tail of Duration and DurOr so neither re-reads the env.
 func durationValue(key, v string, def time.Duration) time.Duration {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return def
-	}
-	var d time.Duration
-	if parsed, err := time.ParseDuration(v); err == nil {
-		d = parsed
-	} else if n, err := strconv.Atoi(v); err == nil {
-		// The bare-integer seconds path must not wrap: values past
-		// MaxInt64/1e9 seconds overflow int64 nanoseconds and can land
-		// on a bogus positive interval the <=0 check below would miss.
-		if int64(n) > maxDurationSeconds ||
-			int64(n) < -maxDurationSeconds {
-			Warnf("env duration overflows int64 — using default",
-				"env", key, "value", v, "default", def)
-			return def
-		}
-		d = time.Duration(n) * time.Second
-	} else {
-		// Neither shape parsed — a typo'd knob silently pinned to the
-		// default is impossible to spot from the outside.
-		Warnf("unparseable env duration ignored — using default",
-			"env", key, "value", v, "default", def)
-		return def
-	}
-	if d <= 0 {
-		Warnf("non-positive env duration ignored — using default",
-			"env", key, "value", v, "default", def)
-		return def
-	}
-	return d
+	return parseDurationBound(key, v, def, lenientDurationOpts)
 }
 
 // Duration parses a Go duration ("1h", "30s"); a bare integer is

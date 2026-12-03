@@ -101,3 +101,33 @@ func ListKnob(name string, p *[]string) Knob {
 func IntListKnob(name string, p *[]int) Knob {
 	return Knob{name, func(k string) { *p = IntList(k) }}
 }
+
+// GetenvIntKnob binds env name → *p via GetenvInt (strict ConfigMap int).
+func GetenvIntKnob(name string, p *int, def int) Knob {
+	return Knob{name, func(k string) { *p = GetenvInt(k, def) }}
+}
+
+// GetenvIntMinKnob binds env name → *p via GetenvIntMin (strict ConfigMap int >= min).
+func GetenvIntMinKnob(name string, p *int, def, min int) Knob {
+	return Knob{name, func(k string) { *p = GetenvIntMin(k, def, min) }}
+}
+
+// GetenvFloatKnob binds env name → *p via GetenvFloat (strict ConfigMap finite float64).
+func GetenvFloatKnob(name string, p *float64, def float64) Knob {
+	return Knob{name, func(k string) { *p = GetenvFloat(k, def) }}
+}
+
+// GetenvFloatPositiveKnob binds env name → *p via GetenvFloatPositive (strict ConfigMap float64 > 0).
+func GetenvFloatPositiveKnob(name string, p *float64, def float64) Knob {
+	return Knob{name, func(k string) { *p = GetenvFloatPositive(k, def) }}
+}
+
+// GetenvDurationKnob binds env name → *p via GetenvDuration (strict ConfigMap duration >= 1s).
+func GetenvDurationKnob(name string, p *time.Duration, def time.Duration) Knob {
+	return Knob{name, func(k string) { *p = GetenvDuration(k, def) }}
+}
+
+// GateKnob binds env name → *p via Gate (strict exact "true"/"false" feature gate).
+func GateKnob(name string, p *bool, defaultOn bool) Knob {
+	return Knob{name, func(k string) { *p = Gate(k, defaultOn) }}
+}

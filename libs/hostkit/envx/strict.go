@@ -25,9 +25,7 @@
 package envx
 
 import (
-	"math"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,14 +43,8 @@ func Getenv(key, def string) string {
 // legitimate setting for the replica-pin knobs (minReplicas<=0
 // disables the pin).
 func GetenvInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-		Warnf("unparseable integer env value, using default",
-			"key", key, "value", v, "default", def)
-	}
-	return def
+	return parseInt(key, os.Getenv(key), def, false, 0,
+		strictWarn, "unparseable integer env value, using default")
 }
 
 // GetenvDuration reads a duration env knob. Unparseable values warn
@@ -61,40 +53,14 @@ func GetenvInt(key string, def int) int {
 // panic time.NewTicker downstream in shared.Periodic, and a
 // sub-second interval would hot-loop the sweep.
 func GetenvDuration(key string, def time.Duration) time.Duration {
-	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d >= time.Second {
-			return d
-		}
-		Warnf("invalid duration env value, using default",
-			"key", key, "value", v, "default", def)
-	}
-	return def
-}
-
-// parseFiniteFloat parses v as float64, rejecting NaN and ±Inf — the
-// shared gate behind GetenvFloat and GetenvFloatPositive: non-finite
-// values silently corrupt threshold comparisons downstream (NaN !=
-// everything, +Inf > everything), so they take the same
-// warn-and-default path as unparseable input.
-func parseFiniteFloat(v string) (float64, bool) {
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	return f, true
+	return parseDurationBound(key, os.Getenv(key), def, strictDurationOpts)
 }
 
 // GetenvFloat reads a float env knob with the same warn-and-fallback
 // contract as GetenvInt.
 func GetenvFloat(key string, def float64) float64 {
-	if v := os.Getenv(key); v != "" {
-		if f, ok := parseFiniteFloat(v); ok {
-			return f
-		}
-		Warnf("unparseable float env value, using default",
-			"key", key, "value", v, "default", def)
-	}
-	return def
+	return parseFloatBound(key, os.Getenv(key), def, floatBounds{},
+		strictWarn, "unparseable float env value, using default")
 }
 
 // GetenvIntMin is GetenvInt with a lower bound: parsed values < min
@@ -103,14 +69,8 @@ func GetenvFloat(key string, def float64) float64 {
 // returned verbatim whether or not it satisfies the bound, so callers
 // may express "disabled" defaults outside the valid-input range.
 func GetenvIntMin(key string, def, min int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= min {
-			return n
-		}
-		Warnf("invalid integer env value, using default",
-			"key", key, "value", v, "default", def, "min", min)
-	}
-	return def
+	return parseInt(key, os.Getenv(key), def, true, min,
+		strictWarn, "invalid integer env value, using default")
 }
 
 // GetenvFloatPositive is GetenvFloat restricted to strictly positive
@@ -118,14 +78,9 @@ func GetenvIntMin(key string, def, min int) int {
 // Values > 1 are kept — several threshold knobs document ">1 disables
 // the check" as the operator escape hatch.
 func GetenvFloatPositive(key string, def float64) float64 {
-	if v := os.Getenv(key); v != "" {
-		if f, ok := parseFiniteFloat(v); ok && f > 0 {
-			return f
-		}
-		Warnf("invalid float env value, using default",
-			"key", key, "value", v, "default", def)
-	}
-	return def
+	return parseFloatBound(key, os.Getenv(key), def,
+		floatBounds{hasMin: true, min: 0},
+		strictWarn, "invalid float env value, using default")
 }
 
 // gateIntentWarned remembers which keys already had their bool-like

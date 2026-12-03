@@ -416,3 +416,93 @@ func TestWarnfRebindShapesRoute(t *testing.T) {
 		t.Fatalf("rebind routing = %v, want %v", which, want)
 	}
 }
+
+func TestStrictKnobsAndWarnKVSchemas(t *testing.T) {
+	t.Cleanup(func() { SetWarnf(nil) })
+
+	type warnRec struct {
+		msg string
+		kv  []any
+	}
+	var warns []warnRec
+	SetWarnf(func(msg string, kv ...any) {
+		warns = append(warns, warnRec{msg: msg, kv: kv})
+	})
+
+	var (
+		n    int
+		nMin int
+		f    float64
+		fPos float64
+		d    time.Duration
+		g    bool
+	)
+	const (
+		kInt  = "ENVX_TEST_KNOB_GETENV_INT"
+		kMin  = "ENVX_TEST_KNOB_GETENV_INT_MIN"
+		kFlt  = "ENVX_TEST_KNOB_GETENV_FLOAT"
+		kFPos = "ENVX_TEST_KNOB_GETENV_FLOAT_POS"
+		kDur  = "ENVX_TEST_KNOB_GETENV_DUR"
+		kGate = "ENVX_TEST_KNOB_GATE"
+	)
+
+	knobs := []Knob{
+		GetenvIntKnob(kInt, &n, 7),
+		GetenvIntMinKnob(kMin, &nMin, 5, 2),
+		GetenvFloatKnob(kFlt, &f, 0.5),
+		GetenvFloatPositiveKnob(kFPos, &fPos, 0.9),
+		GetenvDurationKnob(kDur, &d, 30*time.Second),
+		GateKnob(kGate, &g, true),
+	}
+
+	// Valid values populate every target without warnings.
+	t.Setenv(kInt, "-3")
+	t.Setenv(kMin, "2")
+	t.Setenv(kFlt, "1.25")
+	t.Setenv(kFPos, "1.5")
+	t.Setenv(kDur, "45s")
+	t.Setenv(kGate, "false")
+	Apply(knobs)
+	if n != -3 || nMin != 2 || f != 1.25 || fPos != 1.5 || d != 45*time.Second || g {
+		t.Fatalf("valid Apply got (%d,%d,%v,%v,%v,%v)", n, nMin, f, fPos, d, g)
+	}
+	if len(warns) != 0 {
+		t.Fatalf("valid Apply emitted unexpected warnings: %v", warns)
+	}
+
+	// Invalid values fall back to defaults and emit exact "key" kv schemas.
+	t.Setenv(kInt, "bad")
+	t.Setenv(kMin, "1")
+	t.Setenv(kFlt, "NaN")
+	t.Setenv(kFPos, "0")
+	t.Setenv(kDur, "500ms")
+	t.Setenv(kGate, "True")
+	Apply(knobs)
+	if n != 7 || nMin != 5 || f != 0.5 || fPos != 0.9 || d != 30*time.Second || !g {
+		t.Fatalf("invalid Apply defaults got (%d,%d,%v,%v,%v,%v)", n, nMin, f, fPos, d, g)
+	}
+	if len(warns) != 6 {
+		t.Fatalf("invalid Apply warnings = %d, want 6 (%v)", len(warns), warns)
+	}
+	wantWarns := []warnRec{
+		{"unparseable integer env value, using default", []any{"key", kInt, "value", "bad", "default", 7}},
+		{"invalid integer env value, using default", []any{"key", kMin, "value", "1", "default", 5, "min", 2}},
+		{"unparseable float env value, using default", []any{"key", kFlt, "value", "NaN", "default", 0.5}},
+		{"invalid float env value, using default", []any{"key", kFPos, "value", "0", "default", 0.9}},
+		{"invalid duration env value, using default", []any{"key", kDur, "value", "500ms", "default", 30 * time.Second}},
+		{"bool-like gate value not applied — set exactly \"true\" or \"false\", using default", []any{"key", kGate, "value", "True", "default_on", true}},
+	}
+	for i, want := range wantWarns {
+		if warns[i].msg != want.msg || !slices.EqualFunc(warns[i].kv, want.kv, func(a, b any) bool { return a == b }) {
+			t.Fatalf("warn[%d] = (%q, %v), want (%q, %v)", i, warns[i].msg, warns[i].kv, want.msg, want.kv)
+		}
+	}
+
+	// Lenient Duration still emits "env" kv schema.
+	warns = nil
+	t.Setenv("ENVX_TEST_LENIENT_DUR_KV", "bogus")
+	_ = Duration("ENVX_TEST_LENIENT_DUR_KV", time.Minute)
+	if len(warns) != 1 || warns[0].kv[0] != "env" {
+		t.Fatalf("lenient Duration warn = %+v, want keyField \"env\"", warns)
+	}
+}

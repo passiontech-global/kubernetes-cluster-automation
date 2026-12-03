@@ -19,6 +19,11 @@
 //	ControlPlaneFrozen → ControlPlaneCertReloadStale
 package nodecond
 
+import (
+	"cmp"
+	"slices"
+)
+
 // Latch-backed NodeConditions — each maps 1:1 to a state-<name>
 // latch the node-host-agent writes (internal/latchdefs) and the
 // nodereporter reflects onto Node.Status.Conditions with a fresh
@@ -217,310 +222,271 @@ const (
 	ClusterNetworkProblem  = "ClusterNetworkProblem"  // singular upstream spelling, still live
 )
 
-// HeartbeatSweptNames is every NodeCondition the nodereporter owns
-// and re-stamps LastHeartbeatTime on each cycle while alive: all 89
-// latch-backed conditions plus ReadonlyFilesystem (90 total; the NPD
-// mount monitor rides the same heartbeat patch). InodePressure is in since
-// inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
-// kubelet itself never emits a condition of this type, so a frozen
-// heartbeat on it can only be a dead reporter's zombie. Deliberately
-// NOT here: KernelDeadlock — the permanent latch that never
-// reconciles back to False, so a frozen heartbeat on it is
-// meaningless. The controller's node-condition-sweeper sweeps
-// exactly this set: True here with a frozen LastHeartbeatTime is a
-// zombie from a dead reporter.
-var HeartbeatSweptNames = []string{
-	NodeOverloaded, WatchdogStale,
-	CiliumAgentDown, CiliumInitStuck,
-	KubeletRuntimeStall, DNSFallbackActive, DNSResolvStale,
-	PodTeardownWedged, KubeletWatchWedge, JournaldUnreadable,
-	FilesystemReadOnly, KernelHungTasks,
-	NebulaIsolated, NebulaDegraded,
-	CiliumEnvoyDown, CiliumIPAMExhausted, CiliumBPFMapPressure,
-	CiliumMTUDrift, CiliumWGStale,
-	SpegelMirrorDegraded, CalicoVethLeak, CalicoFelixDown,
-	Fail2banDown, ConntrackPressure, KernelKeysPressure,
-	ControlPlaneCertReloadStale, MemoryPSIThrashing,
-	ClockUnsynchronized, KernelSlabLeak, NebulaPMTUBlackhole,
-	KernelResourceExhaustion, ClockSkewDetected,
-	KubeconfigCertExpiring, CPUStealPressure,
-	CgroupDyingLeak, SystemdSessionBloat, SystemdUnresponsive,
-	KubeletPLEGUnhealthy, DiskSlowIO, KernelNetShimDegraded,
-	ClocksourceUnstable,
-	InodePressure,
-	ReadonlyFilesystem,
-	KonnectivityIPMismatch, CiliumEnvoyXDSReject, DiskBloatRunaway,
-	NebulaMTUBlackhole, NebulaSlowpath, NebulaSiteedge,
-	KernelPageAllocFailure,
-	ApiserverWatchCacheWedged,
-	// Wave self-healing additions: the kernelfail hardware/neighbor/NIC
-	// guards and the workerhygiene inotify healer all project latches
-	// through nodereporter, so their conditions ride the same heartbeat
-	// — HostNetworkProblems joins because the NIC-health guard now owns
-	// the host-network spelling too (NPD no longer has a separate
-	// emitter for it).
-	DiskPreFail, HardwareCorrupted, GPUHardwareError,
-	InotifyPressure, HostNetworkProblems,
-	// Wave-2 self-healing additions: the four new latch-backed
-	// conditions (ephemeral-port/neighbor pressure, netfilter lock
-	// wedge, CSI registration wedge) ride the same heartbeat.
-	EphemeralPortPressure, NeighborTablePressure,
-	NetfilterLockWedged, CSIRegistrationWedged,
-	// Wave-3 self-healing additions.
-	MountTablePressure, EBPFResourcePressure, EtcdQuorumDegraded,
-	// Wave-4 self-healing additions.
-	CondWorkerKubeletCertExpiring, CondHostKernelDrift,
-	CondSystemdOOMDKill, CondNetworkMountHung,
-	CondNodeLocalDNSNoTrackDrift,
-	// Wave-5 self-healing additions.
-	CondK8s135ReadinessDrift, CondKMSv2Unhealthy,
-	// Wave-7 self-healing additions.
-	CgroupMemoryHighThrottle,
-	// Wave-8 self-healing additions.
-	CondCSIStaleGlobalMount,
-	// Wave-9 self-healing additions.
-	CPUThermalThrottled, NetstackDropPressure,
-	// Wave-10 self-healing additions.
-	CNIInterfaceReclaimed, StorageThinPoolPressure,
-	// Wave-11 self-healing additions.
-	GPUPCIeDegraded,
-	// Wave-12 self-healing additions.
-	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
-	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
-	// Wave-13A self-healing additions.
-	StorageFabricDegraded, RAIDArrayDegraded,
-	CgroupFrozenWedge, PodCgroupPidsPressure,
-	// Wave-14A self-healing additions.
-	KernelModulesMissing, NodeRebootRequired,
-	SwapThrashing, WorkloadIdentityProxyDegraded,
+// Exported condition classification slices — derived in init() from
+// condCatalog below so every condition's heartbeat and reaction-list
+// memberships live in one declarative table while preserving exact
+// element ordering.
+var (
+	// HeartbeatSweptNames is every NodeCondition the nodereporter owns
+	// and re-stamps LastHeartbeatTime on each cycle while alive: all 89
+	// latch-backed conditions plus ReadonlyFilesystem (90 total; the NPD
+	// mount monitor rides the same heartbeat patch). InodePressure is in since
+	// inode-pressure: the hostmetrics inode-pressure latch sets/clears it and
+	// kubelet itself never emits a condition of this type, so a frozen
+	// heartbeat on it can only be a dead reporter's zombie. Deliberately
+	// NOT here: KernelDeadlock — the permanent latch that never
+	// reconciles back to False, so a frozen heartbeat on it is
+	// meaningless. The controller's node-condition-sweeper sweeps
+	// exactly this set: True here with a frozen LastHeartbeatTime is a
+	// zombie from a dead reporter.
+	HeartbeatSweptNames []string
+
+	// HangPreCordonNames are the hang-class conditions node-hang-
+	// precordon acts on — a sustained True cordons the node (spec.
+	// unschedulable) so new pods stay off the dying node ahead of the
+	// NHC reboot. The clock conditions are deliberately NOT here: they
+	// carry their own longer fuse and live in ClockSkewPreCordonNames.
+	// InodePressure stays in the set (an inode storm starves the node
+	// the same way a latch would); since inode-pressure it is also in
+	// HeartbeatSweptNames (agent-latched). The precordon gates on
+	// LastTransitionTime, not the heartbeat.
+	HangPreCordonNames []string
+
+	// ClockSkewPreCordonNames are the clock-health conditions on the
+	// precordon's longer fuse — ClockUnsynchronized (chrony has no
+	// sync source), ClockSkewDetected (synchronized but >2s off), and
+	// ClocksourceUnstable (clocksource-unstable: the underlying clocksource itself is
+	// drifting/unstable — with it, the other two fire and the node's
+	// whole timebase is untrustworthy, so it precordons on the same
+	// longer fuse).
+	ClockSkewPreCordonNames []string
+
+	// DiskPreFailPreCordonNames is the pre-fail disk condition on its
+	// own longer fuse — an ext4 metadata error or NVMe SMART pre-fail
+	// indicator means the disk may still be serving, so the node gets
+	// 15 minutes of corroboration (vs the 2m hang fuse) before the
+	// precordon acts. Separate list for the same reason
+	// ClockSkewPreCordonNames exists: the fuse differs.
+	DiskPreFailPreCordonNames []string
+
+	// NetworkMountHungPreCordonNames is the hung network/FUSE mount
+	// condition on its own 5-minute fuse — NFS/CIFS/FUSE/CephFS probes
+	// need time to distinguish a transient server blip from a wedged
+	// mount before the precordon isolates the node. Separate list for
+	// the same reason ClockSkewPreCordonNames and
+	// DiskPreFailPreCordonNames exist: the fuse differs (5m vs 2m/10m/15m).
+	NetworkMountHungPreCordonNames []string
+
+	// NodeOverloadedPreCordonNames is the PSI hysteresis load condition
+	// on its own 15-minute fuse — transient load spikes clear quickly,
+	// whereas a sustained NodeOverloaded condition needs pre-cordon and
+	// guarded stateless pod shedding until load subsides and auto-uncordon
+	// restores scheduling. Separate list for the same reason
+	// DiskPreFailPreCordonNames and NetworkMountHungPreCordonNames exist.
+	NodeOverloadedPreCordonNames []string
+
+	// ThinPoolPreCordonNames is the storage thin-pool / ZFS pool exhaustion
+	// condition on its own 5-minute fuse — LVM thin-pool or ZFS capacity
+	// exhaustion stalls all container/LocalPV I/O, so the node is cordoned
+	// after 5m of sustained pressure before workloads wedge on ENOSPC.
+	ThinPoolPreCordonNames []string
+
+	// StorageFabricPreCordonNames is the storage fabric degradation condition
+	// on its own 5-minute fuse — sustained iSCSI/NVMe-oF session failure
+	// stalls block volume I/O on the affected worker, so the node is
+	// cordoned after 5m (guarded fleet-wide against SAN outages).
+	StorageFabricPreCordonNames []string
+
+	// StormGateNames are the node-unhealthy conditions the
+	// descheduler-storm-gate treats as "rebalancing is actively
+	// harmful": while any is True (or a storm taint sits on the node)
+	// the gate suppresses descheduler evictions so the descheduler
+	// doesn't pile more pods onto a dying node. Includes the
+	// kubelet-native MemoryPressure/DiskPressure/NetworkUnavailable,
+	// the NPD network spellings, and the foreign CiliumLRPDegraded
+	// (no emitter in this repo — kept because the gate must keep
+	// honoring it). CiliumBPFMapPressure joins per plan: BPF-map
+	// pressure degrades the CNI data path the same class as the other
+	// Cilium* latches.
+	StormGateNames []string
+
+	// PartitionNames are the network-partition conditions the
+	// partition-pod-evictor acts on: a node True on any of these for
+	// past the grace window gets its namespace-listed pods evicted to
+	// healthy peers (rate-limited, quorum-guarded).
+	PartitionNames []string
+)
+
+// condSpec declares one NodeCondition's heartbeat ownership and reaction-list
+// memberships. Positive *Order values pin the exact element order within lists
+// whose historical order differs from condCatalog's primary sweep order.
+type condSpec struct {
+	name             string
+	heartbeatSwept   bool
+	hangOrder        int
+	clockSkew        bool
+	diskPreFail      bool
+	networkMountHung bool
+	nodeOverloaded   bool
+	thinPool         bool
+	storageFabric    bool
+	stormOrder       int
+	partitionOrder   int
 }
 
-// HangPreCordonNames are the hang-class conditions node-hang-
-// precordon acts on — a sustained True cordons the node (spec.
-// unschedulable) so new pods stay off the dying node ahead of the
-// NHC reboot. The clock conditions are deliberately NOT here: they
-// carry their own longer fuse and live in ClockSkewPreCordonNames.
-// InodePressure stays in the set (an inode storm starves the node
-// the same way a latch would); since inode-pressure it is also in
-// HeartbeatSweptNames (agent-latched). The precordon gates on
-// LastTransitionTime, not the heartbeat.
-var HangPreCordonNames = []string{
-	KernelHungTasks, FilesystemReadOnly, ReadonlyFilesystem, KernelDeadlock,
-	KubeletRuntimeStall,
-	KubeletWatchWedge, PodTeardownWedged, InodePressure,
-	MemoryPSIThrashing, KernelSlabLeak, KernelResourceExhaustion,
-	CgroupDyingLeak, CiliumAgentDown, CiliumInitStuck,
-	CiliumEnvoyDown, CalicoFelixDown, NebulaIsolated,
-	KubeletPLEGUnhealthy, DiskSlowIO,
-	// KernelPageAllocFailure and DiskBloatRunaway join the hang
-	// class: a kernel that cannot allocate pages and a disk in
-	// runaway growth are both "cordon before it dies" signals on
-	// the same fuse as the PSI/slab exhaustion latches.
-	// SystemdUnresponsive joins too: a frozen PID1 cannot manage
-	// the node's services — cordon ahead of the NHC reboot.
-	KernelPageAllocFailure, DiskBloatRunaway, SystemdUnresponsive,
-	// HardwareCorrupted (ECC/EDAC poison, fatal MCE, PCIe/NVMe reset
-	// loop), GPUHardwareError (fatal NVIDIA Xid), and InotifyPressure
-	// (inotify instances/watches exhausted) join the 2-minute hang
-	// fuse: each is proof the node is actively degrading and new pods
-	// must stay off it. DiskPreFail deliberately does NOT live here —
-	// it gets its own longer fuse in DiskPreFailPreCordonNames.
-	HardwareCorrupted, GPUHardwareError, InotifyPressure,
-	// CiliumIPAMExhausted joins the 2m hang fuse: a node whose Cilium
-	// IPAM pool is exhausted cannot start new pods and must be
-	// precordoned until IPAM recovers (at which point
-	// node-hang-precordon auto-uncordons it).
-	CiliumIPAMExhausted,
-	// Wave-2 self-healing additions: all four new conditions take
-	// the standard 2m hang fuse — a node whose ephemeral-port or
-	// neighbor table is pinned past ceiling, whose netfilter lock
-	// is wedged, or whose CSI registration desynced is actively
-	// degrading and new pods must stay off it.
-	EphemeralPortPressure, NeighborTablePressure,
-	NetfilterLockWedged, CSIRegistrationWedged,
-	// Wave-3 self-healing addition: mount-table exhaustion takes the 2m
-	// hang fuse so precordon isolates the worker before kernel ENOSPC.
-	// EBPFResourcePressure deliberately does NOT live here: cordon does
-	// not shrink BPF maps (the Cilium datapath keeps every prog/pin), so
-	// the 2m fuse only starts a cluster-wide cordon domino. Like
-	// CiliumBPFMapPressure it stays in StormGateNames +
-	// HeartbeatSweptNames only. EtcdQuorumDegraded stays off too
-	// (control-plane quorum degradation is handled via StormGateNames).
-	MountTablePressure,
-	// Wave-12 self-healing addition: a wedged proxy snapshotter stalls
-	// every image pull/mount on the node — isolate with the 2m hang fuse.
-	ContainerdSnapshotterWedged,
-	// Wave-14A self-healing addition: missing /lib/modules/<uname-r>/modules.dep
-	// breaks modprobe for CNI/CSI/kube-proxy — auto-precordon on 2m fuse.
-	KernelModulesMissing,
+// condCatalog is the single declarative table backing every condition
+// classification slice and heartbeatSweptSet.
+var condCatalog = []condSpec{
+	{name: NodeOverloaded, heartbeatSwept: true, nodeOverloaded: true, stormOrder: 64},
+	{name: WatchdogStale, heartbeatSwept: true, stormOrder: 4},
+	{name: CiliumAgentDown, heartbeatSwept: true, hangOrder: 13, stormOrder: 30},
+	{name: CiliumInitStuck, heartbeatSwept: true, hangOrder: 14, stormOrder: 31},
+	{name: KubeletRuntimeStall, heartbeatSwept: true, hangOrder: 5, stormOrder: 1},
+	{name: DNSFallbackActive, heartbeatSwept: true},
+	{name: DNSResolvStale, heartbeatSwept: true},
+	{name: PodTeardownWedged, heartbeatSwept: true, hangOrder: 7, stormOrder: 3},
+	{name: KubeletWatchWedge, heartbeatSwept: true, hangOrder: 6, stormOrder: 2},
+	{name: JournaldUnreadable, heartbeatSwept: true, stormOrder: 37},
+	{name: FilesystemReadOnly, heartbeatSwept: true, hangOrder: 2, stormOrder: 12},
+	{name: KernelHungTasks, heartbeatSwept: true, hangOrder: 1, stormOrder: 16},
+	{name: NebulaIsolated, heartbeatSwept: true, hangOrder: 17, stormOrder: 13, partitionOrder: 5},
+	{name: NebulaDegraded, heartbeatSwept: true, stormOrder: 14},
+	{name: CiliumEnvoyDown, heartbeatSwept: true, hangOrder: 15, stormOrder: 32},
+	{name: CiliumIPAMExhausted, heartbeatSwept: true, hangOrder: 26, stormOrder: 21},
+	{name: CiliumBPFMapPressure, heartbeatSwept: true, stormOrder: 22},
+	{name: CiliumMTUDrift, heartbeatSwept: true, stormOrder: 35},
+	{name: CiliumWGStale, heartbeatSwept: true, stormOrder: 33},
+	{name: SpegelMirrorDegraded, heartbeatSwept: true},
+	{name: CalicoVethLeak, heartbeatSwept: true},
+	{name: CalicoFelixDown, heartbeatSwept: true, hangOrder: 16, stormOrder: 20},
+	{name: Fail2banDown, heartbeatSwept: true},
+	{name: ConntrackPressure, heartbeatSwept: true, stormOrder: 36},
+	{name: KernelKeysPressure, heartbeatSwept: true},
+	{name: ControlPlaneCertReloadStale, heartbeatSwept: true, stormOrder: 38},
+	{name: MemoryPSIThrashing, heartbeatSwept: true, hangOrder: 9, stormOrder: 24},
+	{name: ClockUnsynchronized, heartbeatSwept: true, clockSkew: true, stormOrder: 18},
+	{name: KernelSlabLeak, heartbeatSwept: true, hangOrder: 10, stormOrder: 17},
+	{name: NebulaPMTUBlackhole, heartbeatSwept: true, stormOrder: 15, partitionOrder: 6},
+	{name: KernelResourceExhaustion, heartbeatSwept: true, hangOrder: 11, stormOrder: 26},
+	{name: ClockSkewDetected, heartbeatSwept: true, clockSkew: true, stormOrder: 19},
+	{name: KubeconfigCertExpiring, heartbeatSwept: true},
+	{name: CPUStealPressure, heartbeatSwept: true},
+	{name: CgroupDyingLeak, heartbeatSwept: true, hangOrder: 12, stormOrder: 25},
+	{name: SystemdSessionBloat, heartbeatSwept: true, stormOrder: 28},
+	{name: SystemdUnresponsive, heartbeatSwept: true, hangOrder: 22, stormOrder: 29},
+	{name: KubeletPLEGUnhealthy, heartbeatSwept: true, hangOrder: 18, stormOrder: 27},
+	{name: DiskSlowIO, heartbeatSwept: true, hangOrder: 19, stormOrder: 39},
+	{name: KernelNetShimDegraded, heartbeatSwept: true, stormOrder: 41},
+	{name: ClocksourceUnstable, heartbeatSwept: true, clockSkew: true, stormOrder: 40},
+	{name: InodePressure, heartbeatSwept: true, hangOrder: 8, stormOrder: 23},
+	{name: ReadonlyFilesystem, heartbeatSwept: true, hangOrder: 3, stormOrder: 42},
+	{name: KonnectivityIPMismatch, heartbeatSwept: true},
+	{name: CiliumEnvoyXDSReject, heartbeatSwept: true, stormOrder: 46},
+	{name: DiskBloatRunaway, heartbeatSwept: true, hangOrder: 21, stormOrder: 45},
+	{name: NebulaMTUBlackhole, heartbeatSwept: true, stormOrder: 49, partitionOrder: 7},
+	{name: NebulaSlowpath, heartbeatSwept: true, stormOrder: 47},
+	{name: NebulaSiteedge, heartbeatSwept: true, stormOrder: 48},
+	{name: KernelPageAllocFailure, heartbeatSwept: true, hangOrder: 20, stormOrder: 44},
+	{name: ApiserverWatchCacheWedged, heartbeatSwept: true},
+	{name: DiskPreFail, heartbeatSwept: true, diskPreFail: true, stormOrder: 50},
+	{name: HardwareCorrupted, heartbeatSwept: true, hangOrder: 23, stormOrder: 51},
+	{name: GPUHardwareError, heartbeatSwept: true, hangOrder: 24, stormOrder: 52},
+	{name: InotifyPressure, heartbeatSwept: true, hangOrder: 25, stormOrder: 53},
+	{name: HostNetworkProblems, heartbeatSwept: true, stormOrder: 5, partitionOrder: 1},
+	{name: EphemeralPortPressure, heartbeatSwept: true, hangOrder: 27, stormOrder: 54},
+	{name: NeighborTablePressure, heartbeatSwept: true, hangOrder: 28, stormOrder: 55},
+	{name: NetfilterLockWedged, heartbeatSwept: true, hangOrder: 29, stormOrder: 56},
+	{name: CSIRegistrationWedged, heartbeatSwept: true, hangOrder: 30, stormOrder: 57},
+	{name: MountTablePressure, heartbeatSwept: true, hangOrder: 31, stormOrder: 58},
+	{name: EBPFResourcePressure, heartbeatSwept: true, stormOrder: 59},
+	{name: EtcdQuorumDegraded, heartbeatSwept: true, stormOrder: 60},
+	{name: CondWorkerKubeletCertExpiring, heartbeatSwept: true},
+	{name: CondHostKernelDrift, heartbeatSwept: true},
+	{name: CondSystemdOOMDKill, heartbeatSwept: true, stormOrder: 61},
+	{name: CondNetworkMountHung, heartbeatSwept: true, networkMountHung: true, stormOrder: 62},
+	{name: CondNodeLocalDNSNoTrackDrift, heartbeatSwept: true},
+	{name: CondK8s135ReadinessDrift, heartbeatSwept: true},
+	{name: CondKMSv2Unhealthy, heartbeatSwept: true, stormOrder: 63},
+	{name: CgroupMemoryHighThrottle, heartbeatSwept: true, stormOrder: 65},
+	{name: CondCSIStaleGlobalMount, heartbeatSwept: true, stormOrder: 66},
+	{name: CPUThermalThrottled, heartbeatSwept: true, stormOrder: 67},
+	{name: NetstackDropPressure, heartbeatSwept: true, stormOrder: 68},
+	{name: CNIInterfaceReclaimed, heartbeatSwept: true, stormOrder: 69},
+	{name: StorageThinPoolPressure, heartbeatSwept: true, thinPool: true, stormOrder: 70},
+	{name: GPUPCIeDegraded, heartbeatSwept: true, stormOrder: 71},
+	{name: ContainerdSnapshotterWedged, heartbeatSwept: true, hangOrder: 32, stormOrder: 72},
+	{name: ContainerEphemeralBloat, heartbeatSwept: true, stormOrder: 73},
+	{name: SystemSliceOOMPressure, heartbeatSwept: true, stormOrder: 74},
+	{name: RDMAFabricDegraded, heartbeatSwept: true, stormOrder: 75},
+	{name: GPUFabricDegraded, heartbeatSwept: true, stormOrder: 76},
+	{name: StorageFabricDegraded, heartbeatSwept: true, storageFabric: true, stormOrder: 77},
+	{name: RAIDArrayDegraded, heartbeatSwept: true, stormOrder: 78},
+	{name: CgroupFrozenWedge, heartbeatSwept: true, stormOrder: 79},
+	{name: PodCgroupPidsPressure, heartbeatSwept: true, stormOrder: 80},
+	{name: KernelModulesMissing, heartbeatSwept: true, hangOrder: 33, stormOrder: 81},
+	{name: NodeRebootRequired, heartbeatSwept: true},
+	{name: SwapThrashing, heartbeatSwept: true, stormOrder: 82},
+	{name: WorkloadIdentityProxyDegraded, heartbeatSwept: true},
+	{name: KernelDeadlock, hangOrder: 4, stormOrder: 43},
+	{name: ClusterNetworkProblems, stormOrder: 6, partitionOrder: 2},
+	{name: HostNetworkProblem, stormOrder: 7, partitionOrder: 3},
+	{name: ClusterNetworkProblem, stormOrder: 8, partitionOrder: 4},
+	{name: "MemoryPressure", stormOrder: 9},
+	{name: "DiskPressure", stormOrder: 10},
+	{name: "NetworkUnavailable", stormOrder: 11},
+	{name: "CiliumLRPDegraded", stormOrder: 34},
+	{name: CondLocalRemediation},
+	{name: SpotTerminationPending},
 }
 
-// ClockSkewPreCordonNames are the clock-health conditions on the
-// precordon's longer fuse — ClockUnsynchronized (chrony has no
-// sync source), ClockSkewDetected (synchronized but >2s off), and
-// ClocksourceUnstable (clocksource-unstable: the underlying clocksource itself is
-// drifting/unstable — with it, the other two fire and the node's
-// whole timebase is untrustworthy, so it precordons on the same
-// longer fuse).
-var ClockSkewPreCordonNames = []string{
-	ClockUnsynchronized, ClockSkewDetected, ClocksourceUnstable,
+func collectOrdered(specs []condSpec, orderFn func(condSpec) int) []string {
+	type entry struct {
+		order int
+		name  string
+	}
+	var items []entry
+	for _, s := range specs {
+		if ord := orderFn(s); ord > 0 {
+			items = append(items, entry{order: ord, name: s.name})
+		}
+	}
+	slices.SortStableFunc(items, func(a, b entry) int {
+		return cmp.Compare(a.order, b.order)
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.name
+	}
+	return out
 }
 
-// DiskPreFailPreCordonNames is the pre-fail disk condition on its
-// own longer fuse — an ext4 metadata error or NVMe SMART pre-fail
-// indicator means the disk may still be serving, so the node gets
-// 15 minutes of corroboration (vs the 2m hang fuse) before the
-// precordon acts. Separate list for the same reason
-// ClockSkewPreCordonNames exists: the fuse differs.
-var DiskPreFailPreCordonNames = []string{
-	DiskPreFail,
-}
-
-// NetworkMountHungPreCordonNames is the hung network/FUSE mount
-// condition on its own 5-minute fuse — NFS/CIFS/FUSE/CephFS probes
-// need time to distinguish a transient server blip from a wedged
-// mount before the precordon isolates the node. Separate list for
-// the same reason ClockSkewPreCordonNames and
-// DiskPreFailPreCordonNames exist: the fuse differs (5m vs 2m/10m/15m).
-var NetworkMountHungPreCordonNames = []string{
-	CondNetworkMountHung,
-}
-
-// NodeOverloadedPreCordonNames is the PSI hysteresis load condition
-// on its own 15-minute fuse — transient load spikes clear quickly,
-// whereas a sustained NodeOverloaded condition needs pre-cordon and
-// guarded stateless pod shedding until load subsides and auto-uncordon
-// restores scheduling. Separate list for the same reason
-// DiskPreFailPreCordonNames and NetworkMountHungPreCordonNames exist.
-var NodeOverloadedPreCordonNames = []string{
-	NodeOverloaded,
-}
-
-// ThinPoolPreCordonNames is the storage thin-pool / ZFS pool exhaustion
-// condition on its own 5-minute fuse — LVM thin-pool or ZFS capacity
-// exhaustion stalls all container/LocalPV I/O, so the node is cordoned
-// after 5m of sustained pressure before workloads wedge on ENOSPC.
-var ThinPoolPreCordonNames = []string{
-	StorageThinPoolPressure,
-}
-
-// StorageFabricPreCordonNames is the storage fabric degradation condition
-// on its own 5-minute fuse — sustained iSCSI/NVMe-oF session failure
-// stalls block volume I/O on the affected worker, so the node is
-// cordoned after 5m (guarded fleet-wide against SAN outages).
-var StorageFabricPreCordonNames = []string{
-	StorageFabricDegraded,
-}
-
-// StormGateNames are the node-unhealthy conditions the
-// descheduler-storm-gate treats as "rebalancing is actively
-// harmful": while any is True (or a storm taint sits on the node)
-// the gate suppresses descheduler evictions so the descheduler
-// doesn't pile more pods onto a dying node. Includes the
-// kubelet-native MemoryPressure/DiskPressure/NetworkUnavailable,
-// the NPD network spellings, and the foreign CiliumLRPDegraded
-// (no emitter in this repo — kept because the gate must keep
-// honoring it). CiliumBPFMapPressure joins per plan: BPF-map
-// pressure degrades the CNI data path the same class as the other
-// Cilium* latches.
-var StormGateNames = []string{
-	KubeletRuntimeStall, KubeletWatchWedge, PodTeardownWedged,
-	WatchdogStale, HostNetworkProblems, ClusterNetworkProblems,
-	HostNetworkProblem, ClusterNetworkProblem,
-	"MemoryPressure", "DiskPressure", "NetworkUnavailable",
-	FilesystemReadOnly,
-	NebulaIsolated, NebulaDegraded, NebulaPMTUBlackhole,
-	KernelHungTasks, KernelSlabLeak, ClockUnsynchronized,
-	ClockSkewDetected, CalicoFelixDown, CiliumIPAMExhausted,
-	CiliumBPFMapPressure,
-	InodePressure, MemoryPSIThrashing, CgroupDyingLeak,
-	KernelResourceExhaustion, KubeletPLEGUnhealthy,
-	SystemdSessionBloat, SystemdUnresponsive, CiliumAgentDown,
-	CiliumInitStuck,
-	CiliumEnvoyDown, CiliumWGStale, "CiliumLRPDegraded",
-	CiliumMTUDrift, ConntrackPressure, JournaldUnreadable,
-	ControlPlaneCertReloadStale, DiskSlowIO,
-	ClocksourceUnstable, KernelNetShimDegraded,
-	ReadonlyFilesystem, KernelDeadlock,
-	// Wave-26 classifications: the five conditions that shipped
-	// latch-backed but unclassified. KernelPageAllocFailure and
-	// DiskBloatRunaway are hang-class (kernel OOM-adjacent /
-	// disk-filling node — cordon before read-only); the Cilium
-	// xDS reject streak and the two degraded (not partitioned)
-	// Nebula paths gate storms only.
-	KernelPageAllocFailure, DiskBloatRunaway,
-	CiliumEnvoyXDSReject, NebulaSlowpath, NebulaSiteedge,
-	NebulaMTUBlackhole,
-	// Self-healing wave: hardware corruption, GPU fatal Xid, disk
-	// pre-fail, and inotify exhaustion are all "node is degrading —
-	// do not rebalance more pods onto it" signals.
-	DiskPreFail, HardwareCorrupted, GPUHardwareError, InotifyPressure,
-	// Wave-2 self-healing additions: port/neighbor exhaustion and
-	// the two wedge conditions are all "node is degrading — do not
-	// rebalance more pods onto it" signals (the precordon members
-	// must also appear here per TestAllPreCordonConditionsInStormGate).
-	EphemeralPortPressure, NeighborTablePressure,
-	NetfilterLockWedged, CSIRegistrationWedged,
-	// Wave-3 self-healing additions.
-	MountTablePressure, EBPFResourcePressure, EtcdQuorumDegraded,
-	// Wave-4 self-healing additions: a hung network/FUSE mount
-	// (precordon invariant) and recent systemd-oomd cgroup kills
-	// within 30m both warn against rebalancing pods onto the node.
-	// CondWorkerKubeletCertExpiring (like KubeconfigCertExpiring),
-	// CondHostKernelDrift (persistent sysctl/THP drift), and
-	// CondNodeLocalDNSNoTrackDrift (like DNSResolvStale/DNSFallbackActive)
-	// stay out so they do not freeze the cluster-wide descheduler.
-	CondSystemdOOMDKill, CondNetworkMountHung,
-	// Wave-5 self-healing additions: CondKMSv2Unhealthy indicates
-	// Secret encryption is degraded on a control-plane node (like
-	// EtcdQuorumDegraded) and gates descheduler storms;
-	// CondK8s135ReadinessDrift is an upgrade-readiness posture audit
-	// and stays out so it does not freeze the cluster-wide descheduler.
-	CondKMSv2Unhealthy,
-	// NodeOverloaded joins the storm gate alongside its 15m precordon
-	// fuse: while a worker is actively overloaded, descheduler must not
-	// pile additional pods onto it.
-	NodeOverloaded,
-	// Wave-7 self-healing additions: CgroupMemoryHighThrottle gates
-	// descheduler storms (pod-level cgroup memory.high throttling +
-	// PSI pressure) without triggering HangPreCordonNames.
-	CgroupMemoryHighThrottle,
-	// Wave-8 self-healing additions: CondCSIStaleGlobalMount gates
-	// descheduler storms while a stale CSI globalmount / CSI node-plugin
-	// wedge is active on the node.
-	CondCSIStaleGlobalMount,
-	// Wave-9 self-healing additions: CPUThermalThrottled (soft
-	// PreferNoSchedule taint sync) and NetstackDropPressure (sustained
-	// netstat ListenDrops/ListenOverflows/TCPSynRetrans surge) gate
-	// descheduler storms without triggering HangPreCordonNames.
-	CPUThermalThrottled, NetstackDropPressure,
-	// Wave-10 self-healing additions: CNIInterfaceReclaimed gates
-	// descheduler storms while cilium_host/cilium_net recovers;
-	// StorageThinPoolPressure gates storms alongside its 5m precordon fuse.
-	CNIInterfaceReclaimed, StorageThinPoolPressure,
-	// Wave-11 self-healing additions: GPUPCIeDegraded gates
-	// descheduler storms without triggering HangPreCordonNames
-	// (the controller applies a soft PreferNoSchedule taint).
-	GPUPCIeDegraded,
-	// Wave-12 self-healing additions: all 5 new conditions gate
-	// descheduler storms while the node is actively degraded.
-	ContainerdSnapshotterWedged, ContainerEphemeralBloat,
-	SystemSliceOOMPressure, RDMAFabricDegraded, GPUFabricDegraded,
-	// Wave-13A self-healing additions: all 4 new conditions gate
-	// descheduler storms while the node is actively degraded.
-	StorageFabricDegraded, RAIDArrayDegraded,
-	CgroupFrozenWedge, PodCgroupPidsPressure,
-	// Wave-14A self-healing additions: missing kernel modules (precordon
-	// invariant) and sustained swap thrashing gate descheduler storms.
-	KernelModulesMissing, SwapThrashing,
-}
-
-// PartitionNames are the network-partition conditions the
-// partition-pod-evictor acts on: a node True on any of these for
-// past the grace window gets its namespace-listed pods evicted to
-// healthy peers (rate-limited, quorum-guarded).
-var PartitionNames = []string{
-	HostNetworkProblems, ClusterNetworkProblems,
-	HostNetworkProblem, ClusterNetworkProblem,
-	NebulaIsolated, NebulaPMTUBlackhole, NebulaMTUBlackhole,
+func init() {
+	heartbeatSweptSet = make(map[string]struct{}, len(condCatalog))
+	for _, s := range condCatalog {
+		if s.heartbeatSwept {
+			HeartbeatSweptNames = append(HeartbeatSweptNames, s.name)
+			heartbeatSweptSet[s.name] = struct{}{}
+		}
+		if s.clockSkew {
+			ClockSkewPreCordonNames = append(ClockSkewPreCordonNames, s.name)
+		}
+		if s.diskPreFail {
+			DiskPreFailPreCordonNames = append(DiskPreFailPreCordonNames, s.name)
+		}
+		if s.networkMountHung {
+			NetworkMountHungPreCordonNames = append(NetworkMountHungPreCordonNames, s.name)
+		}
+		if s.nodeOverloaded {
+			NodeOverloadedPreCordonNames = append(NodeOverloadedPreCordonNames, s.name)
+		}
+		if s.thinPool {
+			ThinPoolPreCordonNames = append(ThinPoolPreCordonNames, s.name)
+		}
+		if s.storageFabric {
+			StorageFabricPreCordonNames = append(StorageFabricPreCordonNames, s.name)
+		}
+	}
+	HangPreCordonNames = collectOrdered(condCatalog, func(s condSpec) int { return s.hangOrder })
+	StormGateNames = collectOrdered(condCatalog, func(s condSpec) int { return s.stormOrder })
+	PartitionNames = collectOrdered(condCatalog, func(s condSpec) int { return s.partitionOrder })
 }

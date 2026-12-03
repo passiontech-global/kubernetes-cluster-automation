@@ -9,15 +9,9 @@ import (
 	"time"
 )
 
-// heartbeatSweptSet backs AgentHeartbeatManaged — built once from
-// HeartbeatSweptNames so the freshness gate stays O(1) per probe.
-var heartbeatSweptSet = func() map[string]struct{} {
-	set := make(map[string]struct{}, len(HeartbeatSweptNames))
-	for _, name := range HeartbeatSweptNames {
-		set[name] = struct{}{}
-	}
-	return set
-}()
+// heartbeatSweptSet backs AgentHeartbeatManaged — populated in init()
+// alongside HeartbeatSweptNames so the freshness gate stays O(1) per probe.
+var heartbeatSweptSet map[string]struct{}
 
 // KuredLockAnno is the reboot-drain lock annotation kured holds on
 // the node it is draining (weave.works/kured-node-lock). L1
