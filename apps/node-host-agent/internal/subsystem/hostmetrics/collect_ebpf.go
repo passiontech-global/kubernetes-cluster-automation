@@ -6,11 +6,14 @@
 package hostmetrics
 
 import (
+	"context"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/ledger"
 )
 
 const (
@@ -69,10 +72,77 @@ func (c *Collector) ebpfSnapshot() (progs, maps int, scanned bool) {
 	return progs, maps, scanned
 }
 
+type vmallocSnapshot struct {
+	at    time.Time
+	alloc uint64
+	ok    bool
+}
+
+type ebpfJITCache struct {
+	mu   sync.Mutex
+	snap vmallocSnapshot
+	sf   ledger.Singleflight[vmallocSnapshot]
+}
+
+// ebpfVMallocAlloc returns the cached bpf_jit_alloc_exec sum from
+// /proc/vmallocinfo, refreshing at most once per EBPFScanInterval via
+// singleflight so scrapes and kernelfail share one vmap scan.
+func (c *Collector) ebpfVMallocAlloc(interval time.Duration) (uint64, bool) {
+	if c.cfg.ProcRoot == "" {
+		return 0, false
+	}
+	now := c.cfg.Clock.Now()
+	c.ebpf.mu.Lock()
+	if !c.ebpf.snap.at.IsZero() && interval > 0 {
+		if age := now.Sub(c.ebpf.snap.at); age >= 0 && age < interval {
+			alloc, ok := c.ebpf.snap.alloc, c.ebpf.snap.ok
+			c.ebpf.mu.Unlock()
+			return alloc, ok
+		}
+	}
+	c.ebpf.mu.Unlock()
+
+	snap, err := c.ebpf.sf.Do(context.Background(), func(context.Context) (vmallocSnapshot, error) {
+		c.ebpf.mu.Lock()
+		if !c.ebpf.snap.at.IsZero() && interval > 0 {
+			if age := c.cfg.Clock.Now().Sub(c.ebpf.snap.at); age >= 0 && age < interval {
+				s := c.ebpf.snap
+				c.ebpf.mu.Unlock()
+				return s, nil
+			}
+		}
+		c.ebpf.mu.Unlock()
+
+		alloc, ok := kernelfail.SumVMallocBPFExec(c.cfg.ProcRoot)
+		s := vmallocSnapshot{
+			at:    c.cfg.Clock.Now(),
+			alloc: alloc,
+			ok:    ok,
+		}
+		c.ebpf.mu.Lock()
+		c.ebpf.snap = s
+		c.ebpf.mu.Unlock()
+		return s, nil
+	})
+	if err != nil {
+		return 0, false
+	}
+	return snap.alloc, snap.ok
+}
+
 // ebpfJITUsage reads bpf_jit_alloc_exec allocations from /proc/vmallocinfo
-// and the /proc/sys/net/core/bpf_jit_limit ceiling under ProcRoot.
+// (60s singleflight cached) and the /proc/sys/net/core/bpf_jit_limit ceiling
+// under ProcRoot.
 func (c *Collector) ebpfJITUsage() (allocBytes, limitBytes uint64, ok bool) {
-	return kernelfail.ReadEBPFJITUsage(c.cfg.ProcRoot)
+	limit, ok := kernelfail.ReadBPFJITLimit(c.cfg.ProcRoot)
+	if !ok {
+		return 0, 0, false
+	}
+	alloc, ok := c.ebpfVMallocAlloc(c.cfg.EBPFScanInterval)
+	if !ok {
+		return 0, 0, false
+	}
+	return alloc, limit, true
 }
 
 // collectEBPF emits the unique-id counts — 0 is real data (a node

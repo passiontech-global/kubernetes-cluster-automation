@@ -185,10 +185,13 @@ type Config struct {
 }
 
 func (c *Config) applyDefaults() {
-	// -1,-1 opts out of chown; the zero value means the script's
-	// 4294967294 — chown to root was never a supported mode.
-	if c.OwnerUID == 0 && c.OwnerGID == 0 {
-		c.OwnerUID, c.OwnerGID = ccOwner, ccOwner
+	// -1,-1 opts out of chown; a zero UID or GID independently defaults
+	// to 4294967294 — chown to root was never a supported mode.
+	if c.OwnerUID == 0 {
+		c.OwnerUID = ccOwner
+	}
+	if c.OwnerGID == 0 {
+		c.OwnerGID = ccOwner
 	}
 	if c.Mode == 0 {
 		c.Mode = ccPerm

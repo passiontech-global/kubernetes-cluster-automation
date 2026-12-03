@@ -24,6 +24,13 @@ func isNodeDepsStagingDir(name string) bool {
 		strings.HasPrefix(name, ".oci-work-")
 }
 
+// isNodeDepsSnapshotDir excludes dot-dirs and staging dirs from
+// top-level cap eviction (both from being deleted and from counting
+// as the protected newest snapshot).
+func isNodeDepsSnapshotDir(name string) bool {
+	return !strings.HasPrefix(name, ".") && !isNodeDepsStagingDir(name)
+}
+
 // isNodeDepsLockFile reports whether a depth-1 regular file under
 // node-deps is a ci-tool lock or staging temp file.
 func isNodeDepsLockFile(name string) bool {
@@ -138,8 +145,8 @@ func (p *Pruner) pruneNodeDepsRoot(ctx context.Context, scRoot *os.Root, cfg Con
 	}
 
 	if snapshotDirs >= 2 {
-		rem := p.capOpenTopLevelDirsRoot(ctx, dirRoot, "node-deps",
-			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, log)
+		rem := p.capFilteredTopLevelDirsRoot(ctx, dirRoot, "node-deps",
+			cfg.NodeDepsHighMark, cfg.NodeDepsLowMark, true, isNodeDepsSnapshotDir, log)
 		if ctx.Err() != nil {
 			return 0, false
 		}

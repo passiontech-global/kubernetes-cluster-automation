@@ -335,9 +335,9 @@ func TestROPVCMounts(t *testing.T) {
 			"/dev/sdd1 /var/lib/k0s/kubelet/pods/pod1/volumes/"+
 			"kubernetes.io~secret-token ext4 ro 0 0\n"+
 			"/dev/sde1 /etc/other xfs ro 0 0\n")
-	ros := f.r.roPVCMounts()
-	if len(ros) != 2 {
-		t.Fatalf("roPVCMounts=%v want 2 (secret excluded, /etc excluded)", ros)
+	ros, ok := f.r.roPVCMounts()
+	if !ok || len(ros) != 2 {
+		t.Fatalf("roPVCMounts=%v ok=%v want 2,true (secret excluded, /etc excluded)", ros, ok)
 	}
 	f.r.updateFSReadonlyEvidence()
 	if _, err := os.Stat(filepath.Join(f.deps.StateDir,
@@ -352,6 +352,45 @@ func TestROPVCMounts(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f2.deps.StateDir,
 		"state-fs-readonly")); err != nil {
 		t.Fatal("fs-readonly latch missing from kmsg marker")
+	}
+
+	// H24: LastByMountPoint (stacked rw over ro) + unreadable mounts skips Exit
+	// + backward clock step preserves kmsg-fs-error.
+	f3 := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f3.deps.Clock.Set(func() time.Time { return now })
+	proc1Dir := filepath.Join(f3.deps.ProcRoot, "1")
+	mountsFile := filepath.Join(proc1Dir, "mounts")
+	// Enter via ro mount first.
+	testutil.WriteFile(t, mountsFile,
+		"/dev/sdb1 /var/openebs/local/pvc-def ext4 ro,relatime 0 0\n")
+	f3.r.updateFSReadonlyEvidence()
+	if !f3.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+		t.Fatal("setup: expected LatchFSReadonly to exist")
+	}
+	// If mounts are unreadable, Exit must be skipped (latch stays).
+	if err := os.Remove(mountsFile); err != nil {
+		t.Fatal(err)
+	}
+	f3.r.updateFSReadonlyEvidence()
+	if !f3.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+		t.Fatal("unreadable mounts falsely exited LatchFSReadonly")
+	}
+	// Stacked rw remount over earlier ro entry -> LastByMountPoint sees rw and exits!
+	testutil.WriteFile(t, mountsFile,
+		"/dev/sdb1 /var/openebs/local/pvc-def ext4 ro,relatime 0 0\n"+
+			"/dev/sdb1 /var/openebs/local/pvc-def ext4 rw,relatime 0 0\n")
+	f3.r.updateFSReadonlyEvidence()
+	if f3.r.deps.Store.Exists(latchdefs.LatchFSReadonly) {
+		t.Fatal("stacked rw over ro (LastByMountPoint) did not exit LatchFSReadonly")
+	}
+
+	// Backward clock step (age < 0) must NOT delete kmsg-fs-error.
+	kmsgErrFile := filepath.Join(f3.deps.StateDir, kmsgFsErrorFile)
+	testutil.WriteFile(t, kmsgErrFile, strconv.FormatInt(now.Add(time.Minute).Unix(), 10)+" ext4\n")
+	f3.r.updateFSReadonlyEvidence()
+	if _, err := os.Stat(kmsgErrFile); err != nil {
+		t.Fatalf("backward clock step deleted kmsg-fs-error: %v", err)
 	}
 }
 

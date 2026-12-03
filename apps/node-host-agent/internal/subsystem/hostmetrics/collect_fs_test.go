@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 )
 
 // --- H3 + H7: filesystem inode stats + hung-mount probe ---
@@ -224,5 +226,65 @@ func TestFilesystemProbeRecoversAfterHang(t *testing.T) {
 	if v, ok := metricValue(t, c,
 		"node_host_agent_filesystem_inodes_total", mnt); !ok || v != 100 {
 		t.Fatalf("inodes_total=%v ok=%v want 100 after recovery", v, ok)
+	}
+}
+
+func TestStalledOrEIOMountSuppressesLatchExit(t *testing.T) {
+	// H24: 1-of-3 stalled or EIO mount must suppress Exit for BOTH
+	// LatchFilesystemReadonly and LatchInodePressure, while ENOENT on
+	// an absent optional mount still allows healthy siblings to clear.
+	for _, failCase := range []string{"eio", "stalled"} {
+		t.Run(failCase, func(t *testing.T) {
+			cfg, dirs := fixture(t)
+			cfg.FilesystemTargets = []string{"/mnt/a", "/mnt/b", "/mnt/c"}
+			c := New(cfg)
+			c.state.Enter(latchdefs.LatchFilesystemReadonly, "ro")
+			c.state.Enter(latchdefs.LatchInodePressure, "inodes")
+
+			release := make(chan struct{})
+			defer close(release)
+			c.cfg.statfsFn = func(path string, st *unix.Statfs_t) error {
+				if path == "/mnt/c" {
+					if failCase == "eio" {
+						return unix.EIO
+					}
+					<-release
+					return unix.EIO
+				}
+				st.Files = 1000
+				st.Ffree = 900
+				return nil
+			}
+			c.Latches().refreshLatches(context.Background())
+
+			if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchFilesystemReadonly)); err != nil {
+				t.Fatalf("LatchFilesystemReadonly exited despite %s mount: %v", failCase, err)
+			}
+			if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchInodePressure)); err != nil {
+				t.Fatalf("LatchInodePressure exited despite %s mount: %v", failCase, err)
+			}
+		})
+	}
+
+	// ENOENT on /mnt/c is an absent optional mount -> healthy siblings clear latches.
+	cfg, dirs := fixture(t)
+	cfg.FilesystemTargets = []string{"/mnt/a", "/mnt/b", "/mnt/c"}
+	c := New(cfg)
+	c.state.Enter(latchdefs.LatchFilesystemReadonly, "ro")
+	c.state.Enter(latchdefs.LatchInodePressure, "inodes")
+	c.cfg.statfsFn = func(path string, st *unix.Statfs_t) error {
+		if path == "/mnt/c" {
+			return unix.ENOENT
+		}
+		st.Files = 1000
+		st.Ffree = 900
+		return nil
+	}
+	c.Latches().refreshLatches(context.Background())
+	if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchFilesystemReadonly)); !os.IsNotExist(err) {
+		t.Fatalf("LatchFilesystemReadonly did not exit when absent mount returned ENOENT (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchInodePressure)); !os.IsNotExist(err) {
+		t.Fatalf("LatchInodePressure did not exit when absent mount returned ENOENT (err=%v)", err)
 	}
 }

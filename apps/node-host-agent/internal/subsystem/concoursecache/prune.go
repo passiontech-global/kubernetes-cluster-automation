@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -174,6 +175,8 @@ func (p *Pruner) collapseEmptyDirBlocksRoot(ctx context.Context, dirRoot *os.Roo
 	if keepRemaining {
 		remaining = make([]dirBlockInfo, 0, len(dirs))
 	}
+	batch := newDirFDBatch(dirRoot, 128)
+	defer batch.close()
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
 		if ctx.Err() != nil {
@@ -182,7 +185,12 @@ func (p *Pruner) collapseEmptyDirBlocksRoot(ctx context.Context, dirRoot *os.Roo
 			}
 			break
 		}
-		if err := unlinkRootNoFollow(dirRoot, d.path, unix.AT_REMOVEDIR); err == nil {
+		err := batch.unlink(d.path, unix.AT_REMOVEDIR)
+		if isPermErr(err) {
+			batch.chmodDirWritable(path.Dir(d.path))
+			err = batch.unlink(d.path, unix.AT_REMOVEDIR)
+		}
+		if err == nil {
 			n++
 			freed += d.blocks
 		} else if keepRemaining {
@@ -223,9 +231,13 @@ func (p *Pruner) capTopLevelDirsRoot(ctx context.Context, scRoot *os.Root, bucke
 }
 
 func (p *Pruner) capOpenTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, bucket string, high, low int64, writable bool, log *slog.Logger) uint64 {
+	return p.capFilteredTopLevelDirsRoot(ctx, dirRoot, bucket, high, low, writable, nil, log)
+}
+
+func (p *Pruner) capFilteredTopLevelDirsRoot(ctx context.Context, dirRoot *os.Root, bucket string, high, low int64, writable bool, includeTopDir func(string) bool, log *slog.Logger) uint64 {
 	// ONE walk gives the bucket du, every first-level dir's share, and
-	// the oldest-first dir list — avoiding a second ReadDir+Stat pass.
-	sz, perDir, topDirs := diskUsageAndTopDirsRoot(ctx, dirRoot)
+	// the oldest-first candidate dir list — avoiding a second ReadDir+Stat pass.
+	sz, perDir, topDirs := diskUsageAndFilteredTopDirsRoot(ctx, dirRoot, includeTopDir)
 	return p.trimTopLevelDirsRoot(ctx, dirRoot, bucket, sz, perDir, topDirs, high, low, writable, log)
 }
 
@@ -349,12 +361,18 @@ func (p *Pruner) pruneAndCapTopLevelDirsRoot(ctx context.Context, scRoot *os.Roo
 	if ageDeleted > 0 {
 		removedTop = make(map[string]bool)
 		var emptyDirs int
+		batch := newDirFDBatch(dirRoot, 128)
 		for i := len(dirs) - 1; i >= 0; i-- {
 			if ctx.Err() != nil {
 				break
 			}
 			d := dirs[i]
-			if err := unlinkRootNoFollow(dirRoot, d.path, unix.AT_REMOVEDIR); err == nil {
+			err := batch.unlink(d.path, unix.AT_REMOVEDIR)
+			if isPermErr(err) {
+				batch.chmodDirWritable(path.Dir(d.path))
+				err = batch.unlink(d.path, unix.AT_REMOVEDIR)
+			}
+			if err == nil {
 				emptyDirs++
 				sz -= d.blocks
 				perDir[d.top] -= d.blocks
@@ -363,6 +381,7 @@ func (p *Pruner) pruneAndCapTopLevelDirsRoot(ctx context.Context, scRoot *os.Roo
 				}
 			}
 		}
+		batch.close()
 		if emptyDirs > 0 {
 			log.Info("empty dirs pruned", "bucket", bucket, "dirs", emptyDirs)
 		}

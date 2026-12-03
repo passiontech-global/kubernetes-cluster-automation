@@ -176,19 +176,22 @@ type Config struct {
 	// shadow it outright — precedence inversion). The zero value
 	// means "nothing env-protected", so hand-built Configs keep
 	// the old conf-wins-everything behavior.
-	envSet        guardEnvSet
-	Mode          string        // dry-run | enforce
-	GapMin        int64         // rv-gap wedge threshold
-	FailCycles    int           // consecutive gap>GapMin OR query-fail → drain
-	FrozenCycles  int           // consecutive frozen rv_cache → drain
-	RecoverCycles int           // consecutive fresh → re-enable
-	TCPTimeout    time.Duration // TCP preflight deadline
-	QueryTimeout  time.Duration // per-query deadline
-	TokenFile     string        // bearer token for API queries ("" = none)
-	CAFile        string        // CA bundle for backend TLS verification
-	InsecureTLS   bool          // skip backend cert verification (mirrors curl -sk)
-	LivePath      string        // consistent-read URL path+query
-	CachePath     string        // cached-read URL path+query
+	envSet              guardEnvSet
+	fromEnv             bool
+	staticsFromWatchdog bool
+	watchdogStatics     []StaticBackend
+	Mode                string        // dry-run | enforce
+	GapMin              int64         // rv-gap wedge threshold
+	FailCycles          int           // consecutive gap>GapMin OR query-fail → drain
+	FrozenCycles        int           // consecutive frozen rv_cache → drain
+	RecoverCycles       int           // consecutive fresh → re-enable
+	TCPTimeout          time.Duration // TCP preflight deadline
+	QueryTimeout        time.Duration // per-query deadline
+	TokenFile           string        // bearer token for API queries ("" = none)
+	CAFile              string        // CA bundle for backend TLS verification
+	InsecureTLS         bool          // skip backend cert verification (mirrors curl -sk)
+	LivePath            string        // consistent-read URL path+query
+	CachePath           string        // cached-read URL path+query
 	// Base.WatchdogStateDir, when non-empty and present on disk,
 	// receives the apibe-gap-*/state-apiserver-backend-stale-*
 	// compat files.
@@ -323,6 +326,38 @@ func New(cfg Config, reg prometheus.Registerer) (*Prober, error) {
 		// render lands AFTER the agent starts on api-lb VMs).
 		cfg.GuardSrc = NewGuardReloader(cfg.GuardConfPath, GuardDefaults{})
 	}
+	if cfg.fromEnv {
+		if cfg.GuardSrc.Reloader != nil && cfg.GuardSrc.Path != "" {
+			// Live guard reloader is active: keep only explicit env
+			// overrides + compiled defaults in p.cfg so removing keys
+			// or backends from guard.conf reverts cleanly instead of
+			// staying pinned to startup conf values.
+			if !cfg.envSet.socket {
+				cfg.SocketPath = defaultSocketPath
+			}
+			if !cfg.envSet.backend {
+				cfg.BackendName = defaultBackendName
+			}
+			if !cfg.envSet.companions {
+				cfg.CompanionBackends = nil
+			}
+			if !cfg.envSet.mode {
+				cfg.Mode = ModeDryRun
+			}
+			if !cfg.envSet.tokenFile {
+				cfg.TokenFile = defaultTokenFile
+			}
+			if !cfg.envSet.caFile {
+				cfg.CAFile = defaultCAFile
+			}
+			cfg.StaticBackends = nil
+		} else if cfg.WatchdogSrc != nil && cfg.staticsFromWatchdog {
+			cfg.StaticBackends = nil
+		}
+		if cfg.WatchdogSrc != nil {
+			cfg.watchdogStatics = nil
+		}
+	}
 	p := &Prober{cfg: cfg, states: map[string]*backendState{}}
 
 	if cfg.HTTPClient != nil {
@@ -392,6 +427,9 @@ func (p *Prober) Run(ctx context.Context) {
 // back to HTTP/1.1).
 func baseTransport(tlsCfg *tls.Config) *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// tcpPreflight dials backend IPs directly; clear Proxy so
+	// HTTPS_PROXY/HTTP_PROXY cannot hijack direct apiserver probes.
+	tr.Proxy = nil
 	tr.TLSClientConfig = tlsCfg
 	tr.IdleConnTimeout = 90 * time.Second
 	return tr

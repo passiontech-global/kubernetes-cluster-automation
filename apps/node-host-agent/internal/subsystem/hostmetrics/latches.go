@@ -27,7 +27,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -83,11 +82,16 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	// FS targets once, populate the non-blocking Collect cache, and
 	// update the latches from the same statfs answers.
 	probes := c.refreshFSProbes()
-	anyRO, probed := false, false
+	anyRO, probed, inconclusive := false, false, false
 	var ie fsInodeEvidence
 	for _, mount := range c.cfg.FilesystemTargets {
 		pr := probes[mount]
 		if !pr.ok {
+			if !pr.notExist {
+				// Stalled or non-ENOENT error (e.g. EIO): suppress Exit
+				// so healthy sibling mounts cannot clear an active alert.
+				inconclusive = true
+			}
 			continue
 		}
 		probed = true
@@ -96,7 +100,10 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 			anyRO = true
 		}
 	}
-	c.updateFSReadonlyLatch(anyRO, probed)
+	c.updateFSReadonlyLatch(anyRO, probed && !inconclusive)
+	if inconclusive {
+		ie.probed++
+	}
 	c.updateInodePressureLatch(ie)
 	// Refresh the bounded LocalPV du walk off the scrape hotpath.
 	c.refreshLocalPV()
@@ -122,73 +129,11 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	c.kf.Refresh(ctx)
 	// BUG-H6: while a latch stays held keep its mtime fresh so the
 	// janitor's LatchMaxAge reap can't retire an active signal.
-	for _, name := range []string{
-		latchdefs.LatchNodeOverloaded,
-		latchdefs.LatchFilesystemReadonly,
-		latchdefs.LatchNebulaCertExpiring,
-		latchdefs.LatchKernelKeysPressure,
-		latchdefs.LatchInodePressure,
-		// kernelfail maintained latches — same reap protection.
-		latchdefs.LatchFSReadonly,
-		latchdefs.LatchPIDFDPressure,
-		latchdefs.LatchClockSkew,
-		// Held latches minted elsewhere share the same reap
-		// exposure: kubeconfig-cert-expiring is controllerhygiene's
-		// signal and cpu-steal-pressure is the steal-guard's — a
-		// touch here costs one stat per tick and keeps an active
-		// episode from being reaped as stale.
-		latchdefs.LatchKubeconfigCertExpiring,
-		latchdefs.LatchCPUStealPressure,
-		// The kernel-pressure + clocksource evidence latches the
-		// kmsg drain mints (ensureStateLatch refreshes only when the
-		// signature recurs; a sustained condition that has gone
-		// QUIET in kmsg but stays latched must still survive the
-		// reap), and workerhygiene's MTU-drift + apiprober's
-		// per-backend stale family — consumers key on those files
-		// staying present for as long as the condition holds.
-		latchdefs.LatchPageAllocFailure,
-		latchdefs.LatchClocksourceUnstable,
-		latchdefs.LatchCiliumMTUDrift,
-		// Hysteresis latches — mtime must stay fresh across quiet ticks
-		// in the hysteresis/clean-hold band or when cached scans skip
-		// the kernelfail updater.
-		latchdefs.LatchConntrackPressure,
-		latchdefs.LatchEBPFPressure,
-		latchdefs.LatchNeighborPressure,
-		latchdefs.LatchHostNetworkProblems,
-		latchdefs.LatchHostKernelDrift,
-		// Wave-5 latches — K5 readiness drift and K10 KMSv2 unhealthy.
-		latchdefs.LatchK8s135ReadinessDrift,
-		latchdefs.LatchKMSv2Unhealthy,
-		// Wave-9 latches — thermal throttling and netstack drop pressure.
-		latchdefs.LatchCPUThermalThrottled,
-		latchdefs.LatchNetstackDropPressure,
-		// Wave-10 latches — storage thin-pool / ZFS capacity pressure.
-		latchdefs.LatchStorageThinPoolPressure,
-		// Wave-11 latches — GPU PCIe link downgrade.
-		latchdefs.LatchGPUPCIeDegraded,
-		// Wave-12 latches — system.slice OOM, RDMA fabric, GPU fabric.
-		latchdefs.LatchSystemSliceOOMPressure,
-		latchdefs.LatchRDMAFabricDegraded,
-		latchdefs.LatchGPUFabricDegraded,
-		// Wave-13A latches — block storage fabric and software RAID.
-		latchdefs.LatchStorageFabricDegraded,
-		latchdefs.LatchRAIDArrayDegraded,
-	} {
+	// Restrict strictly to hostmetrics-owned latches that have an active
+	// exit/reconcile path (never touch LatchClocksourceUnstable,
+	// LatchPageAllocFailure, or foreign subsystem latches).
+	for _, name := range hostmetricsOwnedTouchLatches {
 		p := c.state.Path(name)
-		if fi, err := os.Stat(p); err == nil {
-			now := c.cfg.Clock.Now()
-			if cerr := fsx.TouchIfDue(p, fi, now,
-				latchdefs.LatchTouchMinInterval); cerr != nil {
-				logger().Debug("hostmetrics: latch touch failed",
-					"path", p, "error", cerr)
-			}
-		}
-	}
-	// The apiprober stale family is parameterized per backend IP
-	// (state-apiserver-backend-stale-<ip-dashed>) — glob the family
-	// instead of naming members.
-	for _, p := range snapStaleLatchPaths(c.state.Dir) {
 		if fi, err := os.Stat(p); err == nil {
 			now := c.cfg.Clock.Now()
 			if cerr := fsx.TouchIfDue(p, fi, now,
@@ -200,19 +145,40 @@ func (l *Latches) refreshLatches(ctx context.Context) {
 	}
 }
 
-// snapStaleLatchPaths globs the state-apiserver-backend-stale-*
-// family in dir — empty when the dir is "" (a bare-pattern glob
-// would resolve against the process CWD).
-func snapStaleLatchPaths(dir string) []string {
-	if dir == "" {
-		return nil
-	}
-	paths, err := filepath.Glob(filepath.Join(dir,
-		latchdefs.LatchFilePrefix+latchdefs.LatchAPIServerBackendStalePrefix+"*"))
-	if err != nil {
-		return nil
-	}
-	return paths
+var hostmetricsOwnedTouchLatches = []string{
+	latchdefs.LatchNodeOverloaded,
+	latchdefs.LatchFilesystemReadonly,
+	latchdefs.LatchNebulaCertExpiring,
+	latchdefs.LatchKernelKeysPressure,
+	latchdefs.LatchInodePressure,
+	// kernelfail-maintained latches — same reap protection.
+	latchdefs.LatchFSReadonly,
+	latchdefs.LatchPIDFDPressure,
+	latchdefs.LatchClockSkew,
+	latchdefs.LatchCPUStealPressure,
+	// Hysteresis latches — mtime must stay fresh across quiet ticks
+	// in the hysteresis/clean-hold band or when cached scans skip
+	// the kernelfail updater.
+	latchdefs.LatchEBPFPressure,
+	latchdefs.LatchNeighborPressure,
+	latchdefs.LatchHostNetworkProblems,
+	latchdefs.LatchHostKernelDrift,
+	// Wave-5 latch — K5 readiness drift.
+	latchdefs.LatchK8s135ReadinessDrift,
+	// Wave-9 latches — thermal throttling and netstack drop pressure.
+	latchdefs.LatchCPUThermalThrottled,
+	latchdefs.LatchNetstackDropPressure,
+	// Wave-10 latch — storage thin-pool / ZFS capacity pressure.
+	latchdefs.LatchStorageThinPoolPressure,
+	// Wave-11 latch — GPU PCIe link downgrade.
+	latchdefs.LatchGPUPCIeDegraded,
+	// Wave-12 latches — system.slice OOM, RDMA fabric, GPU fabric.
+	latchdefs.LatchSystemSliceOOMPressure,
+	latchdefs.LatchRDMAFabricDegraded,
+	latchdefs.LatchGPUFabricDegraded,
+	// Wave-13A latches — block storage fabric and software RAID.
+	latchdefs.LatchStorageFabricDegraded,
+	latchdefs.LatchRAIDArrayDegraded,
 }
 
 // --- kernel-keys-pressure: /proc/key-users kernel keyring quota ---

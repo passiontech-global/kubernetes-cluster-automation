@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"golang.org/x/sys/unix"
 )
 
 // ccSparseFile writes a sparse file — 1 byte, a 1MiB hole, 1 byte —
@@ -133,5 +134,89 @@ func TestEntryBlocksSparseNeverFallsBackToApparent(t *testing.T) {
 	if got := entryBlocks(fi); got != want {
 		t.Fatalf("entryBlocks = %d want %d (apparent size %d)",
 			got, want, fi.Size())
+	}
+}
+
+func TestDirFDBatchCachesEvictsAndRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"00", "01", "02", "03"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, sub, "data"), []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "escape")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "victim"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "symdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "victim"), filepath.Join(dir, "00", "symfile")); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := openDirRootNoSymlink(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Use limit=2 across 4 shards so FIFO eviction + re-open are exercised.
+	batch := newDirFDBatch(root, 2)
+	defer batch.close()
+
+	for _, sub := range []string{"00", "01", "02", "03"} {
+		rel := filepath.ToSlash(filepath.Join(sub, "data"))
+		var got string
+		if err := batch.openNoFollowFile(rel, func(fd int, _ *unix.Stat_t) error {
+			var buf [16]byte
+			n, rerr := unix.Read(fd, buf[:])
+			if rerr != nil {
+				return rerr
+			}
+			got = string(buf[:n])
+			return nil
+		}); err != nil {
+			t.Fatalf("openNoFollowFile(%s): %v", rel, err)
+		}
+		if got != "payload" {
+			t.Fatalf("read %s = %q, want payload", rel, got)
+		}
+	}
+	if len(batch.fds) > 2 {
+		t.Fatalf("cached dir fds = %d, exceeds limit 2", len(batch.fds))
+	}
+
+	// Reject symlinked dir and symlinked file without touching outside target.
+	if err := batch.unlink("symdir/victim", 0); err == nil {
+		t.Fatal("expected symlink dir unlink to fail")
+	}
+	if err := batch.openNoFollowFile("00/symfile", func(int, *unix.Stat_t) error { return nil }); err == nil {
+		t.Fatal("expected symlink file open to fail")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "victim")); err != nil {
+		t.Fatalf("outside victim touched unexpectedly: %v", err)
+	}
+
+	// Unlink regular files and collapse empty shard dirs (testing AT_REMOVEDIR eviction).
+	for _, sub := range []string{"00", "01", "02", "03"} {
+		if err := batch.unlink(sub+"/data", 0); err != nil {
+			t.Fatalf("unlink %s/data: %v", sub, err)
+		}
+		if sub == "00" {
+			_ = unix.Unlinkat(func() int { fd, _ := batch.dirFD("00"); return fd }(), "symfile", 0)
+		}
+		if err := batch.unlink(sub, unix.AT_REMOVEDIR); err != nil {
+			t.Fatalf("rmdir %s: %v", sub, err)
+		}
+		if _, cached := batch.fds[sub]; cached {
+			t.Fatalf("dir %s still cached after AT_REMOVEDIR", sub)
+		}
 	}
 }

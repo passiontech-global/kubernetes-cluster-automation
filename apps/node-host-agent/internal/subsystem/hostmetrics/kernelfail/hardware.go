@@ -414,6 +414,8 @@ func (r *Runner) writeHardwareProm(corruptedKB uint64, corruptedOK bool,
 		b.GaugeLabels("node_agent_edac_uncorrectable_errors",
 			"EDAC uncorrectable-error count per memory controller — growth is unrepairable RAM damage.",
 			fmt.Sprintf("mc=%q", mc.name), float64(mc.ue))
+	}
+	for _, mc := range eds {
 		b.GaugeLabels("node_agent_edac_correctable_errors",
 			"EDAC correctable-error count per memory controller — trend-only; sustained growth precedes UE.",
 			fmt.Sprintf("mc=%q", mc.name), float64(mc.ce))

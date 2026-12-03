@@ -6,7 +6,6 @@ package concoursecache
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -16,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/domain/concourse"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 )
 
@@ -85,35 +83,49 @@ func goBuildEntryKind(name string) byte {
 	return 0
 }
 
-// goBuildReferencedOutputRoot parses a "-a" index record opened with
-// O_RDONLY|O_NOFOLLOW|O_NONBLOCK + Fstat S_IFREG check inside dirRoot,
+// goBuildBatchDirLimit holds "." plus all 256 hex shards ("00".."ff") open
+// during a single go-build prune pass so repeated openat/unlinkat calls avoid
+// re-walking dirRoot per file.
+const goBuildBatchDirLimit = 260
+
+// goBuildReferencedOutputBatch parses a "-a" index record opened with
+// O_RDONLY|O_NOFOLLOW|O_NONBLOCK + Fstat S_IFREG check via batch,
 // and returns the root-relative "-d" output path it references.
 // ok=false for symlinks, FIFOs, directories, or malformed records.
-func goBuildReferencedOutputRoot(dirRoot *os.Root, indexRel string) (string, bool) {
+func goBuildReferencedOutputBatch(batch *dirFDBatch, indexRel string) (string, bool) {
+	var dpath string
+	var ok bool
+	if err := batch.openNoFollowFile(indexRel, func(fd int, st *unix.Stat_t) error {
+		dpath, ok = parseGoBuildIndexFD(fd, st)
+		return nil
+	}); err != nil {
+		return "", false
+	}
+	return dpath, ok
+}
+
+func parseGoBuildIndexFD(fd int, st *unix.Stat_t) (string, bool) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "", false
+	}
+	defer hostexec.DropPageCacheFD(fd)
 	var buf [goBuildIndexLen + 1]byte
 	n := 0
-	err := concourse.WithNoFollowRootFD(dirRoot, indexRel, true, func(fd int, st *unix.Stat_t) error {
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			return fmt.Errorf("%s: not a regular file", indexRel)
+	for n < len(buf) {
+		r, rerr := unix.Read(fd, buf[n:])
+		if r > 0 {
+			n += r
+			continue
 		}
-		defer hostexec.DropPageCacheFD(fd)
-		for n < len(buf) {
-			r, rerr := unix.Read(fd, buf[n:])
-			if r > 0 {
-				n += r
-				continue
-			}
-			if rerr == unix.EINTR {
-				continue
-			}
-			if rerr != nil {
-				return rerr
-			}
-			break
+		if rerr == unix.EINTR {
+			continue
 		}
-		return nil
-	})
-	if err != nil || n != goBuildIndexLen {
+		if rerr != nil {
+			return "", false
+		}
+		break
+	}
+	if n != goBuildIndexLen {
 		return "", false
 	}
 	rec := buf[:goBuildIndexLen]
@@ -139,6 +151,9 @@ func goBuildReferencedOutputRoot(dirRoot *os.Root, indexRel string) (string, boo
 // allocated block bytes and ok=true when the walk finished uncancelled.
 func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, bucket string, cfg Config, log *slog.Logger) (uint64, bool) {
 	now := p.cfg.Clock.Now()
+	batch := newDirFDBatch(dirRoot, goBuildBatchDirLimit)
+	defer batch.close()
+
 	var ageDeleted, ageFailed int
 	var ageFreed int64
 	var ageErr error
@@ -177,7 +192,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 				// Index entries prune like any other file — but only
 				// survivors may shield their "-d" outputs this pass.
 				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
-					if rerr := unlinkRootNoFollow(dirRoot, rel, 0); rerr == nil {
+					if rerr := batch.unlink(rel, 0); rerr == nil {
 						ageDeleted++
 						ageFreed += int64(blocks)
 						return nil
@@ -197,7 +212,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 				dataFiles = append(dataFiles, cf)
 			default:
 				if now.Sub(info.ModTime()) > cfg.GoBuildMaxAge {
-					if rerr := unlinkRootNoFollow(dirRoot, rel, 0); rerr == nil {
+					if rerr := batch.unlink(rel, 0); rerr == nil {
 						ageDeleted++
 						ageFreed += int64(blocks)
 						return nil
@@ -243,7 +258,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		if cerr := ctx.Err(); cerr != nil {
 			return 0, false
 		}
-		if dpath, ok := goBuildReferencedOutputRoot(dirRoot, ip); ok {
+		if dpath, ok := goBuildReferencedOutputBatch(batch, ip); ok {
 			protected[dpath] = struct{}{}
 		}
 	}
@@ -258,7 +273,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 			continue
 		}
 		if now.Sub(df.modTime) > cfg.GoBuildMaxAge {
-			if rerr := unlinkRootNoFollow(dirRoot, df.path, 0); rerr == nil {
+			if rerr := batch.unlink(df.path, 0); rerr == nil {
 				ageDeleted++
 				ageFreed += df.size
 				lateAgeFreed += df.size
@@ -284,8 +299,13 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 	if ctx.Err() != nil {
 		return 0, false
 	}
+	if lateAgeFreed >= int64(sz) {
+		sz = 0
+	} else if lateAgeFreed > 0 {
+		sz -= uint64(lateAgeFreed)
+	}
 	if int64(sz) <= cfg.GoBuildHighMark {
-		return sz - uint64(lateAgeFreed), true
+		return sz, true
 	}
 	slices.SortFunc(candidates, func(a, b cacheFile) int {
 		return cmp.Compare(a.modTime.UnixNano(), b.modTime.UnixNano())
@@ -303,7 +323,7 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		// units as the high/low marks and the `sz` above — removal
 		// failure does not re-run.
 		acc += f.size
-		if err := unlinkRootNoFollow(dirRoot, f.path, 0); err == nil {
+		if err := batch.unlink(f.path, 0); err == nil {
 			freed += f.size
 			p.filesDeleted.WithLabelValues(bucket).Inc()
 			p.bytesFreed.Add(float64(f.size))
@@ -328,7 +348,10 @@ func (p *Pruner) pruneGoBuildDirRoot(ctx context.Context, dirRoot *os.Root, buck
 		"bucket", bucket,
 		"beforeGiB", float64(sz)/(1<<30),
 		"freedGiB", float64(freed)/(1<<30))
-	return sz - uint64(lateAgeFreed) - uint64(freed), true
+	if uint64(freed) >= sz {
+		return 0, true
+	}
+	return sz - uint64(freed), true
 }
 
 // pruneGoModRoot runs bounded GC on go-mod when total usage exceeds
@@ -354,6 +377,8 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 	var acc, freed int64
 	var deleted, failed int
 	var lastErr error
+	batch := newDirFDBatch(goModRoot, 128)
+	defer batch.close()
 	for _, f := range files {
 		if ctx.Err() != nil || acc >= need {
 			break
@@ -362,10 +387,10 @@ func (p *Pruner) pruneGoModRoot(ctx context.Context, scRoot *os.Root, cfg Config
 			continue
 		}
 		acc += f.size
-		err := unlinkRootNoFollow(goModRoot, f.path, 0)
-		if err != nil {
-			chmodDirWritableRootFD(goModRoot, path.Dir(f.path))
-			err = unlinkRootNoFollow(goModRoot, f.path, 0)
+		err := batch.unlink(f.path, 0)
+		if isPermErr(err) {
+			batch.chmodDirWritable(path.Dir(f.path))
+			err = batch.unlink(f.path, 0)
 		}
 		if err == nil {
 			deleted++

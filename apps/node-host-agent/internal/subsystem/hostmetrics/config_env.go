@@ -136,10 +136,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 				cfg.NeighFlushCooldown = kernelfail.DefaultNeighFlushCooldown
 			}
 		}},
+		// Default to 0 ("fall back to NeighGCThresh3Ceiling") so
+		// NODE_HOST_AGENT_NEIGH_GC_THRESH3_CEILING remains effective
+		// unless a per-family override is explicitly set.
 		envx.IntKnob(envnames.EnvNeighborFlushArpCeiling,
-			&cfg.NeighFlushArpCeiling, kernelfail.DefaultNeighFlushCeiling),
+			&cfg.NeighFlushArpCeiling, 0),
 		envx.IntKnob(envnames.EnvNeighborFlushNdiscCeiling,
-			&cfg.NeighFlushNdiscCeiling, kernelfail.DefaultNeighFlushCeiling),
+			&cfg.NeighFlushNdiscCeiling, 0),
 		envx.BoolKnob(envnames.EnvNeighborFlushTableFulls,
 			&cfg.NeighFlushTableFulls, true),
 		envx.IntKnob(envnames.EnvNICCarrierFlapThreshold,

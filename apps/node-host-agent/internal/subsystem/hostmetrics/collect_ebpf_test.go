@@ -314,3 +314,37 @@ func TestCollectEBPFJITGauges(t *testing.T) {
 		t.Fatalf("jit_limit_bytes = (%v, %v), want (524288000, true)", got, ok)
 	}
 }
+
+func TestVMallocInfoShared60sCache(t *testing.T) {
+	// OPT-3.1.5: /proc/vmallocinfo scan is shared via a 60s singleflight
+	// cache across collectEBPF scrapes and kernelfail's EBPFJITSnapshot.
+	cfg, _ := fixture(t)
+	cfg.BpffsDir = filepath.Join(t.TempDir(), "no-bpffs")
+	now := time.Unix(1760000000, 0)
+	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	limitFile := filepath.Join(cfg.ProcRoot, "sys", "net", "core", "bpf_jit_limit")
+	vmallocFile := filepath.Join(cfg.ProcRoot, "vmallocinfo")
+	testutil.WriteFile(t, limitFile, "524288000\n")
+	testutil.WriteFile(t, vmallocFile, "0xffffffffc0001000-0xffffffffc0005000 16384 bpf_jit_alloc_exec+0x10/0x20\n")
+	c := New(cfg)
+
+	alloc1, _, ok1 := c.ebpfJITUsage()
+	if !ok1 || alloc1 != 16384 {
+		t.Fatalf("initial ebpfJITUsage=(%d,%v) want (16384,true)", alloc1, ok1)
+	}
+
+	// Mutate vmallocinfo within 60s window: cached value must be served without re-scanning.
+	testutil.WriteFile(t, vmallocFile, "0xffffffffc0001000-0xffffffffc0005000 32768 bpf_jit_alloc_exec+0x10/0x20\n")
+	now = now.Add(30 * time.Second)
+	alloc2, _, ok2 := c.ebpfJITUsage()
+	if !ok2 || alloc2 != 16384 {
+		t.Fatalf("within 60s cache ebpfJITUsage=(%d,%v) want cached 16384", alloc2, ok2)
+	}
+
+	// Past 60s EBPFScanInterval: cache refreshes and sees 32768.
+	now = now.Add(35 * time.Second)
+	alloc3, _, ok3 := c.ebpfJITUsage()
+	if !ok3 || alloc3 != 32768 {
+		t.Fatalf("after 60s cache ebpfJITUsage=(%d,%v) want 32768", alloc3, ok3)
+	}
+}

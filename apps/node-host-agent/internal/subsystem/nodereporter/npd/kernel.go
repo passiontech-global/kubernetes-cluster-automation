@@ -294,7 +294,6 @@ func (m *Monitor) SyncKernelMonitor(ctx context.Context, s Sink) error {
 func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) bool {
 	ok := m.matchEventRules(ctx, s, kernelTempRules, msg)
 	if kernelDeadlockRe.MatchString(msg) {
-		s.BumpCounter(kernelDeadlockProblemReason)
 		if !m.kernelDeadlock {
 			// Permanent: latch True for the agent lifetime (NPD
 			// permanent-rule parity). The CONDITION must not wait
@@ -308,7 +307,9 @@ func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) boo
 			// The transition Event is emit-once — a refused write
 			// returns false so the journal entry requeues and the
 			// emit retries (kmsg records retry on the next matching
-			// line instead — ring reads carry no cursor).
+			// line instead — ring reads carry no cursor). Bump the
+			// counter only once EmitEvent lands so requeued lines
+			// do not inflate problem_counter during API outages.
 			if err := s.EmitEvent(ctx, kernelDeadlockProblemReason,
 				m.kernelDeadlockMsg); err != nil {
 				logger().Error("nodereporter: event emit failed",
@@ -316,7 +317,10 @@ func (m *Monitor) processKernelLine(ctx context.Context, s Sink, msg string) boo
 				ok = false
 			} else {
 				m.kernelDeadlockEventSent = true
+				s.BumpCounter(kernelDeadlockProblemReason)
 			}
+		} else {
+			s.BumpCounter(kernelDeadlockProblemReason)
 		}
 	}
 	for _, hr := range kernelHungLatchRules {

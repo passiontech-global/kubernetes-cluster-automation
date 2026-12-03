@@ -100,7 +100,10 @@ func TestSeenStatesCapEvictsOldestCleared(t *testing.T) {
 	c := New(cfg)
 	// Pre-seed over-cap cleared entries, oldest first.
 	for i := 0; i < maxSeenStates+10; i++ {
-		c.seen.m[fmt.Sprintf("old-%03d", i)] = now.Add(-time.Duration(i+1) * time.Second)
+		c.seen.m[fmt.Sprintf("old-%03d", i)] = seenStateEntry{
+			active:    false,
+			clearedAt: now.Add(-time.Duration(i+1) * time.Second),
+		}
 	}
 	labels := map[string]string{"node": "node-a", "state": "real"}
 	if v, ok := metricValue(t, c, "node_host_agent_watchdog_state", labels); !ok || v != 1 {
@@ -109,7 +112,7 @@ func TestSeenStatesCapEvictsOldestCleared(t *testing.T) {
 	if got := len(c.seen.m); got > maxSeenStates {
 		t.Fatalf("seenStates = %d, want <= %d", got, maxSeenStates)
 	}
-	if ts, ok := c.seen.m["real"]; !ok || !ts.IsZero() {
+	if e, ok := c.seen.m["real"]; !ok || !e.active || !e.clearedAt.IsZero() {
 		t.Fatal("active latch missing or got a cleared timestamp")
 	}
 	// The oldest-cleared entries must have been evicted.
@@ -253,9 +256,9 @@ func TestWatchdogUnreadableDirServesPrevious(t *testing.T) {
 		map[string]string{"node": "node-a", "state": "fresh"}); !ok || v != 1 {
 		t.Fatalf("fresh latch=%v ok=%v want 1", v, ok)
 	}
-	before := make(map[string]time.Time, len(c.seen.m))
-	for k, ts := range c.seen.m {
-		before[k] = ts
+	before := make(map[string]seenStateEntry, len(c.seen.m))
+	for k, e := range c.seen.m {
+		before[k] = e
 	}
 
 	// ENOTDIR scrape: `fresh` keeps its 1, the cleared `live` keeps
@@ -276,10 +279,10 @@ func TestWatchdogUnreadableDirServesPrevious(t *testing.T) {
 		t.Fatalf("seen book grew/shrank during the unreadable scrape: %d → %d",
 			len(before), len(c.seen.m))
 	}
-	for k, ts := range before {
-		if got, ok := c.seen.m[k]; !ok || !got.Equal(ts) {
-			t.Fatalf("seen[%q] mutated by the unreadable scrape: %v → %v,%v",
-				k, ts, got, ok)
+	for k, e := range before {
+		if got, ok := c.seen.m[k]; !ok || got.active != e.active || !got.clearedAt.Equal(e.clearedAt) {
+			t.Fatalf("seen[%q] mutated by the unreadable scrape: %+v → %+v,%v",
+				k, e, got, ok)
 		}
 	}
 }
@@ -430,5 +433,31 @@ func TestWatchdogSkipsRedundantExistsWithRealStore(t *testing.T) {
 			map[string]string{"node": "node-a", "state": st}); !ok || v != 0 {
 			t.Fatalf("cleared RAM latch %s=%v ok=%v want 0", st, v, ok)
 		}
+	}
+}
+
+func TestHealthyNebulaCertDoesNotFalseAlertOnReadDirError(t *testing.T) {
+	// M27: a healthy cert sets nebula-cert-expiring to 0; a subsequent
+	// ReadDir error on WatchdogStateDir must continue serving 0 (never
+	// mapping zero-time to active=1).
+	cfg, _ := fixture(t)
+	now := time.Unix(1760000000, 0)
+	cfg.Clock = timex.NewCell(func() time.Time { return now })
+	certPath := filepath.Join(t.TempDir(), "host.crt")
+	testutil.WriteFile(t, certPath, string(nebulaCertPEM(now.Add(365*24*time.Hour).Unix())))
+	cfg.NebulaCertFile = certPath
+	c := New(cfg)
+
+	labels := map[string]string{"node": "node-a", "state": latchdefs.LatchNebulaCertExpiring}
+	if v, ok := metricValue(t, c, "node_host_agent_watchdog_state", labels); !ok || v != 0 {
+		t.Fatalf("healthy cert watchdog_state=%v ok=%v want 0", v, ok)
+	}
+
+	blocker := filepath.Join(t.TempDir(), "file")
+	testutil.WriteFile(t, blocker, "x")
+	c.cfg.WatchdogStateDir = filepath.Join(blocker, "state")
+
+	if v, ok := metricValue(t, c, "node_host_agent_watchdog_state", labels); !ok || v != 0 {
+		t.Fatalf("ReadDir error false-alerted nebula-cert-expiring=%v ok=%v want 0", v, ok)
 	}
 }

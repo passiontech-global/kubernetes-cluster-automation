@@ -498,6 +498,13 @@ func TestNewClonesDefaultTransport(t *testing.T) {
 	if tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("TLSClientConfig lost on the cloned transport")
 	}
+	if tr.Proxy != nil {
+		t.Fatal("Proxy must be nil so HTTPS_PROXY never hijacks direct apiserver probes")
+	}
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	if btr := baseTransport(nil); btr.Proxy != nil {
+		t.Fatal("baseTransport Proxy must remain nil when HTTPS_PROXY is set")
+	}
 }
 
 // --- CompanionBackends + StaticBackends (api-backend-guard.sh merge) ---

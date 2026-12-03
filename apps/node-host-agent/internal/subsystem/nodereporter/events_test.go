@@ -1236,3 +1236,97 @@ func TestCCMLeaseLossEventOnlyNoCondition(t *testing.T) {
 		t.Fatalf("exit events = %+v, want 1 Normal event", exitEvs)
 	}
 }
+
+func TestStateExitLinesDoNotTriggerWarningRules(t *testing.T) {
+	// H23: STATE-EXIT lines for all 6 unanchored rules must dispatch
+	// ONLY exitLogRules (0 Warning Events, 0 Warning counter bumps).
+	e := fixture(t)
+	ctx := context.Background()
+	cases := []struct {
+		latch  string
+		reason string
+	}{
+		{latchdefs.LatchNodeOverloaded, nodecond.NodeOverloaded},
+		{latchdefs.LatchNebulaCertExpiring, "NebulaCertExpiring"},
+		{latchdefs.LatchCiliumAgentDown, nodecond.CiliumAgentDown},
+		{latchdefs.LatchKubeletRuntimeStall, nodecond.KubeletRuntimeStall},
+		{latchdefs.LatchDNSResolvStale, nodecond.DNSResolvStale},
+		{latchdefs.LatchPodTeardownWedged, nodecond.PodTeardownWedged},
+	}
+	for _, tc := range cases {
+		line := []byte(e.now.Format(time.RFC3339) + " " + latchdefs.StateExitPrefix + tc.latch)
+		if !e.r.processLogLine(ctx, line, false) {
+			t.Fatalf("processLogLine(%q) returned false", line)
+		}
+		if got := e.counter(tc.reason); got != 0 {
+			t.Fatalf("STATE-EXIT:%s bumped Warning counter %s = %v", tc.latch, tc.reason, got)
+		}
+	}
+	for _, ev := range e.events(t) {
+		if ev.Type == "Warning" {
+			t.Fatalf("STATE-EXIT emitted Warning Event: %+v", ev)
+		}
+	}
+}
+
+func TestSyncLogEventsPrunesEmittedOnReadError(t *testing.T) {
+	// L2: persistent WatchdogLogFile read error must still prune expired
+	// emittedEvts entries (from NPD/spot monitors).
+	e := fixture(t)
+	e.r.emittedEvts["stale\x1fnote"] = &emittedEvent{
+		name:  "ev-1",
+		count: 1,
+		at:    e.now.Add(-e.r.cfg.EventDedupTTL - time.Second),
+	}
+	e.r.cfg.WatchdogLogFile = e.dir // directory -> read error
+	if err := e.r.syncLogEvents(context.Background()); err == nil {
+		t.Fatal("expected read error for directory WatchdogLogFile")
+	}
+	if len(e.r.emittedEvts) != 0 {
+		t.Fatalf("emittedEvts not pruned on read error: %+v", e.r.emittedEvts)
+	}
+}
+
+func TestExactEOFRotationFreshLinesNotReplay(t *testing.T) {
+	// L2: exact-EOF rename rotation (size(.1) == logOffset) is NOT an
+	// unattributed rewrite — fresh lines post-rotation must not be
+	// pushed through the LogLookback replay filter.
+	e := fixture(t)
+	e.appendLog(t, "ACTION: restarting k0sworker - pre")
+	e.cycle()
+	base := e.counter("K0sworkerRestarted")
+
+	if err := os.Rename(e.log, e.log+".1"); err != nil {
+		t.Fatal(err)
+	}
+	// Undated fresh line in new live file: replay=true would drop it;
+	// live mode must count and emit it.
+	e.appendRawLog(t, "bad ACTION: restarting k0sworker - post-exact-eof\n")
+	e.cycle()
+
+	if got := e.counter("K0sworkerRestarted"); got != base+1 {
+		t.Fatalf("counter = %v, want %v (exact-EOF rotation pushed fresh line through replay)", got, base+1)
+	}
+}
+
+func TestWave2ActionEntryRules(t *testing.T) {
+	// L6: ACTION port-leak-evict and ACTION csi-reg-bounce lines match
+	// logRules and emit Warning Events + problem_counter bumps.
+	e := fixture(t)
+	e.appendLog(t, "ACTION "+latchdefs.ActionPortLeakEvict+": pod=default/leaky uid=abc close_wait=100/100 (100%)")
+	e.appendLog(t, "ACTION "+latchdefs.ActionCSIRegBounce+": driver=ebs")
+	e.cycle()
+
+	if got := e.counter("PortLeakEvicted"); got != 1 {
+		t.Fatalf("PortLeakEvicted counter = %v, want 1", got)
+	}
+	if len(eventsByReason(t, e, "PortLeakEvicted")) != 1 {
+		t.Fatalf("PortLeakEvicted events = %d, want 1", len(eventsByReason(t, e, "PortLeakEvicted")))
+	}
+	if got := e.counter("CSIRegistrationBounced"); got != 1 {
+		t.Fatalf("CSIRegistrationBounced counter = %v, want 1", got)
+	}
+	if len(eventsByReason(t, e, "CSIRegistrationBounced")) != 1 {
+		t.Fatalf("CSIRegistrationBounced events = %d, want 1", len(eventsByReason(t, e, "CSIRegistrationBounced")))
+	}
+}

@@ -9,14 +9,14 @@ import (
 
 // syncVIP is the VIP phase: *_lb entries round-robin across
 // controllers, so when any direct controller is wedged/drained
-// AND >=1 direct controller is fresh (usableFresh — the pre-drain
-// snapshot), disable the VIP entry so traffic goes straight to
-// the healthy controller(s). Re-enable when all direct
-// controllers are healthy again, or when fresh == 0 (least-bad).
-// fresh here is the post-drain remainder, used for log fields
-// only — the gate reads usableFresh.
+// AND >=1 discovered direct controller is fresh (usablePrimaryFresh
+// — the pre-drain snapshot), disable the VIP entry so traffic goes
+// straight to the healthy controller(s). Re-enable when all direct
+// controllers are healthy again, or when primaryFresh == 0
+// (least-bad). primaryFresh here is the post-drain remainder, used
+// for log fields only — the gate reads usablePrimaryFresh.
 func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
-	stale map[string]bool, usableFresh, fresh int) {
+	stale map[string]bool, usablePrimaryFresh, primaryFresh int) {
 
 	log := logger()
 	staleCtrlCount := 0
@@ -28,7 +28,7 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 			staleCtrlCount++
 		}
 	}
-	wantVIPDisable := staleCtrlCount > 0 && usableFresh > 0
+	wantVIPDisable := staleCtrlCount > 0 && usablePrimaryFresh > 0
 	for _, vip := range vips {
 		st := p.states[vip.Name]
 		if wantVIPDisable {
@@ -44,12 +44,12 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 					st.drained = true
 					p.actions.WithLabelValues(vip.Name, "disable").Inc()
 					log.Info("ACTION: disabled VIP backend — direct controller wedged while fresh controller available",
-						"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
+						"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)
 				}
 			} else if !st.drained && !st.dryRunDrained {
 				st.dryRunDrained = true
 				log.Info("DRY-RUN: would disable VIP backend — direct controller wedged",
-					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)
 				p.actions.WithLabelValues(vip.Name, "dryrun_disable").Inc()
 			}
 		} else if st.drained || vip.maint() || (p.eff.mode != ModeEnforce && st.dryRunDrained) {
@@ -64,11 +64,11 @@ func (p *Prober) syncVIP(ctx context.Context, backends, vips []backend,
 				st.drained = false
 				p.actions.WithLabelValues(vip.Name, "enable").Inc()
 				log.Info("ACTION: enabled VIP backend",
-					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)
 			} else if st.dryRunDrained {
 				st.dryRunDrained = false
 				log.Info("DRY-RUN: would enable VIP backend",
-					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", fresh)
+					"backend", vip.Name, "staleCtrls", staleCtrlCount, "freshCtrls", primaryFresh)
 				p.actions.WithLabelValues(vip.Name, "dryrun_enable").Inc()
 			}
 		}

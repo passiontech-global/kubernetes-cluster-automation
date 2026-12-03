@@ -334,6 +334,7 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, fre
 	if err != nil {
 		return removeTreeRoot(root, rel)
 	}
+	batch := newDirFDBatch(sub, 64)
 	var dirs []string
 	_ = fs.WalkDir(sub.FS(), ".", func(subRel string, d fs.DirEntry, werr error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -351,22 +352,24 @@ func removeSubtreeGentleRoot(ctx context.Context, root *os.Root, rel string, fre
 		if info, ierr := d.Info(); ierr == nil {
 			freed.Add(int64(entryBlocks(info)))
 		}
-		if uerr := unlinkRootNoFollow(sub, subRel, 0); uerr != nil {
-			chmodDirWritableRootFD(sub, path.Dir(subRel))
-			_ = unlinkRootNoFollow(sub, subRel, 0)
+		if uerr := batch.unlink(subRel, 0); isPermErr(uerr) {
+			batch.chmodDirWritable(path.Dir(subRel))
+			_ = batch.unlink(subRel, 0)
 		}
 		return yieldEvery(ctx, count)
 	})
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
+			batch.close()
 			_ = sub.Close()
 			return ctx.Err()
 		}
-		if rerr := unlinkRootNoFollow(sub, dirs[i], unix.AT_REMOVEDIR); rerr != nil {
-			chmodDirWritableRootFD(sub, path.Dir(dirs[i]))
-			_ = unlinkRootNoFollow(sub, dirs[i], unix.AT_REMOVEDIR)
+		if rerr := batch.unlink(dirs[i], unix.AT_REMOVEDIR); isPermErr(rerr) {
+			batch.chmodDirWritable(path.Dir(dirs[i]))
+			_ = batch.unlink(dirs[i], unix.AT_REMOVEDIR)
 		}
 	}
+	batch.close()
 	_ = sub.Close()
 	if ctx.Err() != nil {
 		return ctx.Err()

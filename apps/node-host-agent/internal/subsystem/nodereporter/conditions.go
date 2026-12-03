@@ -515,6 +515,13 @@ func (r *Reporter) latchPath(key string) string {
 // check-watchdog-state.sh's `|| echo unknown` fallback). When the file
 // is missing on disk (ENOSPC/EROFS ramEpochs fallback), consults the
 // shared stateStore.
+func shouldFallbackToRAMState(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EIO)
+}
+
 func (r *Reporter) stateFileSince(key string) (string, bool) {
 	p := r.latchPath(key)
 	data, err := os.ReadFile(p)
@@ -524,8 +531,7 @@ func (r *Reporter) stateFileSince(key string) (string, bool) {
 		}
 		return "unknown", true
 	}
-	if (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, os.ErrPermission)) &&
-		r.state != nil && r.state.Exists(key) {
+	if shouldFallbackToRAMState(err) && r.state != nil && r.state.Exists(key) {
 		if ep := r.state.Epoch(p); ep > 0 {
 			return strconv.FormatInt(ep, 10), true
 		}

@@ -3,6 +3,7 @@ package nodereporter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -317,6 +318,22 @@ func TestSpotIMDSPollerPresenceGateAndNotice(t *testing.T) {
 		c := e.cond(t, nodecond.SpotTerminationPending)
 		if c.Status != corev1.ConditionFalse || c.Reason != "NoSpotTerminationNotice" {
 			t.Fatalf("expected pre-existing True to clear to False/NoSpotTerminationNotice, got %+v", c)
+		}
+	})
+
+	t.Run("spot_http_client_no_proxy_and_no_redirect", func(t *testing.T) {
+		tr, ok := spotHTTPClient.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("spotHTTPClient.Transport = %T want *http.Transport", spotHTTPClient.Transport)
+		}
+		if tr.Proxy != nil {
+			t.Fatal("spotHTTPClient transport Proxy must be nil (never route IMDS via HTTP_PROXY)")
+		}
+		if spotHTTPClient.CheckRedirect == nil {
+			t.Fatal("spotHTTPClient.CheckRedirect must be set to reject redirects")
+		}
+		if err := spotHTTPClient.CheckRedirect(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
+			t.Fatalf("CheckRedirect err = %v want ErrUseLastResponse", err)
 		}
 	})
 }

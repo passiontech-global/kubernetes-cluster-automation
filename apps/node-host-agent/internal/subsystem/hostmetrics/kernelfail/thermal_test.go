@@ -1,6 +1,7 @@
 package kernelfail
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -288,4 +289,27 @@ func TestThermalIdleGovernorsDoNotFalsePositiveAndLoadOrPerfGatesDetectThrottlin
 			t.Fatal("expected latch when scaling_governor==performance and cur_freq < minRatio")
 		}
 	})
+}
+
+func TestRefreshSharesProcStatAndCachesMaxFreq(t *testing.T) {
+	// OPT-3.1.6: Refresh() caches /proc/stat across steal-entropy and thermal
+	// on the same tick, and thermal caches static cpuinfo_max_freq.
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+	sysCPU := f.r.deps.SysCPUDir
+	seedCPUFreqCapAndGov(t, sysCPU, "cpu0", 3000000, 3000000, 3000000, "performance")
+	seedThermalProcStat(t, f.deps.ProcRoot, 100, 900)
+
+	f.r.Refresh(context.Background())
+	// Remove cpuinfo_max_freq after first read: cached maxFreq keeps FreqReadable true.
+	if err := os.Remove(filepath.Join(sysCPU, "cpu0", "cpufreq", "cpuinfo_max_freq")); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	seedThermalProcStat(t, f.deps.ProcRoot, 200, 1800)
+	f.r.Refresh(context.Background())
+	if snap := f.r.LatestThermal(); !snap.FreqReadable || snap.AvgFreqRatio != 1 {
+		t.Fatalf("cached cpuinfo_max_freq failed: %+v", snap)
+	}
 }

@@ -333,8 +333,9 @@ spec:
 			t.Fatalf("watchdog log missing STATE-ENTER:\n%s", logBytes)
 		}
 
-		// Age both Wave-5 latches past LatchTouchMinInterval; KMSv2 latch
-		// must be touched by BUG-H6, and K5 latch stays alive while drift persists.
+		// Age both Wave-5 latches past LatchTouchMinInterval; hostmetrics
+		// keeps its own K5 latch alive while drift persists, and must
+		// NOT touch controllerhygiene's foreign KMSv2 latch (M27/OPT-3.2.4).
 		kmsPath := filepath.Join(cfg.WatchdogStateDir,
 			latchdefs.LatchFilePrefix+latchdefs.LatchKMSv2Unhealthy)
 		testutil.WriteFile(t, kmsPath, "1700000000\n")
@@ -346,14 +347,19 @@ spec:
 		}
 
 		l.refreshLatches(context.Background())
-		for _, p := range []string{latchPath, kmsPath} {
-			fi, err := os.Stat(p)
-			if err != nil {
-				t.Fatalf("%s vanished: %v", p, err)
-			}
-			if !fi.ModTime().Equal(fixed) {
-				t.Fatalf("%s mtime = %v, want touched %v", p, fi.ModTime(), fixed)
-			}
+		fi, err := os.Stat(latchPath)
+		if err != nil {
+			t.Fatalf("%s vanished: %v", latchPath, err)
+		}
+		if !fi.ModTime().Equal(fixed) {
+			t.Fatalf("%s mtime = %v, want touched %v", latchPath, fi.ModTime(), fixed)
+		}
+		kfi, err := os.Stat(kmsPath)
+		if err != nil {
+			t.Fatalf("%s vanished: %v", kmsPath, err)
+		}
+		if !kfi.ModTime().Equal(old) {
+			t.Fatalf("foreign %s was touched: mtime = %v, want untouched %v", kmsPath, kfi.ModTime(), old)
 		}
 
 		// Recovery clears K5 latch and logs STATE-EXIT.

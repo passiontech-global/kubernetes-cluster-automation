@@ -292,3 +292,43 @@ func TestStaticOnlyBackendMissingServerDrainOnce(t *testing.T) {
 		t.Fatal("drained flag not cleared after tolerated enable")
 	}
 }
+
+func TestStaticOnlyFreshDoesNotDrainDiscoveredOrVIP(t *testing.T) {
+	// C2 regression: a static-only (discovered=false) fresh backend
+	// must NEVER authorize draining the last discovered HAProxy
+	// servers or disabling the VIP.
+	bad1 := newAPIStub(t)
+	bad2 := newAPIStub(t)
+	staticGood := newAPIStub(t)
+	ha := newFakeHAProxy(t,
+		[2]string{"ctrl1", bad1.addr()},
+		[2]string{"ctrl2", bad2.addr()},
+		[2]string{"api_lb", "127.0.0.1:1"},
+	)
+	ha.failReply = map[string]string{
+		"disable server kube_apiserver/ctrl3": "No such server.\n",
+	}
+	p := fixtureExt(t, ha, ModeEnforce, nil, func(c *Config) {
+		c.StaticBackends = []StaticBackend{
+			{Name: "ctrl3", Addr: staticGood.addr()},
+		}
+	})
+
+	bad1.set(100, 200)
+	bad2.set(100, 200)
+	staticGood.set(500, 500)
+	for i := 0; i < 4; i++ {
+		p.Cycle(context.Background())
+	}
+
+	for _, cmd := range ha.commands() {
+		if strings.HasPrefix(cmd, "disable server") {
+			t.Fatalf("static-only fresh backend authorized drain: %s (all cmds=%v)", cmd, ha.commands())
+		}
+	}
+	for _, name := range []string{"ctrl1", "ctrl2", "api_lb"} {
+		if got := promtest.ToFloat64(p.enabled.WithLabelValues(name)); got != 1 {
+			t.Fatalf("enabled{%s}=%v want 1", name, got)
+		}
+	}
+}

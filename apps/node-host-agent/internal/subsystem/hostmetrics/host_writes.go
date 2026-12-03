@@ -166,6 +166,7 @@ func (c *Collector) maybeRestoreClocksource(ctx context.Context) {
 		return
 	}
 	if c.attemptHostWrite(ctx, c.cfg.ClocksourceCurrentFile, "kvm-clock\n") {
+		c.state.Exit(latchdefs.LatchClocksourceUnstable, nil)
 		logger().Warn("hostmetrics: clocksource drifted to "+current+
 			" — restored kvm-clock", "path", c.cfg.ClocksourceCurrentFile)
 	}

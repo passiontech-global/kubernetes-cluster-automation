@@ -345,22 +345,26 @@ type Runner struct {
 	// at neighLatchTicks and clears only when every readable family
 	// sits below neighLatchExitRatio (P0.4 hysteresis; the per-tick
 	// fills ride updateNeighborTable's local map, not Runner state).
-	neighPinned       map[string]int
-	nic               nicState
-	ebpfStreak        int       // Wave-3 #10 consecutive NEW SCANS >= EBPFProgsMax / EBPFMapsMax
-	ebpfLastScanAt    time.Time // stamp of the snapshot the streak last consumed (zero = none)
-	ebpfJITStreak     int       // Wave-14A consecutive ticks bpf_jit_alloc_exec >= 80% of bpf_jit_limit
-	kernelDriftStreak int       // Wave-4 #9 consecutive ticks with THP or rp_filter drift
-	thpVars           thpVarsCache
-	gpuPCI            gpuPCICache
-	timesyncHealthyAt time.Time
-	thermal           thermalState
-	netstack          netstackState
-	thinPool          thinPoolState
-	sysSliceOOM       systemSliceOOMState
-	rdma              rdmaState
-	gpuFabric         gpuFabricState
-	storageFabric     storageFabricState
-	kmods             kernelModulesState
-	swapThrash        swapThrashState
+	neighPinned         map[string]int
+	nic                 nicState
+	ebpfStreak          int       // Wave-3 #10 consecutive NEW SCANS >= EBPFProgsMax / EBPFMapsMax
+	ebpfLastScanAt      time.Time // stamp of the snapshot the streak last consumed (zero = none)
+	ebpfJITStreak       int       // Wave-14A consecutive ticks bpf_jit_alloc_exec >= 80% of bpf_jit_limit
+	kernelDriftStreak   int       // Wave-4 #9 consecutive ticks with THP or rp_filter drift
+	thpVars             thpVarsCache
+	gpuPCI              gpuPCICache
+	timesyncHealthyAt   time.Time
+	timesyncAttemptedAt time.Time
+	statTickCached      bool
+	statTickValid       bool
+	statTickSample      procStatSample
+	thermal             thermalState
+	netstack            netstackState
+	thinPool            thinPoolState
+	sysSliceOOM         systemSliceOOMState
+	rdma                rdmaState
+	gpuFabric           gpuFabricState
+	storageFabric       storageFabricState
+	kmods               kernelModulesState
+	swapThrash          swapThrashState
 }

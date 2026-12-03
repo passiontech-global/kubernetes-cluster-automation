@@ -28,6 +28,10 @@ type neighFixture struct {
 
 func seedNeighborFixture(t *testing.T, f *fixture) *neighFixture {
 	t.Helper()
+	// Direct sysctl writes in unit fixtures target temp ProcRoot paths
+	// without PID-1 /proc/1/root indirection unless a test explicitly
+	// exercises pod-mode fallback.
+	f.r.deps.HostRoot = "/"
 	nf := &neighFixture{
 		v4dir: filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv4", "neigh", "default"),
 		v6dir: filepath.Join(f.deps.ProcRoot, "sys", "net", "ipv6", "neigh", "default"),
@@ -618,6 +622,70 @@ func TestNeighborFlushIPv6PassesTrueViaNeighFamilies(t *testing.T) {
 	for _, v := range seen {
 		if !v {
 			t.Fatalf("NeighFlushFn received ipv6=%v for IPv6 family (all calls=%v)", v, seen)
+		}
+	}
+}
+
+func TestNeighborSysctlWriterPodModeROFallback(t *testing.T) {
+	// H7: DaemonSet pod mode (HostRoot="/host" and 0o555 read-only sysctl dir)
+	// must route gc_thresh writes through SysctlWriter (/proc/1/root or RunHostCmd).
+	f := kfixture(t)
+	now := time.Unix(1760000000, 0)
+	f.deps.Clock.Set(func() time.Time { return now })
+	nf := seedNeighborFixture(t, f)
+	f.r.deps.HostRoot = "/host"
+
+	// Make nf.v4dir read-only (0o555) to mimic read-only /proc/sys.
+	if err := os.Chmod(nf.v4dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(nf.v4dir, 0o755) })
+
+	// 1. Provide writable /proc/1/root/proc/sys/... so SysctlWriter lands via PID-1 root without RunHostCmd.
+	proc1SysDir := filepath.Join(f.r.deps.ProcRoot, "1", "root", "proc", "sys", "net", "ipv4", "neigh", "default")
+	for _, knob := range []string{"gc_thresh1", "gc_thresh2", "gc_thresh3"} {
+		vals := map[string]string{"gc_thresh1": "128", "gc_thresh2": "512", "gc_thresh3": "1024"}
+		writePrefailFile(t, filepath.Join(proc1SysDir, knob), vals[knob]+"\n")
+	}
+
+	var b strings.Builder
+	b.WriteString("IP address       HW type     Flags       HW address            Mask     Device\n")
+	for i := 0; i < 900; i++ {
+		fmt.Fprintf(&b, "10.1.%d.%d       0x1         0x2         00:11:22:33:44:%02x     *        eth0\n", i/256, i%256, i%256)
+	}
+	writePrefailFile(t, nf.arp, b.String())
+
+	f.r.updateNeighborTable(context.Background())
+	if got := neighValue(t, proc1SysDir, "gc_thresh3"); got != "2048" {
+		t.Fatalf("proc1SysDir gc_thresh3=%s want 2048 via SysctlWriter", got)
+	}
+
+	// 2. Advance past neighBumpEvery (30m) and remove /proc/1/root -> SysctlWriter falls back to RunHostCmd.
+	if err := os.RemoveAll(filepath.Join(f.r.deps.ProcRoot, "1", "root")); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(neighBumpEvery + time.Minute)
+	var shWrites []string
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		if len(argv) >= 6 && argv[0] == "sh" {
+			shWrites = append(shWrites, argv[5]+"="+argv[4])
+		}
+		return "", nil
+	}
+	f.r.updateNeighborTable(context.Background())
+	if len(shWrites) == 0 {
+		t.Fatal("expected SysctlWriter RunHostCmd fallback when /proc/1/root is absent")
+	}
+}
+
+func TestNeighborThresh3CeilingRespectedWhenFlushCeilingsUnset(t *testing.T) {
+	// H7: leaving NeighFlush*Ceiling unset (0) must respect NeighGCThresh3Ceiling.
+	f := kfixture(t)
+	f.deps.NeighGCThresh3Ceiling = 8192
+	r := New(f.deps)
+	for _, fam := range r.neighFamilies() {
+		if fam.ceil[2] != 8192 {
+			t.Fatalf("family %s ceil[2]=%d want 8192 (NeighGCThresh3Ceiling)", fam.name, fam.ceil[2])
 		}
 	}
 }

@@ -4,7 +4,9 @@
 package hostmetrics
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -123,6 +125,11 @@ func (s *fsProbeState) noteStall(mount string, stalled bool) (wasLogged bool) {
 // drops the mount's metrics or clears its read-only latch. ok=true
 // only when statfs completed without error.
 func (c *Collector) probeFS(mount string) (st unix.Statfs_t, stalled, ok bool) {
+	pr := c.probeFSResult(mount)
+	return pr.st, pr.stalled, pr.ok
+}
+
+func (c *Collector) probeFSResult(mount string) fsProbe {
 	flight, leader := c.fs.probeStart(mount, c.cfg.Clock.Now())
 	if leader {
 		go func() {
@@ -140,9 +147,9 @@ func (c *Collector) probeFS(mount string) (st unix.Statfs_t, stalled, ok bool) {
 	select {
 	case <-flight.done:
 		if flight.res.err != nil {
-			return unix.Statfs_t{}, false, false
+			return fsProbe{notExist: isFSNotExist(flight.res.err)}
 		}
-		return flight.res.st, false, true
+		return fsProbe{st: flight.res.st, ok: true}
 	default:
 	}
 
@@ -151,19 +158,23 @@ func (c *Collector) probeFS(mount string) (st unix.Statfs_t, stalled, ok bool) {
 	wait := flight.start.Add(c.cfg.fsProbeTimeout).
 		Sub(c.cfg.Clock.Now())
 	if wait <= 0 {
-		return unix.Statfs_t{}, true, false
+		return fsProbe{stalled: true}
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-flight.done:
 		if flight.res.err != nil {
-			return unix.Statfs_t{}, false, false
+			return fsProbe{notExist: isFSNotExist(flight.res.err)}
 		}
-		return flight.res.st, false, true
+		return fsProbe{st: flight.res.st, ok: true}
 	case <-timer.C:
-		return unix.Statfs_t{}, true, false
+		return fsProbe{stalled: true}
 	}
+}
+
+func isFSNotExist(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT)
 }
 
 var (
@@ -192,9 +203,10 @@ var (
 // fsProbe is one mount's scrape-scoped statfs answer — the verdict
 // Collect computes once per mount and both fs domains read.
 type fsProbe struct {
-	st      unix.Statfs_t
-	stalled bool
-	ok      bool
+	st       unix.Statfs_t
+	stalled  bool
+	ok       bool
+	notExist bool
 }
 
 type fsProbeSnapshot struct {
@@ -239,8 +251,7 @@ func (c *Collector) scrapeFSProbes() map[string]fsProbe {
 	}
 	out := make(map[string]fsProbe, len(mounts))
 	for _, m := range mounts {
-		st, stalled, ok := c.probeFS(m)
-		out[m] = fsProbe{st: st, stalled: stalled, ok: ok}
+		out[m] = c.probeFSResult(m)
 	}
 	return out
 }

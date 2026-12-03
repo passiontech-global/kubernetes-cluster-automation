@@ -179,7 +179,13 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 			r.logOffset, maxLogReadBytes)
 		if len(tail) == 0 {
 			r.logPending = nil
-			win.noTail = true // wholesale rewrite — nothing is attributable
+			// Distinguish an exact-EOF rename rotation (where .1 is
+			// the previous generation and was already read up to EOF)
+			// from an absent/.1-mismatched rewrite where nothing is
+			// attributable.
+			if !isExactEOFRotation(r.cfg.WatchdogLogFile+".1", r.logOffset, r.logFi) {
+				win.noTail = true // wholesale rewrite — nothing is attributable
+			}
 		}
 		r.logOffset = 0
 	}
@@ -228,6 +234,16 @@ func (r *Reporter) readLogWindow() (*logWindow, error) {
 	// check compares against THIS stat.
 	r.logFi = fi
 	return win, nil
+}
+
+// isExactEOFRotation reports whether path is the rotated previous
+// generation whose contents were already consumed right up to EOF.
+func isExactEOFRotation(path string, offset int64, prevFi os.FileInfo) bool {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() != offset {
+		return false
+	}
+	return prevFi == nil || os.SameFile(prevFi, fi)
 }
 
 // readTailBytes drains up to max bytes of path starting at offset —

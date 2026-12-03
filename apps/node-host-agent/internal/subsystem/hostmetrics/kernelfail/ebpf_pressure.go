@@ -47,18 +47,35 @@ const (
 	bpfJITBumpCooldown    = time.Hour
 )
 
+// ReadBPFJITLimit reads net.core.bpf_jit_limit under procRoot.
+func ReadBPFJITLimit(procRoot string) (uint64, bool) {
+	if procRoot == "" {
+		return 0, false
+	}
+	limit, ok := fsx.ReadUintFile(filepath.Join(procRoot, "sys", "net", "core", "bpf_jit_limit"))
+	if !ok || limit == 0 {
+		return 0, false
+	}
+	return limit, true
+}
+
+// SumVMallocBPFExec sums bpf_jit_alloc_exec allocations from <procRoot>/vmallocinfo.
+func SumVMallocBPFExec(procRoot string) (uint64, bool) {
+	if procRoot == "" {
+		return 0, false
+	}
+	return sumVMallocBPFExec(filepath.Join(procRoot, "vmallocinfo"))
+}
+
 // ReadEBPFJITUsage reads net.core.bpf_jit_limit and sums bpf_jit_alloc_exec
 // bytes from <procRoot>/vmallocinfo. Returns ok=false if either file is
 // unreadable or bpf_jit_limit == 0.
 func ReadEBPFJITUsage(procRoot string) (allocBytes, limitBytes uint64, ok bool) {
-	if procRoot == "" {
+	limit, ok := ReadBPFJITLimit(procRoot)
+	if !ok {
 		return 0, 0, false
 	}
-	limit, ok := fsx.ReadUintFile(filepath.Join(procRoot, "sys", "net", "core", "bpf_jit_limit"))
-	if !ok || limit == 0 {
-		return 0, 0, false
-	}
-	alloc, ok := sumVMallocBPFExec(filepath.Join(procRoot, "vmallocinfo"))
+	alloc, ok := SumVMallocBPFExec(procRoot)
 	if !ok {
 		return 0, 0, false
 	}

@@ -187,23 +187,27 @@ func parseSmartLogCLI(ctrl, out string) (nvmeSmart, bool) {
 // (no nvme-cli installed) is silent at Debug: the 30s ticker must
 // not spam the watchdog tail for a device class this host does not
 // even carry.
-func (r *Runner) nvmeSmartPages(ctx context.Context) []nvmeSmart {
+func (r *Runner) nvmeSmartPages(ctx context.Context) ([]nvmeSmart, bool) {
 	matches, _ := filepath.Glob(r.deps.NVMeSmartGlob)
 	var out []nvmeSmart
 	sysfsSeen := 0
+	sysfsFailed := false
 	for _, p := range matches {
 		ctrl := filepath.Base(filepath.Dir(p))
 		data, err := os.ReadFile(p)
 		if err != nil {
+			sysfsFailed = true
 			continue
 		}
 		sysfsSeen++
 		if s, ok := parseSmartLogPage(ctrl, data); ok {
 			out = append(out, s)
+		} else {
+			sysfsFailed = true
 		}
 	}
 	if sysfsSeen > 0 || len(matches) > 0 {
-		return out
+		return out, sysfsFailed
 	}
 	// No readable sysfs page anywhere — is there even an NVMe
 	// controller here? The smart glob's parent pattern already ends
@@ -222,7 +226,7 @@ func (r *Runner) nvmeSmartPages(ctx context.Context) []nvmeSmart {
 	}
 	now := r.deps.Clock.Now()
 	if age := now.Sub(r.nvmeCLIAt); !r.nvmeCLIAt.IsZero() && age >= 0 && age < ttl {
-		return r.nvmeCLI
+		return r.nvmeCLI, r.nvmeCLIFailed
 	}
 	ctrlDirs, _ := filepath.Glob(filepath.Dir(r.deps.NVMeSmartGlob))
 	out = out[:0]
@@ -244,22 +248,24 @@ func (r *Runner) nvmeSmartPages(ctx context.Context) []nvmeSmart {
 		}
 	}
 	r.nvmeCLI, r.nvmeCLIAt, r.nvmeCLIFailed = out, r.deps.Clock.Now(), failed
-	return out
+	return out, failed
 }
 
 // updateDiskPreFailEvidence drives state-disk-pre-fail — held while
 // any ext4 filesystem has a nonzero metadata-error count or any
 // NVMe controller trips an early SMART indicator; Exit clears only
-// when BOTH evidence classes are absent (an unreadable source
-// contributes nothing — fail-safe, not fail-latch).
+// when BOTH evidence classes are absent and no source failed to read
+// (an unreadable/failed source suppresses Exit).
 func (r *Runner) updateDiskPreFailEvidence(ctx context.Context) {
 	var evidence []string
 	ext4ByDev := map[string]uint64{}
 	ext4Readable := 0
+	ext4Failed := false
 	for _, p := range globOr(r.deps.Ext4ErrorsGlob) {
 		dev := filepath.Base(filepath.Dir(p))
 		count, ok := ext4Errors(p)
 		if !ok {
+			ext4Failed = true
 			continue
 		}
 		ext4Readable++
@@ -269,7 +275,7 @@ func (r *Runner) updateDiskPreFailEvidence(ctx context.Context) {
 				fmt.Sprintf("ext4 %s errors_count=%d", dev, count))
 		}
 	}
-	smarts := r.nvmeSmartPages(ctx)
+	smarts, nvmeFailed := r.nvmeSmartPages(ctx)
 	for _, s := range smarts {
 		if s.ok() {
 			evidence = append(evidence, s.evidence())
@@ -278,7 +284,9 @@ func (r *Runner) updateDiskPreFailEvidence(ctx context.Context) {
 	r.writeDiskPreFailProm(ext4ByDev, ext4Readable, smarts)
 	latchPath := r.deps.Store.Path(latchdefs.LatchDiskPreFail)
 	if len(evidence) == 0 {
-		r.deps.Store.Exit(latchdefs.LatchDiskPreFail, nil)
+		if !ext4Failed && !nvmeFailed {
+			r.deps.Store.Exit(latchdefs.LatchDiskPreFail, nil)
+		}
 		return
 	}
 	r.ensureStateLatch(latchPath,
@@ -322,22 +330,30 @@ func (r *Runner) writeDiskPreFailProm(ext4 map[string]uint64,
 			"Persistent ext4 metadata-error count (/sys/fs/ext4/<dev>/errors_count) — an increase means the kernel logged new filesystem errors.",
 			fmt.Sprintf("dev=%q", dev), float64(ext4[dev]))
 	}
-	for _, s := range smarts {
-		src := "sysfs"
+	// Group metric families across devices so OpenMetrics / promtool
+	// never reject interleaved HELP/TYPE/sample blocks.
+	nvmeSrc := func(s nvmeSmart) string {
 		if s.viaCLI {
-			src = "nvme-cli"
+			return "nvme-cli"
 		}
+		return "sysfs"
+	}
+	for _, s := range smarts {
 		b.GaugeLabels("node_agent_nvme_smart_critical_warning",
 			"NVMe SMART critical_warning bitmap — any nonzero bit is a controller-level fault (media/sparse/NVM set).",
-			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, src),
+			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, nvmeSrc(s)),
 			float64(s.criticalWarning))
+	}
+	for _, s := range smarts {
 		b.GaugeLabels("node_agent_nvme_smart_media_errors",
 			"NVMe SMART media_errors — data-integrity errors the controller already corrected or flagged; growth is the pre-fail curve.",
-			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, src),
+			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, nvmeSrc(s)),
 			float64(s.mediaErrors))
+	}
+	for _, s := range smarts {
 		b.GaugeLabels("node_agent_nvme_smart_percentage_used",
 			"NVMe SMART percentage_used — vendor-rated endurance consumed; >90% is the decommission-before-death knee.",
-			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, src),
+			fmt.Sprintf("ctrl=%q,src=%q", s.ctrl, nvmeSrc(s)),
 			float64(s.percentageUsed))
 	}
 	dir := r.textfileDir()

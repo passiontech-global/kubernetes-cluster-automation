@@ -55,11 +55,11 @@ func (p *Prober) refreshGuard() {
 	e.tokenFile = str(s.tokenFile, p.cfg.TokenFile, g.TokenFile)
 	e.caFile = str(s.caFile, p.cfg.CAFile, g.CAFile)
 	if s.companions {
-		e.companions = p.cfg.CompanionBackends
+		e.companions = filterCompanions(p.cfg.CompanionBackends, e.backend)
 	} else if len(g.CompanionBackends) > 0 {
-		e.companions = g.CompanionBackends
+		e.companions = filterCompanions(g.CompanionBackends, e.backend)
 	} else {
-		e.companions = p.cfg.CompanionBackends
+		e.companions = filterCompanions(p.cfg.CompanionBackends, e.backend)
 	}
 	// Conf entries first so a same-name edit wins the dedup — a
 	// mid-run API_BACKENDS change must REPLACE the startup value,
@@ -174,6 +174,27 @@ func dedupStatic(in []StaticBackend) []StaticBackend {
 		}
 		seen[sb.Name] = true
 		out = append(out, sb)
+	}
+	return out
+}
+
+// filterCompanions strips empty names, duplicates, and the effective
+// primary backend name from the companion list.
+func filterCompanions(in []string, primary string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in)+1)
+	if primary != "" {
+		seen[primary] = true
+	}
+	var out []string
+	for _, b := range in {
+		if b == "" || seen[b] {
+			continue
+		}
+		seen[b] = true
+		out = append(out, b)
 	}
 	return out
 }

@@ -141,8 +141,13 @@ func New(d Deps) *Monitor {
 	m := &Monitor{deps: d}
 	m.journal = journalwatch.New(d.JournalFetch)
 	m.journal.Now = d.Now
+	// nodereporter's outer cycle.Every already enforces the 30s poll
+	// cadence; disable journalwatch's internal PollEvery throttle so
+	// exec duration never causes alternating-tick skips.
+	m.journal.PollEvery = -1
 	m.kernelJournal = journalwatch.New(d.JournalFetch)
 	m.kernelJournal.Now = d.Now
+	m.kernelJournal.PollEvery = -1
 	m.kernelJournal.Args = []string{"_TRANSPORT=kernel"}
 	// The kernel subscriber lives on the fallback mux from birth —
 	// subscribing costs nothing (no fetch until Poll), and the

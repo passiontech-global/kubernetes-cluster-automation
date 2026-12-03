@@ -33,8 +33,15 @@ const (
 )
 
 var spotHTTPClient = &http.Client{
-	Timeout:   spotIMDSTimeout,
-	Transport: httpx.PooledTransport(2, nil),
+	Timeout: spotIMDSTimeout,
+	Transport: func() *http.Transport {
+		tr := httpx.PooledTransport(2, nil)
+		tr.Proxy = nil
+		return tr
+	}(),
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 func defaultSpotIMDSFetch(ctx context.Context, req *http.Request) (int, []byte, error) {

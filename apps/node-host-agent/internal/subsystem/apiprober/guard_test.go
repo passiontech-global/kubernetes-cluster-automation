@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/envnames"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/watchdogconf"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -358,5 +359,85 @@ func TestEnvSetCompanionsWinOverGuardConf(t *testing.T) {
 	if len(p2.eff.companions) != 2 ||
 		p2.eff.companions[0] != "conf_comp" || p2.eff.companions[1] != "other" {
 		t.Fatalf("conf companions = %v — conf layer missing", p2.eff.companions)
+	}
+}
+
+func TestGuardConfAndWatchdogRemovalAndEditLive(t *testing.T) {
+	// H20: startup guard.conf / node-watchdog.conf values must not
+	// remain pinned in p.cfg when reloaders are active.
+	dir := t.TempDir()
+	guardPath := filepath.Join(dir, "guard.conf")
+	wdPath := filepath.Join(dir, "node-watchdog.conf")
+	testutil.WriteFile(t, guardPath, "MODE=enforce\nAPI_BACKENDS=\"ctl1=10.0.0.1:6443 ctl2=10.0.0.2:6443\"\n")
+	testutil.WriteFile(t, wdPath, "API_BACKENDS=\"wd1=10.0.1.1:6443\"\n")
+
+	t.Setenv(envnames.EnvAPIGuardConf, guardPath)
+	wd, err := watchdogconf.Load(wdPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ConfigFromEnv(EnvDeps{
+		Watchdog:    wd,
+		WatchdogSrc: watchdogconf.NewReloader(wdPath, nil),
+	})
+	cfg.HTTPClient = &http.Client{}
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.eff.mode != ModeEnforce {
+		t.Fatalf("initial mode=%q want enforce", p.eff.mode)
+	}
+
+	// Delete MODE and remove ctl2 from guard.conf.
+	testutil.WriteFile(t, guardPath, "API_BACKENDS=\"ctl1=10.0.0.1:6443\"\n")
+	p.refreshGuard()
+	if p.eff.mode != ModeDryRun {
+		t.Fatalf("deleted MODE stayed pinned at %q want dry-run", p.eff.mode)
+	}
+	if len(p.eff.statics) != 1 || p.eff.statics[0].Name != "ctl1" {
+		t.Fatalf("removed ctl2 stayed pinned: %+v", p.eff.statics)
+	}
+
+	// Remove all API_BACKENDS from guard.conf, edit wd1 IP & replace in node-watchdog.conf.
+	testutil.WriteFile(t, guardPath, "")
+	testutil.WriteFile(t, wdPath, "API_BACKENDS=\"wd1=10.0.1.9:6443 wd2=10.0.1.2:6443\"\n")
+	p.refreshGuard()
+	st := p.statics()
+	if len(st) != 2 || st[0].Addr != "10.0.1.9:6443" || st[1].Name != "wd2" {
+		t.Fatalf("edited watchdog statics shadowed by startup: %+v", st)
+	}
+
+	testutil.WriteFile(t, wdPath, "API_BACKENDS=\"wd2=10.0.1.2:6443\"\n")
+	st = p.statics()
+	if len(st) != 1 || st[0].Name != "wd2" {
+		t.Fatalf("removed wd1 stayed pinned: %+v", st)
+	}
+}
+
+func TestLoadGuardConfBackendsWithoutPrimaryBackend(t *testing.T) {
+	// L3: HAPROXY_BACKENDS without HAPROXY_BACKEND must still strip the
+	// default primary backend (and refreshGuard strips the effective primary).
+	path := filepath.Join(t.TempDir(), "guard.conf")
+	testutil.WriteFile(t, path, "HAPROXY_BACKENDS=\"api_local_back konn_back api_local_back\"\n")
+	g, err := LoadGuardConf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.CompanionBackends) != 1 || g.CompanionBackends[0] != "konn_back" {
+		t.Fatalf("CompanionBackends=%v want [konn_back]", g.CompanionBackends)
+	}
+
+	t.Setenv(envnames.EnvAPIGuardConf, path)
+	t.Setenv(envnames.EnvApiproberBackend, "custom_back")
+	testutil.WriteFile(t, path, "HAPROXY_BACKENDS=\"custom_back konn_back\"\n")
+	cfg := ConfigFromEnv(EnvDeps{})
+	cfg.HTTPClient = &http.Client{}
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.eff.companions) != 1 || p.eff.companions[0] != "konn_back" {
+		t.Fatalf("eff.companions=%v want [konn_back]", p.eff.companions)
 	}
 }

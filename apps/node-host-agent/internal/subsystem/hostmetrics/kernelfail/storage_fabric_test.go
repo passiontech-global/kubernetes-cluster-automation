@@ -291,4 +291,21 @@ func TestRAIDArrayDegraded(t *testing.T) {
 			t.Fatal("expected stale RAIDArrayDegraded latch to clear when no active md* arrays exist")
 		}
 	})
+
+	t.Run("non_enoent_readdir_error_preserves_storage_fabric_latch", func(t *testing.T) {
+		// L5: arbitrary ReadDir error (ENOTDIR/EACCES) must NOT Exit LatchStorageFabricDegraded.
+		f := kfixture(t)
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.r.deps.SysISCSISessionDir = blocker // ENOTDIR on ReadDir
+		f.r.deps.SysNVMeDir = filepath.Join(t.TempDir(), "absent")
+		f.r.deps.Store.Enter(latchdefs.LatchStorageFabricDegraded, "iscsi:session0=FAILED")
+
+		f.r.updateStorageFabric()
+		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+			t.Fatal("non-ENOENT ReadDir error falsely exited LatchStorageFabricDegraded")
+		}
+	})
 }

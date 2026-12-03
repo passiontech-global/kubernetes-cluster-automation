@@ -56,12 +56,12 @@ func TestLatchesWrapper(t *testing.T) {
 	}
 }
 
-// TestLatchSeenBookPrev: zero stamp = still active, non-zero = seen
+// TestLatchSeenBookPrev: active=true stays active, active=false stays
 // cleared.
 func TestLatchSeenBookPrev(t *testing.T) {
-	b := &latchSeenBook{m: map[string]time.Time{
-		"state-active":  {},
-		"state-cleared": time.Now(),
+	b := &latchSeenBook{m: map[string]seenStateEntry{
+		"state-active":  {active: true},
+		"state-cleared": {active: false, clearedAt: time.Now()},
 	}}
 	prev := b.prev()
 	if len(prev) != 2 || !prev["state-active"] || prev["state-cleared"] {

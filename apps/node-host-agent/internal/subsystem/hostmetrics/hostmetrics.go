@@ -186,6 +186,7 @@ type Collector struct {
 	ino    inotifyCache      // collect_inotify.go — >80% warn edge flags
 	lpv    localpvCache      // collect_localpv.go — du walk cache
 	fdscan fdLinkCache       // collect_fdlinks.go — shared inotify+ebpf /proc fd sweep (singleflight)
+	ebpf   ebpfJITCache      // collect_ebpf.go — 60s singleflight /proc/vmallocinfo cache
 	proc   procScanCache     // collect_procs_scan.go — shared /proc walk (daemon-fd + zombies)
 	scopes scopesCache       // collect_procs_cgroup.go — systemd scope-count TTL cache
 	k8s135 k8s135Cache       // collect_k8s135_readiness.go — k8s 1.35 readiness cache
@@ -222,7 +223,7 @@ type Collector struct {
 func New(cfg Config) *Collector {
 	cfg.applyDefaults()
 	c := &Collector{cfg: cfg}
-	c.seen.m = map[string]time.Time{}
+	c.seen.m = map[string]seenStateEntry{}
 	c.fs.inflight = map[string]*fsFlight{}
 	c.fs.stalledLogged = map[string]bool{}
 	c.state = cfg.Store(logger)

@@ -146,14 +146,20 @@ func (r *Runner) clockSkewProbe(ctx context.Context) (float64, bool, bool) {
 		// Without chronyc, systemd-timesyncd can silently stall under CPU
 		// steal while adjtimex still reports STA_UNSYNC==0 and a tiny offset.
 		// Cross-check timedatectl timesync-status when available, rate-limited
-		// to clockSkewTimesyncCrossCheckGap (5m) when healthy to avoid a
-		// 30s nsenter fork storm.
+		// to clockSkewTimesyncCrossCheckGap (5m) across both healthy checks
+		// and failures to avoid a 30s nsenter fork storm on non-timesyncd hosts.
 		if !r.timesyncHealthyAt.IsZero() {
 			if age := now.Sub(r.timesyncHealthyAt); age >= 0 && age < clockSkewTimesyncCrossCheckGap {
 				return txOff, true, true
 			}
 		}
+		if !r.timesyncAttemptedAt.IsZero() {
+			if age := now.Sub(r.timesyncAttemptedAt); age >= 0 && age < clockSkewTimesyncCrossCheckGap {
+				return txOff, true, true
+			}
+		}
 		if tsOff, tsSynced, tsOK := r.probeTimesyncdOffset(ctx); tsOK {
+			r.timesyncAttemptedAt = time.Time{}
 			off := txOff
 			if math.Abs(tsOff) > math.Abs(txOff) {
 				off = tsOff
@@ -166,6 +172,7 @@ func (r *Runner) clockSkewProbe(ctx context.Context) (float64, bool, bool) {
 			}
 			return off, synced, true
 		}
+		r.timesyncAttemptedAt = now
 		return txOff, true, true
 	}
 	r.timesyncHealthyAt = time.Time{}

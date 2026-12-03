@@ -76,10 +76,20 @@ const (
 // the file is unreadable or carries no usable cpu row —
 // inconclusive evidence must not move the latch (the
 // kernelKeysUsedRatio rule).
-func procStatCPUSums(path string) (steal, total uint64, ok bool) {
+type procStatSample struct {
+	steal uint64
+	idle  uint64
+	total uint64
+	ok    bool
+}
+
+func readProcStatCPUFile(path string) procStatSample {
+	if path == "" {
+		return procStatSample{}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, 0, false
+		return procStatSample{}
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		f := strings.Fields(line)
@@ -90,25 +100,44 @@ func procStatCPUSums(path string) (steal, total uint64, ok bool) {
 		// that truncates earlier still counts what it has (steal
 		// stays 0); a non-numeric field is skipped whole — never
 		// emit junk (the procfs.ReadConntrackStat rule).
-		var rowSteal, rowTotal uint64
-		bad := false
+		var s procStatSample
 		for i := 0; i < cpuTotalThru && i < len(f)-1; i++ {
 			v, perr := strconv.ParseUint(f[i+1], 10, 64)
 			if perr != nil {
-				bad = true
-				break
+				return procStatSample{}
 			}
-			rowTotal += v
+			s.total += v
+			if i == 3 || i == 4 { // idle + iowait
+				s.idle += v
+			}
 			if i == cpuStealColumn {
-				rowSteal = v
+				s.steal = v
 			}
 		}
-		if bad {
-			return 0, 0, false
-		}
-		return rowSteal, rowTotal, true
+		s.ok = true
+		return s
 	}
-	return 0, 0, false
+	return procStatSample{}
+}
+
+func (r *Runner) readProcStatCPU() procStatSample {
+	if r.deps.ProcRoot == "" {
+		return procStatSample{}
+	}
+	if r.statTickCached && r.statTickValid {
+		return r.statTickSample
+	}
+	s := readProcStatCPUFile(filepath.Join(r.deps.ProcRoot, "stat"))
+	if r.statTickCached {
+		r.statTickSample = s
+		r.statTickValid = true
+	}
+	return s
+}
+
+func procStatCPUSums(path string) (steal, total uint64, ok bool) {
+	s := readProcStatCPUFile(path)
+	return s.steal, s.total, s.ok
 }
 
 // stealDelta is the cpu-steal jiffie-delta baseline — one slice of
@@ -145,12 +174,11 @@ func (d *stealDelta) delta(steal, total uint64) (float64, bool) {
 // jiffie-delta baseline — see stealDelta.delta for the seeding and
 // regression rules.
 func (r *Runner) cpuStealDelta() (float64, bool) {
-	steal, total, ok := procStatCPUSums(
-		filepath.Join(r.deps.ProcRoot, "stat"))
-	if !ok {
+	s := r.readProcStatCPU()
+	if !s.ok {
 		return 0, false
 	}
-	return r.steal.delta(steal, total)
+	return r.steal.delta(s.steal, s.total)
 }
 
 // kernelEntropyAvail reads the kernel entropy pool fill — bits,

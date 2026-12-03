@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1299,5 +1300,13 @@ func TestStateFileSinceDiskAndRegressionEdges(t *testing.T) {
 		if got, ok := e.r.stateFileSince(latchdefs.LatchFilesystemReadonly); !ok || got != "1700000777" {
 			t.Fatalf("EACCES fallback since=%q ok=%v want 1700000777,true", got, ok)
 		}
+	}
+
+	// Verify stateFileSinceFallbackErr includes syscall.EIO (without breaking EISDIR exclusion).
+	if !shouldFallbackToRAMState(syscall.EIO) {
+		t.Fatal("syscall.EIO must fall back to Store.Exists")
+	}
+	if shouldFallbackToRAMState(syscall.EISDIR) {
+		t.Fatal("syscall.EISDIR squatting dir must NOT fall back to Store.Exists")
 	}
 }

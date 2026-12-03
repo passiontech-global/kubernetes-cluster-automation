@@ -140,6 +140,9 @@ var customLogRules = []logRule{
 	{nodecond.KernelPageAllocFailure, latchdefs.ActionEntryRe(latchdefs.LatchPageAllocFailure)},
 	// ccm-lease-loss: event-only guard (no NodeCondition / never trigger SNR fencing).
 	{"CCMLeaseLossRestartLoop", latchdefs.StateEnterRe(latchdefs.LatchCCMLeaseLoss)},
+	// wave-2 self-healing ACTION-entry lines (ActionEntryPrefix).
+	{"PortLeakEvicted", latchdefs.ActionEntryRe(latchdefs.ActionPortLeakEvict)},
+	{"CSIRegistrationBounced", latchdefs.ActionEntryRe(latchdefs.ActionCSIRegBounce)},
 }
 
 // exitLogRules — STATE-EXIT lines that earn an informational (Normal)

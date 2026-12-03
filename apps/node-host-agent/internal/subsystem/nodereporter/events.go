@@ -29,6 +29,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 )
 
 // logRule is one temporary filelog rule — reason → K8s Event reason +
@@ -73,13 +75,15 @@ type emittedEvent struct {
 // re-emission, and problem_counter recounts the replayed matches
 // (a counter of observed problems, not delivered events).
 func (r *Reporter) syncLogEvents(ctx context.Context) error {
+	// Prune emittedEvts unconditionally so NPD/spot events cannot grow
+	// the dedup map unboundedly if WatchdogLogFile returns read errors.
+	r.pruneEmitted()
 	savedOffset, savedPending := r.logOffset, r.logPending
 	savedScanned, savedFi := r.logScanned, r.logFi
 	lines, replayCount, err := r.readNewLogLines()
 	if err != nil {
 		return err
 	}
-	r.pruneEmitted()
 	allEmitted := true
 	for i, line := range lines {
 		if ctx.Err() != nil {
@@ -114,11 +118,10 @@ func (r *Reporter) processLogLine(ctx context.Context, line []byte, replay bool)
 	if replay && (ts.IsZero() || r.cfg.Clock.Now().Sub(ts) > r.cfg.LogLookback) {
 		return true
 	}
-	ok := r.applyRules(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
-	if !r.applyRules(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed") {
-		ok = false
+	if strings.HasPrefix(msg, latchdefs.StateExitPrefix) {
+		return r.applyRules(ctx, exitLogRules, msg, corev1.EventTypeNormal, "nodereporter: exit event emit failed")
 	}
-	return ok
+	return r.applyRules(ctx, logRules, msg, corev1.EventTypeWarning, "nodereporter: event emit failed")
 }
 
 func (r *Reporter) applyRules(ctx context.Context, rules []logRule, msg, eventType, errMsg string) bool {

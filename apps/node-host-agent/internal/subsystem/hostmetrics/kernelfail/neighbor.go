@@ -34,13 +34,13 @@ package kernelfail
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
@@ -201,12 +201,16 @@ func neighGCThresh(dir, knob string) (uint64, bool) {
 	return v, ok
 }
 
-// writeNeighGCThresh writes one gc_thresh knob — the sysctl file
-// accepts a bare decimal; the kernel validates ordering on each
-// write (hence the reverse-order bump in bumpNeighborGC).
-func writeNeighGCThresh(dir, knob string, v uint64) error {
-	return os.WriteFile(filepath.Join(dir, knob),
-		[]byte(strconv.FormatUint(v, 10)+"\n"), 0o644)
+// writeNeighGCThresh writes one gc_thresh knob through
+// hostexec.SysctlWriter so DaemonSet pods with read-only /proc/sys
+// fall back to /proc/1/root/sys or nsenter rather than failing EROFS.
+func (r *Runner) writeNeighGCThresh(ctx context.Context, dir, knob string, v uint64) error {
+	w := hostexec.SysctlWriter{
+		HostRoot:   r.deps.HostRoot,
+		ProcRoot:   r.deps.ProcRoot,
+		RunHostCmd: r.deps.RunHostCmd,
+	}
+	return w.Write(ctx, filepath.Join(dir, knob), strconv.FormatUint(v, 10)+"\n")
 }
 
 // noteNeighborOverflow marks a family pending a bump — the kmsg
@@ -515,7 +519,7 @@ func (r *Runner) bumpNeighborGC(ctx context.Context, fam neighFamily,
 		if next[i] == cur[i] {
 			continue
 		}
-		if err := writeNeighGCThresh(fam.sysDir, knobs[i], next[i]); err != nil {
+		if err := r.writeNeighGCThresh(ctx, fam.sysDir, knobs[i], next[i]); err != nil {
 			logger().Warn("neighbor: gc_thresh write failed",
 				"family", fam.name, "knob", knobs[i], "error", err)
 			return

@@ -27,26 +27,33 @@ const (
 	maxSeenStates = 256
 )
 
+type seenStateEntry struct {
+	active    bool
+	clearedAt time.Time
+}
+
 // latchSeenBook is the emit-0 bookkeeping behind the watchdog_state
 // family — one slice of what used to be the Collector's shared
-// mu-guarded fields. A map entry's value is zero while the latch is
-// active on disk (or the cert-owned series is live); a non-zero
+// mu-guarded fields. active records whether the latch was actually
+// active on the last good scrape (kept separate from clearedAt so a
+// zero-pinned healthy series like nebula-cert-expiring keeps active=false
+// and never false-alerts on a ReadDir error); a non-zero clearedAt
 // stamp is the scrape that first saw it cleared — the entry emits 0
 // until seenStateTTL then drops. The mutex is private.
 type latchSeenBook struct {
 	mu sync.Mutex
-	m  map[string]time.Time
+	m  map[string]seenStateEntry
 }
 
-// prev snapshots the last-known active flags (zero stamp = active)
-// for the degraded path — an unreadable state dir serves the
-// previous values unchanged so no false cleared-0s are emitted.
+// prev snapshots the last-known active flags for the degraded path —
+// an unreadable state dir serves the previous values unchanged so no
+// false cleared-0s or false active-1s are emitted.
 func (b *latchSeenBook) prev() map[string]bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	prev := make(map[string]bool, len(b.m))
-	for s, clearedAt := range b.m {
-		prev[s] = clearedAt.IsZero()
+	for s, e := range b.m {
+		prev[s] = e.active
 	}
 	return prev
 }
@@ -63,9 +70,9 @@ func (b *latchSeenBook) keys() []string {
 
 // update folds this scrape's present set into the bookkeeping —
 // first-cleared stamps, TTL drops, the cert-owned series (certOK
-// counts nebula-cert-expiring as active) and the maxSeenStates
-// eviction — then returns every state name that emits this scrape.
-// The caller maps present[name] onto 1/0.
+// keeps nebula-cert-expiring emitting 0 when healthy without marking
+// active=true) and the maxSeenStates eviction — then returns every
+// state name that emits this scrape. The caller maps present[name] onto 1/0.
 func (b *latchSeenBook) update(present map[string]bool, certOK bool,
 	now time.Time) []string {
 	b.mu.Lock()
@@ -73,40 +80,46 @@ func (b *latchSeenBook) update(present map[string]bool, certOK bool,
 	// Cleared-state bookkeeping: an entry absent from this scrape's
 	// latches is stamped with now on the first cleared scrape and
 	// dropped once it has emitted 0 for seenStateTTL. The cert-owned
-	// series counts as active while the cert parses — the signal
+	// series stays pinned at 0 while the cert parses — the signal
 	// must emit an explicit 0 from then on (alert contract), even
 	// if the cert later disappears.
-	for s, clearedAt := range b.m {
-		if present[s] || (certOK && s == latchdefs.LatchNebulaCertExpiring) {
+	for s, e := range b.m {
+		if present[s] {
 			continue
 		}
-		if clearedAt.IsZero() {
-			b.m[s] = now
-		} else if now.Sub(clearedAt) >= seenStateTTL {
+		if certOK && s == latchdefs.LatchNebulaCertExpiring {
+			b.m[s] = seenStateEntry{active: false}
+			continue
+		}
+		if e.clearedAt.IsZero() {
+			b.m[s] = seenStateEntry{active: false, clearedAt: now}
+		} else if now.Sub(e.clearedAt) >= seenStateTTL {
 			delete(b.m, s)
+		} else if e.active {
+			b.m[s] = seenStateEntry{active: false, clearedAt: e.clearedAt}
 		}
 	}
 	for name := range present {
-		b.m[name] = time.Time{}
+		b.m[name] = seenStateEntry{active: true}
 	}
-	if certOK {
-		b.m[latchdefs.LatchNebulaCertExpiring] = time.Time{}
+	if certOK && !present[latchdefs.LatchNebulaCertExpiring] {
+		b.m[latchdefs.LatchNebulaCertExpiring] = seenStateEntry{active: false}
 	}
 	// Hard bound: a latch storm must not grow the map without
-	// limit — evict the longest-cleared entries first (active
-	// entries, zero time, are never evicted). Single pass: collect
-	// the cleared entries, sort oldest-first, delete the overflow —
-	// if the map is still over-cap afterwards it is all-active and
-	// stays so.
+	// limit — evict the longest-cleared entries first (active and
+	// cert-pinned entries, zero clearedAt, are never evicted). Single
+	// pass: collect the cleared entries, sort oldest-first, delete the
+	// overflow — if the map is still over-cap afterwards it is
+	// all-pinned and stays so.
 	if len(b.m) > maxSeenStates {
 		type clearedState struct {
 			state string
 			at    time.Time
 		}
 		var evictable []clearedState
-		for s, at := range b.m {
-			if !at.IsZero() {
-				evictable = append(evictable, clearedState{s, at})
+		for s, e := range b.m {
+			if !e.clearedAt.IsZero() {
+				evictable = append(evictable, clearedState{s, e.clearedAt})
 			}
 		}
 		slices.SortFunc(evictable, func(a, b clearedState) int { return a.at.Compare(b.at) })

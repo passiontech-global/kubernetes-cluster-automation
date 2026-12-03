@@ -283,3 +283,55 @@ func TestDiskPreFailNVMeCLIFailureCachesShortTTL(t *testing.T) {
 		t.Fatalf("calls=%d want 2 within 10m healthy TTL", calls)
 	}
 }
+
+func TestDiskPreFailReadFailureSuppressesExitAndPromGroupsFamilies(t *testing.T) {
+	// M28a: nvmeCLIFailed / ext4 sysfs read errors suppress Store.Exit(LatchDiskPreFail).
+	f := kfixture(t)
+	root := seedPrefailFixture(t, f.r)
+	ext4File := filepath.Join(root, "sys", "fs", "ext4", "vda1", "errors_count")
+	writePrefailFile(t, ext4File, "3\n")
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if !prefailLatchSet(f.r) {
+		t.Fatal("setup: LatchDiskPreFail not armed")
+	}
+
+	// Make ext4 unreadable (unparseable) -> must NOT exit LatchDiskPreFail.
+	writePrefailFile(t, ext4File, "bad\n")
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if !prefailLatchSet(f.r) {
+		t.Fatal("ext4 read/parse failure falsely exited LatchDiskPreFail")
+	}
+
+	// Clean ext4 + failing nvme-cli -> must NOT exit LatchDiskPreFail.
+	writePrefailFile(t, ext4File, "0\n")
+	if err := os.MkdirAll(filepath.Join(root, "sys", "class", "nvme", "nvme0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.r.nvmeCLIAt = time.Time{} // clear earlier empty-nvme-dir cache
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		return "", os.ErrPermission
+	}
+	f.r.updateDiskPreFailEvidence(context.Background())
+	if !prefailLatchSet(f.r) {
+		t.Fatal("nvmeCLIFailed falsely exited LatchDiskPreFail")
+	}
+
+	// L5: multi-device NVMe .prom groups metric families contiguously.
+	f2 := kfixture(t)
+	root2 := seedPrefailFixture(t, f2.r)
+	for _, ctrl := range []string{"nvme0", "nvme1"} {
+		writePrefailFile(t, filepath.Join(root2, "sys", "class", "nvme", ctrl, "smart_log"),
+			string(make([]byte, 512)))
+	}
+	f2.r.updateDiskPreFailEvidence(context.Background())
+	prom := readPrefailProm(t, f2.r)
+	critIdx0 := strings.Index(prom, `node_agent_nvme_smart_critical_warning{ctrl="nvme0"`)
+	critIdx1 := strings.Index(prom, `node_agent_nvme_smart_critical_warning{ctrl="nvme1"`)
+	mediaIdx0 := strings.Index(prom, `node_agent_nvme_smart_media_errors{ctrl="nvme0"`)
+	mediaIdx1 := strings.Index(prom, `node_agent_nvme_smart_media_errors{ctrl="nvme1"`)
+	pctIdx0 := strings.Index(prom, `node_agent_nvme_smart_percentage_used{ctrl="nvme0"`)
+	pctIdx1 := strings.Index(prom, `node_agent_nvme_smart_percentage_used{ctrl="nvme1"`)
+	if !(critIdx0 < critIdx1 && critIdx1 < mediaIdx0 && mediaIdx0 < mediaIdx1 && mediaIdx1 < pctIdx0 && pctIdx0 < pctIdx1) {
+		t.Fatalf("NVMe metric families interleaved in .prom:\n%s", prom)
+	}
+}

@@ -332,3 +332,25 @@ func TestHardwareAcuteInvalidUTF8AndRuneBoundaryRoundTrip(t *testing.T) {
 			r4.hw.acute["mem"].detail, "raw\ufffdbyte")
 	}
 }
+
+func TestHardwarePromGroupsEDACFamilies(t *testing.T) {
+	// L5: multi-MC EDAC .prom groups ue_errors together before ce_errors.
+	f := kfixture(t)
+	seedHardwareFixture(t, f)
+	f.r.writeHardwareProm(0, false, []edacMC{
+		{name: "mc0", ue: 1, ce: 2},
+		{name: "mc1", ue: 3, ce: 4},
+	})
+	data, err := os.ReadFile(filepath.Join(f.r.textfileDir(), hardwarePromName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prom := string(data)
+	ue0 := strings.Index(prom, `node_agent_edac_uncorrectable_errors{mc="mc0"}`)
+	ue1 := strings.Index(prom, `node_agent_edac_uncorrectable_errors{mc="mc1"}`)
+	ce0 := strings.Index(prom, `node_agent_edac_correctable_errors{mc="mc0"}`)
+	ce1 := strings.Index(prom, `node_agent_edac_correctable_errors{mc="mc1"}`)
+	if !(ue0 >= 0 && ue0 < ue1 && ue1 < ce0 && ce0 < ce1) {
+		t.Fatalf("EDAC metric families interleaved in .prom:\n%s", prom)
+	}
+}

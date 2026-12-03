@@ -18,12 +18,13 @@ type probeVerdict struct {
 }
 
 // probeBackends runs the per-backend probe loop and returns the
-// cycle's aggregate: the fresh count, the stale set, the status
-// snapshot every later phase reads, the VIP entries held out of
-// probing, and aborted — true when ctx died mid-loop (the caller
+// cycle's aggregate: the total fresh count, primaryFresh (strictly
+// discovered non-VIP backends that are fresh), the stale set, the
+// status snapshot every later phase reads, the VIP entries held out
+// of probing, and aborted — true when ctx died mid-loop (the caller
 // returns early, same as the old inline ctx.Err() check).
 func (p *Prober) probeBackends(ctx context.Context, backends []backend,
-	wdir string, svnameByAddr map[string]string) (fresh int,
+	wdir string, svnameByAddr map[string]string) (fresh, primaryFresh int,
 	stale map[string]bool, statusByName map[string]backend,
 	vips []backend, aborted bool) {
 
@@ -31,7 +32,7 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 	statusByName = make(map[string]backend, len(backends))
 	for _, b := range backends {
 		if ctx.Err() != nil {
-			return 0, nil, nil, nil, true
+			return 0, 0, nil, nil, nil, true
 		}
 		statusByName[b.Name] = b
 		st := p.stateFor(b.Name)
@@ -52,9 +53,12 @@ func (p *Prober) probeBackends(ctx context.Context, backends []backend,
 		}
 		if v.fresh {
 			fresh++
+			if b.discovered && !b.vip() {
+				primaryFresh++
+			}
 		}
 	}
-	return fresh, stale, statusByName, vips, false
+	return fresh, primaryFresh, stale, statusByName, vips, false
 }
 
 // probeOne runs one backend's probe round: TCP preflight, the

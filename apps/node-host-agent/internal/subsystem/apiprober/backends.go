@@ -54,8 +54,10 @@ func (p *Prober) statics() []StaticBackend {
 		for _, b := range p.cfg.WatchdogSrc.Get().APIBackends {
 			out = append(out, StaticBackend{Name: b.Name, Addr: b.Addr})
 		}
+	} else if len(p.cfg.watchdogStatics) > 0 {
+		out = append(out, p.cfg.watchdogStatics...)
 	}
-	return out
+	return dedupStatic(out)
 }
 
 // staticAddr resolves a server name to its static-backend Addr ("" =
@@ -91,8 +93,10 @@ func withDefaultPort(addr string) string {
 }
 
 // mergeStatic appends StaticBackends entries missing from discovery
-// as UP servers — they take traffic via their LB so they count toward
-// the drain fence like any discovered UP backend. Entries collapse
+// as UP servers so they are probed and stale-latched, while
+// remaining excluded from primaryFresh (static-only non-discovered
+// backends never authorize draining discovered HAProxy servers or
+// the VIP). Entries collapse
 // onto discovery two ways: same name (discovery wins — it carries
 // the live HAProxy status) and same normalized addr — the same
 // physical apiserver must be tracked ONCE: a second identity keyed

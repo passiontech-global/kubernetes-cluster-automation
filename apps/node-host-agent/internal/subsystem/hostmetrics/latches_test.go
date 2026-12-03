@@ -60,31 +60,45 @@ func TestRefreshLatchesWritesFiles(t *testing.T) {
 	// the loop runs every contract file without panic.
 }
 
-// TestRefreshLatchesTouchesHeldLatches: every HELD latch the ticker
-// knows — including the kernel-pressure and clocksource evidence
-// latches, workerhygiene's MTU drift latch and the apiprober
-// per-backend stale family (globbed) — gets its mtime refreshed, so
-// the janitor's 24h reap cannot retire a live episode minted by
-// another producer.
+// TestRefreshLatchesTouchesHeldLatches: every held hostmetrics-owned
+// latch gets its mtime refreshed, while foreign subsystem latches and
+// un-exited kmsg latches (page-alloc-failure, clocksource-unstable) are
+// left untouched so janitor's 24h reap can retire them.
 func TestRefreshLatchesTouchesHeldLatches(t *testing.T) {
 	cfg, _ := fixture(t)
+	// Missing ProcRoot/BpffsDir/SysCPUDir keeps hysteresis detectors
+	// inconclusive so held hostmetrics latches stay armed and get touched.
+	missing := t.TempDir()
+	cfg.ProcRoot = filepath.Join(missing, "no-proc")
+	cfg.BpffsDir = filepath.Join(missing, "no-bpffs")
+	cfg.NeighFlushGuard = true
 	// A FIXED clock — the touch stamps exactly this time, so the
 	// assertion is an equality, not a window.
 	fixed := time.Unix(1760000000, 0)
 	cfg.Clock = timex.NewCell(func() time.Time { return fixed })
 	c := New(cfg)
 	now := fixed
+	stamp := now.Add(-48 * time.Hour)
 
-	old := map[string]string{
-		"state-page-alloc-failure":               "",
-		"state-clocksource-unstable":             "",
-		"state-cilium-mtu-drift":                 "",
-		"state-apiserver-backend-stale-10-0-0-1": "",
+	own := []string{
+		latchdefs.LatchFilePrefix + latchdefs.LatchEBPFPressure,
+		latchdefs.LatchFilePrefix + latchdefs.LatchNeighborPressure,
+		latchdefs.LatchFilePrefix + latchdefs.LatchHostNetworkProblems,
+		latchdefs.LatchFilePrefix + latchdefs.LatchHostKernelDrift,
+		latchdefs.LatchFilePrefix + latchdefs.LatchCPUThermalThrottled,
 	}
-	for name := range old {
+	foreign := []string{
+		"state-page-alloc-failure",
+		"state-clocksource-unstable",
+		"state-cilium-mtu-drift",
+		"state-kubeconfig-cert-expiring",
+		"state-conntrack-pressure",
+		"state-kmsv2-unhealthy",
+		"state-apiserver-backend-stale-10-0-0-1",
+	}
+	for _, name := range append(append([]string{}, own...), foreign...) {
 		p := filepath.Join(cfg.WatchdogStateDir, name)
 		testutil.WriteFile(t, p, "1700000000\n")
-		stamp := now.Add(-48 * time.Hour)
 		if err := os.Chtimes(p, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
@@ -92,14 +106,25 @@ func TestRefreshLatchesTouchesHeldLatches(t *testing.T) {
 
 	c.Latches().refreshLatches(context.Background())
 
-	for name := range old {
+	for _, name := range own {
 		p := filepath.Join(cfg.WatchdogStateDir, name)
 		fi, err := os.Stat(p)
 		if err != nil {
 			t.Fatalf("%s vanished during refresh: %v", name, err)
 		}
 		if !fi.ModTime().Equal(now) {
-			t.Fatalf("%s mtime = %v, want the clock %v", name, fi.ModTime(), now)
+			t.Fatalf("owned %s mtime = %v, want %v", name, fi.ModTime(), now)
+		}
+	}
+	for _, name := range foreign {
+		p := filepath.Join(cfg.WatchdogStateDir, name)
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("%s vanished during refresh: %v", name, err)
+		}
+		if !fi.ModTime().Equal(stamp) {
+			t.Fatalf("foreign/unexited %s was touched: mtime=%v want untouched %v",
+				name, fi.ModTime(), stamp)
 		}
 	}
 }
@@ -223,15 +248,21 @@ func TestKernelKeysGaugeEmitAndExit(t *testing.T) {
 	}
 }
 
-// TestSnapStaleLatchPathsEmptyDir: an empty state dir must not glob
-// against the process CWD — the family lookup returns nil.
-func TestSnapStaleLatchPathsEmptyDir(t *testing.T) {
-	if got := snapStaleLatchPaths(""); got != nil {
-		t.Fatalf(`snapStaleLatchPaths("") = %v, want nil`, got)
+// TestHostmetricsOwnedTouchLatchesOwnership verifies every latch in
+// hostmetricsOwnedTouchLatches belongs to hostmetrics and excludes
+// LatchClocksourceUnstable and LatchPageAllocFailure.
+func TestHostmetricsOwnedTouchLatchesOwnership(t *testing.T) {
+	ownerByName := map[string]string{}
+	for _, d := range latchdefs.LatchDefs {
+		ownerByName[d.Name] = d.Owner
 	}
-	// A malformed glob (unclosed "[") errors — nil, never a panic.
-	if got := snapStaleLatchPaths(filepath.Join(t.TempDir(), "[")); got != nil {
-		t.Fatalf("bad-pattern glob = %v, want nil", got)
+	for _, name := range hostmetricsOwnedTouchLatches {
+		if name == latchdefs.LatchClocksourceUnstable || name == latchdefs.LatchPageAllocFailure {
+			t.Fatalf("hostmetricsOwnedTouchLatches must exclude %s", name)
+		}
+		if owner := ownerByName[name]; owner != "hostmetrics" {
+			t.Fatalf("latch %s has owner %q, want hostmetrics", name, owner)
+		}
 	}
 }
 
@@ -294,7 +325,6 @@ func TestRefreshLatchesTouchesHeldHysteresisLatches(t *testing.T) {
 	c := New(cfg)
 
 	latches := []string{
-		latchdefs.LatchConntrackPressure,
 		latchdefs.LatchEBPFPressure,
 		latchdefs.LatchNeighborPressure,
 		latchdefs.LatchHostNetworkProblems,
@@ -308,6 +338,11 @@ func TestRefreshLatchesTouchesHeldHysteresisLatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	conntrackPath := filepath.Join(cfg.WatchdogStateDir, latchdefs.LatchFilePrefix+latchdefs.LatchConntrackPressure)
+	testutil.WriteFile(t, conntrackPath, "1700000000\n")
+	if err := os.Chtimes(conntrackPath, old, old); err != nil {
+		t.Fatal(err)
+	}
 
 	c.Latches().refreshLatches(context.Background())
 
@@ -320,5 +355,33 @@ func TestRefreshLatchesTouchesHeldHysteresisLatches(t *testing.T) {
 		if !fi.ModTime().Equal(fixed) {
 			t.Fatalf("state-%s mtime = %v, want %v", name, fi.ModTime(), fixed)
 		}
+	}
+	if fi, err := os.Stat(conntrackPath); err != nil || !fi.ModTime().Equal(old) {
+		t.Fatalf("foreign state-conntrack-pressure touched or vanished: err=%v mtime=%v want %v", err, fi.ModTime(), old)
+	}
+}
+
+func TestMaybeRestoreClocksourceExitsUnstableLatch(t *testing.T) {
+	// M27: restoring kvm-clock must exit LatchClocksourceUnstable.
+	cfg, dirs := fixture(t)
+	cfg.HostRoot = "/"
+	cur := filepath.Join(t.TempDir(), "current_clocksource")
+	avail := filepath.Join(t.TempDir(), "available_clocksource")
+	testutil.WriteFile(t, cur, "hpet\n")
+	testutil.WriteFile(t, avail, "tsc hpet kvm-clock\n")
+	cfg.ClocksourceCurrentFile = cur
+	cfg.ClocksourceAvailableFile = avail
+	c := New(cfg)
+
+	latchPath := filepath.Join(dirs["state"], latchdefs.LatchFilePrefix+latchdefs.LatchClocksourceUnstable)
+	testutil.WriteFile(t, latchPath, "1700000000\n")
+	c.reconcileHostWritesCtx(context.Background())
+
+	got, err := os.ReadFile(cur)
+	if err != nil || strings.TrimSpace(string(got)) != "kvm-clock" {
+		t.Fatalf("current_clocksource=%q err=%v want kvm-clock", got, err)
+	}
+	if _, err := os.Stat(latchPath); !os.IsNotExist(err) {
+		t.Fatalf("LatchClocksourceUnstable did not exit after kvm-clock restore (err=%v)", err)
 	}
 }

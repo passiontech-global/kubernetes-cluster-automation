@@ -53,8 +53,10 @@ func (r *Runner) pvcMountRoots() []string {
 }
 
 // roPVCMounts returns "mp (fstype)" for every ro ext4/xfs/btrfs
-// mount under a PVC root that isn't an expected Kubernetes ro bind.
-func (r *Runner) roPVCMounts() []string {
+// mount under a PVC root that isn't an expected Kubernetes ro bind,
+// using procfs.LastByMountPoint so stacked mounts resolve to the live
+// mount state. ok=false when the host mounts table cannot be read.
+func (r *Runner) roPVCMounts() ([]string, bool) {
 	// /proc/1/mounts is the host mount table under hostPID (the
 	// DaemonSet contract); ProcRoot/mounts covers odd layouts.
 	var data []byte
@@ -68,11 +70,11 @@ func (r *Runner) roPVCMounts() []string {
 		}
 	}
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	roots := r.pvcMountRoots()
 	var out []string
-	for _, m := range procfs.ParseMounts(data) {
+	for _, m := range procfs.LastByMountPoint(procfs.ParseMounts(data)) {
 		if !m.HasOpt("ro") || !pvcMountFSTypes[m.FSType] {
 			continue
 		}
@@ -95,7 +97,7 @@ func (r *Runner) roPVCMounts() []string {
 		}
 		out = append(out, m.MountPoint+" ("+m.FSType+")")
 	}
-	return out
+	return out, true
 }
 
 // updateFSReadonlyEvidence drives state-fs-readonly — the kernelfail
@@ -108,12 +110,12 @@ func (r *Runner) roPVCMounts() []string {
 //   - an ro ext4/xfs/btrfs mount under a PVC root in the host mount
 //     table (fs-readonly — catches the remount statfs hasn't probed).
 //
-// The latch clears only when BOTH evidences are absent; an
-// unreadable mounts file contributes nothing (fail-safe, not
-// fail-latch).
+// The latch clears only when BOTH evidences are absent and the mount
+// table was readable; an unreadable mounts file suppresses Exit so
+// healthy/missing checks cannot clear an active alert.
 func (r *Runner) updateFSReadonlyEvidence() {
+	latched := r.deps.Store.Exists(latchdefs.LatchFSReadonly)
 	p := r.deps.Store.Path(latchdefs.LatchFSReadonly)
-	_, lerr := os.Stat(p)
 	evidence := ""
 	if b, err := os.ReadFile(r.statePath(kmsgFsErrorFile)); err == nil {
 		if f := strings.Fields(string(b)); len(f) > 0 {
@@ -121,22 +123,23 @@ func (r *Runner) updateFSReadonlyEvidence() {
 				age := r.deps.Clock.Now().Unix() - epoch
 				if age >= 0 && age < int64(fsErrorLatchTTL.Seconds()) {
 					evidence = "kernel-fs-error"
-				} else {
+				} else if age >= int64(fsErrorLatchTTL.Seconds()) {
 					_ = os.Remove(r.statePath(kmsgFsErrorFile))
 				}
 			}
 		}
 	}
-	if ros := r.roPVCMounts(); len(ros) > 0 {
+	ros, mountsOK := r.roPVCMounts()
+	if len(ros) > 0 {
 		if evidence != "" {
 			evidence += " + "
 		}
 		evidence += "ro-mount: " + strings.Join(ros, ", ")
 	}
 	switch {
-	case evidence != "" && lerr != nil:
+	case evidence != "" && !latched:
 		r.ensureStateLatch(p, latchdefs.LatchFilePrefix+latchdefs.LatchFSReadonly, evidence)
-	case evidence == "" && lerr == nil:
+	case evidence == "" && latched && mountsOK:
 		// STATE-EXIT: the file is the contract half; the log line
 		// is what nodereporter's filelog tails for the transition.
 		r.deps.Store.Exit(latchdefs.LatchFSReadonly, nil)

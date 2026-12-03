@@ -444,4 +444,42 @@ func TestClockSkewProbeTimesyncdFallback(t *testing.T) {
 			t.Fatalf("forks=%d want 2 after 5m elapsed", forks)
 		}
 	})
+
+	t.Run("backs off timedatectl timesync-status for 5m after failure on non-timesyncd host", func(t *testing.T) {
+		// M28b: failed timedatectl timesync-status must stamp timesyncAttemptedAt
+		// so healthy non-timesyncd hosts don't fork every 30s forever.
+		f := kfixture(t)
+		now := time.Unix(1700000000, 0)
+		f.deps.Clock.Set(func() time.Time { return now })
+		testutil.WriteFile(t, filepath.Join(f.deps.HostRoot, "usr", "bin", "timedatectl"), "#!/bin/sh\n")
+		f.r.deps.Adjtimex = func(tx *unix.Timex) (int, error) {
+			tx.Offset = 5_000_000
+			tx.Status = unix.STA_NANO
+			return 0, nil
+		}
+		forks := 0
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			if strings.Join(argv, " ") == "timedatectl timesync-status" {
+				forks++
+				return "", errors.New("systemd-timesyncd not running")
+			}
+			return "", nil
+		}
+
+		if _, synced, ok := f.r.clockSkewProbe(context.Background()); !ok || !synced {
+			t.Fatalf("expected adjtimex fallback ok=true, synced=true")
+		}
+		now = now.Add(30 * time.Second)
+		_, _, _ = f.r.clockSkewProbe(context.Background())
+		now = now.Add(30 * time.Second)
+		_, _, _ = f.r.clockSkewProbe(context.Background())
+		if forks != 1 {
+			t.Fatalf("forks=%d want 1 within 5m failure backoff", forks)
+		}
+		now = now.Add(5 * time.Minute)
+		_, _, _ = f.r.clockSkewProbe(context.Background())
+		if forks != 2 {
+			t.Fatalf("forks=%d want 2 after 5m backoff", forks)
+		}
+	})
 }

@@ -60,6 +60,7 @@ type ThermalSnapshot struct {
 type thermalState struct {
 	mu             sync.Mutex
 	latest         ThermalSnapshot
+	maxFreq        map[string]uint64
 	prevCounts     map[string]uint64
 	prevStatIdle   uint64
 	prevStatTotal  uint64
@@ -72,11 +73,11 @@ type thermalState struct {
 // ReadThermalStats reads cpufreq ratios and thermal_throttle counters under
 // sysCPUDir without mutating Runner state.
 func ReadThermalStats(sysCPUDir string) ThermalSnapshot {
-	snap, _ := readThermalDetailed(sysCPUDir)
+	snap, _ := readThermalDetailed(sysCPUDir, nil)
 	return snap
 }
 
-func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) {
+func readThermalDetailed(sysCPUDir string, maxFreqCache map[string]uint64) (ThermalSnapshot, map[string]uint64) {
 	var snap ThermalSnapshot
 	if sysCPUDir == "" {
 		return snap, nil
@@ -126,7 +127,17 @@ func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) 
 		cpufreqDir := filepath.Join(cpuDir, "cpufreq")
 		cur, curOK := readUintSysfsFile(filepath.Join(cpufreqDir, "scaling_cur_freq"))
 		scalingMax, scalingMaxOK := readUintSysfsFile(filepath.Join(cpufreqDir, "scaling_max_freq"))
-		maxF, maxOK := readUintSysfsFile(filepath.Join(cpufreqDir, "cpuinfo_max_freq"))
+		var maxF uint64
+		var maxOK bool
+		if maxFreqCache != nil {
+			maxF, maxOK = maxFreqCache[cpufreqDir]
+		}
+		if !maxOK {
+			maxF, maxOK = readUintSysfsFile(filepath.Join(cpufreqDir, "cpuinfo_max_freq"))
+			if maxOK && maxF > 0 && maxFreqCache != nil {
+				maxFreqCache[cpufreqDir] = maxF
+			}
+		}
 		if curOK && maxOK && maxF > 0 {
 			ratio := float64(cur) / float64(maxF)
 			if !snap.FreqReadable || ratio < minRatio {
@@ -166,46 +177,11 @@ func readThermalDetailed(sysCPUDir string) (ThermalSnapshot, map[string]uint64) 
 	return snap, counts
 }
 
-// procStatCPUBusy reads the aggregate "cpu " line of /proc/stat and returns
-// (idle+iowait, total, ok). Uses the same 8-column contract as procStatCPUSums
-// so guest/guest_nice subsets never inflate total.
-func procStatCPUBusy(path string) (idle, total uint64, ok bool) {
-	if path == "" {
-		return 0, 0, false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 || f[0] != "cpu" {
-			continue
-		}
-		var rowIdle, rowTotal uint64
-		for i := 0; i < cpuTotalThru && i < len(f)-1; i++ {
-			v, perr := strconv.ParseUint(f[i+1], 10, 64)
-			if perr != nil {
-				return 0, 0, false
-			}
-			rowTotal += v
-			if i == 3 || i == 4 { // idle + iowait
-				rowIdle += v
-			}
-		}
-		return rowIdle, rowTotal, rowTotal > 0
-	}
-	return 0, 0, false
-}
-
-func (s *thermalState) busyRatioLocked(procRoot string) (float64, bool) {
-	if procRoot == "" {
+func (s *thermalState) busyRatioFromSample(sample procStatSample) (float64, bool) {
+	if !sample.ok || sample.total == 0 {
 		return 0, false
 	}
-	idle, total, ok := procStatCPUBusy(filepath.Join(procRoot, "stat"))
-	if !ok {
-		return 0, false
-	}
+	idle, total := sample.idle, sample.total
 	if !s.prevStatOK || total <= s.prevStatTotal || idle < s.prevStatIdle {
 		s.prevStatIdle, s.prevStatTotal, s.prevStatOK = idle, total, true
 		return 0, false
@@ -240,11 +216,14 @@ func (r *Runner) LatestThermal() ThermalSnapshot {
 }
 
 func (r *Runner) updateThermal() {
-	snap, counts := readThermalDetailed(r.deps.SysCPUDir)
+	r.thermal.mu.Lock()
+	if r.thermal.maxFreq == nil {
+		r.thermal.maxFreq = map[string]uint64{}
+	}
+	snap, counts := readThermalDetailed(r.deps.SysCPUDir, r.thermal.maxFreq)
 	now := r.deps.Clock.Now()
 	snap.At = now
 
-	r.thermal.mu.Lock()
 	if r.thermal.prevCounts == nil {
 		r.thermal.prevCounts = make(map[string]uint64, len(counts))
 	}
@@ -257,7 +236,8 @@ func (r *Runner) updateThermal() {
 	}
 	snap.ThrottleDelta = throttleDelta
 	r.thermal.latest = snap
-	busyRatio, busyOK := r.thermal.busyRatioLocked(r.deps.ProcRoot)
+	statSample := r.readProcStatCPU()
+	busyRatio, busyOK := r.thermal.busyRatioFromSample(statSample)
 	r.thermal.mu.Unlock()
 
 	if !snap.ThrottleReadable && !snap.FreqReadable && !snap.MaxFreqReadable {

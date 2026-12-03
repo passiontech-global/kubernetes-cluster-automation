@@ -113,13 +113,17 @@ func parseGuardConf(data []byte) (GuardDefaults, error) {
 	g.RecoverCycles = atoiOr(vars["RECOVER_CYCLES"])
 	// HAPROXY_BACKENDS names the whole action set INCLUDING the
 	// primary backend (shell parity: `for b in $HAPROXY_BACKENDS`) —
-	// the primary already acts via BackendName, so only the rest are
+	// the primary already acts via BackendName (defaultBackendName
+	// when HAPROXY_BACKEND is omitted), so only the rest are
 	// companions (double-applying an enable/disable is a no-op but
 	// logs and metrics would double-count it).
+	primary := firstNonEmpty(g.BackendName, defaultBackendName)
+	seenCompanions := map[string]bool{primary: true}
 	for b := range strings.FieldsSeq(vars["HAPROXY_BACKENDS"]) {
-		if b == "" || b == g.BackendName {
+		if b == "" || seenCompanions[b] {
 			continue
 		}
+		seenCompanions[b] = true
 		g.CompanionBackends = append(g.CompanionBackends, b)
 	}
 	for e := range strings.FieldsSeq(vars["API_BACKENDS"]) {

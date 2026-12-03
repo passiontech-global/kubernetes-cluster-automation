@@ -102,11 +102,12 @@ func (p *Prober) Cycle(ctx context.Context) {
 		}
 	}()
 
-	fresh, stale, statusByName, vips, aborted := p.probeBackends(ctx,
+	fresh, primaryFresh, stale, statusByName, vips, aborted := p.probeBackends(ctx,
 		backends, wdir, svnameByAddr)
 	if aborted {
 		return
 	}
+	_ = fresh
 
 	// Re-apply drains HAProxy forgot — runtime disables are not
 	// persistent, so after a HAProxy restart a previously-drained
@@ -114,22 +115,24 @@ func (p *Prober) Cycle(ctx context.Context) {
 	// the stale loop below owns re-apply for its own entries (skip
 	// duplicates). Only discovered rows can show UP again — statics
 	// are constants with no HAProxy state to forget.
-	p.reapplyDrains(ctx, stale, statusByName, svnameByAddr, fresh)
+	p.reapplyDrains(ctx, stale, statusByName, svnameByAddr, primaryFresh)
 
 	// Drain phase — after the fresh count for this cycle is final.
-	// usableFresh snapshots the pre-drain count: every backend in it
-	// stays enabled through the drain (drains only remove stale
-	// backends), so it is the RIGHT basis for the VIP bypass decision
-	// — unlike the decremented fence budget below.
-	usableFresh := fresh
-	p.drainStale(ctx, stale, statusByName, svnameByAddr, wdir, &fresh)
+	// usablePrimaryFresh snapshots the pre-drain discovered fresh
+	// count: every backend in it stays enabled through the drain
+	// (drains only remove stale backends), so it is the RIGHT basis
+	// for the VIP bypass decision — unlike the decremented fence
+	// budget below.
+	usablePrimaryFresh := primaryFresh
+	p.drainStale(ctx, stale, statusByName, svnameByAddr, wdir, &primaryFresh)
 
 	// VIP phase (sig14b): *_lb entries round-robin across controllers,
-	// so when any direct controller is wedged/drained AND >=1 direct
-	// controller is fresh, disable the VIP entry so traffic goes
-	// straight to the healthy controller(s). Re-enable when all direct
-	// controllers are healthy again, or when fresh == 0 (least-bad).
-	p.syncVIP(ctx, backends, vips, stale, usableFresh, fresh)
+	// so when any direct controller is wedged/drained AND >=1
+	// discovered direct controller is fresh, disable the VIP entry so
+	// traffic goes straight to the healthy controller(s). Re-enable
+	// when all direct controllers are healthy again, or when
+	// primaryFresh == 0 (least-bad).
+	p.syncVIP(ctx, backends, vips, stale, usablePrimaryFresh, primaryFresh)
 
 	// Export per-backend enabled state after all transitions.
 	p.exportEnabled(backends)

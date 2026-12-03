@@ -676,3 +676,159 @@ func TestSweepJSONLogsNoDuplicateKeys(t *testing.T) {
 			sawEmptyDirs, sawAgedCksum, sawStaging, sawEnforceFail, sawEscHigh, sawEscCrit, buf.String())
 	}
 }
+
+func TestGoBuildLateAgeFreedSkipsRedundantSizeTrim(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gblate"))
+	dir := filepath.Join(sc, "go-build")
+
+	// Live surviving entry (older than 2h grace, newer than 72h MaxAge)
+	// plus a much larger expired orphan -d output.
+	live := ccFile(t, filepath.Join(dir, "11", strings.Repeat("1", 64)+"-a"), 4096, 10*time.Hour)
+	expired := ccFile(t, filepath.Join(dir, "22", strings.Repeat("2", 64)+"-d"), 256*1024, 80*time.Hour)
+
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+	dirRoot, err := openSubRootNoSymlink(scRoot, "go-build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dirRoot.Close() }()
+
+	totalBefore := diskUsage(context.Background(), dir)
+	expInfo, err := os.Stat(expired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	survivingWant := totalBefore - entryBlocks(expInfo)
+
+	// Set GoBuildHighMark just above survivingWant and well below
+	// totalBefore so pre-age-prune sz > HighMark while post-lateAgeFreed
+	// sz <= HighMark.
+	p := ccPruner(t, func(c *Config) {
+		c.GoBuildHighMark = int64(survivingWant) + 1024
+		c.GoBuildLowMark = 1
+	})
+	gotSz, ok := p.pruneGoBuildDirRoot(context.Background(), dirRoot, "go-build", p.cfg, logger())
+	if !ok {
+		t.Fatal("pruneGoBuildDirRoot returned ok=false")
+	}
+	ccMissing(t, expired)
+	ccPresent(t, live)
+	if gotSz != survivingWant {
+		t.Fatalf("surviving bytes = %d, want %d (lateAgeFreed subtracted cleanly)", gotSz, survivingWant)
+	}
+}
+
+func TestNodeDepsSizeCapPreservesStagingAndDotDirsAndProtectsNewestSnapshot(t *testing.T) {
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("ndcap"))
+	nd := filepath.Join(sc, "node-deps")
+
+	oldSnap := filepath.Join(nd, "snap-old")
+	newSnap := filepath.Join(nd, "snap-new")
+	activeStaging := filepath.Join(nd, "pkg.tmp-1234")
+	hiddenDot := filepath.Join(nd, ".pnpm-store")
+
+	ccFile(t, filepath.Join(oldSnap, "a.js"), 128*1024, 48*time.Hour)
+	ccDir(t, oldSnap, 48*time.Hour)
+
+	ccFile(t, filepath.Join(newSnap, "b.js"), 128*1024, 2*time.Hour)
+	ccDir(t, newSnap, 2*time.Hour)
+
+	// Make active staging dir NEWER than newSnap and dot-dir OLDER than oldSnap:
+	// neither must be evicted under cap, and activeStaging must not displace
+	// newSnap as the sole protected newest snapshot.
+	ccFile(t, filepath.Join(activeStaging, "c.js"), 128*1024, 5*time.Minute)
+	ccDir(t, activeStaging, 5*time.Minute)
+
+	ccFile(t, filepath.Join(hiddenDot, "d.js"), 128*1024, 10*time.Hour)
+	ccDir(t, hiddenDot, 10*time.Hour)
+
+	p := ccPruner(t, func(c *Config) {
+		c.NodeDepsHighMark = 1
+		c.NodeDepsLowMark = 1
+	})
+	p.pruneNodeDeps(context.Background(), sc, p.cfg, logger())
+
+	ccMissing(t, oldSnap)
+	ccPresent(t, newSnap)
+	ccPresent(t, activeStaging)
+	ccPresent(t, hiddenDot)
+}
+
+func TestGoModPruneCollapsesReadOnlyAncestorDirsWithoutCAPDACOverride(t *testing.T) {
+	ccNoPerms(t)
+	root := t.TempDir()
+	sc := mkSharedCache(t, root, ccPVCName("gomodro"))
+	goMod := filepath.Join(sc, "go-mod")
+	leafDir := filepath.Join(goMod, "github.com", "org", "mod@v1.0.0", "sub")
+	filePath := ccFile(t, filepath.Join(leafDir, "file.go"), 64*1024, 5*time.Hour)
+
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(goMod, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+
+	for _, d := range []string{
+		leafDir,
+		filepath.Join(goMod, "github.com", "org", "mod@v1.0.0"),
+		filepath.Join(goMod, "github.com", "org"),
+		filepath.Join(goMod, "github.com"),
+		goMod,
+	} {
+		if err := os.Chmod(d, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scRoot, err := openDirRootNoSymlink(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = scRoot.Close() }()
+
+	p := ccPruner(t, func(c *Config) {
+		c.GoModHighMark = 1
+		c.GoModLowMark = 1
+	})
+	if _, ok := p.pruneGoModRoot(context.Background(), scRoot, p.cfg, logger()); !ok {
+		t.Fatal("pruneGoModRoot returned ok=false")
+	}
+
+	ccMissing(t, filePath)
+	ccMissing(t, filepath.Join(goMod, "github.com"))
+}
+
+func TestApplyDefaultsOwnerUIDGIDIndependent(t *testing.T) {
+	cZero := Config{}
+	cZero.applyDefaults()
+	if cZero.OwnerUID != ccOwner || cZero.OwnerGID != ccOwner {
+		t.Fatalf("Config{} got (%d,%d), want (%d,%d)", cZero.OwnerUID, cZero.OwnerGID, ccOwner, ccOwner)
+	}
+
+	cOptOut := Config{OwnerUID: -1, OwnerGID: -1}
+	cOptOut.applyDefaults()
+	if cOptOut.OwnerUID != -1 || cOptOut.OwnerGID != -1 {
+		t.Fatalf("opt-out got (%d,%d), want (-1,-1)", cOptOut.OwnerUID, cOptOut.OwnerGID)
+	}
+
+	cOnlyUID := Config{OwnerUID: 1000}
+	cOnlyUID.applyDefaults()
+	if cOnlyUID.OwnerUID != 1000 || cOnlyUID.OwnerGID != ccOwner {
+		t.Fatalf("OwnerUID=1000 got (%d,%d), want (1000,%d)", cOnlyUID.OwnerUID, cOnlyUID.OwnerGID, ccOwner)
+	}
+
+	cOnlyGID := Config{OwnerGID: 1000}
+	cOnlyGID.applyDefaults()
+	if cOnlyGID.OwnerUID != ccOwner || cOnlyGID.OwnerGID != 1000 {
+		t.Fatalf("OwnerGID=1000 got (%d,%d), want (%d,1000)", cOnlyGID.OwnerUID, cOnlyGID.OwnerGID, ccOwner)
+	}
+}

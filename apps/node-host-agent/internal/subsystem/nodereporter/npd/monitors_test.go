@@ -202,6 +202,49 @@ func TestJournalFetchErrorKeepsCursor(t *testing.T) {
 	}
 }
 
+// TestJournalPollEveryDisabledByDefault verifies H22: npd.New sets
+// PollEvery = -1 on both journal and kernelJournal so a 30s ticker
+// whose previous exec took 1s (29s since lastFetch) does NOT skip every
+// alternating tick.
+func TestJournalPollEveryDisabledByDefault(t *testing.T) {
+	e := fixture(t)
+	var calls int
+	e.journalFetch = func(_ context.Context, args ...string) (string, error) {
+		calls++
+		return "", nil
+	}
+	// Simulate 3 consecutive 30s outer ticks where each fetch took 1s,
+	// so the gap between completion and the next tick is 29s (< 30s).
+	for i := range 3 {
+		if err := e.m.SyncKubeletJournal(context.Background(), e.sink); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			e.now = e.now.Add(29 * time.Second)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("journalFetch calls = %d, want 3 (alternating tick skipped)", calls)
+	}
+
+	// Verify kernelJournal fallback also fetches every tick.
+	if err := os.Remove(e.kmsg); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	for i := range 3 {
+		if err := e.m.SyncKernelMonitor(context.Background(), e.sink); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			e.now = e.now.Add(29 * time.Second)
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("kernelJournal fallback calls = %d, want 3 (alternating tick skipped)", calls)
+	}
+}
+
 // TestJournalEmitErrorRequeues: the shared __CURSOR advanced at
 // fetch time, so a refused Event emit cannot rely on the cursor —
 // the entry goes back on the subscriber's pending queue and the
@@ -863,6 +906,9 @@ func TestKernelDeadlockEmitErrorStillLatches(t *testing.T) {
 	if got := len(s.eventsByReason("KernelDeadlock")); got != 0 {
 		t.Fatalf("KernelDeadlock events = %d, want 0 (emit refused)", got)
 	}
+	if got := s.counter("KernelDeadlock"); got != 0 {
+		t.Fatalf("KernelDeadlock counter on refused emit = %v, want 0", got)
+	}
 	if c := condFor(t, e.m, "KernelDeadlock"); c.Status != corev1.ConditionTrue {
 		t.Fatalf("KernelDeadlock = %s, want True", c.Status)
 	}
@@ -875,6 +921,9 @@ func TestKernelDeadlockEmitErrorStillLatches(t *testing.T) {
 	}
 	if got := len(s.eventsByReason("KernelDeadlock")); got != 1 {
 		t.Fatalf("KernelDeadlock events after retry = %d, want 1", got)
+	}
+	if got := s.counter("KernelDeadlock"); got != 1 {
+		t.Fatalf("KernelDeadlock counter after retry = %v, want 1", got)
 	}
 
 	// Once delivered, further signatures never re-emit.

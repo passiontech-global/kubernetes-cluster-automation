@@ -181,3 +181,18 @@ func TestConfigFromEnvStandalonePaths(t *testing.T) {
 		t.Fatalf("nil HostPath not identity: %+v", cfg2)
 	}
 }
+
+func TestConfigFromEnvNeighFlushCeilingsPreserveThresh3(t *testing.T) {
+	// H7: unset NODE_HOST_AGENT_NEIGH_FLUSH_{ARP,NDISC}_CEILING must leave
+	// NeighFlush*Ceiling at 0 so NODE_HOST_AGENT_NEIGH_GC_THRESH3_CEILING
+	// takes effect instead of being silently overwritten by 131072.
+	t.Setenv(envnames.EnvNeighGCThresh3Ceiling, "8192")
+	cfg := ConfigFromEnv(EnvDeps{})
+	if cfg.NeighGCThresh3Ceiling != 8192 {
+		t.Fatalf("NeighGCThresh3Ceiling=%d want 8192", cfg.NeighGCThresh3Ceiling)
+	}
+	if cfg.NeighFlushArpCeiling != 0 || cfg.NeighFlushNdiscCeiling != 0 {
+		t.Fatalf("NeighFlush*Ceiling = (%d, %d), want (0, 0) when unset",
+			cfg.NeighFlushArpCeiling, cfg.NeighFlushNdiscCeiling)
+	}
+}

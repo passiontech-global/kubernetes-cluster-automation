@@ -40,12 +40,17 @@ func (r *Runner) updateStorageFabric() {
 		now = r.deps.Clock.Now()
 	}
 
-	iscsiCount, iscsiIssues := scanISCSISessions(r.deps.SysISCSISessionDir)
-	nvmeCount, nvmeIssues := scanNVMeOFControllers(r.deps.SysNVMeDir)
+	iscsiCount, iscsiIssues, iscsiOK := scanISCSISessions(r.deps.SysISCSISessionDir)
+	nvmeCount, nvmeIssues, nvmeOK := scanNVMeOFControllers(r.deps.SysNVMeDir)
 
 	// Presence gate: no iSCSI sessions and no NVMe-oF (tcp/rdma) controllers ->
-	// immediately no-op and clear any stale latch.
+	// clear any stale latch ONLY when both scans succeeded (absent sysfs dirs
+	// count as ok=true; non-ENOENT ReadDir errors preserve state).
 	if iscsiCount == 0 && nvmeCount == 0 {
+		if !iscsiOK || !nvmeOK {
+			r.touchHeldLatch(latchdefs.LatchStorageFabricDegraded)
+			return
+		}
 		r.storageFabric.degradedSince = time.Time{}
 		r.storageFabric.cleanTicks = 0
 		if r.deps.Store != nil {
@@ -71,6 +76,11 @@ func (r *Runner) updateStorageFabric() {
 		return
 	}
 
+	if !iscsiOK || !nvmeOK {
+		r.touchHeldLatch(latchdefs.LatchStorageFabricDegraded)
+		return
+	}
+
 	r.storageFabric.degradedSince = time.Time{}
 	r.storageFabric.cleanTicks++
 	if r.storageFabric.cleanTicks >= storageFabricClearTicks {
@@ -83,13 +93,16 @@ func (r *Runner) updateStorageFabric() {
 	}
 }
 
-func scanISCSISessions(dir string) (count int, issues []string) {
+func scanISCSISessions(dir string) (count int, issues []string, ok bool) {
 	if dir == "" {
-		return 0, nil
+		return 0, nil, true
 	}
 	ents, err := os.ReadDir(dir)
-	if err != nil || len(ents) == 0 {
-		return 0, nil
+	if err != nil {
+		return 0, nil, os.IsNotExist(err)
+	}
+	if len(ents) == 0 {
+		return 0, nil, true
 	}
 	for _, e := range ents {
 		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
@@ -106,16 +119,19 @@ func scanISCSISessions(dir string) (count int, issues []string) {
 			issues = append(issues, fmt.Sprintf("iscsi:%s=%s", name, state))
 		}
 	}
-	return count, issues
+	return count, issues, true
 }
 
-func scanNVMeOFControllers(dir string) (count int, issues []string) {
+func scanNVMeOFControllers(dir string) (count int, issues []string, ok bool) {
 	if dir == "" {
-		return 0, nil
+		return 0, nil, true
 	}
 	ents, err := os.ReadDir(dir)
-	if err != nil || len(ents) == 0 {
-		return 0, nil
+	if err != nil {
+		return 0, nil, os.IsNotExist(err)
+	}
+	if len(ents) == 0 {
+		return 0, nil, true
 	}
 	for _, e := range ents {
 		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
@@ -137,7 +153,7 @@ func scanNVMeOFControllers(dir string) (count int, issues []string) {
 			issues = append(issues, fmt.Sprintf("nvme:%s(%s)=%s", name, transport, state))
 		}
 	}
-	return count, issues
+	return count, issues, true
 }
 
 func (r *Runner) updateRAIDArrays() {

@@ -144,12 +144,6 @@ func (d *Deps) applyDefaults() {
 	if d.NeighFlushCooldown <= 0 {
 		d.NeighFlushCooldown = DefaultNeighFlushCooldown
 	}
-	if d.NeighFlushArpCeiling <= 0 {
-		d.NeighFlushArpCeiling = DefaultNeighFlushCeiling
-	}
-	if d.NeighFlushNdiscCeiling <= 0 {
-		d.NeighFlushNdiscCeiling = DefaultNeighFlushCeiling
-	}
 	if d.NICCarrierFlapThreshold <= 0 {
 		d.NICCarrierFlapThreshold = DefaultNICCarrierFlapThreshold
 	}
@@ -217,6 +211,12 @@ func (r *Runner) Refresh(ctx context.Context) {
 	if len(r.groups) == 0 {
 		r.initGroups()
 	}
+	r.statTickValid = false
+	r.statTickCached = true
+	defer func() {
+		r.statTickCached = false
+		r.statTickValid = false
+	}()
 	wd, sigOn := subframe.SignalGate(r.deps.Watchdog, r.deps.WatchdogSrc)
 	r.deps.Watchdog = wd
 	subframe.Dispatch(ctx, sigOn, nil, r.groups)

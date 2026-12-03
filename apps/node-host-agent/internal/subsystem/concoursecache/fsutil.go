@@ -7,6 +7,7 @@ package concoursecache
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -77,17 +78,151 @@ func enforceDirPermsRootFD(root *os.Root, rel string, uid, gid int, mode os.File
 	return concourse.EnforcePermsRootFD(root, rel, false, uid, gid, mode, nil)
 }
 
+func cleanRootRelPath(rel string) (clean, dir, base string, err error) {
+	clean = path.Clean(filepath.ToSlash(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", "", "", fmt.Errorf("invalid relative path %q", rel)
+	}
+	return clean, path.Dir(clean), path.Base(clean), nil
+}
+
+func isPermErr(err error) bool {
+	return errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || errors.Is(err, fs.ErrPermission)
+}
+
 // unlinkRootNoFollow removes rel inside root without following ANY
 // symlink in intermediate components or at the leaf.
 func unlinkRootNoFollow(root *os.Root, rel string, flags int) error {
-	clean := path.Clean(filepath.ToSlash(rel))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return fmt.Errorf("invalid relative path %q", rel)
+	_, dir, base, err := cleanRootRelPath(rel)
+	if err != nil {
+		return err
 	}
-	dir, base := path.Dir(clean), path.Base(clean)
 	return concourse.WithNoFollowRootFD(root, dir, false, func(parentFd int, _ *unix.Stat_t) error {
 		return unix.Unlinkat(parentFd, base, flags)
 	})
+}
+
+// dirFDBatch caches O_NOFOLLOW directory file descriptors under one
+// pinned *os.Root so repeated unlinkat/openat/fchmod operations inside
+// the same parent directory (such as go-build's 00..ff shards or
+// trash subtree walks) avoid re-walking root per entry.
+type dirFDBatch struct {
+	root  *os.Root
+	limit int
+	fds   map[string]int
+	order []string
+}
+
+func newDirFDBatch(root *os.Root, limit int) *dirFDBatch {
+	if limit <= 0 {
+		limit = 64
+	}
+	return &dirFDBatch{
+		root:  root,
+		limit: limit,
+		fds:   make(map[string]int, min(limit, 32)),
+	}
+}
+
+func (b *dirFDBatch) close() {
+	for _, fd := range b.fds {
+		_ = unix.Close(fd)
+	}
+	b.fds = nil
+	b.order = nil
+}
+
+func (b *dirFDBatch) evict(dir string) {
+	fd, ok := b.fds[dir]
+	if !ok {
+		return
+	}
+	_ = unix.Close(fd)
+	delete(b.fds, dir)
+}
+
+func (b *dirFDBatch) dirFD(dir string) (int, error) {
+	clean := path.Clean(filepath.ToSlash(dir))
+	if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return -1, fmt.Errorf("invalid relative path %q", dir)
+	}
+	if fd, ok := b.fds[clean]; ok {
+		return fd, nil
+	}
+	var dupFD = -1
+	err := concourse.WithNoFollowRootFD(b.root, clean, false, func(fd int, _ *unix.Stat_t) error {
+		var derr error
+		dupFD, derr = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+		return derr
+	})
+	if err != nil {
+		return -1, err
+	}
+	for len(b.fds) >= b.limit && len(b.order) > 0 {
+		oldest := b.order[0]
+		b.order = b.order[1:]
+		b.evict(oldest)
+	}
+	b.fds[clean] = dupFD
+	b.order = append(b.order, clean)
+	return dupFD, nil
+}
+
+func (b *dirFDBatch) unlink(rel string, flags int) error {
+	clean, dir, base, err := cleanRootRelPath(rel)
+	if err != nil {
+		return err
+	}
+	if flags&unix.AT_REMOVEDIR != 0 {
+		// Release any cached descriptor for the directory before rmdir.
+		b.evict(clean)
+	}
+	parentFd, err := b.dirFD(dir)
+	if err != nil {
+		return err
+	}
+	return unix.Unlinkat(parentFd, base, flags)
+}
+
+func (b *dirFDBatch) chmodDirWritable(dir string) {
+	fd, err := b.dirFD(dir)
+	if err != nil {
+		return
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return
+	}
+	_ = unix.Fchmod(fd, (st.Mode&0o7777)|0o200)
+}
+
+func (b *dirFDBatch) openNoFollowFile(rel string, fn func(fd int, st *unix.Stat_t) error) error {
+	_, dir, base, err := cleanRootRelPath(rel)
+	if err != nil {
+		return err
+	}
+	parentFd, err := b.dirFD(dir)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Openat(parentFd, base, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("openat %s (nofollow): %w", rel, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return fmt.Errorf("fstat %s: %w", rel, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%s: not a regular file", rel)
+	}
+	if err := fn(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	return unix.Close(fd)
 }
 
 // cacheFile is one prune candidate: path (root-relative) + mtime + allocated blocks.
@@ -216,6 +351,10 @@ func diskUsageByTopDirRoot(ctx context.Context, root *os.Root) (total uint64, pe
 // and collects non-symlink depth-1 directories sorted oldest-first in a
 // single tree walk.
 func diskUsageAndTopDirsRoot(ctx context.Context, root *os.Root) (total uint64, perDir map[string]uint64, topDirs []cacheFile) {
+	return diskUsageAndFilteredTopDirsRoot(ctx, root, nil)
+}
+
+func diskUsageAndFilteredTopDirsRoot(ctx context.Context, root *os.Root, includeTopDir func(string) bool) (total uint64, perDir map[string]uint64, topDirs []cacheFile) {
 	perDir = map[string]uint64{}
 	_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -238,7 +377,7 @@ func diskUsageAndTopDirsRoot(ctx context.Context, root *os.Root) (total uint64, 
 			top := rel
 			if i := strings.IndexByte(top, '/'); i >= 0 {
 				top = top[:i]
-			} else if d.IsDir() && d.Type()&fs.ModeSymlink == 0 {
+			} else if d.IsDir() && d.Type()&fs.ModeSymlink == 0 && (includeTopDir == nil || includeTopDir(rel)) {
 				topDirs = append(topDirs, cacheFile{
 					path:    rel,
 					modTime: info.ModTime(),

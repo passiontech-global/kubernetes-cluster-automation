@@ -97,6 +97,13 @@ func ConfigFromEnv(d EnvDeps) Config {
 		guardConf = GuardDefaults{}
 	}
 	pi := resolveProberInputs(d.Watchdog, guardConf)
+	var watchdogStatics []StaticBackend
+	if d.Watchdog != nil {
+		for _, b := range d.Watchdog.APIBackends {
+			watchdogStatics = append(watchdogStatics,
+				StaticBackend{Name: b.Name, Addr: b.Addr})
+		}
+	}
 	cfg := Config{
 		GuardConfPath:     guardPath,
 		SocketPath:        pi.socket,
@@ -108,7 +115,10 @@ func ConfigFromEnv(d EnvDeps) Config {
 		CAFile:            pi.caFile,
 		// Same env/dir hostmetrics uses — one shared watchdog
 		// state dir mount for the whole pod.
-		Base: subframe.FromDeps(d.Deps),
+		Base:                subframe.FromDeps(d.Deps),
+		fromEnv:             true,
+		staticsFromWatchdog: len(guardConf.StaticBackends) == 0,
+		watchdogStatics:     watchdogStatics,
 	}
 	// The env surface beyond the guard.conf chain, one row per knob
 	// in declaration order.
