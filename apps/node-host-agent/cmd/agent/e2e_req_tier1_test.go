@@ -1903,7 +1903,7 @@ exit 0
 			ra := startReqAgent(t, bin, sb.envSlice())
 			defer ra.stopAndWait(t)
 
-			_, k0sErr := os.Stat("/host/var/lib/k0s")
+			_, k0sErr := os.Stat(filepath.Join(sb.hostroot, "var", "lib", "k0s"))
 			wantDiskBloatResult := `result="ok"`
 			if k0sErr != nil {
 				wantDiskBloatResult = `result="abort"`
@@ -3086,8 +3086,13 @@ case "$cmd" in
       *"pg_locks"*) echo "1"; exit 0 ;;
       *"COALESCE((SELECT MAX(id)"*) printf "100\t100\t10\t1\n"; exit 0 ;;
       *"-f -"*)
-        sleep 5
-        exit 0 ;;
+        sql="$(cat)"
+        case "$sql" in
+          *pg_locks*) echo "1"; exit 0 ;;
+          *"COALESCE((SELECT MAX(id)"*) printf "100\t100\t10\t1\n"; exit 0 ;;
+          *pg_try_advisory_lock*) sleep 5; exit 0 ;;
+          *) exit 0 ;;
+        esac ;;
       *"pg_dump"*)
         if [ %d -gt 0 ]; then
           sleep 0.%03d

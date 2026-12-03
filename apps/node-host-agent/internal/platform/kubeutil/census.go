@@ -269,11 +269,19 @@ func (s *censusStore[T]) snapshot(ctx context.Context, started bool) ([]T, bool)
 }
 
 // ClusterCensus maintains shared, minimal-projection reflector stores for
-// Pods, Nodes, and EndpointSlices.
+// Pods, Nodes, and EndpointSlices. Each resource reflector starts lazily on
+// first access so disabled/unused resource watches never hit the apiserver.
 type ClusterCensus struct {
 	cs      kubernetes.Interface
 	now     func() time.Time
 	started atomic.Bool
+
+	ctxMu     sync.Mutex
+	daemonCtx context.Context
+
+	podsOnce   sync.Once
+	nodesOnce  sync.Once
+	slicesOnce sync.Once
 
 	pods   *censusStore[CensusPod]
 	nodes  *censusStore[CensusNode]
@@ -294,62 +302,92 @@ func NewClusterCensus(cs kubernetes.Interface, now func() time.Time) *ClusterCen
 	}
 }
 
-// Start launches the three reflector loops until ctx is cancelled. Safe to call multiple times.
+// Start arms the ClusterCensus with the daemon-lifetime context so individual
+// resource reflectors can start lazily on first query until ctx is cancelled.
 func (c *ClusterCensus) Start(ctx context.Context) {
-	if c == nil || c.cs == nil || !c.started.CompareAndSwap(false, true) {
+	if c == nil || c.cs == nil {
 		return
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	c.ctxMu.Lock()
+	c.daemonCtx = ctx
+	c.ctxMu.Unlock()
+	c.started.Store(true)
+}
 
-	go runReflector(ctx, c.pods, c.listPods,
-		func(ctx context.Context, rv string) (watch.Interface, error) {
-			return c.cs.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
-				ResourceVersion:     rv,
-				AllowWatchBookmarks: true,
-			})
-		},
-		func(obj runtime.Object) (string, CensusPod, bool) {
-			p, ok := obj.(*corev1.Pod)
-			if !ok || p == nil {
-				return "", CensusPod{}, false
-			}
-			k, v := projectPod(p)
-			return k, v, true
-		})
+func (c *ClusterCensus) runCtx() context.Context {
+	c.ctxMu.Lock()
+	ctx := c.daemonCtx
+	c.ctxMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
 
-	go runReflector(ctx, c.nodes, c.listNodes,
-		func(ctx context.Context, rv string) (watch.Interface, error) {
-			return c.cs.CoreV1().Nodes().Watch(ctx, metav1.ListOptions{
-				ResourceVersion:     rv,
-				AllowWatchBookmarks: true,
+func (c *ClusterCensus) ensurePodsStarted() {
+	c.podsOnce.Do(func() {
+		dctx := c.runCtx()
+		go runReflector(dctx, c.pods, c.listPods,
+			func(ctx context.Context, rv string) (watch.Interface, error) {
+				return c.cs.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
+					ResourceVersion:     rv,
+					AllowWatchBookmarks: true,
+				})
+			},
+			func(obj runtime.Object) (string, CensusPod, bool) {
+				p, ok := obj.(*corev1.Pod)
+				if !ok || p == nil {
+					return "", CensusPod{}, false
+				}
+				k, v := projectPod(p)
+				return k, v, true
 			})
-		},
-		func(obj runtime.Object) (string, CensusNode, bool) {
-			n, ok := obj.(*corev1.Node)
-			if !ok || n == nil {
-				return "", CensusNode{}, false
-			}
-			k, v := projectNode(n)
-			return k, v, true
-		})
+	})
+}
 
-	go runReflector(ctx, c.slices, c.listSlices,
-		func(ctx context.Context, rv string) (watch.Interface, error) {
-			return c.cs.DiscoveryV1().EndpointSlices("").Watch(ctx, metav1.ListOptions{
-				ResourceVersion:     rv,
-				AllowWatchBookmarks: true,
+func (c *ClusterCensus) ensureNodesStarted() {
+	c.nodesOnce.Do(func() {
+		dctx := c.runCtx()
+		go runReflector(dctx, c.nodes, c.listNodes,
+			func(ctx context.Context, rv string) (watch.Interface, error) {
+				return c.cs.CoreV1().Nodes().Watch(ctx, metav1.ListOptions{
+					ResourceVersion:     rv,
+					AllowWatchBookmarks: true,
+				})
+			},
+			func(obj runtime.Object) (string, CensusNode, bool) {
+				n, ok := obj.(*corev1.Node)
+				if !ok || n == nil {
+					return "", CensusNode{}, false
+				}
+				k, v := projectNode(n)
+				return k, v, true
 			})
-		},
-		func(obj runtime.Object) (string, CensusEndpointSlice, bool) {
-			sl, ok := obj.(*discoveryv1.EndpointSlice)
-			if !ok || sl == nil {
-				return "", CensusEndpointSlice{}, false
-			}
-			k, v := projectEndpointSlice(sl)
-			return k, v, true
-		})
+	})
+}
+
+func (c *ClusterCensus) ensureSlicesStarted() {
+	c.slicesOnce.Do(func() {
+		dctx := c.runCtx()
+		go runReflector(dctx, c.slices, c.listSlices,
+			func(ctx context.Context, rv string) (watch.Interface, error) {
+				return c.cs.DiscoveryV1().EndpointSlices("").Watch(ctx, metav1.ListOptions{
+					ResourceVersion:     rv,
+					AllowWatchBookmarks: true,
+				})
+			},
+			func(obj runtime.Object) (string, CensusEndpointSlice, bool) {
+				sl, ok := obj.(*discoveryv1.EndpointSlice)
+				if !ok || sl == nil {
+					return "", CensusEndpointSlice{}, false
+				}
+				k, v := projectEndpointSlice(sl)
+				return k, v, true
+			})
+	})
 }
 
 func (c *ClusterCensus) listPods(ctx context.Context) (map[string]CensusPod, string, error) {
@@ -478,8 +516,16 @@ func runReflector[T any](
 				continue
 			}
 			retryWait = censusMinRetryWait
+			startedAt := time.Now()
 			relist := consumeWatch(ctx, store, w, &rv, projectFn)
 			w.Stop()
+			// Guard against servers/fakes that close watch streams immediately:
+			// pause briefly before re-watching or re-listing.
+			if time.Since(startedAt) < censusMinRetryWait {
+				if !sleepCtx(ctx, censusMinRetryWait) {
+					return
+				}
+			}
 			if relist {
 				break
 			}
@@ -557,26 +603,29 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // Pods returns the projected Pod snapshot and true when synced and healthy.
 func (c *ClusterCensus) Pods(ctx context.Context) ([]CensusPod, bool) {
-	if c == nil {
+	if c == nil || !c.started.Load() {
 		return nil, false
 	}
-	return c.pods.snapshot(ctx, c.started.Load())
+	c.ensurePodsStarted()
+	return c.pods.snapshot(ctx, true)
 }
 
 // Nodes returns the projected Node snapshot and true when synced and healthy.
 func (c *ClusterCensus) Nodes(ctx context.Context) ([]CensusNode, bool) {
-	if c == nil {
+	if c == nil || !c.started.Load() {
 		return nil, false
 	}
-	return c.nodes.snapshot(ctx, c.started.Load())
+	c.ensureNodesStarted()
+	return c.nodes.snapshot(ctx, true)
 }
 
 // EndpointSlices returns the projected EndpointSlice snapshot and true when synced and healthy.
 func (c *ClusterCensus) EndpointSlices(ctx context.Context) ([]CensusEndpointSlice, bool) {
-	if c == nil {
+	if c == nil || !c.started.Load() {
 		return nil, false
 	}
-	return c.slices.snapshot(ctx, c.started.Load())
+	c.ensureSlicesStarted()
+	return c.slices.snapshot(ctx, true)
 }
 
 // CopyRetainedNodeAnnotations copies only the Cilium health/host annotations.

@@ -1522,7 +1522,7 @@ exit 0
 			ra := startReqAgent(t, bin, sb.envSlice())
 			defer ra.stopAndWait(t)
 
-			_, k0sErr := os.Stat("/host/var/lib/k0s")
+			_, k0sErr := os.Stat(filepath.Join(sb.hostroot, "var", "lib", "k0s"))
 			wantDiskBloatResult := `result="ok"`
 			if k0sErr != nil {
 				wantDiskBloatResult = `result="abort"`
