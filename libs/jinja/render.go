@@ -7,15 +7,54 @@ import (
 	"strings"
 )
 
+type renderBudget struct {
+	loopSteps    int // render-scoped cumulative {% for %} step counter
+	seqOps       int // render-scoped cumulative sequence-filter compare budget
+	seqElems     int // render-scoped cumulative sequence-filter linear element budget
+	flattenSteps int // render-scoped cumulative |flatten walk step counter
+}
+
+func (b *renderBudget) loopStepsPtr() *int {
+	if b == nil {
+		return new(int)
+	}
+	return &b.loopSteps
+}
+
+func (b *renderBudget) seqOpsPtr() *int {
+	if b == nil {
+		return nil
+	}
+	return &b.seqOps
+}
+
+func (b *renderBudget) seqElemsPtr() *int {
+	if b == nil {
+		return nil
+	}
+	return &b.seqElems
+}
+
+func (b *renderBudget) flattenStepsPtr() *int {
+	if b == nil {
+		return nil
+	}
+	return &b.flattenSteps
+}
+
 type scope struct {
-	vars         map[string]any
-	parent       *scope
-	env          *Env
-	lookup       func(name string) any // external var resolver (checked after local scope chain)
-	loopSteps    *int                  // render-scoped cumulative {% for %} step counter
-	seqOps       *int                  // render-scoped cumulative sequence-filter compare budget
-	seqElems     *int                  // render-scoped cumulative sequence-filter linear element budget
-	flattenSteps *int                  // render-scoped cumulative |flatten walk step counter
+	vars   map[string]any
+	parent *scope
+	env    *Env
+	lookup func(name string) any // external var resolver (checked after local scope chain)
+	budget *renderBudget
+}
+
+func (s *scope) getBudget() *renderBudget {
+	if s == nil {
+		return nil
+	}
+	return s.budget
 }
 
 func burnLoopStep(steps *int) error {
@@ -223,18 +262,12 @@ func (n forNode) render(s *scope, b *strings.Builder) error {
 	if len(items) == 0 {
 		return nil
 	}
-	steps := s.loopSteps
-	if steps == nil {
-		steps = new(int)
-	}
+	steps := s.getBudget().loopStepsPtr()
 	inner := &scope{
-		vars:         make(map[string]any, len(n.names)+2),
-		parent:       s,
-		env:          s.env,
-		loopSteps:    steps,
-		seqOps:       s.seqOps,
-		seqElems:     s.seqElems,
-		flattenSteps: s.flattenSteps,
+		vars:   make(map[string]any, len(n.names)+2),
+		parent: s,
+		env:    s.env,
+		budget: s.budget,
 	}
 	// Apply the `if` filters first: the loop var is bound for each
 	// candidate and every condition must be Truthy for the item to

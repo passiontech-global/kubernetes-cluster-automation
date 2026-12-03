@@ -29,45 +29,34 @@ func filterUniqueBudget(v any, ops, elems *int) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unique: %w", err)
 	}
-	if allPlainStrings(items) {
-		if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
-			return nil, err
-		}
-		seen := make(map[string]struct{}, min(len(items), maxSeqElems))
-		var out []any
-		for _, it := range items {
-			s := it.(string)
-			if _, dup := seen[s]; !dup {
-				if len(out) >= maxSeqElems {
-					return nil, fmt.Errorf("unique: output exceeds %d elements", maxSeqElems)
-				}
-				seen[s] = struct{}{}
-				out = append(out, it)
-			}
-		}
-		return &List{out}, nil
+	if allPlain[string](items) {
+		return dedupSlice[string](items, elems)
 	}
-	if allPlainInts(items) {
-		if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
-			return nil, err
-		}
-		seen := make(map[int64]struct{}, min(len(items), maxSeqElems))
-		var out []any
-		for _, it := range items {
-			i := it.(int64)
-			if _, dup := seen[i]; !dup {
-				if len(out) >= maxSeqElems {
-					return nil, fmt.Errorf("unique: output exceeds %d elements", maxSeqElems)
-				}
-				seen[i] = struct{}{}
-				out = append(out, it)
-			}
-		}
-		return &List{out}, nil
+	if allPlain[int64](items) {
+		return dedupSlice[int64](items, elems)
 	}
 	out, err := appendUniqueBudget(nil, items, maxSeqElems, "unique", ops)
 	if err != nil {
 		return nil, err
+	}
+	return &List{out}, nil
+}
+
+func dedupSlice[T string | int64](items []any, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
+		return nil, err
+	}
+	seen := make(map[T]struct{}, min(len(items), maxSeqElems))
+	var out []any
+	for _, it := range items {
+		val := it.(T)
+		if _, dup := seen[val]; !dup {
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("unique: output exceeds %d elements", maxSeqElems)
+			}
+			seen[val] = struct{}{}
+			out = append(out, it)
+		}
 	}
 	return &List{out}, nil
 }
@@ -98,43 +87,11 @@ func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 			return nil, fmt.Errorf("difference: %w", err)
 		}
 	}
-	if allPlainStrings(items) && allPlainStrings(excl) {
-		if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
-			return nil, err
-		}
-		drop := make(map[string]struct{}, len(excl))
-		for _, e := range excl {
-			drop[e.(string)] = struct{}{}
-		}
-		var out []any
-		for _, it := range items {
-			if _, hit := drop[it.(string)]; !hit {
-				if len(out) >= maxSeqElems {
-					return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
-				}
-				out = append(out, it)
-			}
-		}
-		return &List{out}, nil
+	if allPlain[string](items) && allPlain[string](excl) {
+		return diffSlice[string](items, excl, elems)
 	}
-	if allPlainInts(items) && allPlainInts(excl) {
-		if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
-			return nil, err
-		}
-		drop := make(map[int64]struct{}, len(excl))
-		for _, e := range excl {
-			drop[e.(int64)] = struct{}{}
-		}
-		var out []any
-		for _, it := range items {
-			if _, hit := drop[it.(int64)]; !hit {
-				if len(out) >= maxSeqElems {
-					return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
-				}
-				out = append(out, it)
-			}
-		}
-		return &List{out}, nil
+	if allPlain[int64](items) && allPlain[int64](excl) {
+		return diffSlice[int64](items, excl, elems)
 	}
 	var out []any
 	for _, it := range items {
@@ -143,6 +100,26 @@ func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 			return nil, err
 		}
 		if !hit {
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
+			}
+			out = append(out, it)
+		}
+	}
+	return &List{out}, nil
+}
+
+func diffSlice[T string | int64](items, excl []any, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
+		return nil, err
+	}
+	drop := make(map[T]struct{}, len(excl))
+	for _, e := range excl {
+		drop[e.(T)] = struct{}{}
+	}
+	var out []any
+	for _, it := range items {
+		if _, hit := drop[it.(T)]; !hit {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
 			}
@@ -172,8 +149,8 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 		return nil, fmt.Errorf("union: %w", err)
 	}
 	rest := make([][]any, len(args))
-	allStrings := allPlainStrings(seed)
-	allInts := allPlainInts(seed)
+	allStrings := allPlain[string](seed)
+	allInts := allPlain[int64](seed)
 	totalLen := len(seed)
 	for i, a := range args {
 		rest[i], err = toIterBounded(a, maxSeqElems)
@@ -181,70 +158,18 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 			return nil, fmt.Errorf("union: %w", err)
 		}
 		totalLen += len(rest[i])
-		if allStrings && !allPlainStrings(rest[i]) {
+		if allStrings && !allPlain[string](rest[i]) {
 			allStrings = false
 		}
-		if allInts && !allPlainInts(rest[i]) {
+		if allInts && !allPlain[int64](rest[i]) {
 			allInts = false
 		}
 	}
 	if allInts {
-		if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
-			return nil, err
-		}
-		seen := make(map[int64]struct{}, min(len(seed), maxSeqElems))
-		var out []any
-		add := func(items []any) error {
-			for _, it := range items {
-				i := it.(int64)
-				if _, dup := seen[i]; !dup {
-					if len(out) >= maxSeqElems {
-						return fmt.Errorf("union: output exceeds %d elements", maxSeqElems)
-					}
-					seen[i] = struct{}{}
-					out = append(out, it)
-				}
-			}
-			return nil
-		}
-		if err := add(seed); err != nil {
-			return nil, err
-		}
-		for _, items := range rest {
-			if err := add(items); err != nil {
-				return nil, err
-			}
-		}
-		return &List{out}, nil
+		return unionSlices[int64](seed, rest, totalLen, elems)
 	}
 	if allStrings {
-		if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
-			return nil, err
-		}
-		seen := make(map[string]struct{}, min(len(seed), maxSeqElems))
-		var out []any
-		add := func(items []any) error {
-			for _, it := range items {
-				s := it.(string)
-				if _, dup := seen[s]; !dup {
-					if len(out) >= maxSeqElems {
-						return fmt.Errorf("union: output exceeds %d elements", maxSeqElems)
-					}
-					seen[s] = struct{}{}
-					out = append(out, it)
-				}
-			}
-			return nil
-		}
-		if err := add(seed); err != nil {
-			return nil, err
-		}
-		for _, items := range rest {
-			if err := add(items); err != nil {
-				return nil, err
-			}
-		}
-		return &List{out}, nil
+		return unionSlices[string](seed, rest, totalLen, elems)
 	}
 	out, err := appendUniqueBudget(nil, seed, maxSeqElems, "union", ops)
 	if err != nil {
@@ -259,29 +184,43 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	return &List{out}, nil
 }
 
-// allPlainStrings reports whether every element is exactly the
-// string type — the gate for the O(N) hash-set dedupe fast paths.
-// A named string type (or any non-string) disqualifies the input so
-// membership keeps running through deepEq, byte-for-byte the old
-// semantics.
-func allPlainStrings(items []any) bool {
-	for _, it := range items {
-		if _, ok := it.(string); !ok {
-			return false
+func unionSlices[T string | int64](seed []any, rest [][]any, totalLen int, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
+		return nil, err
+	}
+	seen := make(map[T]struct{}, min(len(seed), maxSeqElems))
+	var out []any
+	add := func(items []any) error {
+		for _, it := range items {
+			val := it.(T)
+			if _, dup := seen[val]; !dup {
+				if len(out) >= maxSeqElems {
+					return fmt.Errorf("union: output exceeds %d elements", maxSeqElems)
+				}
+				seen[val] = struct{}{}
+				out = append(out, it)
+			}
+		}
+		return nil
+	}
+	if err := add(seed); err != nil {
+		return nil, err
+	}
+	for _, items := range rest {
+		if err := add(items); err != nil {
+			return nil, err
 		}
 	}
-	return true
+	return &List{out}, nil
 }
 
-// allPlainInts reports whether every element is exactly int64 —
-// the gate for the O(N) hash-set dedupe fast paths alongside
-// allPlainStrings. deepEq on two int64s is integer equality, so
-// map[int64]struct{} membership is semantics-free; ANY other
-// numeric shape (uint64, float64, bool) disqualifies the input and
-// keeps the deepEq scan — 1 == 1.0 must still dedupe together.
-func allPlainInts(items []any) bool {
+// allPlain reports whether every element is exactly T (string or int64) —
+// the gate for the O(N) hash-set dedupe fast paths. Any other type
+// (named string, float64, bool, uint64) disqualifies the input so
+// membership keeps running through deepEq (1 == 1.0 still dedupes).
+func allPlain[T string | int64](items []any) bool {
 	for _, it := range items {
-		if _, ok := it.(int64); !ok {
+		if _, ok := it.(T); !ok {
 			return false
 		}
 	}
@@ -371,19 +310,9 @@ func dict2ItemsMap[V any](m map[string]V) *List {
 // dict key/value; positionals follow the ansible signature.
 // Non-mapping items are skipped (asMapping below).
 func filterItems2Dict(v any, args []any, kw map[string]any) (any, error) {
-	keyName, valueName := "key", "value"
-	if len(args) > 0 && !IsNilOrUndef(args[0]) {
-		keyName = Stringify(args[0])
-	}
-	if len(args) > 1 && !IsNilOrUndef(args[1]) {
-		valueName = Stringify(args[1])
-	}
-	if kv, ok := kw["key_name"]; ok && !IsNilOrUndef(kv) {
-		keyName = Stringify(kv)
-	}
-	if vv, ok := kw["value_name"]; ok && !IsNilOrUndef(vv) {
-		valueName = Stringify(vv)
-	}
+	ap := argParser{args: args, kw: kw}
+	keyName := ap.strArg("key_name", 0, "key")
+	valueName := ap.strArg("value_name", 1, "value")
 	items, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("items2dict: %w", err)

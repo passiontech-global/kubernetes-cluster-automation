@@ -59,11 +59,7 @@ func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 		if len(args) == 0 {
 			return false, nil
 		}
-		var ops *int
-		if s != nil {
-			ops = s.seqOps
-		}
-		return deepEqBudget(v, args[0], ops, name)
+		return deepEqBudget(v, args[0], s.getBudget().seqOpsPtr(), name)
 	case "changed", "failed", "succeeded", "skipped":
 		return false, nil
 	case "in":

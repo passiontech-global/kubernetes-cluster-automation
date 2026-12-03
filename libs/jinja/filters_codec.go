@@ -133,10 +133,8 @@ func filterHash(v any) string {
 }
 
 func filterIndent(v any, args []any, kw map[string]any) (string, error) {
-	n := int64(4)
-	if len(args) > 0 {
-		n, _ = ToInt(args[0])
-	}
+	ap := argParser{args: args, kw: kw}
+	n, _ := ap.intArg("", 0, 4)
 	// A negative width is no indentation at all (python's
 	// ' ' * -n is '') — and strings.Repeat PANICS on a negative
 	// count, so clamp instead of passing it through.
@@ -154,7 +152,7 @@ func filterIndent(v any, args []any, kw map[string]any) (string, error) {
 	// content (python `line` truthiness). This port keeps the
 	// historical first-line indent the vendored templates are
 	// rendered with — jinja2's own default is first=False.
-	blank := Truthy(kw["blank"])
+	blank := ap.boolArg("blank", -1, false)
 	s := Stringify(v)
 	if len(s) > maxStringBytes {
 		return "", fmt.Errorf("indent: output exceeds %d bytes", maxStringBytes)

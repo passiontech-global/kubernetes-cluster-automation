@@ -20,7 +20,7 @@ the inversion point), no knowledge of any consumer.
 | `num.go` | Numeric machinery — `asInt64`/`numMag`/`magCmp` exact compares, int64 fast paths, `numEq`/`numCmp`/`minMaxLess` |
 | `methods.go` | Attr/index lookup, bound-method dispatch, deep equality, mapping view |
 | `stringify.go` | `Stringify`/`writeStringify` (python repr) + `writeJSONAt` (`to_json` writer) — one `*strings.Builder` threaded through |
-| `filters.go` | Filter dispatch (`applyFilter`) + scalar/string/codec cases, `parseMaxBytes` input cap |
+| `filters.go` | Filter dispatch (`filterTable`/`applyFilter`), `argParser`, scalar/string cases |
 | `filters_regex.go` | `regex_escape`/`regex_replace`/`regex_findall`/`regex_search` + bounded/fast-path matchers |
 | `filters_seq.go` | `unique`/`difference`/`union`/`flatten`/`min`/`max`/`zip`/`dict2items`/`items2dict` |
 | `filters_sort.go` | `|sort` + `sortKey`/`numSortKind` key machinery (exact >2^53 integers) |
@@ -87,10 +87,10 @@ function (`RenderScoped`), never inside the engine.
 
 ## Adding a filter
 
-1. Add a `case "name":` to `applyFilter` in `filters.go` (or a helper
+1. Register `"name"` in `filterTable` inside `filters.go` (or a helper
    file if it clusters with siblings, like `filters_select.go`).
    Names follow the lowercase ansible/jinja2 spelling, aliases share
-   a case (`"length", "count"`, `"equalto", "eq"`).
+   one handler (`"length", "count"`, `"equalto", "eq"`).
 2. Keyword args arrive in `kw` (nil unless the call had kwargs —
    reading a nil map is fine). Match jinja2/ansible semantics exactly:
    pin expectations by probing real jinja2 before writing the

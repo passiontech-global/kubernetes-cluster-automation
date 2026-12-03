@@ -125,357 +125,378 @@ func floatToInt64(f float64) (int64, bool) {
 	return int64(f), true
 }
 
+type filterFunc func(v any, args []any, kw map[string]any, s *scope) (any, error)
+
+// filterTable maps filter names to their implementations. Initialized in
+// init() to avoid a Go static initialization cycle through filterMap ->
+// applyFilter -> filterTable.
+var filterTable map[string]filterFunc
+
+func init() {
+	wrapTest := func(testName string) filterFunc {
+		return func(v any, args []any, _ map[string]any, s *scope) (any, error) {
+			return runTestInScope(testName, v, args, s)
+		}
+	}
+	filterTable = map[string]filterFunc{
+		"default": filterDefault,
+		"d":       filterDefault,
+		"basename": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+			sv := Stringify(v)
+			return sv[strings.LastIndex(sv, "/")+1:], nil
+		},
+		"join":   filterJoin,
+		"list":   filterList,
+		"length": filterLength,
+		"count":  filterLength,
+		"first":  filterFirst,
+		"last":   filterLast,
+		"sort":   func(v any, args []any, kw map[string]any, _ *scope) (any, error) { return filterSort(v, args, kw) },
+		"unique": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
+			b := s.getBudget()
+			return filterUniqueBudget(v, b.seqOpsPtr(), b.seqElemsPtr())
+		},
+		"difference": func(v any, args []any, _ map[string]any, s *scope) (any, error) {
+			b := s.getBudget()
+			return filterDifferenceBudget(v, args, b.seqOpsPtr(), b.seqElemsPtr())
+		},
+		"union": func(v any, args []any, _ map[string]any, s *scope) (any, error) {
+			b := s.getBudget()
+			return filterUnionBudget(v, args, b.seqOpsPtr(), b.seqElemsPtr())
+		},
+		"dict2items": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterDict2Items(v) },
+		"items2dict": func(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+			return filterItems2Dict(v, args, kw)
+		},
+		"map": filterMap,
+		"selectattr": func(v any, args []any, _ map[string]any, s *scope) (any, error) {
+			return filterSelectAttr(v, args, true, s)
+		},
+		"rejectattr": func(v any, args []any, _ map[string]any, s *scope) (any, error) {
+			return filterSelectAttr(v, args, false, s)
+		},
+		"reject": func(v any, args []any, _ map[string]any, s *scope) (any, error) { return filterTest(v, args, false, s) },
+		"select": func(v any, args []any, _ map[string]any, s *scope) (any, error) { return filterTest(v, args, true, s) },
+		"bool":   func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return Truthy(v), nil },
+		"int":    filterInt,
+		"float":  filterFloat,
+		"string": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return Stringify(v), nil },
+		"trim": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+			return strings.TrimSpace(Stringify(v)), nil
+		},
+		"split": filterSplit,
+		"lower": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+			return strings.ToLower(Stringify(v)), nil
+		},
+		"upper": func(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+			return strings.ToUpper(Stringify(v)), nil
+		},
+		"regex_escape":  func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterRegexEscape(v) },
+		"regex_replace": func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return filterRegexReplace(v, args) },
+		"regex_findall": func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return filterRegexFindall(v, args) },
+		"regex_search":  func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return filterRegexSearch(v, args) },
+		"ternary":       filterTernary,
+		"to_json":       func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterToJSON(v) },
+		"from_json":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterFromJSON(v) },
+		"from_yaml":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterFromYAML(v) },
+		"to_yaml":       func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterToYAML(v) },
+		"to_nice_yaml":  func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterToYAML(v) },
+		"b64decode":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterB64Decode(v) },
+		"b64encode":     func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterB64Encode(v) },
+		"hash":          func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterHash(v), nil },
+		"min":           func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterMinMax(v, "min", false) },
+		"max":           func(v any, _ []any, _ map[string]any, _ *scope) (any, error) { return filterMinMax(v, "max", true) },
+		"format":        func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return pyFormat(Stringify(v), args) },
+		"indent":        func(v any, args []any, kw map[string]any, _ *scope) (any, error) { return filterIndent(v, args, kw) },
+		"flatten": func(v any, _ []any, _ map[string]any, s *scope) (any, error) {
+			return filterFlattenBudget(v, s.getBudget().flattenStepsPtr())
+		},
+		"zip":       func(v any, args []any, _ map[string]any, _ *scope) (any, error) { return filterZip(v, args) },
+		"equalto":   wrapTest("equalto"),
+		"eq":        wrapTest("eq"),
+		"search":    wrapTest("search"),
+		"mandatory": filterMandatory,
+	}
+}
+
 func applyFilter(name string, v any, args []any, kw map[string]any, s *scope) (any, error) {
-	switch name {
-	case "default", "d":
-		// jinja2 do_default(value, default_value='', boolean=False) —
-		// the kwargs carry the same parameters the positional args do
-		// (kwargs win, as the python call they mirror would enforce).
-		var def any = ""
-		if len(args) > 0 {
-			def = args[0]
-		}
-		useBool := len(args) > 1 && Truthy(args[1])
-		if dv, ok := kw["default_value"]; ok {
-			def = dv
-		}
-		if bv, ok := kw["boolean"]; ok {
-			useBool = Truthy(bv)
-		}
-		_, undef := v.(Undefined)
-		if undef {
-			return def, nil
-		}
-		if v == nil {
-			return def, nil
-		}
-		if useBool && !Truthy(v) {
-			return def, nil
-		}
-		return v, nil
-	case "basename":
-		sv := Stringify(v)
-		return sv[strings.LastIndex(sv, "/")+1:], nil
-	case "join":
-		sep := " "
-		if len(args) > 0 {
-			sep = Stringify(args[0])
-		}
-		items, err := toIterBounded(v, maxSeqElems)
-		if err != nil {
-			return nil, fmt.Errorf("join: %w", err)
-		}
-		parts := make([]string, 0, len(items))
-		total := 0
-		for _, it := range items {
-			p := Stringify(it)
-			total += len(p)
-			if total > maxStringBytes {
-				return nil, fmt.Errorf("join: output exceeds %d bytes", maxStringBytes)
-			}
-			parts = append(parts, p)
-		}
-		// The separator bytes count toward the output too —
-		// range(1e6) | join(sep_1MiB) passed the per-item check
-		// while strings.Join allocated ~1 TiB. Guard len(sep) >
-		// maxStringBytes before multiplying so large counts cannot
-		// overflow int.
-		if len(parts) > 1 && len(sep) > 0 {
-			if len(sep) > maxStringBytes || len(parts)-1 > (maxStringBytes-total)/len(sep) {
-				return nil, fmt.Errorf("join: output exceeds %d bytes", maxStringBytes)
-			}
-		}
-		return strings.Join(parts, sep), nil
-	case "list":
-		// Clone: ToIter hands back the LIVE backing slice of a
-		// *List/[]any — wrapping it unchecked let .pop()/.append()
-		// on the result mutate the caller's original value.
-		items, err := toIterBounded(v, maxSeqElems)
-		if err != nil {
-			return nil, fmt.Errorf("list: %w", err)
-		}
-		return &List{slices.Clone(items)}, nil
-	case "length", "count":
-		switch t := v.(type) {
-		case string:
-			// Rune count, not bytes — s[i] indexing and for-loops
-			// already operate in runes, so len() must agree or a
-			// multibyte string reports ~3x its real length.
-			return int64(utf8.RuneCountInString(t)), nil
-		case []any:
-			return int64(len(t)), nil
-		case []string:
-			return int64(len(t)), nil
-		case *List:
-			if t == nil {
-				return int64(0), nil
-			}
-			return int64(len(t.V)), nil
-		case *OMap:
-			return int64(t.Len()), nil
-		case map[string]any:
-			return int64(len(t)), nil
-		case map[string]string:
-			return int64(len(t)), nil
-		}
-		return int64(0), nil
-	case "first":
-		if s, ok := v.(string); ok {
-			if s == "" {
-				return Undefined{"first"}, nil
-			}
-			r, _ := utf8.DecodeRuneInString(s)
-			return string(r), nil
-		}
-		l, err := toIterBounded(v, maxSeqElems)
-		if err != nil {
-			return nil, fmt.Errorf("first: %w", err)
-		}
-		if len(l) == 0 {
-			return Undefined{"first"}, nil
-		}
-		return l[0], nil
-	case "last":
-		if s, ok := v.(string); ok {
-			if s == "" {
-				return Undefined{"last"}, nil
-			}
-			r, _ := utf8.DecodeLastRuneInString(s)
-			return string(r), nil
-		}
-		l, err := toIterBounded(v, maxSeqElems)
-		if err != nil {
-			return nil, fmt.Errorf("last: %w", err)
-		}
-		if len(l) == 0 {
-			return Undefined{"last"}, nil
-		}
-		return l[len(l)-1], nil
-	case "sort":
-		// jinja2 do_sort(value, reverse=False, case_sensitive=False,
-		// attribute=None) — see filters_sort.go for the key machinery.
-		return filterSort(v, args, kw)
-	case "unique":
-		var ops, elems *int
-		if s != nil {
-			ops = s.seqOps
-			elems = s.seqElems
-		}
-		return filterUniqueBudget(v, ops, elems)
-	case "difference":
-		var ops, elems *int
-		if s != nil {
-			ops = s.seqOps
-			elems = s.seqElems
-		}
-		return filterDifferenceBudget(v, args, ops, elems)
-	case "union":
-		var ops, elems *int
-		if s != nil {
-			ops = s.seqOps
-			elems = s.seqElems
-		}
-		return filterUnionBudget(v, args, ops, elems)
-	case "dict2items":
-		return filterDict2Items(v)
-	case "items2dict":
-		return filterItems2Dict(v, args, kw)
-	case "map":
-		return filterMap(v, args, kw, s)
-	case "selectattr":
-		return filterSelectAttr(v, args, true, s)
-	case "rejectattr":
-		return filterSelectAttr(v, args, false, s)
-	case "reject":
-		return filterTest(v, args, false, s)
-	case "select":
-		return filterTest(v, args, true, s)
-	case "bool":
-		return Truthy(v), nil
-	case "int":
-		// Python parity: the default is returned VERBATIM when
-		// conversion fails — x|int(default="abc") yields "abc",
-		// not ToInt("abc")==0. Keep it untyped so a non-numeric
-		// default survives to the return.
-		var def any = int64(0)
-		if len(args) > 0 {
-			def = args[0]
-		}
-		if dv, ok := kw["default"]; ok {
-			def = dv
-		}
-		base := int64(10)
-		if bv, ok := kw["base"]; ok {
-			b, ok := ToInt(bv)
-			if !ok {
-				return def, nil
-			}
-			base = b
-		} else if len(args) > 1 {
-			b, ok := ToInt(args[1])
-			if !ok {
-				return def, nil
-			}
-			base = b
-		}
-		switch t := v.(type) {
-		case int64:
-			return t, nil
-		case float64:
-			if i, ok := floatToInt64(t); ok {
-				return i, nil
-			}
-		case float32:
-			if i, ok := floatToInt64(float64(t)); ok {
-				return i, nil
-			}
-		case bool:
-			if t {
-				return int64(1), nil
-			}
-			return int64(0), nil
-		case string:
-			if base < 0 || base == 1 || base > 36 {
-				return def, nil
-			}
-			i, err := parseIntBase(t, int(base))
-			if err == nil {
-				return i, nil
-			}
-			// The float fallback is a base-10 decimal convenience:
-			// int("1.5") → 1. With base != 10 (int("1.5", 16) is a
-			// ValueError in python), and never for a hex string or
-			// underscore-separated string — Go's ParseFloat accepts
-			// "0x1p-2" and "1_000", which must not bypass base rules.
-			if base == 10 && !hexish(t) && !strings.ContainsRune(t, '_') {
-				// TrimSpace like the ParseInt above — " 1.5 " | int
-				// must not fail the decimal fallback on padding
-				// python's float() tolerates.
-				if f, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
-					// NaN/±Inf/out-of-int64-range floats used to
-					// truncate into platform garbage — the
-					// default is the honest answer for those,
-					// while finite underflow clamps (see
-					// floatToInt64).
-					if i, ok := floatToInt64(f); ok {
-						return i, nil
-					}
-				}
-			}
-		default:
-			// Every other Go integer type (int, int32, uint, ...).
-			if i, ok := asInt64(v); ok {
-				return i, nil
-			}
-		}
-		return def, nil
-	case "float":
-		// jinja2 do_float(value, default=0.0): the default is
-		// returned VERBATIM on a failed conversion — the same
-		// untyped-default quirk as |int, so x|float('n/a') yields
-		// the string, not 0.
-		var def any = float64(0)
-		if len(args) > 0 {
-			def = args[0]
-		}
-		if dv, ok := kw["default"]; ok {
-			def = dv
-		}
-		if f, ok := toFloat(v); ok {
-			return f, nil
-		}
-		return def, nil
-	case "string":
-		return Stringify(v), nil
-	case "trim":
-		return strings.TrimSpace(Stringify(v)), nil
-	case "split":
-		str := Stringify(v)
-		if len(args) == 0 {
-			parts, err := splitWSBounded(str)
-			if err != nil {
-				return nil, err
-			}
-			return &List{parts}, nil
-		}
-		parts, err := splitAnyBounded(str, Stringify(args[0]))
-		if err != nil {
-			return nil, err
-		}
-		return &List{parts}, nil
-	case "lower":
-		return strings.ToLower(Stringify(v)), nil
-	case "upper":
-		return strings.ToUpper(Stringify(v)), nil
-	case "regex_escape":
-		return filterRegexEscape(v)
-	case "regex_replace":
-		return filterRegexReplace(v, args)
-	case "regex_findall":
-		return filterRegexFindall(v, args)
-	case "regex_search":
-		return filterRegexSearch(v, args)
-	case "ternary":
-		if Truthy(v) && len(args) > 0 {
-			return args[0], nil
-		}
-		if len(args) > 1 {
-			return args[1], nil
-		}
-		return nil, nil
-	case "to_json":
-		return filterToJSON(v)
-	case "from_json":
-		return filterFromJSON(v)
-	case "from_yaml":
-		return filterFromYAML(v)
-	case "to_yaml", "to_nice_yaml":
-		return filterToYAML(v)
-	case "b64decode":
-		return filterB64Decode(v)
-	case "b64encode":
-		return filterB64Encode(v)
-	case "hash":
-		return filterHash(v), nil
-	case "min":
-		return filterMinMax(v, "min", false)
-	case "max":
-		return filterMinMax(v, "max", true)
-	case "format":
-		return pyFormat(Stringify(v), args)
-	case "indent":
-		return filterIndent(v, args, kw)
-	case "flatten":
-		var steps *int
-		if s != nil {
-			steps = s.flattenSteps
-		}
-		return filterFlattenBudget(v, steps)
-	case "zip":
-		return filterZip(v, args)
-	case "equalto", "eq":
-		return runTestInScope(name, v, args, s)
-	case "search":
-		return runTestInScope("search", v, args, s)
-	case "mandatory":
-		if IsNilOrUndef(v) {
-			return nil, errors.New("mandatory: value undefined")
-		}
-		return v, nil
+	if fn, ok := filterTable[name]; ok {
+		return fn(v, args, kw, s)
 	}
 	return nil, fmt.Errorf("%w: %q", errUnknownFilter, name)
 }
 
-// boolArg resolves a boolean filter parameter: kwargs win, then
-// positional args at the jinja2 signature position, else def.
-// Truthy (not a strict bool) mirrors python's `if x:` — a "yes"
-// string or 1 is on.
-func boolArg(args []any, kw map[string]any, name string, pos int, def bool) bool {
-	if bv, ok := kw[name]; ok {
-		return Truthy(bv)
+func filterDefault(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+	// jinja2 do_default(value, default_value='', boolean=False) —
+	// the kwargs carry the same parameters the positional args do
+	// (kwargs win, as the python call they mirror would enforce).
+	ap := argParser{args: args, kw: kw}
+	def := ap.anyArg("default_value", 0, "")
+	useBool := ap.boolArg("boolean", 1, false)
+	if IsNilOrUndef(v) {
+		return def, nil
 	}
-	if pos < len(args) {
-		return Truthy(args[pos])
+	if useBool && !Truthy(v) {
+		return def, nil
+	}
+	return v, nil
+}
+
+func filterJoin(v any, args []any, _ map[string]any, _ *scope) (any, error) {
+	sep := Stringify(argParser{args: args}.anyArg("", 0, " "))
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("join: %w", err)
+	}
+	parts := make([]string, 0, len(items))
+	total := 0
+	for _, it := range items {
+		p := Stringify(it)
+		total += len(p)
+		if total > maxStringBytes {
+			return nil, fmt.Errorf("join: output exceeds %d bytes", maxStringBytes)
+		}
+		parts = append(parts, p)
+	}
+	// The separator bytes count toward the output too —
+	// range(1e6) | join(sep_1MiB) passed the per-item check
+	// while strings.Join allocated ~1 TiB. Guard len(sep) >
+	// maxStringBytes before multiplying so large counts cannot
+	// overflow int.
+	if len(parts) > 1 && len(sep) > 0 {
+		if len(sep) > maxStringBytes || len(parts)-1 > (maxStringBytes-total)/len(sep) {
+			return nil, fmt.Errorf("join: output exceeds %d bytes", maxStringBytes)
+		}
+	}
+	return strings.Join(parts, sep), nil
+}
+
+func filterList(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	// Clone: ToIter hands back the LIVE backing slice of a
+	// *List/[]any — wrapping it unchecked let .pop()/.append()
+	// on the result mutate the caller's original value.
+	items, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("list: %w", err)
+	}
+	return &List{slices.Clone(items)}, nil
+}
+
+func filterLength(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	switch t := v.(type) {
+	case string:
+		// Rune count, not bytes — s[i] indexing and for-loops
+		// already operate in runes, so len() must agree or a
+		// multibyte string reports ~3x its real length.
+		return int64(utf8.RuneCountInString(t)), nil
+	case []any:
+		return int64(len(t)), nil
+	case []string:
+		return int64(len(t)), nil
+	case *List:
+		if t == nil {
+			return int64(0), nil
+		}
+		return int64(len(t.V)), nil
+	case *OMap:
+		return int64(t.Len()), nil
+	case map[string]any:
+		return int64(len(t)), nil
+	case map[string]string:
+		return int64(len(t)), nil
+	}
+	return int64(0), nil
+}
+
+func filterFirst(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	if s, ok := v.(string); ok {
+		if s == "" {
+			return Undefined{"first"}, nil
+		}
+		r, _ := utf8.DecodeRuneInString(s)
+		return string(r), nil
+	}
+	l, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("first: %w", err)
+	}
+	if len(l) == 0 {
+		return Undefined{"first"}, nil
+	}
+	return l[0], nil
+}
+
+func filterLast(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	if s, ok := v.(string); ok {
+		if s == "" {
+			return Undefined{"last"}, nil
+		}
+		r, _ := utf8.DecodeLastRuneInString(s)
+		return string(r), nil
+	}
+	l, err := toIterBounded(v, maxSeqElems)
+	if err != nil {
+		return nil, fmt.Errorf("last: %w", err)
+	}
+	if len(l) == 0 {
+		return Undefined{"last"}, nil
+	}
+	return l[len(l)-1], nil
+}
+
+func filterInt(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+	// Python parity: the default is returned VERBATIM when
+	// conversion fails — x|int(default="abc") yields "abc",
+	// not ToInt("abc")==0. Keep it untyped so a non-numeric
+	// default survives to the return.
+	ap := argParser{args: args, kw: kw}
+	def := ap.anyArg("default", 0, int64(0))
+	base, ok := ap.intArg("base", 1, 10)
+	if !ok {
+		return def, nil
+	}
+	switch t := v.(type) {
+	case int64:
+		return t, nil
+	case float64:
+		if i, ok := floatToInt64(t); ok {
+			return i, nil
+		}
+	case float32:
+		if i, ok := floatToInt64(float64(t)); ok {
+			return i, nil
+		}
+	case bool:
+		if t {
+			return int64(1), nil
+		}
+		return int64(0), nil
+	case string:
+		if base < 0 || base == 1 || base > 36 {
+			return def, nil
+		}
+		i, err := parseIntBase(t, int(base))
+		if err == nil {
+			return i, nil
+		}
+		// The float fallback is a base-10 decimal convenience:
+		// int("1.5") → 1. With base != 10 (int("1.5", 16) is a
+		// ValueError in python), and never for a hex string or
+		// underscore-separated string — Go's ParseFloat accepts
+		// "0x1p-2" and "1_000", which must not bypass base rules.
+		if base == 10 && !hexish(t) && !strings.ContainsRune(t, '_') {
+			// TrimSpace like the ParseInt above — " 1.5 " | int
+			// must not fail the decimal fallback on padding
+			// python's float() tolerates.
+			if f, err := strconv.ParseFloat(strings.TrimSpace(t), 64); err == nil {
+				// NaN/±Inf/out-of-int64-range floats used to
+				// truncate into platform garbage — the
+				// default is the honest answer for those,
+				// while finite underflow clamps (see
+				// floatToInt64).
+				if i, ok := floatToInt64(f); ok {
+					return i, nil
+				}
+			}
+		}
+	default:
+		// Every other Go integer type (int, int32, uint, ...).
+		if i, ok := asInt64(v); ok {
+			return i, nil
+		}
+	}
+	return def, nil
+}
+
+func filterFloat(v any, args []any, kw map[string]any, _ *scope) (any, error) {
+	// jinja2 do_float(value, default=0.0): the default is
+	// returned VERBATIM on a failed conversion — the same
+	// untyped-default quirk as |int, so x|float('n/a') yields
+	// the string, not 0.
+	def := argParser{args: args, kw: kw}.anyArg("default", 0, float64(0))
+	if f, ok := toFloat(v); ok {
+		return f, nil
+	}
+	return def, nil
+}
+
+func filterSplit(v any, args []any, _ map[string]any, _ *scope) (any, error) {
+	str := Stringify(v)
+	if len(args) == 0 {
+		parts, err := splitWSBounded(str)
+		if err != nil {
+			return nil, err
+		}
+		return &List{parts}, nil
+	}
+	parts, err := splitAnyBounded(str, Stringify(args[0]))
+	if err != nil {
+		return nil, err
+	}
+	return &List{parts}, nil
+}
+
+func filterTernary(v any, args []any, _ map[string]any, _ *scope) (any, error) {
+	if Truthy(v) && len(args) > 0 {
+		return args[0], nil
+	}
+	if len(args) > 1 {
+		return args[1], nil
+	}
+	return nil, nil
+}
+
+func filterMandatory(v any, _ []any, _ map[string]any, _ *scope) (any, error) {
+	if IsNilOrUndef(v) {
+		return nil, errors.New("mandatory: value undefined")
+	}
+	return v, nil
+}
+
+// argParser resolves filter parameters uniformly with precedence
+// kw[name] > args[pos] > def.
+type argParser struct {
+	args []any
+	kw   map[string]any
+}
+
+func (p argParser) raw(name string, pos int) (any, bool) {
+	if name != "" {
+		if v, ok := p.kw[name]; ok {
+			return v, true
+		}
+	}
+	if pos >= 0 && pos < len(p.args) {
+		return p.args[pos], true
+	}
+	return nil, false
+}
+
+func (p argParser) anyArg(name string, pos int, def any) any {
+	if v, ok := p.raw(name, pos); ok {
+		return v
+	}
+	return def
+}
+
+func (p argParser) strArg(name string, pos int, def string) string {
+	v, ok := p.raw(name, pos)
+	if !ok || IsNilOrUndef(v) {
+		return def
+	}
+	return Stringify(v)
+}
+
+func (p argParser) intArg(name string, pos int, def int64) (int64, bool) {
+	if v, ok := p.raw(name, pos); ok {
+		return ToInt(v)
+	}
+	return def, true
+}
+
+func (p argParser) boolArg(name string, pos int, def bool) bool {
+	if v, ok := p.raw(name, pos); ok {
+		return Truthy(v)
 	}
 	return def
 }

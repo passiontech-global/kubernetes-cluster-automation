@@ -21,16 +21,10 @@ import (
 // sort order is worse than a loud one). Positional args follow the
 // jinja2 signature; kwargs win.
 func filterSort(v any, args []any, kw map[string]any) (any, error) {
-	reverse := boolArg(args, kw, "reverse", 0, false)
-	caseSensitive := boolArg(args, kw, "case_sensitive", 1, false)
-	attribute := ""
-	if av, ok := kw["attribute"]; ok {
-		if !IsNilOrUndef(av) {
-			attribute = Stringify(av)
-		}
-	} else if len(args) > 2 && !IsNilOrUndef(args[2]) {
-		attribute = Stringify(args[2])
-	}
+	ap := argParser{args: args, kw: kw}
+	reverse := ap.boolArg("reverse", 0, false)
+	caseSensitive := ap.boolArg("case_sensitive", 1, false)
+	attribute := ap.strArg("attribute", 2, "")
 	rawItems, err := toIterBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("sort: %w", err)

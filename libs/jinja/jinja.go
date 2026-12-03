@@ -115,7 +115,7 @@ func Render(text string, ctx map[string]any, env *Env) (string, error) {
 	if vars == nil {
 		vars = map[string]any{}
 	}
-	s := &scope{vars: vars, env: env, loopSteps: new(int), seqOps: new(int), seqElems: new(int), flattenSteps: new(int)}
+	s := &scope{vars: vars, env: env, budget: &renderBudget{}}
 	var b strings.Builder
 	if err := renderNodes(nodes, s, &b); err != nil {
 		return "", err
@@ -136,7 +136,7 @@ func RenderScoped(text string, env *Env, lookup func(name string) any) (string, 
 	if err != nil {
 		return "", err
 	}
-	s := &scope{vars: map[string]any{}, env: env, lookup: lookup, loopSteps: new(int), seqOps: new(int), seqElems: new(int), flattenSteps: new(int)}
+	s := &scope{vars: map[string]any{}, env: env, lookup: lookup, budget: &renderBudget{}}
 	var b strings.Builder
 	if err := renderNodes(nodes, s, &b); err != nil {
 		return "", err
