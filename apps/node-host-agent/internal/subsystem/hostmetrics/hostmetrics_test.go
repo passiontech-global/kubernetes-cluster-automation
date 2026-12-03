@@ -238,8 +238,11 @@ func TestDescribe(t *testing.T) {
 	// + 3 Wave-9 #16A thermal throttling/freq ratio descs.
 	// + 3 Wave-10 W10-11b storage thin-pool/ZFS capacity descs.
 	// + 2 Wave-14A eBPF JIT alloc/limit descs.
-	if got := len(ch); got != 90 {
-		t.Fatalf("Describe emitted %d descs want 90", got)
+	// + 6 Wave-15 descs: kubelet_config_posture_drift, orphan_rbd_devices,
+	//   conntrack_buckets, conntrack_max_to_buckets_ratio,
+	//   conntrack_hashsize_drift, ipvs_conn_reuse_risk.
+	if got := len(ch); got != 96 {
+		t.Fatalf("Describe emitted %d descs want 96", got)
 	}
 }
 

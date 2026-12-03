@@ -3,6 +3,7 @@
 package hostmetrics
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -442,4 +443,127 @@ func TestConntrackStatParseGuards(t *testing.T) {
 		t.Fatalf("insert_failed=%d ok=%v want 10 (malformed cell skipped)",
 			st.InsertFailed, ok)
 	}
+}
+
+// --- P1-4: conntrack hashsize ratio (+ opt-in grow) & IPVS conn_reuse_mode ---
+
+func TestConntrackBucketsRatioAndOptInGrow(t *testing.T) {
+	cfg, _ := fixture(t)
+	tmp := t.TempDir()
+	cfg.MeminfoFile = filepath.Join(tmp, "meminfo")
+	cfg.ConntrackHashsizeFile = filepath.Join(cfg.HostRoot, "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	testutil.WriteFile(t, cfg.MeminfoFile, "MemTotal:       16777216 kB\n") // 16 GiB -> 2% = 335MB -> maxBuckets ~41.9M
+	testutil.WriteFile(t, cfg.ConntrackMaxFile, "1048576\n")
+	testutil.WriteFile(t, cfg.ConntrackHashsizeFile, "16384\n") // ratio = 64 (> 8)
+
+	// DefaultOn=false for live grow: hashsize MUST NOT be mutated!
+	envCfg := ConfigFromEnv(EnvDeps{})
+	if envCfg.ConntrackHashsizeGrowEnabled {
+		t.Fatal("ConntrackHashsizeGrowEnabled must default to false (opt-in)")
+	}
+	if cfg.ConntrackHashsizeGrowEnabled {
+		t.Fatal("bare Config ConntrackHashsizeGrowEnabled must default to false")
+	}
+
+	var wrotePath, wroteVal string
+	cfg.runHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		return "", nil
+	}
+	c := New(cfg)
+	node := map[string]string{"node": "node-a"}
+	if v, ok := metricValue(t, c, "node_host_agent_conntrack_buckets", node); !ok || v != 16384 {
+		t.Fatalf("buckets=%v ok=%v want 16384", v, ok)
+	}
+	if v, ok := metricValue(t, c, "node_host_agent_conntrack_max_to_buckets_ratio", node); !ok || v != 64 {
+		t.Fatalf("ratio=%v ok=%v want 64", v, ok)
+	}
+	if v, ok := metricValue(t, c, "node_host_agent_conntrack_hashsize_drift", node); !ok || v != 1 {
+		t.Fatalf("drift=%v ok=%v want 1", v, ok)
+	}
+
+	c.reconcileHostWrites()
+	if got := strings.TrimSpace(testutil.ReadFile(t, cfg.ConntrackHashsizeFile)); got != "16384" {
+		t.Fatalf("hashsize mutated when opt-in disabled: got %q", got)
+	}
+
+	// Enable opt-in grow and point /proc/1/root/sys/... writable so SysctlWriter writes via PID1.
+	directHash := filepath.Join(cfg.ProcRoot, "1", "root", "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	testutil.WriteFile(t, directHash, "16384\n")
+	cfg.ConntrackHashsizeGrowEnabled = true
+	cGrow := New(cfg)
+	cGrow.reconcileHostWrites()
+	wrotePath = directHash
+	wroteVal = strings.TrimSpace(testutil.ReadFile(t, wrotePath))
+	if wroteVal != "262144" { // max/4 = 1048576/4 = 262144
+		t.Fatalf("grown hashsize=%q want 262144", wroteVal)
+	}
+
+	// Never shrink: if hashsize is already > max/4 (say 524288) while max/buckets > 8 wouldn't trigger,
+	// test tight RAM cap below current buckets -> must refuse to shrink!
+	testutil.WriteFile(t, cfg.ConntrackHashsizeFile, "65536\n")
+	testutil.WriteFile(t, cfg.MeminfoFile, "MemTotal:       1024 kB\n") // 2% RAM / 8 = 2621 < 65536
+	testutil.WriteFile(t, directHash, "65536\n")
+	cShrinkGuard := New(cfg)
+	cShrinkGuard.reconcileHostWrites()
+	if got := strings.TrimSpace(testutil.ReadFile(t, directHash)); got != "65536" {
+		t.Fatalf("hashsize shrunk from 65536 to %q!", got)
+	}
+}
+
+func TestIPVSConnReuseModeRisksDetectOnly(t *testing.T) {
+	t.Run("mode_0_dead_pod_risk", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		tmp := t.TempDir()
+		cfg.IPVSFile = filepath.Join(tmp, "ip_vs")
+		cfg.IPVSConnReuseModeFile = filepath.Join(tmp, "conn_reuse_mode")
+		testutil.WriteFile(t, cfg.IPVSFile, "IP Virtual Server version 1.2.1\nProt LocalAddress:Port\nTCP  0A600001:01BB rr\n")
+		testutil.WriteFile(t, cfg.IPVSConnReuseModeFile, "0\n")
+		cfg.KernelReleaseFn = func() (string, error) { return "6.6.10", nil }
+		c := New(cfg)
+		v, ok := metricValue(t, c, "node_host_agent_ipvs_conn_reuse_risk", map[string]string{
+			"node":   "node-a",
+			"reason": "ipvs_conn_reuse_dead_pod_risk",
+		})
+		if !ok || v != 1 {
+			t.Fatalf("dead_pod_risk=%v ok=%v want 1", v, ok)
+		}
+	})
+
+	t.Run("mode_1_kernel_lt_5_9_syn_drop_risk", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		tmp := t.TempDir()
+		cfg.IPVSFile = filepath.Join(tmp, "ip_vs")
+		cfg.IPVSConnReuseModeFile = filepath.Join(tmp, "conn_reuse_mode")
+		testutil.WriteFile(t, cfg.IPVSFile, "IP Virtual Server version 1.2.1\nTCP  0A600001:01BB rr\n")
+		testutil.WriteFile(t, cfg.IPVSConnReuseModeFile, "1\n")
+		cfg.KernelReleaseFn = func() (string, error) { return "5.4.180-generic", nil }
+		c := New(cfg)
+		v, ok := metricValue(t, c, "node_host_agent_ipvs_conn_reuse_risk", map[string]string{
+			"node":   "node-a",
+			"reason": "ipvs_conn_reuse_syn_drop_risk",
+		})
+		if !ok || v != 1 {
+			t.Fatalf("syn_drop_risk=%v ok=%v want 1", v, ok)
+		}
+	})
+
+	t.Run("mode_1_kernel_ge_5_9_clean", func(t *testing.T) {
+		cfg, _ := fixture(t)
+		tmp := t.TempDir()
+		cfg.IPVSFile = filepath.Join(tmp, "ip_vs")
+		cfg.IPVSConnReuseModeFile = filepath.Join(tmp, "conn_reuse_mode")
+		testutil.WriteFile(t, cfg.IPVSFile, "IP Virtual Server version 1.2.1\nTCP  0A600001:01BB rr\n")
+		testutil.WriteFile(t, cfg.IPVSConnReuseModeFile, "1\n")
+		cfg.KernelReleaseFn = func() (string, error) { return "5.15.0", nil }
+		c := New(cfg)
+		mfs, err := gatherCollector(t, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() == "node_host_agent_ipvs_conn_reuse_risk" && len(mf.GetMetric()) > 0 {
+				t.Fatalf("unexpected risk on kernel 5.15 with conn_reuse_mode=1: %+v", mf.GetMetric())
+			}
+		}
+	})
 }

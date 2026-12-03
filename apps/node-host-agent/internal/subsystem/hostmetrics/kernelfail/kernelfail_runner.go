@@ -92,6 +92,15 @@ func (d *Deps) applyDefaults() {
 	if d.SysNVMeDir == "" {
 		d.SysNVMeDir = filepath.Join(d.HostRoot, "sys", "class", "nvme")
 	}
+	if d.SysRBDDevicesDir == "" {
+		d.SysRBDDevicesDir = filepath.Join(d.HostRoot, "sys", "bus", "rbd", "devices")
+	}
+	if d.KubeletPodsDir == "" {
+		d.KubeletPodsDir = filepath.Join(d.HostRoot, "var", "lib", "kubelet", "pods")
+	}
+	if d.OrphanRBDMinAge <= 0 {
+		d.OrphanRBDMinAge = DefaultOrphanRBDMinAge
+	}
 	if d.CPUThermalThrottleWindow <= 0 {
 		d.CPUThermalThrottleWindow = DefaultCPUThermalThrottleWindow
 	}
@@ -125,6 +134,24 @@ func (d *Deps) applyDefaults() {
 	}
 	if d.ProcMDStatFile == "" {
 		d.ProcMDStatFile = filepath.Join(procRoot, "mdstat")
+	}
+	if d.MountinfoFile == "" {
+		d.MountinfoFile = filepath.Join(procRoot, "1", "mountinfo")
+	}
+	if d.ConntrackHashsizeFile == "" {
+		d.ConntrackHashsizeFile = filepath.Join(d.HostRoot, "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	}
+	if d.ConntrackBucketsFile == "" {
+		d.ConntrackBucketsFile = filepath.Join(procRoot, "sys", "net", "netfilter", "nf_conntrack_buckets")
+	}
+	if d.IPVSFile == "" {
+		d.IPVSFile = filepath.Join(procRoot, "1", "net", "ip_vs")
+	}
+	if d.IPVSConnReuseModeFile == "" {
+		d.IPVSConnReuseModeFile = filepath.Join(procRoot, "sys", "net", "ipv4", "vs", "conn_reuse_mode")
+	}
+	if d.KernelOSReleaseFile == "" {
+		d.KernelOSReleaseFile = filepath.Join(procRoot, "sys", "kernel", "osrelease")
 	}
 	if d.NetstackListenDropsSurge <= 0 {
 		d.NetstackListenDropsSurge = DefaultNetstackListenDropsSurge
@@ -198,7 +225,7 @@ func (r *Runner) initGroups() {
 			{Name: "system-slice-oom", Run: func(context.Context) { r.updateSystemSliceOOMPressure() }},
 			{Name: "rdma-fabric", Run: func(context.Context) { r.updateRDMAFabric() }},
 			{Name: "gpu-fabric", Run: r.updateGPUFabric},
-			{Name: "storage-fabric", Run: func(context.Context) { r.updateStorageFabricAndRAID() }},
+			{Name: "storage-fabric", Run: r.updateStorageFabricAndRAID},
 			{Name: "kernel-modules", Run: func(context.Context) { r.updateKernelModules() }},
 			{Name: "swap-thrash", Run: func(context.Context) { r.updateSwapThrash() }},
 		},

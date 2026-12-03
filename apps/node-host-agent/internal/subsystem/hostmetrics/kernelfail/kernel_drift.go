@@ -25,6 +25,7 @@ package kernelfail
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,8 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
 const (
@@ -50,8 +53,10 @@ const (
 type kernelDriftKind string
 
 const (
-	driftKindTHP      kernelDriftKind = "thp"
-	driftKindRPFilter kernelDriftKind = "rp_filter"
+	driftKindTHP               kernelDriftKind = "thp"
+	driftKindRPFilter          kernelDriftKind = "rp_filter"
+	driftKindConntrackHashsize kernelDriftKind = "conntrack"
+	driftKindIPVSConnReuse     kernelDriftKind = "ipvs"
 )
 
 type kernelDriftItem struct {
@@ -205,7 +210,127 @@ func (r *Runner) collectKernelDrift() (drifts []kernelDriftItem, readable int) {
 		}
 	}
 
+	if r.deps.ConntrackHashsizeGuardMode != envx.ModeOff {
+		if limit, lok := fsx.ReadUintFile(r.deps.ConntrackMaxFile); lok {
+			buckets, bok := fsx.ReadUintFile(r.deps.ConntrackHashsizeFile)
+			if !bok {
+				buckets, bok = fsx.ReadUintFile(r.deps.ConntrackBucketsFile)
+			}
+			if bok && buckets > 0 {
+				readable++
+				if limit/buckets > 8 {
+					drifts = append(drifts, kernelDriftItem{
+						kind: driftKindConntrackHashsize,
+						key:  "hashsize_ratio",
+						got:  fmt.Sprintf("%d/%d", limit, buckets),
+						want: "<=8",
+					})
+				}
+			}
+		}
+	}
+
+	if r.deps.IPVSConnReuseGuardMode != envx.ModeOff && hasActiveIPVSServicesFile(r.deps.IPVSFile) {
+		if mode, mok := fsx.ReadUintFile(r.deps.IPVSConnReuseModeFile); mok {
+			readable++
+			switch mode {
+			case 0:
+				drifts = append(drifts, kernelDriftItem{
+					kind: driftKindIPVSConnReuse,
+					key:  "conn_reuse_mode",
+					got:  "0",
+					want: "ipvs_conn_reuse_dead_pod_risk",
+				})
+			case 1:
+				rel := r.readKernelReleaseString()
+				if rel != "" && KernelVersionBelow(rel, 5, 9) {
+					drifts = append(drifts, kernelDriftItem{
+						kind: driftKindIPVSConnReuse,
+						key:  "conn_reuse_mode",
+						got:  "1@" + rel,
+						want: "ipvs_conn_reuse_syn_drop_risk",
+					})
+				}
+			}
+		}
+	}
+
 	return drifts, readable
+}
+
+func (r *Runner) readKernelReleaseString() string {
+	if r.deps.KernelReleaseFn != nil {
+		if rel, err := r.deps.KernelReleaseFn(); err == nil && rel != "" {
+			return strings.TrimSpace(rel)
+		}
+	}
+	if r.deps.KernelOSReleaseFile != "" {
+		if b, err := os.ReadFile(r.deps.KernelOSReleaseFile); err == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				return s
+			}
+		}
+	}
+	rel, err := r.kernelRelease()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rel)
+}
+
+// hasActiveIPVSServicesFile reports whether an IPVS virtual-server table
+// contains at least one active service row (TCP/UDP/SCTP/FWM).
+func hasActiveIPVSServicesFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		switch f[0] {
+		case "TCP", "UDP", "SCTP", "FWM":
+			return true
+		}
+	}
+	return false
+}
+
+// KernelVersionBelow reports whether kernel release string rel has major.minor < wantMajor.wantMinor.
+func KernelVersionBelow(rel string, wantMajor, wantMinor int) bool {
+	majStr, rest, ok := strings.Cut(strings.TrimSpace(rel), ".")
+	if !ok {
+		return false
+	}
+	minStr := rest
+	if i := strings.IndexAny(rest, ".-_+"); i >= 0 {
+		minStr = rest[:i]
+	}
+	maj, err1 := strconvAtoiStrict(majStr)
+	minV, err2 := strconvAtoiStrict(minStr)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return maj < wantMajor || (maj == wantMajor && minV < wantMinor)
+}
+
+func strconvAtoiStrict(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("empty")
+	}
+	val := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("non-digit %q", s)
+		}
+		val = val*10 + int(s[i]-'0')
+	}
+	return val, nil
 }
 
 func (r *Runner) logKernelDriftAction(msg string) {

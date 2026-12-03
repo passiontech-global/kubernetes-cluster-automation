@@ -17,6 +17,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/netlinkx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/nodecoord"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
@@ -237,6 +238,21 @@ type Config struct {
 
 	// Wave-14A: age threshold for <HostRoot>/var/run/reboot-required.
 	RebootRequiredMaxAge time.Duration
+
+	// Wave-15 guards: P0-2 kubelet posture, P1-3 orphan RBD & dm-multipath,
+	// P1-4 conntrack hashsize ratio (+ opt-in live grow) & IPVS conn_reuse_mode.
+	KubeletPostureMode           envx.Mode
+	OrphanRBDMode                envx.Mode
+	OrphanRBDMinAge              time.Duration
+	MultipathGuardMode           envx.Mode
+	ConntrackHashsizeGuardMode   envx.Mode
+	ConntrackHashsizeGrowEnabled bool // opt-in ONLY (DefaultOn=false)
+	IPVSConnReuseGuardMode       envx.Mode
+	ConntrackHashsizeFile        string
+	ConntrackBucketsFile         string
+	IPVSConnReuseModeFile        string
+	KernelOSReleaseFile          string
+	KernelReleaseFn              func() (string, error)
 
 	// collectCacheTTL overrides the Collect snapshot TTL — 0 →
 	// collectSnapshotTTL (10s); a NEGATIVE value disables the cache
@@ -516,6 +532,36 @@ func (c *Config) applyDefaults() {
 	}
 	if c.CompactMemoryFile == "" {
 		c.CompactMemoryFile = filepath.Join(c.ProcRoot, "sys", "vm", "compact_memory")
+	}
+	if c.KubeletPostureMode == envx.ModeAuto {
+		c.KubeletPostureMode = envx.ModeOn
+	}
+	if c.OrphanRBDMode == envx.ModeAuto {
+		c.OrphanRBDMode = envx.ModeOn
+	}
+	if c.OrphanRBDMinAge <= 0 {
+		c.OrphanRBDMinAge = kernelfail.DefaultOrphanRBDMinAge
+	}
+	if c.MultipathGuardMode == envx.ModeAuto {
+		c.MultipathGuardMode = envx.ModeOn
+	}
+	if c.ConntrackHashsizeGuardMode == envx.ModeAuto {
+		c.ConntrackHashsizeGuardMode = envx.ModeOn
+	}
+	if c.IPVSConnReuseGuardMode == envx.ModeAuto {
+		c.IPVSConnReuseGuardMode = envx.ModeOn
+	}
+	if c.ConntrackHashsizeFile == "" {
+		c.ConntrackHashsizeFile = filepath.Join(c.HostRoot, "sys", "module", "nf_conntrack", "parameters", "hashsize")
+	}
+	if c.ConntrackBucketsFile == "" {
+		c.ConntrackBucketsFile = filepath.Join(c.ProcRoot, "sys", "net", "netfilter", "nf_conntrack_buckets")
+	}
+	if c.IPVSConnReuseModeFile == "" {
+		c.IPVSConnReuseModeFile = filepath.Join(c.ProcRoot, "sys", "net", "ipv4", "vs", "conn_reuse_mode")
+	}
+	if c.KernelOSReleaseFile == "" {
+		c.KernelOSReleaseFile = filepath.Join(c.ProcRoot, "sys", "kernel", "osrelease")
 	}
 	hadRunHostCmd := c.runHostCmd != nil
 	if c.runHostCmd == nil {

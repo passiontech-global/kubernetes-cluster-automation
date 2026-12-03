@@ -9,17 +9,24 @@
 package kernelfail
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 )
 
 const (
+	// DefaultOrphanRBDMinAge is how long an unmounted/unreferenced kernel RBD
+	// device under /sys/bus/rbd/devices/* must persist before being flagged.
+	DefaultOrphanRBDMinAge = 30 * time.Minute
+
 	storageFabricDegradedWindow = 5 * time.Minute
 	storageFabricClearTicks     = 2
 )
@@ -29,12 +36,34 @@ type storageFabricState struct {
 	cleanTicks    int
 }
 
-func (r *Runner) updateStorageFabricAndRAID() {
-	r.updateStorageFabric()
+// OrphanRBDSnapshot holds the latest presence-gated /sys/bus/rbd/devices scan.
+type OrphanRBDSnapshot struct {
+	Sampled bool
+	Present bool
+	Count   int
+	At      time.Time
+}
+
+type orphanRBDState struct {
+	firstSeen map[string]time.Time
+	mu        sync.Mutex
+	latest    OrphanRBDSnapshot
+}
+
+// LatestOrphanRBD returns the most recent orphan RBD scan snapshot.
+func (r *Runner) LatestOrphanRBD() OrphanRBDSnapshot {
+	r.orphanRBD.mu.Lock()
+	defer r.orphanRBD.mu.Unlock()
+	return r.orphanRBD.latest
+}
+
+func (r *Runner) updateStorageFabricAndRAID(ctx context.Context) {
+	r.updateStorageFabric(ctx)
+	r.updateOrphanRBD()
 	r.updateRAIDArrays()
 }
 
-func (r *Runner) updateStorageFabric() {
+func (r *Runner) updateStorageFabric(ctx context.Context) {
 	now := time.Now()
 	if r.deps.Clock != nil {
 		now = r.deps.Clock.Now()
@@ -42,12 +71,13 @@ func (r *Runner) updateStorageFabric() {
 
 	iscsiCount, iscsiIssues, iscsiOK := scanISCSISessions(r.deps.SysISCSISessionDir)
 	nvmeCount, nvmeIssues, nvmeOK := scanNVMeOFControllers(r.deps.SysNVMeDir)
+	mpathCount, mpathIssues, mpathOK := r.scanDMMultipath(ctx)
 
-	// Presence gate: no iSCSI sessions and no NVMe-oF (tcp/rdma) controllers ->
-	// clear any stale latch ONLY when both scans succeeded (absent sysfs dirs
-	// count as ok=true; non-ENOENT ReadDir errors preserve state).
-	if iscsiCount == 0 && nvmeCount == 0 {
-		if !iscsiOK || !nvmeOK {
+	// Presence gate: no iSCSI sessions, no NVMe-oF (tcp/rdma) controllers,
+	// and no dm-multipath devices -> clear any stale latch ONLY when all scans
+	// succeeded (absent sysfs dirs count as ok=true; non-ENOENT errors preserve state).
+	if iscsiCount == 0 && nvmeCount == 0 && mpathCount == 0 {
+		if !iscsiOK || !nvmeOK || !mpathOK {
 			r.touchHeldLatch(latchdefs.LatchStorageFabricDegraded)
 			return
 		}
@@ -60,6 +90,7 @@ func (r *Runner) updateStorageFabric() {
 	}
 
 	issues := append(iscsiIssues, nvmeIssues...)
+	issues = append(issues, mpathIssues...)
 	latchName := latchdefs.LatchFilePrefix + latchdefs.LatchStorageFabricDegraded
 	latchPath := r.statePath(latchName)
 
@@ -76,7 +107,7 @@ func (r *Runner) updateStorageFabric() {
 		return
 	}
 
-	if !iscsiOK || !nvmeOK {
+	if !iscsiOK || !nvmeOK || !mpathOK {
 		r.touchHeldLatch(latchdefs.LatchStorageFabricDegraded)
 		return
 	}
@@ -274,4 +305,366 @@ func isMDDeviceVector(s string) bool {
 		}
 	}
 	return true
+}
+
+// --- P1-3: dm-multipath failed-path detector (feeds LatchStorageFabricDegraded) ---
+
+type multipathMapStatus struct {
+	name   string
+	active int
+	failed int
+	total  int
+}
+
+func (r *Runner) scanDMMultipath(ctx context.Context) (count int, issues []string, ok bool) {
+	if r.deps.MultipathGuardMode == envx.ModeOff || r.deps.SysBlockDir == "" {
+		return 0, nil, true
+	}
+	ents, err := os.ReadDir(r.deps.SysBlockDir)
+	if err != nil {
+		return 0, nil, os.IsNotExist(err)
+	}
+	var mpathDevs []string
+	var slaveIssues []string
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasPrefix(name, "dm-") {
+			continue
+		}
+		dmDir := filepath.Join(r.deps.SysBlockDir, name)
+		uuid := readTrimmedSysfs(filepath.Join(dmDir, "dm", "uuid"))
+		if uuid != "" && !strings.HasPrefix(uuid, "mpath-") {
+			continue
+		}
+		slavesDir := filepath.Join(dmDir, "slaves")
+		slaves, serr := os.ReadDir(slavesDir)
+		if serr != nil && !os.IsNotExist(serr) {
+			continue
+		}
+		// Require positive multipath identity (mpath- UUID, or DMSetupStatusFn
+		// injected in a minimal fixture without dm/uuid).
+		if !strings.HasPrefix(uuid, "mpath-") && r.deps.DMSetupStatusFn == nil {
+			continue
+		}
+		mpathDevs = append(mpathDevs, name)
+		if strings.HasPrefix(uuid, "mpath-") && serr == nil && len(slaves) == 0 {
+			slaveIssues = append(slaveIssues, fmt.Sprintf("multipath:%s=0_slaves", name))
+		}
+	}
+	if len(mpathDevs) == 0 {
+		return 0, nil, true
+	}
+
+	statusFn := r.deps.DMSetupStatusFn
+	if statusFn == nil && r.deps.RunHostCmd != nil {
+		statusFn = func(cctx context.Context) (string, error) {
+			return r.deps.RunHostCmd(cctx, "dmsetup", "status", "--target", "multipath")
+		}
+	}
+	if statusFn == nil {
+		return len(mpathDevs), slaveIssues, true
+	}
+
+	raw, err := statusFn(ctx)
+	if err != nil {
+		if len(slaveIssues) > 0 {
+			return len(mpathDevs), slaveIssues, true
+		}
+		return len(mpathDevs), nil, false
+	}
+	maps := parseDMMultipathStatus(raw)
+	if len(maps) == 0 {
+		return len(mpathDevs), slaveIssues, true
+	}
+	for _, m := range maps {
+		if m.total <= 0 {
+			continue
+		}
+		if m.active == 0 || m.failed*2 >= m.total {
+			issues = append(issues, fmt.Sprintf("multipath:%s(active=%d,failed=%d,total=%d)",
+				m.name, m.active, m.failed, m.total))
+		}
+	}
+	return max(len(mpathDevs), len(maps)), issues, true
+}
+
+func parseDMMultipathStatus(raw string) []multipathMapStatus {
+	var out []multipathMapStatus
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= 0 {
+			continue
+		}
+		mapName := strings.TrimSpace(line[:colonIdx])
+		fields := strings.Fields(line[colonIdx+1:])
+		// <start> <len> multipath ...
+		if len(fields) < 7 || fields[2] != "multipath" {
+			continue
+		}
+		idx := 3
+		nFeat, err := strconv.Atoi(fields[idx])
+		if err != nil || nFeat < 0 {
+			continue
+		}
+		idx += 1 + nFeat
+		if idx >= len(fields) {
+			continue
+		}
+		nHand, err := strconv.Atoi(fields[idx])
+		if err != nil || nHand < 0 {
+			continue
+		}
+		idx += 1 + nHand
+		if idx+1 >= len(fields) {
+			continue
+		}
+		nPG, err := strconv.Atoi(fields[idx])
+		if err != nil || nPG < 0 {
+			continue
+		}
+		idx += 2 // skip nPG + nextPG
+
+		var active, failed, total int
+		parsedOK := true
+		for range nPG {
+			if idx+1 >= len(fields) {
+				parsedOK = false
+				break
+			}
+			idx++ // pgState
+			nPGArgs, err := strconv.Atoi(fields[idx])
+			if err != nil || nPGArgs < 0 {
+				parsedOK = false
+				break
+			}
+			idx += 1 + nPGArgs
+			if idx+1 >= len(fields) {
+				parsedOK = false
+				break
+			}
+			nPaths, err := strconv.Atoi(fields[idx])
+			if err != nil || nPaths < 0 {
+				parsedOK = false
+				break
+			}
+			nPathArgs, err := strconv.Atoi(fields[idx+1])
+			if err != nil || nPathArgs < 0 {
+				parsedOK = false
+				break
+			}
+			idx += 2
+			for range nPaths {
+				if idx+2 >= len(fields) {
+					parsedOK = false
+					break
+				}
+				state := strings.ToUpper(fields[idx+1])
+				total++
+				switch state {
+				case "A":
+					active++
+				case "F":
+					failed++
+				}
+				idx += 3 + nPathArgs
+			}
+			if !parsedOK {
+				break
+			}
+		}
+		if parsedOK && total > 0 {
+			out = append(out, multipathMapStatus{
+				name:   mapName,
+				active: active,
+				failed: failed,
+				total:  total,
+			})
+		}
+	}
+	return out
+}
+
+// --- P1-3: Orphan kernel /sys/bus/rbd/devices/* detector (strictly detect-only) ---
+
+func (r *Runner) updateOrphanRBD() {
+	now := time.Now()
+	if r.deps.Clock != nil {
+		now = r.deps.Clock.Now()
+	}
+	if r.deps.OrphanRBDMode == envx.ModeOff || r.deps.SysRBDDevicesDir == "" {
+		r.setOrphanRBDSnapshot(OrphanRBDSnapshot{Sampled: true, Present: false, At: now})
+		return
+	}
+	ents, err := os.ReadDir(r.deps.SysRBDDevicesDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			r.orphanRBD.firstSeen = nil
+			r.setOrphanRBDSnapshot(OrphanRBDSnapshot{Sampled: true, Present: false, At: now})
+		}
+		return
+	}
+
+	var devIDs []string
+	for _, e := range ents {
+		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		id := e.Name()
+		if _, err := strconv.Atoi(id); err != nil {
+			continue
+		}
+		devIDs = append(devIDs, id)
+	}
+	if len(devIDs) == 0 {
+		r.orphanRBD.firstSeen = nil
+		r.setOrphanRBDSnapshot(OrphanRBDSnapshot{Sampled: true, Present: true, Count: 0, At: now})
+		return
+	}
+
+	mountedOrReferenced := r.collectReferencedRBDDevices(devIDs)
+	if mountedOrReferenced == nil {
+		// Inconclusive mountinfo read — preserve existing tracking without flagging.
+		return
+	}
+
+	if r.orphanRBD.firstSeen == nil {
+		r.orphanRBD.firstSeen = map[string]time.Time{}
+	}
+	liveSet := make(map[string]bool, len(devIDs))
+	orphans := 0
+	minAge := r.deps.OrphanRBDMinAge
+	if minAge <= 0 {
+		minAge = DefaultOrphanRBDMinAge
+	}
+	for _, id := range devIDs {
+		liveSet[id] = true
+		if mountedOrReferenced[id] {
+			delete(r.orphanRBD.firstSeen, id)
+			continue
+		}
+		first, ok := r.orphanRBD.firstSeen[id]
+		if !ok {
+			r.orphanRBD.firstSeen[id] = now
+			continue
+		}
+		if now.Sub(first) >= minAge {
+			orphans++
+		}
+	}
+	for id := range r.orphanRBD.firstSeen {
+		if !liveSet[id] {
+			delete(r.orphanRBD.firstSeen, id)
+		}
+	}
+
+	if orphans > 0 {
+		logger().Warn("orphan kernel RBD devices detected (detect-only)",
+			"orphan_count", orphans, "min_age", minAge.String())
+	}
+	r.setOrphanRBDSnapshot(OrphanRBDSnapshot{
+		Sampled: true,
+		Present: true,
+		Count:   orphans,
+		At:      now,
+	})
+}
+
+func (r *Runner) setOrphanRBDSnapshot(s OrphanRBDSnapshot) {
+	r.orphanRBD.mu.Lock()
+	r.orphanRBD.latest = s
+	r.orphanRBD.mu.Unlock()
+}
+
+// collectReferencedRBDDevices cross-checks mapped RBD device IDs against
+// MountinfoFile (/proc/1/mountinfo) and active pod volume directories. Returns
+// nil when MountinfoFile fails with a non-ENOENT error (inconclusive).
+func (r *Runner) collectReferencedRBDDevices(devIDs []string) map[string]bool {
+	ref := map[string]bool{}
+	majMinToID := map[string]string{}
+	for _, id := range devIDs {
+		if mm := readTrimmedSysfs(filepath.Join(r.deps.SysRBDDevicesDir, id, "dev")); mm != "" {
+			majMinToID[mm] = id
+		}
+	}
+
+	var miRaw string
+	if r.deps.MountinfoFile != "" {
+		data, err := os.ReadFile(r.deps.MountinfoFile)
+		if err != nil && !os.IsNotExist(err) {
+			return nil
+		}
+		miRaw = string(data)
+	}
+	for line := range strings.SplitSeq(miRaw, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 7 {
+			continue
+		}
+		if id, ok := majMinToID[f[2]]; ok {
+			ref[id] = true
+		}
+		sep := -1
+		for i := 5; i < len(f); i++ {
+			if f[i] == "-" {
+				sep = i
+				break
+			}
+		}
+		if sep > 0 && sep+2 < len(f) {
+			src := f[sep+2]
+			for _, id := range devIDs {
+				if src == "/dev/rbd"+id || strings.HasSuffix(src, "/rbd"+id) {
+					ref[id] = true
+				}
+			}
+		}
+	}
+
+	// Cross-check active kubelet pod volume references (e.g. block volume symlinks).
+	if r.deps.KubeletPodsDir != "" {
+		if podEnts, err := os.ReadDir(r.deps.KubeletPodsDir); err == nil {
+			for _, pe := range podEnts {
+				if !pe.IsDir() {
+					continue
+				}
+				volBase := filepath.Join(r.deps.KubeletPodsDir, pe.Name(), "volumes")
+				volTypes, err := os.ReadDir(volBase)
+				if err != nil {
+					continue
+				}
+				for _, vt := range volTypes {
+					if !vt.IsDir() {
+						continue
+					}
+					vols, err := os.ReadDir(filepath.Join(volBase, vt.Name()))
+					if err != nil {
+						continue
+					}
+					for _, v := range vols {
+						vPath := filepath.Join(volBase, vt.Name(), v.Name())
+						if target, lerr := os.Readlink(vPath); lerr == nil {
+							for _, id := range devIDs {
+								if strings.HasSuffix(target, "/rbd"+id) {
+									ref[id] = true
+								}
+							}
+						}
+						if data, rerr := os.ReadFile(filepath.Join(vPath, "vol_data.json")); rerr == nil {
+							s := string(data)
+							for _, id := range devIDs {
+								if strings.Contains(s, "/dev/rbd"+id) {
+									ref[id] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ref
 }

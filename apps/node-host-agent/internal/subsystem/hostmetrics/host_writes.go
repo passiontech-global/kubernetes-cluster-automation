@@ -94,7 +94,71 @@ func (c *Collector) reconcileHostWrites() {
 func (c *Collector) reconcileHostWritesCtx(ctx context.Context) {
 	c.maybeRestoreClocksource(ctx)
 	c.maybeBumpAIOMax(ctx)
+	c.maybeGrowConntrackHashsize(ctx)
 	c.maybeProactiveCompactMemory(ctx)
+}
+
+// maybeGrowConntrackHashsize performs opt-in (DefaultOn=false) live growth of
+// /sys/module/nf_conntrack/parameters/hashsize when nf_conntrack_max / buckets > 8.
+// Target is max/4, capped so hash table stays <2% of host RAM, and NEVER shrinks.
+func (c *Collector) maybeGrowConntrackHashsize(ctx context.Context) {
+	if !c.cfg.ConntrackHashsizeGrowEnabled {
+		return
+	}
+	limit, lok := fsx.ReadUintFile(c.cfg.ConntrackMaxFile)
+	buckets, bok := c.readConntrackBuckets()
+	if !lok || !bok || buckets == 0 || limit/buckets <= 8 {
+		return
+	}
+	memBytes, mok := readMemTotalBytes(c.cfg.MeminfoFile)
+	if !mok || memBytes == 0 {
+		return
+	}
+	// Each nf_conntrack hash bucket pointer/head is 8 bytes on 64-bit Linux;
+	// keep bucket table strictly under 2% of host RAM.
+	maxBuckets := (memBytes * 2 / 100) / 8
+	if maxBuckets == 0 {
+		return
+	}
+	target := limit / 4
+	if target > maxBuckets {
+		target = maxBuckets
+	}
+	if target <= buckets {
+		// NEVER shrink hashsize.
+		return
+	}
+	if c.attemptHostWrite(ctx, c.cfg.ConntrackHashsizeFile, strconv.FormatUint(target, 10)) {
+		c.state.AppendLog(fmt.Sprintf("%sgrew nf_conntrack hashsize %d->%d (max=%d)",
+			latchdefs.ActionPrefix, buckets, target, limit))
+		logger().Warn("hostmetrics: grew nf_conntrack hashsize",
+			"from", buckets, "to", target, "max", limit)
+	}
+}
+
+func readMemTotalBytes(meminfoPath string) (uint64, bool) {
+	if meminfoPath == "" {
+		return 0, false
+	}
+	data, err := os.ReadFile(meminfoPath)
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			return 0, false
+		}
+		kb, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil || kb == 0 {
+			return 0, false
+		}
+		return kb * 1024, true
+	}
+	return 0, false
 }
 
 func (c *Collector) holdLocalAction(ctx context.Context) bool {

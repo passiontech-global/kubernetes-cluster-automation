@@ -177,6 +177,14 @@ var domainTable = []domainEntry{
 				"search_restart column sum over all CPU rows of nf_conntrack stats."},
 			{descCtInvalid, "node_host_agent_conntrack_invalid_total",
 				"invalid column sum over all CPU rows of nf_conntrack stats."},
+			{descCtBuckets, "node_host_agent_conntrack_buckets",
+				"nf_conntrack hash table bucket count (hashsize)."},
+			{descCtMaxToBucketsRatio, "node_host_agent_conntrack_max_to_buckets_ratio",
+				"Ratio of nf_conntrack_max to hashsize buckets."},
+			{descCtHashsizeDrift, "node_host_agent_conntrack_hashsize_drift",
+				"1 when nf_conntrack_max / buckets exceeds 8; 0 otherwise."},
+			{descIPVSConnReuseRisk, "node_host_agent_ipvs_conn_reuse_risk",
+				"Active IPVS conn_reuse_mode posture risk (1 = risky)."},
 		}},
 	{name: "filesystem",
 		emitCtx: (*Collector).collectFilesystem,
@@ -401,6 +409,18 @@ var domainTable = []domainEntry{
 				"LVM thin-pool metadata utilization percentage (0-100)."},
 			{descZFSPoolCapacityPercent, "node_host_agent_zfs_pool_capacity_percent",
 				"ZFS zpool capacity utilization percentage (0-100)."},
+		}},
+	{name: "kubelet-posture",
+		emit: (*Collector).collectKubeletPosture,
+		families: []descMeta{
+			{descKubeletPostureDrift, "node_host_agent_kubelet_config_posture_drift",
+				"Kubelet config posture risk finding (1 = drift; omitted when clean or config absent)."},
+		}},
+	{name: "storage-rbd",
+		emit: (*Collector).collectOrphanRBD,
+		families: []descMeta{
+			{descOrphanRBDDevices, "node_host_agent_orphan_rbd_devices",
+				"Mapped /sys/bus/rbd/devices/* entries unmounted and unreferenced >=30m."},
 		}},
 }
 

@@ -33,6 +33,10 @@ func TestStorageFabricAndRAIDPresenceGate(t *testing.T) {
 
 	t.Run("local_pcie_nvme_is_ignored", func(t *testing.T) {
 		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		now := time.Unix(1700000000, 0)
 		f.r.deps.Clock.Set(func() time.Time { return now })
 		nvmeDir := t.TempDir()
@@ -49,9 +53,9 @@ func TestStorageFabricAndRAIDPresenceGate(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		now = now.Add(10 * time.Minute)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("local PCIe NVMe controller must be ignored by NVMe-oF storage fabric guard")
 		}
@@ -61,6 +65,10 @@ func TestStorageFabricAndRAIDPresenceGate(t *testing.T) {
 func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 	t.Run("iscsi_session_degraded_5m_latches_and_2_clean_ticks_clear", func(t *testing.T) {
 		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		now := time.Unix(1700000000, 0)
 		f.r.deps.Clock.Set(func() time.Time { return now })
 		iscsiDir := t.TempDir()
@@ -78,23 +86,23 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 
 		// Healthy session: no latch.
 		setState("LOGGED_IN")
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("unexpected latch on LOGGED_IN iSCSI session")
 		}
 
 		// Transition to FAILED: must not latch before 5m.
 		setState("FAILED")
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		now = now.Add(4 * time.Minute)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("latched iSCSI degradation before 5m sustained window")
 		}
 
 		// Cross 5m boundary -> latches.
 		now = now.Add(time.Minute)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("expected LatchStorageFabricDegraded after >=5m sustained iSCSI failure")
 		}
@@ -102,14 +110,14 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 		// 1 clean tick -> still held (hysteresis >= 2 clean ticks).
 		setState("LOGGED_IN")
 		now = now.Add(30 * time.Second)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("cleared StorageFabricDegraded after only 1 clean tick")
 		}
 
 		// 2nd consecutive clean tick -> clears.
 		now = now.Add(30 * time.Second)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("expected StorageFabricDegraded to clear after 2 consecutive clean ticks")
 		}
@@ -142,19 +150,19 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(ctrlDir, "transport"), []byte(tc.transport+"\n"), 0o644)
 				_ = os.WriteFile(filepath.Join(ctrlDir, "state"), []byte(tc.badState+"\n"), 0o644)
 
-				f.r.updateStorageFabric()
+				f.r.updateStorageFabric(context.Background())
 				if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 					t.Fatal("latched before 5m window")
 				}
 				now = now.Add(5 * time.Minute)
-				f.r.updateStorageFabric()
+				f.r.updateStorageFabric(context.Background())
 				if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 					t.Fatalf("expected LatchStorageFabricDegraded for nvme %s state=%s >=5m", tc.transport, tc.badState)
 				}
 
 				_ = os.WriteFile(filepath.Join(ctrlDir, "state"), []byte("live\n"), 0o644)
-				f.r.updateStorageFabric()
-				f.r.updateStorageFabric()
+				f.r.updateStorageFabric(context.Background())
+				f.r.updateStorageFabric(context.Background())
 				if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 					t.Fatal("expected latch clear after 2 live ticks")
 				}
@@ -164,6 +172,10 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 
 	t.Run("nvme_ctrl_loss_tmo_expiry_connecting_to_dead_stays_latched", func(t *testing.T) {
 		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		now := time.Unix(1700000000, 0)
 		f.r.deps.Clock.Set(func() time.Time { return now })
 		nvmeDir := t.TempDir()
@@ -180,9 +192,9 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		now = now.Add(5 * time.Minute)
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("expected LatchStorageFabricDegraded after 5m in connecting")
 		}
@@ -193,7 +205,7 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 		}
 		for i := range 3 {
 			now = now.Add(30 * time.Second)
-			f.r.updateStorageFabric()
+			f.r.updateStorageFabric(context.Background())
 			if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 				t.Fatalf("tick %d: LatchStorageFabricDegraded cleared on dead NVMe-oF controller", i)
 			}
@@ -205,7 +217,7 @@ func TestISCSIAndNVMeOFSustainedWindowAndRecovery(t *testing.T) {
 		}
 		for i := range 3 {
 			now = now.Add(30 * time.Second)
-			f.r.updateStorageFabric()
+			f.r.updateStorageFabric(context.Background())
 			if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 				t.Fatalf("tick %d: LatchStorageFabricDegraded cleared on deleting (no io) NVMe-oF controller", i)
 			}
@@ -303,9 +315,104 @@ func TestRAIDArrayDegraded(t *testing.T) {
 		f.r.deps.SysNVMeDir = filepath.Join(t.TempDir(), "absent")
 		f.r.deps.Store.Enter(latchdefs.LatchStorageFabricDegraded, "iscsi:session0=FAILED")
 
-		f.r.updateStorageFabric()
+		f.r.updateStorageFabric(context.Background())
 		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
 			t.Fatal("non-ENOENT ReadDir error falsely exited LatchStorageFabricDegraded")
+		}
+	})
+}
+
+func TestDMMultipathDegradedAndOrphanRBD(t *testing.T) {
+	t.Run("dm_multipath_50pct_failed_or_0_active_latches_after_5m", func(t *testing.T) {
+		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Unix(1700000000, 0)
+		f.r.deps.Clock.Set(func() time.Time { return now })
+		dmDir := filepath.Join(f.r.deps.SysBlockDir, "dm-0")
+		if err := os.MkdirAll(filepath.Join(dmDir, "dm"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dmDir, "slaves", "sda"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dmDir, "dm", "uuid"), []byte("mpath-36001405\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		status := "mpatha: 0 20971520 multipath 3 queue_if_no_path pg_init_retries 50 0 1 1 A 0 2 0 8:16 A 0 8:32 A 0\n"
+		f.r.deps.DMSetupStatusFn = func(context.Context) (string, error) {
+			return status, nil
+		}
+
+		f.r.updateStorageFabric(context.Background())
+		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+			t.Fatal("unexpected latch on healthy multipath map")
+		}
+
+		// 1 of 2 paths failed (50%) -> must latch after 5m.
+		status = "mpatha: 0 20971520 multipath 3 queue_if_no_path pg_init_retries 50 0 1 1 A 0 2 0 8:16 A 0 8:32 F 1\n"
+		f.r.updateStorageFabric(context.Background())
+		now = now.Add(4 * time.Minute)
+		f.r.updateStorageFabric(context.Background())
+		if f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+			t.Fatal("latched before 5m sustained window")
+		}
+		now = now.Add(time.Minute)
+		f.r.updateStorageFabric(context.Background())
+		if !f.r.deps.Store.Exists(latchdefs.LatchStorageFabricDegraded) {
+			t.Fatal("expected LatchStorageFabricDegraded for >=50% failed multipath paths")
+		}
+	})
+
+	t.Run("orphan_rbd_detect_only_30m_threshold", func(t *testing.T) {
+		f := kfixture(t)
+		f.r.deps.MountinfoFile = filepath.Join(f.r.deps.ProcRoot, "1", "mountinfo")
+		if err := os.MkdirAll(filepath.Dir(f.r.deps.MountinfoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Unix(1700000000, 0)
+		f.r.deps.Clock.Set(func() time.Time { return now })
+		f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+			t.Fatalf("orphan RBD detector must NEVER execute host commands (rbd unmap), got %v", argv)
+			return "", nil
+		}
+
+		rbd0 := filepath.Join(f.r.deps.SysRBDDevicesDir, "0")
+		rbd1 := filepath.Join(f.r.deps.SysRBDDevicesDir, "1")
+		for _, d := range []string{rbd0, rbd1} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(rbd0, "dev"), []byte("252:0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rbd1, "dev"), []byte("252:16\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// rbd0 is mounted in mountinfo; rbd1 is unmounted and unreferenced.
+		if err := os.WriteFile(f.r.deps.MountinfoFile, []byte("50 1 252:0 / /var/lib/kubelet/pods/p1/volumes/kubernetes.io~csi/vol/mount rw - ext4 /dev/rbd0 rw\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		f.r.updateOrphanRBD()
+		if snap := f.r.LatestOrphanRBD(); !snap.Present || snap.Count != 0 {
+			t.Fatalf("at t=0 got snap=%+v want Present=true Count=0", snap)
+		}
+
+		now = now.Add(29 * time.Minute)
+		f.r.updateOrphanRBD()
+		if snap := f.r.LatestOrphanRBD(); snap.Count != 0 {
+			t.Fatalf("at t=29m got Count=%d want 0", snap.Count)
+		}
+
+		now = now.Add(2 * time.Minute)
+		f.r.updateOrphanRBD()
+		if snap := f.r.LatestOrphanRBD(); snap.Count != 1 {
+			t.Fatalf("at t=31m got Count=%d want 1", snap.Count)
 		}
 	})
 }

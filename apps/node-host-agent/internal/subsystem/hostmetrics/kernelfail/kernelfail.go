@@ -249,6 +249,22 @@ type Deps struct {
 	RebootRequiredMaxAge time.Duration
 	KernelReleaseFn      func() (string, error)
 
+	// Wave-15 additions: P1-3 orphan RBD + dm-multipath, P1-4 conntrack hashsize + IPVS conn_reuse_mode.
+	MountinfoFile              string
+	KubeletPodsDir             string
+	SysRBDDevicesDir           string
+	OrphanRBDMode              envx.Mode
+	OrphanRBDMinAge            time.Duration
+	MultipathGuardMode         envx.Mode
+	DMSetupStatusFn            func(ctx context.Context) (string, error)
+	ConntrackHashsizeGuardMode envx.Mode
+	IPVSConnReuseGuardMode     envx.Mode
+	ConntrackHashsizeFile      string
+	ConntrackBucketsFile       string
+	IPVSFile                   string
+	IPVSConnReuseModeFile      string
+	KernelOSReleaseFile        string
+
 	// TickInterval is the latch ticker's expected cadence — carried
 	// into the warp ACTION line's "tick=" evidence text. <=0 →
 	// defaultTickInterval.
@@ -365,6 +381,7 @@ type Runner struct {
 	rdma                rdmaState
 	gpuFabric           gpuFabricState
 	storageFabric       storageFabricState
+	orphanRBD           orphanRBDState
 	kmods               kernelModulesState
 	swapThrash          swapThrashState
 }

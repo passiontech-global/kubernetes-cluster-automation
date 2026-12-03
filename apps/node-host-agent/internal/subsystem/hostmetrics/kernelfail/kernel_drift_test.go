@@ -488,3 +488,22 @@ func TestKernelDriftHealDirectProc1RootSkipsNsenterFallback(t *testing.T) {
 		t.Fatalf("directRP = %q (err=%v), want \"0\"", got, err)
 	}
 }
+
+func TestKernelDriftConntrackHashsizeAndIPVSDetectOnly(t *testing.T) {
+	f := kfixture(t)
+	f.r.deps.KernelDriftHeal = true
+	f.r.deps.RunHostCmd = func(_ context.Context, argv ...string) (string, error) {
+		t.Fatalf("must NEVER mutate conntrack hashsize or IPVS conn_reuse_mode from kernelDrift, got %v", argv)
+		return "", nil
+	}
+	testutil.WriteFile(t, f.r.deps.ConntrackMaxFile, "1048576\n")
+	testutil.WriteFile(t, f.r.deps.ConntrackBucketsFile, "16384\n")
+	testutil.WriteFile(t, f.r.deps.IPVSFile, "IP Virtual Server\nTCP 0A000001:0050 rr\n")
+	testutil.WriteFile(t, f.r.deps.IPVSConnReuseModeFile, "0\n")
+
+	f.r.updateKernelDrift(context.Background())
+	f.r.updateKernelDrift(context.Background())
+	if !f.r.deps.Store.Exists(latchdefs.LatchHostKernelDrift) {
+		t.Fatal("expected LatchHostKernelDrift after 2 ticks of conntrack/IPVS posture drift")
+	}
+}

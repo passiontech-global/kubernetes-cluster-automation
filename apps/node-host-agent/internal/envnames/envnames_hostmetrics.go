@@ -80,4 +80,14 @@ const (
 
 	// Wave-14A: /var/run/reboot-required max age before LatchNodeRebootRequired arms.
 	EnvRebootRequiredMaxAge = "NODE_HOST_AGENT_REBOOT_REQUIRED_MAX_AGE"
+
+	// Wave-15 guards: P0-2 kubelet config posture, P1-3 orphan RBD + dm-multipath,
+	// P1-4 conntrack hashsize ratio (+ opt-in grow) & IPVS conn_reuse_mode.
+	EnvKubeletPostureEnabled         = "NODE_HOST_AGENT_KUBELET_POSTURE_ENABLED"
+	EnvOrphanRBDEnabled              = "NODE_HOST_AGENT_ORPHAN_RBD_ENABLED"
+	EnvOrphanRBDMinAge               = "NODE_HOST_AGENT_ORPHAN_RBD_MIN_AGE"
+	EnvMultipathGuardEnabled         = "NODE_HOST_AGENT_MULTIPATH_GUARD_ENABLED"
+	EnvConntrackHashsizeGuardEnabled = "NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GUARD_ENABLED"
+	EnvConntrackHashsizeGrowEnabled  = "NODE_HOST_AGENT_CONNTRACK_HASHSIZE_GROW_ENABLED"
+	EnvIPVSConnReuseGuardEnabled     = "NODE_HOST_AGENT_IPVS_CONN_REUSE_GUARD_ENABLED"
 )

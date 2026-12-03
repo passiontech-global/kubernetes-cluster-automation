@@ -11,6 +11,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/hostmetrics/kernelfail"
+	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/envx"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -181,6 +183,23 @@ var (
 		"node_host_agent_conntrack_invalid_total",
 		"Sum of the invalid column across all CPU rows of /proc/net/stat/nf_conntrack.",
 		[]string{"node"}, nil)
+	// P1-4 conntrack hashsize ratio & IPVS conn_reuse_mode posture metrics.
+	descCtBuckets = prometheus.NewDesc(
+		"node_host_agent_conntrack_buckets",
+		"nf_conntrack hash table bucket count (hashsize).",
+		[]string{"node"}, nil)
+	descCtMaxToBucketsRatio = prometheus.NewDesc(
+		"node_host_agent_conntrack_max_to_buckets_ratio",
+		"Ratio of nf_conntrack_max to hashsize buckets (>8 indicates hash-chain contention drift).",
+		[]string{"node"}, nil)
+	descCtHashsizeDrift = prometheus.NewDesc(
+		"node_host_agent_conntrack_hashsize_drift",
+		"1 when nf_conntrack_max / buckets exceeds 8; 0 otherwise.",
+		[]string{"node"}, nil)
+	descIPVSConnReuseRisk = prometheus.NewDesc(
+		"node_host_agent_ipvs_conn_reuse_risk",
+		"Active IPVS conn_reuse_mode posture risk (1 = risky; reason is ipvs_conn_reuse_dead_pod_risk or ipvs_conn_reuse_syn_drop_risk).",
+		[]string{"node", "reason"}, nil)
 )
 
 // collectConntrack emits entries/limit each only when its own file
@@ -243,6 +262,69 @@ func (c *Collector) collectConntrack(ch chan<- prometheus.Metric) {
 				prometheus.CounterValue, float64(st.Invalid), c.cfg.NodeName)
 		}
 	}
+
+	// P1-4: nf_conntrack hashsize / buckets ratio & drift.
+	buckets, bucketsOK := c.readConntrackBuckets()
+	if bucketsOK {
+		ch <- prometheus.MustNewConstMetric(descCtBuckets,
+			prometheus.GaugeValue, float64(buckets), c.cfg.NodeName)
+		if limitOK && buckets > 0 {
+			ratio := float64(limit) / float64(buckets)
+			ch <- prometheus.MustNewConstMetric(descCtMaxToBucketsRatio,
+				prometheus.GaugeValue, ratio, c.cfg.NodeName)
+			if c.cfg.ConntrackHashsizeGuardMode != envx.ModeOff {
+				drift := 0.0
+				if limit/buckets > 8 {
+					drift = 1.0
+				}
+				ch <- prometheus.MustNewConstMetric(descCtHashsizeDrift,
+					prometheus.GaugeValue, drift, c.cfg.NodeName)
+			}
+		}
+	}
+
+	// P1-4: IPVS conn_reuse_mode posture guard (strictly detect-only).
+	if c.cfg.IPVSConnReuseGuardMode != envx.ModeOff && hasActiveIPVSServices(c.cfg.IPVSFile) {
+		if mode, ok := fsx.ReadUintFile(c.cfg.IPVSConnReuseModeFile); ok {
+			switch mode {
+			case 0:
+				ch <- prometheus.MustNewConstMetric(descIPVSConnReuseRisk,
+					prometheus.GaugeValue, 1, c.cfg.NodeName, "ipvs_conn_reuse_dead_pod_risk")
+			case 1:
+				if rel := c.readKernelRelease(); rel != "" && kernelfail.KernelVersionBelow(rel, 5, 9) {
+					ch <- prometheus.MustNewConstMetric(descIPVSConnReuseRisk,
+						prometheus.GaugeValue, 1, c.cfg.NodeName, "ipvs_conn_reuse_syn_drop_risk")
+				}
+			}
+		}
+	}
+}
+
+func (c *Collector) readConntrackBuckets() (uint64, bool) {
+	if b, ok := fsx.ReadUintFile(c.cfg.ConntrackHashsizeFile); ok {
+		return b, true
+	}
+	return fsx.ReadUintFile(c.cfg.ConntrackBucketsFile)
+}
+
+func (c *Collector) readKernelRelease() string {
+	if c.cfg.KernelReleaseFn != nil {
+		if rel, err := c.cfg.KernelReleaseFn(); err == nil && rel != "" {
+			return strings.TrimSpace(rel)
+		}
+	}
+	if c.cfg.KernelOSReleaseFile != "" {
+		if b, err := os.ReadFile(c.cfg.KernelOSReleaseFile); err == nil {
+			if s := strings.TrimSpace(string(b)); s != "" {
+				return s
+			}
+		}
+	}
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(unix.ByteSliceToString(uts.Release[:]))
 }
 
 var descARPEntries = prometheus.NewDesc(

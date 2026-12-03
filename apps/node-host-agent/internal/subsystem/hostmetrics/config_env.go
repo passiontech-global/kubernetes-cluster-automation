@@ -189,6 +189,26 @@ func ConfigFromEnv(d EnvDeps) Config {
 		// Wave-14A: /var/run/reboot-required age threshold.
 		envx.DurationKnob(envnames.EnvRebootRequiredMaxAge,
 			&cfg.RebootRequiredMaxAge, kernelfail.DefaultRebootRequiredMaxAge),
+		// Wave-15: P0-2 kubelet posture, P1-3 orphan RBD + dm-multipath, P1-4 conntrack/IPVS.
+		{Name: envnames.EnvKubeletPostureEnabled, Resolve: func(name string) {
+			cfg.KubeletPostureMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		{Name: envnames.EnvOrphanRBDEnabled, Resolve: func(name string) {
+			cfg.OrphanRBDMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.DurationKnob(envnames.EnvOrphanRBDMinAge,
+			&cfg.OrphanRBDMinAge, kernelfail.DefaultOrphanRBDMinAge),
+		{Name: envnames.EnvMultipathGuardEnabled, Resolve: func(name string) {
+			cfg.MultipathGuardMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		{Name: envnames.EnvConntrackHashsizeGuardEnabled, Resolve: func(name string) {
+			cfg.ConntrackHashsizeGuardMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
+		envx.BoolKnob(envnames.EnvConntrackHashsizeGrowEnabled,
+			&cfg.ConntrackHashsizeGrowEnabled, false),
+		{Name: envnames.EnvIPVSConnReuseGuardEnabled, Resolve: func(name string) {
+			cfg.IPVSConnReuseGuardMode = envx.ModeEnv(name, envx.ModeOn)
+		}},
 	})
 	return cfg
 }

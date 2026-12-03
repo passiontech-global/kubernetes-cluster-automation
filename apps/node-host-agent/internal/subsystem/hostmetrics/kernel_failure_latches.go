@@ -141,5 +141,18 @@ func (c *Collector) kernelFailDeps() kernelfail.Deps {
 		// Wave-12: system.slice cgroup v2 OOM pressure, RDMA fabric, GPU fabric.
 		CgroupRoot: c.cfg.CgroupRoot,
 		Coord:      c.cfg.Coord,
+		// Wave-15: P1-3 orphan RBD + dm-multipath, P1-4 conntrack hashsize + IPVS conn_reuse_mode.
+		MountinfoFile:              c.cfg.MountinfoFile,
+		OrphanRBDMode:              c.cfg.OrphanRBDMode,
+		OrphanRBDMinAge:            c.cfg.OrphanRBDMinAge,
+		MultipathGuardMode:         c.cfg.MultipathGuardMode,
+		ConntrackHashsizeGuardMode: c.cfg.ConntrackHashsizeGuardMode,
+		IPVSConnReuseGuardMode:     c.cfg.IPVSConnReuseGuardMode,
+		ConntrackHashsizeFile:      c.cfg.ConntrackHashsizeFile,
+		ConntrackBucketsFile:       c.cfg.ConntrackBucketsFile,
+		IPVSFile:                   c.cfg.IPVSFile,
+		IPVSConnReuseModeFile:      c.cfg.IPVSConnReuseModeFile,
+		KernelOSReleaseFile:        c.cfg.KernelOSReleaseFile,
+		KernelReleaseFn:            c.cfg.KernelReleaseFn,
 	}
 }
