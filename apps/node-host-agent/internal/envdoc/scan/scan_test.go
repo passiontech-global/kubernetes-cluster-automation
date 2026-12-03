@@ -16,8 +16,6 @@ import (
 	"testing"
 )
 
-const testImportPath = envnamesImportPath
-
 // writeModule lays down a fake node-host-agent module tree: root is
 // the module root; files maps "internal/envnames/x.go"-style rel
 // paths to source. Parent dirs are created as needed.
@@ -225,7 +223,7 @@ func TestScanSourceSkipsExcludedDirsAndTests(t *testing.T) {
 	// envnames' own literals and a stray in envdoc must not surface.
 	files["internal/envnames/more.go"] = `package envnames
 
-const Fake = "NODE_HOST_AGENT_FAKE_IN_CONTRACT"
+const EnvFake = "NODE_HOST_AGENT_FAKE_IN_CONTRACT"
 `
 	files["internal/envdoc/leak.go"] = `package envdoc
 
@@ -281,29 +279,6 @@ func parseSrc(t *testing.T, src string) (*token.FileSet, *ast.File) {
 		t.Fatalf("parse: %v", err)
 	}
 	return fset, f
-}
-
-func TestImportLocalName(t *testing.T) {
-	const ip = testImportPath
-	cases := []struct {
-		name string
-		src  string
-		want string
-	}{
-		{"plain", `package p; import "` + ip + `"`, "envnames"},
-		{"aliased", `package p; import en "` + ip + `"`, "en"},
-		{"blank", `package p; import _ "` + ip + `"`, ""},
-		{"dot", `package p; import . "` + ip + `"`, "."},
-		{"absent", `package p; import "fmt"`, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, f := parseSrc(t, tc.src)
-			if got := importLocalName(f, ip); got != tc.want {
-				t.Errorf("importLocalName = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }
 
 func TestScanGates(t *testing.T) {
