@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -55,6 +56,10 @@ func RepoRoot(t *testing.T) string {
 // or "libs/hostkit/<pkg>" (subpackages collapse to their pkg root —
 // httpx/pprofx is covered by the libs/hostkit/httpx/ glob).
 func AppLibImports(ctx context.Context, root, app string) (map[string]bool, error) {
+	return appLibImportsWithMode(ctx, root, app, true)
+}
+
+func appLibImportsWithMode(ctx context.Context, root, app string, collapseHostkit bool) (map[string]bool, error) {
 	cmd := exec.CommandContext(ctx, "go", "list", "-deps", "./cmd/...")
 	cmd.Dir = filepath.Join(root, "apps", app)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -76,11 +81,19 @@ func AppLibImports(ctx context.Context, root, app string) (map[string]bool, erro
 		case rel == "libs/jinja" || strings.HasPrefix(rel, "libs/jinja/"):
 			imports["libs/jinja"] = true
 		case strings.HasPrefix(rel, "libs/hostkit/"):
-			pkg, _, _ := strings.Cut(strings.TrimPrefix(rel, "libs/hostkit/"), "/")
-			if pkg == "" {
-				return nil, fmt.Errorf("unexpected hostkit module import path %q", line)
+			rest := strings.TrimPrefix(rel, "libs/hostkit/")
+			if collapseHostkit {
+				pkg, _, _ := strings.Cut(rest, "/")
+				if pkg == "" {
+					return nil, fmt.Errorf("unexpected hostkit module import path %q", line)
+				}
+				imports["libs/hostkit/"+pkg] = true
+			} else {
+				if rest == "" {
+					return nil, fmt.Errorf("unexpected hostkit module import path %q", line)
+				}
+				imports["libs/hostkit/"+rest] = true
 			}
-			imports["libs/hostkit/"+pkg] = true
 		}
 	}
 	return imports, nil
@@ -89,6 +102,15 @@ func AppLibImports(ctx context.Context, root, app string) (map[string]bool, erro
 func appLibImports(t *testing.T, root, app string) map[string]bool {
 	t.Helper()
 	imports, err := AppLibImports(t.Context(), root, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return imports
+}
+
+func appLibExactImports(t *testing.T, root, app string) map[string]bool {
+	t.Helper()
+	imports, err := appLibImportsWithMode(t.Context(), root, app, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,10 +196,82 @@ func CheckDockerfileHostkitCopies(t *testing.T, app string) {
 	if err != nil {
 		t.Fatalf("read %s: %v", dfRel, err)
 	}
-	imported := appLibImports(t, root, app)
+	imported := appLibExactImports(t, root, app)
 	if err := checkDockerfileHostkitCopies(string(raw), imported); err != nil {
 		t.Fatalf("%s: %v", dfRel, err)
 	}
+}
+
+func joinDockerfileContinuations(content string) []string {
+	var logical []string
+	var cur strings.Builder
+	inCont := false
+	for rawLine := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "" {
+			if inCont {
+				logical = append(logical, cur.String())
+				cur.Reset()
+				inCont = false
+			}
+			continue
+		}
+		if inCont {
+			cur.WriteByte(' ')
+		}
+		trimmedRight := strings.TrimRight(line, " \t")
+		if strings.HasSuffix(trimmedRight, "\\") {
+			cur.WriteString(strings.TrimSuffix(trimmedRight, "\\"))
+			inCont = true
+			continue
+		}
+		cur.WriteString(line)
+		logical = append(logical, cur.String())
+		cur.Reset()
+		inCont = false
+	}
+	if inCont && cur.Len() > 0 {
+		logical = append(logical, cur.String())
+	}
+	return logical
+}
+
+func hostkitCopyCovers(decl, imp string) bool {
+	return imp == decl || strings.HasPrefix(imp, decl+"/")
+}
+
+func diffHostkitCopySets(want, got map[string]bool) (missing, stale []string) {
+	for imp := range want {
+		covered := false
+		for decl := range got {
+			if hostkitCopyCovers(decl, imp) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			missing = append(missing, imp)
+		}
+	}
+	for decl := range got {
+		used := false
+		for imp := range want {
+			if hostkitCopyCovers(decl, imp) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			stale = append(stale, decl)
+		}
+	}
+	slices.Sort(missing)
+	slices.Sort(stale)
+	return missing, stale
 }
 
 func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]bool) error {
@@ -195,7 +289,7 @@ func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]
 	hasGoGlob := false
 	hasExplicitGoModSum := false
 
-	for rawLine := range strings.SplitSeq(dockerfileContent, "\n") {
+	for _, rawLine := range joinDockerfileContinuations(dockerfileContent) {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -222,18 +316,18 @@ func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]
 			if !strings.HasPrefix(src, "libs/hostkit/") {
 				continue
 			}
-			rest := strings.TrimPrefix(src, "libs/hostkit/")
+			clean := path.Clean(src)
+			if clean == "libs/hostkit" || !strings.HasPrefix(clean, "libs/hostkit/") {
+				return fmt.Errorf("wholesale COPY %s copies unrelated hostkit packages; copy libs/hostkit/go.* and per-subpackage dirs instead", src)
+			}
+			rest := strings.TrimPrefix(clean, "libs/hostkit/")
 			switch {
 			case rest == "go.*":
 				hasGoGlob = true
 			case rest == "go.mod" || rest == "go.sum":
 				hasExplicitGoModSum = true
 			default:
-				pkg, _, _ := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
-				if pkg == "" {
-					return fmt.Errorf("unexpected COPY source %q", src)
-				}
-				declared["libs/hostkit/"+pkg] = true
+				declared[clean] = true
 			}
 		}
 	}
@@ -244,7 +338,7 @@ func checkDockerfileHostkitCopies(dockerfileContent string, imported map[string]
 		}
 		return errors.New("missing COPY libs/hostkit/go.* libs/hostkit/ line")
 	}
-	missing, stale := diffSets(expected, declared)
+	missing, stale := diffHostkitCopySets(expected, declared)
 	if len(missing) > 0 || len(stale) > 0 {
 		return fmt.Errorf("hostkit COPY lines out of sync with go list -deps ./cmd/...\n  missing: %v\n  stale:   %v", missing, stale)
 	}

@@ -55,6 +55,7 @@ func (s *TimedSeenSet) SetTTL(ttl time.Duration) {
 // had expired under the configured TTL). When at capacity, expired
 // entries are evicted first, followed by the oldest remaining entry.
 func (s *TimedSeenSet) Add(key string, now time.Time) bool {
+	now = now.Round(0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.addLocked(key, now)
@@ -65,6 +66,7 @@ func (s *TimedSeenSet) Add(key string, now time.Time) bool {
 // then records key at timestamp now, reporting whether key was new (or
 // had expired). When ttl <= 0, it behaves identically to Add.
 func (s *TimedSeenSet) AddWithPrune(key string, now time.Time) bool {
+	now = now.Round(0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ttl > 0 {
@@ -92,19 +94,22 @@ func (s *TimedSeenSet) addLocked(key string, now time.Time) bool {
 		}
 		s.seen[key] = now
 		s.idx.upsert(key, now)
-		if wall := now.Round(0); s.maxAt.IsZero() || wall.After(s.maxAt) {
-			s.maxAt = wall
+		if s.maxAt.IsZero() || now.After(s.maxAt) {
+			s.maxAt = now
 		}
 		return true
 	}
 
 	if limit := resolveMaxEntries(s.maxEntries); limit > 0 && len(s.seen) >= limit {
 		s.evictForInsertLocked(now, limit)
+		if s.seen == nil {
+			s.seen = map[string]time.Time{}
+		}
 	}
 	s.seen[key] = now
 	s.idx.upsert(key, now)
-	if wall := now.Round(0); s.maxAt.IsZero() || wall.After(s.maxAt) {
-		s.maxAt = wall
+	if s.maxAt.IsZero() || now.After(s.maxAt) {
+		s.maxAt = now
 	}
 	return true
 }
@@ -134,9 +139,8 @@ func (s *TimedSeenSet) evictForInsertLocked(now time.Time, limit int) {
 					s.idx.remove(k)
 					continue
 				}
-				wall := at.Round(0)
-				if newMax.IsZero() || wall.After(newMax) {
-					newMax = wall
+				if newMax.IsZero() || at.After(newMax) {
+					newMax = at
 				}
 			}
 			s.maxAt = newMax
@@ -167,6 +171,7 @@ func (s *TimedSeenSet) Has(key string) bool {
 // HasFresh reports whether key is tracked and within maxAge of now
 // (and not future-skewed beyond cooldownFutureSkew).
 func (s *TimedSeenSet) HasFresh(key string, now time.Time, maxAge time.Duration) bool {
+	now = now.Round(0)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	t, ok := s.seen[key]
@@ -239,6 +244,7 @@ func (s *TimedSeenSet) Prune(live func(key string) bool) int {
 // PruneExpired evicts every entry older than maxAge (or further in the
 // future than cooldownFutureSkew) and returns the evicted count.
 func (s *TimedSeenSet) PruneExpired(now time.Time, maxAge time.Duration) int {
+	now = now.Round(0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pruneExpiredLocked(now, maxAge)

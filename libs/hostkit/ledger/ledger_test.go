@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -684,5 +685,71 @@ func TestTimedSeenSetMaxAtWatermarkTracksAndResets(t *testing.T) {
 	s.Clear()
 	if !s.maxAt.IsZero() {
 		t.Fatalf("maxAt after Clear = %v, want zero", s.maxAt)
+	}
+}
+
+func TestTimedSeenSetNormalizesMonotonicClockAndRecoversFromBackwardStep(t *testing.T) {
+	var s TimedSeenSet
+	s.SetMaxEntries(4)
+	s.SetTTL(10 * time.Minute)
+
+	// time.Now() carries a monotonic reading; TimedSeenSet must strip it
+	// consistently across s.seen, s.idx, s.maxAt, and s.lastPrune so wall-clock
+	// comparisons never diverge from monotonic comparisons after an NTP step.
+	monoNow := time.Now()
+	if !strings.Contains(monoNow.String(), " m=") {
+		t.Fatalf("expected time.Now() to carry monotonic reading, got %q", monoNow.String())
+	}
+
+	for i := range 4 {
+		k := fmt.Sprintf("k-%d", i)
+		if !s.AddWithPrune(k, monoNow.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("expected %s to be new", k)
+		}
+		stored, ok := s.At(k)
+		if !ok {
+			t.Fatalf("missing %s after AddWithPrune", k)
+		}
+		if strings.Contains(stored.String(), " m=") {
+			t.Fatalf("s.At(%s) retained monotonic reading: %q", k, stored.String())
+		}
+	}
+	if strings.Contains(s.maxAt.String(), " m=") {
+		t.Fatalf("s.maxAt retained monotonic reading: %q", s.maxAt.String())
+	}
+	if strings.Contains(s.lastPrune.String(), " m=") {
+		t.Fatalf("s.lastPrune retained monotonic reading: %q", s.lastPrune.String())
+	}
+
+	// Simulate an NTP backward wall-clock jump > cooldownFutureSkew (1m):
+	// saturated Add must evict future-skewed entries and recompute maxAt to
+	// steppedNow so subsequent saturated inserts do not repeat O(N) scans.
+	steppedNow := monoNow.Add(-5 * time.Minute)
+	if !s.Add("after-step", steppedNow) {
+		t.Fatal("expected after-step to be new")
+	}
+	if s.HasFresh("k-0", steppedNow, 10*time.Minute) {
+		t.Fatal("expected future-skewed k-0 not to be fresh after backward step")
+	}
+	if s.Has("k-0") || s.Has("k-1") || s.Has("k-2") || s.Has("k-3") {
+		t.Fatalf("expected future-skewed entries to be evicted on backward step, Len=%d", s.Len())
+	}
+	if !s.maxAt.Equal(steppedNow.Round(0)) {
+		t.Fatalf("s.maxAt = %v, want %v", s.maxAt, steppedNow.Round(0))
+	}
+	if s.Len() != 1 || !s.Has("after-step") {
+		t.Fatalf("expected only after-step to remain, Len=%d", s.Len())
+	}
+
+	// Verify AddWithPrune and PruneExpired also self-heal maxAt on backward step.
+	for i := range 4 {
+		s.AddWithPrune(fmt.Sprintf("m-%d", i), monoNow.Add(time.Duration(i)*time.Second))
+	}
+	pruned := s.PruneExpired(steppedNow, 10*time.Minute)
+	if pruned != 4 {
+		t.Fatalf("PruneExpired = %d, want 4 future-skewed entries", pruned)
+	}
+	if !s.maxAt.IsZero() || s.Len() != 0 {
+		t.Fatalf("expected empty set and zero maxAt after PruneExpired, Len=%d maxAt=%v", s.Len(), s.maxAt)
 	}
 }

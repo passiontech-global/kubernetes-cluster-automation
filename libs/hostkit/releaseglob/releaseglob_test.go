@@ -92,4 +92,127 @@ COPY libs/hostkit/fsx/ /src/libs/hostkit/fsx/
 	if err := checkDockerfileHostkitCopies(staleSubpkg, imported); err == nil {
 		t.Fatal("stale fsx COPY was accepted, want error")
 	}
+
+	singleFile := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/envx/envx.go /src/libs/hostkit/envx/
+COPY libs/hostkit/logx/ /src/libs/hostkit/logx/
+`
+	if err := checkDockerfileHostkitCopies(singleFile, imported); err == nil {
+		t.Fatal("single-file libs/hostkit/envx/envx.go COPY was accepted, want error")
+	}
+
+	parentTraversal := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/envx/.. /src/libs/hostkit/
+`
+	if err := checkDockerfileHostkitCopies(parentTraversal, imported); err == nil {
+		t.Fatal("parent-traversal COPY libs/hostkit/envx/.. was accepted, want error")
+	}
+}
+
+func TestCheckDockerfileHostkitCopiesSubpackagesAndContinuations(t *testing.T) {
+	t.Run("parent_copy_covers_subpackage", func(t *testing.T) {
+		imported := map[string]bool{
+			"libs/hostkit/httpx":        true,
+			"libs/hostkit/httpx/pprofx": true,
+		}
+		df := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+`
+		if err := checkDockerfileHostkitCopies(df, imported); err != nil {
+			t.Fatalf("parent COPY should cover httpx and httpx/pprofx: %v", err)
+		}
+	})
+
+	t.Run("subpackage_copy_only_accepted_when_only_subpackage_imported", func(t *testing.T) {
+		imported := map[string]bool{
+			"libs/hostkit/httpx/pprofx": true,
+		}
+		dfExact := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/httpx/pprofx/ /src/libs/hostkit/httpx/pprofx/
+`
+		if err := checkDockerfileHostkitCopies(dfExact, imported); err != nil {
+			t.Fatalf("exact subpackage COPY should cover httpx/pprofx: %v", err)
+		}
+		dfParent := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+`
+		if err := checkDockerfileHostkitCopies(dfParent, imported); err != nil {
+			t.Fatalf("parent COPY should cover httpx/pprofx: %v", err)
+		}
+	})
+
+	t.Run("subpackage_copy_must_not_claim_parent", func(t *testing.T) {
+		imported := map[string]bool{
+			"libs/hostkit/httpx":        true,
+			"libs/hostkit/httpx/pprofx": true,
+		}
+		df := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/httpx/pprofx/ /src/libs/hostkit/httpx/pprofx/
+`
+		if err := checkDockerfileHostkitCopies(df, imported); err == nil {
+			t.Fatal("COPY libs/hostkit/httpx/pprofx/ must NOT claim to cover libs/hostkit/httpx")
+		}
+
+		importedParentOnly := map[string]bool{
+			"libs/hostkit/httpx": true,
+		}
+		if err := checkDockerfileHostkitCopies(df, importedParentOnly); err == nil {
+			t.Fatal("COPY libs/hostkit/httpx/pprofx/ must fail when only libs/hostkit/httpx is imported")
+		}
+	})
+
+	t.Run("sibling_prefix_is_not_treated_as_parent", func(t *testing.T) {
+		imported := map[string]bool{
+			"libs/hostkit/httpx2": true,
+		}
+		df := `
+COPY libs/hostkit/go.* libs/hostkit/
+COPY libs/hostkit/httpx/ /src/libs/hostkit/httpx/
+`
+		if err := checkDockerfileHostkitCopies(df, imported); err == nil {
+			t.Fatal("COPY libs/hostkit/httpx/ must NOT cover libs/hostkit/httpx2")
+		}
+	})
+
+	t.Run("backslash_line_continuations", func(t *testing.T) {
+		imported := map[string]bool{
+			"libs/hostkit/envx":         true,
+			"libs/hostkit/httpx":        true,
+			"libs/hostkit/httpx/pprofx": true,
+			"libs/hostkit/logx":         true,
+		}
+		df := "# comment ending with \\\n" +
+			"RUN echo hi \\\n" +
+			"    && echo bye\n" +
+			"COPY \\\r\n" +
+			"  libs/hostkit/go.* \\\n" +
+			"  libs/hostkit/\n" +
+			"COPY --from=build \\\n" +
+			"  # comment inside continuation\n" +
+			"  libs/hostkit/envx/ \\\n" +
+			"  libs/hostkit/httpx/ \\\n" +
+			"  libs/hostkit/logx/ \\\n" +
+			"  /src/libs/hostkit/\n"
+		if err := checkDockerfileHostkitCopies(df, imported); err != nil {
+			t.Fatalf("continued COPY lines rejected: %v", err)
+		}
+
+		dfMissingOnCont := "COPY \\\n" +
+			"  libs/hostkit/go.* \\\n" +
+			"  libs/hostkit/\n" +
+			"COPY \\\n" +
+			"  libs/hostkit/envx/ \\\n" +
+			"  libs/hostkit/httpx/pprofx/ \\\n" +
+			"  libs/hostkit/logx/ \\\n" +
+			"  /src/libs/hostkit/\n"
+		if err := checkDockerfileHostkitCopies(dfMissingOnCont, imported); err == nil {
+			t.Fatal("continued COPY with httpx/pprofx/ instead of httpx/ should fail")
+		}
+	})
 }
