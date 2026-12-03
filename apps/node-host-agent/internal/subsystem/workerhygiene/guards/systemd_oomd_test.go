@@ -96,7 +96,7 @@ func TestSystemdOOMDErrorsAbortAndPreserveState(t *testing.T) {
 	e.H.SystemdOOMDKills = 3
 
 	// Active check failure (no reply for systemd-oomd.service).
-	delete(e.SDReply, "systemctl is-active systemd-oomd.service")
+	e.SDReply.Clear("systemctl is-active systemd-oomd.service")
 	runSystemdOOMD(e, ctx)
 	if got := cycleCount(e, "abort"); got != 1 {
 		t.Fatalf("active error abort cycles = %v, want 1", got)
@@ -106,7 +106,7 @@ func TestSystemdOOMDErrorsAbortAndPreserveState(t *testing.T) {
 	}
 
 	// Active succeeds, journalctl fails.
-	e.SDReply["systemctl is-active systemd-oomd.service"] = "active\n"
+	e.SDReply.Set("systemctl is-active systemd-oomd.service", "active\n")
 	e.JournalExec = func(context.Context, ...string) (string, error) {
 		return "", errors.New("journalctl boom")
 	}
@@ -122,7 +122,7 @@ func TestSystemdOOMDErrorsAbortAndPreserveState(t *testing.T) {
 func TestSystemdOOMDIgnoresNonKubeKillsAndNonKillLines(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.SDReply["systemctl is-active systemd-oomd.service"] = "active\n"
+	e.SDReply.Set("systemctl is-active systemd-oomd.service", "active\n")
 
 	now := e.Now
 	e.JournalExec = func(context.Context, ...string) (string, error) {
@@ -148,7 +148,7 @@ func TestSystemdOOMDIgnoresNonKubeKillsAndNonKillLines(t *testing.T) {
 func TestSystemdOOMDDetectsKubeAndK0sKillsDetectOnlyAndPromMetric(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.SDReply["systemctl is-active systemd-oomd.service"] = "active\n"
+	e.SDReply.Set("systemctl is-active systemd-oomd.service", "active\n")
 	textDir := t.TempDir()
 	e.H.Cfg.TextfileDir = textDir
 
@@ -198,7 +198,7 @@ func TestSystemdOOMDDetectsKubeAndK0sKillsDetectOnlyAndPromMetric(t *testing.T) 
 func TestSystemdOOMDDeduplicationAndWindowExpiry(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.SDReply["systemctl is-active systemd-oomd.service"] = "active\n"
+	e.SDReply.Set("systemctl is-active systemd-oomd.service", "active\n")
 
 	killAt := e.Now.Add(-5 * time.Minute)
 	staleAt := e.Now.Add(-31 * time.Minute)
@@ -266,7 +266,7 @@ func TestSystemdOOMDDeduplicationAndWindowExpiry(t *testing.T) {
 func TestSystemdOOMDLateBindingAndWDSigGate(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.SDReply["systemctl is-active systemd-oomd.service"] = "active\n"
+	e.SDReply.Set("systemctl is-active systemd-oomd.service", "active\n")
 
 	// Re-stubbing JournalExecFn directly post-New works via late binding.
 	e.H.Cfg.Seams.Host.JournalExecFn = func(context.Context, ...string) (string, error) {

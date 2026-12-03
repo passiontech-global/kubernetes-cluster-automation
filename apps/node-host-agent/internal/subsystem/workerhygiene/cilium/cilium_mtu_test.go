@@ -21,7 +21,7 @@ import (
 
 func TestCiliumMTUDriftLatchesAndLogs(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1500\n")
 	e.H.Cycle(context.Background())
@@ -45,7 +45,7 @@ func TestCiliumMTUDriftLatchesAndLogs(t *testing.T) {
 
 func TestCiliumMTURuntimeConfigFallback(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, e.CiliumRt, `{"mtu":1500,"other":1}`)
 	e.H.Cycle(context.Background())
@@ -73,7 +73,7 @@ func TestRuntimeConfigMTUMaxDeterministic(t *testing.T) {
 // the overlay — wg0 above nebula−60 blackholes pod traffic.
 func TestCiliumMTUWG0DriftLatches(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_wg0", "mtu"), "1300\n")
@@ -97,7 +97,7 @@ func TestCiliumMTUWG0DriftLatches(t *testing.T) {
 // overlay MTU votes on the same latch; lxc_health must not.
 func TestCiliumMTULxcDriftVotes(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "lxc9aa1bb", "mtu"), "1400\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "lxc_health", "mtu"), "9000\n")
@@ -115,7 +115,7 @@ func TestCiliumMTULxcDriftVotes(t *testing.T) {
 // linger on a node that no longer runs the overlay.
 func TestCiliumMTUNoOverlayClearsStaleLatch(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1500\n")
 	e.H.State.Enter("cilium-mtu-drift", "stale evidence")
 	e.H.Cycle(context.Background())
@@ -129,7 +129,7 @@ func TestCiliumMTUNoOverlayClearsStaleLatch(t *testing.T) {
 // ACTION line stays one-shot per episode.
 func TestCiliumMTUDriftRefreshStaysQuiet(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1500\n")
 	e.H.Cycle(context.Background())
@@ -142,7 +142,7 @@ func TestCiliumMTUDriftRefreshStaysQuiet(t *testing.T) {
 func TestCiliumMTUSysClassNetUnreadableAbortsPreservingLatch(t *testing.T) {
 	t.Run("sysnet-not-dir", func(t *testing.T) {
 		e := fixture(t)
-		e.SDReply["is-active k0sworker.service"] = "active"
+		e.SDReply.Set("is-active k0sworker.service", "active")
 		wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 		wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1500\n")
 		e.H.Cycle(context.Background())
@@ -181,7 +181,7 @@ func TestCiliumMTUSysClassNetUnreadableAbortsPreservingLatch(t *testing.T) {
 			t.Skip("chmod 0000 does not block root")
 		}
 		e := fixture(t)
-		e.SDReply["is-active k0sworker.service"] = "active"
+		e.SDReply.Set("is-active k0sworker.service", "active")
 		wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 		wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1500\n")
 		e.H.Cycle(context.Background())
@@ -238,7 +238,7 @@ func TestCiliumMTULxcUnreadableAbortsPreservingLatch(t *testing.T) {
 		t.Skip("chmod 0000 does not block root")
 	}
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "neb1", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_net", "mtu"), "1300\n")
 	wdepstest.WriteFile(t, filepath.Join(e.SysNet, "cilium_wg0", "mtu"), "1240\n")

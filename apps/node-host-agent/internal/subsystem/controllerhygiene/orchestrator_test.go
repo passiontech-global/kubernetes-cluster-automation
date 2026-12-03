@@ -88,7 +88,7 @@ func TestFeederActiveGate(t *testing.T) {
 // apiserver probe answers) and cycles until ctx cancel.
 func TestRunFeedsAndCyclesUntilCancel(t *testing.T) {
 	e := fixture(t)
-	e.Props["k0scontroller.service:MainPID"] = "123"
+	e.SetProp("k0scontroller.service", "MainPID", "123")
 	e.Alive["https://127.0.0.1:6443/readyz"] = true
 	e.H.Cfg.Feeder.Enabled = true // NotifyFn is already bound by Bind
 
@@ -131,7 +131,7 @@ func TestRunFeederPanicContained(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	e := fixture(t)
-	e.Props["k0scontroller.service:MainPID"] = "123"
+	e.SetProp("k0scontroller.service", "MainPID", "123")
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.NotifyFn = func(string) error { panic("watchdog boom") }
 

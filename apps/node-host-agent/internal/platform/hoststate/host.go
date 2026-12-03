@@ -1,5 +1,5 @@
-// host.go — shared endpoint/host formatting helpers.
-package kubeutil
+// host.go — shared endpoint/host formatting helpers for watchdog state keys.
+package hoststate
 
 import (
 	"net"

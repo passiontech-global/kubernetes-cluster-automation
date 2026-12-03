@@ -59,7 +59,7 @@ func TestSystemdSessionExpiredCtxAborts(t *testing.T) {
 	e := fixture(t)
 	h := e.H
 	h.Cfg.Runtime.SessionsDir = t.TempDir()
-	e.SDReply["kill -CONT 1"] = ""
+	e.SDReply.Set("kill -CONT 1", "")
 	// Even a probe that WOULD look like a timeout must not run.
 	e.SDHook = func(joined string) {
 		if strings.Contains(joined, "is-system-running") {
@@ -100,7 +100,7 @@ func TestSystemdSessionParentCancelDuringProbeNoLatch(t *testing.T) {
 	e := fixture(t)
 	h := e.H
 	h.Cfg.Runtime.SessionsDir = t.TempDir()
-	e.SDReply["kill -CONT 1"] = ""
+	e.SDReply.Set("kill -CONT 1", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e.SDHook = func(joined string) {
@@ -152,9 +152,9 @@ func TestSystemdSessionRunsWhenWorkerInactive(t *testing.T) {
 	dir := t.TempDir()
 	h.Cfg.Runtime.SessionsDir = dir
 	plantStaleSessions(t, e, dir, 25)
-	e.SDReply["systemctl is-active k0sworker.service"] = "inactive\n"
-	e.SDReply["loginctl terminate-session"] = ""
-	e.SDReply["systemctl reset-failed"] = ""
+	e.SDReply.Set("systemctl is-active k0sworker.service", "inactive\n")
+	e.SDReply.Set("loginctl terminate-session", "")
+	e.SDReply.Set("systemctl reset-failed", "")
 
 	if _, err := os.Stat(e.UnitFile); err != nil {
 		t.Fatalf("fixture unit file missing: %v", err)
@@ -187,7 +187,7 @@ func TestSystemdSessionWDSigDisablesEvenWhenInactive(t *testing.T) {
 	dir := t.TempDir()
 	h.Cfg.Runtime.SessionsDir = dir
 	plantStaleSessions(t, e, dir, 25)
-	e.SDReply["systemctl is-active k0sworker.service"] = "inactive\n"
+	e.SDReply.Set("systemctl is-active k0sworker.service", "inactive\n")
 	h.Cfg.Watchdog = &watchdogconf.Config{
 		Disabled: map[string]bool{wdeps.CheckSystemdSessions: true},
 	}
@@ -209,9 +209,9 @@ func TestSystemdSessionHoldLocalAction(t *testing.T) {
 	dir := t.TempDir()
 	h.Cfg.Runtime.SessionsDir = dir
 	plantStaleSessions(t, e, dir, 25)
-	e.SDReply["is-system-running"] = "running\n"
-	e.SDReply["loginctl"] = ""
-	e.SDReply["reset-failed"] = ""
+	e.SDReply.Set("is-system-running", "running\n")
+	e.SDReply.Set("loginctl", "")
+	e.SDReply.Set("reset-failed", "")
 	h.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
@@ -243,7 +243,7 @@ func TestR11SystemdSessionFile0000AbortsPreservesLatchAndGauge(t *testing.T) {
 		}
 		sessFiles = append(sessFiles, p)
 	}
-	e.SDReply["Running"] = "running"
+	e.SDReply.Set("Running", "running")
 
 	chk := e.H.Check(wdeps.CheckSystemdSessions)
 	ce := &wdeps.CycleEnv{WorkerActive: true, APIOK: true}

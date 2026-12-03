@@ -79,7 +79,7 @@ type Fixture struct {
 	// tests advance the fake clock here to simulate a slow host call
 	// (e.g. a D-Bus round trip taking seconds).
 	SDHook  func(joined string)
-	SDReply map[string]string // argv-substring → canned stdout
+	SDReply nhatestutil.RuleMatcher[string] // argv-substring → canned stdout
 
 	// LinkDels records every interface name LinkDelFn was asked to
 	// delete (the calico orphan-veth GC); LinkDelErrs injects a
@@ -140,10 +140,11 @@ func (f *Fixture) sdRun(_ context.Context, argv []string) (string, error) {
 	if f.SDHook != nil {
 		f.SDHook(joined)
 	}
-	for k, v := range f.SDReply {
-		if strings.Contains(joined, k) {
-			return v, nil
-		}
+	f.mu.Lock()
+	reply, ok := f.SDReply.Lookup(joined)
+	f.mu.Unlock()
+	if ok {
+		return reply, nil
 	}
 	return "", syscall.ENOENT
 }
@@ -182,7 +183,6 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 	f := &Fixture{
 		Live:            map[int]bool{},
 		Now:             time.Now(),
-		SDReply:         map[string]string{},
 		Probes:          map[string]error{},
 		Status:          map[string]int{},
 		Bearer:          map[string]string{},
@@ -231,15 +231,15 @@ func New(t *testing.T, objs ...runtime.Object) *Fixture {
 	hx := hostexec.New(hostexec.Config{HostRoot: "/", RunCmd: f.sdRun,
 		RunCmdCombined: f.sdRun})
 	// k0sworker is active and settled — the restart checks need both.
-	f.SDReply["systemctl is-active k0sworker.service"] = "active\n"
-	f.SDReply["ActiveEnterTimestampMonotonic --value k0sworker.service"] =
-		fmt.Sprintf("%d\n", 7200500000-int64(time.Hour/time.Microsecond))
+	f.SDReply.Set("systemctl is-active k0sworker.service", "active\n")
+	f.SDReply.Set("ActiveEnterTimestampMonotonic --value k0sworker.service",
+		fmt.Sprintf("%d\n", 7200500000-int64(time.Hour/time.Microsecond)))
 	// systemd-oomd is inactive by default so existing tests skip cleanly
 	// without stubbing journalctl -o json.
-	f.SDReply["systemctl is-active systemd-oomd.service"] = "inactive\n"
+	f.SDReply.Set("systemctl is-active systemd-oomd.service", "inactive\n")
 	// Empty containerd lease list by default so fail-closed CycleLeases
 	// consumers stay hermetic unless a test stubs leases or an error.
-	f.SDReply["k0s ctr -n k8s.io leases ls"] = ""
+	f.SDReply.Set("k0s ctr -n k8s.io leases ls", "")
 	f.Cfg = wdeps.Config{
 		NodeName:          "node-a",
 		Interval:          time.Hour,

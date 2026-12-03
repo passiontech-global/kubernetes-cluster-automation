@@ -18,7 +18,7 @@ import (
 
 func TestCtrIngestGCCleansStaleDirs(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.DiskUsed = 0.90 // above the 75% watermark
 	stale := filepath.Join(e.IngestDir, "deadbeefref")
 	if err := os.MkdirAll(stale, 0o755); err != nil {
@@ -43,7 +43,7 @@ func TestCtrIngestGCCleansStaleDirs(t *testing.T) {
 
 func TestCtrIngestGCSkipsFreshDirsWhenDiskLow(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.DiskUsed = 0.10
 	// first cycle marks lastIngestScan (due on start); make a fresh
 	// dir and verify a second cycle under low disk skips it.
@@ -65,7 +65,7 @@ func TestCtrIngestGCSkipsFreshDirsWhenDiskLow(t *testing.T) {
 // only the unstamped due-check lets it in).
 func TestCtrIngestGCFailedScanRetriesNextCycle(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.DiskUsed = 0.10 // below watermark — only `due` triggers a scan
 	// Break the ingest dir: a plain FILE where a dir is expected →
 	// ReadDir errors (ENOTDIR, not IsNotExist) → abort, no stamp.
@@ -100,7 +100,7 @@ func TestCtrIngestGCFailedScanRetriesNextCycle(t *testing.T) {
 // guard must keep it low (concourse fsPressure parity).
 func TestCtrIngestGCBavailOverBlocksSaturates(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.H.Cfg.Seams.Host.StatfsFn = func(_ string, st *unix.Statfs_t) error {
 		st.Blocks, st.Bavail = 100, 120 // free > total
 		return nil

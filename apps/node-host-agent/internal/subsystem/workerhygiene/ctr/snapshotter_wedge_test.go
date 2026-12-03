@@ -75,8 +75,8 @@ func TestSnapshotterWedgeThreeHangsLatchRestartHoldAndCooldown(t *testing.T) {
 	e.H.Cfg.Ctr.SnapshotterSockDir = sockDir
 	sockPath := filepath.Join(sockDir, "soci-snapshotter-grpc", "soci-snapshotter-grpc.sock")
 	wdepstest.WriteFile(t, sockPath, "")
-	e.SDReply["systemctl show --property=LoadState --value soci-snapshotter.service"] = "loaded\n"
-	e.SDReply["systemctl restart soci-snapshotter.service"] = ""
+	e.SDReply.Set("systemctl show --property=LoadState --value soci-snapshotter.service", "loaded\n")
+	e.SDReply.Set("systemctl restart soci-snapshotter.service", "")
 
 	var probeTimeouts []time.Duration
 	probeErr := context.DeadlineExceeded
@@ -225,8 +225,8 @@ func TestSnapshotterWedgeNilSystemdDoesNotBurnCooldown(t *testing.T) {
 
 	// Wiring Systemd afterward must restart immediately without cooldown wait.
 	e.H.Cfg.Systemd = savedSD
-	e.SDReply["systemctl show --property=LoadState --value soci-snapshotter.service"] = "loaded\n"
-	e.SDReply["systemctl restart soci-snapshotter.service"] = ""
+	e.SDReply.Set("systemctl show --property=LoadState --value soci-snapshotter.service", "loaded\n")
+	e.SDReply.Set("systemctl restart soci-snapshotter.service", "")
 	chk.Run(context.Background(), ce)
 	if !e.SDRan("systemctl restart soci-snapshotter.service") {
 		t.Fatalf("expected immediate restart once Systemd is wired; sdcmds=%v", e.SDCmds)

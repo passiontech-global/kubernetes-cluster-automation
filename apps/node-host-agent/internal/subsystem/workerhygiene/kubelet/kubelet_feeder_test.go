@@ -52,8 +52,8 @@ func TestKubeletFeederFailThenRestart(t *testing.T) {
 	// Happy path: :10248 dead, all gates pass (uptime absent →
 	// fail-open, k0sworker settled, no overload latch, API fallback
 	// livez unconfigured → probe map default nil = alive).
-	e.SDReply["restart k0sworker.service"] = ""
-	e.SDReply["reset-failed k0sworker.service"] = ""
+	e.SDReply.Set("restart k0sworker.service", "")
+	e.SDReply.Set("reset-failed k0sworker.service", "")
 
 	feedTicks(e, wdeps.DefaultKubeletWdMaxFail-1)
 	if e.H.Feeder().WdFails != wdeps.DefaultKubeletWdMaxFail-1 {
@@ -129,7 +129,7 @@ func TestKubeletFeederGateSettle(t *testing.T) {
 	e := fixture(t)
 	// k0sworker restarted a minute ago — kubelet may still be initing
 	// (uptimeµs - 60s → age 60s < 180s settle window).
-	e.SDReply["ActiveEnterTimestampMonotonic --value k0sworker.service"] = "7140500000\n"
+	e.SDReply.Set("ActiveEnterTimestampMonotonic --value k0sworker.service", "7140500000\n")
 	feedTicks(e, wdeps.DefaultKubeletWdMaxFail)
 	if e.SDRan("restart k0sworker") {
 		t.Fatal("restart inside the 180s settle window")
@@ -173,8 +173,8 @@ func TestKubeletFeederGateAPIServer(t *testing.T) {
 func TestKubeletFeederGateAPIServerNon200StillLive(t *testing.T) {
 	e := fixture(t)
 	e.Status[e.H.Cfg.Kubelet.APIFallbackURL] = 503
-	e.SDReply["restart k0sworker.service"] = ""
-	e.SDReply["reset-failed k0sworker.service"] = ""
+	e.SDReply.Set("restart k0sworker.service", "")
+	e.SDReply.Set("reset-failed k0sworker.service", "")
 	feedTicks(e, wdeps.DefaultKubeletWdMaxFail)
 	if strings.Contains(e.LogLines(t), "SKIP(G4-apiserver)") {
 		t.Fatalf("G4 skipped on a 503 answer — listener is alive:\n%s",
@@ -200,7 +200,7 @@ func TestKubeletFeederGateAPIServerConfiguredBackends(t *testing.T) {
 	e.Probes["https://10.0.0.9:6443/livez"] = errors.New("refused")
 	// 10.0.0.10 unconfigured → probe map default nil = alive.
 	e.Probes[e.H.Cfg.Kubelet.APIFallbackURL] = errors.New("refused")
-	e.SDReply["restart k0sworker.service"] = ""
+	e.SDReply.Set("restart k0sworker.service", "")
 	feedTicks(e, wdeps.DefaultKubeletWdMaxFail)
 	if !e.SDRan("restart k0sworker.service") {
 		t.Fatal("restart blocked although a configured backend is live")
@@ -242,7 +242,7 @@ func TestKubeletFeederStandsDownWhenWorkerInactive(t *testing.T) {
 	// deliberately-stopped node.
 	latch := filepath.Join(e.StateDir, "state-kubelet-healthz-down")
 	wdepstest.WriteFile(t, latch, "1\n")
-	e.SDReply["systemctl is-active k0sworker.service"] = "inactive\n"
+	e.SDReply.Set("systemctl is-active k0sworker.service", "inactive\n")
 	feedTicks(e, wdeps.DefaultKubeletWdMaxFail+1)
 	if e.H.Feeder().WdFails != 0 {
 		t.Fatalf("fails=%d want 0 while k0sworker inactive", e.H.Feeder().WdFails)
@@ -410,8 +410,8 @@ func TestKubeletRemediateMetricAfterGates(t *testing.T) {
 
 	// Passing all gates G0-G5 increments both "remediate" and "restart".
 	e3 := fixture(t)
-	e3.SDReply["restart k0sworker.service"] = ""
-	e3.SDReply["reset-failed k0sworker.service"] = ""
+	e3.SDReply.Set("restart k0sworker.service", "")
+	e3.SDReply.Set("reset-failed k0sworker.service", "")
 	feedTicks(e3, wdeps.DefaultKubeletWdMaxFail)
 	if got := promtestutil.ToFloat64(e3.H.Actions.WithLabelValues(wdeps.CheckKubeletWd, "remediate")); got != 1 {
 		t.Fatalf("remediate action = %v, want 1 after passing G0-G5", got)
@@ -423,8 +423,8 @@ func TestR12KubeletFeederUptimeEACCESFailsClosedAndENOENTPasses(t *testing.T) {
 		t.Skip("chmod 0000 does not block root")
 	}
 	e := fixture(t)
-	e.SDReply["restart k0sworker.service"] = ""
-	e.SDReply["reset-failed k0sworker.service"] = ""
+	e.SDReply.Set("restart k0sworker.service", "")
+	e.SDReply.Set("reset-failed k0sworker.service", "")
 	e.Probes[e.H.Cfg.Kubelet.WdProbeURL] = fmt.Errorf("timeout")
 	uptimePath := filepath.Join(e.ProcDir, "uptime")
 	wdepstest.WriteFile(t, uptimePath, "7200.5 0\n")

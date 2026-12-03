@@ -19,7 +19,9 @@
 package subframe
 
 import (
+	"fmt"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -198,6 +200,45 @@ func SignalGate(wd *watchdogconf.Config, src *watchdogconf.Reloader) (*watchdogc
 
 func (b *Base) BeginCycle() (*watchdogconf.Config, func(string) bool) {
 	wd, sigOn := SignalGate(b.Watchdog, b.WatchdogSrc)
-	b.Watchdog = wd
+	if b.WatchdogSrc != nil {
+		b.Watchdog = wd
+	}
 	return wd, sigOn
+}
+
+// DefaultTextfileDir is the fallback node-exporter textfile collector dir.
+const DefaultTextfileDir = "/var/lib/node-exporter/textfile"
+
+// TextfilePromDir resolves the node-exporter textfile drop dir:
+// textfileDir when non-empty, else <dirname(k0sDir)>/node-exporter/textfile
+// when k0sDir is non-empty, else DefaultTextfileDir.
+func TextfilePromDir(textfileDir, k0sDir string) string {
+	if textfileDir != "" {
+		return textfileDir
+	}
+	if k0sDir == "" {
+		return DefaultTextfileDir
+	}
+	return filepath.Join(filepath.Dir(k0sDir), "node-exporter", "textfile")
+}
+
+// CheckNamer exposes named check lookup on a subsystem orchestrator.
+type CheckNamer[T any] interface {
+	Check(name string) T
+}
+
+// Check returns h.Check(name) asserted to C, panicking with a diagnostic
+// message when the check is missing or has an unexpected concrete type.
+func Check[C, T any](h CheckNamer[T], name string) C {
+	c := h.Check(name)
+	var zeroT T
+	if any(c) == any(zeroT) {
+		panic("subframe.Check: no check named " + name)
+	}
+	typed, ok := any(c).(C)
+	if !ok {
+		var want C
+		panic(fmt.Sprintf("subframe.Check: %s is %T, not %T", name, c, want))
+	}
+	return typed
 }

@@ -117,8 +117,8 @@ func TestSystemdSessionReaper(t *testing.T) {
 	// An active session and a .ref companion must not count.
 	wdepstest.WriteFile(t, filepath.Join(dir, "100"), "STATE=active\n")
 	wdepstest.WriteFile(t, filepath.Join(dir, "100.ref"), "1\n")
-	e.SDReply["loginctl terminate-session"] = ""
-	e.SDReply["systemctl reset-failed"] = ""
+	e.SDReply.Set("loginctl terminate-session", "")
+	e.SDReply.Set("systemctl reset-failed", "")
 
 	wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 
@@ -148,14 +148,14 @@ func TestSystemdSessionDbusLatencyLatch(t *testing.T) {
 	h := e.H
 	ctx := context.Background()
 	h.Cfg.Runtime.SessionsDir = t.TempDir() // no stale sessions at all
-	e.SDReply["systemctl is-system-running"] = "running\n"
+	e.SDReply.Set("systemctl is-system-running", "running\n")
 	// The D-Bus round trip eats 4s — above the 3s bar.
 	e.SDHook = func(joined string) {
 		if strings.Contains(joined, "is-system-running") {
 			e.Now = e.Now.Add(4 * time.Second)
 		}
 	}
-	e.SDReply["systemctl reset-failed"] = ""
+	e.SDReply.Set("systemctl reset-failed", "")
 
 	wdepstest.Check[*runtime.SystemdSessionCheck](h, wdeps.CheckSystemdSessions).Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 
@@ -186,7 +186,7 @@ func TestSystemdInitUnresponsive(t *testing.T) {
 			e.Now = e.Now.Add(11 * time.Second)
 		}
 	}
-	e.SDReply["kill -CONT 1"] = ""
+	e.SDReply.Set("kill -CONT 1", "")
 
 	hasSigCont := func() bool {
 		for _, k := range e.Kills {
@@ -218,7 +218,7 @@ func TestSystemdInitUnresponsive(t *testing.T) {
 
 	// A prompt answer is a live manager — streak and latch clear.
 	e.SDHook = nil
-	e.SDReply["systemctl is-system-running"] = "running\n"
+	e.SDReply.Set("systemctl is-system-running", "running\n")
 	chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 	if _, err := os.Stat(filepath.Join(e.StateDir, "state-systemd-unresponsive")); !os.IsNotExist(err) {
 		t.Fatal("unresponsive latch stuck after systemd recovered")

@@ -156,7 +156,7 @@ func TestKubeletCertExpiringClientOrServerNoRestart(t *testing.T) {
 
 func TestKubeletCertReloadDriftTwoCycleConfirmAndRecover(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["systemctl restart k0sworker.service"] = ""
+	e.SDReply.Set("systemctl restart k0sworker.service", "")
 	_, clientPEM := makeTestCertPEM(t, 13, e.Now.Add(-time.Hour), e.Now.Add(90*24*time.Hour), false)
 	oldLive, _ := makeTestCertPEM(t, 100, e.Now.Add(-24*time.Hour), e.Now.Add(30*24*time.Hour), false)
 	newDisk, newDiskPEM := makeTestCertPEM(t, 200, e.Now.Add(-time.Minute), e.Now.Add(90*24*time.Hour), false)
@@ -271,7 +271,7 @@ func TestKubeletCertReloadDriftSettleGate(t *testing.T) {
 	e.TLSPeerCert = oldLive
 
 	// uptime=7200.5s; ActiveEnter=7140.5s -> active age 60s < 180s.
-	e.SDReply["ActiveEnterTimestampMonotonic --value k0sworker.service"] = "7140500000\n"
+	e.SDReply.Set("ActiveEnterTimestampMonotonic --value k0sworker.service", "7140500000\n")
 
 	e.H.Cycle(context.Background())
 	e.H.Cycle(context.Background())

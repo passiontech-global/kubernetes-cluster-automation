@@ -12,9 +12,9 @@ package cdeps
 
 import (
 	"fmt"
-	"path/filepath"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 )
 
 // textfilePromDir resolves the node-exporter textfile drop dir:
@@ -23,11 +23,7 @@ import (
 // dir is its sibling <hostRoot>/var/lib/node-exporter/textfile
 // (DaemonSet: /host/var/lib/..., standalone: /var/lib/...).
 func (d *Deps) textfilePromDir() string {
-	if d.Cfg.TextfileDir != "" {
-		return d.Cfg.TextfileDir
-	}
-	return filepath.Join(filepath.Dir(d.Cfg.K0sDir),
-		"node-exporter", "textfile")
+	return subframe.TextfilePromDir(d.Cfg.TextfileDir, d.Cfg.K0sDir)
 }
 
 // WriteTextfileProm atomically installs content as <dir>/<name>

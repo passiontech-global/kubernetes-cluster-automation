@@ -1,4 +1,4 @@
-package kubeutil
+package hoststate
 
 import "testing"
 

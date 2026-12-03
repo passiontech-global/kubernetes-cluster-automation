@@ -35,7 +35,7 @@ func mkZombieProc(t *testing.T, e *env, pid, ppid int) {
 
 func TestZombieStormLatchesAndLogsAction(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.H.Cfg.Pressure.ZombieStormThreshold = 3 // fake proc trees are small
 	uid := "11111111_2222_3333_4444_555555555555"
 	parent := filepath.Join(e.ProcDir, "777")
@@ -82,7 +82,7 @@ func mkParentProc(t *testing.T, e *env, pid int, starttime string) {
 // every repeat becomes a fresh K8s Event via nodereporter.
 func TestZombieStormActionLoggedOncePerEpisode(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.H.Cfg.Pressure.ZombieStormThreshold = 3
 	mkParentProc(t, e, 777, "111111")
 	for pid := 800; pid < 805; pid++ {
@@ -104,7 +104,7 @@ func TestZombieStormActionLoggedOncePerEpisode(t *testing.T) {
 // the dead parent's count and holding a dead latch open.
 func TestZombieStormPIDReuseResetsStreak(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.H.Cfg.Pressure.ZombieStormThreshold = 3
 	mkParentProc(t, e, 777, "111111")
 	for pid := 800; pid < 805; pid++ {
@@ -144,7 +144,7 @@ func TestZombieStormPIDReuseResetsStreak(t *testing.T) {
 // storm dropped under the threshold.
 func TestZombieStormLatchDropsBelowThreshold(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.H.Cfg.Pressure.ZombieStormThreshold = 3
 	mkParentProc(t, e, 777, "111111")
 	for pid := 800; pid < 805; pid++ {

@@ -34,11 +34,11 @@ func TestCtrIngestGCOrphanLeases(t *testing.T) {
 	stamp := func(ago time.Duration) string {
 		return e.Now.Add(-ago).UTC().Format("2006-01-02 15:04:05") + " +0000 UTC"
 	}
-	e.SDReply["k0s ctr -n k8s.io leases ls"] =
-		"ID                            CREATED AT                    LABELS\n" +
-			leaseTable("moby.orphan1", stamp(3*time.Hour), "") +
-			leaseTable("moby.young", stamp(30*time.Minute), "") +
-			leaseTable("moby.expiring", stamp(3*time.Hour), "containerd.io/gc.expire=1700000000")
+	e.SDReply.Set("k0s ctr -n k8s.io leases ls",
+		"ID                            CREATED AT                    LABELS\n"+
+			leaseTable("moby.orphan1", stamp(3*time.Hour), "")+
+			leaseTable("moby.young", stamp(30*time.Minute), "")+
+			leaseTable("moby.expiring", stamp(3*time.Hour), "containerd.io/gc.expire=1700000000"))
 
 	e.H.Cycle(context.Background())
 
@@ -187,9 +187,9 @@ func TestCtrIngestGCLeaseRmFailureContinues(t *testing.T) {
 	stamp := func(ago time.Duration) string {
 		return e.Now.Add(-ago).UTC().Format("2006-01-02 15:04:05") + " +0000 UTC"
 	}
-	e.SDReply["k0s ctr -n k8s.io leases ls"] =
-		leaseTable("moby.first", stamp(3*time.Hour), "") +
-			leaseTable("moby.second", stamp(3*time.Hour), "")
+	e.SDReply.Set("k0s ctr -n k8s.io leases ls",
+		leaseTable("moby.first", stamp(3*time.Hour), "")+
+			leaseTable("moby.second", stamp(3*time.Hour), ""))
 	orig := e.H.Cfg.Seams.Ctr.Exec // records argv, answers success
 	e.H.Cfg.Seams.Ctr.Exec = func(ctx context.Context, argv ...string) error {
 		if err := orig(ctx, argv...); err != nil {
@@ -216,9 +216,9 @@ func TestCtrIngestGCLeaseCapBoundsThePass(t *testing.T) {
 	e.DiskUsed = 0.90
 	e.H.Cfg.Ctr.MaxTaskClean = 1
 	stamp := e.Now.Add(-3*time.Hour).UTC().Format("2006-01-02 15:04:05") + " +0000 UTC"
-	e.SDReply["k0s ctr -n k8s.io leases ls"] =
-		leaseTable("moby.cap1", stamp, "") +
-			leaseTable("moby.cap2", stamp, "")
+	e.SDReply.Set("k0s ctr -n k8s.io leases ls",
+		leaseTable("moby.cap1", stamp, "")+
+			leaseTable("moby.cap2", stamp, ""))
 	e.H.Cycle(context.Background())
 	if !e.SDRan("leases rm -- moby.cap1") {
 		t.Fatal("first orphan lease not reaped")
@@ -268,7 +268,7 @@ func TestCtrIngestGCHoldLocalAction(t *testing.T) {
 	e.DiskUsed = 0.90
 	stale := staleIngestDir(t, e, "ref-held", 4*time.Hour)
 	stamp := e.Now.Add(-3*time.Hour).UTC().Format("2006-01-02 15:04:05") + " +0000 UTC"
-	e.SDReply["k0s ctr -n k8s.io leases ls"] = leaseTable("moby.held", stamp, "")
+	e.SDReply.Set("k0s ctr -n k8s.io leases ls", leaseTable("moby.held", stamp, ""))
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {

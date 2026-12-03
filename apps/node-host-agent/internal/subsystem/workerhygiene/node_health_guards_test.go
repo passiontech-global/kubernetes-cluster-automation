@@ -94,9 +94,9 @@ func TestCheckSystemdScopesResetFailed(t *testing.T) {
 	e := fixture(t)
 	// One shared list-units reply feeds the failed/deactivating/
 	// abandoned filters — only the failed rows survive.
-	e.SDReply["cri-containerd-*.scope"] =
-		"cri-containerd-aa11.scope loaded failed failed abandoned\n" +
-			"cri-containerd-bb22.scope loaded failed failed abandoned\n"
+	e.SDReply.Set("cri-containerd-*.scope",
+		"cri-containerd-aa11.scope loaded failed failed abandoned\n"+
+			"cri-containerd-bb22.scope loaded failed failed abandoned\n")
 	wdepstest.Check[*guards.ScopesCheck](e.H, wdeps.CheckSysScopes).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
 	if !e.SDRan("reset-failed cri-containerd-aa11.scope") ||
 		!e.SDRan("reset-failed cri-containerd-bb22.scope") {
@@ -122,7 +122,7 @@ func TestCheckSystemdScopesResetFailed(t *testing.T) {
 
 func TestCheckSystemdScopesClean(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["cri-containerd-*.scope"] = ""
+	e.SDReply.Set("cri-containerd-*.scope", "")
 	wdepstest.Check[*guards.ScopesCheck](e.H, wdeps.CheckSysScopes).Run(context.Background(), &wdeps.CycleEnv{WorkerActive: true})
 	if e.SDRan("reset-failed cri-containerd-") {
 		t.Fatal("reset-failed ran with zero failed scopes")
@@ -137,10 +137,10 @@ func TestCheckSystemdScopesAbandonedReap(t *testing.T) {
 	e := fixture(t)
 	// The shared list-units reply carries only abandoned-state
 	// scopes — the failed/deactivating filters come up empty.
-	e.SDReply["cri-containerd-*.scope"] =
-		"cri-containerd-de01.scope loaded active abandoned abandoned\n" +
-			"cri-containerd-li02.scope loaded active abandoned abandoned\n"
-	e.SDReply["stop cri-containerd-"] = ""
+	e.SDReply.Set("cri-containerd-*.scope",
+		"cri-containerd-de01.scope loaded active abandoned abandoned\n"+
+			"cri-containerd-li02.scope loaded active abandoned abandoned\n")
+	e.SDReply.Set("stop cri-containerd-", "")
 	live := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
 		Status: corev1.PodStatus{
@@ -176,8 +176,8 @@ func TestCheckSystemdScopesAbandonedCap(t *testing.T) {
 		fmt.Fprintf(&b,
 			"cri-containerd-c%02d.scope loaded active abandoned abandoned\n", i)
 	}
-	e.SDReply["cri-containerd-*.scope"] = b.String()
-	e.SDReply["stop cri-containerd-"] = ""
+	e.SDReply.Set("cri-containerd-*.scope", b.String())
+	e.SDReply.Set("stop cri-containerd-", "")
 	wdepstest.Check[*guards.ScopesCheck](e.H, wdeps.CheckSysScopes).Run(
 		context.Background(), &wdeps.CycleEnv{APIOK: true, WorkerActive: true})
 	stops := 0

@@ -27,8 +27,8 @@ func TestFeederGraceThenFail(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.Feeder.Interval = time.Millisecond
-	e.Props["k0scontroller.service:MainPID"] = "4242"
-	e.Active["k0scontroller.service"] = "active"
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+	e.SetActive("k0scontroller.service", "active")
 	// G3 passes: unit started long ago.
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
@@ -74,8 +74,8 @@ func TestFeederFailPathRestarts(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.Feeder.Interval = time.Millisecond
-	e.Props["k0scontroller.service:MainPID"] = "4242"
-	e.Active["k0scontroller.service"] = "active"
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 
@@ -103,8 +103,8 @@ func TestFeederFeedsWhileAlive(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.Feeder.Interval = time.Millisecond
-	e.Props["k0scontroller.service:MainPID"] = "4242"
-	e.Active["k0scontroller.service"] = "active"
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+	e.SetActive("k0scontroller.service", "active")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = true
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -129,7 +129,7 @@ func TestFeederFeedsWhileAlive(t *testing.T) {
 
 func TestRemediateG1PassNoRestart(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = true // re-probe says alive
 	e.H.Feeder().RunRemediate(context.Background())
 	if e.RstN() != 0 {
@@ -139,7 +139,7 @@ func TestRemediateG1PassNoRestart(t *testing.T) {
 
 func TestRemediateG5RateLimited(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	// Fresh budget: last restart just now — on the SHARED
@@ -211,7 +211,7 @@ func TestParseSystemdTimestampZones(t *testing.T) {
 
 func TestRemediateMarksBudgetBeforeRestart(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	// The restart exec asserts the G5 budget file ALREADY exists when
@@ -239,7 +239,7 @@ func TestRemediateMarksBudgetBeforeRestart(t *testing.T) {
 
 func TestRemediateSpendsSharedBudgetFile(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	// The shared budget file must land under WatchdogStateDir — the
@@ -294,7 +294,7 @@ func TestFeederMainPIDDriftReArmsGrace(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.Feeder.Interval = time.Millisecond
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = true
 
 	// The tracked MainPID flips mid-run — the instance we watched
@@ -342,8 +342,8 @@ func TestFeederNotifyFailRunsRemediate(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Feeder.Enabled = true
 	e.H.Cfg.Feeder.Interval = time.Millisecond
-	e.Props["k0scontroller.service:MainPID"] = "4242"
-	e.Active["k0scontroller.service"] = "active"
+	e.SetProp("k0scontroller.service", "MainPID", "4242")
+	e.SetActive("k0scontroller.service", "active")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = true
 	// sd_notify fails every time — loud death: the failure path runs
 	// inline instead of masking the watchdog timeout.
@@ -377,7 +377,7 @@ func TestFeederNotifyFailRunsRemediate(t *testing.T) {
 
 func TestRemediateG2UnitNotActive(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "inactive"
+	e.SetActive("k0scontroller.service", "inactive")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	e.H.Feeder().RunRemediate(context.Background())
 	if e.RstN() != 0 {
@@ -390,8 +390,8 @@ func TestRemediateG2UnitNotActive(t *testing.T) {
 
 func TestRemediateG3UnreadableTimestamp(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
-	e.Props["k0scontroller.service:ActiveEnterTimestamp"] = "n/a"
+	e.SetActive("k0scontroller.service", "active")
+	e.SetProp("k0scontroller.service", "ActiveEnterTimestamp", "n/a")
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	e.H.Feeder().RunRemediate(context.Background())
 	if e.RstN() != 0 {
@@ -404,7 +404,7 @@ func TestRemediateG3UnreadableTimestamp(t *testing.T) {
 
 func TestRemediateG3FreshStartGrace(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	// 10s old, well inside the 90s WDREM_FRESH_GRACE_S grace.
 	e.SetUnitStart("k0scontroller.service", 10*time.Second)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
@@ -422,7 +422,7 @@ func TestRemediateG4PeerAliveRestarts(t *testing.T) {
 	peer := "https://10.0.0.2:6443"
 	testutil.WriteFile(t, e.H.Cfg.Feeder.RemediatePeerFile,
 		"PEER_APISERVER=\""+peer+"\"\n")
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	e.Alive[peer] = true
@@ -440,7 +440,7 @@ func TestRemediateG4PeerDeadWarnsAndRestarts(t *testing.T) {
 	peer := "https://10.0.0.2:6443"
 	testutil.WriteFile(t, e.H.Cfg.Feeder.RemediatePeerFile,
 		"PEER_APISERVER=\""+peer+"\"\n")
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	// Both apiservers dead — warn, then restart the local one anyway
 	// (a dead local apiserver is not made worse by restarting it).
@@ -457,7 +457,7 @@ func TestRemediateG4PeerDeadWarnsAndRestarts(t *testing.T) {
 
 func TestRemediateUnwritableBudgetDirStillRestarts(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	// WatchdogStateDir occupied by a regular file — the budget's
@@ -482,7 +482,7 @@ func TestRemediateUnwritableBudgetDirStillRestarts(t *testing.T) {
 
 func TestRemediateG6RestartFailSpendsBudget(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	// The restart exec fails after the gates — the budget was spent
@@ -557,7 +557,7 @@ func TestParseSystemdTimestampLocalAbbrevExact(t *testing.T) {
 
 func TestRemediateG5FutureSkewSelfHeals(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 
@@ -592,7 +592,7 @@ func TestRemediateG5FutureSkewSelfHeals(t *testing.T) {
 
 func TestRemediateG5SubMinuteClockStepBack(t *testing.T) {
 	e := fixture(t)
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 
@@ -622,7 +622,7 @@ func TestRemediateG4bHoldCancelsPromptly(t *testing.T) {
 	e.H.Cfg.Hub.SelfAPI = "https://10.0.0.9:6443"
 	e.H.Cfg.Hub.PeerAPI = peer
 	e.H.Cfg.SleepFn = time.Sleep
-	e.Active["k0scontroller.service"] = "active"
+	e.SetActive("k0scontroller.service", "active")
 	e.SetUnitStart("k0scontroller.service", time.Hour)
 	e.Alive[e.H.Cfg.Feeder.ProbeURL] = false
 	e.Alive[peer] = false

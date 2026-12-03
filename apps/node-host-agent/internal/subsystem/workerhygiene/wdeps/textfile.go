@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/promfile"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -155,11 +155,7 @@ func (d *Deps) DiskUsageAboveWatermark(dir string) bool {
 // textfile, i.e. <hostRoot>/var/lib/node-exporter/textfile in both
 // pod and standalone layouts.
 func (d *Deps) PromTextfileDir() string {
-	if d.Cfg.TextfileDir != "" {
-		return d.Cfg.TextfileDir
-	}
-	return filepath.Join(filepath.Dir(d.Cfg.K0sDataDir),
-		"node-exporter", "textfile")
+	return subframe.TextfilePromDir(d.Cfg.TextfileDir, d.Cfg.K0sDataDir)
 }
 
 // WriteNodeAgentPromTextfile emits the node_agent_* series once per cycle:

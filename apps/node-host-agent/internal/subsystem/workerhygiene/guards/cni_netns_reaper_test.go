@@ -60,7 +60,7 @@ func TestOrphanNetnsLiveTaskProtected(t *testing.T) {
 	e := fixture(t)
 	dir := netnsReaperFixture(t, e)
 	p := armOrphan(t, e, dir, "cni-heldbytask")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	// The pid sweep sees nothing, but a live task init (8001)
 	// references the same nsfs inode — reap must skip.
 	nsdir := filepath.Join(e.ProcDir, "8001", "ns")
@@ -96,7 +96,7 @@ func TestOrphanNetnsIncompleteTaskMapSkips(t *testing.T) {
 	e := fixture(t)
 	dir := netnsReaperFixture(t, e)
 	p := armOrphan(t, e, dir, "cni-unknownmap")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(
 		context.Background(), &wdeps.CycleEnv{
 			WorkerActive: true,
@@ -120,7 +120,7 @@ func TestOrphanNetnsReapCap(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		armOrphan(t, e, dir, fmt.Sprintf("cni-orphan%02d", i))
 	}
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(
 		context.Background(), &wdeps.CycleEnv{
 			WorkerActive: true,
@@ -161,7 +161,7 @@ func TestOrphanNetnsFreshMtimeProtected(t *testing.T) {
 	wdepstest.WriteFile(t, filepath.Join(e.StateDir,
 		"cni-netns-seen-cni-toofresh"), fmt.Sprintf("%d\n",
 		e.Now.Add(-time.Hour).Unix()))
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(
 		context.Background(), &wdeps.CycleEnv{
 			WorkerActive: true,
@@ -179,7 +179,7 @@ func TestOrphanNetnsHoldLocalActionPreservesMarker(t *testing.T) {
 	e := fixture(t)
 	dir := netnsReaperFixture(t, e)
 	p := armOrphan(t, e, dir, "cni-held")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {
@@ -241,7 +241,7 @@ func TestR12CNINetnsProcNsNetEACCESAbortsWithoutReap(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(ns500, 0o755) })
 
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	chk := e.H.Check(wdeps.CheckCNINetns)
 	ce := &wdeps.CycleEnv{
 		WorkerActive: true,

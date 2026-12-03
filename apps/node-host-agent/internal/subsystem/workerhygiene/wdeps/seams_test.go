@@ -181,8 +181,8 @@ func TestParseCtrLeases(t *testing.T) {
 func TestWGAllowedIPs(t *testing.T) {
 	e := fixture(t)
 	ctx := context.Background()
-	e.SDReply["wg show cilium_wg0 allowed-ips"] =
-		"pubA\t10.0.0.2/32 10.0.0.3/32\npubB\t(none)\n"
+	e.SDReply.Set("wg show cilium_wg0 allowed-ips",
+		"pubA\t10.0.0.2/32 10.0.0.3/32\npubB\t(none)\n")
 	n, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.HostExec)
 	if err != nil {
 		t.Fatalf("WGAllowedIPs: %v", err)
@@ -195,7 +195,7 @@ func TestWGAllowedIPs(t *testing.T) {
 	}
 
 	// The exec failing surfaces its error, not a zero count.
-	e.SDReply = map[string]string{}
+	e.SDReply.Reset()
 	if _, err := e.D.Cfg.Seams.Cilium.WGAllowedIPs(ctx, e.D.Cfg.HostExec); err == nil {
 		t.Fatal("unconfigured wg exec must error")
 	}

@@ -45,7 +45,7 @@ func TestCtrTasksUmountsRootfsBeforeRemove(t *testing.T) {
 	wdepstest.WriteFile(t, filepath.Join(dir, "log.json"), "{}\n")
 	// The still-mounted rootfs — contents on the leaked mount.
 	wdepstest.WriteFile(t, filepath.Join(dir, "rootfs", "bin", "sh"), "#!/bin/sh\n")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	e.H.Cycle(context.Background()) // marker only
 	if e.SDRan("umount") {

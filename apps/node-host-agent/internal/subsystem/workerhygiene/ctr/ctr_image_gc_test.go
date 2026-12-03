@@ -52,9 +52,9 @@ func TestPreemptiveImageGC(t *testing.T) {
 		// sha256:6666 omitted from blobs AND omitted from content ls -> unknown age -> protected
 		seedBlobAge(t, e.H.Cfg.K0sDataDir, "sha256:7777", e.Now.Add(-96*time.Hour)) // prune #1 (oldest)
 		// sha256:8888 omitted from blobs, falls back to content ls -> 36 hours -> prune #2
-		e.SDReply["k0s ctr -n k8s.io images ls"] = imagesOut
-		e.SDReply["k0s ctr -n k8s.io content ls"] = "DIGEST SIZE AGE LABELS\n" +
-			"sha256:8888 30MB 36 hours -\n"
+		e.SDReply.Set("k0s ctr -n k8s.io images ls", imagesOut)
+		e.SDReply.Set("k0s ctr -n k8s.io content ls", "DIGEST SIZE AGE LABELS\n"+
+			"sha256:8888 30MB 36 hours -\n")
 		return []corev1.Pod{
 			{
 				Spec: corev1.PodSpec{

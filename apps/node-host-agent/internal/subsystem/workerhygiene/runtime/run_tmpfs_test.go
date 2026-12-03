@@ -69,7 +69,7 @@ func TestRunTmpfsVacuumMetricSurvivesUnreadableRootDev(t *testing.T) {
 			if tc.vacuumOK {
 				// The fake systemd client matches argv substrings —
 				// every journalctl call now succeeds.
-				e.SDReply["journalctl"] = "ok\n"
+				e.SDReply.Set("journalctl", "ok\n")
 			}
 			e.DiskUsed = 0.85 // above the 0.80 trigger
 
@@ -102,7 +102,7 @@ func TestRunTmpfsHoldLocalAction(t *testing.T) {
 	e := fixture(t)
 	e.H.Cfg.Disk.HostRunDir = t.TempDir()
 	e.DiskUsed = 0.90
-	e.SDReply["journalctl"] = "ok\n"
+	e.SDReply.Set("journalctl", "ok\n")
 	e.H.Cfg.Coord = &nodecoord.Coord{
 		Now: func() time.Time { return e.Now },
 		GetAnnos: func(context.Context) (map[string]string, error) {

@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/feeder"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
@@ -64,18 +65,17 @@ type Fixture struct {
 	CG    string // OOMLoop.CGroupEventsFile
 	JDir  string // JournalDirs[0]
 
-	Now     time.Time
-	RV      map[string]map[bool]RVResult // endpoint -> cached -> result
-	EPReady map[string]int               // endpoint -> ready endpoints count (absent = unreadable)
-	Journal string
-	JErr    error
-	JAny    string
-	JAnyErr error
-	PgOK    bool
-	Kills   []KillRecord
-	Props   map[string]string // "unit:prop" -> value
-	Active  map[string]string // unit -> state
-	Alive   map[string]bool   // url -> probe result
+	Now       time.Time
+	RV        map[string]map[bool]RVResult // endpoint -> cached -> result
+	EPReady   map[string]int               // endpoint -> ready endpoints count (absent = unreadable)
+	Journal   string
+	JErr      error
+	JAny      string
+	JAnyErr   error
+	PgOK      bool
+	Kills     []KillRecord
+	ExecRules testutil.RuleMatcher[testutil.ExecRule]
+	Alive     map[string]bool // url -> probe result
 
 	Mu    sync.Mutex // feeder goroutine writes Rst/Notif asynchronously
 	Rst   []string
@@ -91,14 +91,14 @@ func New(t *testing.T) *Fixture {
 	t.Helper()
 	root := t.TempDir()
 	f := &Fixture{
-		Now:    time.Now(),
-		RV:     map[string]map[bool]RVResult{},
-		JAny:   "-- No entries --\n",
-		PgOK:   true,
-		Props:  map[string]string{},
-		Active: map[string]string{},
-		Alive:  map[string]bool{},
+		Now:   time.Now(),
+		RV:    map[string]map[bool]RVResult{},
+		JAny:  "-- No entries --\n",
+		PgOK:  true,
+		Alive: map[string]bool{},
 	}
+	f.ExecRules.Set("systemctl show", testutil.ExecRule{Err: errors.New("no prop")})
+	f.ExecRules.Set("systemctl is-active", testutil.ExecRule{})
 	f.State = filepath.Join(root, "watchdog")
 	f.Proc = filepath.Join(root, "proc")
 	f.Unit = filepath.Join(root, "k0scontroller.service")
@@ -171,16 +171,25 @@ func (f *Fixture) Bind(d *cdeps.Deps) {
 	d.Cfg.ProbeFn = func(_ context.Context, url string) bool { return f.Alive[url] }
 }
 
-// HostExec is the fixture's HostExecFn dispatch — the whole
-// journalctl/systemctl/ss surface scripted from the fixture maps:
-// `journalctl -u` answers Journal/JErr, the unfiltered `journalctl
-// -n 1` answers JAny/JAnyErr, `systemctl restart` records into Rst
-// (locked — the feeder goroutine runs async), `systemctl show -p`
-// answers Props["unit:prop"], `systemctl is-active` answers
-// Active[unit]. Anything else errors: a miss must be loud, not a
-// silent success — the production default would exec on the test
-// host (wdepstest sdRun parity). Exported so a test overriding
-// HostExecFn for one argv can delegate the rest.
+// SetActive configures the canned ActiveState reply for unit across
+// both `systemctl is-active` and `systemctl show -p ActiveState`.
+func (f *Fixture) SetActive(unit, state string) {
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	f.ExecRules.Set("systemctl is-active "+unit, testutil.ExecRule{Out: state})
+	f.ExecRules.Set("systemctl show "+unit+" -p ActiveState", testutil.ExecRule{Out: state})
+}
+
+// SetProp configures the canned `systemctl show <unit> -p <prop>` reply.
+func (f *Fixture) SetProp(unit, prop, val string) {
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	f.ExecRules.Set("systemctl show "+unit+" -p "+prop, testutil.ExecRule{Out: val})
+}
+
+// HostExec is the fixture's HostExecFn dispatch — journalctl and
+// systemctl restart are handled dynamically while systemctl queries
+// and custom command overrides match via testutil.RuleMatcher.
 func (f *Fixture) HostExec(_ context.Context, _ bool, _ time.Duration,
 	name string, args ...string) (string, error) {
 	switch {
@@ -196,19 +205,18 @@ func (f *Fixture) HostExec(_ context.Context, _ bool, _ time.Duration,
 		defer f.Mu.Unlock()
 		f.Rst = append(f.Rst, args[1])
 		return "", nil
-	case name == "systemctl" && len(args) >= 4 && args[0] == "show":
-		if v, ok := f.Props[args[1]+":"+args[3]]; ok {
-			return v, nil
-		}
-		if args[3] == "ActiveState" {
-			return f.Active[args[1]], nil
-		}
-		return "", errors.New("no prop")
-	case name == "systemctl" && len(args) >= 2 && args[0] == "is-active":
-		return f.Active[args[1]], nil
 	}
-	return "", fmt.Errorf("cdepstest: unscripted host exec %s %s",
-		name, strings.Join(args, " "))
+	joined := name
+	if len(args) > 0 {
+		joined += " " + strings.Join(args, " ")
+	}
+	f.Mu.Lock()
+	rule, ok := f.ExecRules.Lookup(joined)
+	f.Mu.Unlock()
+	if ok {
+		return rule.Out, rule.Err
+	}
+	return "", fmt.Errorf("cdepstest: unscripted host exec %s", joined)
 }
 
 // rvTransport is the fixture's apiserver LIST answerer — the
@@ -370,8 +378,8 @@ func (f *Fixture) MkSock(t *testing.T, pid int, fd int, inode string, dbPort int
 // ActiveEnterTimestamp (CLOCK_REALTIME side, not the monotonic
 // prop).
 func (f *Fixture) SetUnitStart(unit string, age time.Duration) {
-	f.Props[unit+":ActiveEnterTimestamp"] =
-		f.Now.Add(-age).Format(feeder.SystemdTimestampLayout)
+	f.SetProp(unit, "ActiveEnterTimestamp",
+		f.Now.Add(-age).Format(feeder.SystemdTimestampLayout))
 }
 
 // MkEtcdHost fabricates <k0s>/{bin/etcdctl,pki/etcd/ca.crt} — the
@@ -423,23 +431,9 @@ func (f *Fixture) CountLogLines(needle string) int {
 // accessor needs — declared here so this package never imports
 // controllerhygiene (the parent's own test package imports THIS
 // one).
-type CheckNamer interface {
-	Check(name string) cdeps.Check
-}
+type CheckNamer = subframe.CheckNamer[cdeps.Check]
 
-// Check returns the Hygiene's registered check name typed as C —
-// the external domain test packages' handle on their check's
-// streak/latch state. It panics on a wrong name or type — a
-// fixture bug, not a test failure.
+// Check returns the Hygiene's registered check name typed as C via subframe.Check.
 func Check[C cdeps.Check](h CheckNamer, name string) C {
-	c := h.Check(name)
-	if c == nil {
-		panic("cdepstest.Check: no check named " + name)
-	}
-	typed, ok := c.(C)
-	if !ok {
-		var want C
-		panic(fmt.Sprintf("cdepstest.Check: %s is %T, not %T", name, c, want))
-	}
-	return typed
+	return subframe.Check[C, cdeps.Check](h, name)
 }

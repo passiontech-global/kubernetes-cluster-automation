@@ -58,7 +58,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("confirmed_dead_pod_mount_remediated_and_recovery_clears_latch", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 2
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		deadMount := filepath.Join(e.KubepodsDir, "dead-pod-1", "volumes", "kubernetes.io~empty-dir", "cache")
 		writeMountinfo(t, e, []string{miLine(deadMount)})
@@ -127,7 +127,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("live_pod_mount_and_unpinned_dead_mount_untouched", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 1
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		liveUID := wdepstest.UIDA
 		livePod := corev1.Pod{
@@ -159,7 +159,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("octal_040_escaped_mount_path_decoded", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 1
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		deadMount := filepath.Join(e.KubepodsDir, "dead-octal", "volumes", "kubernetes.io~empty-dir", "my dir")
 		escaped := strings.ReplaceAll(deadMount, " ", `\040`)
@@ -181,7 +181,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("dstate_shim_escalates_without_reading_cmdline_or_sigkill", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 1
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		deadMount := filepath.Join(e.KubepodsDir, "dead-dstate", "volumes", "kubernetes.io~empty-dir", "c")
 		writeMountinfo(t, e, []string{miLine(deadMount)})
@@ -274,7 +274,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("unreadable_proc_fd_fails_closed_preserving_latch_and_streak", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 2
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		deadMount := filepath.Join(e.KubepodsDir, "dead-fd-err", "volumes", "kubernetes.io~empty-dir", "c")
 		writeMountinfo(t, e, []string{miLine(deadMount)})
@@ -310,7 +310,7 @@ func TestShimMountWedgeScenarios(t *testing.T) {
 	t.Run("shared_latch_preserved_while_pod_teardown_holds_it", func(t *testing.T) {
 		e := fixture(t)
 		e.H.Cfg.ConsecNeeded = 1
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		// Both pod-teardown and mountinfo-hygiene enter the shared latch.
 		e.H.State.EnterFrom(latchdefs.LatchPodTeardownWedged, wdeps.CheckTeardown, "stuck pod")

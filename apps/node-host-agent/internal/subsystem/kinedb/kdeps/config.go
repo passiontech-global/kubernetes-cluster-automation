@@ -18,6 +18,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hostexec"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/procfs"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/timex"
 )
 
@@ -34,7 +35,6 @@ const (
 	DefaultMaintInterval = 24 * time.Hour
 	defaultMaintInterval = DefaultMaintInterval
 
-	defaultTextfileDir   = "/var/lib/node-exporter/textfile"
 	defaultGuardStateDir = "/var/lib/kine-compact-guard"
 
 	// DefaultEnvFile is the stack .env the detection fast-path and
@@ -232,9 +232,7 @@ func (c *Config) ApplyDefaults() error {
 	if c.MaintInterval <= 0 {
 		c.MaintInterval = defaultMaintInterval
 	}
-	if c.TextfileDir == "" {
-		c.TextfileDir = defaultTextfileDir
-	}
+	c.TextfileDir = subframe.TextfilePromDir(c.TextfileDir, "")
 	if c.EnvFile == "" {
 		c.EnvFile = DefaultEnvFile
 	}

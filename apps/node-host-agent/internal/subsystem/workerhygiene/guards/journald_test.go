@@ -21,7 +21,7 @@ import (
 
 func TestJournaldCorruptionRotates(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "File corruption detected at /var/log/journal/x.journal"
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -33,7 +33,7 @@ func TestJournaldCorruptionRotates(t *testing.T) {
 
 func TestJournaldEmptyWhileActiveRotates(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "" // abnormally empty
 	// …and the unfiltered `journalctl -n 1` probe errors too (no
 	// sdReply → ENOENT) — journald itself is anomalous, so the
@@ -50,9 +50,9 @@ func TestJournaldEmptyWhileActiveRotates(t *testing.T) {
 // the second probe answers but the whole journal is silent.
 func TestJournaldEmptyAndUnfilteredEmptyRotates(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = ""
-	e.SDReply["journalctl -n 1"] = "" // journald answers — with nothing
+	e.SDReply.Set("journalctl -n 1", "") // journald answers — with nothing
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
 	}
@@ -68,10 +68,10 @@ func TestJournaldEmptyAndUnfilteredEmptyRotates(t *testing.T) {
 // the rotate+vacuum remedy every cooldown.
 func TestJournaldQuietUnitHealthyJournaldNoRotate(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "" // no k0sworker lines in 10m — just a quiet unit
-	e.SDReply["journalctl -n 1"] =
-		"May 01 12:00:00 node-a systemd[1]: Started Daily Cleanup.\n"
+	e.SDReply.Set("journalctl -n 1",
+		"May 01 12:00:00 node-a systemd[1]: Started Daily Cleanup.\n")
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
 	}
@@ -91,9 +91,9 @@ func TestJournaldQuietUnitHealthyJournaldNoRotate(t *testing.T) {
 // and corrupt warnings are anomalies.
 func TestJournaldFilesGoneUnfilteredHealthy(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "" // empty k0sworker window…
-	e.SDReply["journalctl -n 1"] = "No journal files were found."
+	e.SDReply.Set("journalctl -n 1", "No journal files were found.")
 	for range 3 { // past ConsecNeeded=2 — a fault would rotate by cycle 2
 		e.H.Cycle(context.Background())
 	}
@@ -111,7 +111,7 @@ func TestJournaldFilesGoneUnfilteredHealthy(t *testing.T) {
 // — it must never spend the rotate+vacuum remedy.
 func TestJournaldExecErrorNoVacuum(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.JournalErr = errors.New("exec timeout")
 	for i := 0; i < 3; i++ {
 		e.H.Cycle(context.Background())
@@ -129,7 +129,7 @@ func TestJournaldExecErrorNoVacuum(t *testing.T) {
 
 func TestJournalUnreadableLatchesAfterConsecFails(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.JournalErr = errors.New("signal: killed") // journalctl dies every read
 	// One cycle counts as one failed journal read (not double-counted), so
 	// 1 cycle stays below Needed and DefaultJournalUnreadableNeeded cycles latch.
@@ -157,7 +157,7 @@ func TestJournalUnreadableLatchesAfterConsecFails(t *testing.T) {
 
 func TestJournalUnreadableClearsOnRecovery(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.JournalErr = errors.New("signal: killed")
 	for i := 0; i < wdeps.DefaultJournalUnreadableNeeded; i++ {
 		e.H.Cycle(context.Background())
@@ -178,7 +178,7 @@ func TestJournalUnreadableClearsOnRecovery(t *testing.T) {
 
 func TestJournalUnreadableNoFireWithoutJournalDir(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	// No journal storage at all — journald legitimately absent is a
 	// config, not a failure: reads failing forever must never latch.
 	e.H.JournalReads.Dirs = []string{filepath.Join(t.TempDir(), "missing")}
@@ -196,9 +196,9 @@ func TestJournalUnreadableNoFireWithoutJournalDir(t *testing.T) {
 
 func TestJournalUnreadableEmptyWindowSilentJournaldFires(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
-	e.Journal = ""                    // empty 10m k0sworker window
-	e.SDReply["journalctl -n 1"] = "" // …and journald-wide silence
+	e.SDReply.Set("is-active k0sworker.service", "active")
+	e.Journal = ""                       // empty 10m k0sworker window
+	e.SDReply.Set("journalctl -n 1", "") // …and journald-wide silence
 	for i := 0; i < wdeps.DefaultJournalUnreadableNeeded; i++ {
 		e.H.Cycle(context.Background())
 	}
@@ -209,10 +209,10 @@ func TestJournalUnreadableEmptyWindowSilentJournaldFires(t *testing.T) {
 
 func TestJournalUnreadableQuietUnitNoFire(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "" // quiet k0sworker window…
-	e.SDReply["journalctl -n 1"] =
-		"Oct 01 node systemd[1]: Started Daily Cleanup.\n" // …but journald answers
+	e.SDReply.Set("journalctl -n 1",
+		"Oct 01 node systemd[1]: Started Daily Cleanup.\n") // …but journald answers
 	for i := 0; i < wdeps.DefaultJournalUnreadableNeeded+2; i++ {
 		e.H.Cycle(context.Background())
 	}
@@ -223,7 +223,7 @@ func TestJournalUnreadableQuietUnitNoFire(t *testing.T) {
 
 func TestJournalUnreadableFilesGoneMarkerFires(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Journal = "No journal files were found.\n"
 	for i := 0; i < wdeps.DefaultJournalUnreadableNeeded; i++ {
 		e.H.Cycle(context.Background())
@@ -251,12 +251,12 @@ func TestJournaldPersistentCorruptionEscalatesToDeepPruneAndResets(t *testing.T)
 		}
 	}
 
-	e.SDReply["is-active k0sworker.service"] = "active"
-	e.SDReply["journalctl --rotate"] = ""
-	e.SDReply["journalctl --flush"] = ""
-	e.SDReply["journalctl --verify"] =
-		"File corruption detected at /var/log/journal/" + mid + "/system@0001-0002.journal:128 (of 8388608 bytes, 0%)\n" +
-			"FAIL: /var/log/journal/" + mid + "/system.journal (Bad message)\n"
+	e.SDReply.Set("is-active k0sworker.service", "active")
+	e.SDReply.Set("journalctl --rotate", "")
+	e.SDReply.Set("journalctl --flush", "")
+	e.SDReply.Set("journalctl --verify",
+		"File corruption detected at /var/log/journal/"+mid+"/system@0001-0002.journal:128 (of 8388608 bytes, 0%)\n"+
+			"FAIL: /var/log/journal/"+mid+"/system.journal (Bad message)\n")
 	e.Journal = "File corruption detected at /var/log/journal/" + mid + "/system.journal"
 
 	// Round 1 (ConsecNeeded=2): triggers standard --rotate --vacuum-time=3d.

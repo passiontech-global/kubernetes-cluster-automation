@@ -232,7 +232,7 @@ func TestCtrImageHealerDefaultSeamUsesSystemdExec(t *testing.T) {
 		_, err := e.H.Cfg.HostExec.Exec(ctx, hostexec.NSAll, argv[0], argv[1:]...)
 		return err
 	}
-	e.SDReply["images rm"] = ""
+	e.SDReply.Set("images rm", "")
 	p := waitingPod("stuck", "default", wdepstest.UIDA, "registry.local/app:v1",
 		"registry.local/app@sha256:feed",
 		"ImagePullBackOff", "content digest sha256:abc123: not found")

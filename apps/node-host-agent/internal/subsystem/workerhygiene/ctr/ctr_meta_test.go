@@ -84,7 +84,7 @@ func TestCtrMetaJournalErrorInconclusive(t *testing.T) {
 // for real.
 func TestCtrMetaDefaultJournalViaSystemd(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["journalctl"] = "containerd: bbolt: meta.db: Somethings wrong with freelist"
+	e.SDReply.Set("journalctl", "containerd: bbolt: meta.db: Somethings wrong with freelist")
 	c := wdepstest.Check[*ctr.CtrMetaCheck](e.H, wdeps.CheckCtrMeta)
 	c.Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce: func() []int { return nil }, WorkerActive: true})

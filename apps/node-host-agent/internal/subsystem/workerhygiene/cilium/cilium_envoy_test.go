@@ -26,7 +26,7 @@ func mkCiliumContainer(t *testing.T, e *env, name string, pid int) {
 
 func TestCiliumEnvoyUnreadyKillAfterConsec(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	mkCiliumContainer(t, e, "cilium-envoy", 555)
 	e.Status["http://127.0.0.1:9964/ready"] = 503
 	for i := 0; i < 2; i++ {
@@ -48,7 +48,7 @@ func TestCiliumEnvoyUnreadyKillAfterConsec(t *testing.T) {
 
 func TestCiliumEnvoyKilledWithAgent(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	mkCiliumContainer(t, e, "cilium-agent", 444)
 	mkCiliumContainer(t, e, "cilium-envoy", 555)
 	e.Probes["http://127.0.0.1:9879/healthz"] = errors.New("down")
@@ -71,7 +71,7 @@ func TestCiliumEnvoyKilledWithAgent(t *testing.T) {
 // only logs the cooldown skip.
 func TestCiliumEnvoyCooldownSkipsKill(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	mkCiliumContainer(t, e, "cilium-envoy", 556)
 	e.Status["http://127.0.0.1:9964/ready"] = 503
 	for i := 0; i < 2; i++ {

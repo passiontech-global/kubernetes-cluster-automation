@@ -274,7 +274,7 @@ func TestStateEnterAtomicTmpLeavesNoResidue(t *testing.T) {
 // unresponsiveness stays observable. The healing checks below must gate.
 func TestWorkerInactiveGatesHealingChecks(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["systemctl is-active k0sworker.service"] = "inactive\n"
+	e.SDReply.Set("systemctl is-active k0sworker.service", "inactive\n")
 	e.Probes[wdeps.DefaultKubeletHealthzURL] = errors.New("refused")
 	e.H.Cycle(context.Background())
 	if e.SDRan("restart k0sworker.service") {

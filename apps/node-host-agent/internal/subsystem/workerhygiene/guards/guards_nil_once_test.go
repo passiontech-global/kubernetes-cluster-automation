@@ -163,7 +163,7 @@ func TestGuardsNilPidsOnceFallbacksAndInconclusiveAbort(t *testing.T) {
 
 		// Re-arm marker, then point Proc at missing dir: must abort inconclusive, never reap or drop marker.
 		wdepstest.WriteFile(t, markerPath, fmt.Sprintf("%d\n", e.Now.Add(-time.Hour).Unix()))
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 		e.H.Deps.Proc = procfs.New(filepath.Join(t.TempDir(), "missing-proc"))
 		chk.Run(ctx, &wdeps.CycleEnv{WorkerActive: true})
 		if got := testutil.ToFloat64(e.H.Cycles.WithLabelValues(wdeps.CheckCNINetns, "inconclusive")); got != 1 {

@@ -152,7 +152,7 @@ func TestMountinfoTaskRootfsOrphanConfirmedThenReaped(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	mount := filepath.Join(e.CtrDir, id, "rootfs")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e) // first sighting: marker, no umount
 	if e.SDRan("umount") {
@@ -195,7 +195,7 @@ func TestMountinfoReapCapLogsOncePerCycle(t *testing.T) {
 		lines = append(lines, miLine(filepath.Join(e.CtrDir, id, "rootfs")))
 	}
 	writeMountinfo(t, e, lines)
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e) // arm the confirmation markers
 	for i := range orphans {
@@ -234,7 +234,7 @@ func TestMountinfoTaskRootfsLiveTaskKept(t *testing.T) {
 	e.MkProc(t, 9300, "S", "", "")
 	mount := filepath.Join(taskDir, "rootfs")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	for i := 0; i < 3; i++ {
 		miCycle(e)
@@ -264,7 +264,7 @@ func TestMountinfoPodVolumeOrphanReaped(t *testing.T) {
 	mount := filepath.Join(podDir, "volumes",
 		"kubernetes.io~empty-dir", "cache")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e) // first sighting: marker only, no umount
 	if e.SDRan("umount") {
@@ -292,7 +292,7 @@ func TestMountinfoPodVolumeFreshDirNotReaped(t *testing.T) {
 	mount := filepath.Join(podDir, "volumes",
 		"kubernetes.io~empty-dir", "cache")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e) // pod dir mtime is fresh (< 30m)
 	if e.SDRan("umount") {
@@ -313,7 +313,7 @@ func TestMountinfoPodVolumeLivePodNotReaped(t *testing.T) {
 	mount := filepath.Join(podDir, "volumes",
 		"kubernetes.io~empty-dir", "cache")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	// The pod IS on the node — drive Run directly with the pod in
 	// the per-cycle LIST (fixture CS stays empty).
@@ -376,7 +376,7 @@ func TestMountinfoStaleMarkersPruned(t *testing.T) {
 	}
 
 	writeMountinfo(t, e, []string{miLine("/mnt/ordinary")})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	miCycle(e)
 	if _, err := os.Stat(filepath.Join(e.StateDir, gone)); !os.IsNotExist(err) {
 		t.Fatal("stale marker survived the sweep")
@@ -399,7 +399,7 @@ func TestMountinfoAPIUnreachableKeepsVolumes(t *testing.T) {
 	}
 	mount := filepath.Join(podDir, "volumes", "kubernetes.io~empty-dir", "cache")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
 		APIOK:        false,
 		WorkerActive: true,
@@ -425,7 +425,7 @@ func TestMountinfoIncompleteTaskMapKeepsVolumes(t *testing.T) {
 	}
 	mount := filepath.Join(podDir, "volumes", "kubernetes.io~empty-dir", "cache")
 	writeMountinfo(t, e, []string{miLine(mount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	e.H.Check(wdeps.CheckMountinfo).Run(context.Background(), &wdeps.CycleEnv{
 		APIOK:        true,
 		WorkerActive: true,
@@ -452,7 +452,7 @@ func TestMountinfoEscapedMountPoints(t *testing.T) {
 	}
 	escaped := strings.ReplaceAll(vol, " ", `\040`)
 	writeMountinfo(t, e, []string{miLine(escaped)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	miCycle(e)
 	if e.SDRan("umount") {
 		t.Fatal("umount ran on first sighting")
@@ -521,7 +521,7 @@ func TestMountinfoPodVolumeCapBoundsThePass(t *testing.T) {
 		lines = append(lines, miLine(filepath.Join(podDir, "volumes", "plugin", "vol")))
 	}
 	writeMountinfo(t, e, lines)
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	miCycle(e) // confirm markers
 	e.Now = e.Now.Add(31 * time.Minute)
 	miCycle(e) // reap up to cap
@@ -552,7 +552,7 @@ func TestMountinfoPodVolumeMultiVolumeAllReapedAfterConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeMountinfo(t, e, []string{miLine(vol1), miLine(vol2)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e)
 	if e.SDRan("umount") {
@@ -597,7 +597,7 @@ func TestMountinfoOrphanUmountHeldByKuredTaintAndAPIDown(t *testing.T) {
 		fmt.Sprintf("%d\n", e.Now.Add(-31*time.Minute).Unix()))
 
 	writeMountinfo(t, e, []string{miLine(taskMount), miLine(volMount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	miCycle(e)
 	if e.SDRan("umount") {
@@ -630,7 +630,7 @@ func TestMountinfoCtrTaskRootUnreadablePreservesTaskSeenMarker(t *testing.T) {
 	marker := filepath.Join(e.StateDir, "mi-task-seen-"+id)
 	wdepstest.WriteFile(t, marker, fmt.Sprintf("%d\n", e.Now.Add(-31*time.Minute).Unix()))
 	writeMountinfo(t, e, []string{miLine(taskMount)})
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	if err := os.Chmod(e.CtrDir, 0o000); err != nil {
 		t.Fatal(err)
@@ -662,7 +662,7 @@ func TestR12MountinfoTaskRoot0000PreservesMarkerAndAborts(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(e.CtrDir, 0o755) })
 
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	miCycle(e)
 	if e.SDRan("umount") {
 		t.Fatalf("falsely unmounted task rootfs when CtrTaskRoot returned EACCES: cmds=%v", e.SDCmds)

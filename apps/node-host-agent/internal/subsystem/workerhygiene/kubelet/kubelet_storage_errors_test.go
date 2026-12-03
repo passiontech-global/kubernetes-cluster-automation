@@ -19,7 +19,7 @@ import (
 // export costs no extra call.
 func TestStorageOperationErrorsExported(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = fmt.Sprintf(`# HELP storage_operation_errors_total x
 storage_operation_errors_total{operation_name="volume_attach",volume_plugin="kubernetes.io/csi"} 3
 storage_operation_errors_total{operation_name="volume_mount",volume_plugin="kubernetes.io/csi"} 2
@@ -37,7 +37,7 @@ kubelet_pleg_last_seen_seconds %d
 // — the counter is independent of PLEG health.
 func TestStorageOperationErrorsWithoutPLEGFamily(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = `storage_operation_errors_total{operation_name="volume_detach"} 7
 `
 	e.H.Cycle(context.Background())

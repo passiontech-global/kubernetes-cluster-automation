@@ -58,7 +58,7 @@ func TestCNINetnsPresenceGateAndSymlinkSafety(t *testing.T) {
 
 		dir := t.TempDir()
 		e.H.Cfg.Net.NetnsDir = dir
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 
 		target := filepath.Join(t.TempDir(), "sensitive")
 		wdepstest.WriteFile(t, target, "keep")

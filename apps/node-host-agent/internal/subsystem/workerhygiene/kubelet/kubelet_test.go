@@ -191,7 +191,7 @@ func TestKubeletStallCooldownAndSettle(t *testing.T) {
 	// Now the budget is old enough but k0sworker just restarted —
 	// the settle gate takes over (uptimeµs - 60s → age 60s < 180s).
 	e.Now = e.Now.Add(time.Hour)
-	e.SDReply["ActiveEnterTimestampMonotonic --value k0sworker.service"] = "7140500000\n"
+	e.SDReply.Set("ActiveEnterTimestampMonotonic --value k0sworker.service", "7140500000\n")
 	e.H.Cycle(context.Background())
 	if e.SDRan("restart k0sworker.service") {
 		t.Fatal("restart while k0sworker not settled (<180s active)")
@@ -557,7 +557,7 @@ func TestR12KubeletStallCtrTaskRoot0000AbortsWithoutPhantomRestart(t *testing.T)
 	}
 	e.MkProc(t, 9001, "S", "", "")
 	e.MkTask(t, wdepstest.UIDA, "app", 9001)
-	e.SDReply["restart k0sworker.service"] = ""
+	e.SDReply.Set("restart k0sworker.service", "")
 
 	if err := os.Chmod(e.CtrDir, 0o000); err != nil {
 		t.Fatal(err)

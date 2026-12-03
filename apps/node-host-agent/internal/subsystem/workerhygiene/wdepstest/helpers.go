@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/subframe"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -96,25 +97,9 @@ func WriteThrashFiles(t *testing.T, f *Fixture, avg60 float64, availKB, totalKB 
 // CheckNamer is the slice of *workerhygiene.Hygiene the typed
 // accessor needs — declared here so this package never imports
 // workerhygiene (the parent's own test package imports THIS one).
-type CheckNamer interface {
-	Check(name string) wdeps.Check
-}
+type CheckNamer = subframe.CheckNamer[wdeps.Check]
 
-// Check returns the Hygiene's registered check name typed as C —
-// the external domain test packages' handle on their check's
-// streak/latch state (Hygiene's named fields are unexported, so
-// parent-package tests use those while package X_test files use
-// this). It panics on a wrong name or type — a fixture bug, not a
-// test failure.
+// Check returns the Hygiene's registered check name typed as C via subframe.Check.
 func Check[C wdeps.Check](h CheckNamer, name string) C {
-	c := h.Check(name)
-	if c == nil {
-		panic("wdepstest.Check: no check named " + name)
-	}
-	typed, ok := c.(C)
-	if !ok {
-		var want C
-		panic(fmt.Sprintf("wdepstest.Check: %s is %T, not %T", name, c, want))
-	}
-	return typed
+	return subframe.Check[C, wdeps.Check](h, name)
 }

@@ -171,9 +171,7 @@ func TestWriteFileAtomicBusyFallback(t *testing.T) {
 	target := filepath.Join(dir, "hosts")
 	testutil.WriteFile(t, target, "127.0.0.1 localhost\n")
 
-	old := fsx.RenameFile
-	defer func() { fsx.RenameFile = old }()
-	fsx.RenameFile = func(_, _ string) error { return unix.EBUSY }
+	t.Cleanup(fsx.SetRenameFile(func(_, _ string) error { return unix.EBUSY }))
 
 	if err := fsx.WriteFileAtomic(target, "1.2.3.4 pinned.example\n"); err != nil {
 		t.Fatalf("WriteFileAtomic EBUSY fallback failed: %v", err)
@@ -187,7 +185,7 @@ func TestWriteFileAtomicBusyFallback(t *testing.T) {
 
 	// A non-fallback rename error propagates and never touches the
 	// target — the fallback is EBUSY/EXDEV only.
-	fsx.RenameFile = func(_, _ string) error { return unix.EPERM }
+	t.Cleanup(fsx.SetRenameFile(func(_, _ string) error { return unix.EPERM }))
 	if err := fsx.WriteFileAtomic(target, "9.9.9.9 evil\n"); !errors.Is(err, unix.EPERM) {
 		t.Fatalf("WriteFileAtomic err=%v want EPERM", err)
 	}

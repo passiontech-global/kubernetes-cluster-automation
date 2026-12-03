@@ -715,11 +715,11 @@ func TestScopesRunSweepAndReset(t *testing.T) {
 	// Successful sweep with failed scopes → per-unit reset-failed
 	// ACTIONs (the shared list-units reply feeds all three state
 	// filters; only the failed rows survive scopeNamesInState).
-	f.SDReply["cri-containerd-*.scope"] =
-		"cri-containerd-abc.scope loaded failed failed\n" +
-			"cri-containerd-def.scope loaded failed failed\n" +
-			"noise.service loaded failed failed\n"
-	f.SDReply["reset-failed"] = ""
+	f.SDReply.Set("cri-containerd-*.scope",
+		"cri-containerd-abc.scope loaded failed failed\n"+
+			"cri-containerd-def.scope loaded failed failed\n"+
+			"noise.service loaded failed failed\n")
+	f.SDReply.Set("reset-failed", "")
 	c.Run(ctx, e)
 	if !f.SDRan("reset-failed cri-containerd-abc.scope") ||
 		!f.SDRan("reset-failed cri-containerd-def.scope") {
@@ -747,9 +747,9 @@ func TestScopesRunSweepAndReset(t *testing.T) {
 	}
 
 	// reset-failed failing is logged as suspect, never counted.
-	f.SDReply["cri-containerd-*.scope"] =
-		"cri-containerd-xyz.scope loaded failed failed\n"
-	delete(f.SDReply, "reset-failed")
+	f.SDReply.Set("cri-containerd-*.scope",
+		"cri-containerd-xyz.scope loaded failed failed\n")
+	f.SDReply.Clear("reset-failed")
 	f.Now = f.Now.Add(time.Hour)
 	c.Run(ctx, e)
 	if log := f.LogLines(t); !strings.Contains(log,
@@ -856,7 +856,7 @@ func TestReapCNINetnsGuards(t *testing.T) {
 	d2, f2 := gDeps(t)
 	d2.Cfg.Net.NetnsDir = t.TempDir()
 	wdepstest.WriteFile(t, filepath.Join(d2.Cfg.Net.NetnsDir, "cni-c", "inner"), "")
-	f2.SDReply["umount"] = ""
+	f2.SDReply.Set("umount", "")
 	reapCNINetns(d2, ctx, "cni-c")
 	if log := f2.LogLines(t); !strings.Contains(log, "file remains") ||
 		!strings.Contains(log, "ACTION: cni-netns-gc reaped orphan netns cni-c") {
@@ -1056,8 +1056,8 @@ func TestScopesFailedCapAndCtxCancel(t *testing.T) {
 		listOut.WriteString(strconv.Itoa(i))
 		listOut.WriteString(".scope loaded failed failed\n")
 	}
-	f.SDReply["cri-containerd-*.scope"] = listOut.String()
-	f.SDReply["reset-failed"] = ""
+	f.SDReply.Set("cri-containerd-*.scope", listOut.String())
+	f.SDReply.Set("reset-failed", "")
 
 	c.Run(context.Background(), runEnv())
 	if got := countSD(f, "reset-failed"); got != 25 {

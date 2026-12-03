@@ -74,7 +74,7 @@ func TestCheckCiliumWGPeers(t *testing.T) {
 	// actual=0 wiped peers — the `wg allowed-ips` exec answers via
 	// the systemd fake; expected=3 remote cluster members — the
 	// UnixGet stub serves this /v1/healthz body.
-	e.SDReply["allowed-ips"] = "peerA=\t(none)\npeerB=\t(none)\npeerC=\t(none)\n"
+	e.SDReply.Set("allowed-ips", "peerA=\t(none)\npeerB=\t(none)\npeerC=\t(none)\n")
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{},{}]}}`)
 	e.H.Cycle(context.Background())
 	if len(e.Kills) != 0 {
@@ -130,8 +130,8 @@ func TestCheckCiliumWGPeersGates(t *testing.T) {
 	}
 	// Healthy peers → streak resets, latch clears. actual=5 real
 	// allowed-ips peers, expected=5 remote cluster members.
-	e.SDReply["allowed-ips"] = "p1=\t10.0.0.1/32\np2=\t10.0.0.2/32\np3=\t10.0.0.3/32\n" +
-		"p4=\t10.0.0.4/32\np5=\t10.0.0.5/32\n"
+	e.SDReply.Set("allowed-ips", "p1=\t10.0.0.1/32\np2=\t10.0.0.2/32\np3=\t10.0.0.3/32\n"+
+		"p4=\t10.0.0.4/32\np5=\t10.0.0.5/32\n")
 	e.UnixBody = []byte(`{"cluster":{"nodes":[{},{},{},{},{}]}}`)
 	e.Live[4242] = true
 	wdepstest.WriteFile(t, filepath.Join(e.ProcDir, "4242", "stat"), "1 (agent) S 0 4242 4242 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1000\n")

@@ -212,7 +212,7 @@ func TestWGAllowedIPsFallbackStillWorks(t *testing.T) {
 	e.H.Cfg.Seams.Cilium.WGDump = func(_ context.Context, _ *hostexec.Runner) (string, error) {
 		return "", fmt.Errorf("wg exec unavailable")
 	}
-	e.SDReply["allowed-ips"] = "pubA\t10.0.0.2/32\npubB\t(none)\n"
+	e.SDReply.Set("allowed-ips", "pubA\t10.0.0.2/32\npubB\t(none)\n")
 	env := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
 	if runWGCycles(t, e, env, &e.Now, 2) != true {
 		t.Fatal("allowed-ips fallback must still drive the restart path")

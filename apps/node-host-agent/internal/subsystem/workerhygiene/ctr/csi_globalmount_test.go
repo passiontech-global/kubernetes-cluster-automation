@@ -46,7 +46,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 
 		// Past 30m: confirmed -> enters LatchCSIStaleGlobalMount, opt-in unmount disabled so no umount runs.
 		e.Now = e.Now.Add(15 * time.Minute)
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 		chk.Run(context.Background(), ce)
 		if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
 			t.Fatal("expected LatchCSIStaleGlobalMount after 30m confirm")
@@ -148,7 +148,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 		ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
 		chk.Run(context.Background(), ce)
 		e.Now = e.Now.Add(35 * time.Minute)
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 		chk.Run(context.Background(), ce)
 
 		// Open FD must block umount while still latching.
@@ -202,7 +202,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 		chk := e.H.Check(wdeps.CheckCSIGlobalMount)
 		chk.Run(context.Background(), ce)
 		e.Now = e.Now.Add(40 * time.Minute)
-		e.SDReply["umount"] = ""
+		e.SDReply.Set("umount", "")
 		chk.Run(context.Background(), ce)
 
 		if e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
@@ -243,7 +243,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 				ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
 				chk.Run(context.Background(), ce)
 				e.Now = e.Now.Add(35 * time.Minute)
-				e.SDReply["umount"] = ""
+				e.SDReply.Set("umount", "")
 				chk.Run(context.Background(), ce)
 
 				if !e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {
@@ -284,7 +284,7 @@ func TestCSIGlobalMountDetectConfirmAndOptInUnmount(t *testing.T) {
 			ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true, Pods: []corev1.Pod{pendPod}}
 			chk.Run(context.Background(), ce)
 			e.Now = e.Now.Add(40 * time.Minute)
-			e.SDReply["umount"] = ""
+			e.SDReply.Set("umount", "")
 			chk.Run(context.Background(), ce)
 
 			if e.H.State.Exists(latchdefs.LatchCSIStaleGlobalMount) {

@@ -10,7 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/libs/hostkit/fsx"
 )
 
@@ -138,8 +138,8 @@ func (p *Prober) watchdogDir() string {
 	return d
 }
 
-// dashedIP delegates to kubeutil.DashedHost ("10.0.0.1:6443" → "10-0-0-1").
-func dashedIP(addr string) string { return kubeutil.DashedHost(addr) }
+// dashedIP delegates to hoststate.DashedHost ("10.0.0.1:6443" → "10-0-0-1").
+func dashedIP(addr string) string { return hoststate.DashedHost(addr) }
 
 // writeGapFile records the last measured rv gap for prom_emit.
 // Best-effort: a write failure is logged, never fatal. The

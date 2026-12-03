@@ -21,7 +21,7 @@ import (
 
 func TestSyncloopDownLatchesOnPLEGFreeze(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Status["https://127.0.0.1:10250/healthz/syncloop"] = 500
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -41,7 +41,7 @@ func TestSyncloopDownLatchesOnPLEGFreeze(t *testing.T) {
 // "last_err=<nil>".
 func TestSyncloopNon200LogsStatusCode(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Status["https://127.0.0.1:10250/healthz/syncloop"] = 500
 	e.H.Cycle(context.Background()) // streak 1 → suspect line
 	if got := e.LogLines(t); !strings.Contains(got, "status 500") {
@@ -63,7 +63,7 @@ func TestSyncloopFailClosedWhenActiveCheckErrors(t *testing.T) {
 	// so worker checks must gate off (fail closed). The syncloop
 	// probe is ALSO failing — if the gate didn't hold, two cycles
 	// would latch kubelet-syncloop-down.
-	delete(e.SDReply, "systemctl is-active k0sworker.service")
+	e.SDReply.Clear("systemctl is-active k0sworker.service")
 	e.Status["https://127.0.0.1:10250/healthz/syncloop"] = 500
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -79,7 +79,7 @@ func TestSyncloopFailClosedWhenActiveCheckErrors(t *testing.T) {
 // logged once per unauth streak, not every cycle.
 func TestSyncloopUnauthorizedIsInconclusive(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.Status["https://127.0.0.1:10250/healthz/syncloop"] = 401
 	for i := 0; i < 3; i++ {
 		e.H.Cycle(context.Background())
@@ -109,7 +109,7 @@ func TestSyncloopUnauthorizedIsInconclusive(t *testing.T) {
 // /healthz — the SA token from KubeletTokenPath must ride the probe.
 func TestSyncloopProbeSendsBearerToken(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	tok := filepath.Join(e.StateDir, "sa-token")
 	wdepstest.WriteFile(t, tok, "tok-abc-123\n")
 	e.H.Cfg.Kubelet.TokenPath = tok
@@ -121,7 +121,7 @@ func TestSyncloopProbeSendsBearerToken(t *testing.T) {
 
 func TestContainerdSockDownLatches(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.SockErrs[e.H.Cfg.CtrSocket] = errors.New("connection refused")
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -221,7 +221,7 @@ kubelet_pleg_last_seen_seconds %d
 // and clear on recovery.
 func TestPLEGUnhealthyLatchesAfterConsecNeeded(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = plegMetricsSlow(e.Now)
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -257,7 +257,7 @@ func TestPLEGUnhealthyLatchesAfterConsecNeeded(t *testing.T) {
 // kubelet-1.37 histogram exposition.
 func TestPLEGLiveTimestampNeverFlags(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = plegHistogram(e.Now, 100, 0, 3, 100)
 	for i := 0; i < 3; i++ {
 		e.H.Cycle(context.Background())
@@ -271,7 +271,7 @@ func TestPLEGLiveTimestampNeverFlags(t *testing.T) {
 // IS the stall signal — two consecutive stale scrapes latch.
 func TestPLEGStaleTimestampLatches(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = plegHistogram(e.Now.Add(-45*time.Second), 100, 0, 3, 100)
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())
@@ -286,7 +286,7 @@ func TestPLEGStaleTimestampLatches(t *testing.T) {
 // counted. Only NEW >5s relists after the baseline flag.
 func TestPLEGHistogramBaselineSeedsBeforeFlagging(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	// Node with 5 historical >5s relists — cumulative, not current.
 	e.MetricsBody = plegHistogram(e.Now, 95, 5, 30, 100)
 	for i := 0; i < 2; i++ {
@@ -311,7 +311,7 @@ func TestPLEGHistogramBaselineSeedsBeforeFlagging(t *testing.T) {
 // individually (impossible in practice — covers the avg half).
 func TestPLEGHistogramDeltaAvgLatches(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = plegHistogram(e.Now, 100, 0, 3, 100)
 	e.H.Cycle(context.Background()) // seed baseline
 	// Two consecutive scrapes of ~6s relists: delta avg 6.0 > 5
@@ -330,7 +330,7 @@ func TestPLEGHistogramDeltaAvgLatches(t *testing.T) {
 // rule as the other failed-probe paths.
 func TestPLEGScrapeErrorIsInconclusive(t *testing.T) {
 	e := fixture(t)
-	e.SDReply["is-active k0sworker.service"] = "active"
+	e.SDReply.Set("is-active k0sworker.service", "active")
 	e.MetricsBody = plegMetricsSlow(e.Now)
 	for i := 0; i < 2; i++ {
 		e.H.Cycle(context.Background())

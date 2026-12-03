@@ -17,7 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/latchdefs"
-	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/kubeutil"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/platform/hoststate"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/workerhygiene/wdeps"
 )
 
@@ -55,8 +55,8 @@ func countMatchingLines(re *regexp.Regexp, s string) int {
 	return n
 }
 
-// dashedHost delegates to kubeutil.DashedHost (state-apiserver-backend-stale-<dashed> keying).
-func dashedHost(addr string) string { return kubeutil.DashedHost(addr) }
+// dashedHost delegates to hoststate.DashedHost (state-apiserver-backend-stale-<dashed> keying).
+func dashedHost(addr string) string { return hoststate.DashedHost(addr) }
 
 // kubelet10250Alive runs the kubelet :10250 /healthz liveness series
 // — the shell's `curl -ks` retry loop. ANY HTTP response proves the

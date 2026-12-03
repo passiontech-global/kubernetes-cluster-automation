@@ -505,7 +505,7 @@ func TestOrphanCNINetnsConfirmedThenReaped(t *testing.T) {
 	wdepstest.WriteFile(t, orphan, "")
 	// A non-cni file must never be touched.
 	wdepstest.WriteFile(t, filepath.Join(dir, "keepme"), "")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce: wdepstest.PidsOf(), WorkerActive: true})
@@ -567,7 +567,7 @@ func TestOrphanCNINetnsLiveProcessProtected(t *testing.T) {
 	if err := os.Link(live, filepath.Join(nsdir, "net")); err != nil {
 		t.Fatalf("hardlink netns: %v", err)
 	}
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	for i := 0; i < 3; i++ {
 		wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(context.Background(), &wdeps.CycleEnv{
@@ -611,7 +611,7 @@ func TestOrphanCNINetnsUmountFailureKeepsMarker(t *testing.T) {
 	}
 
 	// The retry succeeds once systemd answers.
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 	e.Now = e.Now.Add(31 * time.Minute)
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce: wdepstest.PidsOf(), WorkerActive: true})
@@ -642,7 +642,7 @@ func TestOrphanCNINetnsReappearedResetsWindow(t *testing.T) {
 	dir := netnsFixture(t, e)
 	p := filepath.Join(dir, "cni-recycle")
 	wdepstest.WriteFile(t, p, "")
-	e.SDReply["umount"] = ""
+	e.SDReply.Set("umount", "")
 
 	wdepstest.Check[*guards.CNINetnsCheck](e.H, wdeps.CheckCNINetns).Run(context.Background(), &wdeps.CycleEnv{
 		PidsOnce: wdepstest.PidsOf(), WorkerActive: true})

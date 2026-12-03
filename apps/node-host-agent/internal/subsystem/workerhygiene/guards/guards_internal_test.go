@@ -750,8 +750,8 @@ func TestReapDeactivatingOrphanedScopes(t *testing.T) {
 	liveUnit := "cri-containerd-" + liveID + ".scope"
 	orphanUnit := "cri-containerd-" + orphanID + ".scope"
 	deactUnits := []string{liveUnit, orphanUnit}
-	f.SDReply["kill -s SIGKILL"] = ""
-	f.SDReply["stop cri-containerd-"] = ""
+	f.SDReply.Set("kill -s SIGKILL", "")
+	f.SDReply.Set("stop cri-containerd-", "")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "live"},
 		Status: corev1.PodStatus{
@@ -851,7 +851,7 @@ func TestScopesHoldLocalAction(t *testing.T) {
 	ce := &wdeps.CycleEnv{APIOK: true, WorkerActive: true}
 
 	// Clean sweep must not consult Coord.
-	f.SDReply["list-units"] = ""
+	f.SDReply.Set("list-units", "")
 	c.Run(ctx, ce)
 	if coordCalls != 0 {
 		t.Fatalf("clean systemd-scopes sweep called Coord %d times, want 0", coordCalls)
@@ -865,9 +865,9 @@ func TestScopesHoldLocalAction(t *testing.T) {
 	orphanFail := "cri-containerd-3333333333333333333333333333333333333333333333333333333333333333.scope"
 	c.deactStreak = 2
 	c.prevDeact = map[string]bool{orphanDeact: true}
-	f.SDReply["list-units"] = orphanFail + " loaded failed failed\n" +
-		orphanDeact + " deactivating stop-sigterm deactivating\n" +
-		orphanAband + " active abandoned abandoned\n"
+	f.SDReply.Set("list-units", orphanFail+" loaded failed failed\n"+
+		orphanDeact+" deactivating stop-sigterm deactivating\n"+
+		orphanAband+" active abandoned abandoned\n")
 	c.Run(ctx, ce)
 
 	if f.SDRan("reset-failed") || f.SDRan("kill -s SIGKILL") || f.SDRan("stop ") {
