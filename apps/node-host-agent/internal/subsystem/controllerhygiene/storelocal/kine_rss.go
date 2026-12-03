@@ -8,9 +8,12 @@
 //     topology AND at least one peer controller is healthy (peer /readyz
 //     responds AND quorum endpoints are not <2). Without a healthy peer,
 //     logs WARN (observe-only) and NEVER kills/restarts kine.
-//   - With a healthy peer and cooldown elapsed (last-kine-rss-heal, 1h):
-//     sends SIGTERM to embedded kine (k0s supervisor respawns it) or
-//     restarts kine.service on split hosts.
+//   - With a healthy peer, cooldown elapsed (last-kine-rss-heal, 1h), and
+//     KinePool.Mode == ModeEnforce: sends SIGTERM to embedded kine
+//     (k0s supervisor respawns it) or restarts kine.service on split
+//     hosts. ModeDryRun logs "DRY-RUN: would ..."; ModeOff (and unset
+//     modes) logs observe-only without killing, restarting, or spending
+//     the heal budget.
 package storelocal
 
 import (
@@ -27,6 +30,7 @@ const (
 	kineRSSHaGateLogKey = "kine-rss-ha-gate"
 	kineRSSCooldownKey  = "kine-rss-cooldown"
 	kineRSSHoldKey      = "kine-rss-hold"
+	kineRSSModeOffKey   = "kine-rss-mode-off"
 )
 
 // checkKineRSS evaluates kine process RSS and heals only when the HA
@@ -53,6 +57,7 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 		c.d.State.ClearSuspect(kineRSSHaGateLogKey)
 		c.d.State.ClearSuspect(kineRSSCooldownKey)
 		c.d.State.ClearSuspect(kineRSSHoldKey)
+		c.d.State.ClearSuspect(kineRSSModeOffKey)
 		return
 	}
 
@@ -110,7 +115,10 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 		return
 	}
 
-	if c.d.Cfg.KinePool.Mode == cdeps.ModeDryRun {
+	switch c.d.Cfg.KinePool.Mode {
+	case cdeps.ModeEnforce:
+		// Fall through to PID verification, budget spend, and signal/restart.
+	case cdeps.ModeDryRun:
 		if standalone {
 			c.d.State.AppendLog(fmt.Sprintf(
 				"DRY-RUN: would restart %s (pid=%d) — kine rss_mib=%d > %d x%d peer=%s healthy",
@@ -122,6 +130,17 @@ func (c *PoolCheck) checkKineRSS(ctx context.Context) {
 		}
 		c.d.State.ResetCounter(cdeps.FileCtrKineRSS)
 		c.d.Actions.WithLabelValues(cdeps.CheckKinePool, "dryrun_kine_rss").Inc()
+		return
+	default:
+		// ModeOff (and any unset/non-enforce mode): observe-only, never heal.
+		mode := c.d.Cfg.KinePool.Mode
+		if mode == "" {
+			mode = cdeps.ModeOff
+		}
+		c.d.State.SuspectLog(kineRSSModeOffKey, fmt.Sprintf(
+			"suspect: kine pid=%d rss_mib=%d > %d (%dx) peer=%s healthy — observe-only (mode=%s), heal suppressed",
+			kpid, rssMiB, maxRSSMiB, n, peer, mode),
+			c.d.Cfg.SuspectLogCadence)
 		return
 	}
 

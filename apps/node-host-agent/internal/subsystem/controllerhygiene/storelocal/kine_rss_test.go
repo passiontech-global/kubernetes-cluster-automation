@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/subsystem/controllerhygiene/cdeps"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-host-agent/internal/testutil"
 )
 
@@ -59,6 +60,7 @@ func TestKineRSSSingleControllerObserveOnlyNoKill(t *testing.T) {
 
 func TestKineRSSHAHealthyPeerEmbeddedSIGTERM(t *testing.T) {
 	e := fixture(t)
+	e.H.Cfg.KinePool.Mode = cdeps.ModeEnforce
 	e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
 	e.Alive["https://10.0.0.2:6443/readyz"] = true
 	e.EPReady = map[string]int{"10.0.0.2:6443": 2}
@@ -86,6 +88,7 @@ func TestKineRSSHAHealthyPeerEmbeddedSIGTERM(t *testing.T) {
 
 func TestKineRSSHAHealthyPeerStandaloneRestartsKineService(t *testing.T) {
 	e := fixture(t)
+	e.H.Cfg.KinePool.Mode = cdeps.ModeEnforce
 	e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
 	e.Alive["https://10.0.0.2:6443/readyz"] = true
 	e.EPReady = map[string]int{"10.0.0.2:6443": 2}
@@ -154,6 +157,7 @@ func TestKineRSSHADeadPeerBlocksKill(t *testing.T) {
 
 func TestKineRSSCooldownRespected(t *testing.T) {
 	e := fixture(t)
+	e.H.Cfg.KinePool.Mode = cdeps.ModeEnforce
 	e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
 	e.Alive["https://10.0.0.2:6443/readyz"] = true
 	e.EPReady = map[string]int{"10.0.0.2:6443": 2}
@@ -220,4 +224,57 @@ func TestKineRSSDisabledAndTransientSpike(t *testing.T) {
 			t.Fatalf("transient spike killed kine: %v", e.Kills)
 		}
 	})
+}
+
+// ModeOff tracks the streak and logs observe-only without killing,
+// restarting, or spending the heal cooldown budget even when the HA peer
+// gate is healthy.
+func TestKineRSSModeOffObserveOnlyNoKill(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		standalone bool
+	}{
+		{name: "embedded"},
+		{name: "standalone", standalone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fixture(t)
+			e.H.Cfg.KinePool.Mode = cdeps.ModeOff
+			e.H.Cfg.CPHealthFn = func(context.Context, string) bool { return true }
+			e.Alive["https://10.0.0.2:6443/readyz"] = true
+			e.EPReady = map[string]int{"10.0.0.2:6443": 2}
+			e.MkProc(t, 2001, "kine",
+				[]string{"kine", "--endpoint=postgres://10.0.0.9:6432/kine"}, 1000)
+			if tc.standalone {
+				testutil.WriteFile(t, filepath.Join(e.Proc, "2001", "cgroup"),
+					"0::/system.slice/kine.service\n")
+			}
+			e.SetProcRSS(t, 2001, kineLeak2850MiB)
+
+			for range 4 {
+				e.H.Cycle(context.Background())
+			}
+			if len(e.Kills) != 0 || e.RstN() != 0 {
+				t.Fatalf("%s: ModeOff mutated kine: kills=%v rst=%d",
+					tc.name, e.Kills, e.RstN())
+			}
+			if got := e.H.State.Epoch(filepath.Join(e.State, cdeps.FileRateKineRSSHeal)); got != 0 {
+				t.Fatalf("%s: ModeOff spent heal cooldown budget: %d", tc.name, got)
+			}
+			if got := e.H.State.Counter(cdeps.FileCtrKineRSS); got != 4 {
+				t.Fatalf("%s: FileCtrKineRSS=%d want 4", tc.name, got)
+			}
+			if n := e.CountLogLines("observe-only (mode=off)"); n != 1 {
+				t.Fatalf("%s: observe-only log count=%d want 1:\n%s",
+					tc.name, n, e.LogLines())
+			}
+
+			// Dropping back under MaxRSSMiB clears the counter and suspect key.
+			e.SetProcRSS(t, 2001, 512<<20)
+			e.H.Cycle(context.Background())
+			if got := e.H.State.Counter(cdeps.FileCtrKineRSS); got != 0 {
+				t.Fatalf("%s: FileCtrKineRSS after recovery=%d want 0", tc.name, got)
+			}
+		})
+	}
 }
