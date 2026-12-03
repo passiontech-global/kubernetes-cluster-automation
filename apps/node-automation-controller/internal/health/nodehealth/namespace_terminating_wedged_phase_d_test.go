@@ -30,8 +30,7 @@ func TestMaybeStripFinalizersFromPartialMetadata(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[fooGVR] = "FooList"
 	dyn := testutil.NewFakeDyn(kinds, foo)
-	p := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t,
-		testProberDyn(fake.NewSimpleClientset(), dyn))
+	p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
 
 	pom := &metav1.PartialObjectMetadata{
 		TypeMeta: metav1.TypeMeta{
@@ -47,12 +46,12 @@ func TestMaybeStripFinalizersFromPartialMetadata(t *testing.T) {
 			DeletionTimestamp: foo.GetDeletionTimestamp(),
 		},
 	}
-	stripped, attempted := p.maybeStripFinalizers(ctx, logr.Discard(), fooGVR, pom)
+	stripped, attempted := p.maybeStripFinalizers(t.Context(), logr.Discard(), fooGVR, pom)
 	if !stripped || !attempted {
 		t.Fatalf("partial-metadata strip = (%v,%v), want (true,true)", stripped, attempted)
 	}
 	got, err := dyn.Resource(fooGVR).Namespace("dead-ns").
-		Get(ctx, "foo-pom", metav1.GetOptions{})
+		Get(t.Context(), "foo-pom", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +84,10 @@ func TestMaybeStripFinalizersRaceResponsesKeepGrant(t *testing.T) {
 				func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, tc.err
 				})
-			p := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t,
-				testProberDyn(fake.NewSimpleClientset(), dyn))
+			p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
 			before := testutil.QueueErrorCount(t, p.Name)
 
-			stripped, attempted := p.maybeStripFinalizers(ctx, logr.Discard(), fooGVR, foo)
+			stripped, attempted := p.maybeStripFinalizers(t.Context(), logr.Discard(), fooGVR, foo)
 			if stripped || !attempted {
 				t.Fatalf("race patch = (%v,%v), want (false,true)", stripped, attempted)
 			}
@@ -108,10 +106,9 @@ func TestMaybeStripFinalizersNoCandidateNotAttempted(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[fooGVR] = "FooList"
 	dyn := testutil.NewFakeDyn(kinds, foo)
-	p := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t,
-		testProberDyn(fake.NewSimpleClientset(), dyn))
+	p := NewNamespaceTerminatingWedgedCheck(probetest.NewDeps(fake.NewSimpleClientset(), dyn)).(*namespaceTerminatingWedgedCheck)
 
-	stripped, attempted := p.maybeStripFinalizers(ctx, logr.Discard(), fooGVR, foo)
+	stripped, attempted := p.maybeStripFinalizers(t.Context(), logr.Discard(), fooGVR, foo)
 	if stripped || attempted {
 		t.Fatalf("protected-only object = (%v,%v), want (false,false)", stripped, attempted)
 	}

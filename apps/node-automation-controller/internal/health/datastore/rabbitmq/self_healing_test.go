@@ -87,7 +87,8 @@ func TestCheckRabbitMQSuspendedHeals(t *testing.T) {
 	peer1 := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer1, peer2)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
 	before := func() float64 {
 		m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
@@ -102,21 +103,21 @@ func TestCheckRabbitMQSuspendedHeals(t *testing.T) {
 	})
 
 	// First sighting — tracked, quiet, pod kept.
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen suspended pod must pass: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted before the 10m window")
 	}
 
 	at := base.Add(11 * time.Minute)
 	p.Now = func() time.Time { return at }
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended >=10m with quorum safe must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("suspended pod must be deleted, err=%v", err)
 	}
 	m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
@@ -152,17 +153,17 @@ func TestCheckRabbitMQSuspendedRestartResume(t *testing.T) {
 	peer1 := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer1, peer2)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 	t.Cleanup(func() {
 		rabbitMQSuspendedHealsTotal.DeleteLabelValues("mq", "rabbitmq-0")
 	})
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewRabbitMQSuspendedCheck(p)); res.Pass {
 		t.Fatal("persisted suspended window past 10m must FAIL on the first sweep")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("resumed window must heal on the first sweep, err=%v", err)
 	}
 }
@@ -181,16 +182,17 @@ func TestCheckRabbitMQSuspendedQuorumUnsafe(t *testing.T) {
 	stuck := shRabbitPod("mq", "rabbitmq-0", "u0", true, false)
 	peerDown := shRabbitPod("mq", "rabbitmq-1", "u1", true, false) // also unready
 	cs := fake.NewSimpleClientset(sts, stuck, peerDown)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended pod must still FAIL — quorum gate only blocks the heal")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted with a peer down — quorum unsafe")
 	}
 }
@@ -202,16 +204,17 @@ func TestCheckRabbitMQSuspendedNoSTSOwner(t *testing.T) {
 	stuck := shRabbitPod("mq", "rabbitmq-0", "u0", true, false)
 	stuck.OwnerReferences = nil // bare pod — no quorum chain
 	cs := fake.NewSimpleClientset(stuck)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended pod must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted with no StatefulSet owner — quorum unverifiable")
 	}
 }
@@ -229,18 +232,19 @@ func TestCheckRabbitMQSuspendedCooldown(t *testing.T) {
 	stuck := shRabbitPod("mq", "rabbitmq-0", "u0", true, false)
 	peer := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbHealed.
+	chk.rbHealed.
 		Stamp("mq/rabbitmq-0", base.Add(-10*time.Minute))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended pod must FAIL even inside the heal cooldown")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted inside the 30m heal cooldown")
 	}
 }
@@ -263,14 +267,14 @@ func TestCheckRabbitMQSuspendedPrunesAbsentPodCounterSeries(t *testing.T) {
 	peer1 := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer1, peer2)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 	t.Cleanup(func() {
 		rabbitMQSuspendedHealsTotal.DeleteLabelValues("mq", "rabbitmq-0")
 	})
 
-	chk := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p)
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
 		map[string]string{"namespace": "mq", "pod": "rabbitmq-0"}); m == nil {
 		t.Fatal("expected heals counter series present after heal")
@@ -278,7 +282,7 @@ func TestCheckRabbitMQSuspendedPrunesAbsentPodCounterSeries(t *testing.T) {
 
 	// Next sweep with rabbitmq-0 absent must prune the CounterVec series.
 	p.Now = func() time.Time { return base.Add(2 * time.Minute) }
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_rabbitmq_suspended_heals_total",
 		map[string]string{"namespace": "mq", "pod": "rabbitmq-0"}); m != nil {
 		t.Fatalf("expected absent pod CounterVec series deleted, got %v", m)

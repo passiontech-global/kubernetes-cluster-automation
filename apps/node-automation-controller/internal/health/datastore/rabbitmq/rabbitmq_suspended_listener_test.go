@@ -48,16 +48,17 @@ func TestCheckRabbitMQSuspendedUnderCountUnsafe(t *testing.T) {
 	stuck := shRabbitPod("mq", "rabbitmq-0", "u0", true, false)
 	peer := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	cs := fake.NewSimpleClientset(sts, stuck, peer)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended pod must still FAIL — the quorum gate only blocks the heal")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted while live pods < spec.replicas — quorum unproven")
 	}
 }
@@ -74,16 +75,17 @@ func TestCheckRabbitMQSuspendedUnreadySiblingUnsafe(t *testing.T) {
 	starting := shRabbitPod("mq", "rabbitmq-2", "u2", true, false)
 	starting.Status.ContainerStatuses[0].Started = nil // still launching
 	cs := fake.NewSimpleClientset(sts, stuck, peer, starting)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("suspended pod must FAIL — only the heal is gated")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted with an unready sibling — quorum unsafe")
 	}
 }
@@ -100,16 +102,17 @@ func TestCheckRabbitMQSuspendedMaintenanceDefers(t *testing.T) {
 	peer1 := shRabbitPod("mq", "rabbitmq-1", "u1", true, true)
 	peer2 := shRabbitPod("mq", "rabbitmq-2", "u2", true, true)
 	cs := fake.NewSimpleClientset(cordoned, sts, stuck, peer1, peer2)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewRabbitMQSuspendedCheck(p).(*rabbitMQSuspendedCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).rbSuspendedSince.
+	chk.rbSuspendedSince.
 		Observe("mq/rabbitmq-0/u0", base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("maintenance must defer the heal, not the detection")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("suspended pod deleted during maintenance")
 	}
 }
@@ -123,8 +126,8 @@ func TestCheckRabbitMQSuspendedPodListInfra(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQSuspendedCheck(p))
 	if res.Infra == nil {
 		t.Fatal("a pod list failure must mark the check infra-failed")
 	}
@@ -142,8 +145,8 @@ func TestRabbitSuspendedTerminatingIgnored(t *testing.T) {
 	}
 	// And end-to-end: a terminating pod is not even tracked.
 	cs := fake.NewSimpleClientset(pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*rabbitMQSuspendedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewRabbitMQSuspendedCheck(p)); !res.Pass {
 		t.Fatalf("terminating pod must keep the check quiet: %+v", res)
 	}
 }

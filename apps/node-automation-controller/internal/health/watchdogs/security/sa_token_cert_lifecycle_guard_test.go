@@ -109,7 +109,7 @@ func TestSATokenCertGuardPresenceGateAndPromUnavailable(t *testing.T) {
 				d.Cfg.HTTPContent.URL = ""
 				probetest.FreezeNow(d, now)
 				chk := NewSATokenCertLifecycleGuardCheck(d)
-				res := probetest.RunCheck(ctx, d, chk)
+				res := probetest.Drive(t, t.Context(), d, chk)
 				if !res.Pass || res.Infra != nil {
 					t.Fatalf("Run = %+v, want Pass=true Infra=nil", res)
 				}
@@ -125,7 +125,7 @@ func TestSATokenCertGuardPresenceGateAndPromUnavailable(t *testing.T) {
 		d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 		probetest.FreezeNow(d, now)
 		chk := NewSATokenCertLifecycleGuardCheck(d)
-		res := probetest.RunCheck(ctx, d, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected Pass=false Infra!=nil when Prom configured & unreachable, got %+v", res)
 		}
@@ -155,7 +155,7 @@ func TestSATokenCertGuardPCRPendingDeniedAndRecovery(t *testing.T) {
 	probetest.FreezeNow(d, base)
 
 	chk := NewSATokenCertLifecycleGuardCheck(d)
-	res := probetest.RunCheck(ctx, d, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failure for stuck/denied PCRs, got %+v", res)
 	}
@@ -174,7 +174,7 @@ func TestSATokenCertGuardPCRPendingDeniedAndRecovery(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 2 {
 		t.Fatalf("expected 2 PodCertificateRequestStuck events, got %d err=%v", len(evs.Items), err)
 	}
@@ -185,14 +185,14 @@ func TestSATokenCertGuardPCRPendingDeniedAndRecovery(t *testing.T) {
 	}
 
 	// Mark stuck PCR Issued and delete denied PCR -> clean pass & gauge pruned.
-	_ = dyn.Resource(saTokenCertPCRGVRs[0]).Namespace("apps").Delete(ctx, "pcr-denied", metav1.DeleteOptions{})
+	_ = dyn.Resource(saTokenCertPCRGVRs[0]).Namespace("apps").Delete(t.Context(), "pcr-denied", metav1.DeleteOptions{})
 	pcrFixed := saTokenCertMakePCR("v1beta1", "apps", "pcr-stuck", base.Add(-12*time.Minute), map[string]any{
 		"type":   "Issued",
 		"status": "True",
 	})
-	_, _ = dyn.Resource(saTokenCertPCRGVRs[0]).Namespace("apps").Update(ctx, pcrFixed, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(saTokenCertPCRGVRs[0]).Namespace("apps").Update(t.Context(), pcrFixed, metav1.UpdateOptions{})
 	probetest.FreezeNow(d, base.Add(2*time.Minute))
-	res2 := probetest.RunCheck(ctx, d, chk)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
 	if !res2.Pass {
 		t.Fatalf("expected pass after PCRs resolved, got %+v", res2)
 	}
@@ -278,7 +278,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 
 	// Sweep 1: <15m -> Pass (warming up in FirstSeenLedger).
 	probetest.FreezeNow(d, base)
-	if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 		t.Fatalf("sweep 1 before 15m expected pass, got %+v", res)
 	}
 
@@ -289,7 +289,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 	heal.SetDryRunHook(func(sig heal.DryRunSignal) { drSignals = append(drSignals, sig) })
 	t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
-	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(ctx, d))
+	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d))
 	res2 := chk.Run(sctxDR)
 	probetest.VerifySweep(sctxDR)
 	if res2.Pass {
@@ -305,7 +305,7 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 	// Sweep 3 live -> evicts ONLY 1 oldest eligible controller-owned pod (api-old), leaving standalone, Job, api-new, api-optout, api-db, sys-pod untouched.
 	t3 := base.Add(17 * time.Minute)
 	probetest.FreezeNow(d, t3)
-	res3 := probetest.RunCheck(ctx, d, chk)
+	res3 := probetest.Drive(t, t.Context(), d, chk)
 	if res3.Pass {
 		t.Fatalf("sweep 3 expected failure")
 	}
@@ -323,13 +323,13 @@ func TestSATokenCertGuard401TrapAndOptInBounceAndGuardrails(t *testing.T) {
 		{"apps", "api-db"},
 		{"kube-system", "sys-pod"},
 	} {
-		if _, err := cs.CoreV1().Pods(kept.ns).Get(ctx, kept.name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods(kept.ns).Get(t.Context(), kept.name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("pod %s/%s should not be deleted: %v", kept.ns, kept.name, err)
 		}
 	}
 
 	// Verify SAToken401Trap event emitted.
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
@@ -382,9 +382,9 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 	dOff.HTTPClient = srv.Client()
 	chkOff := NewSATokenCertLifecycleGuardCheck(dOff)
 	probetest.FreezeNow(dOff, base)
-	_ = probetest.RunCheck(ctx, dOff, chkOff)
+	_ = probetest.Drive(t, t.Context(), dOff, chkOff)
 	probetest.FreezeNow(dOff, base.Add(16*time.Minute))
-	_ = probetest.RunCheck(ctx, dOff, chkOff)
+	_ = probetest.Drive(t, t.Context(), dOff, chkOff)
 	if len(evOff) != 0 {
 		t.Fatalf("default bounce=false must not evict plain-pod: %v", evOff)
 	}
@@ -418,11 +418,11 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 	dOn.HTTPClient = srv.Client()
 	chkOn := NewSATokenCertLifecycleGuardCheck(dOn)
 	probetest.FreezeNow(dOn, base)
-	_ = probetest.RunCheck(ctx, dOn, chkOn)
+	_ = probetest.Drive(t, t.Context(), dOn, chkOn)
 
 	// Sweep 2: 429 PDB refusal -> refunds budget and TargetBreaker.
 	probetest.FreezeNow(dOn, base.Add(16*time.Minute))
-	_ = probetest.RunCheck(ctx, dOn, chkOn)
+	_ = probetest.Drive(t, t.Context(), dOn, chkOn)
 	if len(evOn) != 0 {
 		t.Fatalf("expected 0 evictions on PDB 429, got %v", evOn)
 	}
@@ -430,7 +430,7 @@ func TestSATokenCertGuardEnvEnabledAndDefaultOff(t *testing.T) {
 	// Sweep 3: PDB clears -> refunded budget & TargetBreaker allow eviction.
 	pdbRefuse = false
 	probetest.FreezeNow(dOn, base.Add(17*time.Minute))
-	_ = probetest.RunCheck(ctx, dOn, chkOn)
+	_ = probetest.Drive(t, t.Context(), dOn, chkOn)
 	if len(evOn) != 1 || evOn[0] != "apps/plain-pod" {
 		t.Fatalf("env bounce=true should evict plain-pod after PDB clears, got %v", evOn)
 	}
@@ -458,7 +458,7 @@ func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testin
 
 	// Sweep 1: observe SA 401 -> seeds "sa401/apps/sticky-sa" in firstSeen.
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base); !ok {
 		t.Fatal("expected sa401/apps/sticky-sa seeded in firstSeen after sweep 1")
 	}
@@ -466,7 +466,7 @@ func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testin
 	// Sweep 2: PromEndpointCtx fails (e.g., circuit open / temporarily unavailable) -> must NOT wipe sa401/ keys.
 	d.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(d, base.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 	if _, ok := chk.firstSeen.Seen("sa401/apps/sticky-sa", base.Add(5*time.Minute)); !ok {
 		t.Fatal("PromEndpointCtx failure wiped sa401/ key from firstSeen (B15)")
 	}
@@ -474,7 +474,7 @@ func TestSATokenCertGuardPreservesFirstSeenWhenPromEndpointUnavailable(t *testin
 	// Sweep 3 at T+16m: Prom recovers -> immediately triggers 401 trap using preserved firstSeen!
 	d.Cfg.HTTPContent.URL = srv.URL
 	probetest.FreezeNow(d, base.Add(16*time.Minute))
-	res := probetest.RunCheck(ctx, d, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass {
 		t.Fatal("expected immediate 401 failure after Prom recovery with preserved firstSeen")
 	}

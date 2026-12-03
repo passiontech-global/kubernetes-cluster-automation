@@ -55,10 +55,11 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 
 	t.Run("CRD absent returns clean Pass", func(t *testing.T) {
 		draResourceSliceStaleGauge.Reset()
-		p := testProberDyn(fake.NewSimpleClientset(), testutil.NewDynamicClient())
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
-		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPDraClaimWedgeGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("expected clean Pass when CRDs empty, got %+v", res)
 		}
 	})
@@ -70,18 +71,18 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		rs := makeTestResourceSlice("gpu-slice-dead", "uid-slice-1", "gpu.example.com", "dead-node-1", base.Add(-time.Hour))
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewDynamicClient(rs)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPDraClaimWedgeGuardCheck
 		// T0: arms FirstSeen, passes.
-		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("T0 expected Pass (arming), got %+v", res)
 		}
 
 		// T0 + 16m: 1st confirmed stale sweep -> flags metric/event, streak=1 (not deleted yet).
-		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatalf("T0+16m expected FAIL, got %+v", res1)
 		}
@@ -89,14 +90,14 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 			map[string]string{"driver": "gpu.example.com", "node": "dead-node-1", "reason": draSliceReasonNodeMissing}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected stale slice metric=1, got %v", g)
 		}
-		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(ctx, "gpu-slice-dead", metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(t.Context(), "gpu-slice-dead", metav1.GetOptions{}); err != nil {
 			t.Fatalf("slice should not be deleted on sweep 1, err=%v", err)
 		}
 
 		// T0 + 21m: 2nd confirmed stale sweep + live Nodes.Get NotFound -> deleted!
-		probetest.FreezeNow(p.Deps, base.Add(21*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
-		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(ctx, "gpu-slice-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		probetest.FreezeNow(p, base.Add(21*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(t.Context(), "gpu-slice-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected ResourceSlice deleted on 2nd sweep, err=%v", err)
 		}
 	})
@@ -121,18 +122,18 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		rs := makeTestResourceSlice("gpu-slice-oos", "uid-slice-2", "gpu.example.com", "oos-node-1", base.Add(-time.Hour))
 		cs := fake.NewSimpleClientset(oosNode)
 		dyn := testutil.NewDynamicClient(rs)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
-
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPDraClaimWedgeGuardCheck
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatalf("expected FAIL for out-of-service node slice, got %+v", res1)
 		}
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		// Remediation disabled -> slice must remain.
-		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(ctx, "gpu-slice-oos", metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(resourcev1.SchemeGroupVersion.WithResource("resourceslices")).Get(t.Context(), "gpu-slice-oos", metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected slice preserved when remediation disabled, err=%v", err)
 		}
 	})
@@ -174,11 +175,11 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		rs := makeTestResourceSlice("gpu-slice-live", "uid-slice-3", "gpu.example.com", liveNode.Name, base.Add(-time.Hour))
 		cs := fake.NewSimpleClientset(liveNode, ds, driverPod)
 		dyn := testutil.NewDynamicClient(rs)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPDraClaimWedgeGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for unready DRA driver pod, got %+v", res)
 		}
@@ -186,7 +187,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 			map[string]string{"driver": "gpu.example.com", "node": liveNode.Name, "reason": draSliceReasonDriverPod}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected driver_pod_not_ready metric=1, got %v", g)
 		}
-		if _, err := cs.CoreV1().Pods("dra-system").Get(ctx, driverPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("dra-system").Get(t.Context(), driverPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected unready DRA driver pod deleted, err=%v", err)
 		}
 	})
@@ -195,7 +196,6 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		draClaimWedgedGauge.Reset()
 		draResourceSliceStaleGauge.Reset()
 
-		ctx := t.Context()
 		liveNode := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: "gpu-live-2"},
 			Status: corev1.NodeStatus{
@@ -228,12 +228,13 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		rs := makeTestResourceSlice("gpu-slice-hold", "uid-slice-hold", "gpu.example.com", liveNode.Name, base.Add(-time.Hour))
 		cs := fake.NewSimpleClientset(liveNode, ds, driverPod)
 		dyn := testutil.NewDynamicClient(rs)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*draClaimWedgeGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPDraClaimWedgeGuardCheck := NewDRAClaimWedgeGuardCheck(p).(*draClaimWedgeGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPDraClaimWedgeGuardCheck
 		chk.sliceRemediateEnabled = false
 
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("sweep 1 expected FAIL for unready DRA driver pod, got %+v", res)
 		}
 		if g := probetest.FindMetric(t, "node_automation_dra_resourceslice_stale",
@@ -249,7 +250,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Infra == nil {
 			t.Fatalf("sweep 2 expected Infra error on ResourceClaim failure, got %+v", res2)
 		}
@@ -271,7 +272,7 @@ func TestDRAResourceSliceGuard(t *testing.T) {
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewInternalError(errors.New("pod list blip"))
 		})
-		res3 := probetest.RunCheck(ctx, p.Deps, chk)
+		res3 := probetest.Drive(t, t.Context(), p, chk)
 		if res3.Infra == nil {
 			t.Fatalf("sweep 3 expected Infra error on AllPods failure, got %+v", res3)
 		}

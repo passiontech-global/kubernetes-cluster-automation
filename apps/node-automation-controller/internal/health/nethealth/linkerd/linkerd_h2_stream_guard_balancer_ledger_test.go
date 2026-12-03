@@ -65,17 +65,17 @@ func TestLinkerdBalancerPartialRecoveryKeepsGauge(t *testing.T) {
 		}
 		return out
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first-seen wedges must pass (inside window): %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("two persisted wedges must fail")
 	}
 	m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
@@ -90,11 +90,11 @@ func TestLinkerdBalancerPartialRecoveryKeepsGauge(t *testing.T) {
 	// One of the two targets recovers: the still-wedged target must
 	// keep the pod's series — the ledger prune must not delete it.
 	targets = targets[:1]
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("the surviving wedge must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("sibling-less pod must not be deleted: %v", err)
 	}
 	m = probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
@@ -136,31 +136,31 @@ func TestLinkerdBalancerHealSuppressedDuringNebulaPartition(t *testing.T) {
 			Value: 2,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 	})
 
 	// Stamp heartbeat inside the frozen clock window.
 	isolatedNode.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(base)
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, isolatedNode, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), isolatedNode, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	later := base.Add(linkerdBalancerWedgeMinAge + time.Minute)
 	isolatedNode.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(later)
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, isolatedNode, metav1.UpdateOptions{})
-	probetest.FreezeNow(p.Deps, later)
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), isolatedNode, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, later)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("persisted wedge must still report FAIL for visibility during partition")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod was deleted despite active NebulaIsolated partition: %v", err)
 	}
 }

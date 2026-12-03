@@ -45,12 +45,12 @@ var apfTestCfg = apfShieldConfig{
 func TestAPFSelfHealShieldCreatesMissing(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	p := apfShieldCheck(t, cs, apfTestCfg)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if res.Pass {
 		t.Fatalf("missing shield objects must fail this sweep: %+v", res)
 	}
 	plc, err := cs.FlowcontrolV1().PriorityLevelConfigurations().
-		Get(ctx, apfShieldPLCName, metav1.GetOptions{})
+		Get(t.Context(), apfShieldPLCName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("PLC not created: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestAPFSelfHealShieldCreatesMissing(t *testing.T) {
 		t.Fatalf("PLC spec not converged: %+v", plc.Spec)
 	}
 	fs, err := cs.FlowcontrolV1().FlowSchemas().
-		Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{})
+		Get(t.Context(), apfShieldFlowSchemaName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("FlowSchema not created: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestAPFSelfHealShieldCreatesMissing(t *testing.T) {
 		writes++
 		return false, nil, nil
 	})
-	res = p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res = probetest.Drive(t, t.Context(), p.Deps, p)
 	if !res.Pass {
 		t.Fatalf("converged shield must pass: %+v", res)
 	}
@@ -148,20 +148,20 @@ func TestAPFSelfHealShieldRepairsDrift(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(badPLC, badFS)
 	p := apfShieldCheck(t, cs, apfTestCfg)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if res.Pass {
 		t.Fatal("drifted shield must fail — objects were divergent at read")
 	}
 	// The repair already landed during the same Run — verify objects.
 	plc, _ := cs.FlowcontrolV1().PriorityLevelConfigurations().
-		Get(ctx, apfShieldPLCName, metav1.GetOptions{})
+		Get(t.Context(), apfShieldPLCName, metav1.GetOptions{})
 	if *plc.Spec.Limited.NominalConcurrencyShares != 40 ||
 		*plc.Spec.Limited.LendablePercent != 50 ||
 		plc.Spec.Limited.LimitResponse.Type != flowcontrolv1.LimitResponseTypeQueue {
 		t.Fatalf("PLC not repaired: %+v", plc.Spec)
 	}
 	fs, _ := cs.FlowcontrolV1().FlowSchemas().
-		Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{})
+		Get(t.Context(), apfShieldFlowSchemaName, metav1.GetOptions{})
 	if fs.Spec.MatchingPrecedence != 550 ||
 		fs.Spec.PriorityLevelConfiguration.Name != apfShieldPLCName ||
 		len(fs.Spec.Rules) != 1 || len(fs.Spec.Rules[0].Subjects) != 6 {
@@ -175,16 +175,16 @@ func TestAPFSelfHealShieldReportOnly(t *testing.T) {
 	cfg := apfTestCfg
 	cfg.enforce = false
 	p := apfShieldCheck(t, cs, cfg)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if res.Pass {
 		t.Fatal("missing shield must fail even in report-only mode")
 	}
 	if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().
-		Get(ctx, apfShieldPLCName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), apfShieldPLCName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("report-only mode created the PLC")
 	}
 	if _, err := cs.FlowcontrolV1().FlowSchemas().
-		Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), apfShieldFlowSchemaName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("report-only mode created the FlowSchema")
 	}
 }
@@ -208,7 +208,7 @@ func TestAPFSelfHealShieldForbiddenDegrades(t *testing.T) {
 				apfShieldFlowSchemaName, nil)
 		})
 	p := apfShieldCheck(t, cs, apfTestCfg)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if !res.Pass {
 		t.Fatalf("forbidden writes must PASS gracefully (degraded=0): %+v", res)
 	}
@@ -249,12 +249,12 @@ func TestAPFSelfHealShieldFluxGate(t *testing.T) {
 		}
 	}
 	p := apfShieldCheck(t, cs, apfTestCfg)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if res.Pass {
 		t.Fatal("flux-gated drift must fail")
 	}
 	fs, _ := cs.FlowcontrolV1().FlowSchemas().
-		Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{})
+		Get(t.Context(), apfShieldFlowSchemaName, metav1.GetOptions{})
 	if fs.Spec.MatchingPrecedence != 9000 {
 		t.Fatal("flux-gated update was not skipped")
 	}
@@ -308,7 +308,7 @@ func TestAPFSelfHealShieldDeferredDuringMaintenance(t *testing.T) {
 
 	p := apfShieldCheck(t, cs, apfTestCfg)
 	probetest.FreezeNow(p.Deps, now)
-	res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p.Deps, p)
 	if res.Pass || !strings.Contains(res.Why, "maintenance active") {
 		t.Fatalf("expected FAIL noting maintenance active, got %+v", res)
 	}
@@ -326,17 +326,17 @@ func TestAPFSelfHealShieldSharedGrantAndRaceRefunds(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		p := apfShieldCheck(t, cs, apfTestCfg)
 		probetest.FreezeNow(p.Deps, now)
-		res := p.Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p.Deps, p)
 		if res.Pass {
 			t.Fatal("missing shield objects must report degraded on create sweep")
 		}
-		if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(ctx, apfShieldPLCName, metav1.GetOptions{}); err != nil {
+		if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(t.Context(), apfShieldPLCName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("PLC not created under 1-grant budget: %v", err)
 		}
-		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(ctx, apfShieldFlowSchemaName, metav1.GetOptions{}); err != nil {
+		if _, err := cs.FlowcontrolV1().FlowSchemas().Get(t.Context(), apfShieldFlowSchemaName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("FlowSchema not created under shared 1-grant budget: %v", err)
 		}
-		if proceed, _ := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: now}); proceed {
+		if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after", Now: now}); proceed {
 			t.Fatal("expected single budget grant to be consumed after creating both objects")
 		}
 	})
@@ -424,9 +424,9 @@ func TestAPFSelfHealShieldSharedGrantAndRaceRefunds(t *testing.T) {
 			})
 			p := apfShieldCheck(t, cs, apfTestCfg)
 			probetest.FreezeNow(p.Deps, now)
-			_ = p.Run(probetest.SweepCtx(ctx, p.Deps))
+			_ = probetest.Drive(t, t.Context(), p.Deps, p)
 
-			gotSlot, unverifiable := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "post", Now: now})
+			gotSlot, unverifiable := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "post", Now: now})
 			if unverifiable || gotSlot != tc.wantRefund {
 				t.Fatalf("post-sweep budget slot = (avail=%v, unv=%v), want (avail=%v, unv=false)", gotSlot, unverifiable, tc.wantRefund)
 			}

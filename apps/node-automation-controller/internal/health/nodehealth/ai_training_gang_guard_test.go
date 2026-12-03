@@ -127,7 +127,7 @@ func TestAITrainingGangGuardStrictPresenceGate(t *testing.T) {
 				probetest.FreezeNow(d, now)
 
 				chk := NewAITrainingGangGuardCheck(d)
-				res := probetest.RunCheck(ctx, d, chk)
+				res := probetest.Drive(t, t.Context(), d, chk)
 				if !res.Pass || res.Infra != nil {
 					t.Fatalf("expected Pass=true Infra=nil when all 3 CRDs absent, got %+v", res)
 				}
@@ -151,7 +151,7 @@ func TestAITrainingGangGuardStrictPresenceGate(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, now)
 		chk := NewAITrainingGangGuardCheck(d)
-		res := probetest.RunCheck(ctx, d, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true when only completed JobSet exists, got %+v", res)
 		}
@@ -201,7 +201,7 @@ func TestAITrainingGangGuardDetectionAcrossAllThreeCRDs(t *testing.T) {
 	probetest.FreezeNow(d, base)
 
 	chk := NewAITrainingGangGuardCheck(d)
-	res := probetest.RunCheck(ctx, d, chk)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failure for deadlocked gangs, got %+v", res)
 	}
@@ -221,7 +221,7 @@ func TestAITrainingGangGuardDetectionAcrossAllThreeCRDs(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("ml").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("ml").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 3 {
 		t.Fatalf("expected 3 %s events, got %d err=%v", aiGangEventReason, len(evs.Items), err)
 	}
@@ -262,7 +262,7 @@ func TestAITrainingGangGuardOptInEvictionAndDryRunGuardrails(t *testing.T) {
 		t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
 		chk := NewAITrainingGangGuardCheck(d)
-		res := probetest.RunCheck(ctx, d, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("expected deadlock failure")
 		}
@@ -281,7 +281,7 @@ func TestAITrainingGangGuardOptInEvictionAndDryRunGuardrails(t *testing.T) {
 		d2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(aiGangListKinds(), ptCR.DeepCopy()))
 		probetest.FreezeNow(d2, base)
 		chk2 := NewAITrainingGangGuardCheck(d2)
-		sctxDR := heal.WithForceDryRun(probetest.SweepCtx(ctx, d2))
+		sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d2))
 		_ = chk2.Run(sctxDR)
 		probetest.VerifySweep(sctxDR)
 		if len(signals) != 1 || signals[0].Action != "evict-pod" {
@@ -305,7 +305,7 @@ func TestAITrainingGangGuardOptInEvictionAndDryRunGuardrails(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewAITrainingGangGuardCheck(d)
 
-		res := probetest.RunCheck(ctx, d, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("expected deadlock failure")
 		}
@@ -328,7 +328,7 @@ func TestAITrainingGangGuardOptInEvictionAndDryRunGuardrails(t *testing.T) {
 		dHold := probetest.NewDeps(csHold, testutil.NewFakeDyn(aiGangListKinds(), ptCR.DeepCopy()))
 		probetest.FreezeNow(dHold, base)
 		chkHold := NewAITrainingGangGuardCheck(dHold)
-		_ = probetest.RunCheck(ctx, dHold, chkHold)
+		_ = probetest.Drive(t, t.Context(), dHold, chkHold)
 		if holdEvicts.Load() != 0 {
 			t.Fatalf("maintenance hold must suppress eviction, got %d", holdEvicts.Load())
 		}
@@ -370,7 +370,7 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	})
 	d1 := probetest.NewDeps(cs1, testutil.NewFakeDyn(aiGangListKinds(), ptUnsched))
 	probetest.FreezeNow(d1, base)
-	res1 := probetest.RunCheck(ctx, d1, NewAITrainingGangGuardCheck(d1))
+	res1 := probetest.Drive(t, t.Context(), d1, NewAITrainingGangGuardCheck(d1))
 	if !res1.Pass || evict1.Load() != 0 {
 		t.Fatalf("Unschedulable Pending pod must be excluded from wedgedPods/eviction, got res=%+v evicts=%d", res1, evict1.Load())
 	}
@@ -390,7 +390,7 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	})
 	d2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(aiGangListKinds(), ptNoNode))
 	probetest.FreezeNow(d2, base)
-	res2 := probetest.RunCheck(ctx, d2, NewAITrainingGangGuardCheck(d2))
+	res2 := probetest.Drive(t, t.Context(), d2, NewAITrainingGangGuardCheck(d2))
 	if res2.Pass {
 		t.Fatal("expected gang deadlock detected on scheduled-less non-Unschedulable Pending pod")
 	}
@@ -419,7 +419,7 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	d3.Name = "test-ai-gang-403"
 	probetest.FreezeNow(d3, base)
 	chk3 := NewAITrainingGangGuardCheck(d3)
-	sctx3 := probetest.SweepCtx(ctx, d3)
+	sctx3 := probetest.SweepCtx(t.Context(), d3)
 	_ = chk3.Run(sctx3)
 	if !kube.TryReserveWorkloadDisruption(sctx3, podWedged) {
 		t.Fatal("403 Forbidden eviction must release workload disruption slot")
@@ -429,7 +429,7 @@ func TestAITrainingGangGuardB8UnschedulableAndB28ForbiddenRefund(t *testing.T) {
 	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-ai-gang-403"}); m != nil && m.GetCounter().GetValue() != 0 {
 		t.Fatalf("403 Forbidden eviction must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 	}
-	if proceed, unverifiable := d3.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: base}); !proceed || unverifiable {
+	if proceed, unverifiable := d3.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "probe-budget", Cooldown: time.Minute, Now: base}); !proceed || unverifiable {
 		t.Fatalf("403 Forbidden eviction must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 	}
 	if allowed, reason := heal.TryAcquireTarget(CheckNameAITrainingGangGuard, "ml/PyTorchJob/forbidden-pt", base); !allowed {

@@ -84,22 +84,22 @@ func TestCPUCFSThrottleGuardSustainedDetectionAndInplaceResize(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*cpuCFSGuardCheck](t, p)
+	probetest.FreezeNow(p, base)
+	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
 
 	// Sweep 1: first seen -> Pass, no resize yet.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass || resizeCalls.Load() != 0 {
 		t.Fatalf("expected Pass on initial observation before 15m sustain, got %+v calls=%d", res1, resizeCalls.Load())
 	}
 
 	// Sweep 2 at +16m: sustained >=15m -> emits gauge + Warning Event + resize (+25% -> 250m).
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected FAIL on sustained CFS throttling, got %+v", res2)
 	}
@@ -169,16 +169,16 @@ func TestCPUCFSThrottleGuardRespectsDryRunAnd2xCap(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*cpuCFSGuardCheck](t, p)
+	probetest.FreezeNow(p, base)
+	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
 
-	probetest.RunCheck(ctx, p.Deps, chk)
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on sustained throttling")
 	}
@@ -205,18 +205,18 @@ func TestCPUCFSPrunesOrigLimitsWhenPromHitsEmpty(t *testing.T) {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
 	}
 	cs := fake.NewSimpleClientset(livePod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, time.Now())
+	probetest.FreezeNow(p, time.Now())
 
-	chk := probetest.MustCheck[*cpuCFSGuardCheck](t, p)
+	chk := NewCPUCFSThrottleGuard(p).(*cpuCFSGuardCheck)
 	liveKey := cpuCFSOrigLimitKey(livePod, "app")
 	staleKey := "kube-system/gone-pod/gone-uid/app"
 	chk.origLimits[liveKey] = resource.MustParse("100m")
 	chk.origLimits[staleKey] = resource.MustParse("200m")
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass on empty Prom hits, got %+v", res)
 	}

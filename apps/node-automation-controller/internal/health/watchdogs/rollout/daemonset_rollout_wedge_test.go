@@ -215,19 +215,19 @@ func TestDaemonSetRolloutWedgeHealsTerminatingPod(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, ds,
 		stuck, dsFencedNode("node-dead"), dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x1", metav1.GetOptions{}); err == nil {
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x1", metav1.GetOptions{}); err == nil {
 		// still inside window — pod must exist
 	} else {
 		t.Fatalf("pod deleted inside window: %v", err)
 	}
 
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("aged wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x1", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x1", metav1.GetOptions{}); err == nil {
 		t.Fatal("terminating pod on dead node was not deleted")
 	}
 	if got := testutil.ToFloat64(dsRolloutWedgedGauge.WithLabelValues("kube-system", "log-agent")); got != 1 {
@@ -245,13 +245,13 @@ func TestDaemonSetRolloutWedgeRefusesForceDeleteOnPlainNotReady(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, ds,
 		stuck, dsNode("node-unready", false, false), dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("wedge must still flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod on plain NotReady node was force-deleted: %v", err)
 	}
 }
@@ -270,13 +270,13 @@ func TestDaemonSetRolloutWedgeSkipsPodOnNewRevision(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, ds,
 		stuck, ready, dsFencedNode("node-dead"), dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("wedge must still flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod on new revision was force-deleted: %v", err)
 	}
 }
@@ -291,13 +291,13 @@ func TestDaemonSetRolloutWedgeHealsCordonedPod(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, ds,
 		stuck, dsStaticCordonedNode("node-cordoned"), dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("cordoned-node wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x2", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x2", metav1.GetOptions{}); err == nil {
 		t.Fatal("unready pod on cordoned node was not deleted")
 	}
 }
@@ -320,13 +320,13 @@ func TestDaemonSetRolloutWedgeLeavesHealthy(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, settled, blocked, pod,
 		dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm the 30m window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the 30m window
 	probetest.FreezeNow(chk.Deps, now.Add(time.Hour))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("budget-pinned DS must flag even without an actionable pod: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "blocked-ds-a", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "blocked-ds-a", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod on healthy node was deleted: %v", err)
 	}
 	if got := testutil.ToFloat64(dsRolloutWedgedGauge.WithLabelValues("kube-system", "settled-ds")); got != 0 {
@@ -362,13 +362,13 @@ func TestDaemonSetRolloutWedgeRefusesPVCForceDelete(t *testing.T) {
 	cs, chk := dsWedgeFixture(t, now, ds,
 		stuck, dsFencedNode("node-dead"), dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("PVC-pinned wedge must still flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-pvc", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-pvc", metav1.GetOptions{}); err != nil {
 		t.Fatalf("PVC-claiming pod was force-deleted: %v", err)
 	}
 }
@@ -383,13 +383,13 @@ func TestDaemonSetRolloutWedgeReportOnly(t *testing.T) {
 	probetest.FreezeNow(d, now)
 	chk := &dsRolloutWedgeCheck{Deps: d, healEnabled: false}
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(d, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("report-only wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "log-agent-x1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "log-agent-x1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("report-only mode deleted the pod: %v", err)
 	}
 }
@@ -407,7 +407,7 @@ func TestDaemonSetRolloutWedgeRevisionFromMetadata(t *testing.T) {
 			false, "", true)
 		dsOnTargetRevision(ds, ready, "rev-new") // deliberately misleading
 		_, chk := dsWedgeFixture(t, now, ds, ready)
-		got, known := chk.newRevisionHashes(ctx, ds, []*corev1.Pod{ready})
+		got, known := chk.newRevisionHashes(t.Context(), ds, []*corev1.Pod{ready})
 		if !known || len(got) != 0 {
 			t.Fatalf("UpdatedNumberScheduled==0 must yield a known empty target, got (%v,%v)", got, known)
 		}
@@ -423,7 +423,7 @@ func TestDaemonSetRolloutWedgeRevisionFromMetadata(t *testing.T) {
 		oldPod.Labels["pod-template-generation"] = "0"
 		oldPod.Labels["controller-revision-hash"] = "rev-old"
 		_, chk := dsWedgeFixture(t, now, ds)
-		got, known := chk.newRevisionHashes(ctx, ds, []*corev1.Pod{newPod, oldPod})
+		got, known := chk.newRevisionHashes(t.Context(), ds, []*corev1.Pod{newPod, oldPod})
 		if !known || !got["rev-new"] || len(got) != 1 {
 			t.Fatalf("target = %v, want exactly {rev-new}", got)
 		}
@@ -440,7 +440,7 @@ func TestDaemonSetRolloutWedgeRevisionFromMetadata(t *testing.T) {
 			dsControllerRevision(ds, "log-agent-r1", 1),
 			dsControllerRevision(ds, "log-agent-r7", 7),
 			dsControllerRevision(other, "other-r99", 99)) // not ours
-		got, known := chk.newRevisionHashes(ctx, ds, []*corev1.Pod{ready})
+		got, known := chk.newRevisionHashes(t.Context(), ds, []*corev1.Pod{ready})
 		if !known || !got["r7"] || len(got) != 1 {
 			t.Fatalf("target = %v, want the largest owned .Revision hash (r7)", got)
 		}
@@ -452,7 +452,7 @@ func TestDaemonSetRolloutWedgeRevisionFromMetadata(t *testing.T) {
 		cr := dsControllerRevision(ds, "log-agent-7d9f8c", 7)
 		cr.Labels = map[string]string{"controller-revision-hash": "7d9f8c"}
 		_, chk := dsWedgeFixture(t, now, ds, cr)
-		got, known := chk.newRevisionHashes(ctx, ds, nil)
+		got, known := chk.newRevisionHashes(t.Context(), ds, nil)
 		if !known || !got["7d9f8c"] || len(got) != 1 {
 			t.Fatalf("target = %v, want {7d9f8c}", got)
 		}
@@ -490,17 +490,17 @@ func TestDaemonSetRolloutWedgeMultiNodeMixedRevisions(t *testing.T) {
 		dsStaticCordonedNode("node-cordoned-new"),
 		dsControllerRevision(ds, "log-agent-r2", 2))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("mixed-revision wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx,
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(),
 		"log-agent-b", metav1.GetOptions{}); err == nil {
 		t.Fatal("old-revision CrashLoop blocker on cordoned node was not deleted")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx,
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(),
 		"log-agent-c", metav1.GetOptions{}); err != nil {
 		t.Fatalf("new-revision ImagePullBackOff pod was wrongly deleted: %v", err)
 	}
@@ -524,15 +524,15 @@ func TestDaemonSetRolloutWedgeUnknownRevisionFailsClosed(t *testing.T) {
 			schema.GroupResource{Group: "apps", Resource: "controllerrevisions"}, "",
 			errors.New("forbidden"))
 	})
-	_, known := chk.newRevisionHashes(ctx, ds, []*corev1.Pod{blocker})
+	_, known := chk.newRevisionHashes(t.Context(), ds, []*corev1.Pod{blocker})
 	if known {
 		t.Fatal("revision must be UNKNOWN when both metadata sources fail")
 	}
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx,
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(),
 		"log-agent-new", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod must survive when target revision is unresolvable: %v", err)
 	}
@@ -548,13 +548,13 @@ func TestDaemonSetRolloutWedgeSkipsUnscheduledTerminatingPod(t *testing.T) {
 		true, "", false)
 	cs, chk := dsWedgeFixture(t, now, ds, stuck, dsNode("node-1", true, false))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("wedge must still flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx,
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(),
 		"log-agent-pending", metav1.GetOptions{}); err != nil {
 		t.Fatalf("unscheduled terminating pod was force-deleted: %v", err)
 	}
@@ -607,19 +607,19 @@ func TestDaemonSetRolloutWedgeP07ControllerRevisionFallbackEndToEnd(t *testing.T
 		return false, nil, nil
 	})
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(31*time.Minute))
 
 	podLists = 0
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 	res := chk.Run(sctx)
 	if res.Pass {
 		t.Fatalf("aged wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, newPod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), newPod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("new-revision pod was deleted via P0-7 fallback: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, oldPod.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), oldPod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("old-revision blocker pod was not deleted")
 	}
 
@@ -648,7 +648,6 @@ func TestDaemonSetRolloutWedgeP07ControllerRevisionFallbackEndToEnd(t *testing.T
 }
 
 func TestDaemonSetHostPortMaxSurgeDeadlock(t *testing.T) {
-	ctx := t.Context()
 	now := time.Now()
 	t.Cleanup(func() {
 		dsRolloutDeadlockGauge.DeleteLabelValues("edge", "proxy-ds", dsReasonHostPortMaxSurge)
@@ -707,7 +706,7 @@ func TestDaemonSetHostPortMaxSurgeDeadlock(t *testing.T) {
 
 	// <15m must not flag yet.
 	cs, chk := dsWedgeFixture(t, now, ds, pendPod, evFresh)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("expected <15m hostPort+maxSurge event not to flag, got %+v", res)
 	}
@@ -716,14 +715,14 @@ func TestDaemonSetHostPortMaxSurgeDeadlock(t *testing.T) {
 	evFresh.FirstTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
 	_ = evFresh.ObjectMeta
 	cs2, chk2 := dsWedgeFixture(t, now, ds, pendPod, evFresh)
-	res2 := chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
+	res2 := probetest.Drive(t, t.Context(), chk2.Deps, chk2)
 	if res2.Pass || !strings.Contains(res2.Why, dsReasonHostPortMaxSurge) {
 		t.Fatalf("expected hostport_maxsurge_deadlock failure, got %+v", res2)
 	}
 	if got := testutil.ToFloat64(dsRolloutDeadlockGauge.WithLabelValues("edge", "proxy-ds", dsReasonHostPortMaxSurge)); got != 1 {
 		t.Fatalf("dsRolloutDeadlockGauge = %v, want 1", got)
 	}
-	evs, err := cs2.EventsV1().Events("edge").List(ctx, metav1.ListOptions{})
+	evs, err := cs2.EventsV1().Events("edge").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected Warning Event, got err=%v count=%d", err, len(evs.Items))
 	}
@@ -731,7 +730,6 @@ func TestDaemonSetHostPortMaxSurgeDeadlock(t *testing.T) {
 }
 
 func TestDaemonSetRolloutWedgeRefundsTargetBreakerOnDeferralAndEmptyStrategyType(t *testing.T) {
-	ctx := t.Context()
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 	heal.ConfigureTargetBreaker(heal.TargetBreakerLimit, heal.TargetBreakerWindow)
@@ -762,7 +760,7 @@ func TestDaemonSetRolloutWedgeRefundsTargetBreakerOnDeferralAndEmptyStrategyType
 	cs, chk := dsWedgeFixture(t, now, ds2, blocker, dsStaticCordonedNode("node-c1"))
 
 	// Seed persistence window.
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	// Dry-run across 4 consecutive sweeps (> TargetBreakerLimit=3): every
 	// deferral must refund both the fleet budget grant and the target breaker.
@@ -770,17 +768,17 @@ func TestDaemonSetRolloutWedgeRefundsTargetBreakerOnDeferralAndEmptyStrategyType
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 	for i := 1; i <= 4; i++ {
 		probetest.FreezeNow(chk.Deps, now.Add(30*time.Minute+time.Duration(i)*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, blocker.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), blocker.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run must not delete pod: %v", err)
 	}
 
 	// Disable dry-run and run live sweep: target breaker must NOT be open!
 	heal.ConfigureDryRun(false, nil)
 	probetest.FreezeNow(chk.Deps, now.Add(36*time.Minute))
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, blocker.Name, metav1.GetOptions{}); err == nil {
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), blocker.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("target circuit breaker leaked on dry-run deferrals and blocked real heal")
 	}
 }

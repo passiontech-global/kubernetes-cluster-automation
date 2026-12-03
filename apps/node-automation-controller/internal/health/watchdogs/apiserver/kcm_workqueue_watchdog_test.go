@@ -48,14 +48,14 @@ func kcmLease(age time.Duration, at time.Time) *coordinationv1.Lease {
 func renewKCMLease(t *testing.T, cs *fake.Clientset, at time.Time) {
 	t.Helper()
 	lease, err := cs.CoordinationV1().Leases(metav1.NamespaceSystem).
-		Get(ctx, "kube-controller-manager", metav1.GetOptions{})
+		Get(t.Context(), "kube-controller-manager", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get lease: %v", err)
 	}
 	rt := metav1.NewMicroTime(at.Add(-2 * time.Second))
 	lease.Spec.RenewTime = &rt
 	if _, err := cs.CoordinationV1().Leases(metav1.NamespaceSystem).
-		Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), lease, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("renew lease: %v", err)
 	}
 }
@@ -107,14 +107,15 @@ func TestCheckKCMWorkqueueFreezeAfterMinAge(t *testing.T) {
 		kcmLease(2*time.Second, base),
 		kcmDesiredZeroDS(),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
 
 	// First sighting stamps first-seen — quiet.
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if _, ok := probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen.
+	if _, ok := chk.kcmFirstSeen.
 		Seen("daemonset_desired_zero/daemonset/cilium", base); !ok {
 		t.Fatal("signature not tracked in kcmFirstSeen")
 	}
@@ -125,8 +126,8 @@ func TestCheckKCMWorkqueueFreezeAfterMinAge(t *testing.T) {
 	// Inside the window — still quiet.
 	at := base.Add(9 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, at)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("signature at 9m must still pass: %+v", res)
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
@@ -136,8 +137,8 @@ func TestCheckKCMWorkqueueFreezeAfterMinAge(t *testing.T) {
 	// Past the persistence window the freeze fires.
 	at = base.Add(10 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	probetest.FreezeNow(p, at)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("signature persisted >=10m must FAIL")
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 1 {
@@ -177,24 +178,25 @@ func TestCheckKCMWorkqueueStaleObservedGeneration(t *testing.T) {
 		kcmLease(2*time.Second, base),
 		dep, settled,
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if _, ok := probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen.
+	if _, ok := chk.kcmFirstSeen.
 		Seen("stale_observed_generation/deployment/coredns", base); !ok {
 		t.Fatal("deployment signature not tracked")
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen); len(keys) != 1 {
+	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 1 {
 		t.Fatalf("settled DS must not be tracked: %v", keys)
 	}
 
 	at := base.Add(11 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
-	res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, at)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("stale observedGeneration >=10m must FAIL")
 	}
@@ -216,27 +218,28 @@ func TestCheckKCMWorkqueueQuietOnStaleLease(t *testing.T) {
 		kcmLease(10*time.Minute, base), // renewTime far past maxAge
 		kcmDesiredZeroDS(),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("stale KCM lease must stay quiet: %+v", res)
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v on stale lease, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
 		t.Fatalf("stale lease left %d tracked signatures", len(keys))
 	}
 
 	// A previously-frozen gauge also clears when the holder dies.
 	// Seed the emitted ledger: Emit + a no-op Prune rolls the tuple
 	// into "held last sweep" so the reset path sees it as held.
-	led := &probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFrozenReasons
+	led := &chk.kcmFrozenReasons
 	led.Emit("daemonset_desired_zero", "daemonset_desired_zero")
 	led.Prune(func(...string) bool { return true })
 	kcmWorkqueueFrozenGauge.WithLabelValues("daemonset_desired_zero").Set(1)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("stale KCM lease must stay quiet: %+v", res)
 	}
 	if v, ok := kcmFrozenGauge(t, "daemonset_desired_zero"); !ok || v != 0 {
@@ -244,9 +247,10 @@ func TestCheckKCMWorkqueueQuietOnStaleLease(t *testing.T) {
 	}
 
 	// No Lease object at all — same quiet path.
-	p = testProber(fake.NewSimpleClientset(kcmReadyNode(), kcmDesiredZeroDS()))
-	probetest.FreezeNow(p.Deps, base)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(fake.NewSimpleClientset(kcmReadyNode(), kcmDesiredZeroDS()), probetest.OpDyn())
+	chk = NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("missing KCM lease must stay quiet: %+v", res)
 	}
 }
@@ -258,9 +262,10 @@ func TestCheckKCMWorkqueueQuietOnNoReadyNodes(t *testing.T) {
 
 	// Zero nodes at all.
 	cs := fake.NewSimpleClientset(kcmLease(2*time.Second, base), kcmDesiredZeroDS())
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no nodes must stay quiet: %+v", res)
 	}
 
@@ -273,15 +278,16 @@ func TestCheckKCMWorkqueueQuietOnNoReadyNodes(t *testing.T) {
 		}}},
 	}
 	cs = fake.NewSimpleClientset(notReady, kcmLease(2*time.Second, base), kcmDesiredZeroDS())
-	p = testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(cs, probetest.OpDyn())
+	chk = NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("all nodes NotReady must stay quiet: %+v", res)
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v with no ready nodes, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
 		t.Fatalf("no-ready-nodes left %d tracked signatures", len(keys))
 	}
 }
@@ -296,17 +302,18 @@ func TestCheckKCMWorkqueueRecoveryClearsGauge(t *testing.T) {
 		kcmLease(2*time.Second, base),
 		kcmDesiredZeroDS(),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
 
 	// Drive past the window into frozen.
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
 	at := base.Add(11 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	probetest.FreezeNow(p, at)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected frozen FAIL")
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 1 {
@@ -316,25 +323,25 @@ func TestCheckKCMWorkqueueRecoveryClearsGauge(t *testing.T) {
 	// KCM catches up: desired recomputed to match the scheduled pods.
 	at = base.Add(12 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
+	probetest.FreezeNow(p, at)
 	ds, err := cs.AppsV1().DaemonSets(metav1.NamespaceSystem).
-		Get(ctx, "cilium", metav1.GetOptions{})
+		Get(t.Context(), "cilium", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get ds: %v", err)
 	}
 	ds.Status.DesiredNumberScheduled = 5
 	if _, err := cs.AppsV1().DaemonSets(metav1.NamespaceSystem).
-		Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), ds, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update ds: %v", err)
 	}
 
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered signature must pass: %+v", res)
 	}
 	if v, ok := kcmFrozenGauge(t, "daemonset_desired_zero"); !ok || v != 0 {
 		t.Fatalf("frozen gauge after recovery = %v,%v want 0", v, ok)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
 		t.Fatalf("resolved signature not pruned: %v", keys)
 	}
 }
@@ -367,22 +374,23 @@ func TestCheckKCMWorkqueueIgnoresEmptyDaemonSet(t *testing.T) {
 		kcmLease(2*time.Second, base),
 		empty,
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("empty DaemonSet must pass: %+v", res)
 	}
 	at := base.Add(30 * time.Minute)
 	renewKCMLease(t, cs, at)
-	probetest.FreezeNow(p.Deps, at)
-	if res := probetest.MustCheck[*kcmWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, at)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("empty DaemonSet must never freeze: %+v", res)
 	}
 	if v, _ := kcmFrozenGauge(t, "daemonset_desired_zero"); v != 0 {
 		t.Fatalf("frozen gauge = %v, want absent/0", v)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*kcmWorkqueueCheck](t, p).kcmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.kcmFirstSeen); len(keys) != 0 {
 		t.Fatalf("non-signature must not be tracked: %v", keys)
 	}
 }
@@ -407,17 +415,17 @@ func TestCheckKCMWorkqueueUsesLeasesFetchedAt(t *testing.T) {
 		kcmLease(2*time.Second, t0),
 		dep,
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, t0)
-	chk := probetest.MustCheck[*kcmWorkqueueCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, t0)
+	chk := NewKcmWorkqueueCheck(p).(*kcmWorkqueueCheck)
 	chk.kcmFirstSeen.Observe("stale_observed_generation/deployment/coredns", t0.Add(-time.Hour))
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	if _, err := p.Deps.AllLeases(sctx); err != nil {
+	sctx := probetest.SweepCtx(t.Context(), p)
+	if _, err := p.AllLeases(sctx); err != nil {
 		t.Fatalf("warm AllLeases: %v", err)
 	}
 	// Simulate 5m of worker-queue lag before this check runs.
-	probetest.FreezeNow(p.Deps, t0.Add(5*time.Minute))
+	probetest.FreezeNow(p, t0.Add(5*time.Minute))
 
 	res := chk.Run(sctx)
 	if res.Pass {

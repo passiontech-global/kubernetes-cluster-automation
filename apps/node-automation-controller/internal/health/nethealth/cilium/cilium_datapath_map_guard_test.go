@@ -26,12 +26,12 @@ func TestCiliumDatapathMapGuard(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*ciliumDatapathMapCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPCiliumDatapathMapCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("breached signatures must fail the check")
 		}
@@ -47,10 +47,11 @@ func TestCiliumDatapathMapGuard(t *testing.T) {
 
 	t.Run("clean passes", func(t *testing.T) {
 		srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPCiliumDatapathMapCheck)
 		if !res.Pass {
 			t.Fatalf("clean datapath must pass: %+v", res)
 		}
@@ -66,10 +67,11 @@ func TestCiliumDatapathMapGuardQueryFailureCarryForward(t *testing.T) {
 	dead := prometheusDeadServer(t)
 
 	t.Run("first-ever failure — infra, no emit", func(t *testing.T) {
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = dead
 		p.HTTPClient = http.DefaultClient
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPCiliumDatapathMapCheck)
 		if res.Pass {
 			t.Fatalf("failed queries must not read healthy: %+v", res)
 		}
@@ -85,18 +87,19 @@ func TestCiliumDatapathMapGuardQueryFailureCarryForward(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*ciliumDatapathMapCheck](t, p)
-		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+		chk := chkPCiliumDatapathMapCheck
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 			t.Fatalf("breach must fail: %+v", res)
 		}
 
 		// Prometheus goes away — the previous gauge value must hold.
 		p.Cfg.HTTPContent.URL = dead
 		p.HTTPClient = http.DefaultClient
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("query outage must be Infra, not healthy: %+v", res)
 		}
@@ -155,10 +158,11 @@ func TestCiliumDatapathMapGuardDropReasons(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPCiliumDatapathMapCheck)
 		if !res.Pass {
 			t.Fatalf("unrelated drop reasons must not fail the check: %+v", res)
 		}
@@ -206,10 +210,11 @@ func TestCiliumDatapathMapGuardDropReasons(t *testing.T) {
 				}
 				return nil
 			})
-			p := testProber(fake.NewSimpleClientset())
+			p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+			chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 			p.Cfg.HTTPContent.URL = srv.URL
 			p.HTTPClient = srv.Client()
-			res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, chkPCiliumDatapathMapCheck)
 			if res.Pass {
 				t.Fatalf("NAT/CT drop reason %q (>1) must fail the check", pos)
 			}
@@ -234,15 +239,16 @@ func TestCiliumDatapathMapGuardDropReasons(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPCiliumDatapathMapCheck := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*ciliumDatapathMapCheck](t, p)
-		if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		chk := chkPCiliumDatapathMapCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("sum 0.8 <= 1 must pass: %+v", res)
 		}
 		val = 0.6
-		if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("sum 1.2 > 1 must fail invalid_identity_drops")
 		}
 	})

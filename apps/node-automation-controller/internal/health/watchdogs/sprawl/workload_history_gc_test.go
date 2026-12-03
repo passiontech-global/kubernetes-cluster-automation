@@ -141,10 +141,10 @@ func TestWorkloadHistoryGC_ReplicaSetOrphanAndExcessHistory(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProberDyn(cs, sprawlDyn())
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn())
+	probetest.FreezeNow(p, now)
+	ch := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatalf("expected failing verdict while sprawl exists: %+v", res)
 	}
@@ -157,18 +157,18 @@ func TestWorkloadHistoryGC_ReplicaSetOrphanAndExcessHistory(t *testing.T) {
 
 	// Verify expected deletions vs survivals.
 	for _, gone := range []string{"web-rs-00", "web-rs-01", "gone-rs-old", "web-old-incarnation"} {
-		if _, err := cs.AppsV1().ReplicaSets("apps").Get(ctx, gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.AppsV1().ReplicaSets("apps").Get(t.Context(), gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected %s to be deleted, err=%v", gone, err)
 		}
 	}
 	for _, keep := range []string{"web-rs-02", "web-rs-10", "web-rs-11", "web-rs-active", "gone-rs-boundary"} {
-		if _, err := cs.AppsV1().ReplicaSets("apps").Get(ctx, keep, metav1.GetOptions{}); err != nil {
+		if _, err := cs.AppsV1().ReplicaSets("apps").Get(t.Context(), keep, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected %s to survive: %v", keep, err)
 		}
 	}
 
 	// Second sweep: all >24h targets are gone, gauge series must prune via GaugeLedger.
-	res2 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	res2 := probetest.Drive(t, t.Context(), p, ch)
 	if !res2.Pass {
 		t.Fatalf("expected PASS after sprawl cleared, got %+v", res2)
 	}
@@ -219,34 +219,34 @@ func TestWorkloadHistoryGC_ControllerRevisionsAndSATokens(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, sprawlDyn())
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn())
+	probetest.FreezeNow(p, now)
+	ch := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatalf("expected sprawl findings, got PASS: %+v", res)
 	}
 
 	for _, name := range []string{"old-sts-rev"} {
-		if _, err := cs.AppsV1().ControllerRevisions("db").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.AppsV1().ControllerRevisions("db").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected CR db/%s deleted, err=%v", name, err)
 		}
 	}
-	if _, err := cs.AppsV1().ControllerRevisions("kube-system").Get(ctx, "old-ds-rev", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.AppsV1().ControllerRevisions("kube-system").Get(t.Context(), "old-ds-rev", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected CR kube-system/old-ds-rev deleted, err=%v", err)
 	}
 	for _, name := range []string{"pg-rev-live", "young-orphan-rev"} {
-		if _, err := cs.AppsV1().ControllerRevisions("db").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.AppsV1().ControllerRevisions("db").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected CR db/%s to survive: %v", name, err)
 		}
 	}
 	for _, name := range []string{"gone-sa-token", "stale-uid-token"} {
-		if _, err := cs.CoreV1().Secrets("apps").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected Secret apps/%s deleted, err=%v", name, err)
 		}
 	}
 	for _, name := range []string{"worker-token-live", "young-sa-token", "opaque-not-sa-token"} {
-		if _, err := cs.CoreV1().Secrets("apps").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected Secret apps/%s to survive: %v", name, err)
 		}
 	}
@@ -263,11 +263,11 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 		d := probetest.NewDeps(cs, sprawlDyn())
 		probetest.FreezeNow(d, now)
 		ch := NewAPIObjectSprawlReportGCCheck(d)
-		res := ch.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, ch)
 		if res.Pass {
 			t.Fatal("expected failing finding when GC disabled and sprawl present")
 		}
-		if _, err := cs.AppsV1().ControllerRevisions("db").Get(ctx, "orphan-cr", metav1.GetOptions{}); err != nil {
+		if _, err := cs.AppsV1().ControllerRevisions("db").Get(t.Context(), "orphan-cr", metav1.GetOptions{}); err != nil {
 			t.Fatalf("GC disabled must not delete: %v", err)
 		}
 		v, ok := testutil.GaugeSeriesValue(t, "node_automation_api_object_sprawl_count",
@@ -285,11 +285,12 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 				types.UID(fmt.Sprintf("uid-%02d", i)), "gone", "gone-uid", now.Add(-age), 0, 0))
 		}
 		cs := fake.NewSimpleClientset(objs...)
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-		ch.Run(probetest.SweepCtx(ctx, p.Deps))
-		rem, err := cs.AppsV1().ReplicaSets("apps").List(ctx, metav1.ListOptions{})
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
+		probetest.Drive(t, t.Context(), p, ch)
+		rem, err := cs.AppsV1().ReplicaSets("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatalf("list rs: %v", err)
 		}
@@ -308,13 +309,13 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 		cs := fake.NewSimpleClientset(
 			makeCR("db", "orphan-cr", "cr-1", "StatefulSet", "gone", "uid-gone", now.Add(-30*time.Hour)),
 		)
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
 		// First sweep with GC disabled seeds emittedHistorySprawl with controllerrevision_orphan=1.
 		ch.historyGCEnabled = false
-		res1 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		res1 := probetest.Drive(t, t.Context(), p, ch)
 		if res1.Pass || res1.Infra != nil {
 			t.Fatalf("unexpected sweep 1 result: %+v", res1)
 		}
@@ -330,7 +331,7 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 				Message: "forbidden",
 			}}
 		})
-		res2 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		res2 := probetest.Drive(t, t.Context(), p, ch)
 		if res2.Infra != nil {
 			t.Fatalf("403 must gracefully skip without Infra error, got %v", res2.Infra)
 		}
@@ -353,11 +354,12 @@ func TestWorkloadHistoryGC_CapAndEnvGateAnd403(t *testing.T) {
 				Message: "forbidden",
 			}}
 		})
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
-		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, ch)
 		if res.Infra != nil {
 			t.Fatalf("403 on delete must not set Infra: %v", res.Infra)
 		}
@@ -403,10 +405,11 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-		sctx := probetest.SweepCtx(ctx, p.Deps)
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
+		sctx := probetest.SweepCtx(t.Context(), p)
 
 		res := ch.Run(sctx)
 		if res.Pass || res.Infra != nil {
@@ -437,7 +440,7 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 		}
 
 		// RS deletion invalidated ReplicaSets -> subsequent AllTypedReplicaSets re-lists.
-		if _, err := p.Deps.AllTypedReplicaSets(sctx); err != nil {
+		if _, err := p.AllTypedReplicaSets(sctx); err != nil {
 			t.Fatalf("AllTypedReplicaSets after RS GC: %v", err)
 		}
 		if rsLists != 2 {
@@ -454,15 +457,16 @@ func TestWorkloadHistoryGC_SnapshotFirstAndLiveGetConfirm(t *testing.T) {
 			rsLists++
 			return false, nil, nil
 		})
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-		sctx := probetest.SweepCtx(ctx, p.Deps)
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
+		sctx := probetest.SweepCtx(t.Context(), p)
 
 		if res := ch.Run(sctx); !res.Pass {
 			t.Fatalf("expected clean pass, got %+v", res)
 		}
-		if _, err := p.Deps.AllTypedReplicaSets(sctx); err != nil {
+		if _, err := p.AllTypedReplicaSets(sctx); err != nil {
 			t.Fatalf("AllTypedReplicaSets in same sweep: %v", err)
 		}
 		if rsLists != 1 {
@@ -513,7 +517,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		d := probetest.NewDeps(cs, sprawlDyn())
 		probetest.FreezeNow(d, now)
 		ch := NewAPIObjectSprawlReportGCCheck(d)
-		res := ch.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, ch)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("unexpected result: %+v", res)
 		}
@@ -545,12 +549,12 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
 		// Cycle 1: runs history GC, deletes 30/35, reports 35 on cycle 1, stores 5 remaining.
-		res1 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		res1 := probetest.Drive(t, t.Context(), p, ch)
 		if res1.Pass || !strings.Contains(res1.Why, "35 replicaset_zero sprawl") {
 			t.Fatalf("cycle 1 expected 35 replicaset_zero sprawl, got %+v", res1)
 		}
@@ -560,7 +564,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 
 		// Cycles 2..HeavyScanCycles: skip heavy lists and carry remaining count (5).
 		for c := 2; c <= probefw.HeavyScanCycles; c++ {
-			res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, ch)
 			if res.Pass || !strings.Contains(res.Why, "5 replicaset_zero sprawl") {
 				t.Fatalf("cycle %d expected carried 5 replicaset_zero sprawl, got %+v", c, res)
 			}
@@ -574,7 +578,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		}
 
 		// Cycle HeavyScanCycles+1: runs again, deletes remaining 5.
-		resNext := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		resNext := probetest.Drive(t, t.Context(), p, ch)
 		if resNext.Pass || !strings.Contains(resNext.Why, "5 replicaset_zero sprawl") {
 			t.Fatalf("cycle %d expected 5 replicaset_zero sprawl, got %+v", probefw.HeavyScanCycles+1, resNext)
 		}
@@ -583,7 +587,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		}
 
 		// Next cycle (skipped): 0 remaining -> passes and prunes gauge.
-		resCleared := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		resCleared := probetest.Drive(t, t.Context(), p, ch)
 		if !resCleared.Pass {
 			t.Fatalf("expected PASS after all targets deleted, got %+v", resCleared)
 		}
@@ -600,11 +604,11 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 		cs.PrependReactor("list", "controllerrevisions", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-
-		res1 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
+		res1 := probetest.Drive(t, t.Context(), p, ch)
 		if res1.Infra == nil {
 			t.Fatalf("expected Infra error on cycle 1, got %+v", res1)
 		}
@@ -614,7 +618,7 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 
 		// Clear reactor -> immediate next sweep runs gcWorkloadHistorySprawl without waiting 6 cycles.
 		cs.ReactionChain = cs.ReactionChain[1:]
-		res2 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		res2 := probetest.Drive(t, t.Context(), p, ch)
 		if res2.Pass || !strings.Contains(res2.Why, "1 controllerrevision_orphan sprawl") {
 			t.Fatalf("retry sweep did not run gcWorkloadHistorySprawl: %+v", res2)
 		}
@@ -638,10 +642,11 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			getCounts[ga.GetResource().Resource+"/"+ga.GetNamespace()+"/"+ga.GetName()]++
 			return false, nil, nil
 		})
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
+		res := probetest.Drive(t, t.Context(), p, ch)
 		if res.Pass || !strings.Contains(res.Why, "sprawl") {
 			t.Fatalf("expected sprawl findings via fallback, got %+v", res)
 		}
@@ -669,21 +674,21 @@ func TestWorkloadHistoryGC_HeavyScanCyclesAndRV0(t *testing.T) {
 			objs = append(objs, rs)
 		}
 		cs := fake.NewSimpleClientset(objs...)
-		p := testProberDyn(cs, sprawlDyn())
-		probetest.FreezeNow(p.Deps, now)
-		ch := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-
+		p := probetest.NewDeps(cs, sprawlDyn())
+		chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+		probetest.FreezeNow(p, now)
+		ch := chk
 		// Dry-run sweep must not burn cap or delete any objects.
-		_ = ch.Run(heal.WithForceDryRun(probetest.SweepCtx(ctx, p.Deps)))
-		remDR, _ := cs.AppsV1().ReplicaSets("apps").List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, ch)
+		remDR, _ := cs.AppsV1().ReplicaSets("apps").List(t.Context(), metav1.ListOptions{})
 		if len(remDR.Items) != 33 {
 			t.Fatalf("dry-run deleted %d items, want 0", 33-len(remDR.Items))
 		}
 
 		// Live sweep: 30 suppressed targets return ErrSuppressed without consuming cap, deleting the 3 eligible targets.
 		ch.historyCadence.Reset()
-		_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
-		rem, err := cs.AppsV1().ReplicaSets("apps").List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, t.Context(), p, ch)
+		rem, err := cs.AppsV1().ReplicaSets("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatalf("list rs: %v", err)
 		}

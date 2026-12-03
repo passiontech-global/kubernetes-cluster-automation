@@ -48,14 +48,14 @@ func meshedPod(ns, name string, ready bool, owner types.UID) *corev1.Pod {
 // the linkerdH2SigMinAge signature-persistence window, the second
 // (clock advanced past it) is the sweep whose verdict the test
 // asserts on.
-func runPastSigWindow(t *testing.T, p *probetest.Prober) probefw.Result {
+func runPastSigWindow(t *testing.T, p *probefw.Deps) probefw.Result {
 	t.Helper()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdH2SigMinAge+time.Minute))
-	return chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdH2SigMinAge+time.Minute))
+	return probetest.Drive(t, t.Context(), chk.Deps, chk)
 }
 
 func TestLinkerdH2StormDeletesPodWithReadySibling(t *testing.T) {
@@ -69,15 +69,15 @@ func TestLinkerdH2StormDeletesPodWithReadySibling(t *testing.T) {
 	cs := fake.NewSimpleClientset(bad, good)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy ERR Http2 stream error: ENHANCE_YOUR_CALM\n", nil))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	res := runPastSigWindow(t, p)
 	if res.Pass {
 		t.Fatalf("h2 storm signature must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("storming pod should be deleted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("Ready sibling must survive: %v", err)
 	}
 }
@@ -90,12 +90,12 @@ func TestLinkerdH2StormSkipsPodWithoutSibling(t *testing.T) {
 	cs := fake.NewSimpleClientset(bad)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy ERR too_many_pings\n", nil))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	res := runPastSigWindow(t, p)
 	if res.Pass {
 		t.Fatalf("h2 storm signature must still fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("lone-replica pod must not be deleted: %v", err)
 	}
 }
@@ -105,8 +105,8 @@ func TestLinkerdH2CleanLogsPass(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy INFO connection established\n", nil))
-	p := testProber(cs)
-	if res := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdH2StreamGuardCheck(p)); !res.Pass {
 		t.Fatalf("clean proxy log must pass: %+v", res)
 	}
 }
@@ -136,12 +136,12 @@ func TestLinkerdIdentityStallMarkers(t *testing.T) {
 			good.OwnerReferences = bad.OwnerReferences
 			cs := fake.NewSimpleClientset(bad, good)
 			cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(line+"\n", nil))
-			p := testProber(cs)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
 			res := runPastSigWindow(t, p)
 			if res.Pass {
 				t.Fatalf("identity-stall signature must fail: %q", line)
 			}
-			if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("identity-stalled pod should be evicted for a fresh leaf cert, err=%v", err)
 			}
 			m := probetest.FindMetric(t, "node_automation_linkerd_proxy_identity_stalled",
@@ -161,12 +161,12 @@ func TestLinkerdIdentityStallSkipsLoneReplica(t *testing.T) {
 	cs := fake.NewSimpleClientset(bad)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy ERR CertificateExpired\n", nil))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	res := runPastSigWindow(t, p)
 	if res.Pass {
 		t.Fatalf("identity-stall signature must still fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("lone-replica pod must not be evicted: %v", err)
 	}
 }
@@ -184,16 +184,16 @@ func TestLinkerdIdentityStallEvictsUnreadyPodWithTwoSiblings(t *testing.T) {
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy ERR failed to certify identity\n", nil))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	res := runPastSigWindow(t, p)
 	if res.Pass {
 		t.Fatalf("identity-stall signature must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("unready identity-stalled pod should be evicted, err=%v", err)
 	}
 	for _, sib := range []string{"web-2", "web-3"} {
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, sib, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), sib, metav1.GetOptions{}); err != nil {
 			t.Fatalf("Ready sibling %s must survive: %v", sib, err)
 		}
 	}
@@ -209,13 +209,13 @@ func TestLinkerdIdentityStallGaugeClears(t *testing.T) {
 	cs := fake.NewSimpleClientset(bad, good)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy ERR certificate_expired\n", nil))
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arms the signature window
-	probetest.FreezeNow(p.Deps, base.Add(linkerdH2SigMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arms the signature window
+	probetest.FreezeNow(p, base.Add(linkerdH2SigMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("identity-stall signature must fail")
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_proxy_identity_stalled",
@@ -224,10 +224,10 @@ func TestLinkerdIdentityStallGaugeClears(t *testing.T) {
 	}
 	// The heal already evicted the stalled pod — its series must
 	// reconcile away on the next sweep.
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("identity-stalled pod should already be evicted, err=%v", err)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("resolved identity stall must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_proxy_identity_stalled",
@@ -265,8 +265,8 @@ func TestLinkerdProxyOOMKilledFlagged(t *testing.T) {
 	cs := fake.NewSimpleClientset(pod)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"linkerd-proxy INFO connection established\n", nil))
-	p := testProber(cs)
-	res := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdH2StreamGuardCheck(p))
 	if res.Pass {
 		t.Fatalf("OOMKilled linkerd-proxy must fail: %+v", res)
 	}
@@ -275,7 +275,7 @@ func TestLinkerdProxyOOMKilledFlagged(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("oomkilled gauge = %v, want 1", m)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("OOMKilled pod must NOT be deleted (proxy already restarted): %v", err)
 	}
 	t.Cleanup(func() {
@@ -299,8 +299,8 @@ func TestLinkerdProxyOOMKilledStaleWindowNotFlagged(t *testing.T) {
 		},
 	}}
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	res := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdH2StreamGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("a 45m-old OOM kill is not a wedge seed: %+v", res)
 	}
@@ -328,8 +328,8 @@ func TestLinkerdProxyInitOOMKilledFlagged(t *testing.T) {
 		},
 	}}
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.Drive(t, t.Context(), p, NewLinkerdH2StreamGuardCheck(p))
 	if m := probetest.FindMetric(t, "node_automation_linkerd_proxy_oomkilled",
 		map[string]string{"namespace": "apps", "pod": "web-1"}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatal("init-container OOM kill must raise the oomkilled gauge")
@@ -401,20 +401,20 @@ func TestLinkerdBalancerWedgedHeals(t *testing.T) {
 			Value: 3,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first-seen wedge must pass (inside window): %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod deleted inside the persistence window: %v", err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("persisted balancer wedge must fail")
 	}
@@ -423,10 +423,10 @@ func TestLinkerdBalancerWedgedHeals(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("balancer-wedged gauge = %v, want 1", m)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged client pod should be bounced, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("Ready sibling must survive: %v", err)
 	}
 	t.Cleanup(func() {
@@ -460,23 +460,23 @@ func TestLinkerdBalancerRealOutageSkipped(t *testing.T) {
 			Value: 3,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("real outage must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("real outage still must pass past the window: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
 		map[string]string{"namespace": "apps", "pod": "web-1"}); m != nil {
 		t.Fatal("balancer-wedged gauge emitted for a genuine outage")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("outage-reporting pod must not be bounced: %v", err)
 	}
 }
@@ -601,23 +601,23 @@ func TestLinkerdBalancerLegacyStateAndTargetAddrHeals(t *testing.T) {
 			Value: 2,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 	})
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first-seen legacy wedge must pass inside window: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("persisted legacy wedge must fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("legacy wedged client pod should be bounced, err=%v", err)
 	}
 }
@@ -653,27 +653,27 @@ func TestLinkerdBalancerIdleZeroPendingNotFlagged(t *testing.T) {
 			Value: 0,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("idle balancer must pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.balancerSeen); len(keys) != 0 {
 		t.Fatalf("idle balancer must not arm balancerSeen, got %v", keys)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("idle balancer past window must still pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
 		map[string]string{"namespace": "apps", "pod": "web-1"}); m != nil {
 		t.Fatal("idle balancer must not emit wedged gauge")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("idle pod must survive: %v", err)
 	}
 }
@@ -705,23 +705,23 @@ func TestLinkerdBalancerZeroPendingWithFailfastFlagged(t *testing.T) {
 		}
 		return []probetest.PromTestSample{{Labels: labels, Value: 0}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 	})
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first-seen failfast must pass inside window: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.balancerSeen); len(keys) != 1 {
 		t.Fatalf("failfast must arm balancerSeen, got %v", keys)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("persisted failfast wedge must fail")
 	}
@@ -730,7 +730,7 @@ func TestLinkerdBalancerZeroPendingWithFailfastFlagged(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("balancer-wedged gauge = %v, want 1", m)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("failfast wedged pod should be bounced, err=%v", err)
 	}
 }
@@ -792,26 +792,26 @@ func TestLinkerdBalancerParentLabelsAndHealthyReadySkipped(t *testing.T) {
 		}
 		return nil
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-2")
 	})
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("parent_* wedged pod must fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("parent_* wedged pod should be deleted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod with ready > 0 && pending > 0 must survive: %v", err)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
@@ -856,27 +856,27 @@ func TestLinkerdBalancerReadyQueryErrorFailsClosed(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("ready query failure must fail closed and pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.balancerSeen); len(keys) != 0 {
 		t.Fatalf("ready query failure must not arm balancerSeen, got %v", keys)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("repeated ready query failure must still fail closed: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
 		map[string]string{"namespace": "apps", "pod": "web-1"}); m != nil {
 		t.Fatal("ready query failure must not emit wedged gauge")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod must survive ready query error: %v", err)
 	}
 
@@ -903,25 +903,25 @@ func TestLinkerdBalancerReadyQueryErrorFailsClosed(t *testing.T) {
 			Value: 3,
 		}}
 	})
-	p2 := testProber(cs2)
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	p2.Cfg.HTTPContent.URL = srv2.URL
 	p2.HTTPClient = srv2.Client()
-	chk2 := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p2)
+	chk2 := NewLinkerdH2StreamGuardCheck(p2).(*linkerdH2StreamGuardCheck)
 	t.Cleanup(func() {
 		linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-solo")
 	})
 
-	probetest.FreezeNow(p2.Deps, base)
-	_ = chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
-	probetest.FreezeNow(p2.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk2.Run(probetest.SweepCtx(ctx, chk2.Deps)); res.Pass {
+	probetest.FreezeNow(p2, base)
+	_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+	probetest.FreezeNow(p2, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk2.Deps, chk2); res.Pass {
 		t.Fatal("persisted wedge must emit before query error")
 	}
 	// Point chk2 at failing server: carried gauge stays live, balancerSeen preserved.
 	failReady.Store(true)
 	p2.Cfg.HTTPContent.URL = srv.URL
 	p2.HTTPClient = srv.Client()
-	if res := chk2.Run(probetest.SweepCtx(ctx, chk2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk2.Deps, chk2); res.Pass {
 		t.Fatal("carried gauge on query error must stay failed")
 	}
 	if keys := probetest.LedgerKeys(&chk2.balancerSeen); len(keys) != 1 {
@@ -969,17 +969,17 @@ func TestLinkerdBalancerUnresolvableTargetFailsClosed(t *testing.T) {
 			},
 		}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("unresolvable targets must fail closed and pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("unresolvable targets past window must pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.balancerSeen); len(keys) != 0 {
@@ -989,7 +989,7 @@ func TestLinkerdBalancerUnresolvableTargetFailsClosed(t *testing.T) {
 		map[string]string{"namespace": "apps", "pod": "web-1"}); m != nil {
 		t.Fatal("unresolvable targets must not emit wedged gauge")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod with unresolvable targets must survive: %v", err)
 	}
 }
@@ -1032,20 +1032,20 @@ func TestLinkerdBalancerEndpointSliceErrorFailsClosed(t *testing.T) {
 			Value: 3,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("EndpointSlice list failure must fail closed and pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("EndpointSlice list failure past window must still fail closed: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod must survive EndpointSlice list error: %v", err)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outbound_balancer_wedged",
@@ -1069,18 +1069,18 @@ func TestLinkerdBalancerEndpointSliceErrorFailsClosed(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	p2 := testProber(csNoSib)
+	p2 := probetest.NewDeps(csNoSib, probetest.OpDyn())
 	p2.Cfg.HTTPContent.URL = srv.URL
 	p2.HTTPClient = srv.Client()
-	chk2 := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p2)
-	probetest.FreezeNow(p2.Deps, base)
-	_ = chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
-	probetest.FreezeNow(p2.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk2.Run(probetest.SweepCtx(ctx, chk2.Deps)); res.Pass {
+	chk2 := NewLinkerdH2StreamGuardCheck(p2).(*linkerdH2StreamGuardCheck)
+	probetest.FreezeNow(p2, base)
+	_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+	probetest.FreezeNow(p2, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk2.Deps, chk2); res.Pass {
 		t.Fatal("persisted wedge must emit before EndpointSlice failure")
 	}
 	failSlices.Store(true)
-	if res := chk2.Run(probetest.SweepCtx(ctx, chk2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk2.Deps, chk2); res.Pass {
 		t.Fatal("carried gauge on EndpointSlice failure must stay failed")
 	}
 	if keys := probetest.LedgerKeys(&chk2.balancerSeen); len(keys) != 1 {
@@ -1117,15 +1117,15 @@ func TestLinkerdBalancerTerminatingPodSkipped(t *testing.T) {
 			Value: 3,
 		}}
 	})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+	chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("terminating pod must be skipped and pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.balancerSeen); len(keys) != 0 {
@@ -1181,7 +1181,7 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 		cs := fake.NewSimpleClientset(bad, good)
 		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 			"linkerd-proxy ERR Http2 stream error: ENHANCE_YOUR_CALM\n", nil))
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		t.Cleanup(func() {
 			linkerdH2StreamStalledGauge.DeleteLabelValues("apps", "web-1")
 		})
@@ -1193,7 +1193,7 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 			map[string]string{"namespace": "apps", "pod": "web-1"}); m == nil || m.GetGauge().GetValue() != 1 {
 			t.Fatalf("h2 stream stalled gauge = %v, want 1", m)
 		}
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 			t.Fatalf("audit-only must not delete storming pod: %v", err)
 		}
 	})
@@ -1207,7 +1207,7 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 		cs := fake.NewSimpleClientset(bad, good)
 		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 			"linkerd-proxy ERR CertificateExpired\n", nil))
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		t.Cleanup(func() {
 			linkerdProxyIdentityStalledGauge.DeleteLabelValues("apps", "web-1")
 		})
@@ -1219,7 +1219,7 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 			map[string]string{"namespace": "apps", "pod": "web-1"}); m == nil || m.GetGauge().GetValue() != 1 {
 			t.Fatalf("identity stalled gauge = %v, want 1", m)
 		}
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 			t.Fatalf("audit-only must not delete identity-stalled pod: %v", err)
 		}
 	})
@@ -1256,18 +1256,18 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 				Value: 3,
 			}}
 		})
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*linkerdH2StreamGuardCheck](t, p)
+		chk := NewLinkerdH2StreamGuardCheck(p).(*linkerdH2StreamGuardCheck)
 		t.Cleanup(func() {
 			linkerdOutboundBalancerWedgedGauge.DeleteLabelValues("apps", "web-1")
 		})
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("audit-only outbound balancer wedge must still fail check")
 		}
@@ -1275,7 +1275,7 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 			map[string]string{"namespace": "apps", "pod": "web-1"}); m == nil || m.GetGauge().GetValue() != 1 {
 			t.Fatalf("balancer-wedged gauge = %v, want 1", m)
 		}
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-1", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-1", metav1.GetOptions{}); err != nil {
 			t.Fatalf("audit-only must not delete wedged pod: %v", err)
 		}
 		if nodesListed.Load() {
@@ -1285,8 +1285,8 @@ func TestLinkerdH2StreamGuardAuditOnlyMode(t *testing.T) {
 		// B15: PromEndpointCtx failure (no Prometheus URL / circuit open) must carry
 		// active outbound balancer gauge instead of clearing it.
 		p.Cfg.HTTPContent.URL = ""
-		probetest.FreezeNow(p.Deps, base.Add(linkerdBalancerWedgeMinAge+2*time.Minute))
-		resCarry := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, base.Add(linkerdBalancerWedgeMinAge+2*time.Minute))
+		resCarry := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if resCarry.Pass {
 			t.Fatal("PromEndpointCtx failure must carry live balancer-wedged finding")
 		}

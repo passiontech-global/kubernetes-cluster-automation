@@ -101,11 +101,11 @@ func TestPVCLifecycleGuardVolumePopulatorMissingAndHealthy(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(pvcMissing, pvcYoung, pvcSnap, popPod)
 	dyn := testutil.NewFakeDyn(pvcPopulatorListKinds(), vp)
-	p := probetest.NewCheckProber(cs, dyn, NewPVCLifecycleGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on unready populator, got %+v", res)
 	}
@@ -123,17 +123,17 @@ func TestPVCLifecycleGuardVolumePopulatorMissingAndHealthy(t *testing.T) {
 		t.Fatalf("built-in VolumeSnapshot dataSourceRef must not trigger populator_missing, got %v", g)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != pvcPopulatorEventReason {
 		t.Fatalf("expected 1 VolumePopulatorMissing event, got %d (err=%v)", len(evs.Items), err)
 	}
 
 	// Make populator pod Ready and remove Pending PVCs -> recovers and prunes.
 	popPod.Status.Conditions[0].Status = corev1.ConditionTrue
-	_, _ = cs.CoreV1().Pods("storage").UpdateStatus(ctx, popPod, metav1.UpdateOptions{})
-	_ = cs.CoreV1().PersistentVolumeClaims("apps").Delete(ctx, "pvc-snap-builtin", metav1.DeleteOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_, _ = cs.CoreV1().Pods("storage").UpdateStatus(t.Context(), popPod, metav1.UpdateOptions{})
+	_ = cs.CoreV1().PersistentVolumeClaims("apps").Delete(t.Context(), "pvc-snap-builtin", metav1.DeleteOptions{})
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if g := probetest.FindMetric(t, "node_automation_pvc_populator_missing", map[string]string{
 		"namespace": "apps", "pvc": "pvc-pop-missing", "reason": pvcPopulatorMissingReason,
 	}); g != nil {
@@ -172,11 +172,11 @@ func TestPVCLifecycleGuardCSIStorageCapacity(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(liveNode, cscZero, cscOrphan, cscHealthy)
-	p := probetest.NewCheckProber(cs, nil, NewPVCLifecycleGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on zero/orphaned CSIStorageCapacity, got %+v", res)
 	}
@@ -197,16 +197,16 @@ func TestPVCLifecycleGuardCSIStorageCapacity(t *testing.T) {
 		t.Fatalf("healthy CSIStorageCapacity must not emit gauge, got %v", g)
 	}
 
-	evs, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 2 {
 		t.Fatalf("expected 2 CSIStorageCapacityIssue Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}
 
 	// Clean up bad objects -> Pass + gauges pruned.
-	_ = cs.StorageV1().CSIStorageCapacities("kube-system").Delete(ctx, "csc-zero", metav1.DeleteOptions{})
-	_ = cs.StorageV1().CSIStorageCapacities("kube-system").Delete(ctx, "csc-orphan", metav1.DeleteOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	_ = cs.StorageV1().CSIStorageCapacities("kube-system").Delete(t.Context(), "csc-zero", metav1.DeleteOptions{})
+	_ = cs.StorageV1().CSIStorageCapacities("kube-system").Delete(t.Context(), "csc-orphan", metav1.DeleteOptions{})
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after cleanup, got %+v", res2)
 	}
@@ -254,11 +254,11 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(pvc, ebsCSIPod)
 		dyn := testutil.NewFakeDyn(pvcPopulatorListKinds(), vp)
-		p := probetest.NewCheckProber(cs, dyn, NewPVCLifecycleGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPPvcLifecycleGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected populator_missing FAIL when only ebs-csi-node pod exists")
 		}
@@ -276,9 +276,9 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 			},
 		}
-		_, _ = cs.CoreV1().Pods("storage").Create(ctx, popCtrl, metav1.CreateOptions{})
-		probetest.FreezeNow(p.Deps, now.Add(2*time.Minute))
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		_, _ = cs.CoreV1().Pods("storage").Create(t.Context(), popCtrl, metav1.CreateOptions{})
+		probetest.FreezeNow(p, now.Add(2*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if strings.Contains(res2.Why, pvcPopulatorMissingReason) {
 			t.Fatalf("expected populator_missing cleared once csi-example-com-controller pod is Ready, got %+v", res2)
 		}
@@ -311,20 +311,20 @@ func TestPVCLifecycleGuardPopulatorGroupMatchAndCapacity403Carry(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(cs, nil, NewPVCLifecycleGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPvcLifecycleGuardCheck := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPPvcLifecycleGuardCheck
 		// Sweep 1: emit csc-403 gauge.
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatal("expected initial FAIL for zero-capacity CSIStorageCapacity")
 		}
 
 		// Sweep 2: 403 Forbidden must carry c.capacityEmitted without wiping gauge or setting InfraErr.
 		forbid = true
-		probetest.FreezeNow(p.Deps, now.Add(time.Minute))
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now.Add(time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass || res2.Infra != nil {
 			t.Fatalf("403 must carry active capacityEmitted tuple without InfraErr, got %+v", res2)
 		}

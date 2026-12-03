@@ -25,10 +25,10 @@ func TestCiliumBPFMapPressureFailsAboveThreshold(t *testing.T) {
 			Value:  0.92,
 		}}
 	})
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	res := probetest.MustCheck[*ciliumBPFMapPressureCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumBPFMapPressureCheck(p))
 	if res.Pass {
 		t.Fatalf("expected FAIL above threshold, got %+v", res)
 	}
@@ -48,17 +48,17 @@ func TestCiliumBPFMapPressureFailsAboveThreshold(t *testing.T) {
 
 func TestCiliumBPFMapPressureEmptyPasses(t *testing.T) {
 	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	if res := probetest.MustCheck[*ciliumBPFMapPressureCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewCiliumBPFMapPressureCheck(p)); !res.Pass {
 		t.Fatalf("empty result must pass: %+v", res)
 	}
 }
 
 func TestCiliumBPFMapPressurePromDownInconclusive(t *testing.T) {
-	p := testProber(fake.NewSimpleClientset()) // httpURL is dead by default
-	res := probetest.MustCheck[*ciliumBPFMapPressureCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn()) // httpURL is dead by default
+	res := probetest.Drive(t, t.Context(), p, NewCiliumBPFMapPressureCheck(p))
 	// A Prometheus outage is infra-inconclusive, never a clean pass:
 	// the check must not claim health it could not verify.
 	if res.Pass {
@@ -79,11 +79,11 @@ func TestCiliumBPFMapPressurePresenceGateNonCiliumCluster(t *testing.T) {
 	nonCiliumPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "kube-proxy-abc"},
 	}
-	p := testProber(fake.NewSimpleClientset(nonCiliumPod))
+	p := probetest.NewDeps(fake.NewSimpleClientset(nonCiliumPod), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*ciliumBPFMapPressureCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumBPFMapPressureCheck(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass on non-Cilium cluster, got %+v", res)
 	}

@@ -86,13 +86,13 @@ func TestOrphanScrapeAuditDetectOnlyAndFilters(t *testing.T) {
 		orphanVMSvc, orphanVMPod, orphanSM, orphanPM,
 		youngOrphan, owned, fluxKS, fluxHelm, managedHelm, managedKRO, managedFlux, helmLabel, helmAnno,
 	)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 	if chk.orphanScrapeGCEnabled {
 		t.Fatal("ORPHAN_SCRAPE_CRD_GC_ENABLED must default to false")
 	}
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("orphan scrape CRDs must fail the sweep: %+v", res)
 	}
@@ -114,7 +114,7 @@ func TestOrphanScrapeAuditDetectOnlyAndFilters(t *testing.T) {
 		if !ok || v != 1 {
 			t.Fatalf("%s %s/%s gauge = %v,%v want 1,true", want.kind, want.ns, want.name, v, ok)
 		}
-		if _, err := dyn.Resource(want.gvr).Namespace(want.ns).Get(ctx, want.name, metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(want.gvr).Namespace(want.ns).Get(t.Context(), want.name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("detect-only mode must not delete %s/%s: %v", want.ns, want.name, err)
 		}
 	}
@@ -169,13 +169,13 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 	if !chk.orphanScrapeGCEnabled {
 		t.Fatal("ORPHAN_SCRAPE_CRD_GC_ENABLED=true must enable GC")
 	}
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("sweep with orphan scrape CRDs must report findings: %+v", res)
 	}
@@ -191,7 +191,7 @@ func TestOrphanScrapeAuditOptInGCRespectsCapAndUID(t *testing.T) {
 	}
 	for _, mustStay := range []string{"orphan-sm-6", "orphan-sm-7", "managed-sm"} {
 		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").
-			Get(ctx, mustStay, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), mustStay, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must survive sweep 1: %v", mustStay, err)
 		}
 	}
@@ -207,9 +207,9 @@ func TestOrphanScrapeAuditFailOpenOnAbsentAndForbidden(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(kube.GVRServiceMonitor.GroupResource(), "", fmt.Errorf("rbac pending"))
 	})
 
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Infra != nil || !res.Pass {
 		t.Fatalf("404/403 on scrape CRDs must fail open and pass, got %+v", res)
 	}
@@ -231,20 +231,20 @@ func TestOrphanScrapeAuditSuppressedTargetsDoNotBurnCap(t *testing.T) {
 	}
 
 	dyn := sprawlDyn(objs...).(*dynamicfake.FakeDynamicClient)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	for i := 1; i <= 5; i++ {
 		name := fmt.Sprintf("sup-sm-%d", i)
-		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("suppressed %s must survive: %v", name, err)
 		}
 	}
 	for i := 6; i <= 7; i++ {
 		name := fmt.Sprintf("sup-sm-%d", i)
-		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := dyn.Resource(kube.GVRServiceMonitor).Namespace("apps").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("eligible %s must not be starved by suppressed targets, err=%v", name, err)
 		}
 	}

@@ -110,10 +110,10 @@ func TestCiliumEgressGatewayGuardPresenceGate(t *testing.T) {
 	t.Run("CRD absent returns Pass with zero extra lists", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewDynamicClient() // CiliumEgressGatewayPolicy not registered
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true on absent CRD, got %+v", res)
 		}
@@ -125,10 +125,10 @@ func TestCiliumEgressGatewayGuardPresenceGate(t *testing.T) {
 	t.Run("zero policies returns Pass with zero extra lists", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		dyn := testutil.NewFakeDyn(egressGWListKinds())
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true on 0 policies, got %+v", res)
 		}
@@ -160,11 +160,11 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(n1, n2, a1, a2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true for healthy multi-gateway, got %+v", res)
 		}
@@ -182,18 +182,18 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail for no_ready_gateway_node")
 		}
 		if v, ok := egressGWGaugeVal(t, "no-gw", ciliumEgressGWReasonNoReady); !ok || v != 1 {
 			t.Fatalf("expected %s gauge=1, got (%v, %v)", ciliumEgressGWReasonNoReady, v, ok)
 		}
-		evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != ciliumEgressGWEventReason {
 			t.Fatalf("expected 1 %s event, got %+v", ciliumEgressGWEventReason, evs.Items)
 		}
@@ -211,11 +211,11 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail for single_gateway_spof")
 		}
@@ -239,11 +239,11 @@ func TestCiliumEgressGatewayGuardDetection(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail for egress_ip_missing")
 		}
@@ -278,14 +278,15 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
 		if chk.healEnabled {
 			t.Fatal("expected healEnabled=false when opted out")
 		}
 
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicted {
 			t.Fatal("detect-only mode with false opt-out must NOT evict cilium-agent")
 		}
@@ -315,21 +316,22 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
 		if !chk.healEnabled {
 			t.Fatal("expected NODE_AUTOMATION_CILIUM_EGRESS_GW_HEAL_ENABLED default true")
 		}
 
 		// Dry-run must NOT evict.
-		_ = probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)
+		_ = probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, chk)
 		if len(evictedPods) != 0 {
 			t.Fatalf("dry-run must NOT evict pods, got %v", evictedPods)
 		}
 
 		// Live run with alternate healthy gateway node evicts cilium-2.
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(evictedPods) != 1 || evictedPods[0] != "cilium-2" {
 			t.Fatalf("expected eviction of cilium-2, got %v", evictedPods)
 		}
@@ -356,11 +358,11 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicted {
 			t.Fatal("must NOT evict sole cilium-agent when no alternate healthy gateway exists")
 		}
@@ -389,11 +391,11 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicted {
 			t.Fatal("self-heal=disabled annotation must suppress eviction")
 		}
@@ -427,11 +429,11 @@ func TestCiliumEgressGatewayGuardOptInHealAndDryRun(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCiliumEgressGWGuardCheck := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCiliumEgressGWGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true for active-standby multi-gateway, got %+v", res)
 		}
@@ -460,11 +462,11 @@ func TestCiliumEgressGatewayGuardAnnotationIPTokenMatch(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(n1, n2)
 		dyn := testutil.NewFakeDyn(egressGWListKinds(), pol, cn1, cn2)
-		p := probetest.NewCheckProber(cs, dyn, NewCiliumEgressGatewayGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ciliumEgressGWGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		probetest.FreezeNow(p, base)
+		chk := NewCiliumEgressGatewayGuardCheck(p).(*ciliumEgressGWGuardCheck)
 
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected egress_ip_missing when annotation only contains 10.0.0.10")
 		}

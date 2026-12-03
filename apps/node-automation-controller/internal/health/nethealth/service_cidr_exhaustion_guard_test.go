@@ -19,13 +19,14 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func svcCIDRTestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probetest.Prober {
+func svcCIDRTestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probefw.Deps {
 	t.Helper()
 	t.Cleanup(svcCIDRExhaustionGauge.Reset)
-	p := probetest.NewCheckProber(cs, nil, NewServiceCIDRExhaustionGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
 	return p
 }
 
@@ -71,11 +72,9 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := probetest.MustCheck[*svcCIDRCheck](t, p)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL at 80.3%% occupancy, got %+v", res)
@@ -97,9 +96,7 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 			}
 		}
 
-		sctx2 := probetest.SweepCtx(context.Background(), chk.Deps)
-		res2 := chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		res2 := probetest.Drive(t, context.Background(), p, chk)
 
 		if res2.Pass || !strings.Contains(res2.Why, "[critical]") {
 			t.Fatalf("expected critical finding at 90.2%%, got %+v", res2)
@@ -134,10 +131,8 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 				})
 
 				p := svcCIDRTestProber(t, cs, now)
-				chk := probetest.MustCheck[*svcCIDRCheck](t, p)
-				sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-				res := chk.Run(sctx)
-				probetest.VerifySweep(sctx)
+				chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
+				res := probetest.Drive(t, context.Background(), p, chk)
 
 				if res.Pass || res.Infra != nil {
 					t.Fatalf("expected FAIL without Infra on %s fallback, got %+v", status, res)
@@ -169,11 +164,9 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(cidrObj, svc)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := probetest.MustCheck[*svcCIDRCheck](t, p)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS for /64 IPv6 ServiceCIDR, got %+v", res)
 		}
@@ -215,11 +208,9 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := probetest.MustCheck[*svcCIDRCheck](t, p)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL at 9/10 NodePorts, got %+v", res)
@@ -251,13 +242,11 @@ func TestServiceCIDRExhaustionGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(svc)
 		p := svcCIDRTestProber(t, cs, now)
-		chk := probetest.MustCheck[*svcCIDRCheck](t, p)
+		chk := NewServiceCIDRExhaustionGuardCheck(p).(*svcCIDRCheck)
 		if chk.warnPct != 85 || chk.critPct != 85 {
 			t.Fatalf("expected critPct clamped to warnPct=85, got warn=%d crit=%d", chk.warnPct, chk.critPct)
 		}
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), p, chk)
 		if !res.Pass {
 			t.Fatalf("single shared TCP+UDP NodePort (10%%) must pass, got %+v", res)
 		}

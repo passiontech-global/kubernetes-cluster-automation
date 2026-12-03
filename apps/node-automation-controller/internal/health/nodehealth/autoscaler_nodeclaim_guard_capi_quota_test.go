@@ -53,12 +53,12 @@ func TestAutoscalerNodeClaimGuard_CAPIPausedForgotten(t *testing.T) {
 	dyn := testutil.NewFakeDyn(kinds, cl, md, kcp, mhc, unpaused)
 	cs := fake.NewSimpleClientset()
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
 	// Sweep 1 (T0): arms FirstSeenLedger, passes without gauge or event.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("sweep 1 must arm without failing, got %+v", res1)
 	}
@@ -68,14 +68,14 @@ func TestAutoscalerNodeClaimGuard_CAPIPausedForgotten(t *testing.T) {
 	}
 
 	// Sweep 2 (+23h): still <24h -> passes.
-	probetest.FreezeNow(p.Deps, base.Add(23*time.Hour))
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+	probetest.FreezeNow(p, base.Add(23*time.Hour))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected Pass at +23h, got %+v", res)
 	}
 
 	// Sweep 3 (+24h01m): all 4 paused CAPI kinds flagged, unpaused skipped.
-	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(24*time.Hour+time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if res3.Pass {
 		t.Fatalf("expected FAIL after 24h paused, got %+v", res3)
 	}
@@ -95,7 +95,7 @@ func TestAutoscalerNodeClaimGuard_CAPIPausedForgotten(t *testing.T) {
 		t.Fatalf("unexpected paused gauge for paused=false MachineDeployment, got %v", g)
 	}
 
-	evs, err := cs.EventsV1().Events("capi-clusters").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("capi-clusters").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 CAPIPausedForgotten events, got %d (err=%v)", len(evs.Items), err)
 	}
@@ -106,16 +106,16 @@ func TestAutoscalerNodeClaimGuard_CAPIPausedForgotten(t *testing.T) {
 	}
 
 	// Sweep 4: unpause Cluster -> gauge pruned for Cluster while others stay.
-	uCl, err := dyn.Resource(nodeClaimCAPIPausedTargets[0].gvr).Namespace("capi-clusters").Get(ctx, "prod-eu", metav1.GetOptions{})
+	uCl, err := dyn.Resource(nodeClaimCAPIPausedTargets[0].gvr).Namespace("capi-clusters").Get(t.Context(), "prod-eu", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	delete(uCl.Object["metadata"].(map[string]any)["annotations"].(map[string]any), nodeClaimCAPIPausedAnno)
-	if _, err := dyn.Resource(nodeClaimCAPIPausedTargets[0].gvr).Namespace("capi-clusters").Update(ctx, uCl, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(nodeClaimCAPIPausedTargets[0].gvr).Namespace("capi-clusters").Update(t.Context(), uCl, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+10*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(24*time.Hour+10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if g := probetest.FindMetric(t, "node_automation_capi_paused_forgotten",
 		map[string]string{"kind": "Cluster", "namespace": "capi-clusters", "name": "prod-eu"}); g != nil {
 		t.Fatalf("expected unpaused Cluster gauge pruned, got %v", g)
@@ -146,11 +146,11 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 			return false, nil, nil
 		})
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || eventsListed {
 			t.Fatalf("expected clean Pass with zero Event LISTs on bare-metal cluster, got res=%+v eventsListed=%v", res, eventsListed)
 		}
@@ -217,11 +217,11 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 			return false, nil, nil
 		})
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || eventListCalls != 1 {
 			t.Fatalf("expected FAIL with 1 shared AllEvents list, got res=%+v eventListCalls=%d", res, eventListCalls)
 		}
@@ -245,14 +245,14 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 			t.Fatalf("Normal event must not be flagged, got %v", g)
 		}
 
-		evsApps, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evsApps, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evsApps.Items) != 1 || evsApps.Items[0].Reason != nodeClaimCloudQuotaEventReason {
 			t.Fatalf("expected 1 %s event in apps, got %+v", nodeClaimCloudQuotaEventReason, evsApps.Items)
 		}
 
 		// Advance +40m so all events age out -> gauges pruned and check passes.
-		probetest.FreezeNow(p.Deps, base.Add(40*time.Minute))
-		resAged := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(40*time.Minute))
+		resAged := probetest.Drive(t, t.Context(), p, chk)
 		if !resAged.Pass {
 			t.Fatalf("expected Pass after events aged out, got %+v", resAged)
 		}
@@ -281,11 +281,11 @@ func TestAutoscalerNodeClaimGuard_CloudNetworkQuotaPresenceAndDetection(t *testi
 		dyn := testutil.NewFakeDyn(kinds, np)
 		cs := fake.NewSimpleClientset(ev)
 
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || !strings.Contains(res.Why, "QuotaExceeded") {
 			t.Fatalf("expected QuotaExceeded failure when Karpenter NodePool exists, got %+v", res)
 		}
@@ -328,26 +328,26 @@ func TestAutoscalerNodeClaimGuard_PreservesFirstSeenOnTransientErrorAnd403(t *te
 		return false, nil, nil
 	})
 
-	p := testProberDyn(cs, dyn)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
 	// Sweep 1 (T0): arms capi-paused/Cluster/capi-clusters/prod-eu and cas/FailedToScaleDown.
-	probetest.FreezeNow(p.Deps, base)
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("sweep 1 must arm cleanly, got %+v", res)
 	}
 
 	// Sweep 2 (+10m): transient errors -> firstSeen timestamps must NOT be wiped.
 	clusterErr = fmt.Errorf("apiserver timeout")
 	cmErr = fmt.Errorf("apiserver timeout")
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Sweep 3 (+20m): 403 Forbidden -> firstSeen timestamps must STILL be preserved.
 	clusterErr = apierrors.NewForbidden(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "", fmt.Errorf("rbac"))
 	cmErr = apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, nodeClaimCASConfigMapName, fmt.Errorf("rbac"))
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	res403 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	res403 := probetest.Drive(t, t.Context(), p, chk)
 	if res403.Infra != nil {
 		t.Fatalf("403 must not emit Infra error, got %v", res403.Infra)
 	}
@@ -355,21 +355,21 @@ func TestAutoscalerNodeClaimGuard_PreservesFirstSeenOnTransientErrorAnd403(t *te
 	// Sweep 4 (+61m): errors clear -> cas/FailedToScaleDown (>=1h from T0!) fires immediately.
 	clusterErr = nil
 	cmErr = nil
-	probetest.FreezeNow(p.Deps, base.Add(61*time.Minute))
-	resCAS := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(61*time.Minute))
+	resCAS := probetest.Drive(t, t.Context(), p, chk)
 	if resCAS.Pass || !strings.Contains(resCAS.Why, "FailedToScaleDown") {
 		t.Fatalf("expected cas/FailedToScaleDown clock preserved from T0, got %+v", resCAS)
 	}
 
 	// Sweep 5 (+24h01m): Cluster paused >=24h from T0 fires, AND 403 on Sweep 6 carries the gauge!
-	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+time.Minute))
-	resCAPI := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(24*time.Hour+time.Minute))
+	resCAPI := probetest.Drive(t, t.Context(), p, chk)
 	if resCAPI.Pass || !strings.Contains(resCAPI.Why, "CAPI Cluster") {
 		t.Fatalf("expected capi-paused/Cluster clock preserved from T0, got %+v", resCAPI)
 	}
 	clusterErr = apierrors.NewForbidden(schema.GroupResource{Group: "cluster.x-k8s.io", Resource: "clusters"}, "", fmt.Errorf("rbac"))
-	probetest.FreezeNow(p.Deps, base.Add(24*time.Hour+5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(24*time.Hour+5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if g := probetest.FindMetric(t, "node_automation_capi_paused_forgotten",
 		map[string]string{"kind": "Cluster", "namespace": "capi-clusters", "name": "prod-eu"}); g == nil || g.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected CarryLedgerTo on 403 to preserve paused gauge=1, got %v", g)

@@ -42,20 +42,20 @@ func TestCiliumIPAMExhaustionFailsAndReapsTerminalPods(t *testing.T) {
 	// The fake ignores field selectors — teach it spec.nodeName so
 	// the per-node reap list stays scoped like the real apiserver.
 	testutil.EmulatePodNodeNameSelector(cs)
-	p := testProber(cs) // dead prom -> pod-count fallback
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom -> pod-count fallback
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatalf("exhausted node must fail: %+v", res)
 	}
 	if !strings.Contains(res.Why, "w-exhaust") {
 		t.Fatalf("why missing node: %q", res.Why)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "app-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "app-dead", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("terminal pod should be reaped, err=%v", err)
 	}
 	for _, name := range []string{"app-1", "app-2"} {
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("live pod %s must survive: %v", name, err)
 		}
 	}
@@ -65,8 +65,8 @@ func TestCiliumIPAMHealthyNodePasses(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w-ok"},
 		Spec: corev1.NodeSpec{PodCIDR: "10.240.1.0/24"}}
 	cs := fake.NewSimpleClientset(node)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p)); !res.Pass {
 		t.Fatalf("empty /24 must pass: %+v", res)
 	}
 }
@@ -133,11 +133,11 @@ func TestCiliumIPAMPrometheusAccountingWins(t *testing.T) {
 	srv := promIPAMServer(t,
 		map[string]float64{"w-prom": 200},
 		map[string]float64{"w-prom": 10})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatalf("operator-reported 4.8%% free must fail despite an empty pod census: %+v", res)
 	}
@@ -174,11 +174,11 @@ func TestCiliumIPAMPrometheusPartialCoverage(t *testing.T) {
 	srv := promIPAMServer(t,
 		map[string]float64{"w-mix": 2, "w-zero": 0},
 		map[string]float64{"w-zero": 0})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatal("exhausted nodes must fail")
 	}
@@ -211,13 +211,13 @@ func TestCiliumIPAMAvailableQueryErrorFallsBack(t *testing.T) {
 			`{"metric":{"target_node":"w1"},"value":[1,"250"]}]}}`)
 	}))
 	defer srv.Close()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
 	// Pod census says 100% free — only the (broken) prom path could
 	// have failed this node.
-	if res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p)); !res.Pass {
 		t.Fatalf("avail-query failure must degrade to pod-count, got %+v", res)
 	}
 }
@@ -234,9 +234,9 @@ func TestCiliumIPAMPodCountSkipsNonIPShapes(t *testing.T) {
 	terminal := ipamPodOnNode("apps", "done", "w-filters", corev1.PodSucceeded)
 	live := ipamPodOnNode("apps", "live", "w-filters", corev1.PodRunning)
 	cs := fake.NewSimpleClientset(node, hostNet, unscheduled, terminal, live)
-	p := testProber(cs) // dead prom -> pod-count fallback
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom -> pod-count fallback
 
-	if res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p)); !res.Pass {
 		t.Fatalf("only 1 IP-holding pod on a /30 must pass: %+v", res)
 	}
 }
@@ -252,9 +252,9 @@ func TestCiliumIPAMFreeClampsAtZero(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(pods...)
 	testutil.EmulatePodNodeNameSelector(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatal("3 pods on a 2-IP podCIDR must fail")
 	}
@@ -276,9 +276,9 @@ func TestCiliumIPAMSkipsBadPodCIDRNodes(t *testing.T) {
 		objs = append(objs, n)
 	}
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	if res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p)); !res.Pass {
 		t.Fatalf("unusable podCIDRs must be skipped, not failed: %+v", res)
 	}
 }
@@ -293,13 +293,13 @@ func TestCiliumIPAMReapSkipsDeletingPod(t *testing.T) {
 	dying.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	cs := fake.NewSimpleClientset(node, p1, p2, dying)
 	testutil.EmulatePodNodeNameSelector(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatal("exhausted node must fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "app-dying", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "app-dying", metav1.GetOptions{}); err != nil {
 		t.Fatalf("already-deleting pod must not be re-deleted: %v", err)
 	}
 }
@@ -318,15 +318,15 @@ func TestCiliumIPAMReapCap(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(pods...)
 	testutil.EmulatePodNodeNameSelector(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 	if res.Pass {
 		t.Fatal("exhausted node must fail")
 	}
 	remaining := 0
 	for i := 0; i < ciliumIPAMMaxReaps+5; i++ {
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx,
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(),
 			fmt.Sprintf("dead-%02d", i), metav1.GetOptions{}); err == nil {
 			remaining++
 		}
@@ -355,7 +355,7 @@ func TestCiliumIPAMReapSameControllerDoesNotSpendHealBudget(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(objs...)
 	testutil.EmulatePodNodeNameSelector(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	healCounter := func() float64 {
 		m := probetest.FindMetric(t, "node_automation_controlplane_pod_heals_total",
@@ -367,13 +367,13 @@ func TestCiliumIPAMReapSameControllerDoesNotSpendHealBudget(t *testing.T) {
 	}
 	before := healCounter()
 
-	res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).
-		Run(probetest.SweepCtx(ctx, p.Deps))
+	res := NewCiliumNodeIPAMExhaustionCheck(p).(*ciliumNodeIPAMExhaustionCheck).
+		Run(probetest.SweepCtx(t.Context(), p))
 	if res.Pass {
 		t.Fatal("exhausted node must fail")
 	}
 	for i := 0; i < 5; i++ {
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx,
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(),
 			fmt.Sprintf("dead-%d", i), metav1.GetOptions{}); err == nil {
 			t.Fatalf("dead pod %d of the shared controller was not reaped", i)
 		}
@@ -401,8 +401,8 @@ func TestCiliumIPAMInfraErrors(t *testing.T) {
 				func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, errors.New("api down")
 				})
-			p := testProber(cs)
-			res := probetest.MustCheck[*ciliumNodeIPAMExhaustionCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			res := probetest.Drive(t, t.Context(), p, NewCiliumNodeIPAMExhaustionCheck(p))
 			if res.Infra == nil {
 				t.Fatalf("%s list failure must surface as Infra, got %+v", tc.name, res)
 			}

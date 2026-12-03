@@ -128,9 +128,9 @@ func TestOnePasswordConnectSyncCrashloopWindow(t *testing.T) {
 			FinishedAt: metav1.NewTime(now.Add(-2 * time.Hour))}},
 	})
 	cs := fake.NewSimpleClientset(live, stable)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	res := probetest.MustCheck[*onePasswordConnectSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewOnePasswordConnectSyncCheck(p))
 	if res.Pass {
 		t.Fatal("live crashloop must fail the check")
 	}

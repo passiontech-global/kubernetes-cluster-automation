@@ -107,21 +107,21 @@ func TestStatefulSetRolloutUnstickHealsWedgedPod(t *testing.T) {
 	cs, chk := stsUnstickFixture(t, now, sts, wedged)
 
 	// First sighting — inside the window, no verdict yet.
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("first sighting must not flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod deleted inside window: %v", err)
 	}
 
 	// Age past the 15m fuse.
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("aged wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged pod was not deleted")
 	}
 	if got := testutil.ToFloat64(stsRolloutWedgedGauge.WithLabelValues("app", "db", "db-0")); got != 1 {
@@ -142,12 +142,12 @@ func TestStatefulSetRolloutUnstickLeavesHealthyPods(t *testing.T) {
 	cs, chk := stsUnstickFixture(t, now, sts, pods...)
 	probetest.FreezeNow(chk.Deps, now.Add(time.Hour))
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("healthy roll must pass: %+v", res)
 	}
 	for _, name := range []string{"db-0", "db-1", "db-2"} {
-		if _, err := cs.CoreV1().Pods("app").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("app").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("healthy pod %s deleted: %v", name, err)
 		}
 	}
@@ -163,11 +163,11 @@ func TestStatefulSetRolloutUnstickIgnoresSettledSet(t *testing.T) {
 	cs, chk := stsUnstickFixture(t, now, sts, pod)
 	probetest.FreezeNow(chk.Deps, now.Add(time.Hour))
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("settled set must pass: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("settled-set pod deleted: %v", err)
 	}
 }
@@ -185,13 +185,13 @@ func TestStatefulSetRolloutUnstickHealsRollbackShape(t *testing.T) {
 	wedged := stsPod("app", "db", "db-0", "rev-v2", "CrashLoopBackOff", false)
 	cs, chk := stsUnstickFixture(t, now, sts, wedged)
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm the 15m window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the 15m window
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("rollback-shaped wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("rollback-wedged pod was not deleted")
 	}
 }
@@ -213,19 +213,19 @@ func TestStatefulSetRolloutUnstickRespectsPartition(t *testing.T) {
 		stsPod("app", "db", "db-2", "rev-old", "CrashLoopBackOff", false),
 	}
 	cs, chk := stsUnstickFixture(t, now, sts, pods...)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm the 15m window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the 15m window
 	probetest.FreezeNow(chk.Deps, now.Add(time.Hour))
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("above-partition wedge must flag: %+v", res)
 	}
 	for _, name := range []string{"db-0", "db-1"} {
-		if _, err := cs.CoreV1().Pods("app").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("app").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("below-partition pod %s deleted: %v", name, err)
 		}
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-2", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-2", metav1.GetOptions{}); err == nil {
 		t.Fatal("above-partition wedged pod was not deleted")
 	}
 }
@@ -240,10 +240,10 @@ func TestStatefulSetRolloutUnstickSkipsZeroReplicaSet(t *testing.T) {
 	cs, chk := stsUnstickFixture(t, now, sts, wedged)
 	probetest.FreezeNow(chk.Deps, now.Add(time.Hour))
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("zero-replica StatefulSet must not flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("zero-replica StatefulSet pod was deleted: %v", err)
 	}
 }
@@ -290,13 +290,13 @@ func TestStatefulSetRolloutUnstickReportOnly(t *testing.T) {
 	probetest.FreezeNow(d, now)
 	chk := &stsRolloutUnstickCheck{Deps: d, healEnabled: false}
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(d, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("report-only wedge must still flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, "db-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "db-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("report-only mode deleted the pod: %v", err)
 	}
 }
@@ -317,16 +317,16 @@ func TestStatefulSetRolloutUnstickSelfHealKeyAndNoPodReList(t *testing.T) {
 	chk.Heals.Stamp(probefw.SelfHealKey(CheckNameDaemonSetRolloutWedge, "apps/web"), now.Add(16*time.Minute))
 	chk.Heals.Stamp("apps/web", now.Add(16*time.Minute))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
 
 	podLists = 0
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 	res := chk.Run(sctx)
 	if res.Pass {
 		t.Fatalf("aged wedge must flag: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-0", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged STS pod was suppressed by colliding DS/bare key")
 	}
 	expectedKey := probefw.SelfHealKey(CheckNameStatefulSetRolloutUnstick, "apps/web")
@@ -361,14 +361,14 @@ func TestStatefulSetRolloutUnstick403RefundsBudgetAndSkipsIncError(t *testing.T)
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "web-0", nil)
 	})
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	t2 := now.Add(16 * time.Minute)
 	probetest.FreezeNow(chk.Deps, t2)
 	beforeErrs := probetest.CounterSnapshot(t, chk.Deps.Name)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	probetest.AssertCounterDelta(t, chk.Deps.Name, beforeErrs, 0)
-	if proceed, _ := heal.Gate(ctx, logr.Discard(), nil, cs, chk.Deps.Dyn, "verify-refund", t2); !proceed {
+	if proceed, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, chk.Deps.Dyn, "verify-refund", t2); !proceed {
 		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
 	}
 }

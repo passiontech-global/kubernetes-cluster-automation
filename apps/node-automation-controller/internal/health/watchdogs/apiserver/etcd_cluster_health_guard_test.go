@@ -31,7 +31,7 @@ func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
 	chk := NewEtcdClusterHealthGuardCheck(d)
 
 	// No Prometheus reachable -> clean no-op pass.
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if !res1.Pass || res1.Infra != nil {
 		t.Fatalf("expected clean no-op pass when Prom absent, got %+v", res1)
 	}
@@ -43,7 +43,7 @@ func TestEtcdClusterHealthGuardCleanNoOpWithoutPromOrMetrics(t *testing.T) {
 	d.Cfg.HTTPContent.URL = srv.URL
 	d.HTTPClient = srv.Client()
 
-	res2 := probetest.RunCheck(context.Background(), d, chk)
+	res2 := probetest.Drive(t, context.Background(), d, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected pass on empty etcd metrics, got %+v", res2)
 	}
@@ -108,7 +108,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 
 	// Sweep 1: quota warn/crit, frag, wal fsync, leader churn fire immediately; learner needs >=15m.
 	probetest.FreezeNow(d, base)
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if res1.Pass {
 		t.Fatal("expected failure on etcd health issues")
 	}
@@ -138,7 +138,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 
 	// Sweep 2 at T+16m -> learner_stuck now fires.
 	probetest.FreezeNow(d, base.Add(16*time.Minute))
-	res2 := probetest.RunCheck(context.Background(), d, chk)
+	res2 := probetest.Drive(t, context.Background(), d, chk)
 	if res2.Pass {
 		t.Fatal("expected failure at T+16m")
 	}
@@ -154,7 +154,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 	// Sweep 3: Prometheus temporarily unavailable -> carry forward with Infra error.
 	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(d, base.Add(18*time.Minute))
-	resCarry := probetest.RunCheck(context.Background(), d, chk)
+	resCarry := probetest.Drive(t, context.Background(), d, chk)
 	if resCarry.Pass || resCarry.Infra == nil {
 		t.Fatalf("expected carried failure with Infra error on Prom outage, got %+v", resCarry)
 	}
@@ -163,7 +163,7 @@ func TestEtcdClusterHealthGuardAllSignaturesAndRecovery(t *testing.T) {
 	d.Cfg.HTTPContent.URL = srv.URL
 	active = false
 	probetest.FreezeNow(d, base.Add(22*time.Minute))
-	resClear := probetest.RunCheck(context.Background(), d, chk)
+	resClear := probetest.Drive(t, context.Background(), d, chk)
 	if !resClear.Pass {
 		t.Fatalf("expected pass after recovery, got %+v", resClear)
 	}
@@ -196,9 +196,9 @@ func TestEtcdClusterHealthGuardIgnoresNaNInfLearner(t *testing.T) {
 	chk := NewEtcdClusterHealthGuardCheck(d)
 
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	probetest.FreezeNow(d, base.Add(20*time.Minute))
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if !res.Pass {
 		t.Fatalf("NaN/Inf learner samples must be ignored, got %+v", res)
 	}
@@ -228,7 +228,7 @@ func TestEtcdClusterHealthGuardPromQueryErrorReportsInfraWithoutPriorAlert(t *te
 	d.HTTPClient = srv.Client()
 	chk := NewEtcdClusterHealthGuardCheck(d)
 
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Pass=false and Infra!=nil on PromQuery error with empty ledger, got %+v", res)
 	}

@@ -83,7 +83,7 @@ func TestK8sVersionSkewAPIGuardNodeSkewAndFleetDrift(t *testing.T) {
 		return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.2"}, nil
 	}
 
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
 		t.Fatal("expected failure on version skew and runtime/kernel drift")
 	}
@@ -152,7 +152,7 @@ func TestK8sVersionSkewAPIGuardHelmScanHeavyCadenceAndZipBomb(t *testing.T) {
 
 	// Sweep 1: HeavyCadence due -> detects removed APIs in deployed chart (ignores superseded).
 	probetest.FreezeNow(d, base)
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if res1.Pass || res1.Infra != nil {
 		t.Fatalf("expected helm removed API failure without Infra error, got %+v", res1)
 	}
@@ -175,14 +175,14 @@ func TestK8sVersionSkewAPIGuardHelmScanHeavyCadenceAndZipBomb(t *testing.T) {
 	_ = cs.CoreV1().Secrets("apps").Delete(context.Background(), secBomb.Name, metav1.DeleteOptions{})
 
 	probetest.FreezeNow(d, base.Add(10*time.Minute))
-	resCached := probetest.RunCheck(context.Background(), d, chk)
+	resCached := probetest.Drive(t, context.Background(), d, chk)
 	if resCached.Pass {
 		t.Fatal("expected cached helm findings between 30m heavy scans")
 	}
 
 	// Advance past 30m HeavyCadence -> re-scans and clears gauges.
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
-	resClear := probetest.RunCheck(context.Background(), d, chk)
+	resClear := probetest.Drive(t, context.Background(), d, chk)
 	if !resClear.Pass {
 		t.Fatalf("expected pass after clean Helm release on next heavy scan, got %+v", resClear)
 	}
@@ -221,7 +221,7 @@ func TestK8sVersionSkewAPIGuardServerVersionErrSkipsHelmScan(t *testing.T) {
 
 	// Sweep 1: srvErr != nil and no targetMinorOverride -> skips scanHelmDue (must NOT fall back to 1.35 and cache 30m false positive).
 	probetest.FreezeNow(d, base)
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if res1.Infra == nil {
 		t.Fatalf("expected Infra error when serverVersion fails, got %+v", res1)
 	}
@@ -234,7 +234,7 @@ func TestK8sVersionSkewAPIGuardServerVersionErrSkipsHelmScan(t *testing.T) {
 	// Sweep 2 at +1m: serverVersion recovers as 1.31 (target=1.32) -> Helm scan runs immediately and passes!
 	failVer = false
 	probetest.FreezeNow(d, base.Add(time.Minute))
-	res2 := probetest.RunCheck(context.Background(), d, chk)
+	res2 := probetest.Drive(t, context.Background(), d, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected clean Pass when serverVersion recovers to 1.31, got %+v", res2)
 	}
@@ -261,15 +261,15 @@ func TestK8sVersionSkewAPIGuardCachesServerVersionPerCadence(t *testing.T) {
 	}
 
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	probetest.FreezeNow(d, base.Add(10*time.Minute))
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	if calls != 1 {
 		t.Fatalf("ServerVersion calls within 30m cadence = %d, want 1", calls)
 	}
 
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	if calls != 2 {
 		t.Fatalf("ServerVersion calls after 30m cadence = %d, want 2", calls)
 	}
@@ -321,7 +321,7 @@ func TestMajorityValueNoFalsePositiveOnTiesAndSmallClusters(t *testing.T) {
 		chk.serverVersionFn = func(context.Context) (*version.Info, error) {
 			return &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.1"}, nil
 		}
-		res := probetest.RunCheck(context.Background(), d, chk)
+		res := probetest.Drive(t, context.Background(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass on %d-node tie/50-50 cluster, got %+v", len(nodes), res)
 		}

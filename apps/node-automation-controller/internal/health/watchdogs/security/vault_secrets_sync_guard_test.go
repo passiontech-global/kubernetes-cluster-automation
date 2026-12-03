@@ -77,12 +77,12 @@ func TestVaultSecretsSyncGuardStrictPresenceGate(t *testing.T) {
 		})
 	}
 
-	p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+	chk := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when Vault absent, got %+v", res)
 	}
@@ -144,13 +144,13 @@ func TestVaultSecretsSyncGuardDetectionAndInitStuck(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(vaultPodSealed, initStuckPod)
 	dyn := testutil.NewFakeDyn(vaultSyncListKinds(), vaBad, vssBad, vdsBad, vssYoung)
-	p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+	probetest.FreezeNow(p, now)
+	chk := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL, got %+v", res)
 	}
@@ -172,7 +172,7 @@ func TestVaultSecretsSyncGuardDetectionAndInitStuck(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 VaultSecretsDegraded Warning Events in apps, got %d (err=%v)", len(evs.Items), err)
 	}
@@ -207,13 +207,14 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVaultSyncGuardCheck
 		if !chk.nudgeEnabled {
 			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
 		}
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 0 {
 			t.Fatalf("expected ZERO nudge patches when Vault is sealed, got %d", patches.Load())
@@ -246,18 +247,19 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVaultSyncGuardCheck
 		if !chk.nudgeEnabled {
 			t.Fatalf("expected %s default true", vaultSyncNudgeEnv)
 		}
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 2 {
 			t.Fatalf("expected 2 nudge patches when Vault unsealed, got %d", patches.Load())
 		}
-		gotVSS, err := dyn.Resource(vaultSyncGVRVaultStaticSecret).Namespace("apps").Get(ctx, "vss-bad", metav1.GetOptions{})
+		gotVSS, err := dyn.Resource(vaultSyncGVRVaultStaticSecret).Namespace("apps").Get(t.Context(), "vss-bad", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,8 +271,8 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameVaultSecretsSyncGuard: true})
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 		patches.Store(0)
-		probetest.FreezeNow(p.Deps, now.Add(time.Hour))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now.Add(time.Hour))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if patches.Load() != 0 {
 			t.Fatalf("expected 0 patches under dry-run, got %d", patches.Load())
 		}
@@ -302,13 +304,14 @@ func TestVaultSecretsSyncGuardNudgeAndSealedExclusion(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, dyn, NewVaultSecretsSyncGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*vaultSyncGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPVaultSyncGuardCheck := NewVaultSecretsSyncGuardCheck(p).(*vaultSyncGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVaultSyncGuardCheck
 		if chk.nudgeEnabled {
 			t.Fatalf("expected nudgeEnabled=false when %s=false", vaultSyncNudgeEnv)
 		}
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if patches.Load() != 0 {
 			t.Fatalf("expected ZERO nudge patches when opted out via false, got %d", patches.Load())

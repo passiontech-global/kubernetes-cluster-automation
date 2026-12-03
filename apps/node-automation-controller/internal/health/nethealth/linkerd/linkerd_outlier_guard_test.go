@@ -55,7 +55,7 @@ func promSample(ns, deploy, pod string, v float64) probetest.PromTestSample {
 
 // wireProm points the prober's Prom endpoint at a test server that
 // answers the failure query from fail and everything else from rps.
-func wireProm(t *testing.T, p *probetest.Prober,
+func wireProm(t *testing.T, p *probefw.Deps,
 	rps, fail []probetest.PromTestSample) {
 
 	srv, _ := probetest.PromTestServer(t, func(query string) []probetest.PromTestSample {
@@ -101,9 +101,9 @@ func outlierFails() []probetest.PromTestSample {
 func TestLinkerdOutlierDetected(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
 	if res.Pass {
 		t.Fatalf("outlier pod must fail: %+v", res)
 	}
@@ -115,7 +115,7 @@ func TestLinkerdOutlierDetected(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("outlier gauge = %v, want 1", m)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod evicted inside the persistence window: %v", err)
 	}
 	t.Cleanup(func() {
@@ -136,7 +136,7 @@ func TestLinkerdOutlierRolloutCohortDetected(t *testing.T) {
 	bad.Labels = map[string]string{"rollouts-pod-template-hash": "h1"}
 	sib.Labels = map[string]string{"rollouts-pod-template-hash": "h1"}
 	cs := fake.NewSimpleClientset(bad, sib)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p,
 		[]probetest.PromTestSample{
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-bad"}, Value: 2.0},
@@ -146,7 +146,7 @@ func TestLinkerdOutlierRolloutCohortDetected(t *testing.T) {
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-bad"}, Value: 1.8},
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-sib"}, Value: 0.01},
 		})
-	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
 	if res.Pass {
 		t.Fatalf("stable Rollout cohort outlier must fail: %+v", res)
 	}
@@ -167,7 +167,7 @@ func TestLinkerdOutlierRolloutCanaryStandsDown(t *testing.T) {
 	bad.Labels = map[string]string{"rollouts-pod-template-hash": "h1"}
 	sib.Labels = map[string]string{"rollouts-pod-template-hash": "h2"}
 	cs := fake.NewSimpleClientset(bad, sib)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p,
 		[]probetest.PromTestSample{
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-bad"}, Value: 2.0},
@@ -177,7 +177,7 @@ func TestLinkerdOutlierRolloutCanaryStandsDown(t *testing.T) {
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-bad"}, Value: 1.8},
 			{Labels: map[string]string{"namespace": "apps", "rollout": "api", "pod": "api-sib"}, Value: 0.01},
 		})
-	if res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p)); !res.Pass {
 		t.Fatalf("mid-canary Rollout cohort must stand down and pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_outlier_pods",
@@ -192,13 +192,13 @@ func TestLinkerdOutlierRolloutCanaryStandsDown(t *testing.T) {
 func TestLinkerdOutlierFleetFailureNotOutlier(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), []probetest.PromTestSample{
 		promSample("apps", "web", "web-bad", 1.8),
 		promSample("apps", "web", "web-sib1", 0.6), // 60% err — downstream is down
 		promSample("apps", "web", "web-sib2", 0.5),
 	})
-	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("fleet-wide failure must not flag as outlier: %+v", res)
 	}
@@ -213,7 +213,7 @@ func TestLinkerdOutlierFleetFailureNotOutlier(t *testing.T) {
 func TestLinkerdOutlierLowTrafficSkipped(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, []probetest.PromTestSample{
 		promSample("apps", "web", "web-bad", 0.2),
 		promSample("apps", "web", "web-sib1", 1.0),
@@ -223,7 +223,7 @@ func TestLinkerdOutlierLowTrafficSkipped(t *testing.T) {
 		promSample("apps", "web", "web-sib1", 0.01),
 		promSample("apps", "web", "web-sib2", 0.01),
 	})
-	if res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p)); !res.Pass {
 		t.Fatalf("sub-MinRPS pod must pass: %+v", res)
 	}
 }
@@ -237,9 +237,9 @@ func TestLinkerdOutlierRolloutCohortSkipped(t *testing.T) {
 	sib1 := outlierDeployPod("apps", "web", "h2", "web-sib1", true, owner2)
 	sib2 := outlierDeployPod("apps", "web", "h2", "web-sib2", true, owner2)
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	if res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p)); !res.Pass {
 		t.Fatalf("mixed-revision cohort must pass: %+v", res)
 	}
 }
@@ -249,13 +249,13 @@ func TestLinkerdOutlierRolloutCohortSkipped(t *testing.T) {
 func TestLinkerdOutlierNoSiblingControlSkipped(t *testing.T) {
 	bad, _, _ := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, []probetest.PromTestSample{
 		promSample("apps", "web", "web-bad", 2.0),
 	}, []probetest.PromTestSample{
 		promSample("apps", "web", "web-bad", 1.9),
 	})
-	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("no-control-sample pod must pass: %+v", res)
 	}
@@ -266,8 +266,8 @@ func TestLinkerdOutlierNoSiblingControlSkipped(t *testing.T) {
 // Prometheus liveness signal).
 func TestLinkerdOutlierPromDownInconclusive(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
-	p := testProber(fake.NewSimpleClientset(bad, sib1, sib2)) // dead Prom endpoint
-	if res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(bad, sib1, sib2), probetest.OpDyn()) // dead Prom endpoint
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p)); !res.Pass {
 		t.Fatalf("prometheus outage must be inconclusive-pass: %+v", res)
 	}
 }
@@ -283,26 +283,26 @@ func TestLinkerdOutlierEvicted(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("first-seen outlier must fail (signature)")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod evicted inside the persistence window: %v", err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("persisted outlier must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("outlier pod should be evicted, err=%v", err)
 	}
 	for _, sib := range []string{"web-sib1", "web-sib2"} {
-		if _, err := cs.CoreV1().Pods("apps").Get(ctx, sib, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), sib, metav1.GetOptions{}); err != nil {
 			t.Fatalf("Ready sibling %s must survive: %v", sib, err)
 		}
 	}
@@ -319,26 +319,26 @@ func TestLinkerdOutlierInconclusiveSweepResetsPersistence(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("first-seen outlier must fail (signature)")
 	}
 	// Inconclusive sweep — every Prom query fails; the ledgers prune.
 	wireProm(t, p, nil, nil)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("a Prom outage is inconclusive, not healthy: %+v", res)
 	}
 	// Recovered sweep — one fresh sighting past the old window; the
 	// pruned persistence ledger must hold the evict back.
 	wireProm(t, p, outlierRPS(), outlierFails())
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("persisted-again outlier must still fail (signature)")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("outlier evicted on a single post-reset sighting: %v", err)
 	}
 }
@@ -350,19 +350,19 @@ func TestLinkerdOutlierEvictDisabled(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
 	chk.evictEnabled = false // kill switch
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("outlier signature must still fail when evict is off")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("persisted outlier must still fail when evict is off")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("kill switch must keep the pod alive: %v", err)
 	}
 	t.Cleanup(func() {
@@ -381,16 +381,16 @@ func TestLinkerdOutlierNoReadySiblingSurvives(t *testing.T) {
 	sib2 := outlierDeployPod("apps", "web", "h1", "web-sib2", false, owner)
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("outlier signature must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("last-Ready-replica pod must not be evicted: %v", err)
 	}
 	t.Cleanup(func() {
@@ -413,16 +413,16 @@ func TestLinkerdOutlierPDBBlocksEvict(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(bad, sib1, sib2, pdb)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("outlier signature must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("PDB-blocked pod must not be evicted: %v", err)
 	}
 	t.Cleanup(func() {
@@ -438,14 +438,14 @@ func TestLinkerdOutlierControllerCooldown(t *testing.T) {
 	bad, sib1, sib2 := outlierFixtures()
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // evicts web-bad, stamps the RS cooldown
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk) // evicts web-bad, stamps the RS cooldown
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("first outlier should be evicted, err=%v", err)
 	}
 
@@ -460,13 +460,13 @@ func TestLinkerdOutlierControllerCooldown(t *testing.T) {
 		promSample("apps", "web", "web-sib2", 0.01),
 	}
 	wireProm(t, p, rps2, fail2)
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+2*time.Minute))
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // web-sib1 first seen
-	probetest.FreezeNow(p.Deps, base.Add(2*linkerdOutlierPersistence+2*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk) // web-sib1 first seen
+	probetest.FreezeNow(p, base.Add(2*linkerdOutlierPersistence+2*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("second outlier signature must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-sib1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-sib1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("second outlier inside the 30m controller cooldown must survive: %v", err)
 	}
 	t.Cleanup(func() {
@@ -485,16 +485,16 @@ func TestLinkerdOutlierYoungPodSurvives(t *testing.T) {
 	sib2 := outlierDeployPod("apps", "web", "h1", "web-sib2", true, owner)
 	cs := fake.NewSimpleClientset(bad, sib1, sib2)
 	testutil.EmulateEviction(cs)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	wireProm(t, p, outlierRPS(), outlierFails())
-	chk := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(linkerdOutlierPersistence+time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewLinkerdOutlierGuardCheck(p).(*linkerdOutlierGuardCheck)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(linkerdOutlierPersistence+time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("outlier signature must still fail")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "web-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "web-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("under-age pod must not be evicted: %v", err)
 	}
 	t.Cleanup(func() {
@@ -525,11 +525,11 @@ func TestLinkerdOutlierPresenceGateSkipsPromQL(t *testing.T) {
 		promHits.Add(1)
 		return nil
 	})
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*linkerdOutlierGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdOutlierGuardCheck(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when 0 pods exist, got %+v", res)
 	}

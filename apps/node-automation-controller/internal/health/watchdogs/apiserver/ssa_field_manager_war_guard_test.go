@@ -78,7 +78,7 @@ func TestSSAWarGuardPresenceAndSingleManagerClean(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
 		chk := NewSSAFieldManagerWarGuardCheck(d)
-		res := probetest.RunCheck(ctx, d, chk)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("empty cluster Run = %+v, want Pass=true", res)
 		}
@@ -94,15 +94,15 @@ func TestSSAWarGuardPresenceAndSingleManagerClean(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewSSAFieldManagerWarGuardCheck(d)
 
-		if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep 1 got fail: %+v", res)
 		}
 		dep.ResourceVersion = "15"
 		dep.Generation = 5
 		dep.ManagedFields[1].Time = &metav1.Time{Time: base.Add(2 * time.Minute)}
-		_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep, metav1.UpdateOptions{})
+		_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep, metav1.UpdateOptions{})
 		probetest.FreezeNow(d, base.Add(5*time.Minute))
-		if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep 2 single non-status manager got fail: %+v", res)
 		}
 	})
@@ -137,7 +137,7 @@ func TestSSAWarGuardPingPongSprawlAndPruning(t *testing.T) {
 	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
 
 	// Sweep 1: sts sprawl flags immediately; dep records baseline.
-	res1 := probetest.RunCheck(ctx, d, chk)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
 	if res1.Pass || !strings.Contains(res1.Why, "cache") {
 		t.Fatalf("sweep 1 expected sts sprawl failure, got %+v", res1)
 	}
@@ -150,12 +150,12 @@ func TestSSAWarGuardPingPongSprawlAndPruning(t *testing.T) {
 	dep2.ResourceVersion = "14"
 	dep2.Generation = 4
 	dep2.ManagedFields = append(dep2.ManagedFields, ssaWarMF("hpa-controller", "", base.Add(4*time.Minute), `{"f:spec":{"f:replicas":{}}}`))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep2, metav1.UpdateOptions{})
-	_ = cs.AppsV1().StatefulSets("apps").Delete(ctx, "cache", metav1.DeleteOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep2, metav1.UpdateOptions{})
+	_ = cs.AppsV1().StatefulSets("apps").Delete(t.Context(), "cache", metav1.DeleteOptions{})
 
 	t2 := base.Add(5 * time.Minute)
 	probetest.FreezeNow(d, t2)
-	res2 := probetest.RunCheck(ctx, d, chk)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
 	if res2.Pass || !strings.Contains(res2.Why, "api") {
 		t.Fatalf("sweep 2 expected api ping-pong failure, got %+v", res2)
 	}
@@ -171,7 +171,7 @@ func TestSSAWarGuardPingPongSprawlAndPruning(t *testing.T) {
 		t.Fatalf("expected ssa war gauge=1, got %v", m)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) < 2 {
 		t.Fatalf("expected SSAFieldManagerWar events, got %d err=%v", len(evs.Items), err)
 	}
@@ -184,7 +184,7 @@ func TestSSAWarGuardPingPongSprawlAndPruning(t *testing.T) {
 	// Sweep 3: churn stops -> clears gauge and passes, default pause disabled => zero patches.
 	t3 := base.Add(10 * time.Minute)
 	probetest.FreezeNow(d, t3)
-	res3 := probetest.RunCheck(ctx, d, chk)
+	res3 := probetest.Drive(t, t.Context(), d, chk)
 	if !res3.Pass {
 		t.Fatalf("sweep 3 expected pass after churn stopped, got %+v", res3)
 	}
@@ -221,7 +221,7 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 
 	advanceChurn := func(rv string, gen int64, mgr string, at time.Time) {
 		for _, pair := range []struct{ ns, name string }{{"apps", "worker"}, {"kube-system", "coredns"}, {"apps", "plain"}} {
-			cur, _ := cs.AppsV1().Deployments(pair.ns).Get(ctx, pair.name, metav1.GetOptions{})
+			cur, _ := cs.AppsV1().Deployments(pair.ns).Get(t.Context(), pair.name, metav1.GetOptions{})
 			cur.ResourceVersion = rv
 			cur.Generation = gen
 			if pair.name == "plain" && mgr == "kustomize-controller" {
@@ -233,23 +233,23 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 			} else {
 				cur.ManagedFields[1].Time = &metav1.Time{Time: at}
 			}
-			_, _ = cs.AppsV1().Deployments(pair.ns).Update(ctx, cur, metav1.UpdateOptions{})
+			_, _ = cs.AppsV1().Deployments(pair.ns).Update(t.Context(), cur, metav1.UpdateOptions{})
 		}
 	}
 
 	// Sweep 1: baseline.
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	// Sweep 2 (1st flagged sweep -> below sustained >=2 threshold, no pause yet).
 	t2 := base.Add(5 * time.Minute)
 	advanceChurn("13", 3, "hpa-controller", t2)
 	probetest.FreezeNow(d, t2)
-	res2 := probetest.RunCheck(ctx, d, chk)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
 	if res2.Pass {
 		t.Fatalf("sweep 2 expected failure")
 	}
-	gotW, _ := cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	gotW, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 	if gotW.Annotations[ssaWarAnnoKustomize] == "disabled" {
 		t.Fatalf("should not pause on first flagged sweep (need >=2 sustained)")
 	}
@@ -261,13 +261,13 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 	var drSignals []heal.DryRunSignal
 	heal.SetDryRunHook(func(sig heal.DryRunSignal) { drSignals = append(drSignals, sig) })
 	t.Cleanup(func() { heal.SetDryRunHook(nil) })
-	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(ctx, d))
+	sctxDR := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), d))
 	_ = chk.Run(sctxDR)
 	probetest.VerifySweep(sctxDR)
 	if len(drSignals) != 1 || drSignals[0].Action != "ssa-war-flux-pause" {
 		t.Fatalf("dry-run signals = %+v, want 1 ssa-war-flux-pause signal", drSignals)
 	}
-	gotW, _ = cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	gotW, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 	if gotW.Annotations[ssaWarAnnoKustomize] == "disabled" {
 		t.Fatalf("dry-run must not patch Deployment")
 	}
@@ -276,17 +276,17 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 	t4 := base.Add(15 * time.Minute)
 	advanceChurn("19", 7, "hpa-controller", t4)
 	probetest.FreezeNow(d, t4)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
-	gotW, _ = cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	gotW, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 	if gotW.Annotations[ssaWarAnnoKustomize] != "disabled" || gotW.Annotations[ssaWarAnnoPausedBy] != CheckNameSSAFieldManagerWarGuard || gotW.Annotations[ssaWarAnnoPauseUntil] == "" {
 		t.Fatalf("expected pause annotations on apps/worker, got %+v", gotW.Annotations)
 	}
-	gotSys, _ := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+	gotSys, _ := cs.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 	if gotSys.Annotations[ssaWarAnnoKustomize] == "disabled" {
 		t.Fatalf("must never pause protected system namespace")
 	}
-	gotPlain, _ := cs.AppsV1().Deployments("apps").Get(ctx, "plain", metav1.GetOptions{})
+	gotPlain, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "plain", metav1.GetOptions{})
 	if len(gotPlain.Annotations) > 0 {
 		t.Fatalf("must not pause non-Flux workload, got %+v", gotPlain.Annotations)
 	}
@@ -294,8 +294,8 @@ func TestSSAWarGuardOptInPauseBreakerAndTTLAndDryRun(t *testing.T) {
 	// Sweep 5 past TTL expiry -> auto-clears pause annotations.
 	t5 := t4.Add(ssaWarPauseTTL + time.Minute)
 	probetest.FreezeNow(d, t5)
-	_ = probetest.RunCheck(ctx, d, chk)
-	gotW, _ = cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	_ = probetest.Drive(t, t.Context(), d, chk)
+	gotW, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 	if gotW.Annotations[ssaWarAnnoKustomize] != "" || gotW.Annotations[ssaWarAnnoPausedBy] != "" || gotW.Annotations[ssaWarAnnoPauseUntil] != "" {
 		t.Fatalf("expected expired pause annotations to be auto-cleared, got %+v", gotW.Annotations)
 	}
@@ -317,20 +317,20 @@ func TestSSAWarGuardSelfHealAuditAndMaintenanceHold(t *testing.T) {
 	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
 
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	for i := 1; i <= 2; i++ {
 		at := base.Add(time.Duration(i*5) * time.Minute)
-		cur, _ := cs.AppsV1().Deployments("apps").Get(ctx, "audit-dep", metav1.GetOptions{})
+		cur, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "audit-dep", metav1.GetOptions{})
 		cur.ResourceVersion = fmt.Sprintf("%d", 10+i*3)
 		cur.Generation = int64(1 + i*2)
 		cur.ManagedFields[i%2].Time = &metav1.Time{Time: at}
-		_, _ = cs.AppsV1().Deployments("apps").Update(ctx, cur, metav1.UpdateOptions{})
+		_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), cur, metav1.UpdateOptions{})
 		probetest.FreezeNow(d, at)
-		_ = probetest.RunCheck(ctx, d, chk)
+		_ = probetest.Drive(t, t.Context(), d, chk)
 	}
 
-	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "audit-dep", metav1.GetOptions{})
+	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "audit-dep", metav1.GetOptions{})
 	if got.Annotations[ssaWarAnnoHelm] == "disabled" {
 		t.Fatalf("passiontech.dev/self-heal=audit must suppress Flux pause patch")
 	}
@@ -348,20 +348,18 @@ func TestSSAWarGuardSelfHealAuditAndMaintenanceHold(t *testing.T) {
 	d2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	chk2 := NewSSAFieldManagerWarGuardCheck(d2).(*ssaWarCheck)
 	probetest.FreezeNow(d2, base)
-	_ = probetest.RunCheck(ctx, d2, chk2)
+	_ = probetest.Drive(t, t.Context(), d2, chk2)
 	for i := 1; i <= 2; i++ {
 		at := base.Add(time.Duration(i*5) * time.Minute)
-		cur, _ := cs2.AppsV1().Deployments("apps").Get(ctx, "hold-dep", metav1.GetOptions{})
+		cur, _ := cs2.AppsV1().Deployments("apps").Get(t.Context(), "hold-dep", metav1.GetOptions{})
 		cur.ResourceVersion = fmt.Sprintf("%d", 10+i*3)
 		cur.Generation = int64(1 + i*2)
 		cur.ManagedFields[i%2].Time = &metav1.Time{Time: at}
-		_, _ = cs2.AppsV1().Deployments("apps").Update(ctx, cur, metav1.UpdateOptions{})
+		_, _ = cs2.AppsV1().Deployments("apps").Update(t.Context(), cur, metav1.UpdateOptions{})
 		probetest.FreezeNow(d2, at)
-		sctx := probetest.SweepCtx(ctx, d2)
-		_ = chk2.Run(sctx)
-		probetest.VerifySweep(sctx)
+		_ = probetest.Drive(t, t.Context(), d2, chk2)
 	}
-	gotHold, _ := cs2.AppsV1().Deployments("apps").Get(ctx, "hold-dep", metav1.GetOptions{})
+	gotHold, _ := cs2.AppsV1().Deployments("apps").Get(t.Context(), "hold-dep", metav1.GetOptions{})
 	if gotHold.Annotations[ssaWarAnnoHelm] == "disabled" {
 		t.Fatalf("maintenance hold must suppress Flux pause patch")
 	}
@@ -394,26 +392,26 @@ func TestSSAWarGuardNoFalsePositiveOnNormalHPAOrTiedTimestamps(t *testing.T) {
 
 	// Sweep 1: baseline.
 	probetest.FreezeNow(d, base)
-	if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 		t.Fatalf("sweep 1 expected pass, got %+v", res)
 	}
 
 	// Sweep 2: single HPA scale on hpa-app (genDelta=1, rvDelta=490) + status-only RV bump on tied-app.
-	curHPA, _ := cs.AppsV1().Deployments("apps").Get(ctx, "hpa-app", metav1.GetOptions{})
+	curHPA, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "hpa-app", metav1.GetOptions{})
 	curHPA.ResourceVersion = "500"
 	curHPA.Generation = 2
 	curHPA.ManagedFields = append(curHPA.ManagedFields, ssaWarMF("hpa-controller", "", base.Add(time.Minute), `{"f:spec":{"f:replicas":{}}}`))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, curHPA, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), curHPA, metav1.UpdateOptions{})
 
 	for i := 1; i <= 3; i++ {
 		at := base.Add(time.Duration(i*5) * time.Minute)
-		curTied, _ := cs.AppsV1().Deployments("apps").Get(ctx, "tied-app", metav1.GetOptions{})
+		curTied, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "tied-app", metav1.GetOptions{})
 		curTied.ResourceVersion = fmt.Sprintf("%d", 100*i)
 		curTied.ManagedFields[2].Time = &metav1.Time{Time: at}
-		_, _ = cs.AppsV1().Deployments("apps").Update(ctx, curTied, metav1.UpdateOptions{})
+		_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), curTied, metav1.UpdateOptions{})
 
 		probetest.FreezeNow(d, at)
-		if res := probetest.RunCheck(ctx, d, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("sweep %d expected Pass (no false war on single HPA scale or tied timestamps), got %+v", i+1, res)
 		}
 		if tr := chk.tracks[ssaWarObjKey("Deployment", "apps", "tied-app")]; tr != nil && tr.switches != 0 {
@@ -462,20 +460,18 @@ func TestSSAWarGuardClearExpiredPausesBypassesTargetBreakerAndNodeDrain(t *testi
 	chk := NewSSAFieldManagerWarGuardCheck(d).(*ssaWarCheck)
 
 	probetest.FreezeNow(d, base)
-	sctx := probetest.SweepCtx(ctx, d)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass, got %+v", res)
 	}
 
-	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "paused-app", metav1.GetOptions{})
+	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "paused-app", metav1.GetOptions{})
 	if got.Annotations[ssaWarAnnoKustomize] != "" || got.Annotations[ssaWarAnnoPausedBy] != "" || got.Annotations[ssaWarAnnoPauseUntil] != "" {
 		t.Fatalf("expected expired pause cleared despite open TargetBreaker and node drain, got %+v", got.Annotations)
 	}
 	// Fleet pod-kill budget(1) must remain unconsumed by TTL pause clear.
 	dBudget := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
-	if proceed, _ := dBudget.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "other-check/k", Now: base}); !proceed {
+	if proceed, _ := dBudget.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "other-check/k", Now: base}); !proceed {
 		t.Fatal("clearExpiredPauses must not consume fleet pod-kill budget")
 	}
 }
@@ -494,12 +490,12 @@ func TestSSAWarGuardResetsRecentManagersOnIdleCycle(t *testing.T) {
 
 	// Sweep 1: baseline records mgr-old in prev.recentManagers.
 	probetest.FreezeNow(d, base)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	// Sweep 2: no non-status changes -> idle reset must clear prev.recentManagers.
 	t2 := base.Add(5 * time.Minute)
 	probetest.FreezeNow(d, t2)
-	_ = probetest.RunCheck(ctx, d, chk)
+	_ = probetest.Drive(t, t.Context(), d, chk)
 
 	tr := chk.tracks[ssaWarObjKey("Deployment", "apps", "web")]
 	if tr == nil {

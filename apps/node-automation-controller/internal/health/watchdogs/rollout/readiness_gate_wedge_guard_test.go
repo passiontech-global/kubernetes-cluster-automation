@@ -58,12 +58,12 @@ func TestReadinessGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	healthy.Status.Conditions[1].Status = corev1.ConditionTrue
 
 	cs := fake.NewSimpleClientset(wedged, healthy)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*readinessGateWedgeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
 
 	// Sweep 1: first-seen tracked, not yet 10m -> pass, no gauge.
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("sweep 1 expected pass before 10m persistence, got %+v", res1)
 	}
@@ -74,8 +74,8 @@ func TestReadinessGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	// Sweep 2: >=10m -> fail + gauge + Warning Event, no pod delete (heal disabled).
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass || !strings.Contains(res2.Why, "apps/web-0") {
 		t.Fatalf("sweep 2 expected failure for apps/web-0, got %+v", res2)
 	}
@@ -84,7 +84,7 @@ func TestReadinessGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected gauge=1, got %v", m)
 	}
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != readinessGateEventReason {
 		t.Fatalf("expected 1 ReadinessGateWedged event, got %v err=%v", len(evs.Items), err)
 	}
@@ -93,11 +93,11 @@ func TestReadinessGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	wedgedUpdated := wedged.DeepCopy()
 	wedgedUpdated.Status.Conditions[1].Status = corev1.ConditionTrue
 	wedgedUpdated.Status.Conditions[2].Status = corev1.ConditionTrue
-	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(ctx, wedgedUpdated, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), wedgedUpdated, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update status: %v", err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if !res3.Pass {
 		t.Fatalf("sweep 3 expected pass after gate satisfied, got %+v", res3)
 	}
@@ -142,15 +142,15 @@ func TestReadinessGateWedgeGuardOptInHealAndGates(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProber(cs)
-	chk := probetest.MustCheck[*readinessGateWedgeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Past 10m while maintenance hold active -> no delete.
-	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(deletedPods) != 0 {
 		t.Fatalf("expected 0 deletes during maintenance hold, got %v", deletedPods)
 	}
@@ -158,16 +158,16 @@ func TestReadinessGateWedgeGuardOptInHealAndGates(t *testing.T) {
 	// Clear maintenance hold, advance past hold -> opted-0 deleted (UID-preconditioned), unopted-0 untouched.
 	cordonedNode.Spec.Unschedulable = false
 	cordonedNode.Spec.Taints = nil
-	if _, err := cs.CoreV1().Nodes().Update(ctx, cordonedNode, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().Update(t.Context(), cordonedNode, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update node: %v", err)
 	}
 
 	// Pre-reserve workload disruption slot on opted-1's controller to prove disruption-slot gating.
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	if !kube.TryReserveWorkloadDisruption(sctx, otherOpted) {
 		t.Fatal("failed to pre-reserve workload disruption slot")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
 	_ = chk.Run(sctx)
 	probetest.VerifySweep(sctx)
 
@@ -177,21 +177,21 @@ func TestReadinessGateWedgeGuardOptInHealAndGates(t *testing.T) {
 
 	// Verify ReplicaSet/owner cooldown prevents immediate re-delete of recreated pod under same controller.
 	// Remove opted-1 so only the recreated pod under opted-0's controller is evaluated.
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, "opted-1", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "opted-1", metav1.DeleteOptions{})
 	recreated := readinessGatePod("apps", "opted-0", "o1-new", "gate.io/g", corev1.ConditionFalse, map[string]string{
 		readinessGateHealAnno: "true",
 	})
 	recreated.OwnerReferences[0].Name = "opted-0-rs"
 	recreated.OwnerReferences[0].UID = "rs-uid-o1"
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, "opted-0", metav1.DeleteOptions{})
-	if _, err := cs.CoreV1().Pods("apps").Create(ctx, recreated, metav1.CreateOptions{}); err != nil {
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "opted-0", metav1.DeleteOptions{})
+	if _, err := cs.CoreV1().Pods("apps").Create(t.Context(), recreated, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create recreated pod: %v", err)
 	}
 	deletedPods = nil
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(deletedPods) != 0 {
 		t.Fatalf("expected 0 deletes inside 30m controller cooldown, got %v", deletedPods)
 	}
@@ -202,9 +202,9 @@ func TestReadinessGateWedgeGuardListError(t *testing.T) {
 	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("boom")
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*readinessGateWedgeGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewReadinessGateWedgeGuardCheck(p).(*readinessGateWedgeGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on pod list failure, got %+v", res)
 	}

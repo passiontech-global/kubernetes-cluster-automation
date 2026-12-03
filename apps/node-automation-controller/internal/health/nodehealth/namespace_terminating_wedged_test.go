@@ -140,9 +140,9 @@ func TestNamespaceTerminatingWedged(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(wedged, fresh)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNamespaceTerminatingWedgedCheck(p))
 	if res.Pass {
 		t.Fatalf("wedged namespace must fail: %+v", res)
 	}
@@ -189,12 +189,12 @@ func TestMaybeStripFinalizersDeadOwner(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[gvr] = "FooList" // runtime-discovered CR — outside the table
 	dyn := testutil.NewFakeDyn(kinds, obj)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); !stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); !stripped {
 		t.Fatal("dead-owner CR should be stripped")
 	}
-	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(ctx, "foo-1", metav1.GetOptions{})
+	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(t.Context(), "foo-1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,12 +241,12 @@ func TestMaybeStripFinalizersDeadRolloutOwner(t *testing.T) {
 	kinds[gvr] = "FooList"
 	kinds[kube.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds, obj) // Rollout absent → dead owner
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); !stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); !stripped {
 		t.Fatal("dead-Rollout-owner CR should be stripped")
 	}
-	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(ctx, "foo-ro", metav1.GetOptions{})
+	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(t.Context(), "foo-ro", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,12 +296,12 @@ func TestMaybeStripFinalizersLiveRolloutOwnerSkipped(t *testing.T) {
 	kinds[gvr] = "FooList"
 	kinds[kube.GVRArgoRollout] = "RolloutList"
 	dyn := testutil.NewFakeDyn(kinds, obj, ro)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); stripped {
 		t.Fatal("live-Rollout-owner CR must not be stripped")
 	}
-	got, _ := dyn.Resource(gvr).Namespace("dead-ns").Get(ctx, "foo-ro-live", metav1.GetOptions{})
+	got, _ := dyn.Resource(gvr).Namespace("dead-ns").Get(t.Context(), "foo-ro-live", metav1.GetOptions{})
 	if len(got.GetFinalizers()) != 1 {
 		t.Fatalf("finalizers = %v, want untouched", got.GetFinalizers())
 	}
@@ -331,12 +331,12 @@ func TestMaybeStripFinalizersLiveOwnerSkipped(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[gvr] = "FooList" // runtime-discovered CR — outside the table
 	dyn := testutil.NewFakeDyn(kinds, obj)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); stripped {
 		t.Fatal("live-owner CR must not be stripped")
 	}
-	got, _ := dyn.Resource(gvr).Namespace("dead-ns").Get(ctx, "foo-2", metav1.GetOptions{})
+	got, _ := dyn.Resource(gvr).Namespace("dead-ns").Get(t.Context(), "foo-2", metav1.GetOptions{})
 	if len(got.GetFinalizers()) != 1 {
 		t.Fatalf("finalizers = %v, want untouched", got.GetFinalizers())
 	}
@@ -371,12 +371,12 @@ func TestMaybeStripFinalizersUnattributableKept(t *testing.T) {
 	kinds := testutil.DynListKinds()
 	kinds[gvr] = "FooList"
 	dyn := testutil.NewFakeDyn(kinds, obj)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); stripped {
 		t.Fatal("unattributable finalizers must not be stripped")
 	}
-	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(ctx, "foo-4", metav1.GetOptions{})
+	got, err := dyn.Resource(gvr).Namespace("dead-ns").Get(t.Context(), "foo-4", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,9 +402,9 @@ func TestMaybeStripFinalizersProtectedOnly(t *testing.T) {
 	dyn := testutil.NewFakeDyn(map[schema.GroupVersionResource]string{
 		gvr: "FooList",
 	}, obj)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if stripped, _ := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).maybeStripFinalizers(ctx, logr.Discard(), gvr, obj); stripped {
+	if stripped, _ := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).maybeStripFinalizers(t.Context(), logr.Discard(), gvr, obj); stripped {
 		t.Fatal("protected-only finalizers must never be stripped")
 	}
 }
@@ -574,15 +574,15 @@ func TestNsFinalizerSweepEndToEnd(t *testing.T) {
 
 	scs := sweepClientset{Interface: cs,
 		disc: sweepDiscovery{lists: nsSweepLists()}}
-	p := probetest.NewCheckProber(scs, dyn, harnessChecks...)
+	p := probetest.NewDeps(scs, dyn)
 
-	res := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNamespaceTerminatingWedgedCheck(p))
 	if res.Pass {
 		t.Fatal("wedged namespace must FAIL")
 	}
 	gvr := fooGVR
 	got, err := dyn.Resource(gvr).Namespace("dead-app").
-		Get(ctx, "foo-dead", metav1.GetOptions{})
+		Get(t.Context(), "foo-dead", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func TestNsFinalizerSweepEndToEnd(t *testing.T) {
 			ns = "dead-app"
 		}
 		g, err := dyn.Resource(gvr).Namespace(ns).
-			Get(ctx, name, metav1.GetOptions{})
+			Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -622,17 +622,17 @@ func TestNsFinalizerSweepCooldown(t *testing.T) {
 	dyn := nsSweepDyn(dead)
 	scs := sweepClientset{Interface: cs,
 		disc: sweepDiscovery{lists: nsSweepLists()}}
-	p := probetest.NewCheckProber(scs, dyn, harnessChecks...)
-	chk := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p)
+	p := probetest.NewDeps(scs, dyn)
+	chk := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck)
 	chk.Heals.Stamp(
 		probefw.SelfHealKey(CheckNameNamespaceWedged, "finalsweep/dead-app"),
 		time.Now())
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("wedged namespace must FAIL even inside the sweep cooldown")
 	}
 	got, err := dyn.Resource(fooGVR).Namespace("dead-app").
-		Get(ctx, "foo-dead", metav1.GetOptions{})
+		Get(t.Context(), "foo-dead", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,14 +653,14 @@ func TestNsFinalizerSweepDiscoveryFails(t *testing.T) {
 	dyn := nsSweepDyn(dead)
 	scs := sweepClientset{Interface: cs,
 		disc: sweepDiscovery{err: errors.New("discovery down")}}
-	p := probetest.NewCheckProber(scs, dyn, harnessChecks...)
+	p := probetest.NewDeps(scs, dyn)
 
-	if res := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).
-		Run(ctx); res.Pass {
+	if res := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).
+		Run(t.Context()); res.Pass {
 		t.Fatal("wedged namespace must FAIL")
 	}
 	got, err := dyn.Resource(fooGVR).Namespace("dead-app").
-		Get(ctx, "foo-dead", metav1.GetOptions{})
+		Get(t.Context(), "foo-dead", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,14 +686,14 @@ func TestNsFinalizerSweepPartialDiscovery(t *testing.T) {
 			{Group: "broken.example.com", Version: "v1"}: errors.New("apiservice down"),
 		}},
 	}}
-	p := probetest.NewCheckProber(scs, dyn, harnessChecks...)
+	p := probetest.NewDeps(scs, dyn)
 
-	if res := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).
-		Run(ctx); res.Pass {
+	if res := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).
+		Run(t.Context()); res.Pass {
 		t.Fatal("wedged namespace must FAIL")
 	}
 	got, err := dyn.Resource(fooGVR).Namespace("dead-app").
-		Get(ctx, "foo-dead", metav1.GetOptions{})
+		Get(t.Context(), "foo-dead", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,14 +718,14 @@ func TestNsFinalizerSweepStripCap(t *testing.T) {
 	dyn := nsSweepDyn(objs...)
 	scs := sweepClientset{Interface: cs,
 		disc: sweepDiscovery{lists: nsSweepLists()}}
-	p := probetest.NewCheckProber(scs, dyn, harnessChecks...)
+	p := probetest.NewDeps(scs, dyn)
 
-	if res := probetest.MustCheck[*namespaceTerminatingWedgedCheck](t, p).
-		Run(ctx); res.Pass {
+	if res := NewNamespaceTerminatingWedgedCheck(p).(*namespaceTerminatingWedgedCheck).
+		Run(t.Context()); res.Pass {
 		t.Fatal("wedged namespace must FAIL")
 	}
 	list, err := dyn.Resource(fooGVR).Namespace("dead-app").
-		List(ctx, metav1.ListOptions{})
+		List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +750,7 @@ func TestNsFinalizerSweepNilDyn(t *testing.T) {
 	cs := fake.NewSimpleClientset(wedged)
 	deps := probetest.NewDeps(cs, nil)
 	chk := &namespaceTerminatingWedgedCheck{Deps: deps}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("wedged namespace must FAIL with nil dyn")
 	}
 }
@@ -767,8 +767,9 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 			disc:      sweepDiscovery{lists: nsSweepLists(), calls: &discCalls},
 		}
 		dyn := nsSweepDyn()
-		p := probetest.NewCheckProber(scs, dyn, NewNamespaceTerminatingWedgedCheck)
-		_ = p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(scs, dyn)
+		chk := NewNamespaceTerminatingWedgedCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if got := discCalls.Load(); got != 1 {
 			t.Fatalf("ServerPreferredResources calls across 2 namespaces = %d, want 1", got)
 		}
@@ -793,12 +794,13 @@ func TestNsFinalizerSweepCachesDiscoveryAndRefunds403(t *testing.T) {
 		fdyn.PrependReactor("patch", "foos", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(fooGVR.GroupResource(), "dead-cr", errors.New("forbidden"))
 		})
-		p := probetest.NewCheckProber(scs, fdyn, NewNamespaceTerminatingWedgedCheck)
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(scs, fdyn)
+		chk := NewNamespaceTerminatingWedgedCheck(p)
+		probetest.FreezeNow(p, now)
 
-		_ = p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if proceed, unverifiable := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
+		if proceed, unverifiable := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after", Now: now}); unverifiable || !proceed {
 			t.Fatalf("expected fleet heal grant refunded after all-403 finalizer strip (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})

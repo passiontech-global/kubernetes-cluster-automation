@@ -33,7 +33,7 @@ var rfc1123SubdomainRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a
 
 func assertValidRFC1123EventNames(t *testing.T, cs *fake.Clientset, ns string) {
 	t.Helper()
-	evs, err := cs.EventsV1().Events(ns).List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(ns).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,12 +96,12 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vwc, svc, pod, egressNP)
 		dyn := testutil.NewDynamicClientWithCRDs()
-		p := testProberDyn(cs, dyn)
+		p := probetest.NewDeps(cs, dyn)
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
 		now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 		p.Now = func() time.Time { return now }
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL when webhook has only egress NetworkPolicy")
 		}
@@ -113,16 +113,16 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 
 		// Second sweep within 6h cooldown must not emit duplicate event.
 		now = now.Add(time.Hour)
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		evs, _ := cs.EventsV1().Events("ns1").List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		evs, _ := cs.EventsV1().Events("ns1").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != admissionSecEventReason {
 			t.Fatalf("expected 1 deduped event, got %d (%+v)", len(evs.Items), evs.Items)
 		}
 
 		// After 6h cooldown expires, a fresh event may emit.
 		now = now.Add(6 * time.Hour)
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		evs, _ = cs.EventsV1().Events("ns1").List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		evs, _ = cs.EventsV1().Events("ns1").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 2 {
 			t.Fatalf("expected 2 events after 6h cooldown, got %d", len(evs.Items))
 		}
@@ -136,10 +136,10 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			},
 		}
-		if _, err := cs.NetworkingV1().NetworkPolicies("ns1").Create(ctx, ingressNP, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.NetworkingV1().NetworkPolicies("ns1").Create(t.Context(), ingressNP, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS after Ingress NetworkPolicy added, got %+v", res)
 		}
@@ -194,10 +194,10 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vwc, mwc, svc1, svc2, pod1, pod2)
 		dyn := testutil.NewDynamicClientWithCRDs(cnp, ccnp)
-		p := testProberDyn(cs, dyn)
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, dyn)
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS when CNP & CCNP isolate both webhooks, got %+v", res)
 		}
@@ -235,10 +235,10 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vwcExempt, svcConv, svcExempt, npConv)
 		dyn := testutil.NewDynamicClientWithCRDs(crdExposed)
-		p := testProberDyn(cs, dyn)
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, dyn)
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for NodePort conversion webhook service")
 		}
@@ -345,10 +345,10 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(vwcIn, mwcOther, svc1, svc2, pod1, pod2)
 		dyn := testutil.NewDynamicClientWithCRDs(ccnpIn, ccnpNotIn, ccnpReserved, cnpIngressNil)
-		p := testProberDyn(cs, dyn)
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, dyn)
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL because ns2 is not isolated")
 		}
@@ -382,10 +382,10 @@ func TestAdmissionSecurityGuardWebhookIsolation(t *testing.T) {
 			},
 		}}
 		if _, err := dyn.Resource(ccnpNotInNs1Only.GroupVersionKind().GroupVersion().WithResource("ciliumclusterwidenetworkpolicies")).
-			Create(ctx, ccnpNotInNs1Only, metav1.CreateOptions{}); err != nil {
+			Create(t.Context(), ccnpNotInNs1Only, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS once ns2 covered by CCNP NotIn [ns1], got %+v", res)
 		}
@@ -417,10 +417,10 @@ func TestAdmissionSecurityGuardAnonymousRBAC(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(crbAllow, crbCustomAllow, crbDangerous, rbDangerous)
-	p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
-	chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+	chk := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for dangerous anonymous RBAC bindings")
 	}
@@ -448,9 +448,9 @@ func TestAdmissionSecurityGuardAnonymousRBAC(t *testing.T) {
 	}
 
 	// Delete dangerous bindings -> PASS and stale gauge series deleted.
-	_ = cs.RbacV1().ClusterRoleBindings().Delete(ctx, "system:danger_admin:ClusterRole", metav1.DeleteOptions{})
-	_ = cs.RbacV1().RoleBindings("prod").Delete(ctx, "Danger_Role..Bind:1", metav1.DeleteOptions{})
-	res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = cs.RbacV1().ClusterRoleBindings().Delete(t.Context(), "system:danger_admin:ClusterRole", metav1.DeleteOptions{})
+	_ = cs.RbacV1().RoleBindings("prod").Delete(t.Context(), "Danger_Role..Bind:1", metav1.DeleteOptions{})
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("expected PASS after dangerous bindings deleted, got %+v", res)
 	}
@@ -488,7 +488,7 @@ func TestAdmissionSecurityGuard403And404GracefulSkip(t *testing.T) {
 
 	d := probetest.NewDeps(cs, dyn)
 	chk := NewAdmissionSecurityGuardCheck(d)
-	res := chk.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected PASS with no Infra error on 403/404 graceful skip, got %+v", res)
 	}
@@ -542,7 +542,7 @@ func TestAdmissionSecurityGuardListsUseRV0(t *testing.T) {
 	}
 	d := probetest.NewDeps(cs, dyn)
 	chk := NewAdmissionSecurityGuardCheck(d)
-	res := chk.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected result: %+v", res)
 	}
@@ -657,10 +657,10 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 		sysKube, sysK0s, sysFlux, sysNodeOps, sysOperators,
 		terminalPod, normalPod, mirrorPod,
 	)
-	p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
-	chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+	chk := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
 
-	res := probetest.RunCheck(ctx, chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for non-system Pods abusing system PriorityClass")
 	}
@@ -698,9 +698,9 @@ func TestAdmissionSecurityGuardPriorityClassAbuse(t *testing.T) {
 	assertValidRFC1123EventNames(t, cs, "prod")
 
 	// Delete abusive pods -> PASS and gauge series pruned.
-	_ = cs.CoreV1().Pods("app-ns").Delete(ctx, "greedy-api", metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("prod").Delete(ctx, "greedy-daemon", metav1.DeleteOptions{})
-	res = probetest.RunCheck(ctx, chk.Deps, chk)
+	_ = cs.CoreV1().Pods("app-ns").Delete(t.Context(), "greedy-api", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("prod").Delete(t.Context(), "greedy-daemon", metav1.DeleteOptions{})
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("expected PASS after abusive pods deleted, got %+v", res)
 	}
@@ -723,10 +723,10 @@ func TestAdmissionSecurityGuardPriorityClassNamespaceListErrors(t *testing.T) {
 		cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "", errors.New("forbidden"))
 		})
-		p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS with no Infra error on 403 namespace list, got %+v", res)
 		}
@@ -742,10 +742,10 @@ func TestAdmissionSecurityGuardPriorityClassNamespaceListErrors(t *testing.T) {
 		cs.PrependReactor("list", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
-		p := testProberDyn(cs, testutil.NewDynamicClientWithCRDs())
-		chk := probetest.MustCheck[*admissionSecurityGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, testutil.NewDynamicClientWithCRDs())
+		chkPAdmissionSecurityGuardCheck := NewAdmissionSecurityGuardCheck(p).(*admissionSecurityGuardCheck)
+		chk := chkPAdmissionSecurityGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Infra == nil {
 			t.Fatalf("expected Infra error on transient namespace list failure, got %+v", res)
 		}

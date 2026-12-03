@@ -55,12 +55,12 @@ func TestCheckMeshLinkerdWedgedHeals(t *testing.T) {
 	sibling := readyLinkerdPod("linkerd-destination-7f8b9c6d4-ffff",
 		"u-dest-ready", "rs-dest")
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod, sibling)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p)); res.Pass {
 		t.Fatal("wedged linkerd pod passed")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, podName, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), podName, metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged linkerd pod not deleted")
 	}
 }
@@ -144,11 +144,11 @@ func TestHealNamedPodDefersDuringMaintenance(t *testing.T) {
 		Annotations: map[string]string{nodecond.KuredLockAnno: "w1"},
 	}}
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), kured, pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.MustCheck[*meshControlPlaneCheck](t, p).healNamedPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck).healNamedPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		pod.Namespace+"/"+pod.Name, pod, linkerdHealCooldown, time.Now())
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted during maintenance — heal must defer")
 	}
 }
@@ -170,11 +170,11 @@ func TestHealNamedPodDeletesWithoutMaintenance(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.MustCheck[*meshControlPlaneCheck](t, p).healNamedPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck).healNamedPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		pod.Namespace+"/"+pod.Name, pod, linkerdHealCooldown, time.Now())
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("pod not deleted outside maintenance")
 	}
 }
@@ -195,7 +195,7 @@ func TestCheckMeshLinkerdPodListInfraCounted(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	runErrors := func() float64 {
 		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 			map[string]string{"queue": p.Name})
@@ -205,7 +205,7 @@ func TestCheckMeshLinkerdPodListInfraCounted(t *testing.T) {
 		return m.GetCounter().GetValue()
 	}
 	before := runErrors()
-	res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("a skipped wedge scan must report Infra, got %+v", res)
 	}
@@ -240,15 +240,15 @@ func TestMeshHealComponentPodSingleGateEval(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
-	chk.healComponentPod(ctx, logr.Discard(), "cilium-operator",
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
+	chk.healComponentPod(t.Context(), logr.Discard(), "cilium-operator",
 		ciliumOperatorNS, ciliumOperatorPrefix, ciliumOpHealCooldown, time.Now())
 	if chk.gateEvals != 1 {
 		t.Fatalf("gate evaluations = %d, want exactly 1 per heal attempt", chk.gateEvals)
 	}
 	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged cilium-operator pod not deleted")
 	}
 }
@@ -271,14 +271,14 @@ func TestMeshHealComponentPodRespectsCooldown(t *testing.T) {
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	now := time.Now()
 	chk.Heals.Stamp("cilium-operator", now.Add(-time.Minute)) // inside the 1h cooldown
-	chk.healComponentPod(ctx, logr.Discard(), "cilium-operator",
+	chk.healComponentPod(t.Context(), logr.Discard(), "cilium-operator",
 		ciliumOperatorNS, ciliumOperatorPrefix, ciliumOpHealCooldown, now)
 	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted inside the heal cooldown — gate refused too late")
 	}
 }
@@ -330,12 +330,12 @@ func TestMeshIPAMExhaustedStaleHeartbeatSkipped(t *testing.T) {
 	pod := ciliumOpPod(ciliumOperatorPrefix + "6f9d8-abcde")
 	cs := fake.NewSimpleClientset(
 		ipamNode("w1", 20*time.Minute, true), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat zombie must not produce a finding: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("stale-heartbeat evidence must not delete the operator pod")
 	}
 }
@@ -354,17 +354,17 @@ func TestMeshIPAMExhaustedHealsLeaseHolder(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(
 		ipamNode("w1", 20*time.Minute, false), standby, leader, lease)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p))
 	if res.Pass {
 		t.Fatal("fresh CiliumIPAMExhausted must FAIL the check")
 	}
 	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-		Get(ctx, leader.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), leader.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("lease-holder leader pod not deleted")
 	}
 	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-		Get(ctx, standby.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), standby.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("standby pod deleted — the heal must target the lease holder only")
 	}
 }
@@ -376,15 +376,15 @@ func TestMeshIPAMExhaustedNoLeaseFallsBack(t *testing.T) {
 	second := ciliumOpPod(ciliumOperatorPrefix + "second-222")
 	cs := fake.NewSimpleClientset(
 		ipamNode("w1", 20*time.Minute, false), first, second)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p))
 	if res.Pass {
 		t.Fatal("fresh CiliumIPAMExhausted must FAIL the check")
 	}
 	deleted := 0
 	for _, name := range []string{first.Name, second.Name} {
 		if _, err := cs.CoreV1().Pods(ciliumOperatorNS).
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			deleted++
 		}
 	}
@@ -405,13 +405,13 @@ func TestCheckMeshLinkerdSoleReplicaWedgedNotDeleted(t *testing.T) {
 	pod := wedgedLinkerdPod(kube.LinkerdDestinationName+"-7f8b9c6d4-abcde",
 		"u-dest", "rs-dest")
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p))
 	if res.Pass || !strings.Contains(res.Why, "destination:wedged") {
 		t.Fatalf("sole-replica wedge must stay detect-only with the finding emitted, got pass=%v why=%q", res.Pass, res.Why)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("sole-replica wedged pod deleted — no Ready sibling must stand the heal down")
 	}
 }
@@ -424,12 +424,12 @@ func TestCheckMeshLinkerdWedgedWithReadySiblingDeletes(t *testing.T) {
 	sibling := readyLinkerdPod(kube.LinkerdDestinationName+"-7f8b9c6d4-ffff",
 		"u-dest-ready", "rs-dest")
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod, sibling)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p)); res.Pass {
 		t.Fatal("wedged linkerd pod passed")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged pod with a Ready sibling not deleted")
 	}
 }
@@ -442,15 +442,15 @@ func TestHealNamedPodSkipsUnownedPod(t *testing.T) {
 	pod := wedgedLinkerdPod(kube.LinkerdDestinationName+"-ccc-333", "u-dest3", "rs-dest3")
 	pod.OwnerReferences = nil
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
-	chk.healNamedPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
+	chk.healNamedPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		pod.Namespace+"/"+pod.Name, pod, linkerdHealCooldown, time.Now())
 	if chk.gateEvals != 0 {
 		t.Fatalf("gate evaluations = %d, want 0 — unowned pod must be rejected before the gate", chk.gateEvals)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("unowned pod deleted — nothing would re-roll it")
 	}
 }
@@ -560,15 +560,15 @@ func TestMeshHealComponentPodGenericPrefix(t *testing.T) {
 	ts := metav1.NewTime(time.Now())
 	marked.DeletionTimestamp = &ts
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod, marked)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
-	chk.healComponentPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
+	chk.healComponentPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		kube.LinkerdNS, kube.LinkerdDestinationName, linkerdHealCooldown, time.Now())
 	if chk.gateEvals != 1 {
 		t.Fatalf("gate evaluations = %d, want exactly 1 — the live prefix match must reach the gate", chk.gateEvals)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("generic-prefix target pod not deleted")
 	}
 }
@@ -578,15 +578,15 @@ func TestMeshHealComponentPodGenericPrefix(t *testing.T) {
 func TestMeshHealComponentPodNoTarget(t *testing.T) {
 	pod := wedgedLinkerdPod("linkerd-identity-abc-123", "u-id", "rs-id")
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
-	chk.healComponentPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
+	chk.healComponentPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		kube.LinkerdNS, kube.LinkerdDestinationName, linkerdHealCooldown, time.Now())
 	if chk.gateEvals != 0 {
 		t.Fatalf("gate evaluations = %d, want 0 — no target must not reach the gate", chk.gateEvals)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted although no pod matched the prefix")
 	}
 }
@@ -600,8 +600,8 @@ func TestMeshHealComponentPodListErrorCounted(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	runErrors := func() float64 {
 		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 			map[string]string{"queue": p.Name})
@@ -611,7 +611,7 @@ func TestMeshHealComponentPodListErrorCounted(t *testing.T) {
 		return m.GetCounter().GetValue()
 	}
 	before := runErrors()
-	chk.healComponentPod(ctx, logr.Discard(), "cilium-operator",
+	chk.healComponentPod(t.Context(), logr.Discard(), "cilium-operator",
 		ciliumOperatorNS, ciliumOperatorPrefix, ciliumOpHealCooldown, time.Now())
 	if got := runErrors() - before; got != 1 {
 		t.Fatalf("run_errors delta = %v, want 1 — the list failure must be counted", got)
@@ -659,10 +659,10 @@ func TestCiliumOperatorLeaderPodPrefersLeaseHolder(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		standby, leader, ciliumOpLease(holder))
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	pods := []*corev1.Pod{standby, leader}
-	if got := chk.ciliumOperatorLeaderPod(ctx, logr.Discard(), pods); got != leader {
+	if got := chk.ciliumOperatorLeaderPod(t.Context(), logr.Discard(), pods); got != leader {
 		t.Fatalf("leader pod = %v, want the Lease holder cilium-operator-bbb", got)
 	}
 }
@@ -676,9 +676,9 @@ func TestCiliumOperatorLeaderPodHolderGoneFallsBack(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		standby, ciliumOpLease(holder))
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
-	if got := chk.ciliumOperatorLeaderPod(ctx, logr.Discard(),
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
+	if got := chk.ciliumOperatorLeaderPod(t.Context(), logr.Discard(),
 		[]*corev1.Pod{standby}); got != standby {
 		t.Fatalf("holder-gone pick = %v, want the first Running fallback", got)
 	}
@@ -695,8 +695,8 @@ func TestCiliumOperatorLeaderPodLeaseErrorCounted(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	runErrors := func() float64 {
 		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 			map[string]string{"queue": p.Name})
@@ -706,7 +706,7 @@ func TestCiliumOperatorLeaderPodLeaseErrorCounted(t *testing.T) {
 		return m.GetCounter().GetValue()
 	}
 	before := runErrors()
-	if got := chk.ciliumOperatorLeaderPod(ctx, logr.Discard(),
+	if got := chk.ciliumOperatorLeaderPod(t.Context(), logr.Discard(),
 		[]*corev1.Pod{standby}); got != standby {
 		t.Fatalf("lease-error pick = %v, want the fallback", got)
 	}
@@ -729,8 +729,8 @@ func TestHealNamedPodUnverifiableFailsClosed(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	runErrors := func() float64 {
 		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 			map[string]string{"queue": p.Name})
@@ -740,10 +740,10 @@ func TestHealNamedPodUnverifiableFailsClosed(t *testing.T) {
 		return m.GetCounter().GetValue()
 	}
 	before := runErrors()
-	chk.healNamedPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	chk.healNamedPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		pod.Namespace+"/"+pod.Name, pod, linkerdHealCooldown, time.Now())
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted while the maintenance check was unverifiable")
 	}
 	if got := runErrors() - before; got != 1 {
@@ -761,8 +761,8 @@ func TestHealNamedPodDeleteErrorCounted(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 	runErrors := func() float64 {
 		m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 			map[string]string{"queue": p.Name})
@@ -772,10 +772,10 @@ func TestHealNamedPodDeleteErrorCounted(t *testing.T) {
 		return m.GetCounter().GetValue()
 	}
 	before := runErrors()
-	chk.healNamedPod(ctx, logr.Discard(), kube.LinkerdDestinationName,
+	chk.healNamedPod(t.Context(), logr.Discard(), kube.LinkerdDestinationName,
 		pod.Namespace+"/"+pod.Name, pod, linkerdHealCooldown, time.Now())
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted although the apiserver rejected the delete")
 	}
 	if got := runErrors() - before; got != 1 {
@@ -813,11 +813,11 @@ func TestCiliumOperatorLeaderPodHostNetworkSkipsNonOperatorPods(t *testing.T) {
 		probetest.ReadyWorkerNode("node-a", "", 0, false),
 		probetest.ReadyWorkerNode("node-b", "", 0, false),
 		decoy1, decoy2, standby, leader, ciliumOpLease(holder))
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*meshControlPlaneCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMeshControlPlaneCheck(p).(*meshControlPlaneCheck)
 
 	pods := []*corev1.Pod{decoy1, decoy2, standby, leader}
-	if got := chk.ciliumOperatorLeaderPod(ctx, logr.Discard(), pods); got != leader {
+	if got := chk.ciliumOperatorLeaderPod(t.Context(), logr.Discard(), pods); got != leader {
 		t.Fatalf("leader pod = %v, want %s", got, leader.Name)
 	}
 
@@ -825,7 +825,7 @@ func TestCiliumOperatorLeaderPodHostNetworkSkipsNonOperatorPods(t *testing.T) {
 	// standby (never to decoy1/decoy2 on node-a).
 	now := metav1.Now()
 	leader.DeletionTimestamp = &now
-	if got := chk.ciliumOperatorLeaderPod(ctx, logr.Discard(), pods); got != standby {
+	if got := chk.ciliumOperatorLeaderPod(t.Context(), logr.Discard(), pods); got != standby {
 		t.Fatalf("terminating leader fallback = %v, want %s", got, standby.Name)
 	}
 }
@@ -855,18 +855,18 @@ func TestMeshIPAMExhaustedHostNetworkSkipsDecoyPods(t *testing.T) {
 		ipamNode("node-a", 20*time.Minute, false),
 		probetest.ReadyWorkerNode("node-b", "", 0, false),
 		decoy, standby, leader, lease)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*meshControlPlaneCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewMeshControlPlaneCheck(p))
 	if res.Pass {
 		t.Fatal("fresh CiliumIPAMExhausted must FAIL the check")
 	}
-	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(ctx, decoy.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(t.Context(), decoy.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("decoy kube-system pod deleted: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(ctx, standby.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(t.Context(), standby.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("standby cilium-operator deleted: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(ctx, leader.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods(ciliumOperatorNS).Get(t.Context(), leader.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("hostNetwork lease-holder cilium-operator was not deleted")
 	}
 }

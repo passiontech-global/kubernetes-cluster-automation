@@ -72,7 +72,7 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		d := probetest.NewDeps(cs, nil)
 		chk := NewKyvernoUpdateRequestGuard(d)
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected Infra error when Dyn=nil: %+v", res)
 		}
@@ -86,7 +86,7 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		chk := NewKyvernoUpdateRequestGuard(d)
 
 		// First sweep: flags ur-1.
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); res.Pass {
 			t.Fatal("expected FAIL on stuck UR")
 		}
 		if got := promtestutil.ToFloat64(kyvernoURStuckGauge.WithLabelValues("kyverno", "Pending")); got != 1 {
@@ -97,7 +97,7 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		dyn.PrependReactor("list", "updaterequests", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kyverno.io", Resource: "updaterequests"}, "")
 		})
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("CRD absent must pass cleanly: %+v", res)
 		}
@@ -115,7 +115,7 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base)
 		chk := NewKyvernoUpdateRequestGuard(d)
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass || res.Infra != nil {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 			t.Fatalf("403 with empty ledger must pass cleanly: %+v", res)
 		}
 
@@ -124,11 +124,11 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		d2 := probetest.NewDeps(cs, dyn2)
 		probetest.FreezeNow(d2, base)
 		chk2 := NewKyvernoUpdateRequestGuard(d2)
-		if res := chk2.Run(probetest.SweepCtx(ctx, d2)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), d2, chk2); res.Pass {
 			t.Fatal("expected FAIL")
 		}
 		chk2.(*kyvernoUpdateRequestGuardCheck).Deps = d // swap to 403 dyn
-		if res := chk2.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk2); res.Pass {
 			t.Fatal("403 with held ledger must carry FAIL")
 		}
 	})
@@ -146,7 +146,7 @@ func TestKyvernoUpdateRequestCRDAbsent403AndFallback(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base)
 		chk := NewKyvernoUpdateRequestGuard(d)
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL via v1beta1 fallback")
 		}
@@ -177,9 +177,7 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 			t.Fatal("expected healEnabled=false when opted out")
 		}
 
-		sctx := probetest.SweepCtx(ctx, d)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
 		}
@@ -192,15 +190,15 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 
 		// Second sweep within 1h -> event stays deduped, pod & URs untouched.
 		probetest.FreezeNow(d, base.Add(10*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
-		evs, _ := cs.EventsV1().Events("kyverno").List(ctx, metav1.ListOptions{})
+		probetest.Drive(t, t.Context(), d, chk)
+		evs, _ := cs.EventsV1().Events("kyverno").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != kyvernoUREventReason {
 			t.Fatalf("expected 1 deduped event, got %+v", evs.Items)
 		}
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, bgPod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), bgPod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("observe-only bounced pod: %v", err)
 		}
-		if !probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-completed-old") {
+		if !probetest.DynExists(t.Context(), t, dyn, gvrKyvernoURV2, "kyverno", "ur-completed-old") {
 			t.Fatal("observe-only deleted Completed UR")
 		}
 	})
@@ -255,8 +253,8 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		if !chk.(*kyvernoUpdateRequestGuardCheck).healEnabled {
 			t.Fatal("expected NODE_AUTOMATION_KYVERNO_UR_HEAL_ENABLED default true")
 		}
-		chk.Run(probetest.SweepCtx(ctx, dMaint))
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod1.Name, metav1.GetOptions{}); err != nil {
+		probetest.Drive(t, t.Context(), dMaint, chk)
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod1.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("maintenance hold bounced pod1: %v", err)
 		}
 
@@ -264,43 +262,41 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		d := probetest.NewDeps(cs, dyn)
 		probetest.FreezeNow(d, base.Add(time.Minute))
 		chk.(*kyvernoUpdateRequestGuardCheck).Deps = d
-		sctx := probetest.SweepCtx(ctx, d)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
 		}
 		if gcDeletes != kyvernoURGCMaxPerSweep {
 			t.Fatalf("gcDeletes = %d, want cap %d", gcDeletes, kyvernoURGCMaxPerSweep)
 		}
-		if !probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-failed-recent") {
+		if !probetest.DynExists(t.Context(), t, dyn, gvrKyvernoURV2, "kyverno", "ur-failed-recent") {
 			t.Fatal("Failed UR <2h was wrongly GC'd")
 		}
-		if !probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-pending-stalled") {
+		if !probetest.DynExists(t.Context(), t, dyn, gvrKyvernoURV2, "kyverno", "ur-pending-stalled") {
 			t.Fatal("Pending UR was wrongly GC'd")
 		}
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod1.Name, metav1.GetOptions{}); err == nil {
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod1.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod1 to be bounced")
 		}
 
 		// Inside 1h cooldown -> pod2 NOT bounced.
 		probetest.FreezeNow(d, base.Add(30*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod2.Name, metav1.GetOptions{}); err != nil {
+		probetest.Drive(t, t.Context(), d, chk)
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod2.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("cooldown violated, pod2 bounced: %v", err)
 		}
 
 		// After 1h cooldown -> pod2 bounced (2nd TargetBreaker grant).
 		probetest.FreezeNow(d, base.Add(65*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod2.Name, metav1.GetOptions{}); err == nil {
+		probetest.Drive(t, t.Context(), d, chk)
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod2.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod2 to be bounced after cooldown")
 		}
 
 		// After another 1h -> TargetBreaker (limit=2 in 3h) opens and protects pod3!
 		probetest.FreezeNow(d, base.Add(130*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
-		if _, err := cs.CoreV1().Pods("kyverno").Get(ctx, pod3.Name, metav1.GetOptions{}); err != nil {
+		probetest.Drive(t, t.Context(), d, chk)
+		if _, err := cs.CoreV1().Pods("kyverno").Get(t.Context(), pod3.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("TargetBreaker failed to protect pod3: %v", err)
 		}
 	})
@@ -316,12 +312,12 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewKyvernoUpdateRequestGuard(d)
 
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Why != "" {
 			t.Fatalf("Completed UR GC on healthy cluster must Pass cleanly, got %+v", res)
 		}
-		if probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-1") ||
-			probetest.DynExists(ctx, t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-2") {
+		if probetest.DynExists(t.Context(), t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-1") ||
+			probetest.DynExists(t.Context(), t, dyn, gvrKyvernoURV2, "kyverno", "ur-done-2") {
 			t.Fatal("expected stale Completed URs to be GC'd")
 		}
 	})
@@ -347,23 +343,23 @@ func TestKyvernoUpdateRequestObserveAndHeal(t *testing.T) {
 		chk := NewKyvernoUpdateRequestGuard(d).(*kyvernoUpdateRequestGuardCheck)
 
 		// Sweep 1: bounces pod1 in customNS and consumes the 1 TargetBreaker grant.
-		_ = chk.Run(probetest.SweepCtx(ctx, d))
-		if _, err := cs.CoreV1().Pods(customNS).Get(ctx, pod1.Name, metav1.GetOptions{}); err == nil {
+		_ = probetest.Drive(t, t.Context(), d, chk)
+		if _, err := cs.CoreV1().Pods(customNS).Get(t.Context(), pod1.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod1 in custom namespace to be bounced")
 		}
 
 		// Sweep 2: backlog clears (0 Pending >=30m) -> RecordTargetHealthy must clear customNS target.
 		chk.Deps = probetest.NewDeps(cs, kyvernoFakeDyn())
 		probetest.FreezeNow(chk.Deps, base.Add(65*time.Minute))
-		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 			t.Fatalf("expected Pass after backlog cleared, got %+v", res)
 		}
 
 		// Sweep 3: new stall -> pod2 must be bounceable (TargetBreaker was reset for customNS).
 		chk.Deps = probetest.NewDeps(cs, dynStuck)
 		probetest.FreezeNow(chk.Deps, base.Add(130*time.Minute))
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		if _, err := cs.CoreV1().Pods(customNS).Get(ctx, pod2.Name, metav1.GetOptions{}); err == nil {
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if _, err := cs.CoreV1().Pods(customNS).Get(t.Context(), pod2.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("expected pod2 in custom namespace to be bounced after RecordTargetHealthy reset")
 		}
 	})

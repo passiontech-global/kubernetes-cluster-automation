@@ -35,35 +35,35 @@ func TestCoreDNSUpstreamDeletesIsolatedFailingPod(t *testing.T) {
 	good := probetest.PodWithPhase("kube-system", "coredns-good", corev1.PodRunning, true, time.Hour)
 	good.OwnerReferences = owner
 	cs := fake.NewSimpleClientset(bad, good)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	check := probetest.MustCheck[*coreDNSUpstreamCheck](t, p)
+	check := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
 	base := time.Now()
 	// First sight tracks the signature inside the 10m persistence
 	// window — detection fails but no delete yet.
-	probetest.FreezeNow(p.Deps, base)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatalf("isolated upstream failure must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-bad", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-bad", metav1.GetOptions{}); err != nil {
 		t.Fatalf("first sweep must not delete before persistence: %v", err)
 	}
 
 	// Past the window the persisted signature heals the isolated pod.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatalf("isolated upstream failure must fail: %+v", res)
 	}
 	if !strings.Contains(res.Why, "coredns-bad") {
 		t.Fatalf("why missing pod: %q", res.Why)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-bad", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("isolated failing pod should be deleted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-good", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-good", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy sibling must survive: %v", err)
 	}
 }
@@ -93,21 +93,21 @@ func TestCoreDNSUpstreamTracksAllFlaggedPodsPastHealCap(t *testing.T) {
 	good := probetest.PodWithPhase("kube-system", "coredns-good", corev1.PodRunning, true, time.Hour)
 	good.OwnerReferences = owner
 	cs := fake.NewSimpleClientset(bad, bad2, good)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*coreDNSUpstreamCheck](t, p)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	check := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatalf("upstream failures must fail: %+v", res)
 	}
 	// Past the window the first pod heals; the second is held back
 	// by the one-per-cycle cap but MUST still have advanced its
 	// first-seen stamp on BOTH sweeps.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatalf("upstream failures must fail past the window: %+v", res)
 	}
 	keys := map[string]bool{}
@@ -122,7 +122,7 @@ func TestCoreDNSUpstreamTracksAllFlaggedPodsPastHealCap(t *testing.T) {
 	// Still only one pod deleted this cycle.
 	deleted := 0
 	for _, name := range []string{"coredns-bad", "coredns-bad2"} {
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			deleted++
 		}
 	}
@@ -145,16 +145,16 @@ func TestCoreDNSUpstreamFleetWideDoesNotDelete(t *testing.T) {
 	a := probetest.PodWithPhase("kube-system", "coredns-a", corev1.PodRunning, true, time.Hour)
 	b := probetest.PodWithPhase("kube-system", "coredns-b", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(a, b)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if res.Pass {
 		t.Fatalf("fleet-wide failure must fail: %+v", res)
 	}
 	for _, name := range []string{"coredns-a", "coredns-b"} {
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("fleet-wide failure must not delete %s: %v", name, err)
 		}
 	}
@@ -169,9 +169,9 @@ func TestCoreDNSFallbackUnreadyPod(t *testing.T) {
 	bad.Spec.NodeName = "node-1"
 	good.Spec.NodeName = "node-2"
 	cs := fake.NewSimpleClientset(bad, good)
-	p := testProber(cs) // dead httpURL -> both prom queries fail
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead httpURL -> both prom queries fail
 
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if res.Pass {
 		t.Fatalf("fallback must detect the unready dns pod: %+v", res)
 	}
@@ -187,8 +187,8 @@ func TestCoreDNSFallbackSkipsUnscheduledPod(t *testing.T) {
 	good := probetest.PodWithPhase("kube-system", "node-local-dns-x2", corev1.PodRunning, true, time.Hour)
 	good.Spec.NodeName = "node-2"
 	cs := fake.NewSimpleClientset(bad, good)
-	p := testProber(cs)
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if !res.Pass {
 		t.Fatalf("unscheduled DNS pod must be ignored: %+v", res)
 	}
@@ -217,13 +217,13 @@ func TestCoreDNSFallbackDaemonSetCooldownPerNode(t *testing.T) {
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		probetest.ReadyWorkerNode("w2", "", 0, false),
 		probetest.ReadyWorkerNode("w3", "", 0, false))
-	p := testProber(cs) // dead prom URL -> readiness fallback
-	chk := probetest.MustCheck[*coreDNSUpstreamCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
-	chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom URL -> readiness fallback
+	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), p, chk)
 
 	get := func(name string) bool {
-		_, err := cs.CoreV1().Pods("kube-system").Get(ctx, name, metav1.GetOptions{})
+		_, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), name, metav1.GetOptions{})
 		return err == nil
 	}
 	if !get(bad2.Name) || !get(good.Name) {
@@ -234,8 +234,8 @@ func TestCoreDNSFallbackDaemonSetCooldownPerNode(t *testing.T) {
 	}
 	// Next sweep: w2 is a different failure domain. A controller-only
 	// cooldown key would suppress it; the node-scoped key permits it.
-	probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-	chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, base.Add(time.Minute))
+	probetest.Drive(t, t.Context(), p, chk)
 	if get(bad2.Name) {
 		t.Fatal("second node's agent suppressed by the first node's cooldown")
 	}
@@ -273,11 +273,11 @@ func TestCoreDNSUpstreamDuplicateNamesAcrossNamespaces(t *testing.T) {
 	kube1 := probetest.PodWithPhase("kube-system", "coredns-dup", corev1.PodRunning, true, time.Hour)
 	kube2 := probetest.PodWithPhase("dns-secondary", "coredns-dup", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(kube1, kube2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if res.Pass {
 		t.Fatalf("both flagged pods must fail the check: %+v", res)
 	}
@@ -335,11 +335,11 @@ func TestCoreDNSUpstreamDualMetricQueryAndLegacySupport(t *testing.T) {
 	bad := probetest.PodWithPhase("kube-system", "coredns-bad", corev1.PodRunning, true, time.Hour)
 	good := probetest.PodWithPhase("kube-system", "coredns-good", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(bad, good)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if res.Pass {
 		t.Fatalf("expected dual-metric query to flag failing pod: %+v", res)
 	}
@@ -379,23 +379,23 @@ func TestCoreDNSFallbackUsesSinglePodList(t *testing.T) {
 		podLists++
 		return false, nil, nil
 	})
-	p := testProber(cs) // dead prom URL -> readiness fallback
-	chk := probetest.MustCheck[*coreDNSUpstreamCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // dead prom URL -> readiness fallback
+	chk := NewCoreDNSUpstreamCheck(p).(*coreDNSUpstreamCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("readiness fallback must flag unready dns pods: %+v", res)
 	}
 	if podLists != 1 {
 		t.Fatalf("list pods count = %d, want 1 (p.Pod must reuse AllPods memo)", podLists)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-bad-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-bad-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected deterministic heal of coredns-bad-1, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-bad-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-bad-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("second unready pod coredns-bad-2 must wait for next cycle: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-good", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-good", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy sibling coredns-good must survive: %v", err)
 	}
 }
@@ -407,11 +407,11 @@ func TestCoreDNSUpstreamPresenceGateSkipsPromQL(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*coreDNSUpstreamCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCoreDNSUpstreamCheck(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when 0 CoreDNS pods exist, got %+v", res)
 	}

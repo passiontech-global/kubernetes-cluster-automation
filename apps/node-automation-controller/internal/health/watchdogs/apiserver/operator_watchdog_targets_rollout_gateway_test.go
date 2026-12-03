@@ -64,13 +64,13 @@ func cftGatewayFixture(class string) *unstructured.Unstructured {
 // (and unattributable ones, fail-open like cilium's filter) and
 // drops provably foreign classes.
 func TestCftOwnsGatewayObject(t *testing.T) {
-	if !cftOwnsGatewayObject(ctx, nil, cftGatewayFixture("cloudflare-tunnel")) {
+	if !cftOwnsGatewayObject(t.Context(), nil, cftGatewayFixture("cloudflare-tunnel")) {
 		t.Fatal("cloudflare-tunnel Gateway must be owned by the cft row")
 	}
-	if cftOwnsGatewayObject(ctx, nil, cftGatewayFixture("cilium")) {
+	if cftOwnsGatewayObject(t.Context(), nil, cftGatewayFixture("cilium")) {
 		t.Fatal("cilium-classed Gateway must NOT be owned by the cft row")
 	}
-	if !cftOwnsGatewayObject(ctx, nil, cftGatewayFixture("")) {
+	if !cftOwnsGatewayObject(t.Context(), nil, cftGatewayFixture("")) {
 		t.Fatal("unattributable Gateway stays in the stuck set (fail-open)")
 	}
 }
@@ -84,16 +84,18 @@ func TestCftOwnsGatewayObject(t *testing.T) {
 func TestCftOwnsRouteParent(t *testing.T) {
 	// Parent resolves to a cloudflare-tunnel-class Gateway → owned.
 	p := newGatewayClassAwareProber()
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if !cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-cft"}})) {
 		t.Fatal("route attached to a cloudflare-tunnel Gateway must be owned by the cft row")
 	}
 
 	// Parent resolves to a foreign-class Gateway → proven foreign.
 	p = newGatewayClassAwareProber()
+	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
-	if cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "gw-cilium"}})) {
 		t.Fatal("route attached to a cilium-class Gateway must NOT be owned by the cft row")
 	}
@@ -101,13 +103,14 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// ParentRef names a Gateway that does not exist — orphan route,
 	// no gateway controller will ever write status.parents → dropped.
 	p = newGatewayClassAwareProber()
-	if cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	if cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, []any{map[string]any{"name": "missing-gw"}})) {
 		t.Fatal("unresolvable parent Gateway must drop the orphan route")
 	}
 
 	// No parentRefs at all → nothing to attribute → kept.
-	if !cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if !cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, nil)) {
 		t.Fatal("route without parentRefs must keep the route")
 	}
@@ -115,8 +118,9 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// A parentRef may point across namespaces — the ref's own
 	// namespace field is honored over the route's.
 	p = newGatewayClassAwareProber()
+	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	putGateway(t, p.Dyn, gwFixture("infra", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if !cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1,
 			[]any{map[string]any{"name": "gw-cft", "namespace": "infra"}})) {
 		t.Fatal("cross-namespace cloudflare-tunnel parent must keep the route")
@@ -125,9 +129,10 @@ func TestCftOwnsRouteParent(t *testing.T) {
 	// Mixed parents — a foreign parent resolved first must not
 	// short-circuit: one cft parent anywhere wins ownership.
 	p = newGatewayClassAwareProber()
+	chk = NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cilium", "cilium", 1))
 	putGateway(t, p.Dyn, gwFixture("apps", "gw-cft", cftGatewayClassName, 1))
-	if !cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if !cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "gw-cilium"},
 			map[string]any{"name": "gw-cft"},
@@ -137,7 +142,7 @@ func TestCftOwnsRouteParent(t *testing.T) {
 
 	// Non-Gateway parent kinds (kind/group filters) are skipped
 	// entirely — a Service-only parentRef proves nothing → kept.
-	if !cftOwnsRouteParent(ctx, probetest.MustCheck[*operatorWorkqueueCheck](t, p),
+	if !cftOwnsRouteParent(t.Context(), chk,
 		routeFixture("apps", "r", 1, []any{
 			map[string]any{"name": "backend", "kind": "Service"},
 			map[string]any{"name": "other", "group": "example.io"},
@@ -169,8 +174,8 @@ func TestOperatorFirstSeenKeyedPerReason(t *testing.T) {
 		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(5)},
 	}, "status", "conditions")
 
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(never, staleCond, healthy))
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(never, staleCond, healthy))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	var certTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "cert-manager" {
@@ -179,8 +184,8 @@ func TestOperatorFirstSeenKeyedPerReason(t *testing.T) {
 		}
 	}
 	var rep probefw.SweepReport
-	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(ctx),
-		logf.FromContext(ctx), certTarget, base, &rep)
+	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
+		logf.FromContext(t.Context()), certTarget, base, &rep)
 	if !scan.live["cert-manager/certificates/apps/tls-never/"+opReasonNoConditions] {
 		t.Fatalf("never-reconciled Certificate not judged live under %q: %v", opReasonNoConditions, scan.live)
 	}
@@ -214,8 +219,8 @@ func TestExternalSecretV1Beta1SkippedWhenV1Present(t *testing.T) {
 		map[string]any{"type": "Ready", "status": "True"},
 	}, "status", "conditions")
 	dyn := &limitRecordingDyn{Interface: probetest.OpDyn(v1Stuck, v1Healthy)}
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	var esTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "external-secrets" {
@@ -224,8 +229,8 @@ func TestExternalSecretV1Beta1SkippedWhenV1Present(t *testing.T) {
 		}
 	}
 	var rep probefw.SweepReport
-	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(ctx),
-		logf.FromContext(ctx), esTarget, base, &rep)
+	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
+		logf.FromContext(t.Context()), esTarget, base, &rep)
 	for _, gvr := range dyn.listGvrs {
 		if gvr == kube.GVRExternalSecretV1Beta1 {
 			t.Fatal("v1beta1 externalsecrets listed although v1 objects are present")
@@ -246,8 +251,8 @@ func TestExternalSecretV1Beta1ScannedWhenV1Empty(t *testing.T) {
 	base := time.Now()
 	v1beta1 := probetest.UnstructuredObj("external-secrets.io/v1beta1", "ExternalSecret",
 		"apps", "legacy-es", 5, 0)
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(v1beta1))
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(v1beta1))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	var esTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "external-secrets" {
@@ -256,8 +261,8 @@ func TestExternalSecretV1Beta1ScannedWhenV1Empty(t *testing.T) {
 		}
 	}
 	var rep probefw.SweepReport
-	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(ctx),
-		logf.FromContext(ctx), esTarget, base, &rep)
+	scan := chk.scanOperatorResources(probefw.WithSweepSnapshot(t.Context()),
+		logf.FromContext(t.Context()), esTarget, base, &rep)
 	if !scan.live["external-secrets/externalsecrets/apps/legacy-es/"+opReasonNoConditions] {
 		t.Fatalf("v1beta1-only cluster must still produce live stuck key under %q: %v",
 			opReasonNoConditions, scan.live)

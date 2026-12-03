@@ -86,10 +86,10 @@ func TestSchedulerPreemptionStormGuardNoEventsPass(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		schedPreemptOwnedPod("apps", "web-1", "ReplicaSet", "web-rs", "rs-1", corev1.PodRunning, nil),
 	)
-	p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-	chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected Pass=true with no Preempted events, got %+v", res)
 	}
@@ -117,18 +117,18 @@ func TestSchedulerPreemptionStormGuardDetection(t *testing.T) {
 		evOld := schedPreemptEvent("apps", "ev-old", "victim-0", "apps/other-pod", base.Add(-20*time.Minute), 5)
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev1, ev2, ev3, evOld)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPSchedPreemptGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail on preemption_ping_pong")
 		}
 		if v, ok := schedPreemptGaugeVal(t, "apps", "burst-job", schedPreemptReasonPingPong); !ok || v != 1 {
 			t.Fatalf("expected preemption_ping_pong gauge=1, got (%v, %v)", v, ok)
 		}
-		evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != schedPreemptEventReason {
 			t.Fatalf("expected 1 %s Warning event, got %+v", schedPreemptEventReason, evs.Items)
 		}
@@ -144,11 +144,11 @@ func TestSchedulerPreemptionStormGuardDetection(t *testing.T) {
 		ev1 := schedPreemptEvent("apps", "ev-1", "victim-0", "apps/stuck-preemptor-0", base.Add(-11*time.Minute), 2)
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev1)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPSchedPreemptGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail on failed_preemption_loop")
 		}
@@ -183,20 +183,20 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		ev := schedPreemptEvent("batch", "ev-burst", "v-0", "batch/hungry-job-abc", base.Add(-2*time.Minute), 3)
 
 		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPSchedPreemptGuardCheck
 		// Dry-run must NOT suspend Job.
-		_ = probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)
-		gotJob, _ := cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		_ = probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, chk)
+		gotJob, _ := cs.BatchV1().Jobs("batch").Get(t.Context(), "hungry-job", metav1.GetOptions{})
 		if gotJob.Spec.Suspend != nil && *gotJob.Spec.Suspend {
 			t.Fatal("dry-run must NOT suspend Job")
 		}
 
 		// Live run suspends Job + stamps pause-until TTL.
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
-		gotJob, _ = cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		gotJob, _ = cs.BatchV1().Jobs("batch").Get(t.Context(), "hungry-job", metav1.GetOptions{})
 		if gotJob.Spec.Suspend == nil || !*gotJob.Spec.Suspend {
 			t.Fatal("expected opt-in heal to set Job spec.suspend=true")
 		}
@@ -206,12 +206,12 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		}
 
 		// Advance past TTL (+16m, events also expired) -> auto-resumes Job and clears TTL annotation.
-		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass after storm events aged out, got %+v", res)
 		}
-		gotJob, _ = cs.BatchV1().Jobs("batch").Get(ctx, "hungry-job", metav1.GetOptions{})
+		gotJob, _ = cs.BatchV1().Jobs("batch").Get(t.Context(), "hungry-job", metav1.GetOptions{})
 		if gotJob.Spec.Suspend == nil || *gotJob.Spec.Suspend {
 			t.Fatal("expected Job spec.suspend=false after TTL auto-resume")
 		}
@@ -238,13 +238,13 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 		evSys := schedPreemptEvent("kube-system", "ev-sys", "v-0", "kube-system/sys-job-0", base.Add(-2*time.Minute), 4)
 
 		cs := fake.NewSimpleClientset(dep, sysJob, vPod, depPod, sysPod, evDep, evSys)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*schedPreemptGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPSchedPreemptGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
-
-		gotSysJob, _ := cs.BatchV1().Jobs("kube-system").Get(ctx, "sys-job", metav1.GetOptions{})
+		gotSysJob, _ := cs.BatchV1().Jobs("kube-system").Get(t.Context(), "sys-job", metav1.GetOptions{})
 		if gotSysJob.Spec.Suspend != nil && *gotSysJob.Spec.Suspend {
 			t.Fatal("system namespace Job must NEVER be paused")
 		}
@@ -275,20 +275,21 @@ func TestSchedulerPreemptionStormGuardOptInHealAndSafeties(t *testing.T) {
 
 		// Default env (false) -> no patch.
 		cs := fake.NewSimpleClientset(job, vPod, pPod, ev)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
-		got, _ := cs.BatchV1().Jobs("batch").Get(ctx, "optout-job", metav1.GetOptions{})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSchedPreemptGuardCheck := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chkPSchedPreemptGuardCheck)
+		got, _ := cs.BatchV1().Jobs("batch").Get(t.Context(), "optout-job", metav1.GetOptions{})
 		if got.Spec.Suspend != nil && *got.Spec.Suspend {
 			t.Fatal("default detect-only mode must NOT pause Job")
 		}
 
 		// Opt-in true but self-heal=disabled -> no patch.
 		t.Setenv("NODE_AUTOMATION_PREEMPTION_STORM_HEAL_ENABLED", "true")
-		p2 := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p2.Deps, base)
-		_ = probetest.RunCheck(ctx, p2.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p2))
-		got, _ = cs.BatchV1().Jobs("batch").Get(ctx, "optout-job", metav1.GetOptions{})
+		p2 := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p2, base)
+		_ = probetest.Drive(t, t.Context(), p2, NewSchedulerPreemptionStormGuardCheck(p2).(*schedPreemptGuardCheck))
+		got, _ = cs.BatchV1().Jobs("batch").Get(t.Context(), "optout-job", metav1.GetOptions{})
 		if got.Spec.Suspend != nil && *got.Spec.Suspend {
 			t.Fatal("self-heal=disabled annotation must suppress Job pause")
 		}
@@ -308,9 +309,10 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 		ev.FirstTimestamp = metav1.NewTime(base.Add(-24 * time.Hour))
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("cumulative event from 24h ago should only count 1 in window (<3), got %+v", res)
 		}
@@ -341,9 +343,10 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 		}
 
 		cs := fake.NewSimpleClientset(vPod, pPodOld, pPodNew, evOldSeries, evNewSeries)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail for recent Series burst")
 		}
@@ -363,9 +366,10 @@ func TestSchedulerPreemptionStormGuardWindowGatingSeriesAndRSNormalization(t *te
 		ev := schedPreemptEvent("apps", "ev-rs", "victim-0", "apps/api-gw-7f9b8c-xyz", base.Add(-2*time.Minute), 3)
 
 		cs := fake.NewSimpleClientset(vPod, pPod, ev)
-		p := probetest.NewCheckProber(cs, nil, NewSchedulerPreemptionStormGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*schedPreemptGuardCheck](t, p))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewSchedulerPreemptionStormGuardCheck(p).(*schedPreemptGuardCheck)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail on ReplicaSet-owned preemptor storm")
 		}

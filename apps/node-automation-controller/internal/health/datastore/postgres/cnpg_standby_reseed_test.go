@@ -168,26 +168,26 @@ func TestCNPGStandbyReseed(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(pod, primaryPod, pvc, pv, liveWorker)
 		dyn := probetest.OpDyn(cr, b)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPPostgresWALArchiveGuardCheck
 		before := testutil.ToFloat64(cnpgStandbyReseedsTotal.WithLabelValues("db", "pg-main"))
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, "pg-main-2-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), "pg-main-2-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("standby PVC should be deleted, got err=%v", err)
 		}
-		if _, err := cs.CoreV1().Pods("db").Get(ctx, "pg-main-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-main-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("standby Pod should be deleted, got err=%v", err)
 		}
-		if _, err := cs.CoreV1().Pods("db").Get(ctx, "pg-main-1", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), "pg-main-1", metav1.GetOptions{}); err != nil {
 			t.Fatalf("primary Pod must NEVER be deleted: %v", err)
 		}
 		if after := testutil.ToFloat64(cnpgStandbyReseedsTotal.WithLabelValues("db", "pg-main")); after != before+1 {
 			t.Fatalf("cnpgStandbyReseedsTotal = %v, want %v", after, before+1)
 		}
-		liveCR, err := dyn.Resource(kube.GVRCNPGCluster).Namespace("db").Get(ctx, "pg-main", metav1.GetOptions{})
+		liveCR, err := dyn.Resource(kube.GVRCNPGCluster).Namespace("db").Get(t.Context(), "pg-main", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -287,16 +287,16 @@ func TestCNPGStandbyReseed(t *testing.T) {
 				tc.mod(cr, b, pod, node)
 				cs := fake.NewSimpleClientset(pod, pvc, pv, node)
 				dyn := probetest.OpDyn(cr, b)
-				p := testProberDyn(cs, dyn)
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p)
+				p := probetest.NewDeps(cs, dyn)
+				chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+				probetest.FreezeNow(p, now)
+				chk := chkPPostgresWALArchiveGuardCheck
+				probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-				chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-
-				if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, pvc.Name, metav1.GetOptions{}); err != nil {
+				if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 					t.Fatalf("PVC must NOT be deleted for case %q: %v", tc.name, err)
 				}
-				if _, err := cs.CoreV1().Pods("db").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+				if _, err := cs.CoreV1().Pods("db").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 					t.Fatalf("Pod must NOT be deleted for case %q: %v", tc.name, err)
 				}
 			})
@@ -328,20 +328,20 @@ func TestCNPGStandbyReseed(t *testing.T) {
 		})
 		cs := fake.NewSimpleClientset(pod, pvc, pv, node)
 		dyn := probetest.OpDyn(cr)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*postgresWALArchiveGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPPostgresWALArchiveGuardCheck := NewPostgresWALArchiveGuardCheck(p).(*postgresWALArchiveGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPPostgresWALArchiveGuardCheck
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 		heal.ConfigureDryRun(false, map[string]bool{CheckNamePostgresWALArchiveGuard: true})
 
-		sctx := heal.WithModule(probetest.SweepCtx(ctx, chk.Deps), CheckNamePostgresWALArchiveGuard)
+		sctx := heal.WithModule(probetest.SweepCtx(t.Context(), chk.Deps), CheckNamePostgresWALArchiveGuard)
 		chk.Run(sctx)
 
-		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(ctx, pvc.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().PersistentVolumeClaims("db").Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("PVC must not be deleted in dry-run: %v", err)
 		}
-		if _, err := cs.CoreV1().Pods("db").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("db").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("Pod must not be deleted in dry-run: %v", err)
 		}
 	})

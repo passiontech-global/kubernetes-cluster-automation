@@ -51,12 +51,12 @@ func TestGatewayLoadGrantsListErrorInconclusive(t *testing.T) {
 			lists++
 			return true, nil, errors.New("api down")
 		})
-	p := probetest.NewCheckProber(cs, dyn, NewGatewayRouteHealthCheck)
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()
-	chk.loadGrants(ctx, logr.Discard(), c)
+	chk.loadGrants(t.Context(), logr.Discard(), c)
 	if !c.grantsErr {
 		t.Fatal("list error did not mark the grant census inconclusive")
 	}
@@ -64,7 +64,7 @@ func TestGatewayLoadGrantsListErrorInconclusive(t *testing.T) {
 		t.Fatalf("run_errors delta = %v, want 1 — the list failure is counted", got)
 	}
 
-	chk.loadGrants(ctx, logr.Discard(), c) // memoized — no re-list
+	chk.loadGrants(t.Context(), logr.Discard(), c) // memoized — no re-list
 	if lists != 1 {
 		t.Fatalf("referencegrants listed %d times, want 1 — grantsTried must memoize the failure", lists)
 	}
@@ -85,11 +85,11 @@ func TestGatewayLoadGrantsToleratesUnservedVersion(t *testing.T) {
 			}
 			return false, nil, nil // v1alpha2 falls through to the tracker
 		})
-	p := probetest.NewCheckProber(cs, dyn, NewGatewayRouteHealthCheck)
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 
 	c := newGatewayRouteCensus()
-	chk.loadGrants(ctx, logr.Discard(), c)
+	chk.loadGrants(t.Context(), logr.Discard(), c)
 	if c.grantsErr {
 		t.Fatal("unserved version marked the census inconclusive — must read as 'not served', not an error")
 	}
@@ -114,12 +114,12 @@ func TestGatewayLoadGrantsForbiddenInconclusive(t *testing.T) {
 			gvr := a.(ktesting.ListAction).GetResource()
 			return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("forbidden"))
 		})
-	p := probetest.NewCheckProber(cs, dyn, NewGatewayRouteHealthCheck)
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()
-	granted, conclusive := chk.backendRefGranted(ctx, logr.Discard(), c, "HTTPRoute", "front-ns",
+	granted, conclusive := chk.backendRefGranted(t.Context(), logr.Discard(), c, "HTTPRoute", "front-ns",
 		routeBackendRef{ns: "backend-ns", name: "svc", crossNS: true})
 	if !c.grantsErr || conclusive || granted {
 		t.Fatalf("403 referencegrants = (grantsErr=%v, granted=%v, conclusive=%v), want (true, false, false)",
@@ -141,12 +141,12 @@ func TestGatewayLoadGrantsMemoizesPerCensus(t *testing.T) {
 			lists++
 			return false, nil, nil
 		})
-	p := probetest.NewCheckProber(cs, dyn, NewGatewayRouteHealthCheck)
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 
 	c := newGatewayRouteCensus()
-	chk.loadGrants(ctx, logr.Discard(), c)
-	chk.loadGrants(ctx, logr.Discard(), c)
+	chk.loadGrants(t.Context(), logr.Discard(), c)
+	chk.loadGrants(t.Context(), logr.Discard(), c)
 	if lists != len(kube.ReferenceGrantGVRs) {
 		t.Fatalf("referencegrants listed %d times, want %d — once per served version", lists, len(kube.ReferenceGrantGVRs))
 	}
@@ -158,8 +158,8 @@ func TestGatewayLoadGrantsMemoizesPerCensus(t *testing.T) {
 // still live. Only when EVERY matching workload is asleep is the
 // zero-endpoints finding suppressed.
 func TestGatewayServiceDownscaledVerdict(t *testing.T) {
-	p := testProber(fake.NewSimpleClientset())
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 	zero, one := int32(0), int32(1)
 	asleep := routeWorkload{
 		templateLabels: map[string]string{"app": "web"},
@@ -205,8 +205,8 @@ func TestGatewayServiceDownscaledVerdict(t *testing.T) {
 			c := newGatewayRouteCensus()
 			c.workloads["ns"] = tc.workloads
 			c.wlLoaded["ns"] = true // inputs pre-seeded — no List
-			svc := clusterIPService("ns", "svc", tc.selector)
-			if got := chk.serviceDownscaled(ctx, logr.Discard(), c,
+			svc := probetest.ClusterIPService("ns", "svc", tc.selector)
+			if got := chk.serviceDownscaled(t.Context(), logr.Discard(), c,
 				svc); got != tc.want {
 				t.Fatalf("serviceDownscaled = %v, want %v", got, tc.want)
 			}
@@ -226,12 +226,12 @@ func TestGatewayEndpointCensusListErrorCountedOncePerCensus(t *testing.T) {
 			lists++
 			return true, nil, errors.New("api down")
 		})
-	p := testProber(cs)
-	chk := p.Checks[0].(*gatewayRouteHealthCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGatewayRouteHealthCheck(p).(*gatewayRouteHealthCheck)
 
 	before := testutil.QueueErrorCount(t, p.Name)
 	c := newGatewayRouteCensus()
-	if err := chk.loadEndpointCensus(ctx, c); err == nil || errors.Is(err, errEndpointCensusInconclusive) {
+	if err := chk.loadEndpointCensus(t.Context(), c); err == nil || errors.Is(err, errEndpointCensusInconclusive) {
 		t.Fatalf("first load err=%v want the real list failure", err)
 	}
 	if !c.esErr {
@@ -239,7 +239,7 @@ func TestGatewayEndpointCensusListErrorCountedOncePerCensus(t *testing.T) {
 	}
 	// A second backendRef's load in the same sweep: sentinel, no
 	// re-list, no second error count.
-	if err := chk.loadEndpointCensus(ctx, c); !errors.Is(err, errEndpointCensusInconclusive) {
+	if err := chk.loadEndpointCensus(t.Context(), c); !errors.Is(err, errEndpointCensusInconclusive) {
 		t.Fatalf("retry err=%v want errEndpointCensusInconclusive", err)
 	}
 	if lists != 1 {

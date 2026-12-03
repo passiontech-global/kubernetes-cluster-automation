@@ -26,6 +26,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -87,9 +88,9 @@ func makeArgoApp(ns, name string, prune bool, resCount int, annos map[string]str
 	return u
 }
 
-func setFluxInventoryCount(t *testing.T, p *probetest.Prober, ns, name string, count int) {
+func setFluxInventoryCount(t *testing.T, p *probefw.Deps, ns, name string, count int) {
 	t.Helper()
-	u, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	u, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
 	}
@@ -98,14 +99,14 @@ func setFluxInventoryCount(t *testing.T, p *probetest.Prober, ns, name string, c
 		entries = append(entries, map[string]any{"id": fmt.Sprintf("ns_obj_%d", i)})
 	}
 	_ = unstructured.SetNestedSlice(u.Object, entries, "status", "inventory", "entries")
-	if _, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(kube.GVRFluxKustomization).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update kustomization status: %v", err)
 	}
 }
 
-func setArgoResourceCount(t *testing.T, p *probetest.Prober, ns, name string, count int) {
+func setArgoResourceCount(t *testing.T, p *probefw.Deps, ns, name string, count int) {
 	t.Helper()
-	u, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+	u, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get application: %v", err)
 	}
@@ -114,7 +115,7 @@ func setArgoResourceCount(t *testing.T, p *probetest.Prober, ns, name string, co
 		resources = append(resources, map[string]any{"name": fmt.Sprintf("res-%d", i)})
 	}
 	_ = unstructured.SetNestedSlice(u.Object, resources, "status", "resources")
-	if _, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace(ns).UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update application status: %v", err)
 	}
 }
@@ -130,12 +131,12 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(kustAlert, kustExact40, kustSmall, kustNoPrune, argoAlert)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
 	// Sweep 1: warm-up sweep must PASS and emit nothing.
-	res1 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	res1 := probetest.Drive(t, t.Context(), p, ch)
 	if !res1.Pass {
 		t.Fatalf("warm-up sweep must pass, got %+v", res1)
 	}
@@ -153,12 +154,12 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	setFluxInventoryCount(t, p, "flux-system", "noprune", 0)
 	setArgoResourceCount(t, p, "argocd", "web", 5)
 	if _, err := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Create(
-		ctx, makeFluxKust("flux-system", "newcomer", true, 15, nil), metav1.CreateOptions{}); err != nil {
+		t.Context(), makeFluxKust("flux-system", "newcomer", true, 15, nil), metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create newcomer: %v", err)
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, ch)
 	if res2.Pass {
 		t.Fatalf("expected mass-prune failure, got PASS")
 	}
@@ -173,24 +174,24 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	}
 
 	// Default detect-only must NOT patch spec.suspend.
-	gotKust, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(ctx, "apps", metav1.GetOptions{})
+	gotKust, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "apps", metav1.GetOptions{})
 	if suspended, _ := kube.NestedBool(gotKust.Object, "spec", "suspend"); suspended {
 		t.Fatal("detect-only mode must not suspend Kustomization")
 	}
 
 	// Verify Warning Events emitted once per object.
-	evs, _ := cs.EventsV1().Events("").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 2 {
 		t.Fatalf("expected 2 GitOpsMassPruneDetected events, got %d", len(evs.Items))
 	}
 
 	// Sweep 3: unchanged curr=10 / curr=5 must STILL alert (baseline retained, no flicker) and dedupe events.
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	res3 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, ch)
 	if res3.Pass {
 		t.Fatal("sweep 3 must retain pre-drop baseline and stay FAIL until recovery")
 	}
-	evs2, _ := cs.EventsV1().Events("").List(ctx, metav1.ListOptions{})
+	evs2, _ := cs.EventsV1().Events("").List(t.Context(), metav1.ListOptions{})
 	if len(evs2.Items) != 2 {
 		t.Fatalf("expected events deduped across sweep 3, got %d", len(evs2.Items))
 	}
@@ -198,8 +199,8 @@ func TestGitOpsMassPruneGuard_WarmupBoundariesAndRetainedBaseline(t *testing.T) 
 	// Sweep 4: recovery back to 20 and 10 -> PASS and GaugeLedger deletes series.
 	setFluxInventoryCount(t, p, "flux-system", "apps", 20)
 	setArgoResourceCount(t, p, "argocd", "web", 10)
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	res4 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, ch)
 	if !res4.Pass {
 		t.Fatalf("expected PASS on recovery, got %+v", res4)
 	}
@@ -233,17 +234,17 @@ func TestGitOpsMassPruneGuard_ExpectedOptOutAndErrorConditions(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(kustOK, kustErr, argoErr)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
-	ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, ch)
 	setFluxInventoryCount(t, p, "flux-system", "planned", 2)
 	setFluxInventoryCount(t, p, "flux-system", "broken", 2)
 	setArgoResourceCount(t, p, "argocd", "broken-app", 2)
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatal("expected alert for active ArtifactFailed/ComparisonError despite expected=true")
 	}
@@ -276,32 +277,32 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 	plan.Object["status"] = map[string]any{"state": "Running"}
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(kust, argo, plan)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
 	// Sweep 1: warm-up.
-	ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, ch)
 	setFluxInventoryCount(t, p, "flux-system", "guarded", 5)
 	setArgoResourceCount(t, p, "argocd", "guarded-argo", 5)
 
 	// Sweep 2: maintenance active -> alert fires, suspend blocked.
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	resMaint := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	resMaint := probetest.Drive(t, t.Context(), p, ch)
 	if resMaint.Pass {
 		t.Fatal("expected alert during maintenance")
 	}
-	got1, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(ctx, "guarded", metav1.GetOptions{})
+	got1, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
 	if susp, _ := kube.NestedBool(got1.Object, "spec", "suspend"); susp {
 		t.Fatal("HealAllowed must block suspend during active maintenance")
 	}
 
 	// Lift maintenance -> sweep 3 suspends Flux Kustomization (and leaves ArgoCD untouched).
-	_ = dyn.Resource(kube.AutopilotPlanGVR).Delete(ctx, "upgrade-1", metav1.DeleteOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = dyn.Resource(kube.AutopilotPlanGVR).Delete(t.Context(), "upgrade-1", metav1.DeleteOptions{})
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	probetest.Drive(t, t.Context(), p, ch)
 
-	got2, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(ctx, "guarded", metav1.GetOptions{})
+	got2, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
 	if susp, _ := kube.NestedBool(got2.Object, "spec", "suspend"); !susp {
 		t.Fatal("expected Flux Kustomization spec.suspend=true")
 	}
@@ -309,16 +310,16 @@ func TestGitOpsMassPruneGuard_OptInSuspendAndNeverAutoUnsuspend(t *testing.T) {
 		t.Fatalf("missing AnnoMassPruneSuspendedBy, annos=%v", got2.GetAnnotations())
 	}
 
-	gotArgo, _ := dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Get(ctx, "guarded-argo", metav1.GetOptions{})
+	gotArgo, _ := dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Get(t.Context(), "guarded-argo", metav1.GetOptions{})
 	if susp, _ := kube.NestedBool(gotArgo.Object, "spec", "suspend"); susp {
 		t.Fatal("ArgoCD Application must NEVER be suspended")
 	}
 
 	// Sweep 4: inventory recovers -> NEVER auto-unsuspend.
 	setFluxInventoryCount(t, p, "flux-system", "guarded", 20)
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, p.Deps))
-	got3, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(ctx, "guarded", metav1.GetOptions{})
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	probetest.Drive(t, t.Context(), p, ch)
+	got3, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("flux-system").Get(t.Context(), "guarded", metav1.GetOptions{})
 	if susp, _ := kube.NestedBool(got3.Object, "spec", "suspend"); !susp {
 		t.Fatal("guard must NEVER auto-unsuspend Kustomization")
 	}
@@ -329,15 +330,15 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 	kust := makeFluxKust("flux-system", "apps", true, 20, nil)
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(kust)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
 	// Seed alert.
-	ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, ch)
 	setFluxInventoryCount(t, p, "flux-system", "apps", 5)
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatal("expected alert before 403/404 checks")
 	}
@@ -348,8 +349,8 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
 		}}
 	})
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	res403 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	res403 := probetest.Drive(t, t.Context(), p, ch)
 	if res403.Pass || res403.Infra != nil {
 		t.Fatalf("403 carrying held anomaly must stay FAIL with nil Infra, got %+v", res403)
 	}
@@ -369,8 +370,8 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kustomize.toolkit.fluxcd.io", Resource: "kustomizations"}, "")
 		},
 	}
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	res404 := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	res404 := probetest.Drive(t, t.Context(), p, ch)
 	if res404.Infra != nil {
 		t.Fatalf("404/CRD absent must not trigger Infra error: %v", res404.Infra)
 	}
@@ -392,14 +393,14 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			Status: metav1.StatusFailure, Reason: metav1.StatusReasonForbidden, Code: http.StatusForbidden,
 		}}
 	})
-	p2 := testProberDyn(fake.NewSimpleClientset(), dynPatch)
-	probetest.FreezeNow(p2.Deps, now)
-	ch2 := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p2)
-	ch2.Run(probetest.SweepCtx(ctx, p2.Deps))
+	p2 := probetest.NewDeps(fake.NewSimpleClientset(), dynPatch)
+	probetest.FreezeNow(p2, now)
+	ch2 := NewGitOpsMassPruneGuardCheck(p2).(*gitopsMassPruneGuardCheck)
+	probetest.Drive(t, t.Context(), p2, ch2)
 	setFluxInventoryCount(t, p2, "flux-system", "guarded-403", 5)
-	probetest.FreezeNow(p2.Deps, now.Add(5*time.Minute))
+	probetest.FreezeNow(p2, now.Add(5*time.Minute))
 	beforeErrs := probetest.CounterSnapshot(t, p2.Name)
-	resPatch := ch2.Run(probetest.SweepCtx(ctx, p2.Deps))
+	resPatch := probetest.Drive(t, t.Context(), p2, ch2)
 	if resPatch.Infra != nil {
 		t.Fatalf("403 on patch must not set Infra: %v", resPatch.Infra)
 	}
@@ -414,19 +415,19 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		plan.Object["status"] = map[string]any{"state": "Running"}
 
 		dyn404 := probetest.OpDyn(kustPatch404, plan)
-		p3 := testProberDyn(fake.NewSimpleClientset(), dyn404)
-		probetest.FreezeNow(p3.Deps, now)
-		ch3 := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p3)
+		p3 := probetest.NewDeps(fake.NewSimpleClientset(), dyn404)
+		probetest.FreezeNow(p3, now)
+		ch3 := NewGitOpsMassPruneGuardCheck(p3).(*gitopsMassPruneGuardCheck)
 
 		// Sweep 1: warm-up.
-		if res := ch3.Run(probetest.SweepCtx(ctx, p3.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p3, ch3); !res.Pass {
 			t.Fatalf("warm-up sweep must pass, got %+v", res)
 		}
 
 		// Sweep 2: drop while maintenance holds suspend -> emits alert gauge & pins baseline.
 		setFluxInventoryCount(t, p3, "flux-system", "guarded-404", 5)
-		probetest.FreezeNow(p3.Deps, now.Add(5*time.Minute))
-		if res := ch3.Run(probetest.SweepCtx(ctx, p3.Deps)); res.Pass {
+		probetest.FreezeNow(p3, now.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p3, ch3); res.Pass {
 			t.Fatal("expected alert before 404 patch check")
 		}
 		if v, ok := testutil.GaugeSeriesValue(t, "node_automation_gitops_mass_prune_alert",
@@ -435,7 +436,7 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		}
 
 		// Lift maintenance and simulate object vanishing between list and patch (404 NotFound).
-		_ = dyn404.Resource(kube.AutopilotPlanGVR).Delete(ctx, "upgrade-404", metav1.DeleteOptions{})
+		_ = dyn404.Resource(kube.AutopilotPlanGVR).Delete(t.Context(), "upgrade-404", metav1.DeleteOptions{})
 		dyn404.PrependReactor("patch", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewNotFound(
 				schema.GroupResource{Group: "kustomize.toolkit.fluxcd.io", Resource: "kustomizations"},
@@ -443,9 +444,9 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 			)
 		})
 
-		probetest.FreezeNow(p3.Deps, now.Add(10*time.Minute))
+		probetest.FreezeNow(p3, now.Add(10*time.Minute))
 		before404Errs := probetest.CounterSnapshot(t, p3.Name)
-		res404Patch := ch3.Run(probetest.SweepCtx(ctx, p3.Deps))
+		res404Patch := probetest.Drive(t, t.Context(), p3, ch3)
 		if !res404Patch.Pass || res404Patch.Infra != nil {
 			t.Fatalf("404 on suspend patch must pass cleanly with nil Infra, got %+v", res404Patch)
 		}
@@ -466,14 +467,14 @@ func TestGitOpsMassPruneGuard_403And404Handling(t *testing.T) {
 		dynNoMatch.PrependReactor("patch", "kustomizations", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, &meta.NoResourceMatchError{PartialResource: kube.GVRFluxKustomization}
 		})
-		p4 := testProberDyn(fake.NewSimpleClientset(), dynNoMatch)
-		probetest.FreezeNow(p4.Deps, now)
-		ch4 := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p4)
-		ch4.Run(probetest.SweepCtx(ctx, p4.Deps))
+		p4 := probetest.NewDeps(fake.NewSimpleClientset(), dynNoMatch)
+		probetest.FreezeNow(p4, now)
+		ch4 := NewGitOpsMassPruneGuardCheck(p4).(*gitopsMassPruneGuardCheck)
+		probetest.Drive(t, t.Context(), p4, ch4)
 		setFluxInventoryCount(t, p4, "flux-system", "guarded-nomatch", 5)
-		probetest.FreezeNow(p4.Deps, now.Add(5*time.Minute))
+		probetest.FreezeNow(p4, now.Add(5*time.Minute))
 		beforeNoMatchErrs := probetest.CounterSnapshot(t, p4.Name)
-		resNoMatch := ch4.Run(probetest.SweepCtx(ctx, p4.Deps))
+		resNoMatch := probetest.Drive(t, t.Context(), p4, ch4)
 		if !resNoMatch.Pass || resNoMatch.Infra != nil {
 			t.Fatalf("NoMatch on suspend patch must pass cleanly with nil Infra, got %+v", resNoMatch)
 		}
@@ -496,24 +497,24 @@ func TestGitOpsMassPruneGuard_LongNamesSameSweepNoEventCollision(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(k1, k2)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	ch := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	ch := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
 	// Sweep 1: warm-up.
-	if res := ch.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, ch); !res.Pass {
 		t.Fatalf("warm-up sweep must pass, got %+v", res)
 	}
 
 	setFluxInventoryCount(t, p, ns, name1, 5)
 	setFluxInventoryCount(t, p, ns, name2, 5)
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, ch)
 	if res.Pass {
 		t.Fatal("expected mass-prune failure for long-named Kustomizations")
 	}
 
-	evs, err := cs.EventsV1().Events(ns).List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(ns).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}

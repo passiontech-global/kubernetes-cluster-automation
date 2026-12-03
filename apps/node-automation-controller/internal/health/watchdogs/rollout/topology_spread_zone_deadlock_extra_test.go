@@ -111,7 +111,7 @@ func TestTopologyRelaxClearMinDomainsAndExactRestore(t *testing.T) {
 	}
 }
 
-func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake.Clientset, *topologySpreadZoneDeadlockCheck, *probetest.Prober) {
+func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake.Clientset, *topologySpreadZoneDeadlockCheck, *probefw.Deps) {
 	t.Helper()
 	now := *nowp
 	md := int32(2)
@@ -148,9 +148,9 @@ func topologyRelaxFixture(t *testing.T, nowp *time.Time, nB *corev1.Node) (*fake
 	}
 	nA := zoneWorkerNode("worker-a", "az-a", true, false)
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pending)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return *nowp }
-	return cs, probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p), p
+	return cs, NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck), p
 }
 
 // A freshly cordoned worker is a NODE-SCOPED maintenance hold. The
@@ -167,11 +167,11 @@ func TestTopologyRelaxProceedsOnCordonedZone(t *testing.T) {
 	}}
 	cs, chk, _ := topologyRelaxFixture(t, &now, nB)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("T=0: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("expected deadlock once the cordoned zone persisted >=10m: %+v", res)
 	}
 	got, _ := cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
@@ -197,9 +197,9 @@ func TestTopologyRestoreAfterZoneDeleted(t *testing.T) {
 	nB := zoneWorkerNode("worker-b", "az-b", false, false) // dead zone
 	cs, chk, p := topologyRelaxFixture(t, &now, nB)
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // T=0 start window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // T=0 start window
 	now = now.Add(10 * time.Minute)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // relax
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // relax
 	got, _ := cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
 	if got.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatal("expected relaxed constraint before zone deletion")
@@ -210,9 +210,9 @@ func TestTopologyRestoreAfterZoneDeleted(t *testing.T) {
 	p.InvalidateNodes(context.Background())
 	p.InvalidateDeployments(context.Background())
 	now = now.Add(10 * time.Minute)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // start the all-healthy window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // start the all-healthy window
 	now = now.Add(30 * time.Minute)
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // restore
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // restore
 
 	got, _ = cs.AppsV1().Deployments("apps").Get(context.Background(), "api", metav1.GetOptions{})
 	c := got.Spec.Template.Spec.TopologySpreadConstraints[0]
@@ -535,10 +535,11 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				patches++
 				return false, nil, nil
 			})
-			p := testProber(cs)
-			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+			chk := chkPTopologySpreadZoneDeadlockCheck
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 			// Exhaust sibling/bare keys first -> must NOT block our duty-prefixed key.
 			heal.FluxPatchGate(pc.fluxKind, obj, "other-duty:"+pc.wKey, now)
@@ -554,7 +555,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			// Reset cooldown/key/budget for second call which hits FluxPatchGate limit (#2 == max=2).
 			heal.ConfigureBudget(1, time.Hour)
 			chk.healCooldowns = state.CooldownSet{}
-			sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+			sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
 			invoke(sctx2, chk, &rep, now.Add(time.Minute))
 			if patches != 1 {
 				t.Fatalf("FluxPatchGate denial did not block second patch: patches=%d", patches)
@@ -582,10 +583,11 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				patches++
 				return false, nil, nil
 			})
-			p := testProber(cs)
-			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+			chk := chkPTopologySpreadZoneDeadlockCheck
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 			if !kube.TryReserveWorkloadKey(sctx, pc.wKey) {
 				t.Fatal("failed to pre-reserve key")
@@ -601,7 +603,7 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 
 			// Verify FluxPatchGate was NOT stamped (next un-reserved call at max=2 succeeds).
 			heal.ConfigureBudget(1, time.Hour)
-			sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+			sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
 			invoke(sctx2, chk, &rep, now.Add(time.Minute))
 			if patches != 1 {
 				t.Fatalf("expected 1 patch after reservation cleared, got %d (FluxPatchGate stamped during denial)", patches)
@@ -617,10 +619,11 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 			cs.PrependReactor("patch", pc.resource, func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, errors.New("apiserver error")
 			})
-			p := testProber(cs)
-			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+			chk := chkPTopologySpreadZoneDeadlockCheck
 			now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 			var rep probefw.SweepReport
 			invoke(sctx, chk, &rep, now)
@@ -642,10 +645,11 @@ func TestTopologyGateOrderingReservationReleaseAndRefundAcrossAllPaths(t *testin
 				dep := makeDep(false, false) // no DoNotSchedule zone constraint -> !ok
 				sts := makeSTS(false, false)
 				cs := fake.NewSimpleClientset(dep, sts)
-				p := testProber(cs)
-				chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+				chk := chkPTopologySpreadZoneDeadlockCheck
 				now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-				sctx := probetest.SweepCtx(ctx, chk.Deps)
+				sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 				var rep probefw.SweepReport
 
 				wKey := "apps/Deployment/api"
@@ -751,19 +755,17 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					patches++
 					return false, nil, nil
 				})
-				p := testProber(cs)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 				p.Now = func() time.Time { return now }
-				chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
-
-				sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-				res1 := chk.Run(sctx1)
-				probetest.VerifySweep(sctx1)
+				chk := chkPTopologySpreadZoneDeadlockCheck
+				res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if !res1.Pass {
 					t.Fatalf("T=0 Run = %+v, want Pass", res1)
 				}
 
 				now = now.Add(10 * time.Minute)
-				sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+				sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
 				if tc.overlayOpt {
 					cached, err := chk.AllStatefulSets(sctx2)
 					if err != nil || len(cached) != 1 {
@@ -787,7 +789,7 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					t.Fatalf("patches = %d, want %d", patches, tc.wantPatches)
 				}
 
-				got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -904,12 +906,13 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 					})
 				}
 
-				p := testProberDyn(cs, probetest.OpDyn())
-				chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPTopologySpreadZoneDeadlockCheck := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+				chk := chkPTopologySpreadZoneDeadlockCheck
 				if tc.nilDyn {
 					chk.Dyn = nil
 				}
-				sctx := probetest.SweepCtx(ctx, chk.Deps)
+				sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 				defer probetest.VerifySweep(sctx)
 
 				wKey := "apps/StatefulSet/db"
@@ -941,7 +944,7 @@ func TestTopologyStatefulSetOptInAndRelax(t *testing.T) {
 				}
 
 				if tc.wantPatches == 1 {
-					got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+					got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1035,7 +1038,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 1,
 			verify: func(t *testing.T, cs *fake.Clientset, sctx context.Context, chk *topologySpreadZoneDeadlockCheck) {
-				got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1076,7 +1079,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 1,
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				got, err := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+				got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1147,8 +1150,8 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 2,
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				dep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
-				sts, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				dep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
+				sts, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if _, ok := dep.Annotations[kube.AnnoTopologyRelaxedBy]; ok {
 					t.Fatal("malformed anno not deleted from Deployment")
 				}
@@ -1173,8 +1176,8 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 2,
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				dep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
-				sts, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				dep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
+				sts, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if _, ok := dep.Annotations[kube.AnnoTopologyRelaxedBy]; ok {
 					t.Fatal("wrong-By anno not deleted")
 				}
@@ -1198,8 +1201,8 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 2,
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				dep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
-				sts, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				dep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
+				sts, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if _, ok := dep.Annotations[kube.AnnoTopologyRelaxedBy]; ok {
 					t.Fatal("already-restored anno not deleted")
 				}
@@ -1221,7 +1224,7 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			},
 			wantPatches: 1,
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				sts, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db", metav1.GetOptions{})
+				sts, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db", metav1.GetOptions{})
 				if sts.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 					t.Fatal("SweepOverlay AnnoTopologyRelaxedBy did not trigger restore")
 				}
@@ -1326,8 +1329,8 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 			wantPatches:     4,
 			wantInfraSubstr: "topology zone restore Deployment apps/Deployment/api-err",
 			verify: func(t *testing.T, cs *fake.Clientset, _ context.Context, _ *topologySpreadZoneDeadlockCheck) {
-				depOK, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api-ok", metav1.GetOptions{})
-				stsOK, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db-ok", metav1.GetOptions{})
+				depOK, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api-ok", metav1.GetOptions{})
+				stsOK, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db-ok", metav1.GetOptions{})
 				if depOK.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 					t.Fatal("api-ok Deployment not restored after earlier patch error")
 				}
@@ -1380,12 +1383,12 @@ func TestTopologyRestoreRelaxedWorkloadsTable(t *testing.T) {
 				})
 			}
 
-			p := testProberDyn(cs, probetest.OpDyn())
-			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 			if tc.nilDyn {
 				chk.Dyn = nil
 			}
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 			defer probetest.VerifySweep(sctx)
 
 			if tc.activeCooldown == "both" {
@@ -1465,9 +1468,9 @@ func TestTopologyPatchAbsorbs403And404And409WithoutInfraErr(t *testing.T) {
 			cs.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, tc.err
 			})
-			p := testProberDyn(cs, probetest.OpDyn())
-			chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
+			sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 			defer probetest.VerifySweep(sctx)
 
 			var rep probefw.SweepReport

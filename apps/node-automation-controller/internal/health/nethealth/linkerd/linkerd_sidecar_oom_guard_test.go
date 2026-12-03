@@ -45,10 +45,10 @@ func TestLinkerdSidecarOOMGuard(t *testing.T) {
 		oomPod("apps", "web-2", false, 10*time.Minute, 4),
 		oomPod("apps", "web-3", true, 2*time.Hour, 9), // stale — passes
 		probetest.PodWithPhase("apps", "web-4", corev1.PodRunning, true, time.Hour))
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdSidecarOOMCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("OOM pods must fail the check: %+v", res)
 	}
@@ -61,7 +61,7 @@ func TestLinkerdSidecarOOMGuard(t *testing.T) {
 		t.Fatal("stale OOM kill flagged")
 	}
 	// Warning Events emitted per flagged pod.
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,13 +170,13 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 	young := deadlockPod("apps", "web-young", 2)
 	healthy := deadlockPod("apps", "web-ok", 0) // no restarts, no log → quiet
 	cs := fake.NewSimpleClientset(old, young, healthy)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdSidecarOOMCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
 
 	// Seed the old pod's signature past the 5m window (the young one
 	// stays unstamped → first sight).
 	chk.deadlockSince.Seed("apps/web-old", time.Now().Add(-10*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("deadlocked pod must fail the check: %+v", res)
 	}
@@ -187,7 +187,7 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 		linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web-ok") {
 		t.Fatal("in-window or quiet pod flagged")
 	}
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 
 	// The young pod crosses the window on its next sweep.
 	chk.deadlockSince.Seed("apps/web-young", time.Now().Add(-6*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass ||
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass ||
 		!linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web-young") {
 		t.Fatalf("young pod must flag once persisted: %+v", res)
 	}
@@ -207,11 +207,11 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 	// away (the gauge ledger deletes it) and its window re-arms;
 	// web-young still deadlocks and keeps its series.
 	old.Status.Phase = corev1.PodRunning
-	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(ctx, old,
+	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), old,
 		metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass ||
 		linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web-old") {
 		t.Fatalf("healed pod's series must be reconciled away: %+v", res)
@@ -228,12 +228,12 @@ func TestLinkerdInitDeadlockFlagsAndClears(t *testing.T) {
 func TestLinkerdInitDeadlockWindowMaturesAcrossSweeps(t *testing.T) {
 	pod := deadlockPod("apps", "web", 2)
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdSidecarOOMCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdSidecarOOMGuardCheck(p).(*linkerdSidecarOOMCheck)
 
 	base := time.Now()
 	probetest.FreezeNow(chk.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first sweep stamps the signature — must stay quiet: %+v", res)
 	}
 	if linkerdInitDeadlockGauge.DeleteLabelValues("apps", "web") {
@@ -243,7 +243,7 @@ func TestLinkerdInitDeadlockWindowMaturesAcrossSweeps(t *testing.T) {
 	// A later sweep with the shape still holding crosses the window
 	// on the stamp laid by the FIRST sweep — no seeding allowed.
 	probetest.FreezeNow(chk.Deps, base.Add(6*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || res.Why == "" {
 		t.Fatalf("deadlock must flag once the window matured: %+v", res)
 	}

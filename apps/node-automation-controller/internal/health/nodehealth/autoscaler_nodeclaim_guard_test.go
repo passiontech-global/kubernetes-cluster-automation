@@ -25,10 +25,10 @@ import (
 
 func TestAutoscalerNodeClaimGuardCleanNoOpWhenCRDsAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when CRDs absent, got %+v", res)
 	}
@@ -99,17 +99,17 @@ func TestAutoscalerNodeClaimGuardDetectsAndGCsOrphan(t *testing.T) {
 	dyn := testutil.NewFakeDyn(kinds, orphanNC, backedNC, stuckMachine)
 	cs := fake.NewSimpleClientset(liveNode, casCM)
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on stuck NodeClaim/Machine, got %+v", res)
 	}
 
 	// nc-orphan (no backing node) should have been UID-deleted; nc-backed must remain.
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(ctx, metav1.ListOptions{})
+	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list nodeclaims: %v", err)
 	}
@@ -118,8 +118,8 @@ func TestAutoscalerNodeClaimGuardDetectsAndGCsOrphan(t *testing.T) {
 	}
 
 	// Advance +61m: cluster-autoscaler-status FailedToScaleDown now sustained >=1h.
-	probetest.FreezeNow(p.Deps, base.Add(61*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(61*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected FAIL with FailedToScaleDown >=1h")
 	}
@@ -160,15 +160,15 @@ func TestAutoscalerNodeClaimGuardDryRunSuppressesGC(t *testing.T) {
 	dyn := testutil.NewFakeDyn(kinds, orphanNC)
 	cs := fake.NewSimpleClientset()
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on orphan NodeClaim")
 	}
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(ctx, metav1.ListOptions{})
+	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(remaining.Items) != 1 {
 		t.Fatalf("dry-run must suppress NodeClaim GC, got %d (err=%v)", len(remaining.Items), err)
 	}
@@ -208,17 +208,17 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 
 	// Without an Unschedulable Pending pod, 96% utilization does not alert.
 	csQuiet := fake.NewSimpleClientset()
-	pQuiet := testProberDyn(csQuiet, dyn)
-	probetest.FreezeNow(pQuiet.Deps, base)
-	if res := probetest.RunCheck(ctx, pQuiet.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, pQuiet)); !res.Pass {
+	pQuiet := probetest.NewDeps(csQuiet, dyn)
+	probetest.FreezeNow(pQuiet, base)
+	if res := probetest.Drive(t, t.Context(), pQuiet, NewAutoscalerNodeClaimGuard(pQuiet).(*nodeClaimGuardCheck)); !res.Pass {
 		t.Fatalf("expected Pass without Unschedulable Pending pods, got %+v", res)
 	}
 
 	// With Unschedulable Pending pod -> CPU saturation flagged (memory <95% stays quiet).
 	cs := fake.NewSimpleClientset(unschedPod)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, p))
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	res := probetest.Drive(t, t.Context(), p, NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck))
 	if res.Pass || !strings.Contains(res.Why, "NodePool/general cpu limit") {
 		t.Fatalf("expected NodePool CPU saturation failure, got %+v", res)
 	}
@@ -230,7 +230,7 @@ func TestAutoscalerNodeClaimGuardNodePoolLimitSaturated(t *testing.T) {
 		map[string]string{"nodepool": "general", "resource": "memory"}); g != nil {
 		t.Fatalf("expected memory gauge absent (<95%%), got %v", g)
 	}
-	evs, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != nodeClaimPoolSaturatedEventReason {
 		t.Fatalf("expected KarpenterNodePoolLimitSaturated event, got %+v (err=%v)", evs, err)
 	}
@@ -301,9 +301,9 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	// 1. Default (ANTITHRASH=false): detects thrash + emits gauges/events without patching.
 	dynOff := testutil.NewFakeDyn(kinds, np.DeepCopy(), manualNP.DeepCopy())
 	csOff := fake.NewSimpleClientset(objs...)
-	pOff := testProberDyn(csOff, dynOff)
-	probetest.FreezeNow(pOff.Deps, base)
-	resOff := probetest.RunCheck(ctx, pOff.Deps, probetest.MustCheck[*nodeClaimGuardCheck](t, pOff))
+	pOff := probetest.NewDeps(csOff, dynOff)
+	probetest.FreezeNow(pOff, base)
+	resOff := probetest.Drive(t, t.Context(), pOff, NewAutoscalerNodeClaimGuard(pOff).(*nodeClaimGuardCheck))
 	if resOff.Pass {
 		t.Fatalf("expected FAIL on consolidation thrash")
 	}
@@ -315,7 +315,7 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 		map[string]string{"namespace": "", "workload": "spot-pool"}); g == nil || g.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected NodePool thrash gauge=1, got %v", g)
 	}
-	if gotDep, _ := csOff.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{}); gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
+	if gotDep, _ := csOff.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{}); gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
 		t.Fatalf("expected no anti-thrash patch when env gate disabled")
 	}
 
@@ -323,15 +323,15 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	t.Setenv("NODE_AUTOMATION_KARPENTER_ANTITHRASH_ENABLED", "true")
 	dynOn := testutil.NewFakeDyn(kinds, np.DeepCopy(), manualNP.DeepCopy())
 	csOn := fake.NewSimpleClientset(objs...)
-	pOn := testProberDyn(csOn, dynOn)
-	probetest.FreezeNow(pOn.Deps, base)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, pOn)
+	pOn := probetest.NewDeps(csOn, dynOn)
+	probetest.FreezeNow(pOn, base)
+	chk := NewAutoscalerNodeClaimGuard(pOn).(*nodeClaimGuardCheck)
 
-	resOn := probetest.RunCheck(ctx, pOn.Deps, chk)
+	resOn := probetest.Drive(t, t.Context(), pOn, chk)
 	if resOn.Pass {
 		t.Fatalf("expected FAIL on consolidation thrash")
 	}
-	gotDep, err := csOn.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	gotDep, err := csOn.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get dep: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 		t.Fatalf("Deployment spec.template/metadata must NEVER be patched (avoid rolling restarts), got tmpl=%+v meta=%+v",
 			gotDep.Spec.Template.Annotations, gotDep.Annotations)
 	}
-	gotPod, err := csOn.CoreV1().Pods("apps").Get(ctx, pod.Name, metav1.GetOptions{})
+	gotPod, err := csOn.CoreV1().Pods("apps").Get(t.Context(), pod.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get pod: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 		t.Fatalf("expected %s=true + TTL directly on Pod, got %+v", nodeClaimAnnoDoNotDisrupt, gotPod.Annotations)
 	}
 
-	gotNP, err := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
+	gotNP, err := dynOn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "spot-pool", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get spot-pool: %v", err)
 	}
@@ -356,20 +356,20 @@ func TestAutoscalerNodeClaimGuardConsolidationThrashAndAntiThrash(t *testing.T) 
 	}
 
 	// Advance +35m: old events are >30m old (calm!), so anti-thrash annotations auto-remove from Pod & NodePool.
-	probetest.FreezeNow(pOn.Deps, base.Add(35*time.Minute))
-	resCalm := probetest.RunCheck(ctx, pOn.Deps, chk)
+	probetest.FreezeNow(pOn, base.Add(35*time.Minute))
+	resCalm := probetest.Drive(t, t.Context(), pOn, chk)
 	if !resCalm.Pass {
 		t.Fatalf("expected Pass after 30m calm, got %+v", resCalm)
 	}
-	clearedPod, _ := csOn.CoreV1().Pods("apps").Get(ctx, pod.Name, metav1.GetOptions{})
+	clearedPod, _ := csOn.CoreV1().Pods("apps").Get(t.Context(), pod.Name, metav1.GetOptions{})
 	if clearedPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "" || clearedPod.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
 		t.Fatalf("expected Pod anti-thrash annotations removed after 30m calm, got %+v", clearedPod.Annotations)
 	}
-	clearedNP, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "spot-pool", metav1.GetOptions{})
+	clearedNP, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "spot-pool", metav1.GetOptions{})
 	if clearedNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" || clearedNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" {
 		t.Fatalf("expected NodePool anti-thrash annotations removed after 30m calm, got %+v", clearedNP.GetAnnotations())
 	}
-	keptManual, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(ctx, "manual-pool", metav1.GetOptions{})
+	keptManual, _ := dynOn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "manual-pool", metav1.GetOptions{})
 	if keptManual.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "true" {
 		t.Fatalf("manual do-not-disrupt annotation must NEVER be auto-removed, got %+v", keptManual.GetAnnotations())
 	}
@@ -438,19 +438,19 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 			return false, nil, nil
 		})
 
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
 		// Sweep 1: sets spot-pool thrash gauge=1.
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatal("expected initial thrash failure")
 		}
 		// Sweep 2: podErr + nodeErr -> must carry thrash gauge without dropping.
 		failPods, failNodes = true, true
-		probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass {
 			t.Fatal("expected carried thrash failure on podErr/nodeErr")
 		}
@@ -510,27 +510,27 @@ func TestAutoscalerNodeClaimGuardDeletedPodMatchingAndCarryAndFluxCleanup(t *tes
 		kinds[nodeClaimGVRNodePool] = "NodePoolList"
 		dyn := testutil.NewFakeDyn(kinds, np)
 		cs := fake.NewSimpleClientset(dep, fluxPod)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass with no thrash events, got %+v", res)
 		}
-		gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-web", metav1.GetOptions{})
+		gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-web", metav1.GetOptions{})
 		if gotDep.Annotations[nodeClaimAnnoAntiThrashUntil] != "" {
 			t.Fatalf("expected legacy Deployment anti-thrash TTL annotation cleared, got meta=%+v", gotDep.Annotations)
 		}
 		if gotDep.Spec.Template.Annotations[nodeClaimAnnoDoNotDisrupt] != "true" {
 			t.Fatalf("expected Deployment spec.template left untouched (no rolling restart), got tmpl=%+v", gotDep.Spec.Template.Annotations)
 		}
-		gotFluxPod, _ := cs.CoreV1().Pods("apps").Get(ctx, "flux-web-rs-pod1", metav1.GetOptions{})
+		gotFluxPod, _ := cs.CoreV1().Pods("apps").Get(t.Context(), "flux-web-rs-pod1", metav1.GetOptions{})
 		if gotFluxPod.Annotations[nodeClaimAnnoAntiThrashUntil] != "" ||
 			gotFluxPod.Annotations[nodeClaimAnnoDoNotDisrupt] != "" {
 			t.Fatalf("expected Flux-labeled Pod anti-thrash annotations cleared, got %+v", gotFluxPod.Annotations)
 		}
-		gotNP, _ := dyn.Resource(nodeClaimGVRNodePool).Get(ctx, "flux-pool", metav1.GetOptions{})
+		gotNP, _ := dyn.Resource(nodeClaimGVRNodePool).Get(t.Context(), "flux-pool", metav1.GetOptions{})
 		if gotNP.GetAnnotations()[nodeClaimAnnoAntiThrashUntil] != "" ||
 			gotNP.GetAnnotations()[nodeClaimAnnoDoNotDisrupt] != "" {
 			t.Fatalf("expected Flux-labeled NodePool anti-thrash annotations cleared, got %+v", gotNP.GetAnnotations())
@@ -570,16 +570,16 @@ func TestAutoscalerNodeClaimGuardCooledDownOrphanDoesNotStarveLaterOrphans(t *te
 	dyn := testutil.NewFakeDyn(kinds, ncA, ncB)
 	cs := fake.NewSimpleClientset()
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
 	// Put first sorted orphan (nc-a) in cooldown; nc-b must still be GC'd.
 	chk.Heals.Stamp(probefw.SelfHealKey(CheckNameAutoscalerNodeClaimGuard, "nc-a"), base.Add(-1*time.Minute))
 
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(ctx, metav1.ListOptions{})
+	remaining, err := dyn.Resource(kube.GVRKarpenterNodeClaim).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list nodeclaims: %v", err)
 	}

@@ -46,8 +46,9 @@ func chPod(ns, name string, phase corev1.PodPhase, age time.Duration) *corev1.Po
 
 func TestProbeDNS(t *testing.T) {
 	t.Setenv("HEALTH_DNS_HOSTNAMES", "svc-a.ns.svc,svc-b.ns.svc")
-	p := testProber(fake.NewSimpleClientset())
-	if res := probetest.MustCheck[*dnsStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	chk := NewDNSStatusCheck(p).(*dnsStatusCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected pass, got %+v", res)
 	}
 
@@ -58,7 +59,7 @@ func TestProbeDNS(t *testing.T) {
 		}
 		return []string{"10.0.0.1"}, nil
 	}
-	res := probetest.MustCheck[*dnsStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean FAIL, got %+v", res)
 	}
@@ -77,17 +78,18 @@ func TestProbeHTTPContent(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	chk := NewHTTPContentCheck(p).(*httpContentCheck)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	if res := probetest.MustCheck[*httpContentCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("expected pass on 'Healthy' body, got %+v", res)
 	}
 
 	// Expected substring missing -> FAIL.
 	p.Cfg.HTTPContent.Expected = "Absolutely"
-	if res := probetest.MustCheck[*httpContentCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected FAIL when body lacks the expected content")
 	}
 }
@@ -98,10 +100,10 @@ func TestProbeHTTPContentNon200(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	if res := probetest.MustCheck[*httpContentCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewHTTPContentCheck(p)); res.Pass {
 		t.Fatal("expected FAIL on non-200")
 	}
 }
@@ -116,10 +118,11 @@ func TestProbeHTTPContentBodyCapInconclusive(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	chk := NewHTTPContentCheck(p).(*httpContentCheck)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	res := probetest.MustCheck[*httpContentCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Why != "" || res.Infra == nil {
 		t.Fatalf("cap-filling body must read inconclusive, got %+v", res)
 	}
@@ -134,7 +137,7 @@ func TestProbeHTTPContentBodyCapInconclusive(t *testing.T) {
 	}))
 	t.Cleanup(srv2.Close)
 	p.Cfg.HTTPContent.URL = srv2.URL
-	if res := probetest.MustCheck[*httpContentCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("match within the capped window must pass, got %+v", res)
 	}
 }
@@ -156,8 +159,8 @@ func TestProbePodRestarts(t *testing.T) {
 				},
 			}},
 	}
-	p := testProber(fake.NewSimpleClientset(over))
-	if res := probetest.MustCheck[*podRestartsCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(over), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewPodRestartsCheck(p)); res.Pass {
 		t.Fatal("expected FAIL on RestartCount 11 with a recent termination")
 	}
 
@@ -169,7 +172,8 @@ func TestProbePodRestarts(t *testing.T) {
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
 				Reason: "CrashLoopBackOff"}}},
 	}
-	if res := probetest.MustCheck[*podRestartsCheck](t, testProber(fake.NewSimpleClientset(waiting))).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	dInline1 := probetest.NewDeps(fake.NewSimpleClientset(waiting), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), dInline1, NewPodRestartsCheck(dInline1)); res.Pass {
 		t.Fatal("expected FAIL on CrashLoopBackOff over threshold")
 	}
 
@@ -185,14 +189,16 @@ func TestProbePodRestarts(t *testing.T) {
 				},
 			}},
 	}
-	if res := probetest.MustCheck[*podRestartsCheck](t, testProber(fake.NewSimpleClientset(stale))).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	dInline2 := probetest.NewDeps(fake.NewSimpleClientset(stale), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), dInline2, NewPodRestartsCheck(dInline2)); !res.Pass {
 		t.Fatal("stale (>24h) termination must not FAIL the check")
 	}
 
 	// Boundary: exactly at the limit is still a pass.
 	over.Status.ContainerStatuses[0].RestartCount = 10
 	cs := fake.NewSimpleClientset(over)
-	if res := probetest.MustCheck[*podRestartsCheck](t, testProber(cs)).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	dInline3 := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), dInline3, NewPodRestartsCheck(dInline3)); !res.Pass {
 		t.Fatal("RestartCount == max must pass")
 	}
 
@@ -207,7 +213,8 @@ func TestProbePodRestarts(t *testing.T) {
 				},
 			}},
 	}
-	if res := probetest.MustCheck[*podRestartsCheck](t, testProber(fake.NewSimpleClientset(init))).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	dInline4 := probetest.NewDeps(fake.NewSimpleClientset(init), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), dInline4, NewPodRestartsCheck(dInline4)); res.Pass {
 		t.Fatal("expected FAIL on init-container restarts")
 	}
 }
@@ -217,31 +224,35 @@ func TestProbePodRestarts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestProbePodStatus(t *testing.T) {
-	p := testProber(fake.NewSimpleClientset(
-		chPod("kube-system", "stuck", corev1.PodPending, 15*time.Minute)))
-	if res := probetest.MustCheck[*podStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(
+		chPod("kube-system", "stuck", corev1.PodPending, 15*time.Minute)), probetest.OpDyn())
+	chk := NewPodStatusCheck(p).(*podStatusCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected FAIL on old Pending pod")
 	}
 
 	// Younger than SKIP_DURATION -> ignored (image still pulling).
-	p = testProber(fake.NewSimpleClientset(
-		chPod("kube-system", "fresh", corev1.PodPending, 5*time.Minute)))
-	if res := probetest.MustCheck[*podStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(fake.NewSimpleClientset(
+		chPod("kube-system", "fresh", corev1.PodPending, 5*time.Minute)), probetest.OpDyn())
+	chk = NewPodStatusCheck(p).(*podStatusCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatal("young Pending pod must be skipped")
 	}
 
 	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodUnknown} {
-		p = testProber(fake.NewSimpleClientset(
-			chPod("kube-system", "dead", phase, time.Hour)))
-		if res := probetest.MustCheck[*podStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		p = probetest.NewDeps(fake.NewSimpleClientset(
+			chPod("kube-system", "dead", phase, time.Hour)), probetest.OpDyn())
+		chk = NewPodStatusCheck(p).(*podStatusCheck)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected FAIL on phase %s", phase)
 		}
 	}
 
-	p = testProber(fake.NewSimpleClientset(
+	p = probetest.NewDeps(fake.NewSimpleClientset(
 		chPod("kube-system", "ok", corev1.PodRunning, time.Hour),
-		chPod("kube-system", "done", corev1.PodSucceeded, time.Hour)))
-	if res := probetest.MustCheck[*podStatusCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		chPod("kube-system", "done", corev1.PodSucceeded, time.Hour)), probetest.OpDyn())
+	chk = NewPodStatusCheck(p).(*podStatusCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatal("Running+Succeeded must pass")
 	}
 }
@@ -265,20 +276,23 @@ func quota(ns, name, used, hard string) *corev1.ResourceQuota {
 
 func TestProbeResourceQuota(t *testing.T) {
 	// 95% of hard -> FAIL.
-	p := testProber(fake.NewSimpleClientset(quota("a", "q", "950m", "1")))
-	if res := probetest.MustCheck[*resourceQuotaCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "950m", "1")), probetest.OpDyn())
+	chkPResourceQuotaCheck := NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); res.Pass {
 		t.Fatal("expected FAIL at 0.95 used/hard")
 	}
 
 	// Boundary: exactly at threshold is a pass (only '>' fails).
-	p = testProber(fake.NewSimpleClientset(quota("a", "q", "900m", "1")))
-	if res := probetest.MustCheck[*resourceQuotaCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "900m", "1")), probetest.OpDyn())
+	chkPResourceQuotaCheck = NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); !res.Pass {
 		t.Fatal("used/hard == threshold must pass")
 	}
 
 	// No usage recorded -> used=0 -> pass.
-	p = testProber(fake.NewSimpleClientset(quota("a", "q", "", "1")))
-	if res := probetest.MustCheck[*resourceQuotaCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(fake.NewSimpleClientset(quota("a", "q", "", "1")), probetest.OpDyn())
+	chkPResourceQuotaCheck = NewResourceQuotaCheck(p).(*resourceQuotaCheck)
+	if res := probetest.Drive(t, t.Context(), p, chkPResourceQuotaCheck); !res.Pass {
 		t.Fatal("absent Used entry must pass")
 	}
 
@@ -296,7 +310,7 @@ func TestProbeResourceQuota(t *testing.T) {
 	}
 	d := probetest.NewDeps(cs, nil)
 	chk := NewResourceQuotaCheck(d)
-	if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass || res.Infra != nil {
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean pass, got %+v", res)
 	}
 	if rqRV != "0" {
@@ -348,7 +362,7 @@ func TestPortedAutoDetectAndFailover(t *testing.T) {
 
 	var mu sync.Mutex
 	var lookedUp []string
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent = HTTPContentConfigFromEnv()
 	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
 	p.HTTPClient = client
@@ -359,14 +373,14 @@ func TestPortedAutoDetectAndFailover(t *testing.T) {
 		return []string{"10.0.0.1"}, nil
 	}
 
-	dnsChk := NewDNSStatusCheck(p.Deps)
-	httpChk := NewHTTPContentCheck(p.Deps)
+	dnsChk := NewDNSStatusCheck(p)
+	httpChk := NewHTTPContentCheck(p)
 
 	// Sweep 1: Prometheus healthy -> resolves Prom DNS & checks Healthy.
-	if res := httpChk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, httpChk); !res.Pass {
 		t.Fatalf("http-content-check sweep 1 = %+v, want pass", res)
 	}
-	if res := dnsChk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, dnsChk); !res.Pass {
 		t.Fatalf("dns-status-internal sweep 1 = %+v, want pass", res)
 	}
 	mu.Lock()
@@ -379,7 +393,7 @@ func TestPortedAutoDetectAndFailover(t *testing.T) {
 	// Sweep 2 (cutover): Prometheus down -> cache invalidated -> failover to VMAuth ("OK" + vmauth DNS).
 	promUp.Store(false)
 	promq.InvalidateAutoDetectCache()
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	if res := httpChk.Run(sctx); !res.Pass {
 		t.Fatalf("http-content-check failover = %+v, want pass on VMAuth", res)
 	}
@@ -394,11 +408,11 @@ func TestPortedAutoDetectAndFailover(t *testing.T) {
 
 	// Explicit HEALTH_DNS_HOSTNAMES overrides auto-detected DNS hostnames.
 	t.Setenv("HEALTH_DNS_HOSTNAMES", "custom.svc.cluster.local")
-	explicitDNS := NewDNSStatusCheck(p.Deps)
+	explicitDNS := NewDNSStatusCheck(p)
 	mu.Lock()
 	lookedUp = nil
 	mu.Unlock()
-	if res := explicitDNS.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, explicitDNS); !res.Pass {
 		t.Fatalf("explicit DNS check = %+v", res)
 	}
 	mu.Lock()
@@ -415,7 +429,7 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 
 		var mu sync.Mutex
 		var lookedUp []string
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 		p.Cfg.HTTPContent = HTTPContentConfigFromEnv()
 		p.Cfg.ObsBackendMode = promq.ObsBackendVictoriaMetrics
 		p.HTTPClient = &http.Client{Transport: portedRTFunc(func(*http.Request) (*http.Response, error) {
@@ -429,8 +443,8 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 			return []string{"10.0.0.1"}, nil
 		}
 
-		chk := NewDNSStatusCheck(p.Deps)
-		if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		chk := NewDNSStatusCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("dns-status-internal = %+v, want pass", res)
 		}
 		want := []string{
@@ -483,7 +497,7 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 				t.Setenv("HEALTH_HTTP_CONTENT_URL", tc.url)
 
 				var lookedUp []string
-				p := testProber(fake.NewSimpleClientset())
+				p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 				p.Cfg.HTTPContent = HTTPContentConfigFromEnv()
 				p.Cfg.ObsBackendMode = tc.mode
 				p.LookupHost = func(_ context.Context, host string) ([]string, error) {
@@ -491,8 +505,8 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 					return []string{"10.0.0.1"}, nil
 				}
 
-				chk := NewDNSStatusCheck(p.Deps)
-				if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+				chk := NewDNSStatusCheck(p)
+				if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 					t.Fatalf("dns-status-internal = %+v, want pass", res)
 				}
 				if !reflect.DeepEqual(lookedUp, tc.want) {
@@ -506,7 +520,7 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 		blankPortedEnv(t)
 
 		var lookedUp []string
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 		p.Cfg.ObsBackendMode = promq.ObsBackendVictoriaMetrics
 		p.HTTPClient = &http.Client{Transport: portedRTFunc(func(*http.Request) (*http.Response, error) {
 			t.Fatal("unexpected HTTP probe when AutoDetect is false")
@@ -517,8 +531,8 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 			return []string{"10.0.0.1"}, nil
 		}
 
-		chk := NewDNSStatusCheck(p.Deps)
-		if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		chk := NewDNSStatusCheck(p)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("dns-status-internal = %+v, want pass", res)
 		}
 		want := []string{
@@ -545,7 +559,7 @@ func TestDNSStatusExplicitURLAndBackendMode(t *testing.T) {
 		}
 
 		chk := NewDNSStatusCheck(d)
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("dns-status-internal = %+v, want pass", res)
 		}
 		want := []string{

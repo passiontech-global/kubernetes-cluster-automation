@@ -51,13 +51,11 @@ func TestCPUThermalApplyAndBelowThreshold(t *testing.T) {
 	wHealthy2 := testutil.Node("therm-h2", corev1.ConditionTrue, nil)
 
 	cs := fake.NewSimpleClientset(wShort, wSustained, wHealthy1, wHealthy2)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 
 	if res.Pass {
 		t.Fatalf("sustained CPUThermalThrottled must fail check: %+v", res)
@@ -101,13 +99,11 @@ func TestCPUThermalDryRunAndSelfHealSuppression(t *testing.T) {
 		heal.SetDryRunHook(func(sig heal.DryRunSignal) { hookSignals = append(hookSignals, sig) })
 		t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, p.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPCpuStealTaintSyncCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("dry-run check must still fail on sustained thermal throttling: %+v", res)
@@ -118,7 +114,7 @@ func TestCPUThermalDryRunAndSelfHealSuppression(t *testing.T) {
 		if len(hookSignals) != 1 || hookSignals[0].Module != CheckNameCPUStealTaintSync || hookSignals[0].Action != "taint-cpu-thermal" {
 			t.Fatalf("unexpected dry-run hook signals: %+v", hookSignals)
 		}
-		evs, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatalf("list events: %v", err)
 		}
@@ -149,13 +145,11 @@ func TestCPUThermalDryRunAndSelfHealSuppression(t *testing.T) {
 		heal.SetDryRunHook(func(sig heal.DryRunSignal) { hookSignals = append(hookSignals, sig) })
 		t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, p.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPCpuStealTaintSyncCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 
 		if res.Pass {
 			t.Fatalf("self-heal=disabled check must still fail on sustained thermal throttling: %+v", res)
@@ -184,13 +178,11 @@ func TestCPUThermalMaintenanceHoldDefersTaint(t *testing.T) {
 	wCordoned.Spec.Unschedulable = true
 	cs := fake.NewSimpleClientset(w1, w2, w3, wCordoned)
 
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 
 	if res.Pass {
 		t.Fatalf("sustained thermal throttling must still report FAIL under maintenance hold: %+v", res)
@@ -213,13 +205,11 @@ func TestCPUThermalFrozenHeartbeatIgnored(t *testing.T) {
 	w3 := testutil.Node("therm-z3", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(w1, w2, w3)
 
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 
 	if !res.Pass {
 		t.Fatalf("frozen-heartbeat CPUThermalThrottled must not fail check: %+v", res)
@@ -234,13 +224,11 @@ func TestCPUThermalFrozenHeartbeatIgnored(t *testing.T) {
 			w1.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(now)
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, w1, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), w1, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
-	sctx2 := probetest.SweepCtx(ctx, p.Deps)
-	res2 := chk.Run(sctx2)
-	probetest.VerifySweep(sctx2)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("live-heartbeat CPUThermalThrottled must fail check: %+v", res2)
 	}
@@ -257,13 +245,11 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		w3 := testutil.Node("therm-cap3", corev1.ConditionTrue, nil)
 		cs := fake.NewSimpleClientset(w1, w2, w3)
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, p.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPCpuStealTaintSyncCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected failure when workers are throttled: %+v", res)
 		}
@@ -283,13 +269,11 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		w5 := testutil.Node("therm-maj5", corev1.ConditionTrue, nil)
 		cs := fake.NewSimpleClientset(w1, w2, w3, w4, w5)
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, p.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPCpuStealTaintSyncCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected failure when workers are throttled: %+v", res)
 		}
@@ -312,13 +296,11 @@ func TestCPUThermalCapacityGuard(t *testing.T) {
 		w4 := testutil.Node("therm-half4", corev1.ConditionTrue, nil)
 		cs := fake.NewSimpleClientset(w1, w2, w3, w4)
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, p.Deps)
-		_ = chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPCpuStealTaintSyncCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		tainted := 0
 		for _, name := range []string{"therm-half1", "therm-half2"} {
@@ -349,11 +331,11 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 		w3 := testutil.Node("therm-u-h2-"+suffix, corev1.ConditionTrue, nil)
 		cs := fake.NewSimpleClientset(w1, w2, w3)
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, base)
+		chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-		sctx := probetest.SweepCtx(ctx, p.Deps)
+		sctx := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx); res.Pass {
 			t.Fatalf("sustained thermal throttling must fail: %+v", res)
 		}
@@ -375,12 +357,12 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 				}
 			}
 		}
-		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), cur, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 
 		// Sweep 2 at base: clear window just started, taint must stay.
-		sctx2 := probetest.SweepCtx(ctx, p.Deps)
+		sctx2 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx2); !res.Pass {
 			t.Fatalf("cleared thermal condition should pass: %+v", res)
 		}
@@ -391,8 +373,8 @@ func TestCPUThermalAutoUntaintAndBreakerReset(t *testing.T) {
 
 		// Advance clock past 10m clear window -> taint lifts, gauge removed, breaker reset.
 		later := base.Add(11 * time.Minute)
-		probetest.FreezeNow(p.Deps, later)
-		sctx3 := probetest.SweepCtx(ctx, p.Deps)
+		probetest.FreezeNow(p, later)
+		sctx3 := probetest.SweepCtx(t.Context(), p)
 		if res := chk.Run(sctx3); !res.Pass {
 			t.Fatalf("cleared thermal condition should pass after 10m: %+v", res)
 		}
@@ -430,13 +412,11 @@ func TestCPUThermalAndStealReconcileTogether(t *testing.T) {
 	wH2 := testutil.Node("combo-h2", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(wSteal, wThermal, wH1, wH2)
 
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 
 	if res.Pass {
 		t.Fatalf("both sustained conditions must fail check: %+v", res)
@@ -479,13 +459,11 @@ func TestCPUThermalDryRunSuppressesUntaint(t *testing.T) {
 	heal.SetDryRunHook(func(sig heal.DryRunSignal) { hookSignals = append(hookSignals, sig) })
 	t.Cleanup(func() { heal.SetDryRunHook(nil) })
 
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("cleared thermal condition should pass: %+v", res)
 	}
@@ -510,13 +488,11 @@ func TestCPUThermalDefersUnderOpenCircuit(t *testing.T) {
 		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "therm-brk1", now)
 	}
 
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("sustained thermal throttling must still fail under open circuit: %+v", res)
 	}
@@ -538,13 +514,11 @@ func TestCPUThermalUntaintRestartResume(t *testing.T) {
 			now.Add(-(cpuThermalClearMinAge + time.Minute)).UTC().Format(time.RFC3339) + `"}`,
 	}
 	cs := fake.NewSimpleClientset(w1)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("cleared thermal condition should pass: %+v", res)
 	}

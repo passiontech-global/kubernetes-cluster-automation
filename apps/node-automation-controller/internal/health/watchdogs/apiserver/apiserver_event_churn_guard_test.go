@@ -59,7 +59,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 			t.Fatalf("unexpected defaults: threshold=%d gcEnabled=%v", g.totalThreshold, g.gcEnabled)
 		}
 
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("healthy cluster with Prom unavailable must pass: %+v", res)
 		}
@@ -88,7 +88,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		chk := NewAPIServerEventChurnGuard(d)
 
 		// Sweep 1: PromQL detects write churn.
-		res1 := chk.Run(probetest.SweepCtx(ctx, d))
+		res1 := probetest.Drive(t, t.Context(), d, chk)
 		if res1.Pass {
 			t.Fatal("expected FAIL on write-churn breach")
 		}
@@ -105,7 +105,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		// Sweep 2: Prometheus goes unreachable -> CarryLedger keeps FAIL & gauge alive.
 		d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 		probetest.FreezeNow(d, base.Add(5*time.Minute))
-		res2 := chk.Run(probetest.SweepCtx(ctx, d))
+		res2 := probetest.Drive(t, t.Context(), d, chk)
 		if res2.Pass {
 			t.Fatal("CarryLedger must keep FAIL while Prom unavailable")
 		}
@@ -117,7 +117,7 @@ func TestAPIServerEventChurnPromQLAndCarryLedger(t *testing.T) {
 		breach = false
 		d.Cfg.HTTPContent.URL = srv.URL
 		probetest.FreezeNow(d, base.Add(10*time.Minute))
-		res3 := chk.Run(probetest.SweepCtx(ctx, d))
+		res3 := probetest.Drive(t, t.Context(), d, chk)
 		if !res3.Pass {
 			t.Fatalf("recovered cluster must pass: %+v", res3)
 		}
@@ -165,9 +165,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			return false, nil, nil
 		})
 
-		sctx := probetest.SweepCtx(ctx, d)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL on event storm")
 		}
@@ -175,11 +173,11 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			t.Fatalf("deleted = %d, want cap %d", deleted, eventChurnGCMaxDeletesPerSweep)
 		}
 		// Recent Warning event must still exist!
-		if _, err := cs.CoreV1().Events("apps").Get(ctx, "warn-recent", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Get(t.Context(), "warn-recent", metav1.GetOptions{}); err != nil {
 			t.Fatalf("recent Warning event was deleted: %v", err)
 		}
 		// Newest old Warning event (warn-old-dup-2) must be preserved; oldest (warn-old-dup-1) was older so eligible.
-		if _, err := cs.CoreV1().Events("apps").Get(ctx, "warn-old-dup-2", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Get(t.Context(), "warn-old-dup-2", metav1.GetOptions{}); err != nil {
 			t.Fatalf("newest representative of old Warning group was deleted: %v", err)
 		}
 		if got := testutil.ToFloat64(eventChurnFlooderGauge.WithLabelValues("Pod/apps", "Scheduled")); got != 550 {
@@ -193,7 +191,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		}
 
 		// Warning Event emitted in kube-system (ignoring initial seed events).
-		evs, _ := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != eventChurnEventReason {
 			t.Fatalf("expected 1 APIServerEventChurn Warning Event, got %+v", evs.Items)
 		}
@@ -203,7 +201,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 
 		// Cooldown check: immediate second sweep at +2m must NOT delete again.
 		probetest.FreezeNow(d, base.Add(2*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 		if deleted != eventChurnGCMaxDeletesPerSweep {
 			t.Fatalf("cooldown violated: deleted grew to %d", deleted)
 		}
@@ -230,7 +228,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 			deleted++
 			return false, nil, nil
 		})
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
 		}
@@ -263,7 +261,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base)
 		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL on flooders")
 		}
@@ -290,7 +288,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		d2 := probetest.NewDeps(cs2, probetest.OpDyn())
 		probetest.FreezeNow(d2, base.Add(time.Minute))
 		chk.Deps = d2
-		res2 := chk.Run(probetest.SweepCtx(ctx, d2))
+		res2 := probetest.Drive(t, t.Context(), d2, chk)
 		if res2.Pass {
 			t.Fatal("expected FAIL on remaining flooder")
 		}
@@ -319,7 +317,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewAPIServerEventChurnGuard(d).(*apiserverEventChurnGuardCheck)
 
-		res1 := chk.Run(probetest.SweepCtx(ctx, d))
+		res1 := probetest.Drive(t, t.Context(), d, chk)
 		if !res1.Pass {
 			t.Fatalf("long-lived 62h event at ~10 hits/30m must not trigger flooder: %+v", res1)
 		}
@@ -328,11 +326,11 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		burst := longLived.DeepCopy()
 		burst.Count = 2323
 		burst.LastTimestamp = metav1.NewTime(base.Add(4 * time.Minute))
-		if _, err := cs.CoreV1().Events("kube-system").Update(ctx, burst, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("kube-system").Update(t.Context(), burst, metav1.UpdateOptions{}); err != nil {
 			t.Fatalf("update burst event: %v", err)
 		}
 		probetest.FreezeNow(d, base.Add(5*time.Minute))
-		res2 := chk.Run(probetest.SweepCtx(ctx, d))
+		res2 := probetest.Drive(t, t.Context(), d, chk)
 		if res2.Pass {
 			t.Fatal("expected FAIL when long-lived event bursts +1100 within 5m")
 		}
@@ -350,7 +348,7 @@ func TestAPIServerEventChurnFlooderAndEmergencyGC(t *testing.T) {
 		d3 := probetest.NewDeps(cs3, probetest.OpDyn())
 		probetest.FreezeNow(d3, base.Add(10*time.Minute))
 		chk3 := NewAPIServerEventChurnGuard(d3).(*apiserverEventChurnGuardCheck)
-		res3 := chk3.Run(probetest.SweepCtx(ctx, d3))
+		res3 := probetest.Drive(t, t.Context(), d3, chk3)
 		if res3.Pass {
 			t.Fatal("expected FAIL on fresh 1200-hit burst within 30m")
 		}

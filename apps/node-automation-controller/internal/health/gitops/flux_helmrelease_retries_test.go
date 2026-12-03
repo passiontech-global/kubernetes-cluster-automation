@@ -49,15 +49,15 @@ func TestCheckFluxHelmReleaseRetriesPatches(t *testing.T) {
 	base := time.Now()
 	hr := shHR("apps", "hr", "False", "UpgradeFailed",
 		"upgrade failed: timed out", base.Add(-20*time.Minute))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(hr))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxHRRetriesCheck(p))
 	if res.Pass {
 		t.Fatal("retries-exhausted HelmRelease must FAIL")
 	}
 	got, err := p.Dyn.Resource(hrRetryGVR).Namespace("apps").
-		Get(ctx, "hr", metav1.GetOptions{})
+		Get(t.Context(), "hr", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,10 +78,10 @@ func TestCheckFluxHelmReleaseRetriesFreshQuiet(t *testing.T) {
 	base := time.Now()
 	hr := shHR("apps", "hr", "False", "UpgradeFailed",
 		"upgrade failed", base.Add(-5*time.Minute))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(hr))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxHRRetriesCheck(p)); !res.Pass {
 		t.Fatalf("fresh failure must pass: %+v", res)
 	}
 }
@@ -97,15 +97,15 @@ func TestCheckFluxHelmReleaseRetriesDepNotReady(t *testing.T) {
 	}, "spec", "dependsOn")
 	dep := shHR("apps", "upstream", "False", "InstallFailed",
 		"install failed", base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(hr, dep))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr, dep))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxHRRetriesCheck(p))
 	if res.Pass {
 		t.Fatal("stuck HR must FAIL even when remediation is deferred")
 	}
 	got, _ := p.Dyn.Resource(hrRetryGVR).Namespace("apps").
-		Get(ctx, "hr", metav1.GetOptions{})
+		Get(t.Context(), "hr", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("patch applied despite unready dependsOn")
@@ -125,15 +125,15 @@ func TestCheckFluxHelmReleaseRetriesPersistedGate(t *testing.T) {
 	hr.SetAnnotations(map[string]string{
 		kube.AnnoFluxRequestedAt: base.Add(-10 * time.Minute).
 			UTC().Format(time.RFC3339)})
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(hr))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxHRRetriesCheck(p))
 	if res.Pass {
 		t.Fatal("still-stuck HR must keep FAILING")
 	}
 	got, err := p.Dyn.Resource(hrRetryGVR).Namespace("apps").
-		Get(ctx, "hr", metav1.GetOptions{})
+		Get(t.Context(), "hr", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,24 +160,25 @@ func TestCheckFluxHelmReleaseRetriesCooldown(t *testing.T) {
 	base := time.Now()
 	hr := shHR("apps", "hr", "False", "UpgradeFailed",
 		"upgrade failed", base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(hr))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(hr))
+	chk := NewFluxHRRetriesCheck(p).(*fluxHRRetriesCheck)
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("precondition: stuck HR must FAIL")
 	}
 	first, _ := p.Dyn.Resource(hrRetryGVR).Namespace("apps").
-		Get(ctx, "hr", metav1.GetOptions{})
+		Get(t.Context(), "hr", metav1.GetOptions{})
 	firstToken, _, _ := unstructured.NestedString(
 		first.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt)
 
 	// 10m later — still inside the 30m cooldown.
 	p.Now = func() time.Time { return base.Add(10 * time.Minute) }
-	if res := probetest.MustCheck[*fluxHRRetriesCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("still-stuck HR must keep FAILING")
 	}
 	got, _ := p.Dyn.Resource(hrRetryGVR).Namespace("apps").
-		Get(ctx, "hr", metav1.GetOptions{})
+		Get(t.Context(), "hr", metav1.GetOptions{})
 	token, _, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt)
 	if token != firstToken {
@@ -204,7 +205,7 @@ func TestMaybePatchHRRetryPatchError(t *testing.T) {
 		Dyn:  dyn,
 	}}
 	before := testutil.QueueErrorCount(t, CheckNameFluxHRRetries)
-	p.maybePatchHRRetry(ctx, logr.Discard(), hrRetryGVR, hr,
+	p.maybePatchHRRetry(t.Context(), logr.Discard(), hrRetryGVR, hr,
 		"apps/hr", now)
 	if got := testutil.QueueErrorCount(t, CheckNameFluxHRRetries) - before; got != 1 {
 		t.Fatalf("patch failure metered %v errors, want 1", got)

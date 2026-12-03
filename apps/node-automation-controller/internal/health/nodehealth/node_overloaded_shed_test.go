@@ -80,13 +80,13 @@ func TestNodeOverloadedTransientDoesNotCordonOrEvict(t *testing.T) {
 		dep, rs, pod,
 	)
 	evicted := captureEvictions(cs)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if !res.Pass {
 		t.Fatalf("transient NodeOverloaded (<15m) must pass: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-ov", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("transient NodeOverloaded cordoned too early")
 	}
@@ -152,17 +152,17 @@ func TestNodeOverloadedSustainedCordonsEvictsOneAndRespectsExclusionsAndCooldown
 		stsPod, dsPod, barePod,
 	)
 	evicted := captureEvictions(cs)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
 
-	chk := probetest.MustCheck[*nodeHangCheck](t, p)
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("sustained NodeOverloaded (>=15m) must FAIL the check")
 	}
 
 	// Node must be cordoned & stamped.
-	gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "w-ov", metav1.GetOptions{})
+	gotNode, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 	if !gotNode.Spec.Unschedulable || gotNode.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatalf("w-ov not cordoned+stamped: unsched=%v annos=%v", gotNode.Spec.Unschedulable, gotNode.Annotations)
 	}
@@ -173,15 +173,15 @@ func TestNodeOverloadedSustainedCordonsEvictsOneAndRespectsExclusionsAndCooldown
 	}
 
 	// Inside 10m cooldown (5m later): no second eviction.
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
 	// Refresh heartbeat so condition stays live at now+5m.
 	for i := range gotNode.Status.Conditions {
 		if gotNode.Status.Conditions[i].Type == nodecond.NodeOverloaded {
 			gotNode.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(now.Add(5 * time.Minute))
 		}
 	}
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, gotNode, metav1.UpdateOptions{})
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotNode, metav1.UpdateOptions{})
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(*evicted) != 1 {
 		t.Fatalf("evicted inside 10m cooldown: %v", *evicted)
 	}
@@ -194,12 +194,12 @@ func TestNodeOverloadedSustainedCordonsEvictsOneAndRespectsExclusionsAndCooldown
 			gotNode.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(now.Add(12 * time.Minute))
 		}
 	}
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, gotNode, metav1.UpdateOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(12*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), gotNode, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, now.Add(12*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("cleared NodeOverloaded must pass: %+v", res)
 	}
-	cleared, _ := cs.CoreV1().Nodes().Get(ctx, "w-ov", metav1.GetOptions{})
+	cleared, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 	if cleared.Spec.Unschedulable {
 		t.Fatal("w-ov stayed cordoned after NodeOverloaded cleared")
 	}
@@ -225,8 +225,9 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted despite zero healthy receiver workers: %v", *evicted)
 		}
@@ -252,8 +253,9 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			pdb,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/bbb-1" {
 			t.Fatalf("evicted = %v, want [apps/bbb-1] (skipping PDB-blocked aaa-1)", *evicted)
 		}
@@ -270,9 +272,10 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-		n, _ := cs.CoreV1().Nodes().Get(ctx, "w-ov", metav1.GetOptions{})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 		if !n.Spec.Unschedulable {
 			t.Fatal("w-ov must still be cordoned when NODE_OVERLOADED_EVICT_ENABLED=false")
 		}
@@ -293,9 +296,10 @@ func TestNodeOverloadedShedRespectsClusterHeadroomAndPDB(t *testing.T) {
 			dep, rs, pod,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-		n, _ := cs.CoreV1().Nodes().Get(ctx, "w-ov", metav1.GetOptions{})
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ov", metav1.GetOptions{})
 		if n.Spec.Unschedulable {
 			t.Fatal("w-ov must remain uncordoned under 35% fleet cap")
 		}
@@ -324,8 +328,8 @@ func TestNodeOverloadedShedPrioritizesColocatedHADeployment(t *testing.T) {
 		depZeta, rsZeta, podZeta1, podZeta2,
 	)
 	evicted := captureEvictions(cs)
-	p := testProberDyn(cs, probetest.OpDyn())
-	_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	_ = probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 
 	if len(*evicted) != 1 || (*evicted)[0] != "zeta/argocd-server-1" {
 		t.Fatalf("evicted = %v, want [zeta/argocd-server-1] (100%% co-located HA Deployment prioritized)", *evicted)
@@ -393,8 +397,8 @@ func TestNodeOverloadedShedPrioritizesHighestCPURequest(t *testing.T) {
 		depVM, rsVM, podVM, podVMOther,
 	)
 	evicted := captureEvictions(cs)
-	p := testProberDyn(cs, probetest.OpDyn())
-	_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	_ = probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 
 	if len(*evicted) != 1 || (*evicted)[0] != "victoria-metrics/vmagent-1" {
 		t.Fatalf("evicted = %v, want [victoria-metrics/vmagent-1] (highest CPU request)", *evicted)
@@ -432,11 +436,11 @@ func TestNodeOverloadedShedPrioritizesLivePrometheusCPUOverRequest(t *testing.T)
 		depHot, rsHot, podHot, podHotOther,
 	)
 	evicted := captureEvictions(cs)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL + "/health"
 	p.HTTPClient = srv.Client()
 
-	_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 
 	if len(*evicted) != 1 || (*evicted)[0] != "victoria-metrics/vmagent-1" {
 		t.Fatalf("evicted = %v, want [victoria-metrics/vmagent-1] (live 600m CPU overrides 200m idle request)", *evicted)
@@ -490,8 +494,9 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			stsSingle, podSingleSts,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "victoria-metrics/vmselect-1" {
 			t.Fatalf("evicted = %v, want [victoria-metrics/vmselect-1] (stateless HA StatefulSet)", *evicted)
@@ -510,8 +515,9 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			stsVCT, podVMStorage,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted PVC-backed StatefulSet pod: %v", *evicted)
@@ -536,8 +542,9 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			dep, rs, podOv, podOk,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted despite receiver worker carrying Cilium not-ready taint: %v", *evicted)
@@ -563,8 +570,9 @@ func TestNodeOverloadedShedStatelessStatefulSetEligibility(t *testing.T) {
 			dep, rs, podEph, podOther,
 		)
 		evicted := captureEvictions(cs)
-		p := testProberDyn(cs, probetest.OpDyn())
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		if len(*evicted) != 0 {
 			t.Fatalf("evicted pod with generic Ephemeral volume: %v", *evicted)

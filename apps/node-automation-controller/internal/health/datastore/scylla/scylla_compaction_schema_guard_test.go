@@ -39,12 +39,12 @@ func scyllaMetricsTransport(bodies map[string]string) *testutil.StubTransport {
 func TestScyllaCompactionBacklogFails(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_compaction_manager_pending_compactions{shard=\"0\"} 250\n" +
 			"scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 	})}
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewScyllaCompactionSchemaGuardCheck(p))
 	if res.Pass {
 		t.Fatalf("backlog >%d must fail: %+v", scyllaCompactionBacklogMax, res)
 	}
@@ -61,12 +61,12 @@ func TestScyllaSchemaSplitFails(t *testing.T) {
 	p1 := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	p2 := scyllaMember("scylla", "scylla-dc1-1", "dc1", "10.0.0.2")
 	cs := fake.NewSimpleClientset(p1, p2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 		"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n",
 	})}
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewScyllaCompactionSchemaGuardCheck(p))
 	if res.Pass {
 		t.Fatalf("divergent schema versions must fail: %+v", res)
 	}
@@ -80,13 +80,13 @@ func TestScyllaUniformVersionsPass(t *testing.T) {
 	p1 := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	p2 := scyllaMember("scylla", "scylla-dc1-1", "dc1", "10.0.0.2")
 	cs := fake.NewSimpleClientset(p1, p2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_compaction_manager_pending_compactions{shard=\"0\"} 12\n" +
 			"scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 		"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 	})}
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewScyllaCompactionSchemaGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("uniform schema + low backlog must pass: %+v", res)
 	}
@@ -100,7 +100,8 @@ func TestScyllaShardImbalancePersists(t *testing.T) {
 	base := time.Now()
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	p.Now = func() time.Time { return base }
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_reactor_utilization{shard=\"0\"} 0.99\n" +
@@ -109,13 +110,13 @@ func TestScyllaShardImbalancePersists(t *testing.T) {
 			"scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 	})}
 
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first skew sighting inside the window must pass: %+v", res)
 	}
 	p.Now = func() time.Time {
 		return base.Add(scyllaShardImbalanceMinAge + time.Minute)
 	}
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("persisted shard skew did not fail the check")
 	}
@@ -132,18 +133,19 @@ func TestScyllaUniformHotShardsNoSkew(t *testing.T) {
 	base := time.Now()
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	p.Now = func() time.Time { return base }
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(map[string]string{
 		"10.0.0.1": "scylla_reactor_utilization{shard=\"0\"} 0.99\n" +
 			"scylla_reactor_utilization{shard=\"1\"} 0.98\n" +
 			"scylla_reactor_utilization{shard=\"2\"} 0.99\n",
 	})}
-	probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time {
 		return base.Add(scyllaShardImbalanceMinAge + time.Minute)
 	}
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("uniformly hot shards must not read as imbalance: %+v", res)
 	}
 }
@@ -155,7 +157,8 @@ func TestScyllaOverloadStallDelta(t *testing.T) {
 	testutil.CleanupMetric(t, scyllaOverloadStallGauge, "scylla", "scylla-dc1-0", scyllaOverloadReasonReadTimeouts)
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_storage_proxy_coordinator_read_timeouts{shard=\"0\"} 40\n" +
 			"scylla_database_sstable_read_queue_overloads{shard=\"0\"} 3\n",
@@ -163,12 +166,12 @@ func TestScyllaOverloadStallDelta(t *testing.T) {
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
 
 	// First scrape only stores the counter baseline.
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("baseline scrape must pass: %+v", res)
 	}
 	bodies["10.0.0.1"] = "scylla_storage_proxy_coordinator_read_timeouts{shard=\"0\"} 52\n" +
 		"scylla_database_sstable_read_queue_overloads{shard=\"0\"} 3\n"
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("climbing read-timeouts must fail the check")
 	}
@@ -185,14 +188,15 @@ func TestScyllaOverloadStallDelta(t *testing.T) {
 func TestScyllaOverloadCounterReset(t *testing.T) {
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_database_querier_cache_drops{shard=\"0\"} 100\n",
 	}
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
-	probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	bodies["10.0.0.1"] = "scylla_database_querier_cache_drops{shard=\"0\"} 4\n"
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("counter reset must pass: %+v", res)
 	}
 }
@@ -204,17 +208,18 @@ func TestScyllaBacklogCarryForwardOnScrapeFailure(t *testing.T) {
 	testutil.CleanupMetric(t, scyllaCompactionBacklogGauge, "scylla", "scylla-dc1-0")
 	pod := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_compaction_manager_pending_compactions{shard=\"0\"} 250\n",
 	}
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("backlog over threshold must fail")
 	}
 	// The metrics endpoint dies — inconclusive, not resolved.
 	delete(bodies, "10.0.0.1")
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("failed scrape must carry the backlog verdict, not read it as resolved")
 	}
@@ -231,18 +236,19 @@ func TestScyllaSchemaSplitCarryForwardOnScrapeFailure(t *testing.T) {
 	p1 := scyllaMember("scylla", "scylla-dc1-0", "dc1", "10.0.0.1")
 	p2 := scyllaMember("scylla", "scylla-dc1-1", "dc1", "10.0.0.2")
 	cs := fake.NewSimpleClientset(p1, p2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaCompactionSchemaGuardCheck(p).(*scyllaCompactionSchemaGuardCheck)
 	bodies := map[string]string{
 		"10.0.0.1": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 7\n",
 		"10.0.0.2": "scylla_storage_proxy_coordinator_schema_version{shard=\"0\"} 9\n",
 	}
 	p.HTTPClient = &http.Client{Transport: scyllaMetricsTransport(bodies)}
-	if res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("divergent schema versions must fail")
 	}
 	// Second member's endpoint dies — its last version set carries.
 	delete(bodies, "10.0.0.2")
-	res := probetest.MustCheck[*scyllaCompactionSchemaGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("failed scrape must carry the schema-split verdict")
 	}

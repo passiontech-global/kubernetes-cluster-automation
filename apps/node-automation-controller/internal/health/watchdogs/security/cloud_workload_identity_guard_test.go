@@ -74,9 +74,9 @@ func TestCloudWorkloadIdentityGuardCleanNoOp(t *testing.T) {
 		testutil.Node("w1", corev1.ConditionTrue, nil),
 		makeCloudWIProxyPod("kube-system", "eks-pod-identity-agent-abc", cloudWIComponentEKS, "w1", true),
 	)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudWorkloadIdentityGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	res := probetest.MustCheck[*cloudWorkloadIdentityGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	res := probetest.Drive(t, t.Context(), p, NewCloudWorkloadIdentityGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("healthy proxy pod must pass: %+v", res)
 	}
@@ -95,16 +95,16 @@ func TestCloudWorkloadIdentityNodeConditionBouncesProxyPod(t *testing.T) {
 	pod := makeCloudWIProxyPod("kube-system", "eks-pod-identity-agent-w1", cloudWIComponentEKS, "w1", true)
 	cs := fake.NewSimpleClientset(node, pod)
 
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudWorkloadIdentityGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	p.Deps.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*cloudWorkloadIdentityGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	p.Now = func() time.Time { return now }
+	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("degraded WorkloadIdentityProxyDegraded condition must fail check")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected wedged proxy pod to be deleted, err=%v", err)
 	}
 	if got := promtestutil.ToFloat64(cloudWIDegradedGauge.WithLabelValues(cloudWIComponentEKS, "w1", cloudWIReasonCondDegraded)); got != 1 {
@@ -113,8 +113,8 @@ func TestCloudWorkloadIdentityNodeConditionBouncesProxyPod(t *testing.T) {
 
 	// Clearing condition clears gauge on next sweep.
 	node.Status.Conditions = node.Status.Conditions[:len(node.Status.Conditions)-1]
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-	res2 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), node, metav1.UpdateOptions{})
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("cleared condition must pass: %+v", res2)
 	}
@@ -129,41 +129,41 @@ func TestCloudWorkloadIdentityPodUnreadyRespectsDryRunAndPersistence(t *testing.
 	pod := makeCloudWIProxyPod("kube-system", "gke-metadata-server-w1", cloudWIComponentGKE, "w1", false)
 	cs := fake.NewSimpleClientset(node, pod)
 
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudWorkloadIdentityGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	p.Deps.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*cloudWorkloadIdentityGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	p.Now = func() time.Time { return now }
+	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
 
 	// Sweep 1 (t=0): arms firstSeen, must pass and not delete yet.
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first unready sweep must pass before 5m persistence: %+v", res)
 	}
 
 	// Sweep 2 (t=+6m) in dry-run: fails check, emits metric, does NOT delete pod.
 	now = now.Add(6 * time.Minute)
-	dryCtx := heal.WithForceDryRun(probetest.SweepCtx(ctx, p.Deps))
+	dryCtx := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), p))
 	if res := chk.Run(dryCtx); res.Pass {
 		t.Fatal("sustained unready proxy pod must fail check")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run deleted pod unexpectedly: %v", err)
 	}
 
 	// Sweep 3 (live, heal disabled): still does NOT delete pod.
 	chk.healEnabled = false
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected check fail with heal disabled")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("heal-disabled deleted pod unexpectedly: %v", err)
 	}
 
 	// Sweep 4 (live, heal enabled): deletes pod.
 	chk.healEnabled = true
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected check fail when bouncing pod")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected gke-metadata-server pod delete, err=%v", err)
 	}
 }
@@ -175,16 +175,16 @@ func TestCloudWorkloadIdentitySTSThrottlingViaPromQL(t *testing.T) {
 		"value":  []any{float64(now.Unix()), "3.5"},
 	}})
 	cs := fake.NewSimpleClientset(testutil.Node("w-sts", corev1.ConditionTrue, nil))
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudWorkloadIdentityGuardCheck)
-	p.Deps.Now = func() time.Time { return now }
-	p.Deps.Cfg.HTTPContent.URL = srv.URL
-	chk := probetest.MustCheck[*cloudWorkloadIdentityGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	p.Cfg.HTTPContent.URL = srv.URL
+	chk := NewCloudWorkloadIdentityGuardCheck(p).(*cloudWorkloadIdentityGuardCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first STS throttle sighting must wait 5m persistence: %+v", res)
 	}
 	now = now.Add(6 * time.Minute)
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sustained STS throttling must fail check")
 	}
 	if got := promtestutil.ToFloat64(cloudWIDegradedGauge.WithLabelValues(cloudWIComponentSTS, "w-sts", cloudWIReasonSTSThrottling)); got != 1 {

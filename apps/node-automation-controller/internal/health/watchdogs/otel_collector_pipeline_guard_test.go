@@ -91,12 +91,12 @@ func TestOTelCollectorPipelineGuardStrictPresenceGate(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "opentelemetry.io", Resource: "opentelemetrycollectors"}, "")
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewOTelCollectorPipelineGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+	chk := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when CRD and pods absent, got %+v", res)
 	}
@@ -162,16 +162,16 @@ func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 		return false, nil, nil
 	})
 	dyn := testutil.NewFakeDyn(otelColListKinds(), cr)
-	p := probetest.NewCheckProber(cs, dyn, NewOTelCollectorPipelineGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+	probetest.FreezeNow(p, now)
+	chk := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
 	if chk.healEnabled {
 		t.Fatalf("expected healEnabled=false when %s=false", otelColHealEnv)
 	}
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on degraded collector, got %+v", res)
 	}
@@ -193,7 +193,7 @@ func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("observability").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("observability").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 5 {
 		t.Fatalf("expected 5 OTelCollectorDegraded Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}
@@ -206,13 +206,13 @@ func TestOTelCollectorPipelineGuardDetectionAndPruning(t *testing.T) {
 	// Recover pod and Prom signals -> Pass + gauges pruned.
 	oomPod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "otc-container", Ready: true}}
 	oomPod.Status.Conditions[0].Status = corev1.ConditionTrue
-	_, _ = cs.CoreV1().Pods("observability").UpdateStatus(ctx, oomPod, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Pods("observability").UpdateStatus(t.Context(), oomPod, metav1.UpdateOptions{})
 	srvClean, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 	p.Cfg.HTTPContent.URL = srvClean.URL
 	p.HTTPClient = srvClean.Client()
-	probetest.FreezeNow(p.Deps, now.Add(20*time.Minute))
+	probetest.FreezeNow(p, now.Add(20*time.Minute))
 
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after recovery, got %+v", res2)
 	}
@@ -248,14 +248,15 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPOtelColGuardCheck
 		if !chk.healEnabled {
 			t.Fatalf("expected %s default true", otelColHealEnv)
 		}
 
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL verdict")
 		}
@@ -283,11 +284,11 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPOtelColGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions for singleton collector, got %d", evicts.Load())
 		}
@@ -325,12 +326,13 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now)
+		chk := chkPOtelColGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions on PromQL 403 error, got %d", evicts.Load())
 		}
@@ -356,10 +358,10 @@ func TestOTelCollectorPipelineGuardOptInHealAndSafetyExclusions(t *testing.T) {
 		// Ensure dry-run also suppresses eviction cleanly.
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameOTelCollectorPipelineGuard: true})
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-		p2 := probetest.NewCheckProber(logCS, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
-		probetest.FreezeNow(p2.Deps, now)
-		chk2 := probetest.MustCheck[*otelColGuardCheck](t, p2)
-		_ = probetest.RunCheck(ctx, p2.Deps, chk2)
+		p2 := probetest.NewDeps(logCS, testutil.NewFakeDyn(otelColListKinds()))
+		probetest.FreezeNow(p2, now)
+		chk2 := NewOTelCollectorPipelineGuardCheck(p2).(*otelColGuardCheck)
+		_ = probetest.Drive(t, t.Context(), p2, chk2)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
 		}
@@ -392,11 +394,11 @@ func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) 
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPOtelColGuardCheck
+		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 		_ = chk.Run(sctx)
 		if !kube.TryReserveWorkloadDisruption(sctx, podBad) {
 			t.Fatal("403 Forbidden eviction must release workload disruption slot")
@@ -436,12 +438,13 @@ func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) 
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*otelColGuardCheck](t, p)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now)
+		chk := chkPOtelColGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if len(evicted) != 0 {
 			t.Fatalf("fallback must NOT touch team-b pods for team-a finding, evicted=%v", evicted)
 		}
@@ -460,11 +463,11 @@ func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) 
 			}
 			return false, nil, nil
 		})
-		p2 := probetest.NewCheckProber(cs2, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
+		p2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(otelColListKinds()))
 		p2.Cfg.HTTPContent.URL = srv.URL
 		p2.HTTPClient = srv.Client()
-		probetest.FreezeNow(p2.Deps, now)
-		_ = probetest.RunCheck(ctx, p2.Deps, probetest.MustCheck[*otelColGuardCheck](t, p2))
+		probetest.FreezeNow(p2, now)
+		_ = probetest.Drive(t, t.Context(), p2, NewOTelCollectorPipelineGuardCheck(p2).(*otelColGuardCheck))
 		if len(evicted2) != 1 || evicted2[0] != "team-a" {
 			t.Fatalf("expected 1 scoped eviction in team-a, got %v", evicted2)
 		}
@@ -502,9 +505,10 @@ func TestOTelCollectorPipelineGuard403DisruptionAndScopedHealLoop(t *testing.T) 
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(otelColListKinds()), NewOTelCollectorPipelineGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		_ = probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*otelColGuardCheck](t, p))
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(otelColListKinds()))
+		chkPOtelColGuardCheck := NewOTelCollectorPipelineGuardCheck(p).(*otelColGuardCheck)
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chkPOtelColGuardCheck)
 		if len(evictedNS) != 1 || evictedNS[0] != "ns-b" {
 			t.Fatalf("expected opt-out in ns-a to continue and evict ns-b pod, got %v", evictedNS)
 		}

@@ -114,10 +114,10 @@ func TestCRDStoredVersionsGuardDetection(t *testing.T) {
 		kinds[crdStoredVerTestFooGVR] = "FooList"
 		dyn := testutil.NewFakeDyn(kinds, crdMulti, crdUnserved, crdHealthy, cr1)
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL when CRDs have storedVersions drift")
 		}
@@ -142,7 +142,7 @@ func TestCRDStoredVersionsGuardDetection(t *testing.T) {
 		}
 
 		// Warning Events emitted in default namespace.
-		evs, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(evs.Items) != 2 {
 			t.Fatalf("expected 2 Warning events, got %d (err=%v)", len(evs.Items), err)
 		}
@@ -153,7 +153,7 @@ func TestCRDStoredVersionsGuardDetection(t *testing.T) {
 		}
 
 		// Migration must NOT have run (default false).
-		gotCR, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("app").Get(ctx, "foo-1", metav1.GetOptions{})
+		gotCR, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("app").Get(t.Context(), "foo-1", metav1.GetOptions{})
 		if gotCR.GetAnnotations()[crdStoredVerAnnoMigratedVersion] != "" {
 			t.Fatalf("CR should not be migrated when migration disabled, got %v", gotCR.GetAnnotations())
 		}
@@ -179,15 +179,15 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		kinds[crdStoredVerTestFooGVR] = "FooList"
 		dyn := testutil.NewFakeDyn(kinds, crd, cr1, cr2)
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := chkPCrdStoredVerCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("first sweep detects drift while migrating")
 		}
 
-		gotCR1, err := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(ctx, "foo-1", metav1.GetOptions{})
+		gotCR1, err := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(t.Context(), "foo-1", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +195,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 			t.Fatalf("foo-1 migrated annotation = %q, want v1", gotCR1.GetAnnotations()[crdStoredVerAnnoMigratedVersion])
 		}
 
-		gotCRD, err := dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+		gotCRD, err := dyn.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -205,7 +205,7 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		}
 
 		// Next sweep re-lists invalidated CRD GVR and passes + prunes gauge.
-		res2 := probetest.RunCheck(ctx, chk.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res2.Pass {
 			t.Fatalf("expected PASS after CRD storedVersions converged, got %+v", res2)
 		}
@@ -238,33 +238,33 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		kinds[crdStoredVerTestFooGVR] = "FooList"
 		dyn := testutil.NewFakeDyn(kinds, objs...)
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 		base := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-
-		gotCRD, _ := dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+		gotCRD, _ := dyn.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		svs, _, _ := unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
 		if len(svs) != 2 {
 			t.Fatalf("cap-truncated sweep must NOT patch /status, got storedVersions=%v", svs)
 		}
 		// foo-50 should not be migrated yet (cap 50).
-		got50, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(ctx, "foo-50", metav1.GetOptions{})
+		got50, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(t.Context(), "foo-50", metav1.GetOptions{})
 		if got50.GetAnnotations()[crdStoredVerAnnoMigratedVersion] != "" {
 			t.Fatalf("expected foo-50 skipped due to 50-CR cap")
 		}
 
 		// After 30m cooldown, second sweep migrates foo-50 and patches /status.
-		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		got50, _ = dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(ctx, "foo-50", metav1.GetOptions{})
+		got50, _ = dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(t.Context(), "foo-50", metav1.GetOptions{})
 		if got50.GetAnnotations()[crdStoredVerAnnoMigratedVersion] != "v1" {
 			t.Fatalf("expected foo-50 migrated on second sweep, got %v", got50.GetAnnotations())
 		}
-		gotCRD, _ = dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+		gotCRD, _ = dyn.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		svs, _, _ = unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
 		if len(svs) != 1 || svs[0] != "v1" {
 			t.Fatalf("expected CRD storedVersions=[v1] after all CRs migrated, got %v", svs)
@@ -298,12 +298,12 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 			return false, nil, nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-
-		gotCRD, _ := dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+		gotCRD, _ := dyn.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		svs, _, _ := unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
 		if len(svs) != 2 {
 			t.Fatalf("partial CR patch error must NOT patch CRD /status, got %v", svs)
@@ -329,12 +329,12 @@ func TestCRDStoredVersionsGuardMigration(t *testing.T) {
 		kinds[crdStoredVerTestFooGVR] = "FooList"
 		dyn := testutil.NewFakeDyn(kinds, crd, cr1)
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-
-		gotCR1, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(ctx, "foo-1", metav1.GetOptions{})
+		gotCR1, _ := dyn.Resource(crdStoredVerTestFooGVR).Namespace("ns1").Get(t.Context(), "foo-1", metav1.GetOptions{})
 		if gotCR1.GetAnnotations()[crdStoredVerAnnoMigratedVersion] != "" {
 			t.Fatalf("opt-out CRD must not migrate CRs")
 		}
@@ -348,10 +348,10 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}, "", errors.New("forbidden"))
 		})
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := chkPCrdStoredVerCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS with no Infra error on 403 CRD list, got %+v", res)
 		}
@@ -382,12 +382,12 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		})
 
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 		base := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		probetest.FreezeNow(p, base)
+		chk := chkPCrdStoredVerCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("expected FAIL (drift detected) with nil Infra on 403 CR list, got %+v", res)
 		}
@@ -395,7 +395,7 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 			t.Fatalf("expected 1 CR list attempt, got %d", crLists.Load())
 		}
 		// Fleet budget of 1 must have been refunded on 403 CR list.
-		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
+		if ok, _ := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
 			t.Fatal("expected fleet budget grant to be refunded on 403 CR list skip")
 		}
 	})
@@ -423,13 +423,13 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 			return true, nil, errors.New("webhook conversion error")
 		})
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 		base := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-		if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); ok {
+		probetest.FreezeNow(p, base)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		if ok, _ := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); ok {
 			t.Fatal("failed CR patch must spend fleet budget grant, not refund it")
 		}
 
@@ -439,11 +439,11 @@ func TestCRDStoredVersionsGuard403GracefulSkipAndBudgetRefund(t *testing.T) {
 		termTime := metav1.NewTime(base.Add(-time.Minute))
 		termCR.SetDeletionTimestamp(&termTime)
 		dyn2 := testutil.NewFakeDyn(kinds, crd.DeepCopy(), termCR)
-		p2 := probetest.NewCheckProber(fake.NewSimpleClientset(), dyn2, NewCRDStoredVersionsGuardCheck)
-		probetest.FreezeNow(p2.Deps, base)
-		chk2 := probetest.MustCheck[*crdStoredVerCheck](t, p2)
-		_ = probetest.RunCheck(ctx, chk2.Deps, chk2)
-		gotCRD, _ := dyn2.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+		p2 := probetest.NewDeps(fake.NewSimpleClientset(), dyn2)
+		probetest.FreezeNow(p2, base)
+		chk2 := NewCRDStoredVersionsGuardCheck(p2).(*crdStoredVerCheck)
+		_ = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		gotCRD, _ := dyn2.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 		svs, _, _ := unstructured.NestedStringSlice(gotCRD.Object, "status", "storedVersions")
 		if len(svs) != 2 {
 			t.Fatalf("terminating unmigrated CR must block /status storedVersions prune, got %v", svs)
@@ -480,11 +480,11 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 			dynCRDLists.Add(1)
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(fake.NewSimpleClientset(), dyn, NewCRDStoredVersionsGuardCheck)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 		p.NodeReader = reader
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		chk := chkPCrdStoredVerCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || !strings.Contains(res.Why, "foos.example.com(multi_stored_versions") {
 			t.Fatalf("expected multi_stored_versions finding from NodeReader, got %+v", res)
 		}
@@ -520,9 +520,10 @@ func TestCRDStoredVersionsGuardNodeReaderAndConsistentCRList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := probetest.NewCheckProber(fake.NewSimpleClientset(), dyn, NewCRDStoredVersionsGuardCheck)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 		if !gotCRList || !gotStatusPatch {
 			t.Fatalf("expected CR list (%v) and CRD status patch (%v)", gotCRList, gotStatusPatch)
@@ -591,18 +592,18 @@ func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
 			})
 
 			cs := fake.NewSimpleClientset()
-			p := probetest.NewCheckProber(cs, dyn, NewCRDStoredVersionsGuardCheck)
-			probetest.FreezeNow(p.Deps, base)
-			chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+			p := probetest.NewDeps(cs, dyn)
+			probetest.FreezeNow(p, base)
+			chk := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
 
 			beforeErrs := probetest.CounterSnapshot(t, p.Name)
-			_ = probetest.RunCheck(ctx, chk.Deps, chk)
+			_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 			probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 
 			if chk.migrateCooldown.CooledDown("foos.example.com", crdStoredVerMigrateCooldown, base) {
 				t.Fatal("expected migrateCooldown NOT stamped when /status returned 404/409 with patchedCount==0")
 			}
-			if ok, _ := chk.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
+			if ok, _ := chk.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "sibling-key", Cooldown: time.Minute, Now: base}); !ok {
 				t.Fatal("expected fleet budget grant refunded on 404/409 /status patch when patchedCount==0")
 			}
 
@@ -610,9 +611,9 @@ func TestCRDStoredVersionsGuardStatusNotFoundAndConflictRefund(t *testing.T) {
 			// so the next sweep immediately converges /status.
 			failStatus.Store(false)
 			heal.ConfigureBudget(1, time.Hour)
-			probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-			_ = probetest.RunCheck(ctx, chk.Deps, chk)
-			gotCRD, err := dyn.Resource(testutil.CRDGVR).Get(ctx, "foos.example.com", metav1.GetOptions{})
+			probetest.FreezeNow(p, base.Add(time.Minute))
+			_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+			gotCRD, err := dyn.Resource(testutil.CRDGVR).Get(t.Context(), "foos.example.com", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

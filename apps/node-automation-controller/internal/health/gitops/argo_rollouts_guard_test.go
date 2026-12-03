@@ -23,10 +23,10 @@ import (
 
 func TestArgoRolloutsGuardCleanNoOpWhenCRDAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
-	chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
+	chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when Rollout CRD absent, got %+v", res)
 	}
@@ -113,11 +113,11 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 
 	cs := fake.NewSimpleClientset(stableES)
 	dyn := probetest.OpDyn(degradedRollout, pausedRollout, orphanRoute)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on degraded/paused rollouts and orphan HTTPRoute, got %+v", res)
 	}
@@ -134,7 +134,7 @@ func TestArgoRolloutsGuardDetectsStuckRolloutAndHealsOrphanHTTPRoute(t *testing.
 	}
 
 	// Verify HTTPRoute weights were reset to 100/0.
-	updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "payments-route", metav1.GetOptions{})
+	updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "payments-route", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get httproute: %v", err)
 	}
@@ -222,16 +222,16 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 
 		cs := fake.NewSimpleClientset(es1, es2)
 		dyn := probetest.OpDyn(liveRollout, rt)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPArgoRollGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("expected FAIL on orphaned canary route, got %+v", res)
 		}
 
-		updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "multi-stable-route", metav1.GetOptions{})
+		updated, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "multi-stable-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -288,15 +288,15 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRollout, nonArgoRoute)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPArgoRollGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS for non-Argo *-canary HTTPRoute without Rollout provenance, got %+v", res)
 		}
-		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "flagger-route", metav1.GetOptions{})
+		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "flagger-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -347,15 +347,15 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRollout, argoAnnotatedRoute)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPArgoRollGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for Argo-annotated orphaned canary HTTPRoute")
 		}
-		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(ctx, "argo-anno-route", metav1.GetOptions{})
+		got, err := dyn.Resource(kube.GVRHTTPRoute).Namespace("shop").Get(t.Context(), "argo-anno-route", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get httproute: %v", err)
 		}
@@ -407,11 +407,11 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 		}}
 		cs := fake.NewSimpleClientset(es)
 		dyn := probetest.OpDyn(liveRO, route)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*argoRollGuardCheck](t, p)
-
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		p := probetest.NewDeps(cs, dyn)
+		chkPArgoRollGuardCheck := NewArgoRolloutsGuard(p).(*argoRollGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPArgoRollGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("expected FAIL on orphaned canary route")
 		}
 
@@ -423,8 +423,8 @@ func TestArgoRolloutsGuardPreservesMultiStableWeightsAndRequiresProvenance(t *te
 				Reason: metav1.StatusReasonForbidden,
 			}}
 		})
-		p.InvalidateUnstructuredGVR(ctx, kube.GVRHTTPRoute)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p.InvalidateUnstructuredGVR(t.Context(), kube.GVRHTTPRoute)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if m := probetest.FindMetric(t, "node_automation_argo_rollout_unhealthy", map[string]string{
 			"namespace": "shop", "kind": "HTTPRoute", "name": "carry-route", "reason": argoRollReasonOrphanCanaryWT,
 		}); m == nil || m.GetGauge().GetValue() != 1 {

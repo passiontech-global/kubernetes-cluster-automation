@@ -115,11 +115,11 @@ func TestServiceEndpointsHygieneGuardDetectionAndPruning(t *testing.T) {
 		stsSingle, svcSingle,
 	)
 
-	p := probetest.NewCheckProber(cs, nil, NewServiceEndpointsHygieneGuard)
-	chk := probetest.MustCheck[*serviceEndpointsHygieneGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceEndpointsHygieneGuard(p).(*serviceEndpointsHygieneGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected failure, got Pass")
 	}
@@ -144,7 +144,7 @@ func TestServiceEndpointsHygieneGuardDetectionAndPruning(t *testing.T) {
 		t.Fatalf("missing warning headless gauge: (%v, %v)", v, ok)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 Warning events, got %d err=%v", len(evs.Items), err)
 	}
@@ -159,17 +159,17 @@ func TestServiceEndpointsHygieneGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	// Resolve all findings -> Pass + pruned gauges.
-	_ = cs.CoreV1().Endpoints("apps").Delete(ctx, "ep-anno", metav1.DeleteOptions{})
-	_ = cs.CoreV1().Endpoints("apps").Delete(ctx, "ep-801", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Endpoints("apps").Delete(t.Context(), "ep-anno", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Endpoints("apps").Delete(t.Context(), "ep-801", metav1.DeleteOptions{})
 	svcCritUpd := svcCrit.DeepCopy()
 	svcCritUpd.Spec.PublishNotReadyAddresses = true
-	_, _ = cs.CoreV1().Services("apps").Update(ctx, svcCritUpd, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Services("apps").Update(t.Context(), svcCritUpd, metav1.UpdateOptions{})
 	svcWarnUpd := svcWarn.DeepCopy()
 	svcWarnUpd.Spec.PublishNotReadyAddresses = true
-	_, _ = cs.CoreV1().Services("apps").Update(ctx, svcWarnUpd, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Services("apps").Update(t.Context(), svcWarnUpd, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after resolution, got %+v", res2)
 	}
@@ -193,10 +193,10 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 			Status: metav1.StatusFailure, Code: http.StatusForbidden, Reason: metav1.StatusReasonForbidden,
 		}}
 	})
-	pEmpty := probetest.NewCheckProber(csEmpty, nil, NewServiceEndpointsHygieneGuard)
-	chkEmpty := probetest.MustCheck[*serviceEndpointsHygieneGuardCheck](t, pEmpty)
-	probetest.FreezeNow(pEmpty.Deps, base)
-	resEmpty := probetest.RunCheck(ctx, pEmpty.Deps, chkEmpty)
+	pEmpty := probetest.NewDeps(csEmpty, probetest.OpDyn())
+	chkEmpty := NewServiceEndpointsHygieneGuard(pEmpty).(*serviceEndpointsHygieneGuardCheck)
+	probetest.FreezeNow(pEmpty, base)
+	resEmpty := probetest.Drive(t, t.Context(), pEmpty, chkEmpty)
 	if !resEmpty.Pass || resEmpty.Infra != nil {
 		t.Fatalf("expected Pass=true Infra=nil on 403 with empty ledger, got %+v", resEmpty)
 	}
@@ -210,11 +210,11 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(epAnno)
-	p := probetest.NewCheckProber(cs, nil, NewServiceEndpointsHygieneGuard)
-	chk := probetest.MustCheck[*serviceEndpointsHygieneGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceEndpointsHygieneGuard(p).(*serviceEndpointsHygieneGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	if r1 := probetest.RunCheck(ctx, p.Deps, chk); r1.Pass {
+	if r1 := probetest.Drive(t, t.Context(), p, chk); r1.Pass {
 		t.Fatal("expected initial finding before 403")
 	}
 	cs.PrependReactor("list", "endpoints", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -222,8 +222,8 @@ func TestServiceEndpointsHygieneGuardCarryLedgerOn403(t *testing.T) {
 			Status: metav1.StatusFailure, Code: http.StatusForbidden, Reason: metav1.StatusReasonForbidden,
 		}}
 	})
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	r2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	r2 := probetest.Drive(t, t.Context(), p, chk)
 	if r2.Pass || r2.Infra != nil {
 		t.Fatalf("expected carried Pass=false Infra=nil on 403 with held tuple, got %+v", r2)
 	}

@@ -64,10 +64,10 @@ func TestWorkflowComputeGuardPresenceGate(t *testing.T) {
 		coreCalls.Add(1)
 		return false, nil, nil
 	})
-	p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(testutil.DynListKinds()), NewWorkflowComputeGuardCheck)
-	chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	chk := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass=true when no compute CRs exist, got %+v", res)
 	}
@@ -101,9 +101,9 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameWorkflowComputeGuard: true})
 		t.Setenv(wfCompGCEnv, "true")
 		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
-		pDry := probetest.NewCheckProber(fake.NewSimpleClientset(), dynDry, NewWorkflowComputeGuardCheck)
-		probetest.FreezeNow(pDry.Deps, now)
-		res := probetest.RunCheck(ctx, pDry.Deps, probetest.MustCheck[*wfCompGuardCheck](t, pDry))
+		pDry := probetest.NewDeps(fake.NewSimpleClientset(), dynDry)
+		probetest.FreezeNow(pDry, now)
+		res := probetest.Drive(t, t.Context(), pDry, NewWorkflowComputeGuardCheck(pDry).(*wfCompGuardCheck))
 		if res.Pass {
 			t.Fatal("expected FAIL on Argo bloat + aged + archiving stuck")
 		}
@@ -113,7 +113,7 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "wf-arch-stuck", wfCompReasonArgoArchiveStuck)); got != 1 {
 			t.Fatalf("expected archiving stuck gauge=1, got %v", got)
 		}
-		listDry, _ := dynDry.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(ctx, metav1.ListOptions{})
+		listDry, _ := dynDry.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
 		if len(listDry.Items) != 502 {
 			t.Fatalf("dry-run must preserve all 502 workflows, got %d", len(listDry.Items))
 		}
@@ -121,14 +121,14 @@ func TestWorkflowComputeGuardArgoBloatAndBoundedGC(t *testing.T) {
 
 		// Live GC deletes cap 10 oldest aged workflows, preserving archiving-finalizer workflows.
 		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), objs...)
-		pLive := probetest.NewCheckProber(fake.NewSimpleClientset(), dynLive, NewWorkflowComputeGuardCheck)
-		probetest.FreezeNow(pLive.Deps, now)
-		_ = probetest.RunCheck(ctx, pLive.Deps, probetest.MustCheck[*wfCompGuardCheck](t, pLive))
-		listLive, _ := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(ctx, metav1.ListOptions{})
+		pLive := probetest.NewDeps(fake.NewSimpleClientset(), dynLive)
+		probetest.FreezeNow(pLive, now)
+		_ = probetest.Drive(t, t.Context(), pLive, NewWorkflowComputeGuardCheck(pLive).(*wfCompGuardCheck))
+		listLive, _ := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").List(t.Context(), metav1.ListOptions{})
 		if len(listLive.Items) != 492 {
 			t.Fatalf("expected cap 10 workflows deleted (502 -> 492), got %d", len(listLive.Items))
 		}
-		if _, err := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").Get(ctx, "wf-arch-stuck", metav1.GetOptions{}); err != nil {
+		if _, err := dynLive.Resource(kube.GVRArgoWorkflow).Namespace("argo").Get(t.Context(), "wf-arch-stuck", metav1.GetOptions{}); err != nil {
 			t.Fatalf("archiving-finalizer workflow must not be deleted: %v", err)
 		}
 	})
@@ -157,9 +157,10 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 				},
 			},
 		}}
-		p := probetest.NewCheckProber(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), rs), NewWorkflowComputeGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*wfCompGuardCheck](t, p))
+		p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), rs))
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
+		probetest.FreezeNow(p, now)
+		res := probetest.Drive(t, t.Context(), p, chkPWfCompGuardCheck)
 		if res.Pass {
 			t.Fatal("expected FAIL on RayService transition >=20m")
 		}
@@ -223,19 +224,20 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(sparkExec, flinkTM)
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
-		p := probetest.NewCheckProber(cs, dyn, NewWorkflowComputeGuardCheck)
+		p := probetest.NewDeps(cs, dyn)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p.Deps, now)
+		probetest.FreezeNow(p, now)
 
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*wfCompGuardCheck](t, p))
+		res := probetest.Drive(t, t.Context(), p, chkPWfCompGuardCheck)
 		if res.Pass {
 			t.Fatal("expected FAIL on Spark orphan, Flink orphan, and Flink checkpoint failures")
 		}
-		if _, err := cs.CoreV1().Pods("batch").Get(ctx, "etl-job-exec-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("batch").Get(t.Context(), "etl-job-exec-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected orphan Spark executor pod to be deleted, err=%v", err)
 		}
-		if _, err := cs.CoreV1().Pods("stream").Get(ctx, "clickstream-taskmanager-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("stream").Get(t.Context(), "clickstream-taskmanager-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected orphan Flink TM pod to be deleted, err=%v", err)
 		}
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("FlinkDeployment", "stream", "clickstream", wfCompReasonFlinkCheckpoint)); got != 1 {
@@ -245,7 +247,6 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 
 	t.Run("preserves spark and flink-tm firstSeen timers across AllPods errors", func(t *testing.T) {
 		wfCompDegradedGauge.Reset()
-		ctx := t.Context()
 		cur := now
 
 		sparkCR := &unstructured.Unstructured{Object: map[string]any{
@@ -286,20 +287,20 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), sparkCR, flinkCR)
-		p := probetest.NewCheckProber(cs, dyn, NewWorkflowComputeGuardCheck)
+		p := probetest.NewDeps(cs, dyn)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
 		p.Cfg.HTTPContent.URL = ""
 		p.Now = func() time.Time { return cur }
-		chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
-
+		chk := chkPWfCompGuardCheck
 		// Sweep 1 at t0: stamps firstSeen for spark/batch/etl-timer & flink-tm/stream/flink-timer.
-		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("sweep 1 expected Pass while seeding firstSeen, got %+v", res)
 		}
 
 		// Sweep 2 at t0+5m: AllPods fails while CRDs succeed (anyBlocked=false).
 		cur = now.Add(5 * time.Minute)
 		injectPodErr = true
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Infra == nil {
 			t.Fatalf("sweep 2 expected Infra error when AllPods fails, got %+v", res2)
 		}
@@ -307,7 +308,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 		// Sweep 3 at t0+11m: AllPods recovers -> timers must NOT have been pruned on sweep 2.
 		cur = now.Add(11 * time.Minute)
 		injectPodErr = false
-		res3 := probetest.RunCheck(ctx, p.Deps, chk)
+		res3 := probetest.Drive(t, t.Context(), p, chk)
 		if res3.Pass {
 			t.Fatalf("sweep 3 expected FAIL immediately from preserved firstSeen timers, got %+v", res3)
 		}
@@ -321,7 +322,6 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 
 	t.Run("CarryPred isolates resolved Workflow from RayService 403", func(t *testing.T) {
 		wfCompDegradedGauge.Reset()
-		ctx := t.Context()
 
 		wfStuck := wfCompMakeArgoWF("argo", "stuck-archive", "Succeeded", now.Add(-30*time.Minute), true, wfCompArgoArchiveFinalizer)
 		rayHealthy := &unstructured.Unstructured{Object: map[string]any{
@@ -338,12 +338,12 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(fake.NewSimpleClientset(), dyn, NewWorkflowComputeGuardCheck)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPWfCompGuardCheck := NewWorkflowComputeGuardCheck(p).(*wfCompGuardCheck)
 		p.Cfg.HTTPContent.URL = ""
 		p.Now = func() time.Time { return now }
-		chk := probetest.MustCheck[*wfCompGuardCheck](t, p)
-
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		chk := chkPWfCompGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("sweep 1 expected FAIL for stuck Workflow")
 		}
 		if got := promtestutil.ToFloat64(wfCompDegradedGauge.WithLabelValues("Workflow", "argo", "stuck-archive", wfCompReasonArgoArchiveStuck)); got != 1 {
@@ -355,7 +355,7 @@ func TestWorkflowComputeGuardRaySparkFlink(t *testing.T) {
 			t.Fatalf("delete wf: %v", err)
 		}
 		denyRay = true
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if !res2.Pass {
 			t.Fatalf("sweep 2 must PASS when Workflow recovers and RayService 403s, got %+v", res2)
 		}

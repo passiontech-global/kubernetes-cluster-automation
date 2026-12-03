@@ -145,7 +145,7 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 
 	// Sweep 1: establishes baseline -> Pass, zero restarts.
 	probetest.FreezeNow(d, base)
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if !res1.Pass || res1.Infra != nil {
 		t.Fatalf("sweep 1 baseline expected pass, got %+v", res1)
 	}
@@ -158,7 +158,7 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 
 	// Sweep 2 before 30m HeavyCadence -> cached Pass.
 	probetest.FreezeNow(d, base.Add(10*time.Minute))
-	resCached := probetest.RunCheck(context.Background(), d, chk)
+	resCached := probetest.Drive(t, context.Background(), d, chk)
 	if !resCached.Pass {
 		t.Fatalf("expected cached pass before 30m heavy scan, got %+v", resCached)
 	}
@@ -167,7 +167,7 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 	// clears drift gauge, and caches Pass: true for HeavyCadence.
 	t3 := base.Add(31 * time.Minute)
 	probetest.FreezeNow(d, t3)
-	res3 := probetest.RunCheck(context.Background(), d, chk)
+	res3 := probetest.Drive(t, context.Background(), d, chk)
 	if !res3.Pass || res3.Infra != nil {
 		t.Fatalf("expected Pass=true after clean secret reload rollout, got %+v", res3)
 	}
@@ -204,7 +204,7 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 
 	// Sweep 3b within 30m HeavyCadence (T+45m) -> must stay cached Pass: true!
 	probetest.FreezeNow(d, base.Add(45*time.Minute))
-	res3Cached := probetest.RunCheck(context.Background(), d, chk)
+	res3Cached := probetest.Drive(t, context.Background(), d, chk)
 	if !res3Cached.Pass {
 		t.Fatalf("expected cached Pass: true within 30m HeavyCadence after clean reload, got %+v", res3Cached)
 	}
@@ -219,7 +219,7 @@ func TestMountedSecretReloadGuardBaselineChangeRolloutAndGates(t *testing.T) {
 
 	// Sweep 4 at T+62m with no further secret change -> pass and gauges pruned.
 	probetest.FreezeNow(d, base.Add(62*time.Minute))
-	res4 := probetest.RunCheck(context.Background(), d, chk)
+	res4 := probetest.Drive(t, context.Background(), d, chk)
 	if !res4.Pass {
 		t.Fatalf("expected pass on clean sweep 4, got %+v", res4)
 	}
@@ -287,7 +287,7 @@ func TestMountedSecretReloadGuardStoredHashDryRunAnd403(t *testing.T) {
 	// Dry-run suppresses patch, emits Warning event, and leaves restartedAt empty.
 	probetest.FreezeNow(d, base)
 	dryCtx := heal.WithForceDryRun(context.Background())
-	resDry := probetest.RunCheck(dryCtx, d, chk)
+	resDry := probetest.Drive(t, dryCtx, d, chk)
 	if resDry.Pass || resDry.Infra != nil {
 		t.Fatalf("expected drift failure without Infra error on dry-run (and 403 skipped cleanly), got %+v", resDry)
 	}
@@ -302,7 +302,7 @@ func TestMountedSecretReloadGuardStoredHashDryRunAnd403(t *testing.T) {
 	// Next heavy scan without dry-run performs the rollout immediately because storedHash != current digest,
 	// clears the drift gauge, and returns Pass: true.
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
-	resLive := probetest.RunCheck(context.Background(), d, chk)
+	resLive := probetest.Drive(t, context.Background(), d, chk)
 	if !resLive.Pass || resLive.Infra != nil {
 		t.Fatalf("expected Pass=true after clean live reload rollout, got %+v", resLive)
 	}

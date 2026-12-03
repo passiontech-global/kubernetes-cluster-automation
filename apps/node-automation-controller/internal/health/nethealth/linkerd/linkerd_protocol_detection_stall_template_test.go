@@ -46,7 +46,7 @@ func patchPod(ns, name, ownerKind, ownerName string) *corev1.Pod {
 func patchTemplate(t *testing.T, chk *linkerdProtocolDetectionStallCheck,
 	pod *corev1.Pod, cs *fake.Clientset) (bool, bool) {
 	t.Helper()
-	covered, patched, _, _ := chk.patchLinkerdTemplate(ctx, logr.Discard(), pod,
+	covered, patched, _, _ := chk.patchLinkerdTemplate(t.Context(), logr.Discard(), pod,
 		[]int{5432}, time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	return covered, patched
 }
@@ -57,8 +57,8 @@ func patchTemplate(t *testing.T, chk *linkerdProtocolDetectionStallCheck,
 func TestPatchLinkerdTemplateNoOwnerRef(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "bare"}}
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -75,14 +75,14 @@ func TestPatchLinkerdTemplateJob(t *testing.T) {
 		}}}
 	pod := patchPod("apps", "etl-abc", "Job", "etl")
 	cs := fake.NewSimpleClientset(job)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if !covered || !patched {
 		t.Fatalf("job template patch: covered=%v patched=%v, want both", covered, patched)
 	}
-	got, err := cs.BatchV1().Jobs("apps").Get(ctx, "etl", metav1.GetOptions{})
+	got, err := cs.BatchV1().Jobs("apps").Get(t.Context(), "etl", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +105,14 @@ func TestPatchLinkerdTemplateCronJob(t *testing.T) {
 			}}}}}
 	pod := patchPod("apps", "nightly-abc", "CronJob", "nightly")
 	cs := fake.NewSimpleClientset(cj)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if !covered || !patched {
 		t.Fatalf("cronjob template patch: covered=%v patched=%v, want both", covered, patched)
 	}
-	got, err := cs.BatchV1().CronJobs("apps").Get(ctx, "nightly", metav1.GetOptions{})
+	got, err := cs.BatchV1().CronJobs("apps").Get(t.Context(), "nightly", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +130,8 @@ func TestPatchLinkerdTemplateCronJob(t *testing.T) {
 func TestPatchLinkerdTemplateUnknownOwnerKind(t *testing.T) {
 	pod := patchPod("apps", "x-abc", "Widget", "w1")
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -166,8 +166,8 @@ func TestPatchLinkerdTemplateReplicaSetHopFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset(tc.objs...)
-			p := testProber(cs)
-			chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 			covered, patched := patchTemplate(t, chk, tc.pod, cs)
 			if covered || patched {
 				t.Fatalf("%s resolved a patch: covered=%v patched=%v", tc.name, covered, patched)
@@ -190,8 +190,8 @@ func TestPatchLinkerdTemplateRolloutGoneFromCensus(t *testing.T) {
 	cs := fake.NewSimpleClientset(rs)
 	kinds := maps.Clone(testutil.DynListKinds())
 	kinds[kube.GVRArgoRollout] = "RolloutList"
-	p := testProberDyn(cs, testutil.NewFakeDyn(kinds))
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(kinds))
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -214,8 +214,8 @@ func TestPatchLinkerdTemplateCensusMisses(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset()
-			p := testProber(cs)
-			chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 			pod := patchPod("apps", "p-"+tc.name, tc.ownerKind, tc.ownerName)
 			covered, patched := patchTemplate(t, chk, pod, cs)
 			if covered || patched {
@@ -235,8 +235,8 @@ func TestPatchLinkerdTemplateCensusError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	pod := patchPod("apps", "p1", "Deployment", "web")
 	covered, patched := patchTemplate(t, chk, pod, cs)
@@ -260,8 +260,8 @@ func TestPatchLinkerdTemplateRSDeploymentCensusError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -280,8 +280,8 @@ func TestPatchLinkerdTemplatePatchRefused(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("forbidden")
 		})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -299,10 +299,10 @@ func TestPatchLinkerdTemplatePatchFailureIsAttempted(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("forbidden")
 		})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
-	_, _, _, attempted := chk.patchLinkerdTemplate(ctx, logr.Discard(),
+	_, _, _, attempted := chk.patchLinkerdTemplate(t.Context(), logr.Discard(),
 		patchPod("apps", "web-x1", "Deployment", "web"), []int{5432},
 		time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	if !attempted {
@@ -310,7 +310,7 @@ func TestPatchLinkerdTemplatePatchFailureIsAttempted(t *testing.T) {
 	}
 
 	bare := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "bare"}}
-	_, _, _, attempted = chk.patchLinkerdTemplate(ctx, logr.Discard(),
+	_, _, _, attempted = chk.patchLinkerdTemplate(t.Context(), logr.Discard(),
 		bare, []int{5432}, time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	if attempted {
 		t.Fatal("an unresolved owner never issued a Patch — clean refund must be allowed")
@@ -322,8 +322,8 @@ func TestPatchLinkerdTemplatePatchFailureIsAttempted(t *testing.T) {
 func TestPatchLinkerdTemplateJobGetFails(t *testing.T) {
 	pod := patchPod("apps", "etl-x1", "Job", "ghost-job")
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	covered, patched := patchTemplate(t, chk, pod, cs)
 	if covered || patched {
@@ -341,15 +341,15 @@ func TestPatchLinkerdTemplateJobGetFails(t *testing.T) {
 func TestPatchTemplatePortsSkipInboundAlreadyCovers(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	existing := map[string]string{
 		"config.linkerd.io/skip-inbound-ports": "5432",
 	}
 	target := &linkerdTemplateTarget{obj: dep, kind: "deployment",
 		ns: "apps", name: "web", existing: existing}
-	covered, patched, _, _ := chk.patchTemplatePorts(ctx, logr.Discard(), target,
+	covered, patched, _, _ := chk.patchTemplatePorts(t.Context(), logr.Discard(), target,
 		[]int{5432}, time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	if !covered || patched {
 		t.Fatalf("skip-inbound-covered template: covered=%v patched=%v, want covered only", covered, patched)
@@ -370,15 +370,15 @@ func TestPatchTemplatePortsSkipInboundAlreadyCovers(t *testing.T) {
 func TestPatchTemplatePortsSkipOutboundAlreadyCovers(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	existing := map[string]string{
 		"config.linkerd.io/skip-outbound-ports": "5432",
 	}
 	target := &linkerdTemplateTarget{obj: dep, kind: "deployment",
 		ns: "apps", name: "web", existing: existing}
-	covered, patched, _, _ := chk.patchTemplatePorts(ctx, logr.Discard(), target,
+	covered, patched, _, _ := chk.patchTemplatePorts(t.Context(), logr.Discard(), target,
 		[]int{5432}, time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	if !covered || patched {
 		t.Fatalf("skip-outbound-covered template: covered=%v patched=%v, want covered only", covered, patched)
@@ -391,20 +391,20 @@ func TestPatchTemplatePortsSkipOutboundAlreadyCovers(t *testing.T) {
 func TestPatchTemplatePortsMergesExistingCoverage(t *testing.T) {
 	dep := emptyDeployment("apps", "web", nil, nil)
 	cs := fake.NewSimpleClientset(dep)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	existing := map[string]string{
 		"config.linkerd.io/opaque-ports": "6379",
 	}
 	target := &linkerdTemplateTarget{obj: dep, kind: "deployment",
 		ns: "apps", name: "web", existing: existing}
-	covered, patched, _, _ := chk.patchTemplatePorts(ctx, logr.Discard(), target,
+	covered, patched, _, _ := chk.patchTemplatePorts(t.Context(), logr.Discard(), target,
 		[]int{5432}, time.Now(), &probefw.SweepReport{}, map[string][]string{})
 	if !covered || !patched {
 		t.Fatalf("partial cover patch: covered=%v patched=%v, want both", covered, patched)
 	}
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -86,14 +86,14 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(forgottenNode, precordonedNode, kuredNode, youngCordonNode, debugPod, ephemPod)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*clusterHygieneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
 	if chk.gcEnabled {
 		t.Fatal("expected gcEnabled=false when opted out via env")
 	}
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected failure for forgotten cordon and orphan debug pods, got pass")
 	}
@@ -113,7 +113,7 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	// GC disabled: terminal debug pod must remain.
-	if _, err := cs.CoreV1().Pods("default").Get(ctx, "node-debugger-worker-1-abc", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("default").Get(t.Context(), "node-debugger-worker-1-abc", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected terminal debug pod preserved when GC disabled: %v", err)
 	}
 
@@ -121,12 +121,12 @@ func TestClusterHygieneGuardDetectionAndPruning(t *testing.T) {
 	fnCopy := forgottenNode.DeepCopy()
 	fnCopy.Spec.Unschedulable = false
 	fnCopy.Spec.Taints = nil
-	_, _ = cs.CoreV1().Nodes().Update(ctx, fnCopy, metav1.UpdateOptions{})
-	_ = cs.CoreV1().Pods("default").Delete(ctx, "node-debugger-worker-1-abc", metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, "app-with-debug", metav1.DeleteOptions{})
+	_, _ = cs.CoreV1().Nodes().Update(t.Context(), fnCopy, metav1.UpdateOptions{})
+	_ = cs.CoreV1().Pods("default").Delete(t.Context(), "node-debugger-worker-1-abc", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "app-with-debug", metav1.DeleteOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(1*time.Hour))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(1*time.Hour))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected pass after cleanup, got %+v", res2)
 	}
@@ -173,14 +173,14 @@ func TestClusterHygieneGuardDefaultOnGCOnlyTerminalDebugPods(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProber(cs)
-	chk := probetest.MustCheck[*clusterHygieneGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
 	if !chk.gcEnabled {
 		t.Fatal("expected NODE_AUTOMATION_CLUSTER_HYGIENE_GC_ENABLED default true")
 	}
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(deleted) != 1 || deleted[0] != "default/kubectl-debug-xyz" {
 		t.Fatalf("expected ONLY terminal kubectl-debug-xyz GC'd, got %v", deleted)
 	}
@@ -191,9 +191,9 @@ func TestClusterHygieneGuardListError(t *testing.T) {
 	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("boom")
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*clusterHygieneGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewClusterHygieneGuardCheck(p).(*clusterHygieneGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on node list failure, got %+v", res)
 	}

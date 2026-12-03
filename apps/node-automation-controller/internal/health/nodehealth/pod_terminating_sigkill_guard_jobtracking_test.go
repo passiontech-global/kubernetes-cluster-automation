@@ -59,12 +59,12 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPodTerminatingSigkillGuardCheck
 		// Sweep 1: detected & emitted, streak=1 -> finalizer preserved.
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatalf("expected FAIL on orphaned job-tracking finalizer, got %+v", res1)
 		}
@@ -72,18 +72,18 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 			map[string]string{"namespace": "batch-ns", "kind": "Pod", "name": "deleted-job-pod-xyz", "reason": jobTrackingReasonOrphan}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected job_tracking_orphan metric=1, got %v", g)
 		}
-		got1, _ := cs.CoreV1().Pods("batch-ns").Get(ctx, orphanPod.Name, metav1.GetOptions{})
+		got1, _ := cs.CoreV1().Pods("batch-ns").Get(t.Context(), orphanPod.Name, metav1.GetOptions{})
 		if len(got1.Finalizers) != 2 {
 			t.Fatalf("expected 2 finalizers after sweep 1, got %v", got1.Finalizers)
 		}
 
 		// Sweep 2: 2nd sweep + live Job NotFound -> stripped with resourceVersion="42", other finalizer kept!
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if patchRV != "42" {
 			t.Fatalf("expected patch metadata.resourceVersion=\"42\", got %q", patchRV)
 		}
-		got2, _ := cs.CoreV1().Pods("batch-ns").Get(ctx, orphanPod.Name, metav1.GetOptions{})
+		got2, _ := cs.CoreV1().Pods("batch-ns").Get(t.Context(), orphanPod.Name, metav1.GetOptions{})
 		if len(got2.Finalizers) != 1 || got2.Finalizers[0] != "custom.io/other" {
 			t.Fatalf("expected only custom.io/other finalizer remaining, got %v", got2.Finalizers)
 		}
@@ -130,11 +130,11 @@ func TestPodTerminatingSigkillGuard_JobTrackingAndIndexedJob(t *testing.T) {
 		}
 
 		cs := fake.NewSimpleClientset(job, stuckPod)
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPodTerminatingSigkillGuardCheck := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPodTerminatingSigkillGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on stalled IndexedJob, got %+v", res)
 		}

@@ -40,7 +40,7 @@ func TestAPFQuarantineBreakerCleanNoOpWithoutPrometheus(t *testing.T) {
 	d.Cfg.HTTPContent.URL = ""
 	chk := NewAPFQuarantineBreakerCheck(d)
 
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op pass when Prometheus absent, got %+v", res)
 	}
@@ -92,7 +92,7 @@ func TestAPFQuarantineBreakerExemptionsAndObservabilityEligibility(t *testing.T)
 	probetest.FreezeNow(d, base)
 
 	chk := NewAPFQuarantineBreakerCheck(d)
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass {
 		t.Fatalf("expected storm failure for eligible SAs, got pass")
 	}
@@ -125,7 +125,7 @@ func TestAPFQuarantineBreakerExemptionsAndObservabilityEligibility(t *testing.T)
 
 	// Heal disabled -> no PLC or FlowSchema created even on 2nd sweep.
 	probetest.FreezeNow(d, base.Add(5*time.Minute))
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	if _, err := cs.FlowcontrolV1().PriorityLevelConfigurations().Get(context.Background(), apfQuarantinePLCName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected no PLC when heal disabled, got err=%v", err)
 	}
@@ -170,7 +170,7 @@ func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
 
 	// Sweep 1: streak=1 -> no quarantine yet.
 	probetest.FreezeNow(d, base)
-	res1 := probetest.RunCheck(context.Background(), d, chk)
+	res1 := probetest.Drive(t, context.Background(), d, chk)
 	if res1.Pass {
 		t.Fatalf("expected failure on storm sweep 1")
 	}
@@ -181,7 +181,7 @@ func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
 
 	// Sweep 2: streak=2 -> creates PLC and FlowSchema with 30m TTL.
 	probetest.FreezeNow(d, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(context.Background(), d, chk)
+	res2 := probetest.Drive(t, context.Background(), d, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure on storm sweep 2")
 	}
@@ -208,7 +208,7 @@ func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
 	// Sweep 3: Prometheus temporarily unreachable -> carry forward gauges with Infra error.
 	d.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	probetest.FreezeNow(d, base.Add(8*time.Minute))
-	resCarry := probetest.RunCheck(context.Background(), d, chk)
+	resCarry := probetest.Drive(t, context.Background(), d, chk)
 	if resCarry.Pass || resCarry.Infra == nil {
 		t.Fatalf("expected carried failure with Infra error on Prom outage, got %+v", resCarry)
 	}
@@ -222,7 +222,7 @@ func TestAPFQuarantineBreakerOptInHealAndCleanup(t *testing.T) {
 	d.Cfg.HTTPContent.URL = srv.URL
 	stormActive = false
 	probetest.FreezeNow(d, base.Add(12*time.Minute))
-	resClear := probetest.RunCheck(context.Background(), d, chk)
+	resClear := probetest.Drive(t, context.Background(), d, chk)
 	if !resClear.Pass {
 		t.Fatalf("expected pass after storm recovery, got %+v", resClear)
 	}
@@ -271,14 +271,14 @@ func TestAPFQuarantineBreakerTTLExpiryAndDryRun(t *testing.T) {
 	dryCtx := heal.WithForceDryRun(context.Background())
 	probetest.FreezeNow(d, base)
 	chk := NewAPFQuarantineBreakerCheck(d)
-	_ = probetest.RunCheck(dryCtx, d, chk)
+	_ = probetest.Drive(t, dryCtx, d, chk)
 	if _, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run must not delete expired FlowSchema: %v", err)
 	}
 
 	// Non-dry-run deletes expired FlowSchema (and re-quarantines with fresh TTL while storm persists).
 	probetest.FreezeNow(d, base.Add(time.Minute))
-	_ = probetest.RunCheck(context.Background(), d, chk)
+	_ = probetest.Drive(t, context.Background(), d, chk)
 	gotFS, err := cs.FlowcontrolV1().FlowSchemas().Get(context.Background(), fsName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("expected refreshed FlowSchema while storm active: %v", err)
@@ -337,9 +337,9 @@ func TestAPFQuarantineDryRunRefundsFleetGrantAndValidationAndPagination(t *testi
 
 		dryCtx := heal.WithForceDryRun(context.Background())
 		probetest.FreezeNow(d, base)
-		_ = probetest.RunCheck(dryCtx, d, chk)
+		_ = probetest.Drive(t, dryCtx, d, chk)
 		probetest.FreezeNow(d, base.Add(2*time.Minute))
-		_ = probetest.RunCheck(dryCtx, d, chk)
+		_ = probetest.Drive(t, dryCtx, d, chk)
 
 		// Dry-run suppressed PLC creation; fleet budget grant of 1 MUST be refunded.
 		proceed, _ := d.HealAllowed(context.Background(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: base.Add(2 * time.Minute)})
@@ -422,7 +422,7 @@ func TestAPFQuarantineBreakerPromQueryErrorReportsInfraWithoutPriorAlert(t *test
 	d.HTTPClient = srv.Client()
 	chk := NewAPFQuarantineBreakerCheck(d)
 
-	res := probetest.RunCheck(context.Background(), d, chk)
+	res := probetest.Drive(t, context.Background(), d, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Pass=false and Infra!=nil on PromQuery error with empty ledger, got %+v", res)
 	}

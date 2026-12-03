@@ -103,12 +103,13 @@ func TestGPUFleetStragglerGuardNonGPUNoOp(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cs := fake.NewSimpleClientset(gpuTestNode("cpu-worker-1", 0, false, now))
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGPUFleetStragglerGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op Pass on non-GPU cluster, got %+v", res)
 	}
@@ -128,11 +129,12 @@ func TestGPUFleetStragglerPCIeConditionTaintAndCleanUntaint(t *testing.T) {
 
 	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(freshBad, staleBad)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGPUFleetStragglerGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on fresh GPUPCIeDegraded node, got %+v", res)
 	}
@@ -147,7 +149,7 @@ func TestGPUFleetStragglerPCIeConditionTaintAndCleanUntaint(t *testing.T) {
 		t.Fatalf("expected stale GPUPCIeDegraded heartbeat ignored for gpu-node-2, got %v", m)
 	}
 
-	got1, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-node-1", metav1.GetOptions{})
+	got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-node-1", metav1.GetOptions{})
 	if !kube.HasTaint(got1.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatal("expected PreferNoSchedule straggler taint applied to gpu-node-1")
 	}
@@ -156,7 +158,7 @@ func TestGPUFleetStragglerPCIeConditionTaintAndCleanUntaint(t *testing.T) {
 			t.Fatalf("expected PreferNoSchedule effect, got %s", taint.Effect)
 		}
 	}
-	got2, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-node-2", metav1.GetOptions{})
+	got2, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-node-2", metav1.GetOptions{})
 	if kube.HasTaint(got2.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatal("expected stale-heartbeat node gpu-node-2 NOT tainted")
 	}
@@ -164,14 +166,14 @@ func TestGPUFleetStragglerPCIeConditionTaintAndCleanUntaint(t *testing.T) {
 	// Simulate recovery on gpu-node-1 -> taint auto-removed + gauge cleared + RecordTargetHealthy.
 	got1.Status.Conditions[1].Status = corev1.ConditionFalse
 	got1.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(now.Add(5 * time.Minute))
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, got1, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), got1, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after node recovery, got %+v", res)
 	}
-	recovered, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-node-1", metav1.GetOptions{})
+	recovered, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-node-1", metav1.GetOptions{})
 	if kube.HasTaint(recovered.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatal("expected straggler taint auto-removed upon clean recovery")
 	}
@@ -208,12 +210,13 @@ func TestGPUFleetStragglerDCGMThrottleAndRowRemapAndGates(t *testing.T) {
 	wIdle := gpuTestNode("gpu-idle", 4, false, base)
 
 	cs := fake.NewSimpleClientset(w1, w2, wIdle)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGPUFleetStragglerGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
 	// Sweep 1 (t=0): row remap flags immediately, clock throttle starts 10m warmup.
-	probetest.FreezeNow(p.Deps, base)
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL on row remap failure")
 	}
@@ -229,18 +232,18 @@ func TestGPUFleetStragglerDCGMThrottleAndRowRemapAndGates(t *testing.T) {
 	}
 
 	// Sweep 2 (t=10m): clock throttle sustained >=10m -> emits + taints gpu-w1; gpu-idle untouched.
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_gpu_straggler_node", map[string]string{
 		"node": "gpu-w1", "reason": gpuStragglerReasonClockThrottle,
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected clock_throttle gauge=1 after 10m, got %v", m)
 	}
-	gotW1, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-w1", metav1.GetOptions{})
+	gotW1, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-w1", metav1.GetOptions{})
 	if !kube.HasTaint(gotW1.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatal("expected gpu-w1 tainted after sustained clock throttle")
 	}
-	gotIdle, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-idle", metav1.GetOptions{})
+	gotIdle, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-idle", metav1.GetOptions{})
 	if kube.HasTaint(gotIdle.Spec.Taints, gpuStragglerTaintKey) {
 		t.Fatal("expected GPU_IDLE throttle bit NOT to taint gpu-idle")
 	}
@@ -250,10 +253,11 @@ func TestGPUFleetStragglerDCGMThrottleAndRowRemapAndGates(t *testing.T) {
 		t.Setenv(gpuStragglerTaintEnv, "false")
 		nOptOut := gpuTestNode("gpu-optout", 4, true, base)
 		cs2 := fake.NewSimpleClientset(nOptOut)
-		p2 := probetest.NewCheckProber(cs2, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
-		probetest.FreezeNow(p2.Deps, base)
-		_ = probetest.RunCheck(ctx, p2.Deps, p2.Checks[0])
-		got, _ := cs2.CoreV1().Nodes().Get(ctx, "gpu-optout", metav1.GetOptions{})
+		p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+		chkP2 := NewGPUFleetStragglerGuardCheck(p2)
+		probetest.FreezeNow(p2, base)
+		_ = probetest.Drive(t, t.Context(), p2, chkP2)
+		got, _ := cs2.CoreV1().Nodes().Get(t.Context(), "gpu-optout", metav1.GetOptions{})
 		if kube.HasTaint(got.Spec.Taints, gpuStragglerTaintKey) {
 			t.Fatal("expected no taint when NODE_AUTOMATION_GPU_STRAGGLER_TAINT_ENABLED=false")
 		}
@@ -269,10 +273,11 @@ func TestGPUFleetStragglerDCGMThrottleAndRowRemapAndGates(t *testing.T) {
 		t.Setenv(gpuStragglerTaintEnv, "true")
 		nDR := gpuTestNode("gpu-dryrun", 4, true, base)
 		cs3 := fake.NewSimpleClientset(nDR)
-		p3 := probetest.NewCheckProber(cs3, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
-		probetest.FreezeNow(p3.Deps, base)
-		_ = probetest.RunCheck(ctx, p3.Deps, p3.Checks[0])
-		got, _ := cs3.CoreV1().Nodes().Get(ctx, "gpu-dryrun", metav1.GetOptions{})
+		p3 := probetest.NewDeps(cs3, probetest.OpDyn())
+		chkP3 := NewGPUFleetStragglerGuardCheck(p3)
+		probetest.FreezeNow(p3, base)
+		_ = probetest.Drive(t, t.Context(), p3, chkP3)
+		got, _ := cs3.CoreV1().Nodes().Get(t.Context(), "gpu-dryrun", metav1.GetOptions{})
 		if kube.HasTaint(got.Spec.Taints, gpuStragglerTaintKey) {
 			t.Fatal("expected no taint under dry-run")
 		}
@@ -335,24 +340,25 @@ func TestGPUZombieWorkloadDetectionAndOptInEviction(t *testing.T) {
 		gpuTestNode("gpu-n3", 4, false, base),
 		rs, ownedOptIn, ownedNoAnno, standaloneOptIn,
 	)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewGPUFleetStragglerGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
 	// Sweep 1 (t=0): baseline FB usage.
-	probetest.FreezeNow(p.Deps, base)
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass at baseline sweep, got %+v", res)
 	}
 
 	// Sweep 2 (t=20m): FB usage changes on ownedOptIn -> resets its 60m timer!
 	fbOwned = 12288
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Sweep 3 (t=60m): ownedNoAnno and standaloneOptIn reached 60m, ownedOptIn only at 40m since FB change.
-	probetest.FreezeNow(p.Deps, base.Add(60*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(60*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL on >=60m zombie GPU workloads")
 	}
@@ -373,28 +379,29 @@ func TestGPUZombieWorkloadDetectionAndOptInEviction(t *testing.T) {
 		t.Fatalf("ownedOptIn FB changed at t=20m so must NOT be zombie at t=60m, got %v", m)
 	}
 	// Default evict=false -> all pods remain intact.
-	if _, err := cs.CoreV1().Pods("ml").Get(ctx, ownedOptIn.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), ownedOptIn.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected no eviction when default evict=false: %v", err)
 	}
 
 	// 2) Opt-in eviction enabled: evicts ONLY controller-owned pod with opt-in annotation after >=60m.
 	t.Setenv(gpuStragglerZombieEvictEnv, "true")
-	pEvict := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	pEvict := probetest.NewDeps(cs, probetest.OpDyn())
+	chkPEvict := NewGPUFleetStragglerGuardCheck(pEvict)
 	pEvict.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
 	// Sweep 1 (t=0) -> baseline, Sweep 2 (t=60m) -> ownedOptIn reaches 60m and gets evicted!
-	probetest.FreezeNow(pEvict.Deps, base)
-	_ = probetest.RunCheck(ctx, pEvict.Deps, pEvict.Checks[0])
-	probetest.FreezeNow(pEvict.Deps, base.Add(60*time.Minute))
-	_ = probetest.RunCheck(ctx, pEvict.Deps, pEvict.Checks[0])
+	probetest.FreezeNow(pEvict, base)
+	_ = probetest.Drive(t, t.Context(), pEvict, chkPEvict)
+	probetest.FreezeNow(pEvict, base.Add(60*time.Minute))
+	_ = probetest.Drive(t, t.Context(), pEvict, chkPEvict)
 
-	if _, err := cs.CoreV1().Pods("ml").Get(ctx, ownedOptIn.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), ownedOptIn.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected opt-in controller-owned zombie GPU pod evicted, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("ml").Get(ctx, ownedNoAnno.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), ownedNoAnno.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected unannotated zombie GPU pod NOT evicted: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("ml").Get(ctx, standaloneOptIn.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), standaloneOptIn.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected standalone zombie GPU pod NEVER evicted: %v", err)
 	}
 
@@ -417,14 +424,15 @@ func TestGPUZombieWorkloadDetectionAndOptInEviction(t *testing.T) {
 		}
 	})
 	csNS := fake.NewSimpleClientset(nsML, gpuTestNode("gpu-n4", 4, false, base), nsPod)
-	pNS := probetest.NewCheckProber(csNS, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+	pNS := probetest.NewDeps(csNS, probetest.OpDyn())
+	chkPNS := NewGPUFleetStragglerGuardCheck(pNS)
 	pNS.Cfg.HTTPContent.URL = srvNS.URL + "/-/healthy"
 
-	probetest.FreezeNow(pNS.Deps, base)
-	_ = probetest.RunCheck(ctx, pNS.Deps, pNS.Checks[0])
-	probetest.FreezeNow(pNS.Deps, base.Add(60*time.Minute))
-	_ = probetest.RunCheck(ctx, pNS.Deps, pNS.Checks[0])
-	if _, err := csNS.CoreV1().Pods("ml-ns").Get(ctx, nsPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	probetest.FreezeNow(pNS, base)
+	_ = probetest.Drive(t, t.Context(), pNS, chkPNS)
+	probetest.FreezeNow(pNS, base.Add(60*time.Minute))
+	_ = probetest.Drive(t, t.Context(), pNS, chkPNS)
+	if _, err := csNS.CoreV1().Pods("ml-ns").Get(t.Context(), nsPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected namespace-annotated controller-owned zombie GPU pod evicted, got err=%v", err)
 	}
 }
@@ -442,11 +450,12 @@ func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset(gpuTestNode("gpu-n1", 4, false, base))
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewGPUFleetStragglerGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, base)
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass when instance IP does not match any nodeByName, got %+v", res)
 		}
@@ -490,18 +499,19 @@ func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
 			gpuTestNode("gpu-n2", 4, false, base),
 			podOptOut, podEligible,
 		)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewGPUFleetStragglerGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, base.Add(60*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(60*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("ml").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), podOptOut.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("self-heal=disabled pod must stay untouched: %v", err)
 		}
-		if _, err := cs.CoreV1().Pods("ml").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("ml").Get(t.Context(), podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected next eligible zombie pod evicted when earlier pod had self-heal=disabled, got err=%v", err)
 		}
 	})
@@ -527,7 +537,6 @@ func TestGPUFleetStragglerUnresolvedIPIgnoredAndSelfHealContinue(t *testing.T) {
 }
 
 func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
-	ctx := t.Context()
 	base := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
 
 	makeFabricNode := func(name string, rdmaCap bool, condType string, status corev1.ConditionStatus, hb time.Time) *corev1.Node {
@@ -565,11 +574,12 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 		healthyRDMA := makeFabricNode("rdma-healthy", true, nodecond.RDMAFabricDegraded, corev1.ConditionFalse, base)
 
 		cs := fake.NewSimpleClientset(rdmaNode, gpuFabNode, healthyRDMA)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewGPUFleetStragglerGuardCheck(p)
 		p.Cfg.HTTPContent.URL = ""
-		probetest.FreezeNow(p.Deps, base)
+		probetest.FreezeNow(p, base)
 
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("expected check failure when RDMAFabricDegraded and GPUFabricDegraded are True, got %+v", res)
 		}
@@ -585,7 +595,7 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 		}
 
 		for _, name := range []string{"rdma-n1", "gpu-fab-n1"} {
-			n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			n, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -593,7 +603,7 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 				t.Fatalf("expected PreferNoSchedule taint on %s", name)
 			}
 		}
-		nHealthy, err := cs.CoreV1().Nodes().Get(ctx, "rdma-healthy", metav1.GetOptions{})
+		nHealthy, err := cs.CoreV1().Nodes().Get(t.Context(), "rdma-healthy", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -602,26 +612,26 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 		}
 
 		// Recover both nodes (False / absent) and verify auto-untaint.
-		n1, _ := cs.CoreV1().Nodes().Get(ctx, "rdma-n1", metav1.GetOptions{})
+		n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "rdma-n1", metav1.GetOptions{})
 		n1.Status.Conditions = []corev1.NodeCondition{
 			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
 			{Type: corev1.NodeConditionType(nodecond.RDMAFabricDegraded), Status: corev1.ConditionFalse, LastHeartbeatTime: metav1.NewTime(base.Add(2 * time.Minute))},
 		}
-		_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n1, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n1, metav1.UpdateOptions{})
 
-		n2, _ := cs.CoreV1().Nodes().Get(ctx, "gpu-fab-n1", metav1.GetOptions{})
+		n2, _ := cs.CoreV1().Nodes().Get(t.Context(), "gpu-fab-n1", metav1.GetOptions{})
 		n2.Status.Conditions = []corev1.NodeCondition{
 			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
 		}
-		_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, n2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), n2, metav1.UpdateOptions{})
 
-		probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
-		res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base.Add(2*time.Minute))
+		res = probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected clean pass after recovery, got %+v", res)
 		}
 		for _, name := range []string{"rdma-n1", "gpu-fab-n1"} {
-			n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			n, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -634,14 +644,15 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 	t.Run("dry-run and maintenance block RDMAFabricDegraded taint", func(t *testing.T) {
 		rdmaNode := makeFabricNode("rdma-dry", true, nodecond.RDMAFabricDegraded, corev1.ConditionTrue, base)
 		cs := fake.NewSimpleClientset(rdmaNode)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewGPUFleetStragglerGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewGPUFleetStragglerGuardCheck(p)
 		p.Cfg.HTTPContent.URL = ""
-		probetest.FreezeNow(p.Deps, base)
+		probetest.FreezeNow(p, base)
 
 		heal.ConfigureDryRun(true, nil)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		heal.ConfigureDryRun(false, nil)
-		n, _ := cs.CoreV1().Nodes().Get(ctx, "rdma-dry", metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), "rdma-dry", metav1.GetOptions{})
 		if kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
 			t.Fatal("dry-run must not taint node")
 		}
@@ -651,10 +662,10 @@ func TestGPUFleetStragglerGuardRDMAAndGPUFabricTaintSync(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "worker-maint"},
 			Spec:       corev1.NodeSpec{Unschedulable: true},
 		}
-		_, _ = cs.CoreV1().Nodes().Create(ctx, maintNode, metav1.CreateOptions{})
-		p.Deps.InvalidateNodes(ctx)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		n, _ = cs.CoreV1().Nodes().Get(ctx, "rdma-dry", metav1.GetOptions{})
+		_, _ = cs.CoreV1().Nodes().Create(t.Context(), maintNode, metav1.CreateOptions{})
+		p.InvalidateNodes(t.Context())
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		n, _ = cs.CoreV1().Nodes().Get(t.Context(), "rdma-dry", metav1.GetOptions{})
 		if kube.HasTaint(n.Spec.Taints, gpuStragglerTaintKey) {
 			t.Fatal("maintenance window must block taint")
 		}

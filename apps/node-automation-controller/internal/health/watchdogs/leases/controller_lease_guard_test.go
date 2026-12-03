@@ -252,11 +252,11 @@ func TestLeaseGuardAmbiguousFallbackSkipsHeal(t *testing.T) {
 	cs := fake.NewSimpleClientset(lease, cainjector, webhook)
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("expired lease with running pods must fail")
 	}
 	for _, name := range []string{"cert-manager-cainjector-abc", "cert-manager-webhook-def"} {
-		if _, err := cs.CoreV1().Pods("cert-manager").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("cert-manager").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("ambiguous fallback must heal nothing — %s died: %v", name, err)
 		}
 	}
@@ -307,9 +307,10 @@ func TestPruneTransitions(t *testing.T) {
 // leaseGuardProber builds the prober carrying ONLY this check — the
 // package's shared testProber list stays untouched while the check
 // still rides the standard Deps/OpDyn wiring.
-func leaseGuardProber(cs *fake.Clientset) (*probetest.Prober, *controllerLeaseGuardCheck) {
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewControllerLeaseGuardCheck)
-	return p, p.Checks[0].(*controllerLeaseGuardCheck)
+func leaseGuardProber(cs *fake.Clientset) (*probefw.Deps, *controllerLeaseGuardCheck) {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewControllerLeaseGuardCheck(p)
+	return p, chk.(*controllerLeaseGuardCheck)
 }
 
 // ksmOwnerRef builds the ReplicaSet controller ownerRef a real
@@ -350,25 +351,25 @@ func TestLeaseGuardFlapping(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		cpLease("kube-system", "flux-leader", "a_1", time.Minute, 0, base))
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first transitions sighting must pass: %+v", res)
 	}
 
 	l, err := cs.CoordinationV1().Leases("kube-system").
-		Get(ctx, "flux-leader", metav1.GetOptions{})
+		Get(t.Context(), "flux-leader", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	*l.Spec.LeaseTransitions = 6
 	if _, err := cs.CoordinationV1().Leases("kube-system").
-		Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), l, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("flapping lease did not fail the check")
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -392,11 +393,11 @@ func TestLeaseGuardExpiredLeaseBouncesHolder(t *testing.T) {
 		holder)
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("expired lease with running pods must fail")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "cilium-operator-7d9f4d5b8c-x1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "cilium-operator-7d9f4d5b8c-x1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged holder pod was not bounced: %v", err)
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -419,11 +420,11 @@ func TestLeaseGuardExpiredLeaseCooldown(t *testing.T) {
 		orig)
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("expired lease with running pods must fail")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "cool-op-5bd4f9b7c9-x2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "cool-op-5bd4f9b7c9-x2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("first bounce never landed: %v", err)
 	}
 
@@ -434,14 +435,14 @@ func TestLeaseGuardExpiredLeaseCooldown(t *testing.T) {
 	respawn.OwnerReferences = ksmOwnerRef("cool-op-5bd4f9b7c9")
 	respawn.UID = types.UID("uid-respawn")
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Create(ctx, respawn, metav1.CreateOptions{}); err != nil {
+		Create(t.Context(), respawn, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("still-stale lease must keep failing")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "cool-op-5bd4f9b7c9-x2", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "cool-op-5bd4f9b7c9-x2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("cooldown did not suppress the repeat bounce: %v", err)
 	}
 }
@@ -460,11 +461,11 @@ func TestLeaseGuardExpiredLeaseMaintenanceGate(t *testing.T) {
 			Annotations: map[string]string{nodecond.KuredLockAnno: "w1"}}})
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("expired lease must still fail under maintenance")
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "gated-op-7f9c4dbb68-y3", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "gated-op-7f9c4dbb68-y3", metav1.GetOptions{}); err != nil {
 		t.Fatalf("maintenance mutex did not gate the bounce: %v", err)
 	}
 }
@@ -478,25 +479,25 @@ func TestLeaseGuardThrashing(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		cpLease("kube-system", "thrash-op", "a_1", time.Minute, 0, base))
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first transitions sighting must pass: %+v", res)
 	}
 
 	l, err := cs.CoordinationV1().Leases("kube-system").
-		Get(ctx, "thrash-op", metav1.GetOptions{})
+		Get(t.Context(), "thrash-op", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	*l.Spec.LeaseTransitions = 4
 	if _, err := cs.CoordinationV1().Leases("kube-system").
-		Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), l, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(8*time.Minute))
+	probetest.FreezeNow(p, base.Add(8*time.Minute))
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("4 transitions inside 10m did not fail the check")
 	}
@@ -523,11 +524,11 @@ func TestLeaseGuardFreshLeaseNoAction(t *testing.T) {
 			"fresh-op-6cd9e7f5a4-z4", "10.0.0.14", nil))
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("fresh lease must pass: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "fresh-op-6cd9e7f5a4-z4", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "fresh-op-6cd9e7f5a4-z4", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy controller pod deleted: %v", err)
 	}
 }
@@ -542,11 +543,11 @@ func TestLeaseGuardLongStaleLeaseIgnored(t *testing.T) {
 			"corpse-op-8bf4d7c9a5-w5", "10.0.0.15", nil))
 	_, ch := leaseGuardProber(cs)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("lease stale past the ceiling must pass: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("node-ops").
-		Get(ctx, "corpse-op-8bf4d7c9a5-w5", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "corpse-op-8bf4d7c9a5-w5", metav1.GetOptions{}); err != nil {
 		t.Fatalf("corpse-lease pod deleted: %v", err)
 	}
 }
@@ -566,18 +567,18 @@ func TestLeaseGuardKSMWedgeBounce(t *testing.T) {
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first wedge sighting inside the window must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(ksmWedgeMinAge+time.Minute))
+	probetest.FreezeNow(p, base.Add(ksmWedgeMinAge+time.Minute))
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("persisted ksm wedge did not fail the check")
 	}
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, "kube-state-metrics-6cc5c9d9b4-x1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "kube-state-metrics-6cc5c9d9b4-x1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged ksm pod was not bounced: %v", err)
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -607,11 +608,11 @@ func TestLeaseGuardKSMWedgeRestartResume(t *testing.T) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("persisted wedge window did not resume on the first post-restart sweep")
 	}
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, "kube-state-metrics-6cc5c9d9b4-x2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "kube-state-metrics-6cc5c9d9b4-x2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged ksm pod was not bounced on the resumed window: %v", err)
 	}
 }
@@ -637,9 +638,9 @@ func TestLeaseGuardPodsListErrorOncePerNamespace(t *testing.T) {
 			return true, nil, errors.New("api down")
 		})
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("pods list failure must infra-fail the sweep: %+v", res)
 	}
@@ -655,18 +656,18 @@ func TestLeaseGuardPodsListErrorOncePerNamespace(t *testing.T) {
 	// namespace with working lists keeps being judged — the flux
 	// lease's transitions jump lands as flapping next sweep.
 	l, err := cs.CoordinationV1().Leases("flux-system").
-		Get(ctx, "flux-op", metav1.GetOptions{})
+		Get(t.Context(), "flux-op", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	*l.Spec.LeaseTransitions = 7
 	if _, err := cs.CoordinationV1().Leases("flux-system").
-		Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), l, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("flux-system flap must still fail the sweep")
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -741,11 +742,11 @@ func TestLeaseGuardSkipsStandalonePodHeal(t *testing.T) {
 	cs := fake.NewSimpleClientset(lease, standalone)
 	_, ch := leaseGuardProber(cs)
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("expired lease with running standalone pod must fail")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "solo-worker-pod", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "solo-worker-pod", metav1.GetOptions{}); err != nil {
 		t.Fatalf("standalone pod without controller owner was deleted: %v", err)
 	}
 }

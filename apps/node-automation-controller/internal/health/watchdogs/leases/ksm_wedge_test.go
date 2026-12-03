@@ -82,7 +82,7 @@ func TestKSMWedgeLogSignatures(t *testing.T) {
 			cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(tc.log, nil))
 			_, ch := leaseGuardProber(cs)
 			// ksmLogProbe stays nil — the production tail path runs.
-			got, err := ch.ksmWedgeReason(ctx, pod)
+			got, err := ch.ksmWedgeReason(t.Context(), pod)
 			if err != nil {
 				t.Fatalf("ksmWedgeReason err = %v, want reason %q", err, tc.want)
 			}
@@ -107,7 +107,7 @@ func TestKSMWedgeBareUnauthorizedReadsClean(t *testing.T) {
 	p, ch := leaseGuardProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	got, err := ch.ksmWedgeReason(ctx, pod)
+	got, err := ch.ksmWedgeReason(t.Context(), pod)
 	if err != nil {
 		t.Fatalf("ksmWedgeReason err = %v, want clean", err)
 	}
@@ -150,7 +150,7 @@ func TestKSMWedgeReflectorErrorCounterHalf(t *testing.T) {
 			p, ch := leaseGuardProber(cs)
 			p.Cfg.HTTPContent.URL = srv.URL
 			p.HTTPClient = srv.Client()
-			got, err := ch.ksmWedgeReason(ctx, pod)
+			got, err := ch.ksmWedgeReason(t.Context(), pod)
 			if err != nil {
 				t.Fatalf("ksmWedgeReason err = %v, want %q", err, tc.want)
 			}
@@ -172,7 +172,7 @@ func TestKSMWedgeReasonPromErrorInconclusive(t *testing.T) {
 	_, ch := leaseGuardProber(cs)
 	// Deps default points the query at a dead address — the instant
 	// query fails.
-	if _, err := ch.ksmWedgeReason(ctx, pod); err == nil {
+	if _, err := ch.ksmWedgeReason(t.Context(), pod); err == nil {
 		t.Fatal("a failed prometheus query must be inconclusive, not clean")
 	}
 }
@@ -184,7 +184,7 @@ func TestKSMWedgeLogFetchErrorInconclusive(t *testing.T) {
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"", errors.New("log fetch boom")))
 	_, ch := leaseGuardProber(cs)
-	if _, err := ch.ksmWedgeReason(ctx, pod); err == nil {
+	if _, err := ch.ksmWedgeReason(t.Context(), pod); err == nil {
 		t.Fatal("a failed log tail must be inconclusive, not clean")
 	}
 }
@@ -202,13 +202,13 @@ func TestKSMWedgeInconclusiveKeepsTracking(t *testing.T) {
 	pod := ksmPod("monitoring", "kube-state-metrics-inc")
 	cs := fake.NewSimpleClientset(pod)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
 	// Arm the wedge first — the pod is one sweep past first-seen.
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first wedge sighting must pass: %+v", res)
 	}
 	key := "monitoring/kube-state-metrics-inc"
@@ -222,10 +222,10 @@ func TestKSMWedgeInconclusiveKeepsTracking(t *testing.T) {
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return "", time.Time{}, time.Time{}, errors.New("log tail unreachable")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(ksmWedgeMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.FreezeNow(p, base.Add(ksmWedgeMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("inconclusive wedge deleted the pod: %v", err)
 	}
 	if _, ok := ch.wedgeSeen.Seen(key, base); !ok {
@@ -248,20 +248,20 @@ func TestKSMWedgeResolveClearsPersistedStamp(t *testing.T) {
 		func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(pod)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return "", time.Time{}, time.Time{}, nil // clean tail AND a quiet counter — resolved
 	}
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy ksm pod deleted: %v", err)
 	}
 	got, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, pod.Name, metav1.GetOptions{})
+		Get(t.Context(), pod.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,14 +284,14 @@ func TestKSMWedgePodListErrorIsInfraAndCarries(t *testing.T) {
 	pod := ksmPod("monitoring", "kube-state-metrics-carry")
 	cs := fake.NewSimpleClientset(pod)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
 	// Seed the window already past minAge so this sweep emits.
 	ch.wedgeSeen.Observe("monitoring/kube-state-metrics-carry",
 		base.Add(-(ksmWedgeMinAge + time.Minute)))
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("persisted wedge must fail the check")
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -312,7 +312,7 @@ func TestKSMWedgePodListErrorIsInfraAndCarries(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Infra == nil {
 		t.Fatal("a pod list failure must mark the check infra-failed")
 	}
@@ -340,18 +340,18 @@ func TestKSMWedgeRealTailBouncesAndReports(t *testing.T) {
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		`E0101 reflector.go:1] Failed to watch *v1.Pod: 401 Unauthorized`+"\n", nil))
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		controllerLeaseUnhealthyGauge.DeleteLabelValues(
 			"monitoring", "kube-state-metrics-e2e", "ksm_unauthorized")
 	})
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("persisted 401 wedge must fail")
 	}
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged ksm pod not bounced: %v", err)
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -379,7 +379,7 @@ func TestKSMWedgeMarkerPrecision(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset(pod)
 			cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(tc.log, nil))
-			reason, _, _, err := ksmLogTailWedge(ctx, cs, pod)
+			reason, _, _, err := ksmLogTailWedge(t.Context(), cs, pod)
 			if err != nil {
 				t.Fatalf("ksmLogTailWedge err = %v", err)
 			}
@@ -398,7 +398,7 @@ func TestKSMWedgeMarkerPrecision(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewSimpleClientset(pod)
 			cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(tc.log, nil))
-			reason, _, _, err := ksmLogTailWedge(ctx, cs, pod)
+			reason, _, _, err := ksmLogTailWedge(t.Context(), cs, pod)
 			if err != nil {
 				t.Fatalf("ksmLogTailWedge err = %v", err)
 			}
@@ -421,7 +421,7 @@ func TestKSMWedgeUnownedPodNotBounced(t *testing.T) {
 				UTC().Format(time.RFC3339) + `"}`}
 	cs := fake.NewSimpleClientset(pod)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
@@ -430,12 +430,12 @@ func TestKSMWedgeUnownedPodNotBounced(t *testing.T) {
 			"monitoring", "kube-state-metrics-lone", "ksm_unauthorized")
 	})
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("wedged controller-less ksm pod must still fail the check")
 	}
 	if _, err := cs.CoreV1().Pods("monitoring").
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("controller-less wedged pod deleted: %v", err)
 	}
 	m := probetest.FindMetric(t, "node_automation_controller_lease_unhealthy",
@@ -463,7 +463,7 @@ func TestKSMWedgeCooldownFollowsController(t *testing.T) {
 	podA.Annotations = pastWindow(podA.Name)
 	cs := fake.NewSimpleClientset(podA)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	ch.ksmLogProbe = func(context.Context, *corev1.Pod) (string, time.Time, time.Time, error) {
 		return leaseReasonKSMUnauthorized, time.Time{}, time.Time{}, nil
 	}
@@ -474,10 +474,10 @@ func TestKSMWedgeCooldownFollowsController(t *testing.T) {
 			"monitoring", "kube-state-metrics-6cc5c9d9b4-x2", "ksm_unauthorized")
 	})
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("precondition: first wedge must fail")
 	}
-	if _, err := cs.CoreV1().Pods("monitoring").Get(ctx, podA.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("monitoring").Get(t.Context(), podA.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("first wedged pod not bounced: %v", err)
 	}
 
@@ -487,14 +487,14 @@ func TestKSMWedgeCooldownFollowsController(t *testing.T) {
 	podB := ksmPod("monitoring", "kube-state-metrics-6cc5c9d9b4-x2")
 	podB.OwnerReferences = ksmOwnerRef("kube-state-metrics-6cc5c9d9b4")
 	podB.Annotations = pastWindow(podB.Name)
-	if _, err := cs.CoreV1().Pods("monitoring").Create(ctx, podB, metav1.CreateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("monitoring").Create(t.Context(), podB, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(time.Minute))
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("respawned wedge must keep failing the check")
 	}
-	if _, err := cs.CoreV1().Pods("monitoring").Get(ctx, podB.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("monitoring").Get(t.Context(), podB.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("cooldown keyed on the pod name re-bounced the replacement: %v", err)
 	}
 }
@@ -510,7 +510,7 @@ func TestKSMWedgePromUnconfiguredVsCircuitOpen(t *testing.T) {
 	pod := ksmPod("monitoring", "kube-state-metrics-b17")
 	cs := fake.NewSimpleClientset(pod)
 	p, ch := leaseGuardProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
 	// Unconfigured Prometheus + clean log tail -> resolves cleanly and clears wedgeSeen.
 	p.Cfg.HTTPContent.URL = ""
@@ -519,7 +519,7 @@ func TestKSMWedgePromUnconfiguredVsCircuitOpen(t *testing.T) {
 	}
 	ch.wedgeSeen.Observe("monitoring/kube-state-metrics-b17", base.Add(-5*time.Minute))
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected Pass when Prom unconfigured and log tail clean, got %+v", res)
 	}
@@ -544,7 +544,7 @@ func TestKSMWedgePromUnconfiguredVsCircuitOpen(t *testing.T) {
 	p.Cfg.ObsBackendMode = promq.ObsBackendAuto
 	p.HTTPClient = client
 
-	sctx := probetest.SweepCtx(ctx, ch.Deps)
+	sctx := probetest.SweepCtx(t.Context(), ch.Deps)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctx, "up{ksm=\""+string(rune('a'+i))+"\"}")
 	}

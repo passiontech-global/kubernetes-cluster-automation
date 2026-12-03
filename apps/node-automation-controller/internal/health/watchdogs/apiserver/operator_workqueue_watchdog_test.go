@@ -125,19 +125,20 @@ func TestCheckOperatorWorkqueuesSourceControllerHeals(t *testing.T) {
 		leader)
 	stuck := probetest.UnstructuredObj("source.toolkit.fluxcd.io/v1", "GitRepository",
 		"apps", "repo", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("source-controller/gitrepositories/apps/repo/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck gitrepository with a renewing lease must FAIL")
 	}
 	if v, _ := shOpFrozenGauge(t, "source-controller", kcmReasonStaleGen); v != 1 {
 		t.Fatalf("frozen gauge = %v, want 1", v)
 	}
 	if _, err := cs.CoreV1().Pods("flux-system").
-		Get(ctx, "source-controller-7d9f", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "source-controller-7d9f", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("leader pod must be deleted, err=%v", err)
 	}
 }
@@ -153,12 +154,13 @@ func TestCheckOperatorWorkqueuesCertManagerNoConditions(t *testing.T) {
 		shLease("kube-system", "cert-manager-controller",
 			"cert-manager-abc_uid", 2*time.Second, base))
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate", "apps", "tls", 1, 0)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("never-reconciled Certificate must FAIL")
 	}
 	if v, _ := shOpFrozenGauge(t, "cert-manager", opReasonNoConditions); v != 1 {
@@ -183,10 +185,10 @@ func TestCheckOperatorWorkqueuesPersistedFirstSeenResume(t *testing.T) {
 			opReasonNoConditions + `":"` +
 			base.Add(-time.Hour).UTC().Format(time.RFC3339) + `"}`,
 	})
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewOperatorWorkqueueCheck(p)); res.Pass {
 		t.Fatal("persisted first-seen must trip on the first post-restart sweep")
 	}
 	if v, _ := shOpFrozenGauge(t, "cert-manager", opReasonNoConditions); v != 1 {
@@ -206,12 +208,13 @@ func TestCheckOperatorWorkqueuesShipwrightOperatorNoConditions(t *testing.T) {
 			"shipwright-operator-abc_uid", 2*time.Second, base))
 	stuck := probetest.UnstructuredObj("operator.shipwright.io/v1alpha1", "ShipwrightBuild",
 		"", "build-1", 1, 0)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("shipwright-operator/shipwrightbuilds//build-1/"+opReasonNoConditions, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("never-reconciled ShipwrightBuild must FAIL")
 	}
 	if v, _ := shOpFrozenGauge(t, "shipwright-operator", opReasonNoConditions); v != 1 {
@@ -278,7 +281,7 @@ func TestOperatorCRScanPagesListRequests(t *testing.T) {
 		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(3)},
 	}, "status", "conditions")
 	dyn := &limitRecordingDyn{Interface: probetest.OpDyn(never, staleCond)}
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 	var certTarget operatorTarget
 	for _, op := range operatorTargets {
 		if op.name == "cert-manager" {
@@ -286,13 +289,13 @@ func TestOperatorCRScanPagesListRequests(t *testing.T) {
 			break
 		}
 	}
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	var rep probefw.SweepReport
 	// The CR scan reads through the sweep-wide snapshot (Deps.
-	// AllUnstructured) — the test runs under a sweep ctx so the
+	// AllUnstructured) — the test runs under a sweep t.Context() so the
 	// memo is live and both signature rows share one paged List.
-	scanCtx := probefw.WithSweepSnapshot(ctx)
-	scan := chk.scanOperatorResources(scanCtx, logf.FromContext(ctx), certTarget, base, &rep)
+	scanCtx := probefw.WithSweepSnapshot(t.Context())
+	scan := chk.scanOperatorResources(scanCtx, logf.FromContext(t.Context()), certTarget, base, &rep)
 	if scan.evalFailed {
 		t.Fatal("paged CR scan reported an infra failure")
 	}
@@ -346,8 +349,8 @@ func TestOpFrozenFlipZero(t *testing.T) {
 // before evaluation (lease read error, dead pod) must not read as
 // "resolved" and flap its series to 0.
 func TestCarryFrozen(t *testing.T) {
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 
 	// Seed the ledger's emitted set the way a prior sweep's
 	// Reconcile leaves it: two operators' frozen tuples.
@@ -385,17 +388,17 @@ func TestCheckOperatorWorkqueuesUsesLeasesFetchedAt(t *testing.T) {
 		shLease("kube-system", "cert-manager-controller",
 			"cert-manager-abc_uid", 2*time.Second, t0))
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate", "apps", "tls", 1, 0)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
-	probetest.FreezeNow(p.Deps, t0)
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	probetest.FreezeNow(p, t0)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	chk.opFirstSeen.Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, t0.Add(-time.Hour))
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
-	if _, err := p.Deps.AllLeases(sctx); err != nil {
+	sctx := probetest.SweepCtx(t.Context(), p)
+	if _, err := p.AllLeases(sctx); err != nil {
 		t.Fatalf("warm AllLeases: %v", err)
 	}
 	// Simulate 5m of worker-queue lag before this check runs.
-	probetest.FreezeNow(p.Deps, t0.Add(5*time.Minute))
+	probetest.FreezeNow(p, t0.Add(5*time.Minute))
 
 	res := chk.Run(sctx)
 	if res.Pass {
@@ -441,9 +444,9 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 
 	var certTarget operatorTarget
 	for _, op := range operatorTargets {
@@ -453,10 +456,10 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 		}
 	}
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	var rep probefw.SweepReport
-	scan := chk.scanOperatorResources(sctx, logf.FromContext(ctx), certTarget, base, &rep)
-	chk.settleOperatorWindows(sctx, logf.FromContext(ctx), certTarget, &scan, &rep)
+	scan := chk.scanOperatorResources(sctx, logf.FromContext(t.Context()), certTarget, base, &rep)
+	chk.settleOperatorWindows(sctx, logf.FromContext(t.Context()), certTarget, &scan, &rep)
 
 	if !scan.liveObjs["cert-manager/certificates/apps/tls-multi"] {
 		t.Fatalf("expected liveObjs to record Certificate while stale_observed_generation is live: %+v", scan.liveObjs)
@@ -473,29 +476,29 @@ func TestOperatorWorkqueueMultiPredicateClearDeferredWhileLive(t *testing.T) {
 
 	// Next sweep: Certificate catches up (observedGeneration == 5) -> both
 	// predicates healthy -> ClearPersistedFirstSeen clears both entries.
-	updated, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(ctx, "tls-multi", metav1.GetOptions{})
+	updated, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = unstructured.SetNestedSlice(updated.Object, []any{
 		map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(5)},
 	}, "status", "conditions")
-	if _, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Update(t.Context(), updated, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
 	patchBodies = nil
-	sctx2 := probetest.SweepCtx(ctx, p.Deps)
+	sctx2 := probetest.SweepCtx(t.Context(), p)
 	var rep2 probefw.SweepReport
-	scan2 := chk.scanOperatorResources(sctx2, logf.FromContext(ctx), certTarget, base.Add(time.Minute), &rep2)
-	chk.settleOperatorWindows(sctx2, logf.FromContext(ctx), certTarget, &scan2, &rep2)
+	scan2 := chk.scanOperatorResources(sctx2, logf.FromContext(t.Context()), certTarget, base.Add(time.Minute), &rep2)
+	chk.settleOperatorWindows(sctx2, logf.FromContext(t.Context()), certTarget, &scan2, &rep2)
 	if len(scan2.liveObjs) != 0 {
 		t.Fatalf("expected no liveObjs after full resolution, got %v", scan2.liveObjs)
 	}
 	if len(patchBodies) == 0 {
 		t.Fatal("expected ClearPersistedFirstSeen patch once all predicates on Certificate resolved")
 	}
-	after, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(ctx, "tls-multi", metav1.GetOptions{})
+	after, err := dyn.Resource(kube.GVRCertificate).Namespace("apps").Get(t.Context(), "tls-multi", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -76,10 +76,11 @@ func TestGracefulShutdownHealthyAndInternalIgnored(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(lbSvc, apiDep, internalSvc, internalDep)
 	// Nil dyn / CRD absent is handled cleanly.
-	p := probetest.NewCheckProber(cs, nil, NewWorkloadGracefulShutdownAuditorCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadGracefulShutdownAuditorCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected Pass, got %+v", res)
 	}
@@ -191,10 +192,11 @@ func TestGracefulShutdownExposureSourcesMissingAndExceedsGraceAndExempt(t *testi
 
 	cs := fake.NewSimpleClientset(npSvc, depFrontend, ingSvc, ing, stsStore, httpSvc, depHTTP, grpcSvc, depGRPC)
 	dyn := probetest.OpDyn(httpRoute, grpcRoute)
-	p := probetest.NewCheckProber(cs, dyn, NewWorkloadGracefulShutdownAuditorCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewWorkloadGracefulShutdownAuditorCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected hazards, got %+v", res)
 	}
@@ -226,20 +228,20 @@ func TestGracefulShutdownExposureSourcesMissingAndExceedsGraceAndExempt(t *testi
 	}
 	stsStore.Spec.Template.Spec.Containers[0].Lifecycle.PreStop.Exec.Command = []string{"sleep", "5"}
 	depHTTP.Spec.Template.Spec.Containers[0].Lifecycle.PreStop.Sleep.Seconds = 2
-	_, _ = cs.AppsV1().Deployments("web").Update(ctx, depFrontend, metav1.UpdateOptions{})
-	_, _ = cs.AppsV1().StatefulSets("web").Update(ctx, stsStore, metav1.UpdateOptions{})
-	_, _ = cs.AppsV1().Deployments("gw").Update(ctx, depHTTP, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("web").Update(t.Context(), depFrontend, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().StatefulSets("web").Update(t.Context(), stsStore, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("gw").Update(t.Context(), depHTTP, metav1.UpdateOptions{})
 
 	// Within 30m HeavyCadence: still returns cached failing Result without re-scanning.
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	cached := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	cached := probetest.Drive(t, t.Context(), p, chk)
 	if cached.Pass {
 		t.Fatalf("expected HeavyCadence cached failure at +10m, got Pass")
 	}
 
 	// Past 30m HeavyCadence: re-audits and clears gauges.
-	probetest.FreezeNow(p.Deps, now.Add(31*time.Minute))
-	recovered := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(31*time.Minute))
+	recovered := probetest.Drive(t, t.Context(), p, chk)
 	if !recovered.Pass {
 		t.Fatalf("expected Pass after recovery at +31m, got %+v", recovered)
 	}
@@ -288,10 +290,11 @@ func TestGracefulShutdownFailedPreStopHookEventAndCRDAbsent(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "grpcroutes"}, "")
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewWorkloadGracefulShutdownAuditorCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewWorkloadGracefulShutdownAuditorCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failed_prestop_hook failure, got %+v", res)
 	}
@@ -302,9 +305,9 @@ func TestGracefulShutdownFailedPreStopHookEventAndCRDAbsent(t *testing.T) {
 	}
 
 	// Verify cleanup.
-	_ = cs.CoreV1().Events("prod").Delete(ctx, recentEv.Name, metav1.DeleteOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(31*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	_ = cs.CoreV1().Events("prod").Delete(t.Context(), recentEv.Name, metav1.DeleteOptions{})
+	probetest.FreezeNow(p, now.Add(31*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after event aged out/deleted, got %+v", res2)
 	}
@@ -349,10 +352,11 @@ func TestGracefulShutdownSameNameDeploymentAndStatefulSet(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(svc, dep, sts)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewWorkloadGracefulShutdownAuditorCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadGracefulShutdownAuditorCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("StatefulSet sharing Deployment name must NOT be dropped: %+v", res)
 	}

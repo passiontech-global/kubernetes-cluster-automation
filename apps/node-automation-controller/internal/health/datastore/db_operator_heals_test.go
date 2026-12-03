@@ -54,16 +54,17 @@ func TestDBOperatorHealBouncesOperatorPod(t *testing.T) {
 		map[string]string{"app": "pxc-cluster", "role": "master"})
 	opPod := dbOpPod("pxc-operator", "pxc-operator-7d9f4d5b8c-x1", base.Add(-time.Hour))
 	cs := fake.NewSimpleClientset(sts, svc, opPod)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*statefulMasterlessCheck](t, p).stsZeroSince.
+	chk.stsZeroSince.
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
-	if res := probetest.MustCheck[*statefulMasterlessCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("masterless pxc STS must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("pxc-operator").
-		Get(ctx, opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("db operator pod must be deleted, err=%v", err)
 	}
 }
@@ -82,20 +83,21 @@ func TestDBOperatorHealFindsAliasedPodNames(t *testing.T) {
 	aliased := dbOpPod("everest", "pxc-operator-6f8bc5d7c9-y2", base.Add(-2*time.Hour))
 	decoy := dbOpPod("everest", "mariadb-operator-5d4c3b2a-z3", base.Add(-3*time.Hour))
 	cs := fake.NewSimpleClientset(sts, svc, decoy, aliased)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*statefulMasterlessCheck](t, p).stsZeroSince.
+	chk.stsZeroSince.
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
-	if res := probetest.MustCheck[*statefulMasterlessCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("masterless STS must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("everest").
-		Get(ctx, aliased.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), aliased.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("aliased operator pod must be deleted, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("everest").
-		Get(ctx, decoy.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), decoy.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("another operator's pod must never be in blast radius")
 	}
 }
@@ -111,20 +113,20 @@ func TestDBOperatorHealCooldownSuppressesRepeat(t *testing.T) {
 		map[string]string{"app": "pxc-cluster", "role": "master"})
 	replacement := dbOpPod("pxc-operator", "pxc-operator-88zz-q9", base.Add(-time.Minute))
 	cs := fake.NewSimpleClientset(sts, svc, replacement)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	ch := probetest.MustCheck[*statefulMasterlessCheck](t, p)
+	ch := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	ch.stsZeroSince.
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 	// The shared Deps heals ledger keys on the operator name — a
 	// stamp 10m old sits inside the 30m cooldown.
 	ch.Heals.Stamp("pxc-operator", base.Add(-10*time.Minute))
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("still-masterless STS must keep FAILING")
 	}
 	if _, err := cs.CoreV1().Pods("pxc-operator").
-		Get(ctx, replacement.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), replacement.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("operator pod deleted inside the 30m cooldown")
 	}
 }
@@ -145,12 +147,13 @@ func TestDBOperatorHealNoRunningPodDefers(t *testing.T) {
 	pending.Status.Phase = corev1.PodPending
 	pending.Status.Conditions = nil
 	cs := fake.NewSimpleClientset(sts, svc, pending)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*statefulMasterlessCheck](t, p).stsZeroSince.
+	chk.stsZeroSince.
 		Observe("db/pxc-master/pxc-cluster", base.Add(-12*time.Minute))
 
-	if res := probetest.MustCheck[*statefulMasterlessCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("masterless STS must FAIL even with no heal target")
 	}
 	for _, a := range cs.Actions() {

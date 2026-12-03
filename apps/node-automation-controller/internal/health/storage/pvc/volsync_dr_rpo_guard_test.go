@@ -112,10 +112,10 @@ func TestVolSyncDRRPOGuardPresenceGate(t *testing.T) {
 			dyn.PrependReactor("list", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, tc.err
 			})
-			p := probetest.NewCheckProber(cs, dyn, NewVolSyncDRRPOGuardCheck)
-			chk := probetest.MustCheck[*volsyncDRRPOGuardCheck](t, p)
+			p := probetest.NewDeps(cs, dyn)
+			chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
 
-			res := probetest.RunCheck(ctx, p.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if !res.Pass || res.Infra != nil {
 				t.Fatalf("expected Pass=true when both CRDs absent, got %+v", res)
 			}
@@ -186,11 +186,11 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 
 	cs := k8sfake.NewSimpleClientset(jobStuck, jobRecent, jobDone, jobOther)
 	dyn := volsyncTestFakeDyn(rsBreach, rdOK, rsPaused, rdFail)
-	p := probetest.NewCheckProber(cs, dyn, NewVolSyncDRRPOGuardCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*volsyncDRRPOGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewVolSyncDRRPOGuardCheck(p).(*volsyncDRRPOGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected Fail when RPO breach, sync_failed, and stuck mover Job exist")
 	}
@@ -216,7 +216,7 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 		t.Fatalf("expected stuck mover job gauge=1, got (%v, %v)", v, ok)
 	}
 
-	evsApps, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evsApps, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evsApps.Items) != 2 {
 		t.Fatalf("expected 2 events in apps (RPOBreach + MoverStuck), got %d", len(evsApps.Items))
 	}
@@ -225,12 +225,12 @@ func TestVolSyncDRRPOGuardDetectionAndRecovery(t *testing.T) {
 	fresh := base.Add(-5 * time.Minute)
 	rsFixed := volsyncTestCR(volsyncKindRepSource, "apps", "pg-data", "*/20 * * * *", &fresh, base.Add(-5*time.Hour), false)
 	rdFixed := volsyncTestCR(volsyncKindRepDest, "dr", "media-dst", "0 * * * *", &fresh, base.Add(-10*time.Hour), false)
-	_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Update(ctx, rsFixed, metav1.UpdateOptions{})
-	_, _ = dyn.Resource(volsyncReplicationDestGVR).Namespace("dr").Update(ctx, rdFixed, metav1.UpdateOptions{})
-	_ = cs.BatchV1().Jobs("apps").Delete(ctx, "volsync-src-pg-data", metav1.DeleteOptions{})
+	_, _ = dyn.Resource(volsyncReplicationSourceGVR).Namespace("apps").Update(t.Context(), rsFixed, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(volsyncReplicationDestGVR).Namespace("dr").Update(t.Context(), rdFixed, metav1.UpdateOptions{})
+	_ = cs.BatchV1().Jobs("apps").Delete(t.Context(), "volsync-src-pg-data", metav1.DeleteOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after VolSync recovery, got %+v", res)
 	}

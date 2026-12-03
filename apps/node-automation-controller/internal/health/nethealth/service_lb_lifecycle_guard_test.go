@@ -67,11 +67,11 @@ func TestServiceLBLifecycleGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(liveNS, termNS, svcTerm, svcTermInDyingNS, svcPending, svcHealthy, ingTerm)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected failure, got pass")
 	}
@@ -90,20 +90,20 @@ func TestServiceLBLifecycleGuardDetectionAndPruning(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 3 {
 		t.Fatalf("expected 3 ServiceLBLifecycleStuck events, got %d err=%v", len(evs.Items), err)
 	}
 
 	// Resolve all findings -> pass + pruned gauges.
-	_ = cs.CoreV1().Services("apps").Delete(ctx, "lb-term", metav1.DeleteOptions{})
-	_ = cs.NetworkingV1().Ingresses("apps").Delete(ctx, "ing-term", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Services("apps").Delete(t.Context(), "lb-term", metav1.DeleteOptions{})
+	_ = cs.NetworkingV1().Ingresses("apps").Delete(t.Context(), "ing-term", metav1.DeleteOptions{})
 	svcPendingUpdated := svcPending.DeepCopy()
 	svcPendingUpdated.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "1.2.3.5"}}
-	_, _ = cs.CoreV1().Services("apps").UpdateStatus(ctx, svcPendingUpdated, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Services("apps").UpdateStatus(t.Context(), svcPendingUpdated, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected pass after resolution, got %+v", res2)
 	}
@@ -123,9 +123,9 @@ func TestServiceLBLifecycleGuardIngress403Skip(t *testing.T) {
 			Reason: metav1.StatusReasonForbidden,
 		}}
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 ingresses, got %+v", res)
 	}
@@ -163,9 +163,10 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 			mkLBSvc("shared-1", "10.0.0.6", "shared-gw"),
 			mkLBSvc("shared-2", "10.0.0.6", "shared-gw"),
 		)
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		probetest.FreezeNow(p, base)
+		res := probetest.Drive(t, t.Context(), p, chkPServiceLBLifecycleGuardCheck)
 		if res.Pass || !strings.Contains(res.Why, "vip_conflict/10.0.0.5") {
 			t.Fatalf("expected VIP conflict on 10.0.0.5, got %+v", res)
 		}
@@ -217,11 +218,11 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		kinds[ciliumLBPoolV2Alpha1GVR] = "CiliumLoadBalancerIPPoolList"
 		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
 		dyn := testutil.NewFakeDyn(kinds, ciliumPool, metallbPool)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPServiceLBLifecycleGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass || !strings.Contains(res.Why, "IPAddressPool/pool-crit") {
 			t.Fatalf("expected >=90%% critical failure for MetalLB pool, got %+v", res)
 		}
@@ -245,8 +246,8 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		dyn.PrependReactor("list", "ciliumloadbalancerippools", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumloadbalancerippools"}, "", nil)
 		})
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		resCarry := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		resCarry := probetest.Drive(t, t.Context(), p, chk)
 		if resCarry.Pass || resCarry.Infra != nil {
 			t.Fatalf("expected FAIL carry-forward on 403 ipaddresspools, got %+v", resCarry)
 		}
@@ -277,11 +278,11 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		kinds[ciliumLBPoolV2Alpha1GVR] = "CiliumLoadBalancerIPPoolList"
 		kinds[metallbIPPoolGVR] = "IPAddressPoolList"
 		dyn := testutil.NewFakeDyn(kinds, ciliumPool)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*serviceLBLifecycleGuardCheck](t, p)
-
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPServiceLBLifecycleGuardCheck := NewServiceLBLifecycleGuardCheck(p).(*serviceLBLifecycleGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPServiceLBLifecycleGuardCheck
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if !res1.Pass {
 			t.Fatalf("warn-only pool must pass: %+v", res1)
 		}
@@ -289,8 +290,8 @@ func TestServiceLBLifecycleGuardVIPConflictAndIPPoolOccupancy(t *testing.T) {
 		dyn.PrependReactor("list", "ciliumloadbalancerippools", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumloadbalancerippools"}, "", nil)
 		})
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if !res2.Pass || res2.Infra != nil {
 			t.Fatalf("warn-only carry on 403 must keep Pass=true with nil Infra, got %+v", res2)
 		}

@@ -28,10 +28,10 @@ func TestKMSSecretMigratorDisabledByDefaultNoOp(t *testing.T) {
 	cs := fake.NewSimpleClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "s1"},
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*kmsSecretMigratorCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when target key unset, got %+v", res)
 	}
@@ -67,13 +67,13 @@ func TestKMSSecretMigratorAuditsAndThrottlesPatches(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*kmsSecretMigratorCheck](t, p)
+	probetest.FreezeNow(p, base)
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
 
 	// Sweep 1: detects 12 unmigrated, patches cap=10, emits progress 1/13.
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL with pending secrets, got %+v", res)
 	}
@@ -90,22 +90,22 @@ func TestKMSSecretMigratorAuditsAndThrottlesPatches(t *testing.T) {
 	}
 
 	// Sweep 2 at +5m: HeavyCadence caches result and does not patch again.
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass || patches.Load() != 10 {
 		t.Fatalf("cadence must carry forward without re-patching: res=%+v patches=%d", res2, patches.Load())
 	}
 
 	// Sweep 3 at +31m: HeavyCadence due again; patches remaining 2 secrets.
-	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if res3.Pass || patches.Load() != 12 {
 		t.Fatalf("expected remaining 2 secrets patched (total 12), got patches=%d res=%+v", patches.Load(), res3)
 	}
 
 	// Sweep 4 at +62m: all 13 migrated -> clean Pass + progress=1.
-	probetest.FreezeNow(p.Deps, base.Add(62*time.Minute))
-	res4 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(62*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, chk)
 	if !res4.Pass || res4.Infra != nil {
 		t.Fatalf("expected Pass once all secrets migrated, got %+v", res4)
 	}
@@ -133,10 +133,10 @@ func TestKMSSecretMigratorRespectsDryRunAndMaintenance(t *testing.T) {
 		patches.Add(1)
 		return false, nil, nil
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*kmsSecretMigratorCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL finding for unmigrated secret, got %+v", res)
 	}
@@ -149,9 +149,9 @@ func TestKMSSecretMigratorRespectsDryRunAndMaintenance(t *testing.T) {
 	csErr.PrependReactor("list", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("etcd down")
 	})
-	pErr := testProber(csErr)
-	chkErr := probetest.MustCheck[*kmsSecretMigratorCheck](t, pErr)
-	if r := probetest.RunCheck(ctx, pErr.Deps, chkErr); r.Infra == nil || !strings.Contains(r.Infra.Error(), "etcd down") {
+	pErr := probetest.NewDeps(csErr, probetest.OpDyn())
+	chkErr := NewKMSSecretMigrator(pErr).(*kmsSecretMigratorCheck)
+	if r := probetest.Drive(t, t.Context(), pErr, chkErr); r.Infra == nil || !strings.Contains(r.Infra.Error(), "etcd down") {
 		t.Fatalf("expected Infra error on secret list failure, got %+v", r)
 	}
 }
@@ -169,15 +169,15 @@ func TestKMSSecretMigratorConflictRefundsBudgetAndSkipsIncError(t *testing.T) {
 	cs.PrependReactor("patch", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, "sec-conflict", errors.New("conflict"))
 	})
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*kmsSecretMigratorCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewKMSSecretMigrator(p).(*kmsSecretMigratorCheck)
 
 	beforeErrs := probetest.CounterSnapshot(t, p.Name)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("409 Conflict on secret patch must refund fleet budget grant")
 	}
 }

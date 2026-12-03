@@ -135,28 +135,27 @@ func TestArgoCDAgentSpinDeletesAfterWindow(t *testing.T) {
 	young := agentPod("argocd-agent-agent-new00", base.Add(-time.Minute))
 	cs := fake.NewSimpleClientset(spinning, young)
 	cs.PrependReactor("get", "pods", agentLogLiveReactor(20, false))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 
 	// First sighting stamps the ledger — detection only, no delete.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("spinning agent must FAIL: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, spinning.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), spinning.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("first sighting must not delete yet: %v", err)
 	}
 
 	// Past the window the sustained signature deletes the pod.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("sustained spin must FAIL: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, spinning.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), spinning.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("sustained spin pod was not deleted")
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, young.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), young.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("young pod deleted before the age gate: %v", err)
 	}
 }
@@ -182,25 +181,24 @@ func TestArgoCDAgentSpinInconclusiveSweepKeepsSeen(t *testing.T) {
 	pod := agentPod("argocd-agent-agent-flaky", base.Add(-time.Hour))
 	cs := fake.NewSimpleClientset(pod)
 	cs.PrependReactor("get", "pods", agentLogLiveReactor(20, false))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("first spin sighting must FAIL: %+v", res)
 	}
 	// The log channel dies for one sweep (the cpu channel is already
 	// dead — no prometheus endpoint wired): inconclusive, not clean.
 	cs.PrependReactor("get", "pods",
 		agentLogFailReactor(errors.New("kubelet log read boom")))
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	// The log channel revives past the window: the sustained spin
 	// deletes the pod on the preserved clock.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	cs.PrependReactor("get", "pods", agentLogLiveReactor(20, false))
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("flaky-evidence spin pod was not deleted — the inconclusive sweep wiped the first-seen clock")
 	}
 }
@@ -213,19 +211,18 @@ func TestArgoCDAgentSpinRecoveredLogsPass(t *testing.T) {
 	pod := agentPod("argocd-agent-agent-recovered", base.Add(-time.Hour))
 	cs := fake.NewSimpleClientset(pod)
 	cs.PrependReactor("get", "pods", agentLogReactor(spinLogBodyAt(30, true, base.Add(30*time.Minute))))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered stream errors must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered stream errors must pass past the window: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("recovered pod deleted: %v", err)
 	}
 }
@@ -249,9 +246,8 @@ func TestArgoCDAgentSpinCPUPredicate(t *testing.T) {
 		{"no series", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := probetest.NewCheckProber(fake.NewSimpleClientset(),
-				testutil.NewDynamicClient(), NewArgoCDAgentSpinCheck)
-			chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+			p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewDynamicClient())
+			chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 			if got := chk.cpuSpin(tc.series, pod); got != tc.want {
 				t.Fatalf("cpuSpin = %v, want %v", got, tc.want)
 			}
@@ -281,12 +277,11 @@ func TestArgoCDAgentSpinGuardBranchesSkip(t *testing.T) {
 			return p
 		}())
 	cs.PrependReactor("get", "pods", agentLogReactor(spinLogBodyAt(50, false, base.Add(30*time.Minute))))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("unqualified pods must pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.seen); len(keys) != 0 {
@@ -305,26 +300,25 @@ func TestArgoCDAgentSpinDeleteCooldown(t *testing.T) {
 	pod := agentPod("argocd-agent-agent-7f9c", base.Add(-30*time.Minute))
 	cs := fake.NewSimpleClientset(pod)
 	cs.PrependReactor("get", "pods", agentLogLiveReactor(20, false))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 
 	// Detection at t0, delivered delete at t0+11m (past the window).
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("sustained spin must FAIL: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), pod.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("original pod was not deleted past the window")
 	}
 
 	// Replacement pod (same controller key) spins again 9m later —
 	// inside the 30m cooldown: detected, but not re-deleted.
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
 	repl := agentPod("argocd-agent-agent-7f9c", base.Add(19*time.Minute))
-	if _, err := cs.CoreV1().Pods("argocd").Create(ctx, repl, metav1.CreateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Create(t.Context(), repl, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create replacement: %v", err)
 	}
 	// The sweep may PASS here (the gauge series is already 1 and
@@ -335,16 +329,16 @@ func TestArgoCDAgentSpinDeleteCooldown(t *testing.T) {
 			"pod": repl.Name, "reason": "logs"}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatal("replacement spin not detected")
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, repl.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), repl.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("replacement bounced inside the 30m cooldown")
 	}
 
 	// Past the cooldown the replacement is fair game again.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute+argocdAgentCool+11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute+argocdAgentCool+11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("sustained spin past cooldown must FAIL: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, repl.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), repl.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("replacement not deleted after the cooldown expired")
 	}
 }
@@ -384,17 +378,16 @@ func TestArgoCDAgentSpinLogBoundarySurvivesCPUChannel(t *testing.T) {
 		"rpc error: code = Unknown desc = stream.Recv failed: "+
 		"transport is closing\n", 20)
 	cs.PrependReactor("get", "pods", agentLogReactor(body))
-	p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(),
-		NewArgoCDAgentSpinCheck)
-	p.Deps.Cfg.HTTPContent.URL = srv.URL
-	p.Deps.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAgentSpinCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+	p.Cfg.HTTPContent.URL = srv.URL
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAgentSpinCheck(p).(*argoCDAgentSpinCheck)
 	key := "argocd/" + pod.Name
 
 	// Sweep 1 — cpu quiet → log channel scans; boundary = the
 	// tail's newest stamp; first sighting, no delete.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("first spin sighting must FAIL: %+v", res)
 	}
 	if _, ok := chk.logScanAt[key]; !ok {
@@ -405,7 +398,7 @@ func TestArgoCDAgentSpinLogBoundarySurvivesCPUChannel(t *testing.T) {
 	// skipped. The boundary MUST survive: dropping it would make
 	// the next log read re-count the whole stale tail.
 	hot.Store(true)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("cpu-channel spin must FAIL: %+v", res)
 	}
 	if _, ok := chk.logScanAt[key]; !ok {
@@ -416,11 +409,11 @@ func TestArgoCDAgentSpinLogBoundarySurvivesCPUChannel(t *testing.T) {
 	// SAME tail. Every error stamp equals the stored boundary →
 	// zero FRESH errors → no spin, no delete past the window.
 	hot.Store(false)
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("stale-only tail re-flagged after a cpu-answered sweep: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, pod.Name,
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), pod.Name,
 		metav1.GetOptions{}); err != nil {
 		t.Fatalf("stale tail must not delete the pod: %v", err)
 	}
@@ -480,11 +473,12 @@ func TestArgoCDAgentSpinPresenceGateSkipsPromQL(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := probetest.NewCheckProber(cs, nil, NewArgoCDAgentSpinCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewArgoCDAgentSpinCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := p.Checks[0].Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when ArgoCD pods absent, got %+v", res)
 	}

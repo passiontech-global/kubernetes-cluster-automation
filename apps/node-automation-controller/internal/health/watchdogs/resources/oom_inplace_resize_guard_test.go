@@ -8,6 +8,7 @@
 package resources
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -37,12 +38,12 @@ type oomResizePatchRecord struct {
 	patch string
 }
 
-func oomResizeTestProber(cs *fake.Clientset) *probetest.Prober {
-	return probetest.NewCheckProber(cs, probetest.OpDyn(), NewOOMInplaceResizeGuardCheck)
+func oomResizeTestProber(cs *fake.Clientset) *probefw.Deps {
+	return probetest.NewDeps(cs, probetest.OpDyn())
 }
 
 func oomResizeRunSweep(chk probefw.Check, d *probefw.Deps) probefw.Result {
-	sctx := probetest.SweepCtx(ctx, d)
+	sctx := probetest.SweepCtx(context.Background(), d)
 	res := chk.Run(sctx)
 	probetest.VerifySweep(sctx)
 	return res
@@ -156,10 +157,10 @@ func TestOOMResizeDetectionOnlyDefaultAndBaselines(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod, zeroPod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		res := oomResizeRunSweep(chk, p.Deps)
+		res := oomResizeRunSweep(chk, p)
 		if res.Pass {
 			t.Fatalf("expected failure on >=3 OOM restarts: %+v", res)
 		}
@@ -176,7 +177,7 @@ func TestOOMResizeDetectionOnlyDefaultAndBaselines(t *testing.T) {
 		if len(*patches) != 0 {
 			t.Fatalf("detection-only default issued resize patches: %+v", *patches)
 		}
-		evs, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != oomResizeEventReason {
 			t.Fatalf("expected 1 OOMResizeBurst event, got err=%v items=%+v", err, evs.Items)
 		}
@@ -190,21 +191,21 @@ func TestOOMResizeDetectionOnlyDefaultAndBaselines(t *testing.T) {
 			10, base.Add(-3*time.Hour), base.Add(-1*time.Minute), nil)
 		cs := fake.NewSimpleClientset(node, pod)
 		p := oomResizeTestProber(cs)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		if res := oomResizeRunSweep(chk, p.Deps); !res.Pass {
+		probetest.FreezeNow(p, base)
+		if res := oomResizeRunSweep(chk, p); !res.Pass {
 			t.Fatalf("sweep 1 (only 1 proven recent OOM) must pass: %+v", res)
 		}
 
 		// Sweep 2 (+4m): +2 OOM restarts -> 3 total inside 15m -> alerts!
-		probetest.FreezeNow(p.Deps, base.Add(4*time.Minute))
-		u, _ := cs.CoreV1().Pods("apps").Get(ctx, "worker-0", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(4*time.Minute))
+		u, _ := cs.CoreV1().Pods("apps").Get(t.Context(), "worker-0", metav1.GetOptions{})
 		u.Status.ContainerStatuses[0].RestartCount = 12
 		u.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = metav1.NewTime(base.Add(3 * time.Minute))
-		_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 
-		if res := oomResizeRunSweep(chk, p.Deps); res.Pass {
+		if res := oomResizeRunSweep(chk, p); res.Pass {
 			t.Fatal("sweep 2 reaching 3 OOMs within 15m must fail")
 		}
 	})
@@ -236,10 +237,10 @@ func TestOOMResizeInfraAllowlistAndAnnotationOptIn(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, proxyPod, fluxPod, corednsOptOut, userPod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 2 {
 			t.Fatalf("patches = %+v, want 2 (linkerd-proxy and flux-system)", *patches)
 		}
@@ -267,10 +268,10 @@ func TestOOMResizeInfraAllowlistAndAnnotationOptIn(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || !strings.Contains((*patches)[0].patch, `"320Mi"`) {
 			t.Fatalf("expected 256Mi->320Mi resize via annotation opt-in, got %+v", *patches)
 		}
@@ -298,10 +299,10 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, atCap, nearCap)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || (*patches)[0].name != "coredns-near" || !strings.Contains((*patches)[0].patch, `"256Mi"`) {
 			t.Fatalf("2x cap clamping failed, patches=%+v", *patches)
 		}
@@ -320,10 +321,10 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, neighbor, target)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 0 {
 			t.Fatalf("headroom gate allowed resize on tight node: %+v", *patches)
 		}
@@ -353,14 +354,14 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 				})
 
 				p := oomResizeTestProber(cs)
-				probetest.FreezeNow(p.Deps, base)
-				chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+				probetest.FreezeNow(p, base)
+				chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-				before := probetest.CounterSnapshot(t, p.Deps.Name)
-				sctx := probetest.SweepCtx(ctx, chk.Deps)
+				before := probetest.CounterSnapshot(t, p.Name)
+				sctx := probetest.SweepCtx(t.Context(), p)
 				_ = chk.Run(sctx)
 				probetest.VerifySweep(sctx)
-				probetest.AssertCounterDelta(t, p.Deps.Name, before, 0)
+				probetest.AssertCounterDelta(t, p.Name, before, 0)
 
 				if proceed, _ := chk.HealAllowed(sctx, logr.Discard(), heal.GateOpts{Key: "other", Cooldown: time.Minute, Now: base}); !proceed {
 					t.Fatalf("%s did not refund fleet budget grant", tc.name)
@@ -379,34 +380,34 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = oomResizeRunSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 {
 			t.Fatalf("expected 1 patch on sweep 1, got %d", len(*patches))
 		}
 
 		// Simulate another OOM 20m later -> inside 1h cooldown, must not resize.
-		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-		u, _ := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-cd", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		u, _ := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-cd", metav1.GetOptions{})
 		u.Status.ContainerStatuses[0].RestartCount = 6
 		u.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = metav1.NewTime(base.Add(19 * time.Minute))
-		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 {
 			t.Fatalf("1h cooldown did not suppress repeat resize, patches=%d", len(*patches))
 		}
 
 		// +61m: cooldown expired -> resizes again!
-		probetest.FreezeNow(p.Deps, base.Add(61*time.Minute))
-		u2, _ := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-cd", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(61*time.Minute))
+		u2, _ := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-cd", metav1.GetOptions{})
 		u2.Status.ContainerStatuses[0].RestartCount = 9
 		u2.Status.ContainerStatuses[0].LastTerminationState.Terminated.FinishedAt = metav1.NewTime(base.Add(60 * time.Minute))
-		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(ctx, u2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(t.Context(), u2, metav1.UpdateOptions{})
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 2 {
 			t.Fatalf("post-cooldown resize failed, patches=%d", len(*patches))
 		}
@@ -448,10 +449,10 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, node2, sidecarPod, tightTarget, resizingPod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 0 {
 			t.Fatalf("expected active-resize pod and sidecar-headroom-tight pod skipped, got %+v", *patches)
 		}
@@ -462,8 +463,8 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		recreated.UID = "uid-old"
 		chk.origLimits[oomResizeBaselineKey(recreated, "coredns")] = resource.MustParse("64Mi")
 		recreated.UID = "uid-new"
-		_, _ = cs.CoreV1().Pods("kube-system").Create(ctx, recreated, metav1.CreateOptions{})
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_, _ = cs.CoreV1().Pods("kube-system").Create(t.Context(), recreated, metav1.CreateOptions{})
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || (*patches)[0].name != "coredns-recreate" || !strings.Contains((*patches)[0].patch, `"192Mi"`) {
 			t.Fatalf("recreated pod UID should use its own 128Mi origLimit (not old 64Mi 2x cap), got %+v", *patches)
 		}
@@ -491,18 +492,18 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs := fake.NewSimpleClientset(node, pod)
 		patches := oomResizeCapturePatches(cs, nil)
 		p := oomResizeTestProber(cs)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
 		// Sweep 1: only coredns OOM-bursting -> resized.
-		probetest.FreezeNow(p.Deps, base)
-		_ = oomResizeRunSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 1 || !strings.Contains((*patches)[0].patch, `"coredns"`) {
 			t.Fatalf("expected coredns resized on sweep 1, got %+v", *patches)
 		}
 
 		// +20m (inside coredns 1h cooldown): sidecar now hits 3 OOMs -> must NOT be blocked by coredns cooldown.
-		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-		u, _ := cs.CoreV1().Pods("kube-system").Get(ctx, "coredns-multi", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		u, _ := cs.CoreV1().Pods("kube-system").Get(t.Context(), "coredns-multi", metav1.GetOptions{})
 		u.Status.ContainerStatuses[1].RestartCount = 3
 		u.Status.ContainerStatuses[1].LastTerminationState = corev1.ContainerState{
 			Terminated: &corev1.ContainerStateTerminated{
@@ -510,8 +511,8 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 				FinishedAt: metav1.NewTime(base.Add(19 * time.Minute)),
 			},
 		}
-		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(ctx, u, metav1.UpdateOptions{})
-		_ = oomResizeRunSweep(chk, p.Deps)
+		_, _ = cs.CoreV1().Pods("kube-system").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
+		_ = oomResizeRunSweep(chk, p)
 		if len(*patches) != 2 || !strings.Contains((*patches)[1].patch, `"sidecar"`) {
 			t.Fatalf("expected sidecar resized independently of coredns cooldown, got %+v", *patches)
 		}
@@ -523,10 +524,10 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 			3, base.Add(-5*time.Minute), base.Add(-1*time.Minute), nil)
 		cs := fake.NewSimpleClientset(pod)
 		p := oomResizeTestProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*oomResizeGuardCheck](t, p)
+		probetest.FreezeNow(p, base)
+		chk := NewOOMInplaceResizeGuardCheck(p).(*oomResizeGuardCheck)
 
-		res1 := oomResizeRunSweep(chk, p.Deps)
+		res1 := oomResizeRunSweep(chk, p)
 		if res1.Pass || res1.Infra != nil {
 			t.Fatalf("expected initial OOM burst FAIL, got %+v", res1)
 		}
@@ -534,7 +535,7 @@ func TestOOMResizeCapHeadroomErrorsAndCooldown(t *testing.T) {
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("pod list failed")
 		})
-		res2 := oomResizeRunSweep(chk, p.Deps)
+		res2 := oomResizeRunSweep(chk, p)
 		if res2.Infra == nil || res2.Pass || !strings.Contains(res2.Why, "pod list error") {
 			t.Fatalf("expected CarryAsInfra on pod list failure, got %+v", res2)
 		}

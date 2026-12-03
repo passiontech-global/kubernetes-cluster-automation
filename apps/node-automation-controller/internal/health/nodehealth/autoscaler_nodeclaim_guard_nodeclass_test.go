@@ -113,11 +113,11 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL, got %+v", res)
 	}
@@ -143,20 +143,20 @@ func TestAutoscalerNodeClaimGuardNodeClassAndDrift(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 {
 		t.Fatalf("expected KarpenterNodeClassDegraded Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}
 
 	// Recover all -> Pass + pruned gauges.
 	for _, tSpec := range nodeClaimNodeClassTargets {
-		_ = dyn.Resource(tSpec.gvr).Delete(ctx, strings.ToLower(tSpec.kind[:3])+"-bad", metav1.DeleteOptions{})
+		_ = dyn.Resource(tSpec.gvr).Delete(t.Context(), strings.ToLower(tSpec.kind[:3])+"-bad", metav1.DeleteOptions{})
 	}
-	_ = dyn.Resource(nodeClaimGVRNodePool).Delete(ctx, "gpu-pool", metav1.DeleteOptions{})
-	_ = dyn.Resource(kube.GVRKarpenterNodeClaim).Delete(ctx, "nc-drifted-old", metav1.DeleteOptions{})
+	_ = dyn.Resource(nodeClaimGVRNodePool).Delete(t.Context(), "gpu-pool", metav1.DeleteOptions{})
+	_ = dyn.Resource(kube.GVRKarpenterNodeClaim).Delete(t.Context(), "nc-drifted-old", metav1.DeleteOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after recovery, got %+v", res2)
 	}
@@ -179,9 +179,9 @@ func TestAutoscalerNodeClaimGuardNodeClassCRDAbsentClean(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: grp, Resource: resName}, "")
 		})
 	}
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass || res.Infra != nil {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when NodeClass CRDs absent, got %+v", res)
 	}
 }

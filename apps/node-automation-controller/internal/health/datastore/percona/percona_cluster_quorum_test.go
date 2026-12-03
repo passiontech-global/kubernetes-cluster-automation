@@ -73,14 +73,15 @@ func TestPerconaDegradedQuorumPersists(t *testing.T) {
 	testutil.CleanupMetric(t, perconaClusterDegradedGauge, "PerconaXtraDBCluster", "db", "pxc-main")
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside the window must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(perconaDegradedMinAge+time.Minute))
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("degraded quorum past 20m did not fail the check")
 	}
@@ -97,11 +98,12 @@ func TestPerconaDegradedQuorumPersists(t *testing.T) {
 func TestPerconaFullSizePasses(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
-	probetest.FreezeNow(p.Deps, base)
-	probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(perconaDegradedMinAge+time.Minute))
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("full-size cluster must pass: %+v", res)
 	}
 }
@@ -112,12 +114,13 @@ func TestPerconaFullSizePasses(t *testing.T) {
 func TestPerconaSmallClusterSkipsDegraded(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(
+	p := probetest.NewDeps(cs, probetest.OpDyn(
 		pxcCluster("db", "pxc-two", 1, 2)))
-	probetest.FreezeNow(p.Deps, base)
-	probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(perconaDegradedMinAge+time.Minute))
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	// ready=1 of size=2 is degraded-by-count but below the size>=3
 	// floor — and ready<1 doesn't apply (ready=1). Pass.
 	if !res.Pass {
@@ -141,11 +144,11 @@ func TestPerconaWsrepDonorDesyncedFails(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
+	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 3, 3)))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewPerconaQuorumCheck(p))
 	if res.Pass {
 		t.Fatal("Donor/Desynced member evidence must fail the check")
 	}
@@ -173,14 +176,15 @@ func TestPerconaPatroniLeaderLock(t *testing.T) {
 	cs := fake.NewSimpleClientset(pgMember("db", "pg-main-0", "pg-main"), holderLease)
 	// No <cr>-leader Endpoints — the endpoints DCS surface is absent
 	// (vacant-by-default), the Lease's empty holder is the evidence.
-	p := testProberDyn(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first lock sighting inside the window must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(perconaPatroniLockMinAge+time.Minute))
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, base.Add(perconaPatroniLockMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("patroni leader lock past 10m did not fail the check")
 	}
@@ -198,11 +202,12 @@ func TestPerconaPatroniLeaderLock(t *testing.T) {
 func TestPerconaPatroniBothSurfacesAbsentNoLock(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset(pgMember("db", "pg-main-0", "pg-main"))
-	p := testProberDyn(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	probetest.FreezeNow(p.Deps, base)
-	probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(perconaPatroniLockMinAge+time.Minute))
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(perconaPatroniLockMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("404 on both DCS surfaces must not read as leader loss: %+v", res)
 	}
 }
@@ -219,8 +224,8 @@ func TestPerconaPatroniHeldLeasePasses(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(pgMember("db", "pg-main-0", "pg-main"), lease)
-	p := testProberDyn(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
+	if res := probetest.Drive(t, t.Context(), p, NewPerconaQuorumCheck(p)); !res.Pass {
 		t.Fatalf("a held patroni leader lease must pass: %+v", res)
 	}
 }
@@ -229,12 +234,13 @@ func TestPerconaPatroniHeldLeasePasses(t *testing.T) {
 // signature needs live operand pods to mean anything.
 func TestPerconaPatroniNoPodsNoLock(t *testing.T) {
 	cs := fake.NewSimpleClientset() // no pods, no lease objects
-	p := testProberDyn(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
+	p := probetest.NewDeps(cs, probetest.OpDyn(pgCluster("db", "pg-main")))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
-	probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(perconaPatroniLockMinAge+time.Minute))
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(perconaPatroniLockMinAge+time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no running pods must not read as a patroni lock: %+v", res)
 	}
 }
@@ -345,7 +351,7 @@ func TestPatroniLeaderVacant(t *testing.T) {
 	}
 	for _, tc := range cases {
 		got, inconclusive := check(tc.objs...).patroniLeaderVacant(
-			ctx, logr.Discard(), &probefw.SweepReport{}, tc.cr)
+			t.Context(), logr.Discard(), &probefw.SweepReport{}, tc.cr)
 		if got != tc.want || inconclusive {
 			t.Errorf("%s: patroniLeaderVacant=(%v,%v), want (%v,false)",
 				tc.name, got, inconclusive, tc.want)
@@ -373,7 +379,7 @@ func TestPatroniLeaderVacantInconclusive(t *testing.T) {
 					return true, nil, errors.New("apiserver flap")
 				})
 			c := &perconaQuorumCheck{Deps: &probefw.Deps{CS: cs}}
-			vacant, inconclusive := c.patroniLeaderVacant(ctx,
+			vacant, inconclusive := c.patroniLeaderVacant(t.Context(),
 				logr.Discard(), &probefw.SweepReport{}, pgCluster("db", "pg-main"))
 			if !inconclusive || vacant {
 				t.Fatalf("patroniLeaderVacant=(%v,%v), want (false,true)",
@@ -390,11 +396,11 @@ func TestPerconaPresenceGateSkipsPromQL(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewPerconaQuorumCheck(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when Percona absent, got %+v", res)
 	}

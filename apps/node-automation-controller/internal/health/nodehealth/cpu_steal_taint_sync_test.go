@@ -40,8 +40,8 @@ func TestCPUStealTaintsPressuredWorkerWithHeadroom(t *testing.T) {
 	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
 	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
 	if res.Pass {
 		t.Fatalf("sustained steal pressure must fail: %+v", res)
 	}
@@ -67,8 +67,9 @@ func TestCPUStealZombieHeartbeatDoesNotTaint(t *testing.T) {
 		testutil.Node("w2", corev1.ConditionTrue, nil),
 		testutil.Node("w3", corev1.ConditionTrue, nil),
 		testutil.Node("w4", corev1.ConditionTrue, nil))
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("zombie steal latch must not fail the check: %+v", res)
 	}
@@ -79,10 +80,10 @@ func TestCPUStealZombieHeartbeatDoesNotTaint(t *testing.T) {
 	// A fresh heartbeat on the same latch (same fleet, ample
 	// headroom) taints as usual.
 	w1.Status.Conditions[1].LastHeartbeatTime = metav1.NewTime(time.Now())
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, w1, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), w1, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("fresh steal latch must fail the check: %+v", res)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
@@ -138,8 +139,8 @@ func TestCPUStealSkipsTaintWithoutHeadroom(t *testing.T) {
 	w1 := stealNode("w1", corev1.ConditionTrue, 10*time.Minute)
 	w2 := stealNode("w2", corev1.ConditionTrue, 20*time.Minute)
 	cs := fake.NewSimpleClientset(w1, w2)
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
 	if res.Pass {
 		t.Fatalf("sustained steal pressure must fail: %+v", res)
 	}
@@ -156,11 +157,11 @@ func TestCPUStealUntaintsAfterClearWindow(t *testing.T) {
 	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
 	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("sustained steal pressure must fail: %+v", res)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
@@ -174,17 +175,17 @@ func TestCPUStealUntaintsAfterClearWindow(t *testing.T) {
 			w1n.Status.Conditions[i].Status = corev1.ConditionFalse
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, w1n, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), w1n, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update node status: %v", err)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("cleared pressure should pass: %+v", res)
 	}
 	if !kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
 		t.Fatal("taint lifted inside the clear window")
 	}
 	base = base.Add(11 * time.Minute)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("cleared pressure should pass: %+v", res)
 	}
 	if kube.HasTaint(testutil.GetNode(t, cs, "w1").Spec.Taints, kube.TaintCPUSteal) {
@@ -209,8 +210,8 @@ func TestCPUStealUntaintRestartResume(t *testing.T) {
 			time.Now().Add(-(cpuStealClearMinAge + time.Minute)).
 				UTC().Format(time.RFC3339) + `"}`}
 	cs := fake.NewSimpleClientset(w1)
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
 	if !res.Pass {
 		t.Fatalf("cleared pressure should pass: %+v", res)
 	}
@@ -237,8 +238,8 @@ func TestCPUStealTaintDefersUnderOpenCircuit(t *testing.T) {
 	for range 3 {
 		heal.TryAcquireTarget(CheckNameCPUStealTaintSync, "w1", now)
 	}
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
 	if res.Pass {
 		t.Fatalf("sustained steal pressure must still fail: %+v", res)
 	}
@@ -269,9 +270,10 @@ func TestCPUStealPatchInvalidatesNodesOnly(t *testing.T) {
 				nodeLists++
 				return false, nil, nil
 			})
-		p := testProber(cs)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-		sweepCtx := probefw.WithSweepSnapshot(ctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chk := chkPCpuStealTaintSyncCheck
+		sweepCtx := probefw.WithSweepSnapshot(t.Context())
 		if _, err := chk.AllPods(sweepCtx); err != nil {
 			t.Fatal(err)
 		}
@@ -329,9 +331,10 @@ func TestCPUStealPatchInvalidatesNodesOnly(t *testing.T) {
 				nodeLists++
 				return false, nil, nil
 			})
-		p := testProber(cs)
-		chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-		sweepCtx := probefw.WithSweepSnapshot(ctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPCpuStealTaintSyncCheck := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+		chk := chkPCpuStealTaintSyncCheck
+		sweepCtx := probefw.WithSweepSnapshot(t.Context())
 		if _, err := chk.AllPods(sweepCtx); err != nil {
 			t.Fatal(err)
 		}
@@ -378,8 +381,8 @@ func TestCPUStealZeroLastTransitionTimeDoesNotTaint(t *testing.T) {
 	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
 	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProber(cs)
-	res := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewCPUStealTaintSyncCheck(p))
 	if !res.Pass {
 		t.Fatalf("zero LastTransitionTime must not trigger failure/taint: %+v", res)
 	}
@@ -404,11 +407,11 @@ func TestCPUStealDryRunSuppressesTaintAndRefundsGrant(t *testing.T) {
 	w2 := testutil.Node("w2", corev1.ConditionTrue, nil)
 	w3 := testutil.Node("w3", corev1.ConditionTrue, nil)
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
 
-	chk := probetest.MustCheck[*cpuStealTaintSyncCheck](t, p)
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	chk := NewCPUStealTaintSyncCheck(p).(*cpuStealTaintSyncCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("sustained steal pressure must fail even under dry-run: %+v", res)
 	}
@@ -418,7 +421,7 @@ func TestCPUStealDryRunSuppressesTaintAndRefundsGrant(t *testing.T) {
 	if len(signals) != 1 || signals[0].Module != CheckNameCPUStealTaintSync {
 		t.Fatalf("expected 1 cpu-steal dry-run signal, got %+v", signals)
 	}
-	if proceed, _ := p.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Heals: &chk.Heals, Key: "after-dry-run", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Heals: &chk.Heals, Key: "after-dry-run", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("dry-run cpu-steal taint must refund fleet heal budget grant")
 	}
 }

@@ -141,19 +141,19 @@ func TestFARWatchdogLeaseAndStuckRemediation(t *testing.T) {
 	}
 	cs := fake.NewSimpleClientset(farPod, farLease)
 	dyn := testutil.NewDynamicClient(termFAR)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 
 	// First sweep arms first-seen; second sweep past stuckMinAge freezes + bounces leader.
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	after := base.Add(operatorStuckMinAge + time.Minute)
 	farLease.Spec.RenewTime = &metav1.MicroTime{Time: after}
-	if _, err := cs.CoordinationV1().Leases("operators").Update(ctx, farLease, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoordinationV1().Leases("operators").Update(t.Context(), farLease, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	p.Now = func() time.Time { return after }
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("wedged terminating FAR CR must fail operator-workqueue-watchdog")
 	}
@@ -214,13 +214,13 @@ func TestFluxOperatorWatchdogTargetAndPlaceholderLease(t *testing.T) {
 	}}
 	cs := fake.NewSimpleClientset(foPod, placeholderLease)
 	dyn := testutil.NewDynamicClient(staleRSet)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	p.Now = func() time.Time { return base.Add(operatorStuckMinAge + time.Minute) }
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("stale ResourceSet with live flux-operator must fail check")
 	}

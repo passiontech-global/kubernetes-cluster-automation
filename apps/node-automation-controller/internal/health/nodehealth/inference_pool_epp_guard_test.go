@@ -122,10 +122,10 @@ func TestInferencePoolEPPGuardPresenceGate(t *testing.T) {
 		coreCalls.Add(1)
 		return false, nil, nil
 	})
-	p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(testutil.DynListKinds()), NewInferencePoolEPPGuardCheck)
-	chk := probetest.MustCheck[*infEPPGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass=true when no InferencePool exists, got %+v", res)
 	}
@@ -176,11 +176,11 @@ func TestInferencePoolEPPGuardV1Alpha2ConditionsAndEndpoints(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*infEPPGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+	probetest.FreezeNow(p, now)
+	chk := NewInferencePoolEPPGuardCheck(p).(*infEPPGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on v1alpha2 Accepted=False + 0 ready endpoints + unhealthy EPP pod, got %+v", res)
 	}
@@ -223,9 +223,9 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		pDry := probetest.NewCheckProber(csDry, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
-		probetest.FreezeNow(pDry.Deps, now)
-		if res := probetest.RunCheck(ctx, pDry.Deps, probetest.MustCheck[*infEPPGuardCheck](t, pDry)); res.Pass {
+		pDry := probetest.NewDeps(csDry, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+		probetest.FreezeNow(pDry, now)
+		if res := probetest.Drive(t, t.Context(), pDry, NewInferencePoolEPPGuardCheck(pDry).(*infEPPGuardCheck)); res.Pass {
 			t.Fatal("expected FAIL under dry-run")
 		}
 		if dryEvicts.Load() != 0 {
@@ -243,9 +243,9 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		pDis := probetest.NewCheckProber(csDis, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
-		probetest.FreezeNow(pDis.Deps, now)
-		if res := probetest.RunCheck(ctx, pDis.Deps, probetest.MustCheck[*infEPPGuardCheck](t, pDis)); res.Pass {
+		pDis := probetest.NewDeps(csDis, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+		probetest.FreezeNow(pDis, now)
+		if res := probetest.Drive(t, t.Context(), pDis, NewInferencePoolEPPGuardCheck(pDis).(*infEPPGuardCheck)); res.Pass {
 			t.Fatal("expected FAIL when heal disabled")
 		}
 		if disEvicts.Load() != 0 {
@@ -262,9 +262,9 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		pLive := probetest.NewCheckProber(csLive, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
-		probetest.FreezeNow(pLive.Deps, now)
-		if res := probetest.RunCheck(ctx, pLive.Deps, probetest.MustCheck[*infEPPGuardCheck](t, pLive)); res.Pass {
+		pLive := probetest.NewDeps(csLive, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
+		probetest.FreezeNow(pLive, now)
+		if res := probetest.Drive(t, t.Context(), pLive, NewInferencePoolEPPGuardCheck(pLive).(*infEPPGuardCheck)); res.Pass {
 			t.Fatal("expected FAIL on unhealthy singleton EPP")
 		}
 		if liveEvicts.Load() != 1 {
@@ -306,22 +306,22 @@ func TestInferencePoolEPPGuardHealGatesAndPromSpike(t *testing.T) {
 		// Backend unready -> no ext_proc alert.
 		unreadyModel := infEPPMakePod("ml", "llama-0", map[string]string{"model": "llama"}, false, now.Add(-2*time.Minute), false)
 		csUnready := fake.NewSimpleClientset(svc, es, eppPod, unreadyModel)
-		pUnready := probetest.NewCheckProber(csUnready, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
+		pUnready := probetest.NewDeps(csUnready, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 		pUnready.Cfg.HTTPContent.URL = srv.URL
 		pUnready.HTTPClient = srv.Client()
-		probetest.FreezeNow(pUnready.Deps, now)
-		if res := probetest.RunCheck(ctx, pUnready.Deps, probetest.MustCheck[*infEPPGuardCheck](t, pUnready)); !res.Pass {
+		probetest.FreezeNow(pUnready, now)
+		if res := probetest.Drive(t, t.Context(), pUnready, NewInferencePoolEPPGuardCheck(pUnready).(*infEPPGuardCheck)); !res.Pass {
 			t.Fatalf("expected Pass=true when backend model pods are all Unready, got %+v", res)
 		}
 
 		// Backend ready -> ext_proc error spike FAILs.
 		readyModel := infEPPMakePod("ml", "llama-0", map[string]string{"model": "llama"}, true, now.Add(-time.Hour), false)
 		csReady := fake.NewSimpleClientset(svc, es, eppPod, readyModel)
-		pReady := probetest.NewCheckProber(csReady, testutil.NewFakeDyn(testutil.DynListKinds(), pool), NewInferencePoolEPPGuardCheck)
+		pReady := probetest.NewDeps(csReady, testutil.NewFakeDyn(testutil.DynListKinds(), pool))
 		pReady.Cfg.HTTPContent.URL = srv.URL
 		pReady.HTTPClient = srv.Client()
-		probetest.FreezeNow(pReady.Deps, now)
-		if res := probetest.RunCheck(ctx, pReady.Deps, probetest.MustCheck[*infEPPGuardCheck](t, pReady)); res.Pass {
+		probetest.FreezeNow(pReady, now)
+		if res := probetest.Drive(t, t.Context(), pReady, NewInferencePoolEPPGuardCheck(pReady).(*infEPPGuardCheck)); res.Pass {
 			t.Fatalf("expected FAIL on ext_proc error spike with Ready backend model pods")
 		}
 		if got := promtestutil.ToFloat64(infEPPDegradedGauge.WithLabelValues("ml", "llama", infEPPReasonExtProcErrors)); got != 1 {

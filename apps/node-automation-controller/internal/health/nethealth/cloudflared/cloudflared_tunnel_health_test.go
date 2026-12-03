@@ -53,23 +53,23 @@ func TestCloudflaredZeroHAConnectionsDeletesWithSibling(t *testing.T) {
 	bad := cfPod("cf", "cf-1", "10.0.0.1", owner)
 	good := cfPod("cf", "cf-2", "10.0.0.2", owner)
 	cs := fake.NewSimpleClientset(bad, good)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: cfMetricsTransport(map[string]string{
 		"10.0.0.1": "cloudflared_tunnel_ha_connections 0\n",
 		"10.0.0.2": "cloudflared_tunnel_ha_connections 4\n",
 	})}
-	chk := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first degraded sighting inside streak must pass: %+v", res)
 	}
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("persistent ha_connections=0 must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("cf").Get(ctx, "cf-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("cf").Get(t.Context(), "cf-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("dead-tunnel pod should be deleted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("cf").Get(ctx, "cf-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("cf").Get(t.Context(), "cf-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy sibling must survive: %v", err)
 	}
 }
@@ -77,12 +77,12 @@ func TestCloudflaredZeroHAConnectionsDeletesWithSibling(t *testing.T) {
 func TestCloudflaredHealthyHAConnectionsPass(t *testing.T) {
 	pod := cfPod("cf", "cf-1", "10.0.0.1", types.UID("rs-cf"))
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: cfMetricsTransport(map[string]string{
 		"10.0.0.1": "cloudflared_tunnel_ha_connections 4\n",
 	})}
-	chk := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("healthy tunnel must pass: %+v", res)
 	}
 }
@@ -100,9 +100,10 @@ func TestCfTunnelLogQUICStorm(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 			"2026-11-10T00:00:00Z ERR failed to dial to edge with quic: timeout\n", nil))
-		p := testProber(cs)
-		storm, err := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p).
-			cfTunnelLogQUICStorm(ctx, pod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+		storm, err := chk.
+			cfTunnelLogQUICStorm(t.Context(), pod)
 		if err != nil || !storm {
 			t.Fatalf("cfTunnelLogQUICStorm = (%v,%v), want (true,nil)", storm, err)
 		}
@@ -112,9 +113,10 @@ func TestCfTunnelLogQUICStorm(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 			"2026-11-10T00:00:00Z INF tunnel registered\n", nil))
-		p := testProber(cs)
-		storm, err := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p).
-			cfTunnelLogQUICStorm(ctx, pod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+		storm, err := chk.
+			cfTunnelLogQUICStorm(t.Context(), pod)
 		if err != nil || storm {
 			t.Fatalf("cfTunnelLogQUICStorm = (%v,%v), want (false,nil)", storm, err)
 		}
@@ -124,9 +126,10 @@ func TestCfTunnelLogQUICStorm(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 			"", errors.New("kubelet log read boom")))
-		p := testProber(cs)
-		storm, err := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p).
-			cfTunnelLogQUICStorm(ctx, pod)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
+		storm, err := chk.
+			cfTunnelLogQUICStorm(t.Context(), pod)
 		if err == nil || storm {
 			t.Fatalf("cfTunnelLogQUICStorm = (%v,%v), want (false,err)", storm, err)
 		}
@@ -144,18 +147,18 @@ func TestCfTunnelBufferWarningIsNotADeadTunnel(t *testing.T) {
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"2026-11-10T00:00:00Z WRN failed to sufficiently increase "+
 			"receive buffer size (expected: 7168, got: 2129)\n", nil))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	// Metrics unreachable — the transport 500s every scrape, forcing
 	// the log-tail fallback.
 	p.HTTPClient = &http.Client{Transport: cfMetricsTransport(nil)}
-	chk := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p)
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
 
 	for i := 0; i <= cfTunnelMinStreak; i++ {
-		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 			t.Fatalf("benign buffer warning must not degrade the connector (sweep %d): %+v", i, res)
 		}
 	}
-	if _, err := cs.CoreV1().Pods("cf").Get(ctx, "cf-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("cf").Get(t.Context(), "cf-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy connector must never be deleted on a benign warning: %v", err)
 	}
 }
@@ -172,11 +175,11 @@ func TestCfTunnelInconclusiveSweepKeepsStreak(t *testing.T) {
 	// Metrics channel: sweep 1 reads ha=0 for cf-1; then the channel
 	// dies for one sweep and revives.
 	metrics := map[string]string{"10.0.0.1": "cloudflared_tunnel_ha_connections 0\n"}
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: cfMetricsTransport(metrics)}
-	chk := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p)
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first degraded sighting inside streak must pass: %+v", res)
 	}
 	// Both channels die: the transport drops the body and the kubelet
@@ -184,12 +187,12 @@ func TestCfTunnelInconclusiveSweepKeepsStreak(t *testing.T) {
 	delete(metrics, "10.0.0.1")
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"", errors.New("kubelet log read boom")))
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	// Metrics revive: the second degraded sighting rides the
 	// preserved streak straight to cfTunnelMinStreak.
 	metrics["10.0.0.1"] = "cloudflared_tunnel_ha_connections 0\n"
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	if _, err := cs.CoreV1().Pods("cf").Get(ctx, "cf-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	if _, err := cs.CoreV1().Pods("cf").Get(t.Context(), "cf-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("flaky-evidence dead tunnel must still reach the streak threshold, err=%v", err)
 	}
 }
@@ -203,14 +206,14 @@ func TestCloudflaredEndpointBounceDetected(t *testing.T) {
 	testutil.CleanupMetric(t, cloudflaredEndpointBouncedTotal, "cf")
 	pod := cfPod("cf", "cf-1", "10.0.0.1", types.UID("rs-cf"))
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.HTTPClient = &http.Client{Transport: cfMetricsTransport(map[string]string{
 		"10.0.0.1": "cloudflared_tunnel_ha_connections 4\n",
 	})}
-	chk := probetest.MustCheck[*cloudflaredTunnelHealthCheck](t, p)
+	chk := NewCloudflaredTunnelHealthCheck(p).(*cloudflaredTunnelHealthCheck)
 
 	// Sweep 1: the connector arms the ledger — healthy, no bounce.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("arming sweep must pass: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(cloudflaredEndpointBouncedTotal.WithLabelValues("cf")); v != 0 {
@@ -222,10 +225,10 @@ func TestCloudflaredEndpointBounceDetected(t *testing.T) {
 	// healthy so no delete fires.
 	replaced := cfPod("cf", "cf-1", "10.0.0.1", types.UID("rs-cf"))
 	replaced.UID = "uid-replaced"
-	if _, err := cs.CoreV1().Pods("cf").Update(ctx, replaced, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("cf").Update(t.Context(), replaced, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("replace connector: %v", err)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("healthy replacement must pass: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(cloudflaredEndpointBouncedTotal.WithLabelValues("cf")); v != 1 {
@@ -233,7 +236,7 @@ func TestCloudflaredEndpointBounceDetected(t *testing.T) {
 	}
 
 	// Sweep 3: same UID — no repeat count.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("stable connector must pass: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(cloudflaredEndpointBouncedTotal.WithLabelValues("cf")); v != 1 {

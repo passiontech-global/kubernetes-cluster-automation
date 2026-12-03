@@ -111,19 +111,19 @@ func TestCSIStaleVolumeInUseDetectionAndPruning(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(readyNode, notReadyNode, pvStale, pvLive, pvcLive, pvcStale, livePod, donePod, vaStale)
-	p := probetest.NewCheckProber(cs, nil, NewCSIStaleVolumeInUseGuard)
-	chk := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
 
 	// First sweep: tracks first-seen, must pass.
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass on initial sighting, got %+v", res1)
 	}
 
 	// Second sweep at +16m: confirmed stale, fails + emits gauge + event.
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure after >=15m, got Pass")
 	}
@@ -138,7 +138,7 @@ func TestCSIStaleVolumeInUseDetectionAndPruning(t *testing.T) {
 		t.Fatal("mounted live volume must not emit stale gauge")
 	}
 
-	evs, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != csiStaleVolumeEventReason {
 		t.Fatalf("expected 1 %s event, got %d err=%v", csiStaleVolumeEventReason, len(evs.Items), err)
 	}
@@ -147,10 +147,10 @@ func TestCSIStaleVolumeInUseDetectionAndPruning(t *testing.T) {
 	nCopy := readyNode.DeepCopy()
 	nCopy.Status.VolumesAttached = []corev1.AttachedVolume{{Name: "kubernetes.io/csi/ebs.csi.aws.com^vol-live"}}
 	nCopy.Status.VolumesInUse = []corev1.UniqueVolumeName{"kubernetes.io/csi/ebs.csi.aws.com^vol-live"}
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, nCopy, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), nCopy, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if !res3.Pass {
 		t.Fatalf("expected Pass after stale volume cleared, got %+v", res3)
 	}
@@ -209,49 +209,49 @@ func TestCSIStaleVolumeInUseOptInHealBounceCapAndBreaker(t *testing.T) {
 	// Explicit opt-out (env gate false): observe-only, no pod deleted.
 	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "false")
 	csDefault := fake.NewSimpleClientset(objs...)
-	pDef := probetest.NewCheckProber(csDefault, nil, NewCSIStaleVolumeInUseGuard)
-	chkDef := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, pDef)
+	pDef := probetest.NewDeps(csDefault, probetest.OpDyn())
+	chkDef := NewCSIStaleVolumeInUseGuard(pDef).(*csiStaleVolumeInUseGuardCheck)
 	if chkDef.bounceEnabled {
 		t.Fatal("expected bounceEnabled=false when opted out")
 	}
-	probetest.FreezeNow(pDef.Deps, base)
-	_ = probetest.RunCheck(ctx, pDef.Deps, chkDef)
-	probetest.FreezeNow(pDef.Deps, base.Add(16*time.Minute))
-	_ = probetest.RunCheck(ctx, pDef.Deps, chkDef)
-	if _, err := csDefault.CoreV1().Pods("kube-system").Get(ctx, "ebs-csi-node-1", metav1.GetOptions{}); err != nil {
+	probetest.FreezeNow(pDef, base)
+	_ = probetest.Drive(t, t.Context(), pDef, chkDef)
+	probetest.FreezeNow(pDef, base.Add(16*time.Minute))
+	_ = probetest.Drive(t, t.Context(), pDef, chkDef)
+	if _, err := csDefault.CoreV1().Pods("kube-system").Get(t.Context(), "ebs-csi-node-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("explicit gate=false must not delete CSI pod: %v", err)
 	}
 
 	// Default-on (unset): bounces at most 1 pod per sweep (cap=1).
 	t.Setenv("NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED", "")
 	cs := fake.NewSimpleClientset(objs...)
-	p := probetest.NewCheckProber(cs, nil, NewCSIStaleVolumeInUseGuard)
-	chk := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
 	if !chk.bounceEnabled {
 		t.Fatal("expected NODE_AUTOMATION_CSI_STALE_VOLUME_BOUNCE_ENABLED default true")
 	}
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "ebs-csi-node-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "ebs-csi-node-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ebs-csi-node-1 bounced, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "ceph-csi-node-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "ceph-csi-node-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected ceph-csi-node-2 deferred by cap=1/sweep, got err=%v", err)
 	}
 
 	// Recreate ebs-csi-node-1: within 1h cooldown + TargetBreaker(1), must NOT re-bounce on worker-1;
 	// instead cap allows worker-2 to bounce on the next sweep!
-	_, _ = cs.CoreV1().Pods("kube-system").Create(ctx, makeCSIPod("kube-system", "ebs-csi-node-1-new", "worker-1", "ebs.csi.aws.com"), metav1.CreateOptions{})
-	probetest.FreezeNow(p.Deps, base.Add(30*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "ebs-csi-node-1-new", metav1.GetOptions{}); err != nil {
+	_, _ = cs.CoreV1().Pods("kube-system").Create(t.Context(), makeCSIPod("kube-system", "ebs-csi-node-1-new", "worker-1", "ebs.csi.aws.com"), metav1.CreateOptions{})
+	probetest.FreezeNow(p, base.Add(30*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "ebs-csi-node-1-new", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected worker-1 protected by cooldown/breaker, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "ceph-csi-node-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "ceph-csi-node-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ceph-csi-node-2 bounced on second sweep, got err=%v", err)
 	}
 }
@@ -346,19 +346,19 @@ func TestCSIStaleVolumeInUseSkipsNonDSPodsAndControllerAttachStates(t *testing.T
 	}
 
 	cs := fake.NewSimpleClientset(nodeNonDS, nonDSControllerPod, nodeAttachedOnly, dsPod2, nodeVAAttached, pvVA, vaAttached, dsPod3)
-	p := probetest.NewCheckProber(cs, nil, NewCSIStaleVolumeInUseGuard)
-	chk := probetest.MustCheck[*csiStaleVolumeInUseGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewCSIStaleVolumeInUseGuard(p).(*csiStaleVolumeInUseGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected findings reported even when bounce is skipped")
 	}
 
 	for _, kept := range []string{"ebs-csi-controller-0", "ebs-csi-node-2", "ebs-csi-node-3"} {
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
 			t.Fatalf("pod %s must NOT be bounced: %v", kept, err)
 		}
 	}

@@ -31,10 +31,10 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
 		}
 		cs := fake.NewSimpleClientset(bm)
-		p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-		chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+		chk := chkPSpotTermCoordGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true on bare-metal node, got %+v", res)
 		}
@@ -57,10 +57,10 @@ func TestSpotTerminationCoordGuardPresenceGate(t *testing.T) {
 		azN := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "az-1"}, Spec: corev1.NodeSpec{ProviderID: "azure:///subscriptions/sub/vm"}}
 
 		cs := fake.NewSimpleClientset(awsN, gceN, azN)
-		p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-		chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPSpotTermCoordGuardCheck := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
+		chk := chkPSpotTermCoordGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass=true when no active spot signals, got %+v", res)
 		}
@@ -120,18 +120,18 @@ func TestSpotTerminationCoordGuardStampsMaintenanceAndRecovers(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(nTaint, nFresh, nLabel)
-	p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected Fail (active reporting) while spot termination signals are present")
 	}
 
 	wantStamp := base.Add(5 * time.Minute).UTC().Format(time.RFC3339)
 	for _, name := range []string{"aws-spot-1", "gce-spot-2"} {
-		got, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		got, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get %s: %v", name, err)
 		}
@@ -144,46 +144,46 @@ func TestSpotTerminationCoordGuardStampsMaintenanceAndRecovers(t *testing.T) {
 	}
 
 	// az-spot-fresh had >1m remaining, so its timestamp must remain untouched (+3m).
-	gotFresh, _ := cs.CoreV1().Nodes().Get(ctx, "az-spot-fresh", metav1.GetOptions{})
+	gotFresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "az-spot-fresh", metav1.GetOptions{})
 	if gotFresh.Annotations[nodecond.AnnoClusterMaintenanceUntil] != base.Add(3*time.Minute).UTC().Format(time.RFC3339) {
 		t.Fatalf("fresh maintenance window should not be overwritten, got %q", gotFresh.Annotations[nodecond.AnnoClusterMaintenanceUntil])
 	}
 
-	evs, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 2 || evs.Items[0].Reason != spotTermEventCoordinated {
 		t.Fatalf("expected 2 %s events, got %d", spotTermEventCoordinated, len(evs.Items))
 	}
 
 	// Cooldown check: even if annotation is stripped within 5m, cooldown prevents re-patch at +2m.
-	gotAWS, _ := cs.CoreV1().Nodes().Get(ctx, "aws-spot-1", metav1.GetOptions{})
+	gotAWS, _ := cs.CoreV1().Nodes().Get(t.Context(), "aws-spot-1", metav1.GetOptions{})
 	delete(gotAWS.Annotations, nodecond.AnnoClusterMaintenanceUntil)
-	_, _ = cs.CoreV1().Nodes().Update(ctx, gotAWS, metav1.UpdateOptions{})
-	probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	gotAWS, _ = cs.CoreV1().Nodes().Get(ctx, "aws-spot-1", metav1.GetOptions{})
+	_, _ = cs.CoreV1().Nodes().Update(t.Context(), gotAWS, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	gotAWS, _ = cs.CoreV1().Nodes().Get(t.Context(), "aws-spot-1", metav1.GetOptions{})
 	if gotAWS.Annotations[nodecond.AnnoClusterMaintenanceUntil] != "" {
 		t.Fatalf("expected 5m cooldown to block re-stamp at +2m, got %q", gotAWS.Annotations[nodecond.AnnoClusterMaintenanceUntil])
 	}
 
 	// At +5m cooldown expired -> re-stamps aws-spot-1 and az-spot-fresh (whose +3m stamp is now expired).
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	wantStamp2 := base.Add(10 * time.Minute).UTC().Format(time.RFC3339)
-	gotAWS, _ = cs.CoreV1().Nodes().Get(ctx, "aws-spot-1", metav1.GetOptions{})
+	gotAWS, _ = cs.CoreV1().Nodes().Get(t.Context(), "aws-spot-1", metav1.GetOptions{})
 	if gotAWS.Annotations[nodecond.AnnoClusterMaintenanceUntil] != wantStamp2 {
 		t.Fatalf("expected re-stamp %q after cooldown, got %q", wantStamp2, gotAWS.Annotations[nodecond.AnnoClusterMaintenanceUntil])
 	}
 
 	// Remove all spot signals -> Pass + pruned gauges.
 	for _, name := range []string{"aws-spot-1", "az-spot-fresh", "gce-spot-2"} {
-		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		n.Spec.Taints = nil
 		delete(n.Labels, "node.kubernetes.io/spot-termination")
 		n.Status.Conditions = nil
-		_, _ = cs.CoreV1().Nodes().Update(ctx, n, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Nodes().Update(t.Context(), n, metav1.UpdateOptions{})
 	}
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after spot signals cleared, got %+v", res)
 	}
@@ -222,16 +222,16 @@ func TestSpotTerminationCoordGuardDryRun(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(nOptOut, nForce)
-	p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
 
-	res := probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)
+	res := probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, chk)
 	if res.Pass {
 		t.Fatal("expected Fail reporting active spot termination even in dry-run")
 	}
 	for _, name := range []string{"aws-dry-1", "aws-dry-2"} {
-		got, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != "" {
 			t.Fatalf("dry-run must NOT stamp %s on %s", nodecond.AnnoClusterMaintenanceUntil, name)
 		}
@@ -304,16 +304,16 @@ func TestSpotTerminationCoordGuardConditionFreshness(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(nStaleHB, nZero, nStaleTransition, nFreshHB, nFreshTransition)
-	p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected Fail with nil Infra for fresh nodes, got %+v", res)
 	}
 	for _, staleName := range []string{"aws-stale-hb", "aws-zero-ts", "aws-stale-trans"} {
-		got, _ := cs.CoreV1().Nodes().Get(ctx, staleName, metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), staleName, metav1.GetOptions{})
 		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != "" {
 			t.Fatalf("stale condition on %s must NOT stamp maintenance annotation", staleName)
 		}
@@ -323,7 +323,7 @@ func TestSpotTerminationCoordGuardConditionFreshness(t *testing.T) {
 	}
 	wantStamp := base.Add(5 * time.Minute).UTC().Format(time.RFC3339)
 	for _, freshName := range []string{"aws-fresh-hb", "aws-fresh-trans"} {
-		got, _ := cs.CoreV1().Nodes().Get(ctx, freshName, metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), freshName, metav1.GetOptions{})
 		if got.Annotations[nodecond.AnnoClusterMaintenanceUntil] != wantStamp {
 			t.Fatalf("fresh condition on %s annotation = %q, want %q", freshName, got.Annotations[nodecond.AnnoClusterMaintenanceUntil], wantStamp)
 		}
@@ -360,11 +360,11 @@ func TestSpotTerminationCoordGuardAbsorbs403_404_409(t *testing.T) {
 			cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, tc.err
 			})
-			p := probetest.NewCheckProber(cs, nil, NewSpotTerminationCoordGuardCheck)
-			probetest.FreezeNow(p.Deps, base)
-			chk := probetest.MustCheck[*spotTermCoordGuardCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			probetest.FreezeNow(p, base)
+			chk := NewSpotTerminationCoordGuardCheck(p).(*spotTermCoordGuardCheck)
 
-			res := probetest.RunCheck(ctx, p.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Infra != nil {
 				t.Fatalf("expected %s to be absorbed cleanly without InfraErr, got %v", tc.name, res.Infra)
 			}

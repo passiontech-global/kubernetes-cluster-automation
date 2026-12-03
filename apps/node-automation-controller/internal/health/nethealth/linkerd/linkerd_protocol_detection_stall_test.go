@@ -38,16 +38,16 @@ func TestLinkerdOpaquePortsHealPatchesTemplateAndRolls(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "cache-0", []int32{6379, 8080}, "", "")
 	setPodOwnerStatefulSet(pod, "cache")
 	cs := fake.NewSimpleClientset(sts, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
 	if res.Pass {
 		t.Fatalf("unannotated binary port must fail: %+v", res)
 	}
 	if !strings.Contains(res.Why, "6379") {
 		t.Fatalf("why missing port diagnostics: %q", res.Why)
 	}
-	got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "cache", metav1.GetOptions{})
+	got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "cache", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestLinkerdOpaquePortsHealPatchesTemplateAndRolls(t *testing.T) {
 		t.Fatalf("template opaque-ports = %q, want 6379",
 			got.Spec.Template.Annotations["config.linkerd.io/opaque-ports"])
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "cache-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "cache-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod must NOT be mass-deleted — the controller rolls it: %v", err)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_opaque_port_missing",
@@ -75,13 +75,13 @@ func TestLinkerdOpaquePortsCoveredTemplateDeletesPod(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "cache-0", []int32{6379, 8080}, "", "")
 	setPodOwnerStatefulSet(pod, "cache")
 	cs := fake.NewSimpleClientset(sts, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
 	if res.Pass {
 		t.Fatalf("stale pre-rollout pod must still fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "cache-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "cache-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("covered-template pod should be re-rolled, err=%v", err)
 	}
 }
@@ -89,8 +89,8 @@ func TestLinkerdOpaquePortsCoveredTemplateDeletesPod(t *testing.T) {
 func TestLinkerdOpaquePortsAnnotatedPasses(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "cache-0", []int32{6379}, "6379", "")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); !res.Pass {
 		t.Fatalf("annotated port must pass: %+v", res)
 	}
 }
@@ -98,8 +98,8 @@ func TestLinkerdOpaquePortsAnnotatedPasses(t *testing.T) {
 func TestLinkerdSkipInboundCoversPort(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "cache-0", []int32{6379}, "", "6379")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); !res.Pass {
 		t.Fatalf("skip-inbound-ports must cover the port: %+v", res)
 	}
 }
@@ -111,8 +111,8 @@ func TestLinkerdSkipOutboundCoversPort(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "pgbouncer-0", []int32{5432}, "", "")
 	pod.Annotations["config.linkerd.io/skip-outbound-ports"] = "5432"
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); !res.Pass {
 		t.Fatalf("skip-outbound-ports must cover the port: %+v", res)
 	}
 }
@@ -125,12 +125,12 @@ func TestLinkerdTemplatePatchStampsWorkload(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "web")
 	cs := fake.NewSimpleClientset(dep, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatalf("unannotated binary port must fail: %+v", res)
 	}
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,20 +157,20 @@ func TestLinkerdGitOpsDriftNotRepatch(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "web")
 	cs := fake.NewSimpleClientset(dep, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
 	if res.Pass {
 		t.Fatal("drifted GitOps workload must still fail (ports missing)")
 	}
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, patched := got.Spec.Template.Annotations["config.linkerd.io/opaque-ports"]; patched {
 		t.Fatal("GitOps-managed drifted template was re-patched — revert fight")
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted while GitOps owns the template — rollout fight")
 	}
 	m := probetest.FindMetric(t, "node_automation_linkerd_gitops_opaque_drift",
@@ -194,9 +194,9 @@ func TestLinkerdGitOpsDriftArgoCD(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "web")
 	cs := fake.NewSimpleClientset(dep, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatal("drifted GitOps workload must fail")
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_gitops_opaque_drift",
@@ -216,12 +216,12 @@ func TestLinkerdNonGitOpsRevertHonorsCooldown(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "web")
 	cs := fake.NewSimpleClientset(dep, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatal("reverted workload must still fail (ports missing)")
 	}
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,12 +246,12 @@ func TestLinkerdStaleStampAllowsRepatch(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "web")
 	cs := fake.NewSimpleClientset(dep, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatal("unannotated binary port must fail")
 	}
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,8 +263,8 @@ func TestLinkerdStaleStampAllowsRepatch(t *testing.T) {
 func TestLinkerdNonBinaryPortPasses(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "web-0", []int32{8080, 9090}, "", "")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); !res.Pass {
 		t.Fatalf("non-binary ports must pass: %+v", res)
 	}
 }
@@ -298,13 +298,13 @@ func TestLinkerdTemplatePatchPatchesRollout(t *testing.T) {
 			Name: "api", UID: "uid-rollout", Controller: ptr.To(true)}},
 	}}
 	cs := fake.NewSimpleClientset(pod, rs)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p)); res.Pass {
 		t.Fatalf("unannotated Rollout binary port must fail: %+v", res)
 	}
 	got, err := dyn.Resource(kube.GVRArgoRollout).Namespace("apps").
-		Get(ctx, "api", metav1.GetOptions{})
+		Get(t.Context(), "api", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,13 +355,13 @@ func TestLinkerdOpaquePortsSecondStalledPodSpendsOneToken(t *testing.T) {
 	podB := meshedPodWithPorts("apps", "web-abc12-x2", []int32{5432}, "", "")
 	setPodOwnerDeployment(podB, "web")
 	cs := fake.NewSimpleClientset(dep, podA, podB)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 	// Under a sweep snapshot the Deployment census memoizes — the
 	// serial sweep reads no apiserver echo of pod A's patch, exactly
 	// the production shape this pins.
-	sweepCtx := probefw.WithSweepSnapshot(ctx)
+	sweepCtx := probefw.WithSweepSnapshot(t.Context())
 	if res := chk.Run(sweepCtx); res.Pass {
 		t.Fatalf("stalled pods must fail: %+v", res)
 	}
@@ -396,13 +396,13 @@ func TestLinkerdOpaquePortsMirrorCoversSecondReplicaSet(t *testing.T) {
 		replicaSetOf("apps", "web-abc12", "web"),
 		replicaSetOf("apps", "web-def34", "web"),
 		podA, podB)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
 	// Under a sweep snapshot the Deployment census memoizes — the
 	// second RS's pod must be judged against the mirrored in-memory
 	// annotation, not a fresh apiserver read.
-	sweepCtx := probefw.WithSweepSnapshot(ctx)
-	if res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(sweepCtx); res.Pass {
+	sweepCtx := probefw.WithSweepSnapshot(t.Context())
+	if res := NewLinkerdProtocolDetectionStallCheck(p).Run(sweepCtx); res.Pass {
 		t.Fatalf("stalled pods must fail: %+v", res)
 	}
 	patches := 0
@@ -415,11 +415,11 @@ func TestLinkerdOpaquePortsMirrorCoversSecondReplicaSet(t *testing.T) {
 		t.Fatalf("deployment patches = %d, want exactly 1 — the mirrored annotation must cover the second RS's pod", patches)
 	}
 	if _, err := cs.CoreV1().Pods("apps").
-		Get(ctx, podB.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), podB.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("stale second-RS pod should be re-rolled on the covered template, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("apps").
-		Get(ctx, podA.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), podA.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("the patch-path pod must stay running (workload controller rolls it): %v", err)
 	}
 }
@@ -521,13 +521,13 @@ func TestLinkerdOpaquePortsHealPatchesDaemonSetTemplate(t *testing.T) {
 	pod := meshedPodWithPorts("kube-system", "linkerd-cni-abc", []int32{6379, 8080}, "", "")
 	setPodOwnerDaemonSet(pod, "linkerd-cni")
 	cs := fake.NewSimpleClientset(ds, pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdProtocolDetectionStallCheck(p))
 	if res.Pass {
 		t.Fatalf("unannotated binary port must fail: %+v", res)
 	}
-	got, err := cs.AppsV1().DaemonSets("kube-system").Get(ctx, "linkerd-cni", metav1.GetOptions{})
+	got, err := cs.AppsV1().DaemonSets("kube-system").Get(t.Context(), "linkerd-cni", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +535,7 @@ func TestLinkerdOpaquePortsHealPatchesDaemonSetTemplate(t *testing.T) {
 		t.Fatalf("daemonset template opaque-ports = %q, want 6379",
 			got.Spec.Template.Annotations["config.linkerd.io/opaque-ports"])
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "linkerd-cni-abc", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "linkerd-cni-abc", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod must NOT be mass-deleted — the controller rolls it: %v", err)
 	}
 }
@@ -579,10 +579,10 @@ func TestLinkerdOpaquePortsUncoveredTemplateNoCooldownStamp(t *testing.T) {
 	pod := meshedPodWithPorts("apps", "orphan-abc12-x1", []int32{5432}, "", "")
 	setPodOwnerDeployment(pod, "missing-web")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("stalled pod must fail: %+v", res)
 	}
 	key := probefw.SelfHealKey(CheckNameLinkerdOpaqueStall, "apps/missing-web")
@@ -591,7 +591,7 @@ func TestLinkerdOpaquePortsUncoveredTemplateNoCooldownStamp(t *testing.T) {
 	}
 	// The grant was refunded: a second sweep re-evaluates instead of
 	// being budget-starved by the first refusal.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("second sweep must still fail (re-evaluated, not cooled down): %+v", res)
 	}
 }

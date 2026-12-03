@@ -103,24 +103,20 @@ func TestCronJobAllowRunawayDetectAndObserve(t *testing.T) {
 	chk := NewCronJobAllowRunawayGuard(d)
 
 	// Sweep 1: arm window -> Pass.
-	sctx1 := probetest.SweepCtx(ctx, d)
-	res1 := chk.Run(sctx1)
-	probetest.VerifySweep(sctx1)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
 	if !res1.Pass {
 		t.Fatalf("first sweep inside 30m window must pass: %+v", res1)
 	}
 
 	// Sweep 2 at +20m: still < 30m -> Pass.
 	probetest.FreezeNow(d, base.Add(20*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 		t.Fatalf("sweep at 20m must pass: %+v", res)
 	}
 
 	// Sweep 3 at +31m: flags FAIL + gauge=1 + 1 Warning Event.
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
-	sctx3 := probetest.SweepCtx(ctx, d)
-	res3 := chk.Run(sctx3)
-	probetest.VerifySweep(sctx3)
+	res3 := probetest.Drive(t, t.Context(), d, chk)
 	if res3.Pass {
 		t.Fatal("expected FAIL at >= 30m")
 	}
@@ -135,8 +131,8 @@ func TestCronJobAllowRunawayDetectAndObserve(t *testing.T) {
 
 	// Sweep 4 at +40m: Warning Event remains deduped (1 event total).
 	probetest.FreezeNow(d, base.Add(40*time.Minute))
-	chk.Run(probetest.SweepCtx(ctx, d))
-	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	probetest.Drive(t, t.Context(), d, chk)
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 1 || evs.Items[0].Reason != cjAllowEventReason {
 		t.Fatalf("expected 1 deduped Warning Event, got %+v", evs.Items)
 	}
@@ -165,23 +161,21 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewCronJobAllowRunawayGuard(d)
 
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		sctx := probetest.SweepCtx(ctx, d)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
 		}
 
 		// Oldest 3 owned jobs (j-1, j-2, j-3) deleted; newest 2 (j-4, j-5) + foreign kept.
 		for _, gone := range []string{"j-1", "j-2", "j-3"} {
-			if _, err := cs.BatchV1().Jobs("apps").Get(ctx, gone, metav1.GetOptions{}); err == nil {
+			if _, err := cs.BatchV1().Jobs("apps").Get(t.Context(), gone, metav1.GetOptions{}); err == nil {
 				t.Fatalf("expected old excess job %s to be deleted", gone)
 			}
 		}
 		for _, kept := range []string{"j-4", "j-5", "j-foreign"} {
-			if _, err := cs.BatchV1().Jobs("apps").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+			if _, err := cs.BatchV1().Jobs("apps").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
 				t.Fatalf("expected job %s to be kept: %v", kept, err)
 			}
 		}
@@ -220,9 +214,9 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		probetest.FreezeNow(dMaint, base)
 		chk := NewCronJobAllowRunawayGuard(dMaint)
 
-		chk.Run(probetest.SweepCtx(ctx, dMaint))
+		probetest.Drive(t, t.Context(), dMaint, chk)
 		probetest.FreezeNow(dMaint, base.Add(31*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, dMaint))
+		probetest.Drive(t, t.Context(), dMaint, chk)
 		if deleted != 0 {
 			t.Fatalf("maintenance hold allowed %d job deletes", deleted)
 		}
@@ -231,7 +225,7 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		d := probetest.NewDeps(cs, probetest.OpDyn())
 		probetest.FreezeNow(d, base.Add(32*time.Minute))
 		chk.(*cjAllowRunawayGuardCheck).Deps = d
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 		if deleted != cjAllowMaxDeletesPerSweep {
 			t.Fatalf("deleted = %d, want cap %d", deleted, cjAllowMaxDeletesPerSweep)
 		}
@@ -250,9 +244,9 @@ func TestCronJobAllowRunawayOptInHealKeepsNewestTwo(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewCronJobAllowRunawayGuard(d)
 
-		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected Infra error when AllJobs fails, got %+v", res)
 		}

@@ -35,12 +35,12 @@ func TestObservabilityPipelineGuard(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("degraded pipeline must fail the check")
 		}
@@ -52,7 +52,7 @@ func TestObservabilityPipelineGuard(t *testing.T) {
 		if obsPipelineDegradedGauge.DeleteLabelValues("prometheus_tsdb_wal") {
 			t.Fatal("quiet counter flagged degraded")
 		}
-		evs, err := cs.EventsV1().Events("prometheus-operator").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("prometheus-operator").List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,10 +74,11 @@ func TestObservabilityPipelineGuard(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 		if !res.Pass {
 			t.Fatalf("healthy pipeline must pass: %+v", res)
 		}
@@ -99,10 +100,11 @@ func TestObservabilityPipelineGuard(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 		if res.Pass {
 			t.Fatal("dropped notifications + zero discovered alertmanagers must fail the check")
 		}
@@ -114,7 +116,7 @@ func TestObservabilityPipelineGuard(t *testing.T) {
 		if obsPipelineDegradedGauge.DeleteLabelValues("prometheus_tsdb_wal") {
 			t.Fatal("quiet counter flagged degraded")
 		}
-		evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,8 +158,8 @@ func TestOnePasswordConnectSyncProbe(t *testing.T) {
 		},
 	}
 	cs := fake.NewSimpleClientset(degraded, healthy)
-	p := testProber(cs)
-	res := probetest.MustCheck[*onePasswordConnectSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewOnePasswordConnectSyncCheck(p))
 	if res.Pass {
 		t.Fatal("degraded connect-sync must fail the check")
 	}
@@ -189,13 +191,13 @@ func TestObservabilityPipelineEventPrunedOnRecovery(t *testing.T) {
 		return nil // heartbeat absent — degraded
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+	chk := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 
 	// Episode 1 — degraded: one Warning Event, marker armed.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("degraded pipeline must fail")
 	}
 	if !chk.evented.Has("watchdog_heartbeat") {
@@ -204,7 +206,7 @@ func TestObservabilityPipelineEventPrunedOnRecovery(t *testing.T) {
 	// Inconclusive cycle (query error) — the marker must NOT be
 	// pruned (a flap must not re-page the same episode).
 	p.HTTPClient = failingHTTPClient(t)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("inconclusive cycle must not pass")
 	}
 	if !chk.evented.Has("watchdog_heartbeat") {
@@ -213,7 +215,7 @@ func TestObservabilityPipelineEventPrunedOnRecovery(t *testing.T) {
 	p.HTTPClient = srv.Client()
 	// Recovery — conclusive healthy cycle prunes the marker.
 	healthy.Store(true)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("healthy pipeline must pass: %+v", res)
 	}
 	if chk.evented.Has("watchdog_heartbeat") {
@@ -221,10 +223,10 @@ func TestObservabilityPipelineEventPrunedOnRecovery(t *testing.T) {
 	}
 	// Relapse — a FRESH event is emitted (marker re-armed).
 	healthy.Store(false)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("relapsed pipeline must fail")
 	}
-	evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,12 +259,12 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 			Namespace: obsVMEventNS, Name: "vmstorage-victoria-metrics-k8s-stack-0",
 		}}
 		cs := fake.NewSimpleClientset(vmStoragePod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("degraded VM pipeline must fail the check")
 		}
@@ -280,7 +282,7 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 		}
 		mu.Unlock()
 
-		evs, err := cs.EventsV1().Events(obsVMEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,12 +318,12 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 			Namespace: obsVMEventNS, Name: "vmsingle-victoria-metrics-k8s-stack-0",
 		}}
 		cs := fake.NewSimpleClientset(vmSinglePod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("degraded VMSingle pipeline must fail the check")
 		}
@@ -331,7 +333,7 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 		if !obsPipelineDegradedGauge.DeleteLabelValues("vmagent_scrapes_failed") {
 			t.Fatal("missing degraded series for vmagent_scrapes_failed")
 		}
-		evs, err := cs.EventsV1().Events(obsVMEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -361,10 +363,11 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 		if !res.Pass {
 			t.Fatalf("below-threshold vmagent scrape noise must pass: %+v", res)
 		}
@@ -390,10 +393,11 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 			}
 			return nil
 		})
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 		if !res.Pass {
 			t.Fatalf("healthy VM pipeline must pass: %+v", res)
 		}
@@ -430,18 +434,19 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 				Labels: map[string]string{labelPlatformTier: "platform"},
 			}},
 		)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
 
-		res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 		if !res.Pass {
 			t.Fatalf("tenant-only vmagent_scrapes_failed must not degrade platform pipeline: %+v", res)
 		}
 		if obsPipelineDegradedGauge.DeleteLabelValues("vmagent_scrapes_failed") {
 			t.Fatal("tenant-only scrape failures wrongly emitted vmagent_scrapes_failed degraded gauge")
 		}
-		evs, err := cs.EventsV1().Events(obsVMEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -504,11 +509,12 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 						Name: "unlabeled-ns",
 					}},
 				)
-				p := testProber(cs)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 				p.Cfg.HTTPContent.URL = srv.URL + "/health"
 				p.HTTPClient = srv.Client()
 
-				res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+				res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 				if res.Pass {
 					t.Fatalf("case %q must still degrade pipeline", tc.name)
 				}
@@ -540,11 +546,12 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 					Labels: map[string]string{labelPlatformTier: tierTenant},
 				}},
 			)
-			p := testProber(cs)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 			p.Cfg.HTTPContent.URL = srv.URL + "/health"
 			p.HTTPClient = srv.Client()
 
-			res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 			if res.Pass {
 				t.Fatal("empty up==0 result must fail closed and still degrade")
 			}
@@ -585,11 +592,12 @@ func TestObservabilityPipelineGuardVictoriaMetrics(t *testing.T) {
 					Labels: map[string]string{labelPlatformTier: tierTenant},
 				}},
 			)
-			p := testProber(cs)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 			p.Cfg.HTTPContent.URL = srv.URL + "/health"
 			p.HTTPClient = client
 
-			res := probetest.MustCheck[*observabilityPipelineCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, chkPObservabilityPipelineCheck)
 			if res.Pass {
 				t.Fatal("up==0 query error must fail closed and still degrade")
 			}
@@ -635,13 +643,13 @@ func TestObservabilityPipelineAllDownNoProbeStorm(t *testing.T) {
 			}, nil
 		})}
 
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
 		p.Cfg.ObsBackendMode = promq.ObsBackendAuto
 		p.HTTPClient = client
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL when all endpoints return 503, got %+v", res)
 		}
@@ -689,13 +697,13 @@ func TestObservabilityPipelineAllDownNoProbeStorm(t *testing.T) {
 			return nil, fmt.Errorf("connect timeout: %s", r.URL.Host)
 		})}
 
-		p := testProber(fake.NewSimpleClientset())
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent = probefw.HTTPContentConfig{AutoDetect: true}
 		p.Cfg.ObsBackendMode = promq.ObsBackendAuto
 		p.HTTPClient = client
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL when all endpoints timeout, got %+v", res)
 		}
@@ -705,7 +713,7 @@ func TestObservabilityPipelineAllDownNoProbeStorm(t *testing.T) {
 
 		// Recovery on next sweep without needing InvalidateAutoDetectCache.
 		vmHealthy.Store(true)
-		res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res2.Pass {
 			t.Fatalf("expected recovery on sweep 2 once VMAuth is healthy, got %+v", res2)
 		}
@@ -719,10 +727,10 @@ func (f obsRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f
 func TestObservabilityPipelinePromUnconfiguredVsCircuitOpen(t *testing.T) {
 	// Unconfigured Prometheus -> clean skip without InfraErr.
 	cs := fake.NewSimpleClientset()
-	pUnconf := testProber(cs)
+	pUnconf := probetest.NewDeps(cs, probetest.OpDyn())
 	pUnconf.Cfg.HTTPContent.URL = ""
-	chkUnconf := probetest.MustCheck[*observabilityPipelineCheck](t, pUnconf)
-	if res := chkUnconf.Run(probetest.SweepCtx(ctx, chkUnconf.Deps)); !res.Pass || res.Infra != nil {
+	chkUnconf := NewObservabilityPipelineGuardCheck(pUnconf).(*observabilityPipelineCheck)
+	if res := probetest.Drive(t, t.Context(), chkUnconf.Deps, chkUnconf); !res.Pass || res.Infra != nil {
 		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
 	}
 
@@ -736,11 +744,11 @@ func TestObservabilityPipelinePromUnconfiguredVsCircuitOpen(t *testing.T) {
 		}
 		return nil
 	})
-	p := testProber(fake.NewSimpleClientset())
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("expected degraded FAIL when Watchdog missing, got %+v", res)
 	}
 
@@ -758,7 +766,7 @@ func TestObservabilityPipelinePromUnconfiguredVsCircuitOpen(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctx, "up{o=\""+string(rune('a'+i))+"\"}")
 	}

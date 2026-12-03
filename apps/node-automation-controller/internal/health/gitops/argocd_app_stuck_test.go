@@ -38,8 +38,8 @@ func TestArgoCDAppStuckSkipsWhenCRDAbsent(t *testing.T) {
 				schema.GroupResource{Group: "argoproj.io", Resource: "applications"}, "")
 		})
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, dyn)
+	if res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p)); !res.Pass {
 		t.Fatalf("absent Application CRD must pass: %+v", res)
 	}
 }
@@ -48,16 +48,17 @@ func TestArgoCDAppStuckProgressingRefreshPatch(t *testing.T) {
 	app := argoCDApplication("argocd", "my-app", "Progressing")
 	dyn := testutil.NewDynamicClient(app)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
 	// First sighting stamps the first-seen ledger — still inside 45m.
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("young Progressing app must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("Progressing >45m must fail: %+v", res)
 	}
@@ -65,7 +66,7 @@ func TestArgoCDAppStuckProgressingRefreshPatch(t *testing.T) {
 		t.Fatalf("why missing app: %q", res.Why)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "my-app", metav1.GetOptions{})
+		Get(t.Context(), "my-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,19 +99,20 @@ func TestArgoCDAppStuckSkipsDownscaledWorkload(t *testing.T) {
 		Spec: appsv1.DeploymentSpec{Replicas: &zero},
 	}
 	cs := fake.NewSimpleClientset(dep)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-only app must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-only app must still pass past the window: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "night-app", metav1.GetOptions{})
+		Get(t.Context(), "night-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,19 +149,20 @@ func TestArgoCDAppStuckSkipsDownscaledRollout(t *testing.T) {
 	dyn := testutil.NewFakeDyn(kinds, app,
 		&unstructured.Unstructured{Object: rollout})
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-Rollout-only app must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-Rollout-only app must pass past the window: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "rollout-app", metav1.GetOptions{})
+		Get(t.Context(), "rollout-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,19 +194,20 @@ func TestArgoCDAppStuckSkipsDownscaledStatefulSet(t *testing.T) {
 		Spec: appsv1.StatefulSetSpec{Replicas: &zero},
 	}
 	cs := fake.NewSimpleClientset(sts)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-StatefulSet-only app must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	if res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("downscaled-StatefulSet-only app must pass past the window: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "sts-app", metav1.GetOptions{})
+		Get(t.Context(), "sts-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,13 +236,14 @@ func TestArgoCDAppStuckZeroReplicaNoAnnotationStillFlags(t *testing.T) {
 		Spec:       appsv1.DeploymentSpec{Replicas: &zero},
 	}
 	cs := fake.NewSimpleClientset(dep)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	base := time.Now()
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("unexplained replicas:0 must still flag: %+v", res)
 	}
@@ -260,16 +265,16 @@ func TestArgoCDAppStuckPersistedFirstSeenResume(t *testing.T) {
 	})
 	dyn := testutil.NewDynamicClient(app)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "resume-app", "progressing>45m0s")
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("persisted Progressing must fail on the first post-restart sweep: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "resume-app", metav1.GetOptions{})
+		Get(t.Context(), "resume-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,17 +302,17 @@ func TestArgoCDRefreshPersistedCooldownGate(t *testing.T) {
 	})
 	dyn := testutil.NewDynamicClient(app)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge,
 		"argocd", "cooled-app", "progressing>45m0s")
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("stuck app must still FAIL inside the refresh cooldown: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "cooled-app", metav1.GetOptions{})
+		Get(t.Context(), "cooled-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,16 +341,16 @@ func TestArgoCDComparisonErrorsRestartOldestRepoServer(t *testing.T) {
 	newer.Labels = map[string]string{"app.kubernetes.io/name": "argocd-repo-server"}
 	newer.OwnerReferences = repoServerOwnerRef("argocd-repo-server-1")
 	cs := fake.NewSimpleClientset(older, newer)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("two ComparisonErrors must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("oldest repo-server pod should be restarted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("newer repo-server pod must survive: %v", err)
 	}
 }
@@ -372,16 +377,16 @@ func TestArgoCDRepoServerPendingPodNotPicked(t *testing.T) {
 	running.Labels = map[string]string{"app.kubernetes.io/name": "argocd-repo-server"}
 	running.OwnerReferences = repoServerOwnerRef("argocd-repo-server-1")
 	cs := fake.NewSimpleClientset(pending, running)
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("two ComparisonErrors must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("oldest RUNNING repo-server pod should be restarted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("pending repo-server pod must not consume the heal: %v", err)
 	}
 }
@@ -411,13 +416,13 @@ func TestArgoCDRepoServerUnownedPodNotDeleted(t *testing.T) {
 	lone := probetest.PodWithPhase("argocd", "argocd-repo-server-0", corev1.PodRunning, true, 2*time.Hour)
 	lone.Labels = map[string]string{"app.kubernetes.io/name": "argocd-repo-server"}
 	cs := fake.NewSimpleClientset(lone)
-	p := testProberDyn(cs, testutil.NewDynamicClient(appA, appB))
+	p := probetest.NewDeps(cs, testutil.NewDynamicClient(appA, appB))
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("two ComparisonErrors must still fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("controller-less repo-server pod must not be deleted: %v", err)
 	}
 }
@@ -433,12 +438,12 @@ func TestArgoCDAppStuckCRDAbsentPrunesLedgers(t *testing.T) {
 			base.Add(-time.Hour).UTC().Format(time.RFC3339) + `"}`})
 	dyn := testutil.NewDynamicClient(app)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*argoCDAppStuckCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "gone-app", "progressing>45m0s")
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("precondition: stuck app must FAIL: %+v", res)
 	}
 
@@ -453,7 +458,7 @@ func TestArgoCDAppStuckCRDAbsentPrunesLedgers(t *testing.T) {
 				schema.GroupResource{Group: "argoproj.io", Resource: "applications"}, "")
 		})
 	crdGone = true
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("absent CRD must pass: %+v", res)
 	}
 	if keys := probetest.LedgerKeys(&chk.seen); len(keys) != 0 {
@@ -486,17 +491,17 @@ func TestArgoCDRefreshDefersUnderMaintenance(t *testing.T) {
 	cordoned := testutil.Node("w1", corev1.ConditionTrue, nil)
 	cordoned.Spec.Unschedulable = true
 	cs := fake.NewSimpleClientset(cordoned)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge,
 		"argocd", "maint-app", "progressing>45m0s")
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("stuck app must still FAIL under maintenance: %+v", res)
 	}
 	got, err := dyn.Resource(argocdAppGVR).Namespace("argocd").
-		Get(ctx, "maint-app", metav1.GetOptions{})
+		Get(t.Context(), "maint-app", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,10 +550,10 @@ func TestArgoCDDownscaledLookupMemoizedPerSweep(t *testing.T) {
 			lists++
 			return false, nil, nil
 		})
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if !res.Pass {
 		t.Fatalf("downscaled-only apps must pass: %+v", res)
 	}
@@ -576,12 +581,12 @@ func TestArgoCDPermanentComparisonErrorsDoNotRestartRepoServer(t *testing.T) {
 	repoPod.Labels = map[string]string{"app.kubernetes.io/name": "argocd-repo-server"}
 	repoPod.OwnerReferences = repoServerOwnerRef("argocd-repo-server-0")
 	cs := fake.NewSimpleClientset(repoPod)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "perm-a", "comparison_error")
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "perm-b", "comparison_error")
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("permanent ComparisonErrors must still FAIL: %+v", res)
 	}
@@ -591,7 +596,7 @@ func TestArgoCDPermanentComparisonErrorsDoNotRestartRepoServer(t *testing.T) {
 			t.Fatalf("expected gauge emitted for %s", appName)
 		}
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("repo-server pod must NOT be deleted for permanent ComparisonErrors: %v", err)
 	}
 }
@@ -614,16 +619,16 @@ func TestArgoCDTransientComparisonErrorsRestartRepoServer(t *testing.T) {
 	repoPod.Labels = map[string]string{"app.kubernetes.io/name": "argocd-repo-server"}
 	repoPod.OwnerReferences = repoServerOwnerRef("argocd-repo-server-0")
 	cs := fake.NewSimpleClientset(repoPod)
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "trans-a", "comparison_error")
 	testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "trans-b", "comparison_error")
 
-	res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewArgoCDAppStuckCheck(p))
 	if res.Pass {
 		t.Fatalf("two transient ComparisonErrors must FAIL: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("repo-server pod must be deleted for >=2 transient ComparisonErrors, err=%v", err)
 	}
 }
@@ -651,16 +656,17 @@ func TestArgoCDMixedComparisonErrorsThreshold(t *testing.T) {
 			cond("rpc error: code = DeadlineExceeded desc = context deadline exceeded"))
 		dyn := testutil.NewDynamicClient(appPerm, appTrans)
 		cs := fake.NewSimpleClientset(newRepoPod())
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(p, base)
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-perm", "comparison_error")
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-trans-1", "comparison_error")
 
-		res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("mixed ComparisonErrors must FAIL: %+v", res)
 		}
-		if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); err != nil {
 			t.Fatalf("repo-server pod must NOT be deleted with only 1 transient error: %v", err)
 		}
 	})
@@ -673,17 +679,18 @@ func TestArgoCDMixedComparisonErrorsThreshold(t *testing.T) {
 		appTrans2 := argoCDApplication("argocd", "mix-trans-b", "", cond(""))
 		dyn := testutil.NewDynamicClient(appPerm, appTrans1, appTrans2)
 		cs := fake.NewSimpleClientset(newRepoPod())
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
+		probetest.FreezeNow(p, base)
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-perm-2", "comparison_error")
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-trans-a", "comparison_error")
 		testutil.CleanupMetric(t, argoCDAppStuckGauge, "argocd", "mix-trans-b", "comparison_error")
 
-		res := probetest.MustCheck[*argoCDAppStuckCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("mixed ComparisonErrors must FAIL: %+v", res)
 		}
-		if _, err := cs.CoreV1().Pods("argocd").Get(ctx, "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("argocd").Get(t.Context(), "argocd-repo-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("repo-server pod must be deleted with 2 transient errors, err=%v", err)
 		}
 	})
@@ -756,10 +763,10 @@ func TestArgoCDAppStuckRolloutOverlayDownscaled(t *testing.T) {
 		},
 	}
 	dyn := probetest.OpDyn(app, ro)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*argoCDAppStuckCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewArgoCDAppStuckCheck(p).(*argoCDAppStuckCheck)
 
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 	ros, err := chk.AllUnstructured(sctx, kube.GVRArgoRollout)
 	if err != nil || len(ros) != 1 {
 		t.Fatalf("AllUnstructured rollouts = %d, err=%v", len(ros), err)

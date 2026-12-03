@@ -70,13 +70,13 @@ func TestCriticalDSZeroDesiredPersistenceAndRestriction(t *testing.T) {
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass != true {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass != true {
 		t.Fatalf("first sweep arms the window, must pass: %+v", res)
 	}
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge-time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("persisted zero-desired must fail the sweep")
 	}
@@ -112,14 +112,14 @@ func TestCriticalDSDeprecatedSelectorHealsCompatLabels(t *testing.T) {
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	ch := &criticalDaemonSetStarvationCheck{Deps: d}
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("deprecated-selector signature must flag immediately")
 	}
 	// The heal must have added beta.kubernetes.io/os (from
 	// kubernetes.io/os) to BOTH nodes — and nothing else.
 	for _, name := range []string{"node-a", "node-b"} {
-		n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get node %s: %v", name, err)
 		}
@@ -140,7 +140,7 @@ func TestCriticalDSNoStarvationPasses(t *testing.T) {
 	cs := fake.NewSimpleClientset(healthy, gaNode("node-a"))
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	ch := &criticalDaemonSetStarvationCheck{Deps: d}
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("healthy DS must pass: %+v", res)
 	}
 }
@@ -177,9 +177,9 @@ func TestCriticalDSNilRequiredAffinityNoPanic(t *testing.T) {
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(d, base.Add(criticalDSMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("preferred-only/empty-affinity DSes are unrestricted — persisted zero-desired must flag")
 	}
@@ -206,13 +206,13 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameCriticalDSStarvation: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("expected FAIL on deprecated selector")
 	}
 	heal.ConfigureDryRun(false, nil)
 
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(t.Context(), ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("critical-ds compat-label patch with patched==0 leaked fleet budget grant")
 	}
 
@@ -220,8 +220,8 @@ func TestCriticalDSRefundsBudgetWhenPatchedZeroAndCarriesOnListErr(t *testing.T)
 	cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver down")
 	})
-	d.InvalidateDaemonSets(ctx)
-	resErr := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	d.InvalidateDaemonSets(t.Context())
+	resErr := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if resErr.Infra == nil {
 		t.Fatal("expected Infra error on daemonsets list failure")
 	}
@@ -242,10 +242,10 @@ func TestCriticalDSCompatLabelCandidatesSortedOrder(t *testing.T) {
 		probetest.FreezeNow(d, now)
 		ch := &criticalDaemonSetStarvationCheck{Deps: d}
 
-		_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
 		heal.ConfigureBudget(0, 0)
 
-		gotNode, _ := cs.CoreV1().Nodes().Get(ctx, "node-a", metav1.GetOptions{})
+		gotNode, _ := cs.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})
 		if gotNode.Labels["beta.kubernetes.io/os"] != "linux" || gotNode.Labels["beta.kubernetes.io/arch"] != "" {
 			t.Fatalf("expected deterministic sorted candidate a-first healed under budget=1, got labels=%v", gotNode.Labels)
 		}

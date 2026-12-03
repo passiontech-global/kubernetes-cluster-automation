@@ -121,10 +121,11 @@ func TestNativeSidecarHealthyAndRegularInitIgnored(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(healthy, regInit)
-	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected healthy Pass, got %+v", res)
 	}
@@ -183,10 +184,11 @@ func TestNativeSidecarStartupWedgeAndPrecedingInitOrder(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(young, wedged, blockedEarlier)
-	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected startup_wedge failure, got %+v", res)
 	}
@@ -206,11 +208,11 @@ func TestNativeSidecarStartupWedgeAndPrecedingInitOrder(t *testing.T) {
 		t.Fatalf("expected startup_wedge metric=1 for normalized workload 'web', got %v", m)
 	}
 	// Ensure no heal ran when opt-in env is false.
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, wedged.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), wedged.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("pod should not be deleted when heal disabled: %v", err)
 	}
 	// Warning event emitted.
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != nativeSidecarEventReason {
 		t.Fatalf("expected 1 Warning Event, got %+v (err=%v)", evs.Items, err)
 	}
@@ -224,8 +226,8 @@ func TestNativeSidecarStartupWedgeAndPrecedingInitOrder(t *testing.T) {
 	wedged.Status.ContainerStatuses = []corev1.ContainerStatus{
 		{Name: "app", Started: ptr.To(true), Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 	}
-	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, wedged, metav1.UpdateOptions{})
-	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), wedged, metav1.UpdateOptions{})
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after recovery, got %+v", res2)
 	}
@@ -304,10 +306,11 @@ func TestNativeSidecarSilentOOMLoopAndTerminationHang(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(oomPod, jobPod, delPod)
-	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failures, got %+v", res)
 	}
@@ -328,10 +331,10 @@ func TestNativeSidecarSilentOOMLoopAndTerminationHang(t *testing.T) {
 	}
 
 	// Clean up gauges after test.
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, oomPod.Name, metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("batch").Delete(ctx, jobPod.Name, metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, delPod.Name, metav1.DeleteOptions{})
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), oomPod.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("batch").Delete(t.Context(), jobPod.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), delPod.Name, metav1.DeleteOptions{})
+	_ = probetest.Drive(t, t.Context(), p, chk)
 }
 
 func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
@@ -391,10 +394,11 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := probetest.NewCheckProber(cs, nil, NewNativeSidecarHealthGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNativeSidecarHealthGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected check failure when unhealthy pods present")
 	}
@@ -416,16 +420,16 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 	}
 
 	// Verify bouncePod was deleted, while standalonePod, dbPod, dryPod remain.
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, bouncePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), bouncePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected bouncePod to be deleted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, standalonePod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), standalonePod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("standalonePod must NEVER be deleted: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("db").Get(ctx, dbPod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("db").Get(t.Context(), dbPod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("DB quorum pod must NEVER be deleted: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, dryPod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), dryPod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run pod must NEVER be deleted: %v", err)
 	}
 
@@ -443,10 +447,11 @@ func TestNativeSidecarOptInHealResizeAndFallbackAndExclusions(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	p2 := probetest.NewCheckProber(cs2, nil, NewNativeSidecarHealthGuardCheck)
-	probetest.FreezeNow(p2.Deps, now)
-	_ = probetest.RunCheck(ctx, p2.Deps, p2.Checks[0])
-	if _, err := cs2.CoreV1().Pods("apps").Get(ctx, resizePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	chkP2 := NewNativeSidecarHealthGuardCheck(p2)
+	probetest.FreezeNow(p2, now)
+	_ = probetest.Drive(t, t.Context(), p2, chkP2)
+	if _, err := cs2.CoreV1().Pods("apps").Get(t.Context(), resizePod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected fallback DeletePodHeal when /resize returns 422, err=%v", err)
 	}
 

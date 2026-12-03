@@ -65,21 +65,21 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*apiserverAdmissionTokenGuardCheck](t, p)
+	chk := NewAPIServerAdmissionTokenGuardCheck(p).(*apiserverAdmissionTokenGuardCheck)
 
 	// Sweep 1: tracked in FirstSeenLedger -> pass before 10m.
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("sweep 1 expected pass before 10m persistence, got %+v", res1)
 	}
 
 	// Sweep 2: >=10m -> fail + 3 gauges + Warning Events.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("sweep 2 expected failure >=10m, got pass")
 	}
@@ -94,15 +94,15 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 			t.Fatalf("expected gauge=1 for %+v, got %v", want, m)
 		}
 	}
-	evs, err := cs.EventsV1().Events(admissionTokenEventNamespace).List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events(admissionTokenEventNamespace).List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 3 {
 		t.Fatalf("expected 3 APIServerAdmissionTokenAnomaly events, got %d err=%v", len(evs.Items), err)
 	}
 
 	// Sweep 3: Prometheus temporarily unavailable -> carry forward existing gauges and keep FAIL without Infra error.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
-	probetest.FreezeNow(p.Deps, base.Add(13*time.Minute))
-	resCarry := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(13*time.Minute))
+	resCarry := probetest.Drive(t, t.Context(), p, chk)
 	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
 		t.Fatalf("expected FAIL with Why and nil Infra on prom unavailable while carrying, got %+v", resCarry)
 	}
@@ -115,8 +115,8 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 	// Sweep 4: Prometheus recovers and anomalies cleared -> pass + gauges pruned.
 	p.Cfg.HTTPContent.URL = srv.URL
 	active = false
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	resClear := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	resClear := probetest.Drive(t, t.Context(), p, chk)
 	if !resClear.Pass {
 		t.Fatalf("expected pass after anomalies clear, got %+v", resClear)
 	}
@@ -129,9 +129,9 @@ func TestAPIServerAdmissionTokenGuardDetectionAndPruning(t *testing.T) {
 
 func TestAPIServerAdmissionTokenGuardPromUnavailableSkipsCleanly(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs) // points at 127.0.0.1:1
-	chk := probetest.MustCheck[*apiserverAdmissionTokenGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // points at 127.0.0.1:1
+	chk := NewAPIServerAdmissionTokenGuardCheck(p).(*apiserverAdmissionTokenGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass when Prometheus unavailable, got %+v", res)
 	}

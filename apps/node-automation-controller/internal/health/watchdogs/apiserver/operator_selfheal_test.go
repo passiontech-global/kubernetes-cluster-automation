@@ -55,14 +55,14 @@ func shCtlrOwned(controller string) []metav1.OwnerReference {
 // renewing" precondition the watchdog requires as test time advances.
 func shRenewLease(t *testing.T, cs *fake.Clientset, ns, name string, at time.Time) {
 	t.Helper()
-	lease, err := cs.CoordinationV1().Leases(ns).Get(ctx, name, metav1.GetOptions{})
+	lease, err := cs.CoordinationV1().Leases(ns).Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get lease %s/%s: %v", ns, name, err)
 	}
 	rt := metav1.NewMicroTime(at.Add(-2 * time.Second))
 	lease.Spec.RenewTime = &rt
 	if _, err := cs.CoordinationV1().Leases(ns).
-		Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), lease, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("renew lease: %v", err)
 	}
 }
@@ -225,8 +225,8 @@ func TestOperatorStuckPredicates(t *testing.T) {
 
 // No Lease at all → nothing to judge, the check stays quiet.
 func TestCheckOperatorWorkqueuesNoLeaseQuiet(t *testing.T) {
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass || res.Infra != nil {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewOperatorWorkqueueCheck(p)); !res.Pass || res.Infra != nil {
 		t.Fatalf("absent leases must pass quietly, got %+v", res)
 	}
 }
@@ -240,13 +240,14 @@ func TestCheckOperatorWorkqueuesStaleLeaseQuiet(t *testing.T) {
 			"scylla-operator-abc_uid", 5*time.Minute, base))
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("stale lease must pass quietly, got %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 0 {
 		t.Fatalf("stale-lease operator must not be tracked: %v", keys)
 	}
 }
@@ -273,22 +274,23 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 		leader)
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
 	before := shOpHealsCount(t, "scylla-operator", kcmReasonStaleGen)
 
 	// First sighting — tracked, not frozen, no heal.
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen signature must pass: %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen); len(keys) != 1 {
+	if keys := probetest.LedgerKeys(&chk.opFirstSeen); len(keys) != 1 {
 		t.Fatalf("signature not tracked: %v", keys)
 	}
 	if v, ok := shOpFrozenGauge(t, "scylla-operator", kcmReasonStaleGen); ok && v != 0 {
 		t.Fatalf("frozen gauge = %v before the window, want absent/0", v)
 	}
 	if _, err := cs.CoreV1().Pods("scylla-operator").
-		Get(ctx, "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
 		t.Fatal("leader pod must not be deleted before the stuck window")
 	}
 
@@ -296,7 +298,7 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 	at := base.Add(21 * time.Minute)
 	shRenewLease(t, cs, "scylla-operator", "scylla-operator-lock", at)
 	p.Now = func() time.Time { return at }
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("stuck >=20m with a renewing lease must FAIL")
 	}
@@ -304,7 +306,7 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 		t.Fatalf("frozen gauge = %v, want 1", v)
 	}
 	_, err := cs.CoreV1().Pods("scylla-operator").
-		Get(ctx, "scylla-operator-7d9f", metav1.GetOptions{})
+		Get(t.Context(), "scylla-operator-7d9f", metav1.GetOptions{})
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("leader pod must be deleted, got err=%v", err)
 	}
@@ -313,7 +315,7 @@ func TestCheckOperatorWorkqueuesStuckThenHeals(t *testing.T) {
 	}
 	// The heal stamp landed on the Lease — the durable cooldown.
 	gotLease, err := cs.CoordinationV1().Leases("scylla-operator").
-		Get(ctx, "scylla-operator-lock", metav1.GetOptions{})
+		Get(t.Context(), "scylla-operator-lock", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,13 +342,14 @@ func TestCheckOperatorWorkqueuesHealCooldown(t *testing.T) {
 		})
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
 	// Seed first-seen long ago so the signature is already frozen.
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("precondition: stuck signature must FAIL")
 	}
@@ -360,26 +363,26 @@ func TestCheckOperatorWorkqueuesHealCooldown(t *testing.T) {
 	},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 	if _, err := cs.CoreV1().Pods("scylla-operator").
-		Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		Create(t.Context(), replacement, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	at := base.Add(10 * time.Minute)
 	shRenewLease(t, cs, "scylla-operator", "scylla-operator-lock", at)
 	lease, _ := cs.CoordinationV1().Leases("scylla-operator").
-		Get(ctx, "scylla-operator-lock", metav1.GetOptions{})
+		Get(t.Context(), "scylla-operator-lock", metav1.GetOptions{})
 	holder := "scylla-operator-88zz_9b8c"
 	lease.Spec.HolderIdentity = &holder
 	if _, err := cs.CoordinationV1().Leases("scylla-operator").
-		Update(ctx, lease, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), lease, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	p.Now = func() time.Time { return at }
-	res = probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("still-stuck signature must keep FAILING")
 	}
 	if _, err := cs.CoreV1().Pods("scylla-operator").
-		Get(ctx, "scylla-operator-88zz", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "scylla-operator-88zz", metav1.GetOptions{}); err != nil {
 		t.Fatal("replacement leader deleted inside the 1h cooldown")
 	}
 }
@@ -406,17 +409,18 @@ func TestCheckOperatorWorkqueuesPersistedCooldown(t *testing.T) {
 		})
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("stuck signature must FAIL regardless of heal cooldown")
 	}
 	if _, err := cs.CoreV1().Pods("scylla-operator").
-		Get(ctx, "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
 		t.Fatal("leader pod deleted inside the persisted cooldown")
 	}
 }
@@ -443,12 +447,13 @@ func TestCheckOperatorWorkqueuesMaintenanceDefers(t *testing.T) {
 		})
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("maintenance must defer the heal, not the detection")
 	}
@@ -456,7 +461,7 @@ func TestCheckOperatorWorkqueuesMaintenanceDefers(t *testing.T) {
 		t.Fatalf("frozen gauge = %v during maintenance, want 1", v)
 	}
 	if _, err := cs.CoreV1().Pods("scylla-operator").
-		Get(ctx, "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "scylla-operator-7d9f", metav1.GetOptions{}); err != nil {
 		t.Fatal("leader pod deleted during maintenance")
 	}
 }
@@ -472,15 +477,16 @@ func TestCheckOperatorWorkqueuesSuspendedFluxIgnored(t *testing.T) {
 	suspended := probetest.UnstructuredObj("helm.toolkit.fluxcd.io/v2", "HelmRelease",
 		"apps", "hr", 5, 3)
 	_ = unstructured.SetNestedField(suspended.Object, true, "spec", "suspend")
-	p := testProberDyn(cs, probetest.OpDyn(suspended))
+	p := probetest.NewDeps(cs, probetest.OpDyn(suspended))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("helm-controller/helmreleases/apps/hr/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("suspended HelmRelease must not freeze the check: %+v", res)
 	}
-	if _, ok := probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	if _, ok := chk.opFirstSeen.
 		Seen("helm-controller/helmreleases/apps/hr", base); ok {
 		t.Fatal("suspended-object tracking must be pruned")
 	}
@@ -507,16 +513,17 @@ func TestCheckOperatorWorkqueuesSelectorFallback(t *testing.T) {
 		opPod)
 	stuck := probetest.UnstructuredObj("dragonflydb.io/v1alpha1", "Dragonfly",
 		"db", "cache", 9, 0)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("dragonfly-operator/dragonflies/db/cache/"+opReasonNoPhase, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck dragonfly must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("dragonfly-operator-system").
-		Get(ctx, opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("selector fallback must delete the resolved leader pod, err=%v", err)
 	}
 }
@@ -549,21 +556,22 @@ func TestCheckOperatorWorkqueuesCertManagerPodNS(t *testing.T) {
 		}})
 	stuck := probetest.UnstructuredObj("cert-manager.io/v1", "Certificate",
 		"apps", "tls", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("cert-manager/certificates/apps/tls/"+opReasonNoConditions, base.Add(-time.Hour))
 
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("stuck certificate must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("cert-manager").
-		Get(ctx, "cert-manager-cm-7d9f", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "cert-manager-cm-7d9f", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("cert-manager-ns leader pod must be deleted, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("kube-system").
-		Get(ctx, "cert-manager-cm-7d9f", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "cert-manager-cm-7d9f", metav1.GetOptions{}); err != nil {
 		t.Fatal("kube-system decoy pod must NOT be touched (podNS override)")
 	}
 }
@@ -590,13 +598,13 @@ func TestCheckOperatorWorkqueuesDragonflyLeaseOptional(t *testing.T) {
 		"db", "cache-ok", 9, 0)
 	_ = unstructured.SetNestedField(healthy.Object, "Ready", "status", "phase")
 	csHealthy := fake.NewSimpleClientset(opPod)
-	pHealthy := testProberDyn(csHealthy, probetest.OpDyn(healthy))
+	pHealthy := probetest.NewDeps(csHealthy, probetest.OpDyn(healthy))
 	pHealthy.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, pHealthy).Run(probetest.SweepCtx(ctx, pHealthy.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), pHealthy, NewOperatorWorkqueueCheck(pHealthy)); !res.Pass {
 		t.Fatalf("healthy Dragonfly with phase=Ready and no observedGeneration must pass: %+v", res)
 	}
 	if _, err := csHealthy.CoreV1().Pods(kube.DragonflyOperatorNS).
-		Get(ctx, opPod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), opPod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy Dragonfly deleted leader pod: %v", err)
 	}
 
@@ -604,17 +612,18 @@ func TestCheckOperatorWorkqueuesDragonflyLeaseOptional(t *testing.T) {
 	cs := fake.NewSimpleClientset(opPod)
 	stuck := probetest.UnstructuredObj("dragonflydb.io/v1alpha1", "Dragonfly",
 		"db", "cache", 9, 0)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("dragonfly-operator/dragonflies/db/cache/"+opReasonNoPhase, base.Add(-time.Hour))
 
-	res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("stuck dragonfly with live pod must FAIL (leaseOptional)")
 	}
 	if _, err := cs.CoreV1().Pods(kube.DragonflyOperatorNS).
-		Get(ctx, opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("selector-fallback heal must delete the pod, err=%v", err)
 	}
 }
@@ -630,8 +639,9 @@ func TestOperatorLeaseCandidateFallback(t *testing.T) {
 		name: "x", leaseNS: "operators",
 		leaseNames: []string{"missing-first", "second-choice"},
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
-	lease, err := probetest.MustCheck[*operatorWorkqueueCheck](t, p).operatorLease(ctx, op)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
+	lease, err := chk.operatorLease(t.Context(), op)
 	if err != nil {
 		t.Fatalf("operatorLease: %v", err)
 	}
@@ -640,7 +650,7 @@ func TestOperatorLeaseCandidateFallback(t *testing.T) {
 	}
 	// All candidates absent → (nil, nil), not an error.
 	op.leaseNames = []string{"missing-first", "missing-second"}
-	lease, err = probetest.MustCheck[*operatorWorkqueueCheck](t, p).operatorLease(ctx, op)
+	lease, err = chk.operatorLease(t.Context(), op)
 	if err != nil || lease != nil {
 		t.Fatalf("absent candidates must give (nil,nil), got %v, %v", lease, err)
 	}
@@ -656,13 +666,14 @@ func TestCheckOperatorWorkqueuesMedik8sTarget(t *testing.T) {
 			"nhc-aa_uid", 2*time.Second, base))
 	nhc := probetest.UnstructuredObj("remediation.medik8s.io/v1alpha1",
 		"NodeHealthCheck", "operators", "nhc", 3, 0)
-	p := testProberDyn(cs, probetest.OpDyn(nhc))
+	p := probetest.NewDeps(cs, probetest.OpDyn(nhc))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("node-healthcheck-operator/nodehealthchecks/operators/nhc/"+opReasonNoStatus,
 			base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("never-reconciled NodeHealthCheck must FAIL")
 	}
 	if v, _ := shOpFrozenGauge(t, "node-healthcheck-operator",
@@ -692,15 +703,16 @@ func TestCheckOperatorWorkqueuesUnownedPodSpendsNoBudget(t *testing.T) {
 		})
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen.
+	chk.opFirstSeen.
 		Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck signature must FAIL")
 	}
-	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
+	proceed, unverifiable := heal.Gate(t.Context(), logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
 	if !proceed || unverifiable {
 		t.Fatalf("unowned leader pod spent a budget token: Gate = (%v,%v)",
 			proceed, unverifiable)
@@ -731,19 +743,19 @@ func TestCheckOperatorWorkqueues403ForbiddenRefundsBudgetAndSkipsIncError(t *tes
 	})
 	stuck := probetest.UnstructuredObj("scylla.scylladb.com/v1", "ScyllaCluster",
 		"scylla", "db", 5, 3)
-	p := testProberDyn(cs, probetest.OpDyn(stuck))
+	p := probetest.NewDeps(cs, probetest.OpDyn(stuck))
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*operatorWorkqueueCheck](t, p)
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	chk.Deps.Name = "test-op-wq-403-refund"
 	chk.opFirstSeen.Observe("scylla-operator/scyllaclusters/scylla/db/"+kcmReasonStaleGen, base.Add(-time.Hour))
 
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck signature must FAIL")
 	}
 	if m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total", map[string]string{"queue": "test-op-wq-403-refund"}); m != nil && m.GetCounter().GetValue() != 0 {
 		t.Fatalf("403 Pod Delete must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 	}
-	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
+	proceed, unverifiable := heal.Gate(t.Context(), logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
 	if !proceed || unverifiable {
 		t.Fatalf("403 Pod Delete leaked fleet budget grant: Gate = (%v,%v)", proceed, unverifiable)
 	}

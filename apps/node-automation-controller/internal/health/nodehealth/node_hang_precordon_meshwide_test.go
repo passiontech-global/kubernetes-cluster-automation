@@ -21,12 +21,12 @@ func TestNodeHangSingleNebulaIsolatedStillCordons(t *testing.T) {
 		probetest.ReadyWorkerNode("w2", "", 0, false),
 		probetest.ReadyWorkerNode("w3", "", 0, false),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("single NebulaIsolated worker must fail check")
 	}
-	n1, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if !n1.Spec.Unschedulable {
 		t.Fatal("single NebulaIsolated worker was not cordoned")
 	}
@@ -41,13 +41,13 @@ func TestNodeHangMeshWideNebulaIsolatedUncordonsAndSkipsCordon(t *testing.T) {
 	w3 := probetest.ReadyWorkerNode("w3", nodecond.NebulaIsolated, 10*time.Minute, false)
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if !res.Pass {
 		t.Fatalf("mesh-wide NebulaIsolated with no other hang latch must pass: %+v", res)
 	}
 	for _, name := range []string{"w1", "w2", "w3"} {
-		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if n.Spec.Unschedulable {
 			t.Fatalf("worker %s stayed unschedulable under mesh-wide NebulaIsolated", name)
 		}
@@ -69,12 +69,12 @@ func TestNodeHangMeshWideNebulaIsolatedStillCordonsOtherLatch(t *testing.T) {
 	w3 := probetest.ReadyWorkerNode("w3", nodecond.NebulaIsolated, 10*time.Minute, false)
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("worker with KubeletPLEGUnhealthy must fail even under mesh-wide NebulaIsolated")
 	}
-	n1, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if !n1.Spec.Unschedulable {
 		t.Fatal("worker with KubeletPLEGUnhealthy was not cordoned")
 	}
@@ -88,13 +88,13 @@ func TestNodeHangFleetWideNodeOverloadedUncordonsAndSkipsCordon(t *testing.T) {
 	w2 := probetest.ReadyWorkerNode("w2", nodecond.NodeOverloaded, 20*time.Minute, false)
 
 	cs := fake.NewSimpleClientset(w1, w2)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if !res.Pass {
 		t.Fatalf("fleet-wide NodeOverloaded with no other hang latch must pass: %+v", res)
 	}
 	for _, name := range []string{"w1", "w2"} {
-		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if n.Spec.Unschedulable {
 			t.Fatalf("worker %s stayed unschedulable under fleet-wide NodeOverloaded", name)
 		}
@@ -119,16 +119,16 @@ func TestNodeHangFleetWideNodeOverloadedStillCordonsOtherLatch(t *testing.T) {
 	w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("worker with KubeletPLEGUnhealthy must fail even under fleet-wide NodeOverloaded")
 	}
-	n1, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	n1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if !n1.Spec.Unschedulable {
 		t.Fatal("worker with KubeletPLEGUnhealthy was not cordoned")
 	}
-	n2, _ := cs.CoreV1().Nodes().Get(ctx, "w2", metav1.GetOptions{})
+	n2, _ := cs.CoreV1().Nodes().Get(t.Context(), "w2", metav1.GetOptions{})
 	if n2.Spec.Unschedulable {
 		t.Fatal("worker with only fleet-wide NodeOverloaded must not be cordoned")
 	}
@@ -143,12 +143,13 @@ func TestNodeHangSmallFleetNodeOverloadedSkipsCordonAndAutoUncordons(t *testing.
 	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
 
 	cs := fake.NewSimpleClientset(w1, w2)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("small-fleet NodeOverloaded must pass without hard-cordoning: %+v", res)
 	}
-	got1, _ := cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
 	if got1.Spec.Unschedulable {
 		t.Fatal("vmi3792546 stayed cordoned on <=2-worker fleet under NodeOverloaded")
 	}
@@ -157,11 +158,11 @@ func TestNodeHangSmallFleetNodeOverloadedSkipsCordonAndAutoUncordons(t *testing.
 	}
 
 	// Subsequent sweep with vmi3507437 still healthy must NOT re-cordon vmi3792546.
-	res = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("subsequent small-fleet NodeOverloaded sweep must pass: %+v", res)
 	}
-	got1, _ = cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	got1, _ = cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
 	if got1.Spec.Unschedulable {
 		t.Fatal("vmi3792546 was re-cordoned on <=2-worker fleet")
 	}
@@ -181,12 +182,12 @@ func TestNodeHangSmallFleetRealLatchStillCordons(t *testing.T) {
 	w2 := probetest.ReadyWorkerNode("vmi3507437", "", 0, false)
 
 	cs := fake.NewSimpleClientset(w1, w2)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy must fail check")
 	}
-	got1, _ := cs.CoreV1().Nodes().Get(ctx, "vmi3792546", metav1.GetOptions{})
+	got1, _ := cs.CoreV1().Nodes().Get(t.Context(), "vmi3792546", metav1.GetOptions{})
 	if !got1.Spec.Unschedulable {
 		t.Fatal("small-fleet worker with KubeletPLEGUnhealthy was not cordoned")
 	}
@@ -203,13 +204,13 @@ func TestNodeHangFleetWideStorageFabricGuard(t *testing.T) {
 	w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if !res.Pass {
 		t.Fatalf("fleet-wide StorageFabricDegraded with no other hang latch must pass: %+v", res)
 	}
 	for _, name := range []string{"w1", "w2"} {
-		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if n.Spec.Unschedulable {
 			t.Fatalf("worker %s stayed unschedulable under fleet-wide SAN outage", name)
 		}
@@ -221,12 +222,12 @@ func TestNodeHangSingleWorkerStorageFabricGuard(t *testing.T) {
 	condSF := corev1.NodeConditionType(nodecond.StorageFabricDegraded)
 	w1 := probetest.ReadyWorkerNode("w1", condSF, 10*time.Minute, false)
 	cs := fake.NewSimpleClientset(w1)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if !res.Pass {
 		t.Fatalf("single-worker StorageFabricDegraded must pass without cordoning: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("single-worker fleet must not cordon on StorageFabricDegraded")
 	}

@@ -24,6 +24,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -46,12 +47,13 @@ func strandedFixture(ns, name string) (*corev1.Pod, *corev1.PersistentVolumeClai
 	return pod, pvc
 }
 
-func strandedProber(cs *fake.Clientset) (*probetest.Prober, *localPVStrandedCheck) {
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewLocalPVStrandedCheck)
-	return p, p.Checks[0].(*localPVStrandedCheck)
+func strandedProber(cs *fake.Clientset) (*probefw.Deps, *localPVStrandedCheck) {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLocalPVStrandedCheck(p)
+	return p, chk.(*localPVStrandedCheck)
 }
 
-func strandedRunErrors(t *testing.T, p *probetest.Prober) float64 {
+func strandedRunErrors(t *testing.T, p *probefw.Deps) float64 {
 	t.Helper()
 	m := probetest.FindMetric(t, "shell_operator_hook_run_errors_total",
 		map[string]string{"queue": p.Name})
@@ -78,11 +80,11 @@ func TestHealStrandedEphemeralForbiddenPVCStamps(t *testing.T) {
 	p, ch := strandedProber(cs)
 	now := time.Now()
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, now)
 
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted although the claim release was refused")
 	}
 	if _, ok := ch.localPVHealed.Last("app/data-0"); !ok {
@@ -105,11 +107,11 @@ func TestHealStrandedEphemeralPVCErrorRetries(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted although the claim release failed")
 	}
 	if _, ok := ch.localPVHealed.Last("app/data-0"); ok {
@@ -133,15 +135,15 @@ func TestHealStrandedEphemeralPodErrorRetries(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
 	if _, err := cs.CoreV1().PersistentVolumeClaims("app").
-		Get(ctx, pvc.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), pvc.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("PVC kept although its delete succeeded")
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted although the apiserver rejected it")
 	}
 	if _, ok := ch.localPVHealed.Last("app/data-0"); ok {
@@ -163,11 +165,11 @@ func TestHealStrandedEphemeralScheduledPodKept(t *testing.T) {
 		probetest.ReadyWorkerNode("w1", "", 0, false), pod, pvc)
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted after it was scheduled onto a live node")
 	}
 	if got := strandedRunErrors(t, p) - before; got != 0 {
@@ -189,11 +191,11 @@ func TestHealStrandedEphemeralPodUIDMismatchKept(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("recreated pod deleted on the old pod's verdict")
 	}
 	if got := strandedRunErrors(t, p) - before; got != 0 {
@@ -217,12 +219,12 @@ func TestHealStrandedEphemeralPodConfirmErrorFailsClosed(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 	failGet = false
 
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted while its live confirm failed")
 	}
 	if got := strandedRunErrors(t, p) - before; got != 1 {
@@ -240,15 +242,15 @@ func TestHealStrandedEphemeralCooldownSkips(t *testing.T) {
 	now := time.Now()
 	ch.localPVHealed.Stamp("app/data-0", now.Add(-time.Minute))
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, now)
 
 	if _, err := cs.CoreV1().PersistentVolumeClaims("app").
-		Get(ctx, pvc.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("PVC deleted inside the heal cooldown")
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted inside the heal cooldown")
 	}
 	if got := strandedRunErrors(t, p) - before; got != 0 {
@@ -279,7 +281,7 @@ func TestHealStrandedEphemeralPVCConflictRefundsGrant(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(), []strandedHeal{
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(), []strandedHeal{
 		{pod: podA, pvc: pvcA, node: "dead-1", reason: "missing-node"},
 		{pod: podB, pvc: pvcB, node: "dead-1", reason: "missing-node"},
 	}, time.Now())
@@ -287,10 +289,10 @@ func TestHealStrandedEphemeralPVCConflictRefundsGrant(t *testing.T) {
 	if got := strandedRunErrors(t, p) - before; got != 0 {
 		t.Fatalf("409 Conflict must not IncError: delta = %v", got)
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, podA.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), podA.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod of the raced claim was deleted")
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, podB.Name, metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), podB.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("second heal was denied — the conflicted grant was not refunded")
 	}
 }
@@ -314,7 +316,7 @@ func TestHealStrandedEphemeralPodVanishesStillCounts(t *testing.T) {
 		"app", "gone-0", "dead-1")
 	before := promtest.ToFloat64(
 		localPVEphemeralHealsTotal.WithLabelValues("app", "gone-0", "dead-1"))
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
@@ -358,16 +360,16 @@ func TestPVCStalledProvisionerBounceSkipsNonRunningPods(t *testing.T) {
 		pending, running, dep,
 		pendingPodForPVC("apps", "web-0", "data-x", 20*time.Minute, base),
 		stalledHostpathPVC("apps", "data-x"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p))
 
 	if _, err := cs.CoreV1().Pods(openebsProvisionerNS).
-		Get(ctx, pending.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pending.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("Pending provisioner pod was bounced")
 	}
 	if _, err := cs.CoreV1().Pods(openebsProvisionerNS).
-		Get(ctx, running.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), running.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("Running provisioner pod was not bounced: %v", err)
 	}
 }
@@ -384,15 +386,15 @@ func TestHealStrandedEphemeralUnverifiable(t *testing.T) {
 		})
 	p, ch := strandedProber(cs)
 	before := strandedRunErrors(t, p)
-	ch.healStrandedEphemeral(ctx, logr.Discard(),
+	ch.healStrandedEphemeral(t.Context(), logr.Discard(),
 		[]strandedHeal{{pod: pod, pvc: pvc, node: "dead-1",
 			reason: "missing-node"}}, time.Now())
 
 	if _, err := cs.CoreV1().PersistentVolumeClaims("app").
-		Get(ctx, pvc.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pvc.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("PVC deleted while the maintenance check was unverifiable")
 	}
-	if _, err := cs.CoreV1().Pods("app").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("app").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("pod deleted while the maintenance check was unverifiable")
 	}
 	if got := strandedRunErrors(t, p) - before; got != 1 {
@@ -417,7 +419,7 @@ func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
 	p, chk := strandedProber(cs)
 	p.Now = func() time.Time { return base }
 
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
 		map[string]string{"namespace": "concourse",
 			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m == nil {
@@ -426,7 +428,7 @@ func TestLocalPVStrandedPrunesAbsentPVCCounterSeries(t *testing.T) {
 
 	// Subsequent sweep sees the deleted PVC is absent and prunes the CounterVec series.
 	p.Now = func() time.Time { return base.Add(2 * time.Minute) }
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if m := probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
 		map[string]string{"namespace": "concourse",
 			"pvc": "concourse-work-dir-concourse-worker-0", "node": "dead-node"}); m != nil {

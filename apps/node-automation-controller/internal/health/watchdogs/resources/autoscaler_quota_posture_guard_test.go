@@ -137,10 +137,10 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 		kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
 		dyn := testutil.NewFakeDyn(kinds, vpaOff, vpaInitial, vpaAutoCPU, vpaCustom, vpaMemOnly)
 		cs := fake.NewSimpleClientset(hpaOff, hpaInit, hpaCPU, hpaCustom, hpaCPUForMemVPA)
-		p := probetest.NewCheckProber(cs, dyn, NewAutoscalerQuotaPostureGuardCheck)
-		chk := probetest.MustCheck[*autoscalerPostureCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+		chk := chkPAutoscalerPostureCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for VPA Auto + HPA CPU conflict")
 		}
@@ -157,7 +157,7 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 		}); m == nil || m.GetGauge().GetValue() != 1 {
 			t.Fatalf("expected vpa_hpa_conflict=1, got %v", m)
 		}
-		evs, _ := cs.EventsV1().Events("app").List(ctx, metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("app").List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 || evs.Items[0].Reason != autoscalerPostureEventReasonConflict {
 			t.Fatalf("expected 1 AutoscalerConflict event, got %+v", evs.Items)
 		}
@@ -173,10 +173,10 @@ func TestAutoscalerQuotaPostureGuardVPAConflicts(t *testing.T) {
 		kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
 		dyn := testutil.NewFakeDyn(kinds, vpaCPU, vpaProm, soCPU, soProm)
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewAutoscalerQuotaPostureGuardCheck)
-		chk := probetest.MustCheck[*autoscalerPostureCheck](t, p)
-
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPAutoscalerPostureCheck := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
+		chk := chkPAutoscalerPostureCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for VPA + KEDA cpu trigger conflict")
 		}
@@ -259,10 +259,10 @@ func TestAutoscalerQuotaPostureGuardResourceQuotaWithoutLimitRange(t *testing.T)
 	kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
 	dyn := testutil.NewFakeDyn(kinds)
 	cs := fake.NewSimpleClientset(nsMissing, nsWithLR, nsTerm, nsSys, rqTeamA, rqTeamB, lrTeamB, rqPodsOnly, rqTerm, rqSys)
-	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerQuotaPostureGuardCheck)
-	chk := probetest.MustCheck[*autoscalerPostureCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
 
-	res := probetest.RunCheck(ctx, chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for team-a ResourceQuota without LimitRange")
 	}
@@ -279,7 +279,7 @@ func TestAutoscalerQuotaPostureGuardResourceQuotaWithoutLimitRange(t *testing.T)
 	}
 
 	// Add LimitRange to team-a -> PASS and stale gauge pruned.
-	_, err := cs.CoreV1().LimitRanges("team-a").Create(ctx, &corev1.LimitRange{
+	_, err := cs.CoreV1().LimitRanges("team-a").Create(t.Context(), &corev1.LimitRange{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "defaults"},
 		Spec: corev1.LimitRangeSpec{
 			Limits: []corev1.LimitRangeItem{{
@@ -293,7 +293,7 @@ func TestAutoscalerQuotaPostureGuardResourceQuotaWithoutLimitRange(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res2 := probetest.RunCheck(ctx, chk.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res2.Pass {
 		t.Fatalf("expected PASS after LimitRange added to team-a, got %+v", res2)
 	}
@@ -317,10 +317,10 @@ func TestAutoscalerQuotaPostureGuard403And404Skip(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "resourcequotas"}, "", errors.New("forbidden"))
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerQuotaPostureGuardCheck)
-	chk := probetest.MustCheck[*autoscalerPostureCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
 
-	res := probetest.RunCheck(ctx, chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected PASS with nil Infra on 404/403 skip, got %+v", res)
 	}
@@ -351,10 +351,10 @@ func TestAutoscalerQuotaPostureGuardScopesAndKEDAMemUtil(t *testing.T) {
 	kinds[autoscalerPostureVPAGVR] = "VerticalPodAutoscalerList"
 	dyn := testutil.NewFakeDyn(kinds, vpaMem, soMemUtil)
 	cs := fake.NewSimpleClientset(rqBestEffort, rqTerm)
-	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerQuotaPostureGuardCheck)
-	chk := probetest.MustCheck[*autoscalerPostureCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerQuotaPostureGuardCheck(p).(*autoscalerPostureCheck)
 
-	res := probetest.RunCheck(ctx, chk.Deps, chk)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("expected FAIL for VPA + KEDA memory-utilization conflict")
 	}

@@ -92,8 +92,8 @@ func TestEndpointSliceZoneStarved(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p))
 	if res.Pass {
 		t.Fatalf("starved zone must fail: %+v", res)
 	}
@@ -106,7 +106,7 @@ func TestEndpointSliceZoneStarved(t *testing.T) {
 		map[string]string{"namespace": "apps", "service": "web", "zone": "zone-a"}); m != nil {
 		t.Fatal("covered zone must not emit a starved series")
 	}
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 {
 		t.Fatalf("events = %v, %v — want exactly 1", evs, err)
 	}
@@ -129,14 +129,14 @@ func TestEndpointSliceZoneStarvedEventDeduped(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
 	for i := 0; i < 3; i++ {
-		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 			t.Fatalf("sweep %d: starved zone must fail", i)
 		}
 	}
-	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 1 {
 		t.Fatalf("3 starved sweeps emitted %d events, want 1 (dedup)",
 			len(evs.Items))
@@ -153,11 +153,11 @@ func TestEndpointSliceZonesCoveredPass(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}, "10.0.0.2": {"zone-b"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p)); !res.Pass {
 		t.Fatalf("covered zones must pass: %+v", res)
 	}
-	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 0 {
 		t.Fatalf("covered zones emitted %d events, want 0", len(evs.Items))
 	}
@@ -172,8 +172,8 @@ func TestEndpointSliceZeroReadySkipped(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", false,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p)); !res.Pass {
 		t.Fatalf("zero-endpoint outage must pass (not topology starvation): %+v", res)
 	}
 }
@@ -187,8 +187,8 @@ func TestEndpointSliceNonAuditedServiceSkipped(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": nil})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p)); !res.Pass {
 		t.Fatalf("non-audited service must pass: %+v", res)
 	}
 }
@@ -202,8 +202,8 @@ func TestEndpointSliceHintedServiceAudited(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p))
 	if res.Pass {
 		t.Fatalf("hinted service with a starved zone must fail: %+v", res)
 	}
@@ -224,8 +224,8 @@ func TestEndpointSlicePreferCloseAudited(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p)); res.Pass {
 		t.Fatalf("PreferClose service with a starved zone must fail: %+v", res)
 	}
 	t.Cleanup(func() {
@@ -242,8 +242,8 @@ func TestEndpointSliceInactiveZoneNotFlagged(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, svc, slice)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewEndpointSliceZoneStarvationCheck(p)); !res.Pass {
 		t.Fatalf("zone without running pods must not be flagged: %+v", res)
 	}
 }
@@ -256,9 +256,9 @@ func TestEndpointSliceZoneStarvedGaugeClears(t *testing.T) {
 	slice := hintedSlice("apps", "web-1", "web", true,
 		map[string][]string{"10.0.0.1": {"zone-a"}})
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, svc, slice)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("starved zone must fail")
 	}
 	if m := probetest.FindMetric(t, "node_automation_service_topology_zone_starved",
@@ -274,10 +274,10 @@ func TestEndpointSliceZoneStarvedGaugeClears(t *testing.T) {
 		},
 	})
 	if _, err := cs.DiscoveryV1().EndpointSlices("apps").
-		Update(ctx, slice, metav1.UpdateOptions{}); err != nil {
+		Update(t.Context(), slice, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update slice: %v", err)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("re-covered zones must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_service_topology_zone_starved",
@@ -304,13 +304,13 @@ func TestEndpointSliceStripsConflictingTopologyMode(t *testing.T) {
 		map[string][]string{"10.0.0.3": {"zone-a"}, "10.0.0.4": {"zone-b"}})
 
 	cs := fake.NewSimpleClientset(nA, nB, cA, cB, conflict, legacyOnly, s1, s2)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("covered services must pass: %+v", res)
 	}
 
-	gotConflict, err := cs.CoreV1().Services("rabbitmq").Get(ctx, "rabbitmq-dev", metav1.GetOptions{})
+	gotConflict, err := cs.CoreV1().Services("rabbitmq").Get(t.Context(), "rabbitmq-dev", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get rabbitmq-dev: %v", err)
 	}
@@ -318,7 +318,7 @@ func TestEndpointSliceStripsConflictingTopologyMode(t *testing.T) {
 		t.Fatalf("conflicting topology-mode annotation not stripped: got %q", v)
 	}
 
-	gotLegacy, err := cs.CoreV1().Services("apps").Get(ctx, "legacy-svc", metav1.GetOptions{})
+	gotLegacy, err := cs.CoreV1().Services("apps").Get(t.Context(), "legacy-svc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get legacy-svc: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestEndpointSliceStripsConflictingTopologyMode(t *testing.T) {
 
 func TestEndpointSliceEffectiveAnnoOverlay(t *testing.T) {
 	svc := topologyService("apps", "svc-ov")
-	sctx := probetest.SweepCtx(ctx, nil)
+	sctx := probetest.SweepCtx(t.Context(), nil)
 	if !topologyAuditedService(sctx, svc) {
 		t.Fatal("expected topologyAuditedService true before overlay null")
 	}
@@ -356,13 +356,13 @@ func TestStripConflictingTopologyModeInvalidatesServicesAndUsesSelfHealKey(t *te
 		},
 	}
 	cs := fake.NewSimpleClientset(svc)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewEndpointSliceZoneStarvationCheck)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*endpointSliceZoneStarvationCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
+	chk := NewEndpointSliceZoneStarvationCheck(p).(*endpointSliceZoneStarvationCheck)
 
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	// Warm the AllServices memo first.
-	svcs1, err := p.Deps.AllServices(sctx)
+	svcs1, err := p.AllServices(sctx)
 	if err != nil || len(svcs1) != 1 {
 		t.Fatalf("warm AllServices = (%d, %v), want 1", len(svcs1), err)
 	}
@@ -375,7 +375,7 @@ func TestStripConflictingTopologyModeInvalidatesServicesAndUsesSelfHealKey(t *te
 		t.Fatalf("expected cooldown stamped under SelfHealKey %q", wantKey)
 	}
 	// Verify InvalidateServices caused AllServices to re-list and see the stripped annotation.
-	svcs2, err := p.Deps.AllServices(sctx)
+	svcs2, err := p.AllServices(sctx)
 	if err != nil || len(svcs2) != 1 {
 		t.Fatalf("re-read AllServices = (%d, %v), want 1", len(svcs2), err)
 	}

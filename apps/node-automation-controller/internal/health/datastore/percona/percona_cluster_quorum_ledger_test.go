@@ -40,18 +40,18 @@ func TestPerconaDegradedGaugeSurvivesPartialSignatureRecovery(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
+	p := probetest.NewDeps(cs, probetest.OpDyn(pxcCluster("db", "pxc-main", 2, 3)))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*perconaQuorumCheck](t, p)
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("first sighting inside the window must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(perconaDegradedMinAge+time.Minute))
+	probetest.FreezeNow(p, base.Add(perconaDegradedMinAge+time.Minute))
 	wsrepOn = true // both signatures now fire on the same tuple
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("degraded quorum + wsrep evidence must fail past the window")
 	}
 	m := probetest.FindMetric(t, "node_automation_percona_cluster_degraded",
@@ -65,7 +65,7 @@ func TestPerconaDegradedGaugeSurvivesPartialSignatureRecovery(t *testing.T) {
 	// the cluster's series must NOT be pruned with the resolved
 	// signature's ledger entry.
 	wsrepOn = false
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("still-degraded quorum must keep failing")
 	}
 	m = probetest.FindMetric(t, "node_automation_percona_cluster_degraded",

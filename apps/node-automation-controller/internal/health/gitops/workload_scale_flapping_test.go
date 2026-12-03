@@ -69,15 +69,15 @@ func TestScaleFlappingDetected(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	for _, o := range flapObjs(6, base) {
 		e := o.(*corev1.Event)
-		_, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{})
+		_, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
 	if res.Pass {
 		t.Fatal("6 flips must FAIL")
 	}
@@ -94,7 +94,7 @@ func TestScaleFlappingUnderThreshold(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	for _, o := range flapObjs(5, base) {
 		e := o.(*corev1.Event)
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,14 +104,14 @@ func TestScaleFlappingUnderThreshold(t *testing.T) {
 			base.Add(-time.Duration(i)*time.Minute))
 		e.Name = fmt.Sprintf("up-only-%d", i)
 		e.UID = types.UID(fmt.Sprintf("up-only-%d", i))
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("under-threshold flapping must pass: %+v", res)
 	}
 }
@@ -123,14 +123,14 @@ func TestScaleFlappingOldEventsIgnored(t *testing.T) {
 	for _, o := range flapSeries("apps", "Deployment", "web", 8,
 		base.Add(-2*time.Hour), true) {
 		e := o.(*corev1.Event)
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("stale flapping must pass: %+v", res)
 	}
 }
@@ -142,22 +142,22 @@ func TestScaleFlappingStatefulSet(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	for _, o := range flapSeries("apps", "StatefulSet", "db", 6, base, false) {
 		e := o.(*corev1.Event)
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); res.Pass {
 		t.Fatal("StatefulSet flapping must FAIL")
 	}
 }
 
 // No events at all is a clean pass.
 func TestScaleFlappingQuiet(t *testing.T) {
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("empty event stream must pass: %+v", res)
 	}
 }
@@ -197,15 +197,15 @@ func TestScaleFlappingRollout(t *testing.T) {
 	for i := range 7 {
 		e := rolloutScaleEvent("apps", "canary-api", up,
 			base.Add(-time.Duration(6-i)*2*time.Minute))
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		up = !up
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
 	if res.Pass {
 		t.Fatal("Rollout flapping must FAIL")
 	}
@@ -218,14 +218,14 @@ func TestScaleFlappingRolloutSteadyUp(t *testing.T) {
 	for i := range 9 {
 		e := rolloutScaleEvent("apps", "steady-api", true,
 			base.Add(-time.Duration(8-i)*2*time.Minute))
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("steady one-direction Rollout scaling must pass: %+v", res)
 	}
 }
@@ -274,15 +274,15 @@ func TestScaleFlappingRolloutPairsExcluded(t *testing.T) {
 		}
 		e := scaleRSEvent("apps", "web", rs, up,
 			base.Add(-time.Duration(12-i)*2*time.Minute))
-		if _, err := cs.CoreV1().Events("apps").Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		up = !up
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("a single rolling update must not flag flapping: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_workload_scale_flapping",
@@ -299,7 +299,7 @@ func TestScaleFlappingSameRSFlipsStillFlags(t *testing.T) {
 	cs := fake.NewSimpleClientset()
 	mk := func(rs string, up bool, off time.Duration) {
 		e := scaleRSEvent("apps", "web", rs, up, base.Add(-off))
-		if _, err := cs.CoreV1().Events("apps").Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -314,10 +314,10 @@ func TestScaleFlappingSameRSFlipsStillFlags(t *testing.T) {
 		off -= 2 * time.Minute
 		mk("web-newrs", i%2 == 1, off)
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
 	if res.Pass {
 		t.Fatalf("same-RS reversal must still flag: %+v", res)
 	}
@@ -370,15 +370,15 @@ func TestScaleFlappingSTSMidRolloutExcluded(t *testing.T) {
 	for i := range 12 {
 		e := stsScaleEvent("apps", "db", del,
 			base.Add(-time.Duration(12-i)*2*time.Minute))
-		if _, err := cs.CoreV1().Events("apps").Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		del = !del
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("a mid-rollout StatefulSet must not flag flapping: %+v", res)
 	}
 }
@@ -395,15 +395,15 @@ func TestScaleFlappingSTSSettledChurnPasses(t *testing.T) {
 	for i := range 7 {
 		e := stsScaleEvent("apps", "db", del,
 			base.Add(-time.Duration(7-i)*2*time.Minute))
-		if _, err := cs.CoreV1().Events("apps").Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events("apps").Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		del = !del
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p)); !res.Pass {
 		t.Fatalf("settled-StatefulSet pod churn must not flag: %+v", res)
 	}
 }
@@ -425,25 +425,25 @@ func stsWithReplicas(ns, name string, replicas int32) *appsv1.StatefulSet {
 func TestScaleFlappingSTSSpecReplicas(t *testing.T) {
 	base := time.Now()
 	cs := fake.NewSimpleClientset(stsWithReplicas("apps", "db", 3))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*workloadScaleFlappingCheck](t, p)
+	chk := NewWorkloadScaleFlappingCheck(p).(*workloadScaleFlappingCheck)
 
 	// Baseline observation — the first census arms the tracker.
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("baseline sweep must pass: %+v", res)
 	}
 	// 3→1→3→1→3→1→3→1: seven desired-count moves, six direction
 	// reversals — the flap threshold.
 	for _, want := range []int32{1, 3, 1, 3, 1, 3, 1} {
 		sts := stsWithReplicas("apps", "db", want)
-		if _, err := cs.AppsV1().StatefulSets("apps").Update(ctx, sts,
+		if _, err := cs.AppsV1().StatefulSets("apps").Update(t.Context(), sts,
 			metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("six spec.replicas reversals must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_workload_scale_flapping",
@@ -469,13 +469,13 @@ func TestScaleFlappingEqualTimestampTieBreakerDeterministic(t *testing.T) {
 	// Insert in reverse order to ensure sorting does not depend on input slice order.
 	for i := len(objs) - 1; i >= 0; i-- {
 		e := objs[i].(*corev1.Event)
-		if _, err := cs.CoreV1().Events(e.Namespace).Create(ctx, e, metav1.CreateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Events(e.Namespace).Create(t.Context(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	res := probetest.MustCheck[*workloadScaleFlappingCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewWorkloadScaleFlappingCheck(p))
 	if res.Pass {
 		t.Fatal("deterministic tie-breaker across equal-timestamp alternating events must detect 7 flips")
 	}

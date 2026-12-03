@@ -98,15 +98,15 @@ func TestWriteStormPersistenceWindow(t *testing.T) {
 	base := time.Now()
 
 	probetest.FreezeNow(d, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first breaching sweep must pass inside window: %+v", res)
 	}
 	probetest.FreezeNow(d, base.Add(writeStormMinAge-time.Minute))
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("inside window must pass: %+v", res)
 	}
 	probetest.FreezeNow(d, base.Add(writeStormMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("storm past the window must fail the sweep")
 	}
@@ -149,14 +149,14 @@ func TestWriteStormHealDisabledStillDetects(t *testing.T) {
 	// ledger — two sweeps 11m apart.
 	base := time.Now()
 	probetest.FreezeNow(d, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(d, base.Add(writeStormMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("storm past window must fail even with heals off")
 	}
 	got, err := dyn.Resource(kube.GVRFluxKustomization).
-		Namespace("apps").Get(ctx, "stormed", metav1.GetOptions{})
+		Namespace("apps").Get(t.Context(), "stormed", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
 	}
@@ -191,9 +191,9 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 
 	base := time.Now()
 	probetest.FreezeNow(d, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(d, base.Add(writeStormMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 	suspended := 0
 	for _, u := range ksList {
@@ -201,7 +201,7 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 			continue // already down before the storm — not our patch
 		}
 		got, err := dyn.Resource(kube.GVRFluxKustomization).
-			Namespace(u.GetNamespace()).Get(ctx, u.GetName(), metav1.GetOptions{})
+			Namespace(u.GetNamespace()).Get(t.Context(), u.GetName(), metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get %s/%s: %v", u.GetNamespace(), u.GetName(), err)
 		}
@@ -210,7 +210,7 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 			continue
 		}
 		suspended++
-		stamp := kube.EffectiveAnno(ctx, got, kube.AnnoWriteStormSuspendedBy)
+		stamp := kube.EffectiveAnno(t.Context(), got, kube.AnnoWriteStormSuspendedBy)
 		if stamp == "" {
 			t.Fatalf("%s/%s suspended without the check stamp",
 				u.GetNamespace(), u.GetName())
@@ -229,7 +229,7 @@ func TestWriteStormSuspendEligibilityAndCap(t *testing.T) {
 			ns = "apps"
 		}
 		got, _ := dyn.Resource(kube.GVRFluxKustomization).
-			Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+			Namespace(ns).Get(t.Context(), name, metav1.GetOptions{})
 		annos, _, _ := unstructured.NestedStringMap(got.Object, "metadata", "annotations")
 		if _, stamped := annos[kube.AnnoWriteStormSuspendedBy]; stamped && name != "pre-suspended" {
 			t.Fatalf("%s/%s must not carry the storm stamp", ns, name)
@@ -247,7 +247,7 @@ func TestWriteStormRestoreEmptyCensusDisarms(t *testing.T) {
 	ch.suspended = true
 	ch.reliefDue = true
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
 	if ch.reliefDue || ch.suspended {
@@ -265,7 +265,7 @@ func TestWriteStormExemptFalseStillEligible(t *testing.T) {
 	d.Dyn = probetest.OpDyn(ks)
 
 	targets := stormCheck(d, true).stormFluxTargets(
-		probetest.SweepCtx(ctx, d), logr.Discard(), false)
+		probetest.SweepCtx(t.Context(), d), logr.Discard(), false)
 	if len(targets) != 1 || targets[0].name != "not-exempt" {
 		t.Fatalf("exempt=false object must remain a suspend target, got %+v", targets)
 	}
@@ -285,17 +285,17 @@ func TestWriteStormRestoreOnlyStamped(t *testing.T) {
 	ch.suspended = true
 	ch.reliefDue = true
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
 	got, _ := dyn.Resource(kube.GVRFluxKustomization).
-		Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+		Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
 		t.Fatal("stamped object was not restored after storm cleared")
 	}
 	got, _ = dyn.Resource(kube.GVRFluxKustomization).
-		Namespace("apps").Get(ctx, "hand-suspended", metav1.GetOptions{})
+		Namespace("apps").Get(t.Context(), "hand-suspended", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("hand-suspended object was resurrected — restore must be stamped-only")
 	}
@@ -316,7 +316,7 @@ func TestWriteStormHealDisabledDoesNotRestore(t *testing.T) {
 	ch.suspended = true
 	ch.reliefDue = true
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
@@ -327,14 +327,14 @@ func TestWriteStormHealDisabledDoesNotRestore(t *testing.T) {
 		t.Fatal("heal-disabled restore must disarm reliefDue")
 	}
 	got, err := dyn.Resource(kube.GVRFluxKustomization).
-		Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+		Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get kustomization: %v", err)
 	}
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("heal-disabled check unsuspended a Flux object")
 	}
-	if gotStamp := kube.EffectiveAnno(ctx, got, kube.AnnoWriteStormSuspendedBy); gotStamp == "" {
+	if gotStamp := kube.EffectiveAnno(t.Context(), got, kube.AnnoWriteStormSuspendedBy); gotStamp == "" {
 		t.Fatal("heal-disabled check cleared the storm stamp")
 	}
 }
@@ -363,14 +363,14 @@ func TestWriteStormRestoreDeferredDuringMaintenance(t *testing.T) {
 	ch.suspended = true
 	ch.reliefDue = true
 
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
 	if !ch.suspended || !ch.reliefDue {
 		t.Fatal("deferred restore must keep suspended/reliefDue armed for retry")
 	}
-	got, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+	got, _ := dyn.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); !susp {
 		t.Fatal("restore mutated Flux object while maintenance mutex was held")
 	}
@@ -392,10 +392,10 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerWriteStorm: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
 	heal.ConfigureDryRun(false, nil)
 
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(t.Context(), ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("write-storm suspend with patched==0 leaked fleet budget grant")
 	}
 
@@ -414,8 +414,8 @@ func TestWriteStormRefundsBudgetWhenPatchedZeroAndContinuesOnSingleGVRFailure(t 
 	ch2.suspended = true
 	ch2.reliefDue = true
 
-	_ = ch2.Run(probetest.SweepCtx(ctx, ch2.Deps))
-	got, _ := dyn2.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(ctx, "was-stormed", metav1.GetOptions{})
+	_ = probetest.Drive(t, t.Context(), ch2.Deps, ch2)
+	got, _ := dyn2.Resource(kube.GVRFluxKustomization).Namespace("apps").Get(t.Context(), "was-stormed", metav1.GetOptions{})
 	if susp, _, _ := unstructured.NestedBool(got.Object, "spec", "suspend"); susp {
 		t.Fatal("single-GVR list failure aborted restore of Kustomization")
 	}
@@ -440,7 +440,7 @@ func TestWriteStormReliefScanHeavyCadenceStartupStagger(t *testing.T) {
 
 	ch := NewAPIServerWriteStormCheck(d).(*apiserverWriteStormCheck)
 	// WithSweepStagger (production intervals >=5m): skips startup AllUnstructured relief scan until cadence is due.
-	sctxStagger := probefw.WithSweepStagger(probetest.SweepCtx(ctx, ch.Deps))
+	sctxStagger := probefw.WithSweepStagger(probetest.SweepCtx(t.Context(), ch.Deps))
 	if res := ch.Run(sctxStagger); !res.Pass {
 		t.Fatalf("staggered startup sweep must pass: %+v", res)
 	}
@@ -450,7 +450,7 @@ func TestWriteStormReliefScanHeavyCadenceStartupStagger(t *testing.T) {
 
 	// Advancing past HeavyScanInterval runs the deferred restore scan cleanly.
 	probetest.FreezeNow(d, base.Add(probefw.HeavyScanInterval+time.Minute))
-	if res := ch.Run(probefw.WithSweepStagger(probetest.SweepCtx(ctx, ch.Deps))); !res.Pass {
+	if res := ch.Run(probefw.WithSweepStagger(probetest.SweepCtx(t.Context(), ch.Deps))); !res.Pass {
 		t.Fatalf("due relief sweep must pass: %+v", res)
 	}
 	if listCalls == 0 || ch.reliefDue {
@@ -470,7 +470,7 @@ func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	dUnconf.Cfg.HTTPContent.URL = ""
 	probetest.FreezeNow(dUnconf, base)
 	chUnconf := stormCheck(dUnconf, false)
-	if res := chUnconf.Run(probetest.SweepCtx(ctx, dUnconf)); !res.Pass || res.Infra != nil {
+	if res := probetest.Drive(t, t.Context(), dUnconf, chUnconf); !res.Pass || res.Infra != nil {
 		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
 	}
 
@@ -482,7 +482,7 @@ func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	ch := stormCheck(d, false)
 	ch.seen.Seed("storm", base.Add(-writeStormMinAge-time.Minute))
 	probetest.FreezeNow(d, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, d)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), d, ch); res.Pass {
 		t.Fatalf("expected write storm FAIL, got %+v", res)
 	}
 
@@ -500,7 +500,7 @@ func TestWriteStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctx := probetest.SweepCtx(ctx, d)
+	sctx := probetest.SweepCtx(t.Context(), d)
 	for i := range 3 {
 		_, _ = d.PromQuery(sctx, "up{w=\""+string(rune('a'+i))+"\"}")
 	}

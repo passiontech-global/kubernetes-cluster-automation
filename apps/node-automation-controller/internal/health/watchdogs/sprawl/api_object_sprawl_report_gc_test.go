@@ -102,8 +102,8 @@ func TestSprawlGCDeletesDeadOwnerReports(t *testing.T) {
 		"apps", "vr-young", 30*time.Minute, sprawlOwner("ReplicaSet", "gone-rs"))
 	rs := liveReplicaSet("apps", "live-rs")
 	cs := fake.NewSimpleClientset(rs)
-	p := testProberDyn(cs, sprawlDyn(orphan, liveOwner, young))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn(orphan, liveOwner, young))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("live orphans must fail: %+v", res)
 	}
@@ -111,12 +111,12 @@ func TestSprawlGCDeletesDeadOwnerReports(t *testing.T) {
 		t.Fatalf("why missing report kind: %q", res.Why)
 	}
 	if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
-		Get(ctx, "vr-orphan", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "vr-orphan", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("dead-owner report should be deleted, err=%v", err)
 	}
 	for _, name := range []string{"vr-live", "vr-young"} {
 		if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("report %s must survive: %v", name, err)
 		}
 	}
@@ -152,21 +152,20 @@ func TestSprawlGCCollectsCompletedAnalysisRuns(t *testing.T) {
 		"apps", "ar-running", 5*time.Hour, "Running")
 	young := sprawlArgoCR(kube.GVRArgoAnalysisRun, "AnalysisRun",
 		"apps", "ar-young", 30*time.Minute, "Successful")
-	p := testProberDyn(fake.NewSimpleClientset(),
-		sprawlDyn(done, failed, running, young))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(done, failed, running, young))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("uncollected completed AnalysisRuns must fail: %+v", res)
 	}
 	for _, name := range []string{"ar-done", "ar-failed"} {
 		if _, err := p.Dyn.Resource(kube.GVRArgoAnalysisRun).Namespace("apps").
-			Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("completed AnalysisRun %s should be GC'd, err=%v", name, err)
 		}
 	}
 	for _, name := range []string{"ar-running", "ar-young"} {
 		if _, err := p.Dyn.Resource(kube.GVRArgoAnalysisRun).Namespace("apps").
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("AnalysisRun %s must survive: %v", name, err)
 		}
 	}
@@ -179,18 +178,17 @@ func TestSprawlGCCollectsCompletedExperiments(t *testing.T) {
 		"apps", "exp-done", 3*time.Hour, "Inconclusive")
 	running := sprawlArgoCR(kube.GVRArgoExperiment, "Experiment",
 		"apps", "exp-running", 3*time.Hour, "Running")
-	p := testProberDyn(fake.NewSimpleClientset(),
-		sprawlDyn(done, running))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(done, running))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("uncollected completed Experiment must fail: %+v", res)
 	}
 	if _, err := p.Dyn.Resource(kube.GVRArgoExperiment).Namespace("apps").
-		Get(ctx, "exp-done", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "exp-done", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("completed Experiment should be GC'd, err=%v", err)
 	}
 	if _, err := p.Dyn.Resource(kube.GVRArgoExperiment).Namespace("apps").
-		Get(ctx, "exp-running", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "exp-running", metav1.GetOptions{}); err != nil {
 		t.Fatalf("running Experiment must survive: %v", err)
 	}
 }
@@ -203,13 +201,13 @@ func TestSprawlGCPrunesSupersededHelmSecrets(t *testing.T) {
 	// The newest revision is deployed — never a prune candidate.
 	objs = append(objs, helmSecret("apps", "myrelease", 14, "deployed"))
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, sprawlDyn())
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn())
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("superseded excess must fail: %+v", res)
 	}
 	remaining := 0
-	list, err := cs.CoreV1().Secrets("apps").List(ctx, metav1.ListOptions{})
+	list, err := cs.CoreV1().Secrets("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list secrets: %v", err)
 	}
@@ -221,12 +219,12 @@ func TestSprawlGCPrunesSupersededHelmSecrets(t *testing.T) {
 	if remaining != sprawlMaxSuperseded {
 		t.Fatalf("superseded secrets = %d want %d", remaining, sprawlMaxSuperseded)
 	}
-	if _, err := cs.CoreV1().Secrets("apps").Get(ctx,
+	if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(),
 		"sh.helm.release.v1.myrelease.v14", metav1.GetOptions{}); err != nil {
 		t.Fatalf("deployed revision must survive: %v", err)
 	}
 	// The OLDEST superseded die first — v1..v3 are the excess.
-	if _, err := cs.CoreV1().Secrets("apps").Get(ctx,
+	if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(),
 		"sh.helm.release.v1.myrelease.v1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("oldest superseded secret should be pruned, err=%v", err)
 	}
@@ -270,14 +268,14 @@ func TestSprawlGCPrunesLargeHelmSecretsToZeroAndKeepsSmallAtTen(t *testing.T) {
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "secret", "external-secrets", "sh.helm.release.v1.external-secrets.v7")
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, sprawlDyn())
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn())
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("excess superseded secrets must fail: %+v", res)
 	}
 
 	// Verify large release pruned all 6 superseded (v1..v6) and kept deployed (v7).
-	largeList, err := cs.CoreV1().Secrets("external-secrets").List(ctx, metav1.ListOptions{})
+	largeList, err := cs.CoreV1().Secrets("external-secrets").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list external-secrets: %v", err)
 	}
@@ -290,13 +288,13 @@ func TestSprawlGCPrunesLargeHelmSecretsToZeroAndKeepsSmallAtTen(t *testing.T) {
 	if largeSuperseded != sprawlLargeMaxSuperseded {
 		t.Fatalf("large release superseded count = %d, want %d", largeSuperseded, sprawlLargeMaxSuperseded)
 	}
-	if _, err := cs.CoreV1().Secrets("external-secrets").Get(ctx,
+	if _, err := cs.CoreV1().Secrets("external-secrets").Get(t.Context(),
 		"sh.helm.release.v1.external-secrets.v7", metav1.GetOptions{}); err != nil {
 		t.Fatalf("large release deployed v7 must survive: %v", err)
 	}
 	for v := 1; v <= 6; v++ {
 		name := fmt.Sprintf("sh.helm.release.v1.external-secrets.v%d", v)
-		if _, err := cs.CoreV1().Secrets("external-secrets").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Secrets("external-secrets").Get(t.Context(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("large release %s should be pruned, err=%v", name, err)
 		}
 	}
@@ -306,7 +304,7 @@ func TestSprawlGCPrunesLargeHelmSecretsToZeroAndKeepsSmallAtTen(t *testing.T) {
 	}
 
 	// Verify small release kept 10 superseded (v3..v12) + deployed (v13).
-	smallList, err := cs.CoreV1().Secrets("apps").List(ctx, metav1.ListOptions{})
+	smallList, err := cs.CoreV1().Secrets("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list apps secrets: %v", err)
 	}
@@ -319,7 +317,7 @@ func TestSprawlGCPrunesLargeHelmSecretsToZeroAndKeepsSmallAtTen(t *testing.T) {
 	if smallSuperseded != sprawlMaxSuperseded {
 		t.Fatalf("small release superseded count = %d, want %d", smallSuperseded, sprawlMaxSuperseded)
 	}
-	if _, err := cs.CoreV1().Secrets("apps").Get(ctx,
+	if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(),
 		"sh.helm.release.v1.small-app.v13", metav1.GetOptions{}); err != nil {
 		t.Fatalf("small release deployed v13 must survive: %v", err)
 	}
@@ -361,17 +359,17 @@ func TestSprawlGCHelmFailedAndBase64JSONSizePrune(t *testing.T) {
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "secret", "apps", b64v2.Name)
 
 	cs := fake.NewSimpleClientset(b64v1, b64v2, b64v3, b64v4, initFail1, initFail2)
-	p := testProberDyn(cs, sprawlDyn())
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(cs, sprawlDyn())
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("first sweep with large superseded excess must fail: %+v", res)
 	}
 
 	// v1 (failed < 3) and v2 (420 KiB raw / >512 KiB JSON superseded < 3) are gone.
 	for _, pruned := range []string{b64v1.Name, b64v2.Name} {
-		if _, err := cs.CoreV1().Secrets("apps").Get(ctx, pruned, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(), pruned, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("%s should be pruned, err=%v", pruned, err)
 		}
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_kine_large_object_bytes",
@@ -382,14 +380,14 @@ func TestSprawlGCHelmFailedAndBase64JSONSizePrune(t *testing.T) {
 
 	// Deployed v3, newer failed v4, and failed-initial-install secrets survive.
 	for _, keep := range []string{b64v3.Name, b64v4.Name, initFail1.Name, initFail2.Name} {
-		if _, err := cs.CoreV1().Secrets("apps").Get(ctx, keep, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Secrets("apps").Get(t.Context(), keep, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must survive: %v", keep, err)
 		}
 	}
 
 	// Second sweep: all oversized superseded/failed revisions are gone -> passes cleanly.
 	chk.kineCadence.Reset()
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res2.Pass {
 		t.Fatalf("second sweep after auto-GC must pass: %+v", res2)
 	}
@@ -419,10 +417,10 @@ func TestSprawlGCKineLargeObjects(t *testing.T) {
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "secret", "apps", "big-secret")
 
 	cs := fake.NewSimpleClientset(bigCM, smallCM, bigSecret)
-	p := testProberDyn(cs, sprawlDyn())
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(cs, sprawlDyn())
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("large objects must fail the check: %+v", res)
 	}
@@ -447,14 +445,14 @@ func TestSprawlGCKineLargeObjects(t *testing.T) {
 	// and the check passes again. The kine census audits every
 	// HeavyScanCycles-th Run — rewind the counter so this Run is an
 	// audit cycle (production waits up to ~30m for the same read).
-	if err := cs.CoreV1().ConfigMaps("apps").Delete(ctx, "big-cm", metav1.DeleteOptions{}); err != nil {
+	if err := cs.CoreV1().ConfigMaps("apps").Delete(t.Context(), "big-cm", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cs.CoreV1().Secrets("apps").Delete(ctx, "big-secret", metav1.DeleteOptions{}); err != nil {
+	if err := cs.CoreV1().Secrets("apps").Delete(t.Context(), "big-secret", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	chk.kineCadence.Reset()
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res2.Pass {
 		t.Fatalf("check must pass once the large objects are gone: %+v", res2)
 	}
@@ -500,8 +498,8 @@ func TestSprawlGCKineLargeObjectsCRDKinds(t *testing.T) {
 	}
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "application", "argocd", "small-app")
 
-	p := testProberDyn(fake.NewSimpleClientset(), sprawlDyn(crd, csv, app, chart, small))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(crd, csv, app, chart, small))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("large CRD-backed objects must fail the check: %+v", res)
 	}
@@ -554,8 +552,8 @@ func TestSprawlGCKineLargeObjectsCRDSkipAbsent(t *testing.T) {
 	} {
 		testutil.CleanupMetric(t, kineLargeObjectBytesGauge, kv.kind, kv.ns, kv.name)
 	}
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("the surviving CRD census must still fail: %+v", res)
 	}
@@ -575,10 +573,10 @@ func TestSprawlGCKineLargeObjectsCRDInfraErrorKeepsSeries(t *testing.T) {
 		map[string]any{"spec": map[string]any{"blob": blob}})
 	dyn := sprawlDyn(chart).(*dynamicfake.FakeDynamicClient)
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "helmchart", "flux-system", "big-chart")
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("large HelmChart must fail the check: %+v", res)
 	}
 	if _, ok := testutil.GaugeSeriesValue(t, "node_automation_kine_large_object_bytes",
@@ -595,7 +593,7 @@ func TestSprawlGCKineLargeObjectsCRDInfraErrorKeepsSeries(t *testing.T) {
 			return true, nil, fmt.Errorf("apiserver down")
 		})
 	chk.kineCadence.Reset()
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Infra == nil {
 		t.Fatalf("failed dynamic read must be Infra, got %+v", res)
 	}
@@ -619,16 +617,16 @@ func TestSprawlGCKineLargeObjectsCadenceCarryForward(t *testing.T) {
 	testutil.CleanupMetric(t, kineLargeObjectBytesGauge, "configmap", "apps", "big-cm")
 
 	cs := fake.NewSimpleClientset(bigCM)
-	p := testProberDyn(cs, sprawlDyn())
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(cs, sprawlDyn())
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("audit cycle must flag the large object: %+v", res)
 	}
 	// Cycles 2..HeavyScanCycles skip the census — the carried
 	// findings keep the check failing and the tuple keeps its series.
 	for i := 2; i <= probefw.HeavyScanCycles; i++ {
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("cycle %d must carry the audit's failure forward: %+v", i, res)
 		}
@@ -642,10 +640,10 @@ func TestSprawlGCKineLargeObjectsCadenceCarryForward(t *testing.T) {
 	}
 	// The next audit cycle re-reads: deleting the object now resolves
 	// the finding and prunes the series.
-	if err := cs.CoreV1().ConfigMaps("apps").Delete(ctx, "big-cm", metav1.DeleteOptions{}); err != nil {
+	if err := cs.CoreV1().ConfigMaps("apps").Delete(t.Context(), "big-cm", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // cycle HeavyScanCycles+1 == next audit
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk) // cycle HeavyScanCycles+1 == next audit
 	if !res.Pass {
 		t.Fatalf("audit cycle after deletion must pass: %+v", res)
 	}
@@ -670,10 +668,10 @@ func TestSprawlGCKineGaugeScopeSeparate(t *testing.T) {
 	testutil.CleanupMetric(t, apiObjectCountGauge, "vulnerabilityreports", "apps")
 
 	cs := fake.NewSimpleClientset(liveReplicaSet("apps", "rs-census"), bigCM)
-	p := testProberDyn(cs, sprawlDyn(rep))
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
+	p := probetest.NewDeps(cs, sprawlDyn(rep))
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatalf("large object must fail the check: %+v", res)
 	}
 	// Kine ledger: exactly the kine tuple, no census tuples leaked in.
@@ -705,15 +703,15 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 	p := &apiObjectSprawlReportGCCheck{Deps: &probefw.Deps{
 		Name: "api-object-sprawl-report-gc", Dyn: dyn}}
 
-	if !p.deleteOrphanReport(ctx, logr.Discard(), rk, obj) {
+	if !p.deleteOrphanReport(t.Context(), logr.Discard(), rk, obj) {
 		t.Fatal("live orphan report delete must succeed")
 	}
 	if _, err := dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").
-		Get(ctx, "vr-x", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "vr-x", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("report not deleted: %v", err)
 	}
 	// Already gone — GC achieved, still counts as collected.
-	if !p.deleteOrphanReport(ctx, logr.Discard(), rk, obj) {
+	if !p.deleteOrphanReport(t.Context(), logr.Discard(), rk, obj) {
 		t.Fatal("NotFound delete must count as collected")
 	}
 	// Forbidden — the RBAC rollout pending shape: skip quietly.
@@ -723,7 +721,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 				rk.gvr.GroupResource(), "vr-y",
 				fmt.Errorf("rbac pending"))
 		})
-	if p.deleteOrphanReport(ctx, logr.Discard(), rk,
+	if p.deleteOrphanReport(t.Context(), logr.Discard(), rk,
 		sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
 			"apps", "vr-y", time.Hour, nil)) {
 		t.Fatal("forbidden delete must not count as collected")
@@ -734,7 +732,7 @@ func TestDeleteOrphanReportVerdicts(t *testing.T) {
 		func(a ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, fmt.Errorf("apiserver down")
 		})
-	if p.deleteOrphanReport(ctx, logr.Discard(), rk,
+	if p.deleteOrphanReport(t.Context(), logr.Discard(), rk,
 		sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport",
 			"apps", "vr-z", time.Hour, nil)) {
 		t.Fatal("generic delete failure must report false")
@@ -761,8 +759,8 @@ func TestSprawlGCKineCRDSizeFromInformerTable(t *testing.T) {
 	crd := testutil.Unstructured(schema.GroupVersionKind{Group: "apiextensions.k8s.io",
 		Version: "v1", Kind: "CustomResourceDefinition"}, "", name,
 		map[string]any{"spec": map[string]any{"group": "table.example.com"}})
-	p := testProberDyn(fake.NewSimpleClientset(), sprawlDyn(crd))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), sprawlDyn(crd))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("the table-recorded large CRD must fail the check: %+v", res)
 	}
@@ -794,19 +792,19 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 		podLists++
 		return false, nil, nil
 	})
-	p := testProberDyn(cs, sprawlDyn(repLive, repMismatch, repMissing))
-	res := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, sprawlDyn(repLive, repMismatch, repMissing))
+	res := probetest.Drive(t, t.Context(), p, NewAPIObjectSprawlReportGCCheck(p))
 	if res.Pass {
 		t.Fatalf("expected failing verdict for orphaned Pod reports: %+v", res)
 	}
 	if podLists != 1 {
 		t.Fatalf("pods list count = %d, want 1 via sweep snapshot p.Pod", podLists)
 	}
-	if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(ctx, "vr-pod-live", metav1.GetOptions{}); err != nil {
+	if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), "vr-pod-live", metav1.GetOptions{}); err != nil {
 		t.Fatalf("live-pod report must survive: %v", err)
 	}
 	for _, gone := range []string{"vr-pod-mismatch", "vr-pod-missing"} {
-		if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(ctx, gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := p.Dyn.Resource(kube.GVRVulnerabilityReport).Namespace("apps").Get(t.Context(), gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("orphaned report %s should be deleted, err=%v", gone, err)
 		}
 	}
@@ -817,9 +815,9 @@ func TestSprawlGCPodOwnerLookupViaPodIndex(t *testing.T) {
 		return true, nil, errors.New("pods list failed")
 	})
 	repErr := sprawlReport(kube.GVRVulnerabilityReport, "VulnerabilityReport", "apps", "vr-pod-err", 3*time.Hour, ownerMissing)
-	pErr := testProberDyn(csErr, sprawlDyn(repErr))
-	chkErr := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, pErr)
-	if chkErr.reportOwnerGone(probetest.SweepCtx(ctx, pErr.Deps), repErr) {
+	pErr := probetest.NewDeps(csErr, sprawlDyn(repErr))
+	chkErr := NewAPIObjectSprawlReportGCCheck(pErr).(*apiObjectSprawlReportGCCheck)
+	if chkErr.reportOwnerGone(probetest.SweepCtx(t.Context(), pErr), repErr) {
 		t.Fatal("reportOwnerGone must fail closed on p.Pod error")
 	}
 }
@@ -846,9 +844,9 @@ func TestSprawlGCReportAndCICensusUseRV0(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*apiObjectSprawlReportGCCheck](t, p)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewAPIObjectSprawlReportGCCheck(p).(*apiObjectSprawlReportGCCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected result: %+v", res)
 	}

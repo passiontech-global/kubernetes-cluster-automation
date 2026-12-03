@@ -23,14 +23,15 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
-func netpolLockoutTestProber(t *testing.T, cs *fake.Clientset, dyn dynamic.Interface, now time.Time) *probetest.Prober {
+func netpolLockoutTestProber(t *testing.T, cs *fake.Clientset, dyn dynamic.Interface, now time.Time) *probefw.Deps {
 	t.Helper()
 	t.Cleanup(netpolLockoutGauge.Reset)
-	p := probetest.NewCheckProber(cs, dyn, NewNetpolEgressLockoutGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
 	return p
 }
 
@@ -66,11 +67,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod, denyNP)
 		dyn := testutil.NewDynamicClientWithCRDs()
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL for default-deny egress NP, got %+v", res)
@@ -131,11 +130,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod, denyNP, allowDNS)
 		dyn := testutil.NewDynamicClientWithCRDs()
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 
 		if !res.Pass {
 			t.Fatalf("expected PASS with companion allow-dns NP, got %+v", res)
@@ -185,11 +182,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(ctrlPod)
 		dyn := testutil.NewDynamicClientWithCRDs(cnpBoth)
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS when CNP allows both kube-apiserver and DNS, got %+v", res)
 		}
@@ -210,10 +205,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		}}
 		dynAPIOnly := testutil.NewDynamicClientWithCRDs(cnpAPIOnly)
 		p2 := netpolLockoutTestProber(t, cs, dynAPIOnly, now)
-		chk2 := probetest.MustCheck[*netpolLockoutCheck](t, p2)
-		sctx2 := probetest.SweepCtx(context.Background(), chk2.Deps)
-		res2 := chk2.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		chk2 := NewNetpolEgressLockoutGuardCheck(p2).(*netpolLockoutCheck)
+		res2 := probetest.Drive(t, context.Background(), chk2.Deps, chk2)
 		if res2.Pass || !strings.Contains(res2.Why, netpolLockoutReasonDNS) || strings.Contains(res2.Why, netpolLockoutReasonAPIServer) {
 			t.Fatalf("expected only dns_egress_blocked, got %+v", res2)
 		}
@@ -248,10 +241,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		}}
 		dynDNSOnly := testutil.NewDynamicClientWithCRDs(cnpDNSOnly)
 		p3 := netpolLockoutTestProber(t, cs, dynDNSOnly, now)
-		chk3 := probetest.MustCheck[*netpolLockoutCheck](t, p3)
-		sctx3 := probetest.SweepCtx(context.Background(), chk3.Deps)
-		res3 := chk3.Run(sctx3)
-		probetest.VerifySweep(sctx3)
+		chk3 := NewNetpolEgressLockoutGuardCheck(p3).(*netpolLockoutCheck)
+		res3 := probetest.Drive(t, context.Background(), chk3.Deps, chk3)
 		if res3.Pass || !strings.Contains(res3.Why, netpolLockoutReasonAPIServer) || strings.Contains(res3.Why, netpolLockoutReasonDNS) {
 			t.Fatalf("expected only apiserver_egress_blocked, got %+v", res3)
 		}
@@ -266,10 +257,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		})
 
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected PASS with nil Infra on CNP 404, got %+v", res)
 		}
@@ -304,11 +293,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		p := netpolLockoutTestProber(t, cs, dyn, now)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL, got %+v", res)
@@ -342,10 +329,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
 			}),
 		}
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("expected FAIL with nil Infra when PromQL fails best-effort, got %+v", res)
 		}
@@ -383,11 +368,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod, optedOut)
 		dyn := testutil.NewDynamicClientWithCRDs(denySMTP, denySandbox)
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS for egressDeny-SMTP and opted-out sandbox, got %+v", res)
 		}
@@ -419,11 +402,9 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs2 := fake.NewSimpleClientset(pod, allowDNS)
 		dyn2 := testutil.NewDynamicClientWithCRDs(denyDNS)
 		p2 := netpolLockoutTestProber(t, cs2, dyn2, now)
-		chk2 := probetest.MustCheck[*netpolLockoutCheck](t, p2)
+		chk2 := NewNetpolEgressLockoutGuardCheck(p2).(*netpolLockoutCheck)
 
-		sctx2 := probetest.SweepCtx(context.Background(), chk2.Deps)
-		res2 := chk2.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		res2 := probetest.Drive(t, context.Background(), chk2.Deps, chk2)
 		if res2.Pass || !strings.Contains(res2.Why, netpolLockoutReasonDNS) {
 			t.Fatalf("expected dns_egress_blocked when egressDeny overrides allow NP, got %+v", res2)
 		}
@@ -446,10 +427,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs3 := fake.NewSimpleClientset(pod)
 		dyn3 := testutil.NewDynamicClientWithCRDs(cnpSameNS)
 		p3 := netpolLockoutTestProber(t, cs3, dyn3, now)
-		chk3 := probetest.MustCheck[*netpolLockoutCheck](t, p3)
-		sctx3 := probetest.SweepCtx(context.Background(), chk3.Deps)
-		res3 := chk3.Run(sctx3)
-		probetest.VerifySweep(sctx3)
+		chk3 := NewNetpolEgressLockoutGuardCheck(p3).(*netpolLockoutCheck)
+		res3 := probetest.Drive(t, context.Background(), chk3.Deps, chk3)
 		if res3.Pass || !strings.Contains(res3.Why, netpolLockoutReasonDNS) {
 			t.Fatalf("expected dns_egress_blocked when CNP toEndpoints lacks kube-system namespace, got %+v", res3)
 		}
@@ -478,14 +457,14 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(pod)
 		pHost := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(ccnpNodeOnly), now)
-		chkHost := probetest.MustCheck[*netpolLockoutCheck](t, pHost)
-		if res := chkHost.Run(probetest.SweepCtx(context.Background(), chkHost.Deps)); !res.Pass {
+		chkHost := NewNetpolEgressLockoutGuardCheck(pHost).(*netpolLockoutCheck)
+		if res := probetest.Drive(t, context.Background(), chkHost.Deps, chkHost); !res.Pass {
 			t.Fatalf("nodeSelector-only CCNP must not flag pod: %+v", res)
 		}
 
 		pLock := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(ccnpPodLockout), now)
-		chkLock := probetest.MustCheck[*netpolLockoutCheck](t, pLock)
-		res := chkLock.Run(probetest.SweepCtx(context.Background(), chkLock.Deps))
+		chkLock := NewNetpolEgressLockoutGuardCheck(pLock).(*netpolLockoutCheck)
+		res := probetest.Drive(t, context.Background(), chkLock.Deps, chkLock)
 		if res.Pass || !strings.Contains(res.Why, "CiliumClusterwideNetworkPolicy/cluster-deny-dns") {
 			t.Fatalf("expected CCNP lockout finding, got %+v", res)
 		}
@@ -505,10 +484,10 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		cs := fake.NewSimpleClientset(pod)
 		dyn := testutil.NewDynamicClientWithCRDs(denyCNP)
 		p := netpolLockoutTestProber(t, cs, dyn, now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
 
 		// Sweep 1 flags via CNP.
-		if res := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps)); res.Pass {
+		if res := probetest.Drive(t, context.Background(), chk.Deps, chk); res.Pass {
 			t.Fatalf("expected FAIL on sweep 1, got %+v", res)
 		}
 
@@ -516,7 +495,7 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		dyn.PrependReactor("list", "ciliumnetworkpolicies", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "cilium.io", Resource: "ciliumnetworkpolicies"}, "", apierrors.NewUnauthorized("rbac"))
 		})
-		res2 := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps))
+		res2 := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if res2.Pass || res2.Infra != nil || res2.Why == "" {
 			t.Fatalf("expected FAIL with Why and nil Infra on partial 403 carry of held tuple, got %+v", res2)
 		}
@@ -539,8 +518,8 @@ func TestNetpolEgressLockoutGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(helmPod, denyNP)
 		p := netpolLockoutTestProber(t, cs, testutil.NewDynamicClientWithCRDs(), now)
-		chk := probetest.MustCheck[*netpolLockoutCheck](t, p)
-		res := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps))
+		chk := NewNetpolEgressLockoutGuardCheck(p).(*netpolLockoutCheck)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("expected dns_egress_blocked failure, got %+v", res)
 		}

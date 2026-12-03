@@ -197,9 +197,7 @@ func TestEnvDriftDetectObserveAndFreshPodSelfResolve(t *testing.T) {
 	chk := NewEnvSecretConfigDrift(d)
 
 	// Sweep 1: seeds baseline.
-	sctx1 := probetest.SweepCtx(ctx, d)
-	res1 := chk.Run(sctx1)
-	probetest.VerifySweep(sctx1)
+	res1 := probetest.Drive(t, t.Context(), d, chk)
 	if !res1.Pass {
 		t.Fatalf("seed sweep must pass: %+v", res1)
 	}
@@ -207,31 +205,25 @@ func TestEnvDriftDetectObserveAndFreshPodSelfResolve(t *testing.T) {
 	// Drift secret value.
 	sec2 := sec.DeepCopy()
 	sec2.Data["token"] = []byte("v2")
-	_, _ = cs.CoreV1().Secrets("apps").Update(ctx, sec2, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Secrets("apps").Update(t.Context(), sec2, metav1.UpdateOptions{})
 
 	// Sweep 2 at +31m (heavy cadence triggers): detects drift, arms 15m window, still Pass.
 	probetest.FreezeNow(d, base.Add(31*time.Minute))
-	sctx2 := probetest.SweepCtx(ctx, d)
-	res2 := chk.Run(sctx2)
-	probetest.VerifySweep(sctx2)
+	res2 := probetest.Drive(t, t.Context(), d, chk)
 	if !res2.Pass {
 		t.Fatalf("first drift detection sweep inside 15m window must pass: %+v", res2)
 	}
 
 	// Sweep 3 at +40m (<30m since last scan): skips heavy scan, still Pass.
 	probetest.FreezeNow(d, base.Add(40*time.Minute))
-	sctx3 := probetest.SweepCtx(ctx, d)
-	res3 := chk.Run(sctx3)
-	probetest.VerifySweep(sctx3)
+	res3 := probetest.Drive(t, t.Context(), d, chk)
 	if !res3.Pass {
 		t.Fatalf("inter-cadence sweep must pass when nothing emitted: %+v", res3)
 	}
 
 	// Sweep 4 at +62m (>=30m scan cadence, >=15m drift age): flags FAIL + gauge=1 + 1 Warning Event, NO patch (opt-in off).
 	probetest.FreezeNow(d, base.Add(62*time.Minute))
-	sctx4 := probetest.SweepCtx(ctx, d)
-	res4 := chk.Run(sctx4)
-	probetest.VerifySweep(sctx4)
+	res4 := probetest.Drive(t, t.Context(), d, chk)
 	if res4.Pass {
 		t.Fatal("expected FAIL once drift persisted >= 15m")
 	}
@@ -241,30 +233,26 @@ func TestEnvDriftDetectObserveAndFreshPodSelfResolve(t *testing.T) {
 	if patchCount != 0 {
 		t.Fatalf("opt-out/default reload patched deployment (%d)", patchCount)
 	}
-	evs, _ := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 1 || evs.Items[0].Reason != envDriftEventReason {
 		t.Fatalf("expected 1 Warning Event %s, got %+v", envDriftEventReason, evs.Items)
 	}
 
 	// Sweep 5 at +70m (inter-cadence): carries FAIL + gauge=1 forward.
 	probetest.FreezeNow(d, base.Add(70*time.Minute))
-	sctx5 := probetest.SweepCtx(ctx, d)
-	res5 := chk.Run(sctx5)
-	probetest.VerifySweep(sctx5)
+	res5 := probetest.Drive(t, t.Context(), d, chk)
 	if res5.Pass {
 		t.Fatal("inter-cadence sweep must carry FAIL")
 	}
 
 	// Replace old pod with a fresh pod created AFTER driftStart (base+31m).
-	_ = cs.CoreV1().Pods("apps").Delete(ctx, "api-old", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "api-old", metav1.DeleteOptions{})
 	freshPod := makeEnvDriftPod("apps", "api-new", map[string]string{"app": "api"}, base.Add(75*time.Minute))
-	_, _ = cs.CoreV1().Pods("apps").Create(ctx, freshPod, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), freshPod, metav1.CreateOptions{})
 
 	// Sweep 6 at +93m: fresh pod check runs BEFORE Flag/Find -> clean Pass & gauge pruned!
 	probetest.FreezeNow(d, base.Add(93*time.Minute))
-	sctx6 := probetest.SweepCtx(ctx, d)
-	res6 := chk.Run(sctx6)
-	probetest.VerifySweep(sctx6)
+	res6 := probetest.Drive(t, t.Context(), d, chk)
 	if !res6.Pass {
 		t.Fatalf("fresh-pod self-resolve must pass immediately before Flag/Find: %+v", res6)
 	}
@@ -297,7 +285,7 @@ func TestEnvDriftSecret403SkipsWorkloadCleanly(t *testing.T) {
 	probetest.FreezeNow(d, base)
 	chk := NewEnvSecretConfigDrift(d)
 
-	res := chk.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("403 on individual secret must skip workload cleanly without Infra error: %+v", res)
 	}
@@ -335,21 +323,21 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewEnvSecretConfigDrift(d)
 
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 
 		// Drift both ConfigMaps.
 		cmApps2 := cmApps.DeepCopy()
 		cmApps2.Data["K"] = "v2"
-		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cmApps2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cmApps2, metav1.UpdateOptions{})
 		cmSys2 := cmSys.DeepCopy()
 		cmSys2.Data["K"] = "v2"
-		_, _ = cs.CoreV1().ConfigMaps("kube-system").Update(ctx, cmSys2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("kube-system").Update(t.Context(), cmSys2, metav1.UpdateOptions{})
 
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 
 		probetest.FreezeNow(d, base.Add(62*time.Minute))
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL")
 		}
@@ -400,13 +388,13 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 			t.Fatal("pre-seed FluxPatchGate failed")
 		}
 
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 		cm2 := cm.DeepCopy()
 		cm2.Data["K"] = "v2"
-		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cm2, metav1.UpdateOptions{})
 
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 
 		// Verify maintenance hold blocks patches first.
 		plan := &unstructured.Unstructured{Object: map[string]any{
@@ -418,7 +406,7 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 		dMaint := probetest.NewDeps(cs, probetest.OpDyn(plan))
 		probetest.FreezeNow(dMaint, base.Add(62*time.Minute))
 		chk.(*envSecretConfigDriftCheck).Deps = dMaint
-		chk.Run(probetest.SweepCtx(ctx, dMaint))
+		probetest.Drive(t, t.Context(), dMaint, chk)
 		if restartPatches != 0 {
 			t.Fatalf("maintenance hold allowed %d patches", restartPatches)
 		}
@@ -426,7 +414,7 @@ func TestEnvDriftOptInHealAndSafetyGates(t *testing.T) {
 		// Clear maintenance, advance past 30m scan cadence, verify cap 8/scan & FluxPatchGate skip on app-00.
 		chk.(*envSecretConfigDriftCheck).Deps = d
 		probetest.FreezeNow(d, base.Add(93*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, d))
+		probetest.Drive(t, t.Context(), d, chk)
 		if restartPatches != 8 {
 			t.Fatalf("restartPatches = %d, want 8 (cap per scan)", restartPatches)
 		}
@@ -466,7 +454,7 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		chk := NewEnvSecretConfigDrift(d)
 
 		// Scan 1 at T=0: baseline.
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("seed sweep failed: %+v", res)
 		}
 
@@ -475,27 +463,27 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		cmMF2 := cmMF.DeepCopy()
 		cmMF2.ManagedFields = []metav1.ManagedFieldsEntry{{Time: &editAt}}
 		cmMF2.Data["K"] = "v2"
-		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cmMF2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cmMF2, metav1.UpdateOptions{})
 
 		secCT2 := secCT.DeepCopy()
 		secCT2.CreationTimestamp = editAt
 		secCT2.Data["token"] = []byte("t2")
-		_, _ = cs.CoreV1().Secrets("apps").Update(ctx, secCT2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().Secrets("apps").Update(t.Context(), secCT2, metav1.UpdateOptions{})
 
 		// At T+15m (BEFORE next 30m scan at T+31m), pods already restarted!
-		_ = cs.CoreV1().Pods("apps").Delete(ctx, "mf-old", metav1.DeleteOptions{})
-		_ = cs.CoreV1().Pods("apps").Delete(ctx, "ct-old", metav1.DeleteOptions{})
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, makeEnvDriftPod("apps", "mf-new", map[string]string{"app": "mf-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, makeEnvDriftPod("apps", "ct-new", map[string]string{"app": "ct-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
+		_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "mf-old", metav1.DeleteOptions{})
+		_ = cs.CoreV1().Pods("apps").Delete(t.Context(), "ct-old", metav1.DeleteOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), makeEnvDriftPod("apps", "mf-new", map[string]string{"app": "mf-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), makeEnvDriftPod("apps", "ct-new", map[string]string{"app": "ct-app"}, base.Add(15*time.Minute)), metav1.CreateOptions{})
 
 		// Scan 2 at T+31m: must self-resolve cleanly without false FAIL.
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("pods restarted post-edit between 30m scans must not false-FAIL: %+v", res)
 		}
 		// Scan 3 at T+62m: must still Pass cleanly.
 		probetest.FreezeNow(d, base.Add(62*time.Minute))
-		if res := chk.Run(probetest.SweepCtx(ctx, d)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), d, chk); !res.Pass {
 			t.Fatalf("subsequent scan must remain Pass: %+v", res)
 		}
 
@@ -504,10 +492,10 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		cmMF3 := cmMF2.DeepCopy()
 		cmMF3.ManagedFields = []metav1.ManagedFieldsEntry{{Time: &edit2At}}
 		cmMF3.Data["K"] = "v3"
-		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cmMF3, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cmMF3, metav1.UpdateOptions{})
 
 		probetest.FreezeNow(d, base.Add(93*time.Minute))
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass || !strings.Contains(res.Why, "Deployment/apps/mf-app") {
 			t.Fatalf("expected mf-app FAIL after newer edit at T+70m, got %+v", res)
 		}
@@ -534,21 +522,21 @@ func TestEnvDriftBetweenScansAndForbiddenPatchRefund(t *testing.T) {
 		probetest.FreezeNow(d, base)
 		chk := NewEnvSecretConfigDrift(d)
 
-		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		_ = probetest.Drive(t, t.Context(), d, chk)
 		cm2 := cm.DeepCopy()
 		cm2.Data["K"] = "v2"
-		_, _ = cs.CoreV1().ConfigMaps("apps").Update(ctx, cm2, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().ConfigMaps("apps").Update(t.Context(), cm2, metav1.UpdateOptions{})
 		probetest.FreezeNow(d, base.Add(31*time.Minute))
-		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		at := base.Add(62 * time.Minute)
 		probetest.FreezeNow(d, at)
-		_ = chk.Run(probetest.SweepCtx(ctx, d))
+		_ = probetest.Drive(t, t.Context(), d, chk)
 
 		if m := probetest.FindMetric(t, "node_automation_reconcile_errors_total", map[string]string{"controller": d.Name}); m != nil && m.GetCounter().GetValue() != 0 {
 			t.Fatalf("403 Patch must not call metrics.IncError, got %v", m.GetCounter().GetValue())
 		}
-		if proceed, unverifiable := d.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "after", Now: at}); unverifiable || !proceed {
+		if proceed, unverifiable := d.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "after", Now: at}); unverifiable || !proceed {
 			t.Fatalf("403 Patch must refund fleet budget grant (proceed=%v unverifiable=%v)", proceed, unverifiable)
 		}
 	})

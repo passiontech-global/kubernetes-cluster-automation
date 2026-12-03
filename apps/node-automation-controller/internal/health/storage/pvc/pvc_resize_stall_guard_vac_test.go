@@ -103,11 +103,11 @@ func TestPVCModifyVolumeStatus_PresenceGateAndInfeasible(t *testing.T) {
 			extraListed = true
 			return false, nil, nil
 		})
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPvcResizeStallGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass || extraListed {
 			t.Fatalf("expected clean Pass with zero extra lists, got res=%+v extraListed=%v", res, extraListed)
 		}
@@ -120,11 +120,11 @@ func TestPVCModifyVolumeStatus_PresenceGateAndInfeasible(t *testing.T) {
 		cs := fake.NewSimpleClientset(pvc, resizerPod)
 		deleted := capturePodDeletes(cs, nil)
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPvcResizeStallGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || !strings.Contains(res.Why, "ModifyVolumeStatus=Infeasible") {
 			t.Fatalf("expected Infeasible failure, got %+v", res)
 		}
@@ -135,7 +135,7 @@ func TestPVCModifyVolumeStatus_PresenceGateAndInfeasible(t *testing.T) {
 			map[string]string{"namespace": "apps", "pvc": "vol-bad", "status": "Infeasible"}); !ok || v != 1 {
 			t.Fatalf("expected modify_stuck gauge=1, got (%v, %v)", v, ok)
 		}
-		evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != pvcModifyEventReason {
 			t.Fatalf("expected 1 %s event, got %+v (err=%v)", pvcModifyEventReason, evs, err)
 		}
@@ -174,23 +174,19 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 			return false, nil
 		})
 
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPvcResizeStallGuardCheck
 		// Sweep 1 (T0): arms FirstSeenLedger, passes without bounce.
-		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-		res1 := chk.Run(sctx1)
-		probetest.VerifySweep(sctx1)
+		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res1.Pass || len(*deleted) != 0 {
 			t.Fatalf("sweep 1 must arm without fail or delete, got res=%+v deleted=%v", res1, *deleted)
 		}
 
 		// Sweep 2 (+31m): sustained >=30m -> fails, emits gauge & event, bounces ebs leader pod.
-		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-		res2 := chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		probetest.FreezeNow(p, base.Add(31*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res2.Pass || !strings.Contains(res2.Why, "ModifyVolumeStatus=InProgress") {
 			t.Fatalf("expected InProgress stall failure, got %+v", res2)
 		}
@@ -202,16 +198,16 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 		}
 
 		// Recovery: ModifyVolumeStatus cleared -> gauge pruned.
-		u, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "data-0", metav1.GetOptions{})
+		u, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "data-0", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		u.Status.ModifyVolumeStatus = nil
-		if _, err := cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(ctx, u, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(t.Context(), u, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		probetest.FreezeNow(p.Deps, base.Add(35*time.Minute))
-		res3 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, base.Add(35*time.Minute))
+		res3 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res3.Pass {
 			t.Fatalf("expected Pass after ModifyVolumeStatus cleared, got %+v", res3)
 		}
@@ -230,12 +226,12 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 		heal.ConfigureDryRun(false, map[string]bool{CheckNamePVCResizeStallGuard: true})
 		csDry := fake.NewSimpleClientset(pvc.DeepCopy(), resizerPod.DeepCopy())
 		delDry := capturePodDeletes(csDry, nil)
-		pDry := testProberDyn(csDry, probetest.OpDyn())
-		probetest.FreezeNow(pDry.Deps, base)
-		chkDry := probetest.MustCheck[*pvcResizeStallGuardCheck](t, pDry)
-		_ = chkDry.Run(probetest.SweepCtx(ctx, chkDry.Deps))
-		probetest.FreezeNow(pDry.Deps, base.Add(31*time.Minute))
-		_ = chkDry.Run(probetest.SweepCtx(ctx, chkDry.Deps))
+		pDry := probetest.NewDeps(csDry, probetest.OpDyn())
+		probetest.FreezeNow(pDry, base)
+		chkDry := NewPVCResizeStallGuardCheck(pDry).(*pvcResizeStallGuardCheck)
+		_ = probetest.Drive(t, t.Context(), chkDry.Deps, chkDry)
+		probetest.FreezeNow(pDry, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chkDry.Deps, chkDry)
 		heal.ConfigureDryRun(false, nil)
 		if len(*delDry) != 0 {
 			t.Fatalf("dry-run must suppress csi-resizer delete, got %v", *delDry)
@@ -250,12 +246,12 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 			},
 		})
 		delMaint := capturePodDeletes(csMaint, nil)
-		pMaint := testProberDyn(csMaint, probetest.OpDyn())
-		probetest.FreezeNow(pMaint.Deps, base)
-		chkMaint := probetest.MustCheck[*pvcResizeStallGuardCheck](t, pMaint)
-		_ = chkMaint.Run(probetest.SweepCtx(ctx, chkMaint.Deps))
-		probetest.FreezeNow(pMaint.Deps, base.Add(31*time.Minute))
-		_ = chkMaint.Run(probetest.SweepCtx(ctx, chkMaint.Deps))
+		pMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
+		probetest.FreezeNow(pMaint, base)
+		chkMaint := NewPVCResizeStallGuardCheck(pMaint).(*pvcResizeStallGuardCheck)
+		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
+		probetest.FreezeNow(pMaint, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chkMaint.Deps, chkMaint)
 		if len(*delMaint) != 0 {
 			t.Fatalf("maintenance hold must suppress csi-resizer delete, got %v", *delMaint)
 		}
@@ -272,13 +268,13 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 			map[string]string{kube.AnnoSelfHeal: "audit"})
 		csTB := fake.NewSimpleClientset(pvc.DeepCopy(), auditResizer)
 		delTB := capturePodDeletes(csTB, nil)
-		pTB := testProberDyn(csTB, probetest.OpDyn())
-		probetest.FreezeNow(pTB.Deps, base)
-		chkTB := probetest.MustCheck[*pvcResizeStallGuardCheck](t, pTB)
+		pTB := probetest.NewDeps(csTB, probetest.OpDyn())
+		probetest.FreezeNow(pTB, base)
+		chkTB := NewPVCResizeStallGuardCheck(pTB).(*pvcResizeStallGuardCheck)
 
-		_ = chkTB.Run(probetest.SweepCtx(ctx, chkTB.Deps))
-		probetest.FreezeNow(pTB.Deps, base.Add(31*time.Minute))
-		_ = chkTB.Run(probetest.SweepCtx(ctx, chkTB.Deps))
+		_ = probetest.Drive(t, t.Context(), chkTB.Deps, chkTB)
+		probetest.FreezeNow(pTB, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chkTB.Deps, chkTB)
 		if len(*delTB) != 0 {
 			t.Fatalf("self-heal=audit must suppress delete, got %v", *delTB)
 		}
@@ -287,8 +283,8 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 		csTB2 := fake.NewSimpleClientset(pvc.DeepCopy(), resizerPod.DeepCopy())
 		delTB2 := capturePodDeletes(csTB2, nil)
 		chkTB.Deps.CS = csTB2
-		probetest.FreezeNow(pTB.Deps, base.Add(35*time.Minute))
-		_ = chkTB.Run(probetest.SweepCtx(ctx, chkTB.Deps))
+		probetest.FreezeNow(pTB, base.Add(35*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chkTB.Deps, chkTB)
 		if len(*delTB2) != 1 {
 			t.Fatalf("expected 1 bounce after refunded self-heal=audit, got %v", *delTB2)
 		}
@@ -297,8 +293,8 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 		csTB3 := fake.NewSimpleClientset(pvc.DeepCopy(), makeCSIResizerPod("kube-system", "csi-resizer-1", "csi-resizer", "csi-resizer-rs", nil))
 		delTB3 := capturePodDeletes(csTB3, nil)
 		chkTB.Deps.CS = csTB3
-		probetest.FreezeNow(pTB.Deps, base.Add(70*time.Minute))
-		_ = chkTB.Run(probetest.SweepCtx(ctx, chkTB.Deps))
+		probetest.FreezeNow(pTB, base.Add(70*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chkTB.Deps, chkTB)
 		if len(*delTB3) != 0 {
 			t.Fatalf("TargetBreaker limit=1 should block second bounce within 3h window, got %v", *delTB3)
 		}
@@ -323,13 +319,13 @@ func TestPVCModifyVolumeStatus_StallAndCSIResizerAutoHeal(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(pvc, sc, cephPod, nfsPod, cephLease)
 		deleted := capturePodDeletes(cs, nil)
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*pvcResizeStallGuardCheck](t, p)
-
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPPvcResizeStallGuardCheck := NewPVCResizeStallGuardCheck(p).(*pvcResizeStallGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPPvcResizeStallGuardCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		probetest.FreezeNow(p, base.Add(31*time.Minute))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected stall issue still reported")
 		}

@@ -36,8 +36,8 @@ func TestCheckLinkerdEndpointSyncHealthy(t *testing.T) {
 			map[string]string{"app": "x"}),
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.5"),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p)); !res.Pass {
 		t.Fatalf("synced endpoints must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_endpoint_desync",
@@ -56,8 +56,8 @@ func TestCheckLinkerdEndpointSyncSkipsUninjected(t *testing.T) {
 			map[string]string{"app": "x"}),
 		// No EndpointSlice at all — would desync if audited.
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p)); !res.Pass {
 		t.Fatalf("uninjected namespace must pass: %+v", res)
 	}
 }
@@ -78,22 +78,23 @@ func TestCheckLinkerdEndpointSyncDesyncHeal(t *testing.T) {
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"),
 		older, newer,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	p.Now = func() time.Time { return base }
 
 	// First sighting: tracked, still passing.
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen desync must pass: %+v", res)
 	}
 	// Inside the window: still quiet.
 	p.Now = func() time.Time { return base.Add(5 * time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("desync inside window must pass: %+v", res)
 	}
 	// Past the window: FAIL + gauge + oldest destination pod gone.
 	at := base.Add(linkerdEndpointDesyncMinAge + time.Minute)
 	p.Now = func() time.Time { return at }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted desync did not fail the check")
 	}
 	m := probetest.FindMetric(t, "node_automation_linkerd_endpoint_desync",
@@ -102,22 +103,22 @@ func TestCheckLinkerdEndpointSyncDesyncHeal(t *testing.T) {
 		t.Fatalf("desync gauge = %v, want 1", m)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, older.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), older.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("oldest linkerd-destination pod not bounced")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, newer.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), newer.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("newer linkerd-destination pod bounced — not oldest-first")
 	}
 
 	// Inside the 1h per-service cooldown the newer pod survives even
 	// though the desync persists.
 	p.Now = func() time.Time { return at.Add(30 * time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted desync stopped failing inside cooldown")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, newer.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), newer.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("linkerd-destination bounced inside the 1h cooldown")
 	}
 }
@@ -133,24 +134,25 @@ func TestCheckLinkerdEndpointSyncResyncClears(t *testing.T) {
 			map[string]string{"app": "x"}),
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"), // stale
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted desync did not fail")
 	}
 	// EndpointSlice resyncs — the tuple must drop off /metrics.
-	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(ctx,
+	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(t.Context(),
 		"headless-svc-abc", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(ctx,
+	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(t.Context(),
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.5"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	p.Now = func() time.Time { return base.Add(2*linkerdEndpointDesyncMinAge + time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("resynced service must pass: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_linkerd_endpoint_desync",
@@ -173,17 +175,18 @@ func TestLinkerdEndpointSyncBounceRefusedWithoutSibling(t *testing.T) {
 		probetest.EndpointSliceForService("app", "lone-svc", "10.244.0.9"),
 		dest,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(5 * time.Minute) }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted desync must still fail past the window")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("lone linkerd-destination pod bounced without a Ready sibling")
 	}
 }
@@ -213,11 +216,11 @@ func TestCheckLinkerdEndpointSyncPersistedFirstSeenResume(t *testing.T) {
 		// Ready replica under the destination's controller.
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-sib-999", time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 	testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "resume-svc")
 
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p)); res.Pass {
 		t.Fatal("persisted desync must fail on the first post-restart sweep")
 	}
 	m := probetest.FindMetric(t, "node_automation_linkerd_endpoint_desync",
@@ -226,7 +229,7 @@ func TestCheckLinkerdEndpointSyncPersistedFirstSeenResume(t *testing.T) {
 		t.Fatalf("desync gauge = %v, want 1", m)
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("linkerd-destination pod not bounced on the resumed window")
 	}
 }
@@ -256,18 +259,18 @@ func TestLinkerdDestinationBounceSpendsOneBudgetToken(t *testing.T) {
 		probetest.EndpointSliceForService("app", "budget-svc", "10.244.0.9"),
 		dest, sibling,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p)); res.Pass {
 		t.Fatal("persisted desync must fail")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("destination bounce must deliver on a 1-grant budget — the bounce gate spends no token of its own")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, sibling.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), sibling.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("only the oldest destination pod may be bounced: %v", err)
 	}
 }
@@ -298,14 +301,15 @@ func TestCheckLinkerdEndpointSyncBounceEscalatesAndStops(t *testing.T) {
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"),
 		dests[0], dests[1], dests[2], dests[3],
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p)
 	run := func(at time.Time) probefw.Result {
 		p.Now = func() time.Time { return at }
-		return probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		return probetest.Drive(t, t.Context(), p, chk)
 	}
 	alive := func(name string) bool {
 		_, err := cs.CoreV1().Pods(kube.LinkerdNS).
-			Get(ctx, name, metav1.GetOptions{})
+			Get(t.Context(), name, metav1.GetOptions{})
 		return err == nil
 	}
 	testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "headless-svc")
@@ -378,10 +382,11 @@ func TestCheckLinkerdEndpointSyncConvergeResetsLadder(t *testing.T) {
 			map[string]string{"app": "x"}),
 		stale, destA, destB, destC,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p)
 	run := func(at time.Time) probefw.Result {
 		p.Now = func() time.Time { return at }
-		return probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		return probetest.Drive(t, t.Context(), p, chk)
 	}
 	testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "headless-svc")
 
@@ -390,16 +395,16 @@ func TestCheckLinkerdEndpointSyncConvergeResetsLadder(t *testing.T) {
 	b1 := base.Add(linkerdEndpointDesyncMinAge + time.Minute)
 	run(b1)
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, destA.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), destA.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("bounce 1 did not delete the oldest destination pod")
 	}
 	// The slices resync — the sweep converges and must reset the
 	// bounce-failure streak.
-	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(ctx,
+	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(t.Context(),
 		stale.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(ctx,
+	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(t.Context(),
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.5"),
 		metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -410,11 +415,11 @@ func TestCheckLinkerdEndpointSyncConvergeResetsLadder(t *testing.T) {
 	// A FRESH desync arms its own window; the heal must fire on the
 	// BASE 1h tier (b1+2h clears both the window and the base
 	// cooldown — a 6h escalated cooldown would still suppress it).
-	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(ctx,
+	if err := cs.DiscoveryV1().EndpointSlices("app").Delete(t.Context(),
 		"headless-svc-abc", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(ctx,
+	if _, err := cs.DiscoveryV1().EndpointSlices("app").Create(t.Context(),
 		stale, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +428,7 @@ func TestCheckLinkerdEndpointSyncConvergeResetsLadder(t *testing.T) {
 		t.Fatal("fresh desync did not fail past its window")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, destB.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), destB.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("fresh desync did not bounce on the reset (1h) tier")
 	}
 }
@@ -447,18 +452,19 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		destA,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-a-222", time.Hour), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	at := base.Add(linkerdEndpointDesyncMinAge + time.Minute)
 	p.Now = func() time.Time { return at }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, destA.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), destA.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("bounce did not delete the destination pod")
 	}
 	svc, err := cs.CoreV1().Services("app").
-		Get(ctx, "headless-svc", metav1.GetOptions{})
+		Get(t.Context(), "headless-svc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +480,7 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 	// Service carries BOTH persisted stamps (first-seen + heal), so
 	// the annotation alone suppresses the bounce inside the window.
 	svcPatched, err := cs.CoreV1().Services("app").
-		Get(ctx, "headless-svc", metav1.GetOptions{})
+		Get(t.Context(), "headless-svc", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,23 +492,24 @@ func TestCheckLinkerdEndpointSyncHealStampSurvivesRestart(t *testing.T) {
 		destB,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-b-333", 30*time.Minute), // Ready sibling for the bounce gate
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p2 := testProberDyn(cs2, probetest.OpDyn())
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	chkP2LinkerdEndpointSyncCheck := NewLinkerdEndpointSyncCheck(p2).(*linkerdEndpointSyncCheck)
 	p2.Now = func() time.Time { return at.Add(30 * time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, chkP2LinkerdEndpointSyncCheck); res.Pass {
 		t.Fatal("desync stopped failing across the restart")
 	}
 	if _, err := cs2.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, destB.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), destB.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("post-restart bounce ignored the persisted Service stamp")
 	}
 	// Past the window the bounce resumes — at the BASE tier, since a
 	// fresh process starts the ladder from zero.
 	p2.Now = func() time.Time { return at.Add(2 * time.Hour) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, chkP2LinkerdEndpointSyncCheck); res.Pass {
 		t.Fatal("desync stopped failing after the stamp expired")
 	}
 	if _, err := cs2.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, destB.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), destB.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("bounce did not resume after the persisted stamp expired")
 	}
 }
@@ -577,16 +584,16 @@ func TestLinkerdEndpointSyncDeletesSliceMissingReadyIP(t *testing.T) {
 		slice, dest,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-sib-999", time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("persisted desync did not fail the check")
 	}
 	if _, err := cs.DiscoveryV1().EndpointSlices("desyncapp").
-		Get(ctx, slice.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), slice.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("stale EndpointSlice missing a Ready pod IP not deleted")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("linkerd-destination pod not bounced alongside slice delete")
 	}
 }
@@ -607,12 +614,12 @@ func TestLinkerdEndpointSyncDeletesSliceWithDeadIP(t *testing.T) {
 		slice, dest,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-sib-999", time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("persisted desync did not fail the check")
 	}
 	if _, err := cs.DiscoveryV1().EndpointSlices("desyncapp").
-		Get(ctx, slice.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), slice.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("EndpointSlice retaining a dead IP not deleted")
 	}
 }
@@ -629,15 +636,16 @@ func TestLinkerdEndpointSyncKeepsHealthySlice(t *testing.T) {
 			map[string]string{"desyncapp": "x"}, base.Add(-10*time.Minute)),
 		slice,
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("synced endpoints must pass: %+v", res)
 	}
 	if _, err := cs.DiscoveryV1().EndpointSlices("desyncapp").
-		Get(ctx, slice.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), slice.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("healthy EndpointSlice deleted")
 	}
 }
@@ -664,16 +672,16 @@ func TestLinkerdEndpointSyncKeepsSliceInsideReadyFuse(t *testing.T) {
 		slice, dest,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-sib-999", time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("persisted desync did not fail the check")
 	}
 	if _, err := cs.DiscoveryV1().EndpointSlices("desyncapp").
-		Get(ctx, slice.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), slice.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("slice deleted for a pod still inside the Ready fuse")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("linkerd-destination pod not bounced")
 	}
 }
@@ -693,16 +701,16 @@ func TestLinkerdEndpointSyncKeepsNonManagedSlice(t *testing.T) {
 		slice, dest,
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-sib-999", time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("persisted desync did not fail the check")
 	}
 	if _, err := cs.DiscoveryV1().EndpointSlices("desyncapp").
-		Get(ctx, slice.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), slice.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("non-managed EndpointSlice deleted — not ours to reap")
 	}
 	if _, err := cs.CoreV1().Pods(kube.LinkerdNS).
-		Get(ctx, dest.Name, metav1.GetOptions{}); err == nil {
+		Get(t.Context(), dest.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("linkerd-destination pod not bounced")
 	}
 }
@@ -724,7 +732,7 @@ func TestLinkerdEndpointSyncAuditsClusterIPService(t *testing.T) {
 			map[string]string{"app": "x"}),
 		probetest.EndpointSliceForService("app", "web-svc", "10.244.0.9"), // stale IP
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("desynced ClusterIP service did not fail the check")
 	}
@@ -775,7 +783,7 @@ func TestLinkerdEndpointSyncSkipsExcludedServices(t *testing.T) {
 				probetest.ReadyPodWithIP("app", "pod-0", "10.244.0.5",
 					map[string]string{"app": "x"}),
 				probetest.ReadyWorkerNode("w1", "", 0, false))
-			p := testProberDyn(cs, probetest.OpDyn())
+			p := probetest.NewDeps(cs, probetest.OpDyn())
 			if res := driveEndpointDesync(t, p, base); !res.Pass {
 				t.Fatalf("%s service must never be audited: %+v", tc.name, res)
 			}
@@ -797,7 +805,7 @@ func TestLinkerdEndpointSyncSkipsClusterIPOutsideMesh(t *testing.T) {
 		probetest.ReadyPodWithIP("plain", "pod-0", "10.244.0.5",
 			map[string]string{"app": "x"}),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	if res := driveEndpointDesync(t, p, time.Now()); !res.Pass {
 		t.Fatalf("uninjected ClusterIP service must pass: %+v", res)
 	}
@@ -879,14 +887,15 @@ func linkerdDestinationPod(name string, age time.Duration) *corev1.Pod {
 // past it — the same three-sweep shape as
 // TestCheckLinkerdEndpointSyncDesyncHeal — returning the final
 // probefw.Result.
-func driveEndpointDesync(t *testing.T, p *probetest.Prober, base time.Time) probefw.Result {
+func driveEndpointDesync(t *testing.T, p *probefw.Deps, base time.Time) probefw.Result {
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
 	t.Helper()
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(5 * time.Minute) }
-	probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time { return base.Add(linkerdEndpointDesyncMinAge + time.Minute) }
-	return probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	return probetest.Drive(t, t.Context(), p, chk)
 }
 
 // ---------------------------------------------------------------------------
@@ -914,8 +923,8 @@ func TestLinkerdSockLBConflictFlagged(t *testing.T) {
 		linkerdNamespace(),
 		ciliumConfig(map[string]string{"bpf-lb-sock": "true"}),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p))
 	if res.Pass {
 		t.Fatalf("socket-LB conflict must fail: %+v", res)
 	}
@@ -947,8 +956,8 @@ func TestLinkerdSockLBSafeShapes(t *testing.T) {
 				linkerdNamespace(),
 				ciliumConfig(tc.data),
 				probetest.ReadyWorkerNode("w1", "", 0, false))
-			p := testProberDyn(cs, probetest.OpDyn())
-			res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			res := probetest.Drive(t, t.Context(), p, NewLinkerdEndpointSyncCheck(p))
 			if !res.Pass {
 				t.Fatalf("%s must pass: %+v", tc.name, res)
 			}
@@ -968,16 +977,18 @@ func TestLinkerdSockLBNoCiliumNoMesh(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		linkerdNamespace(),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no cilium-config must pass: %+v", res)
 	}
 
 	cs = fake.NewSimpleClientset(
 		ciliumConfig(map[string]string{"bpf-lb-sock": "true"}),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p = testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*linkerdEndpointSyncCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p = probetest.NewDeps(cs, probetest.OpDyn())
+	chk = NewLinkerdEndpointSyncCheck(p).(*linkerdEndpointSyncCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("no linkerd namespace must pass: %+v", res)
 	}
 }
@@ -1083,13 +1094,13 @@ func TestLinkerdEndpointSyncNoDestinationAndNoStaleSliceSpendsNoBudget(t *testin
 		probetest.EndpointSliceForService("app", "headless-svc", "10.244.0.9"),
 		linkerdDestinationPod(kube.LinkerdDestinationName+"-solo", 2*time.Hour),
 		probetest.ReadyWorkerNode("w1", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	testutil.CleanupMetric(t, linkerdEndpointDesyncGauge, "app", "headless-svc")
 
 	if res := driveEndpointDesync(t, p, base); res.Pass {
 		t.Fatal("desync must fail")
 	}
-	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
+	proceed, unverifiable := heal.Gate(t.Context(), logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
 	if !proceed || unverifiable {
 		t.Fatalf("no-op healEndpointDesync spent a budget token: Gate = (%v,%v)",
 			proceed, unverifiable)

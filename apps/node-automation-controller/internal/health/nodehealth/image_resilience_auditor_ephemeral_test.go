@@ -113,10 +113,11 @@ func TestImageResilienceAuditor_GhostEphemeralDetectionAndPresenceGate(t *testin
 			return false, nil, nil
 		})
 
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
 		p.Now = func() time.Time { return now }
-		ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
-		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		ch := chk
+		res := probetest.Drive(t, t.Context(), p, ch)
 		if !res.Pass {
 			t.Fatalf("expected PASS, got %+v", res)
 		}
@@ -142,11 +143,11 @@ func TestImageResilienceAuditor_GhostEphemeralDetectionAndPresenceGate(t *testin
 		})
 		evicted := captureGhostEphemeralEvictions(cs, nil)
 
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
 		p.Now = func() time.Time { return now }
-		ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
-
-		res := ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		ch := chk
+		res := probetest.Drive(t, t.Context(), p, ch)
 		if !res.Pass {
 			t.Fatalf("default mode must return PASS, got %+v", res)
 		}
@@ -172,23 +173,23 @@ func TestImageResilienceAuditor_GhostEphemeralDetectionAndPresenceGate(t *testin
 			}
 		}
 
-		evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != ghostEphemeralEventReason {
 			t.Fatalf("expected 1 %s Warning event, got %+v (err=%v)", ghostEphemeralEventReason, evs, err)
 		}
 
 		// Second sweep inside 1h dedupes event; deleting pod prunes gauge.
 		now = now.Add(15 * time.Minute)
-		_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
-		evs2, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, t.Context(), p, ch)
+		evs2, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs2.Items) != 1 {
 			t.Fatalf("expected Warning event deduped at 1, got %d", len(evs2.Items))
 		}
 
-		if err := cs.CoreV1().Pods("apps").Delete(ctx, "ghost-app-0", metav1.DeleteOptions{}); err != nil {
+		if err := cs.CoreV1().Pods("apps").Delete(t.Context(), "ghost-app-0", metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		_ = ch.Run(probetest.SweepCtx(ctx, p.Deps))
+		_ = probetest.Drive(t, t.Context(), p, ch)
 		if _, ok := testutil.GaugeSeriesValue(t, "node_automation_ghost_ephemeral_storage_risk",
 			map[string]string{"namespace": "apps", "pod": "ghost-app-0", "node": "worker-1"}); ok {
 			t.Fatal("expected stale ghost ephemeral gauge pruned after pod removal")
@@ -226,13 +227,11 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 			return false, nil
 		})
 
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, base)
-		ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, ch.Deps)
-		_ = ch.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		probetest.FreezeNow(p, base)
+		ch := chk
+		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/web-0" {
 			t.Fatalf("evicted = %v, want [apps/web-0]", *evicted)
@@ -253,13 +252,11 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		cs := fake.NewSimpleClientset(bloatedNode, plainPod, optInPod)
 		evicted := captureGhostEphemeralEvictions(cs, nil)
 
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, base)
-		ch := probetest.MustCheck[*imageResilienceAuditorCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, ch.Deps)
-		_ = ch.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewImageResilienceAuditorCheck(p).(*imageResilienceAuditorCheck)
+		probetest.FreezeNow(p, base)
+		ch := chk
+		_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 		if len(*evicted) != 1 || (*evicted)[0] != "apps/optin-0" {
 			t.Fatalf("evicted = %v, want [apps/optin-0]", *evicted)
@@ -277,10 +274,10 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameImageResilienceAuditor: true})
 		csDry := fake.NewSimpleClientset(bloatedNode.DeepCopy(), pod.DeepCopy())
 		evDry := captureGhostEphemeralEvictions(csDry, nil)
-		pDry := testProberDyn(csDry, probetest.OpDyn())
-		probetest.FreezeNow(pDry.Deps, base)
-		chDry := probetest.MustCheck[*imageResilienceAuditorCheck](t, pDry)
-		_ = chDry.Run(probetest.SweepCtx(ctx, chDry.Deps))
+		pDry := probetest.NewDeps(csDry, probetest.OpDyn())
+		probetest.FreezeNow(pDry, base)
+		chDry := NewImageResilienceAuditorCheck(pDry).(*imageResilienceAuditorCheck)
+		_ = probetest.Drive(t, t.Context(), chDry.Deps, chDry)
 		heal.ConfigureDryRun(false, nil)
 		if len(*evDry) != 0 {
 			t.Fatalf("dry-run must suppress eviction, got %v", *evDry)
@@ -291,10 +288,10 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 		auditPod.Annotations = map[string]string{kube.AnnoSelfHeal: "audit"}
 		csAudit := fake.NewSimpleClientset(bloatedNode.DeepCopy(), auditPod)
 		evAudit := captureGhostEphemeralEvictions(csAudit, nil)
-		pAudit := testProberDyn(csAudit, probetest.OpDyn())
-		probetest.FreezeNow(pAudit.Deps, base)
-		chAudit := probetest.MustCheck[*imageResilienceAuditorCheck](t, pAudit)
-		_ = chAudit.Run(probetest.SweepCtx(ctx, chAudit.Deps))
+		pAudit := probetest.NewDeps(csAudit, probetest.OpDyn())
+		probetest.FreezeNow(pAudit, base)
+		chAudit := NewImageResilienceAuditorCheck(pAudit).(*imageResilienceAuditorCheck)
+		_ = probetest.Drive(t, t.Context(), chAudit.Deps, chAudit)
 		if len(*evAudit) != 0 {
 			t.Fatalf("self-heal=audit must suppress eviction, got %v", *evAudit)
 		}
@@ -308,10 +305,10 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 			},
 		})
 		evMaint := captureGhostEphemeralEvictions(csMaint, nil)
-		pMaint := testProberDyn(csMaint, probetest.OpDyn())
-		probetest.FreezeNow(pMaint.Deps, base)
-		chMaint := probetest.MustCheck[*imageResilienceAuditorCheck](t, pMaint)
-		_ = chMaint.Run(probetest.SweepCtx(ctx, chMaint.Deps))
+		pMaint := probetest.NewDeps(csMaint, probetest.OpDyn())
+		probetest.FreezeNow(pMaint, base)
+		chMaint := NewImageResilienceAuditorCheck(pMaint).(*imageResilienceAuditorCheck)
+		_ = probetest.Drive(t, t.Context(), chMaint.Deps, chMaint)
 		if len(*evMaint) != 0 {
 			t.Fatalf("maintenance lock must suppress eviction, got %v", *evMaint)
 		}
@@ -332,24 +329,24 @@ func TestImageResilienceAuditor_GhostEphemeralEvictionGuardrails(t *testing.T) {
 			}
 			return false, nil
 		})
-		pRec := testProberDyn(csRec, probetest.OpDyn())
-		probetest.FreezeNow(pRec.Deps, base)
-		chRec := probetest.MustCheck[*imageResilienceAuditorCheck](t, pRec)
+		pRec := probetest.NewDeps(csRec, probetest.OpDyn())
+		probetest.FreezeNow(pRec, base)
+		chRec := NewImageResilienceAuditorCheck(pRec).(*imageResilienceAuditorCheck)
 
 		// Sweep 1: 429 -> refunded budget & breaker.
-		_ = chRec.Run(probetest.SweepCtx(ctx, chRec.Deps))
+		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
 		if len(*evRec) != 0 {
 			t.Fatalf("expected 0 evictions on 429, got %v", *evRec)
 		}
 		// Sweep 2 (+5m): refunded grants allow eviction!
-		probetest.FreezeNow(pRec.Deps, base.Add(5*time.Minute))
-		_ = chRec.Run(probetest.SweepCtx(ctx, chRec.Deps))
+		probetest.FreezeNow(pRec, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
 		if len(*evRec) != 1 {
 			t.Fatalf("expected 1 eviction after 429 refund, got %v", *evRec)
 		}
 		// Sweep 3 (+15m): 30m cooldown suppresses repeat eviction.
-		probetest.FreezeNow(pRec.Deps, base.Add(15*time.Minute))
-		_ = chRec.Run(probetest.SweepCtx(ctx, chRec.Deps))
+		probetest.FreezeNow(pRec, base.Add(15*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chRec.Deps, chRec)
 		if len(*evRec) != 1 {
 			t.Fatalf("expected cooldown to suppress repeat eviction, got %v", *evRec)
 		}

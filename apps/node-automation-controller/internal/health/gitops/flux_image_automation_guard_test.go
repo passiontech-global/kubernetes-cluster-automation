@@ -17,10 +17,10 @@ import (
 
 func TestFluxImageAutomationGuardCleanNoOpWhenCRDsAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
-	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(map[schema.GroupVersionResource]string{}))
+	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when Flux image CRDs absent, got %+v", res)
 	}
@@ -105,17 +105,17 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 	dyn := testutil.NewFakeDyn(kinds, repo429, repoWedged, policyBad, auto)
 	cs := fake.NewSimpleClientset()
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
 
 	// Sweep 1..4 advance automation runs in 1h.
 	for i := 1; i <= 4; i++ {
 		if i > 1 {
 			_ = unstructured.SetNestedField(auto.Object, base.Add(-time.Duration(40-i*5)*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
-			_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(ctx, auto, metav1.UpdateOptions{})
+			_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
 		}
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on 429/not_ready")
 		}
@@ -123,7 +123,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 
 	// Sweep 5: 5th run inside 1h triggers commit-revert loop + suspend!
 	_ = unstructured.SetNestedField(auto.Object, base.Add(-5*time.Minute).Format(time.RFC3339), "status", "lastAutomationRunTime")
-	_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(ctx, auto, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Update(t.Context(), auto, metav1.UpdateOptions{})
 
 	// Also mark transient-repo recovered (Ready=True) -> should be nudged!
 	_ = unstructured.SetNestedSlice(repoWedged.Object, []any{
@@ -133,14 +133,14 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 			"lastTransitionTime": base.Format(time.RFC3339),
 		},
 	}, "status", "conditions")
-	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(ctx, repoWedged, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repoWedged, metav1.UpdateOptions{})
 
-	res5 := probetest.RunCheck(ctx, p.Deps, chk)
+	res5 := probetest.Drive(t, t.Context(), p, chk)
 	if res5.Pass {
 		t.Fatalf("expected FAIL on commit-revert loop")
 	}
 
-	gotAuto, err := dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Get(ctx, "app-auto", metav1.GetOptions{})
+	gotAuto, err := dyn.Resource(kube.GVRFluxImageUpdateAutomationV1Beta2).Namespace("flux-system").Get(t.Context(), "app-auto", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get auto: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestFluxImageAutomationGuardDetects429NotReadyLoopAndSuspends(t *testing.T)
 		t.Fatalf("missing suspended-by annotation: %v", gotAuto.GetAnnotations())
 	}
 
-	gotRepo, err := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(ctx, "transient-repo", metav1.GetOptions{})
+	gotRepo, err := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "transient-repo", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get repo: %v", err)
 	}
@@ -188,12 +188,12 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 	kinds[kube.GVRFluxImageRepositoryV1Beta2] = "ImageRepositoryList"
 	dyn := testutil.NewFakeDyn(kinds, repo)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*fluxImgGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewFluxImageAutomationGuard(p).(*fluxImgGuardCheck)
 
 	// Sweep 1: wedged -> recorded in wedgedRepos.
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if !chk.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("expected flaky-repo recorded in wedgedRepos")
 	}
@@ -206,22 +206,22 @@ func TestFluxImageAutomationGuardKeepsWedgedRepoUntilNudgeExecutes(t *testing.T)
 			"lastTransitionTime": base.Format(time.RFC3339),
 		},
 	}, "status", "conditions")
-	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(ctx, repo, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Update(t.Context(), repo, metav1.UpdateOptions{})
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameFluxImageAutomationGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if !chk.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("dry-run suppressed nudge must NOT delete wedgedRepos entry")
 	}
 
 	// Disable dry-run -> nudge executes and deletes wedgedRepos entry.
 	heal.ConfigureDryRun(false, nil)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if chk.wedgedRepos["flux-system/flaky-repo"] {
 		t.Fatal("executed nudge must delete wedgedRepos entry")
 	}
-	got, _ := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(ctx, "flaky-repo", metav1.GetOptions{})
+	got, _ := dyn.Resource(kube.GVRFluxImageRepositoryV1Beta2).Namespace("flux-system").Get(t.Context(), "flaky-repo", metav1.GetOptions{})
 	if got.GetAnnotations()[kube.AnnoFluxRequestedAt] == "" {
 		t.Fatal("expected ImageRepository nudge annotation after dry-run cleared")
 	}

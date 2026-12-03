@@ -58,13 +58,13 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		})
 
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
+		chk := chkPObservabilityPipelineCheck
 		// Cycle 1: breached.
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected check FAIL when head_series exceeds warn threshold")
 		}
@@ -77,7 +77,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		if m := probetest.FindMetric(t, "node_automation_prometheus_cardinality_culprit", map[string]string{"job": "noisy-app", "namespace": "prod"}); m == nil || m.GetGauge().GetValue() != 1200 {
 			t.Fatalf("culprit gauge missing or wrong value: %v", m)
 		}
-		evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsPipelineEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,8 +89,8 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		}
 
 		// Cycle 2 (still breached): event must be deduped (still 1 event).
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-		evs, _ = cs.EventsV1().Events(obsPipelineEventNS).List(ctx, metav1.ListOptions{})
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		evs, _ = cs.EventsV1().Events(obsPipelineEventNS).List(t.Context(), metav1.ListOptions{})
 		if len(evs.Items) != 1 {
 			t.Fatalf("events = %d, want 1 (deduped)", len(evs.Items))
 		}
@@ -101,7 +101,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		seenQueries = nil
 		mu.Unlock()
 
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS on recovery, got %+v", res)
 		}
@@ -145,13 +145,13 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		})
 
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
+		chk := chkPObservabilityPipelineCheck
 		// Cycle 1: 1st growth breach -> PASS, no attribution query called.
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("single-cycle deriv spike must not fail (hysteresis): %+v", res)
 		}
@@ -164,7 +164,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		mu.Unlock()
 
 		// Cycle 2: 2nd consecutive growth breach -> FAIL + attribution + event.
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL on 2nd consecutive growth breach")
 		}
@@ -191,20 +191,20 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
+		chk := chkPObservabilityPipelineCheck
 		// Cycle 1: establishes culprit series + growthStreak=1.
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if chk.growthStreak.Count(obsCardinalityGrowthKey) != 1 {
 			t.Fatalf("growthStreak = %d, want 1", chk.growthStreak.Count(obsCardinalityGrowthKey))
 		}
 
 		// Cycle 2: Prometheus unreachable -> inconclusive, preserves culprit + streak.
 		p.HTTPClient = failingHTTPClient(t)
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected inconclusive Infra failure, got %+v", res)
 		}
@@ -242,12 +242,12 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL when head_series exceeds warn")
 		}
@@ -259,7 +259,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		}
 
 		breached.Store(false)
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS on recovery, got %+v", res)
 		}
@@ -308,12 +308,12 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 			Namespace: obsVMEventNS, Name: "vmstorage-victoria-metrics-k8s-stack-0",
 		}}
 		cs := fake.NewSimpleClientset(vmStoragePod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
-
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		chk := chkPObservabilityPipelineCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected check FAIL when vm_cache_entries exceeds warn threshold")
 		}
@@ -331,7 +331,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 		}
 		mu.Unlock()
 
-		evs, err := cs.EventsV1().Events(obsVMEventNS).List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events(obsVMEventNS).List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -347,7 +347,7 @@ func TestObservabilityCardinalityGuard(t *testing.T) {
 
 		// Recovery prunes gauges.
 		breached.Store(false)
-		res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS on VM cardinality recovery, got %+v", res)
 		}
@@ -376,13 +376,13 @@ func TestObservabilityCardinalityAttributionCircuitOpenVsUnconfigured(t *testing
 	})
 
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+	chk := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 
 	// Populate active culprit gauge on cycle 1.
-	res1 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res1.Pass {
 		t.Fatal("expected FAIL when head_series exceeds warn threshold")
 	}
@@ -402,7 +402,7 @@ func TestObservabilityCardinalityAttributionCircuitOpenVsUnconfigured(t *testing
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctxOpen := probetest.SweepCtx(ctx, chk.Deps)
+	sctxOpen := probetest.SweepCtx(t.Context(), chk.Deps)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctxOpen, "up{c=\""+string(rune('a'+i))+"\"}")
 	}
@@ -422,7 +422,7 @@ func TestObservabilityCardinalityAttributionCircuitOpenVsUnconfigured(t *testing
 	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: ""}
 	var repUnconf probefw.SweepReport
 	inconclusiveUnconf := false
-	chk.evalCardinality(probetest.SweepCtx(ctx, chk.Deps), logr.Discard(), &repUnconf, promq.BackendPrometheus, nil, map[string]bool{}, &inconclusiveUnconf,
+	chk.evalCardinality(probetest.SweepCtx(t.Context(), chk.Deps), logr.Discard(), &repUnconf, promq.BackendPrometheus, nil, map[string]bool{}, &inconclusiveUnconf,
 		[]promq.Sample{{Value: 2000}}, nil, []promq.Sample{{Value: 100}}, nil)
 	verdictUnconf := repUnconf.Result(&chk.emitted, obsPipelineDegradedGauge.DeleteLabelValues, "obs: ", ", ")
 	if inconclusiveUnconf || verdictUnconf.Infra != nil {

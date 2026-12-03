@@ -27,8 +27,8 @@ func TestCheckScyllaHealthDegradedCondition(t *testing.T) {
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false))
 	dyn := probetest.OpDyn(scyllaClusterCR("bino-scylla", "bino-scylla",
 		"Degraded", "True", 20*time.Minute))
-	p := testProberDyn(cs, dyn)
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, dyn)
+	if res := probetest.Drive(t, t.Context(), p, NewScyllaHealthCheck(p)); res.Pass {
 		t.Fatal("degraded ScyllaCluster passed")
 	}
 	m := probetest.FindMetric(t, "node_automation_scylla_unhealthy", map[string]string{
@@ -46,8 +46,8 @@ func TestCheckScyllaHealthDegradedTooFresh(t *testing.T) {
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false))
 	dyn := probetest.OpDyn(scyllaClusterCR("bino-scylla", "bino-scylla",
 		"Degraded", "True", 5*time.Minute))
-	p := testProberDyn(cs, dyn)
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, dyn)
+	if res := probetest.Drive(t, t.Context(), p, NewScyllaHealthCheck(p)); !res.Pass {
 		t.Fatalf("fresh Degraded must pass: %+v", res)
 	}
 }
@@ -62,20 +62,21 @@ func TestCheckScyllaHealthMemberDesync(t *testing.T) {
 		"bino-scylla-bino-dc-rack-1-0", pod.Name)
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod, svc)
 	// EndpointSlice exists but carries a stale address.
-	if _, err := cs.DiscoveryV1().EndpointSlices("bino-scylla").Create(ctx,
+	if _, err := cs.DiscoveryV1().EndpointSlices("bino-scylla").Create(t.Context(),
 		probetest.EndpointSliceForService("bino-scylla", svc.Name, "10.244.1.9"),
 		metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen member desync must pass: %+v", res)
 	}
 	p.Now = func() time.Time {
 		return base.Add(scyllaSignatureMinAge + time.Minute)
 	}
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted member desync did not fail")
 	}
 	m := probetest.FindMetric(t, "node_automation_scylla_unhealthy", map[string]string{
@@ -96,8 +97,8 @@ func TestCheckScyllaHealthMemberSynced(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false), pod, svc,
 		probetest.EndpointSliceForService("bino-scylla", svc.Name, "10.244.1.5"))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewScyllaHealthCheck(p)); !res.Pass {
 		t.Fatalf("synced member service must pass: %+v", res)
 	}
 }
@@ -116,15 +117,16 @@ func TestCheckScyllaHealthGossipStall(t *testing.T) {
 		testutil.ProbeLogReactor(
 			"INFO gossip - InetAddress /10.244.1.5 is already present in gossip, cancelling join\n",
 			nil))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen gossip stall must pass: %+v", res)
 	}
 	p.Now = func() time.Time {
 		return base.Add(scyllaSignatureMinAge + time.Minute)
 	}
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("persisted gossip stall did not fail")
 	}
 	m := probetest.FindMetric(t, "node_automation_scylla_unhealthy", map[string]string{
@@ -150,15 +152,16 @@ func TestCheckScyllaHealthTombstoneStall(t *testing.T) {
 	cs.PrependReactor("get", "pods",
 		testutil.ProbeLogReactor(
 			"WARN storage_proxy - Read 3 live cells and 91204 tombstones for query\n", nil))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen tombstone stall must pass: %+v", res)
 	}
 	p.Now = func() time.Time {
 		return base.Add(scyllaSignatureMinAge + time.Minute)
 	}
-	res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("persisted tombstone stall did not fail")
 	}
@@ -178,14 +181,15 @@ func TestCheckScyllaHealthCleanLogsPass(t *testing.T) {
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w1", "", 0, false), pod)
 	cs.PrependReactor("get", "pods",
 		testutil.ProbeLogReactor("INFO scylla - starting up normally\n", nil))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewScyllaHealthCheck(p).(*scyllaHealthCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	p.Now = func() time.Time {
 		return base.Add(scyllaSignatureMinAge + time.Minute)
 	}
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("clean logs must pass: %+v", res)
 	}
 }
@@ -202,8 +206,8 @@ func TestCheckScyllaHealthHealthy(t *testing.T) {
 		probetest.EndpointSliceForService("bino-scylla", svc.Name, "10.244.1.5"))
 	dyn := probetest.OpDyn(scyllaClusterCR("bino-scylla", "bino-scylla",
 		"Available", "True", time.Hour))
-	p := testProberDyn(cs, dyn)
-	if res := probetest.MustCheck[*scyllaHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, dyn)
+	if res := probetest.Drive(t, t.Context(), p, NewScyllaHealthCheck(p)); !res.Pass {
 		t.Fatalf("healthy scylla stack must pass: %+v", res)
 	}
 }

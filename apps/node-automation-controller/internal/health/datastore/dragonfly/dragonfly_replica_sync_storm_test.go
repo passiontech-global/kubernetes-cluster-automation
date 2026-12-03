@@ -35,21 +35,21 @@ func TestDragonflySyncStormResumeRestarts(t *testing.T) {
 			base.Add(-6*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	master := dragonflyMemberPod("dragonfly", "dragonfly-master-0", "master")
 	cs := fake.NewSimpleClientset(replica, master)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewDragonflyReplicaSyncStormCheck(p))
 	if res.Pass {
 		t.Fatal("persisted link-storm window must FAIL on the first sweep")
 	}
 	if _, err := cs.CoreV1().Pods("dragonfly").
-		Get(ctx, "dragonfly-replica-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "dragonfly-replica-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("resumed window must restart the replica, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("dragonfly").
-		Get(ctx, "dragonfly-master-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "dragonfly-master-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("master must never be restarted")
 	}
 }
@@ -66,11 +66,11 @@ func TestDragonflyPrimaryQueryFailureIsInfra(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		dragonflyMemberPod("dragonfly", "dragonfly-replica-1", "replica"),
 		dragonflyMemberPod("dragonfly", "dragonfly-master-0", "master"))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewDragonflyReplicaSyncStormCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("primary master-link query failure must be Infra: %+v", res)
 	}
@@ -78,7 +78,7 @@ func TestDragonflyPrimaryQueryFailureIsInfra(t *testing.T) {
 		t.Fatalf("Infra error must not read as a passing check: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("dragonfly").
-		Get(ctx, "dragonfly-replica-1", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "dragonfly-replica-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("inconclusive evidence must never restart a pod: %v", err)
 	}
 }
@@ -88,7 +88,8 @@ func TestDragonflySyncStormRestartsReplicaNotMaster(t *testing.T) {
 	replica := dragonflyMemberPod("dragonfly", "dragonfly-replica-1", "replica")
 	master := dragonflyMemberPod("dragonfly", "dragonfly-master-0", "master")
 	cs := fake.NewSimpleClientset(replica, master)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
@@ -96,21 +97,21 @@ func TestDragonflySyncStormRestartsReplicaNotMaster(t *testing.T) {
 
 	// First sweep stamps the link-down first-seen; second (past the
 	// 5m persistence window) confirms the storm.
-	if res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside window must pass: %+v", res)
 	}
 	base = base.Add(6 * time.Minute)
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("sustained link-down + sync storm must fail: %+v", res)
 	}
 	if !strings.Contains(res.Why, "dragonfly-replica-1") {
 		t.Fatalf("why missing replica: %q", res.Why)
 	}
-	if _, err := cs.CoreV1().Pods("dragonfly").Get(ctx, "dragonfly-replica-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("dragonfly").Get(t.Context(), "dragonfly-replica-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("desynced replica should be restarted, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("dragonfly").Get(ctx, "dragonfly-master-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("dragonfly").Get(t.Context(), "dragonfly-master-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("master must never be restarted: %v", err)
 	}
 }
@@ -134,19 +135,20 @@ func TestDragonflySyncStormSkipsDownscaledCluster(t *testing.T) {
 	cr.Object["spec"] = map[string]any{"replicas": int64(0)}
 	replica := dragonflyMemberPod("dragonfly", "dragonfly-0", "replica")
 	cs := fake.NewSimpleClientset(replica)
-	p := testProberDyn(cs, probetest.OpDyn(cr))
+	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
+	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
-	probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(6 * time.Minute)
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("downscaled dragonfly cluster must pass: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("dragonfly").Get(ctx, "dragonfly-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("dragonfly").Get(t.Context(), "dragonfly-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("downscaled member must not be restarted: %v", err)
 	}
 }
@@ -165,18 +167,19 @@ func TestDragonflyLinkDownAloneDoesNotRestart(t *testing.T) {
 	})
 	replica := dragonflyMemberPod("dragonfly", "dragonfly-replica-9", "replica")
 	cs := fake.NewSimpleClientset(replica)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	base := time.Now()
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(6 * time.Minute)
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("sustained link-down must still fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("dragonfly").Get(ctx, "dragonfly-replica-9", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("dragonfly").Get(t.Context(), "dragonfly-replica-9", metav1.GetOptions{}); err != nil {
 		t.Fatalf("unconfirmed storm must not restart the replica: %v", err)
 	}
 }
@@ -237,17 +240,17 @@ func TestDragonflySyncStormSkipsUnownedPod(t *testing.T) {
 		kube.AnnoFirstSeenDragonflyLinkStorm: `{"link/dragonfly/dragonfly-replica-1":"` +
 			base.Add(-6*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	cs := fake.NewSimpleClientset(lone)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewDragonflyReplicaSyncStormCheck(p))
 	if res.Pass {
 		t.Fatalf("sustained link-down must still FAIL: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("dragonfly").
-		Get(ctx, "dragonfly-replica-1", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "dragonfly-replica-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("controller-less replica must not be restarted: %v", err)
 	}
 }
@@ -265,13 +268,13 @@ func TestDragonflySyncStormPromOutageCleansLedgers(t *testing.T) {
 			base.Add(-6*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	master := dragonflyMemberPod("dragonfly", "dragonfly-master-0", "master")
 	cs := fake.NewSimpleClientset(replica, master)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	chk := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	chk := NewDragonflyReplicaSyncStormCheck(p).(*dragonflyReplicaSyncStormCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("first sweep must flag the storm replica")
 	}
 	if m := probetest.FindMetric(t, "node_automation_dragonfly_replica_sync_storm",
@@ -284,7 +287,7 @@ func TestDragonflySyncStormPromOutageCleansLedgers(t *testing.T) {
 	// the first-seen window must survive so the alert doesn't flap
 	// off and re-arm on the next successful sweep.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1"
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Infra == nil {
 		t.Fatalf("a dead Prometheus must report Infra: %+v", res)
 	}
@@ -334,11 +337,11 @@ func TestDragonflyPresenceGateSkipsPromQL(t *testing.T) {
 		return nil
 	})
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*dragonflyReplicaSyncStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewDragonflyReplicaSyncStormCheck(p))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when Dragonfly absent, got %+v", res)
 	}

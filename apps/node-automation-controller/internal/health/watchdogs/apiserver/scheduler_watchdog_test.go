@@ -31,8 +31,8 @@ func TestCheckSchedulerFrozen(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		probetest.PendingUnscheduledPod("apps", "stuck-1", 10*time.Minute, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p)); res.Pass {
 		t.Fatal("frozen scheduler shape passed")
 	}
 	m := probetest.FindMetric(t, "node_automation_scheduler_frozen", map[string]string{})
@@ -45,8 +45,8 @@ func TestCheckSchedulerFrozenHealthy(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		probetest.PendingUnscheduledPod("apps", "verdict", 10*time.Minute, true))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p)); !res.Pass {
 		t.Fatalf("PodScheduled=False verdict pod misread as frozen: %+v", res)
 	}
 }
@@ -80,8 +80,8 @@ func TestCheckSchedulerPreemptionStorm(t *testing.T) {
 			preemptedEvent("apps", fmt.Sprintf("ev-%d", i), time.Minute))
 	}
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p))
 	if res.Pass {
 		t.Fatalf("preemption storm must fail: %+v", res)
 	}
@@ -103,8 +103,8 @@ func TestCheckSchedulerStormZeroPendingVerdict(t *testing.T) {
 			preemptedEvent("apps", fmt.Sprintf("ev-%d", i), time.Minute))
 	}
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p))
 	if res.Pass {
 		t.Fatalf("preemption storm must fail: %+v", res)
 	}
@@ -135,8 +135,8 @@ func TestCheckSchedulerPreemptionChurnQuiet(t *testing.T) {
 		objs = append(objs, e)
 	}
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p))
 	if !res.Pass {
 		t.Fatalf("under-ceiling churn must pass: %+v", res)
 	}
@@ -157,8 +157,8 @@ func TestCheckSchedulerPreemptionListError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("events list failure must surface as Infra: %+v", res)
 	}
@@ -173,8 +173,8 @@ func TestCheckSchedulerFrozenIgnoresSchedulingGates(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		gated)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p)); !res.Pass {
 		t.Fatalf("scheduling-gated pod misread as frozen scheduler: %+v", res)
 	}
 	m := probetest.FindMetric(t, "node_automation_scheduler_frozen", map[string]string{})
@@ -192,8 +192,8 @@ func TestCheckSchedulerPreservesPreemptionStormWhenNodesListFails(t *testing.T) 
 	cs.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("nodes list failed")
 	})
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*schedulerWatchdogCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewSchedulerWatchdogCheck(p))
 	if res.Infra == nil {
 		t.Fatal("expected Infra error when nodes list fails")
 	}
@@ -294,11 +294,11 @@ func TestPreemptionLoopDetectionAndOwnerNormalization(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || !strings.Contains(res.Why, "preemption loop: Deployment apps/burst-api") {
 		t.Fatalf("expected preemption loop finding for Deployment apps/burst-api, got %+v", res)
 	}
@@ -312,19 +312,19 @@ func TestPreemptionLoopDetectionAndOwnerNormalization(t *testing.T) {
 	}
 
 	// Breaker is opt-in (default false): Deployment replicas must remain 4.
-	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "burst-api", metav1.GetOptions{})
+	gotDep, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "burst-api", metav1.GetOptions{})
 	if err != nil || *gotDep.Spec.Replicas != 4 {
 		t.Fatalf("expected replicas=4 with breaker disabled, got %d (err=%v)", *gotDep.Spec.Replicas, err)
 	}
 
-	events, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	events, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(events.Items) == 0 || events.Items[0].Reason != schedulerPreemptionEventReason {
 		t.Fatalf("expected PreemptionLoopDetected Warning Event, got %+v (err=%v)", events, err)
 	}
 
 	// Advance +12m (events now outside 10m window): gauge should clear and check pass.
-	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after preemption window expired, got %+v", res2)
 	}
@@ -364,16 +364,16 @@ func TestPreemptionBreakerSuspendsJobAndAutoRestores(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on Job preemption loop")
 	}
 
-	gotJob, err := cs.BatchV1().Jobs("apps").Get(ctx, "heavy-ml", metav1.GetOptions{})
+	gotJob, err := cs.BatchV1().Jobs("apps").Get(t.Context(), "heavy-ml", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get job: %v", err)
 	}
@@ -385,12 +385,12 @@ func TestPreemptionBreakerSuspendsJobAndAutoRestores(t *testing.T) {
 	}
 
 	// Advance +31m (TTL expired, no active Preempted events): Job should auto-restore.
-	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after preemption loop subsided, got %+v", res2)
 	}
-	restoredJob, err := cs.BatchV1().Jobs("apps").Get(ctx, "heavy-ml", metav1.GetOptions{})
+	restoredJob, err := cs.BatchV1().Jobs("apps").Get(t.Context(), "heavy-ml", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get restored job: %v", err)
 	}
@@ -441,16 +441,16 @@ func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on Deployment preemption loop")
 	}
 
-	gotDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "gpu-worker", metav1.GetOptions{})
+	gotDep, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "gpu-worker", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get dep: %v", err)
 	}
@@ -468,12 +468,12 @@ func TestPreemptionBreakerTrimsDeploymentSurplusAndAutoRestores(t *testing.T) {
 	}
 
 	// Advance +31m with no active loop -> restores spec.replicas=5 and clears annotations.
-	probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(31*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after preemption loop ended, got %+v", res2)
 	}
-	restoredDep, err := cs.AppsV1().Deployments("apps").Get(ctx, "gpu-worker", metav1.GetOptions{})
+	restoredDep, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "gpu-worker", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get restored dep: %v", err)
 	}
@@ -547,25 +547,25 @@ func TestPreemptionBreakerSystemAndStatefulSetAlertOnlyAndDryRun(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on preemption loops")
 	}
 
-	if got, _ := cs.AppsV1().StatefulSets("apps").Get(ctx, "db-sts", metav1.GetOptions{}); *got.Spec.Replicas != 3 {
+	if got, _ := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "db-sts", metav1.GetOptions{}); *got.Spec.Replicas != 3 {
 		t.Fatalf("StatefulSet must stay untouched, got replicas=%d", *got.Spec.Replicas)
 	}
-	if got, _ := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns-burst", metav1.GetOptions{}); *got.Spec.Replicas != 5 {
+	if got, _ := cs.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns-burst", metav1.GetOptions{}); *got.Spec.Replicas != 5 {
 		t.Fatalf("kube-system Deployment must stay untouched, got replicas=%d", *got.Spec.Replicas)
 	}
-	if got, _ := cs.BatchV1().Jobs("tier-sys").Get(ctx, "sys-job", metav1.GetOptions{}); got.Spec.Suspend != nil && *got.Spec.Suspend {
+	if got, _ := cs.BatchV1().Jobs("tier-sys").Get(t.Context(), "sys-job", metav1.GetOptions{}); got.Spec.Suspend != nil && *got.Spec.Suspend {
 		t.Fatalf("platform.passiontech.dev/tier=system Job must stay untouched")
 	}
-	if got, _ := cs.BatchV1().Jobs("apps").Get(ctx, "dryrun-job", metav1.GetOptions{}); got.Spec.Suspend != nil && *got.Spec.Suspend {
+	if got, _ := cs.BatchV1().Jobs("apps").Get(t.Context(), "dryrun-job", metav1.GetOptions{}); got.Spec.Suspend != nil && *got.Spec.Suspend {
 		t.Fatalf("self-heal=audit Job must NOT be suspended (dry-run)")
 	}
 	_ = heal.ConfigureDryRun
@@ -635,16 +635,16 @@ func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
 		orphanDep,
 		resumedJob,
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*schedulerWatchdogCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewSchedulerWatchdogCheck(p).(*schedulerWatchdogCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass when no preemption events active, got %+v", res)
 	}
 
-	gotSZ, err := cs.AppsV1().Deployments("apps").Get(ctx, "scaled-zero", metav1.GetOptions{})
+	gotSZ, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "scaled-zero", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get scaled-zero dep: %v", err)
 	}
@@ -657,7 +657,7 @@ func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("expected bookkeeping annotations cleared on scaled-zero dep, got %+v", gotSZ.Annotations)
 	}
 
-	gotOrphan, err := cs.AppsV1().Deployments("apps").Get(ctx, "orphan-ttl", metav1.GetOptions{})
+	gotOrphan, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "orphan-ttl", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get orphan-ttl dep: %v", err)
 	}
@@ -665,7 +665,7 @@ func TestPreemptionBreakerScaleZeroAbortAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("expected orphaned TTL annotation cleared, got %+v", gotOrphan.Annotations)
 	}
 
-	gotJob, err := cs.BatchV1().Jobs("apps").Get(ctx, "resumed-job", metav1.GetOptions{})
+	gotJob, err := cs.BatchV1().Jobs("apps").Get(t.Context(), "resumed-job", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get resumed-job: %v", err)
 	}

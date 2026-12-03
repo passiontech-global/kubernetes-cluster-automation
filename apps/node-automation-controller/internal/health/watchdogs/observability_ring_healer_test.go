@@ -62,18 +62,19 @@ func TestObservabilityRingHealer(t *testing.T) {
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.12"},
 		}
 		cs := fake.NewSimpleClientset(livePod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
-		probetest.FreezeNow(p.Deps, now)
+		probetest.FreezeNow(p, now)
 
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk := chkPObservabilityPipelineCheck
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
 		// Default observe mode (ringHealEnabled=false): flags stale peer without POST /ring.
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("stale ring peer must fail check")
 		}
@@ -90,7 +91,7 @@ func TestObservabilityRingHealer(t *testing.T) {
 		// Opt-in heal enabled -> sends POST /ring forget=loki-stale-0.
 		chk.ringHealEnabled = true
 		before := testutil.ToFloat64(obsRingPeersForgottenTotal.WithLabelValues("loki"))
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if len(forgotten) != 1 || forgotten[0] != "loki-stale-0" {
 			t.Fatalf("forgotten = %v, want [loki-stale-0]", forgotten)
 		}
@@ -149,26 +150,27 @@ func TestObservabilityRingHealer(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = srv.URL + "/health"
 		p.Cfg.HTTPContent.URLExplicit = true
 		p.Cfg.ObsBackendMode = promq.ObsBackendVictoriaMetrics
 		p.HTTPClient = srv.Client()
 
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk := chkPObservabilityPipelineCheck
 		chk.vmQueueEvictEnabled = true
 
 		// Sweep 1 at t0: seeds first-seen, no eviction yet.
-		probetest.FreezeNow(p.Deps, now)
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, now)
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if evicted.Load() != 0 {
 			t.Fatalf("expected 0 evictions on first sight, got %d", evicted.Load())
 		}
 
 		// Sweep 2 at t0+16m: sustained >15m with healthy vmsingle -> evicts pod.
-		probetest.FreezeNow(p.Deps, now.Add(16*time.Minute))
+		probetest.FreezeNow(p, now.Add(16*time.Minute))
 		before := testutil.ToFloat64(obsVMAgentQueueEvictionsTotal.WithLabelValues("victoria-metrics", "vmagent"))
-		res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("sustained vm_persistentqueue_bytes_pending must fail check")
 		}
@@ -180,12 +182,12 @@ func TestObservabilityRingHealer(t *testing.T) {
 		}
 
 		// Sweep 3 at t0+30m: inside 1h cooldown -> no second eviction.
-		probetest.FreezeNow(p.Deps, now.Add(30*time.Minute))
-		chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, now.Add(30*time.Minute))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if evicted.Load() != 1 {
 			t.Fatalf("expected 1 total eviction inside 1h cooldown, got %d", evicted.Load())
 		}
-		_ = heal.ModuleFromContext(ctx)
+		_ = heal.ModuleFromContext(t.Context())
 	})
 
 	t.Run("self-heal=disabled on ring Service suppresses POST /ring and emits Service Event", func(t *testing.T) {
@@ -214,18 +216,19 @@ func TestObservabilityRingHealer(t *testing.T) {
 			},
 		}
 		cs := fake.NewSimpleClientset(lokiSvc)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
-		probetest.FreezeNow(p.Deps, now)
+		probetest.FreezeNow(p, now)
 
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk := chkPObservabilityPipelineCheck
 		chk.ringHealEnabled = true
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
-		chk.Run(probetest.SweepCtx(t.Context(), chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if forgotten.Load() != 0 {
 			t.Fatalf("expected 0 POST /ring when Service has self-heal=disabled, got %d", forgotten.Load())
 		}
@@ -266,18 +269,19 @@ func TestObservabilityRingHealer(t *testing.T) {
 		})
 		// No Service object in the clientset so targetObj resolves to nil.
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPObservabilityPipelineCheck := NewObservabilityPipelineGuardCheck(p).(*observabilityPipelineCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = ringSrv.Client()
-		probetest.FreezeNow(p.Deps, now)
+		probetest.FreezeNow(p, now)
 
-		chk := probetest.MustCheck[*observabilityPipelineCheck](t, p)
+		chk := chkPObservabilityPipelineCheck
 		chk.ringHealEnabled = true
 		chk.ringEndpoints = []obsRingEndpoint{{
 			component: "loki", namespace: "loki", svcName: "loki", url: ringSrv.URL,
 		}}
 
-		chk.Run(probetest.SweepCtx(t.Context(), chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if forgotten.Load() != 0 {
 			t.Fatalf("expected 0 POST /ring in module dry-run when targetObj == nil, got %d", forgotten.Load())
 		}

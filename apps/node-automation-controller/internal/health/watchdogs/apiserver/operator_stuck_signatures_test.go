@@ -84,14 +84,15 @@ func TestCheckOperatorWorkqueuesPausedPerconaIgnored(t *testing.T) {
 		shLease("everest", "percona-xtradb-cluster-operator-lock",
 			"percona-xtradb-cluster-operator-aa_uid", 2*time.Second, base))
 	paused := shPercona("parked", 5, 3, true, "")
-	p := testProberDyn(cs, probetest.OpDyn(paused))
+	p := probetest.NewDeps(cs, probetest.OpDyn(paused))
+	chk := NewOperatorWorkqueueCheck(p).(*operatorWorkqueueCheck)
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("paused PerconaXtraDBCluster must not freeze the check: %+v", res)
 	}
 	for _, k := range probetest.LedgerKeys(
-		&probetest.MustCheck[*operatorWorkqueueCheck](t, p).opFirstSeen) {
+		&chk.opFirstSeen) {
 		if k == "percona-xtradb-cluster-operator/perconaxtradbclusters/db/parked/"+kcmReasonStaleGen {
 			t.Fatal("paused cluster must not be tracked")
 		}
@@ -100,12 +101,13 @@ func TestCheckOperatorWorkqueuesPausedPerconaIgnored(t *testing.T) {
 	// Sanity — the row itself still works: unpaused + stale + a
 	// first-seen already past the 20m window freezes the gauge.
 	stale := shPercona("live", 5, 3, false, "")
-	p2 := testProberDyn(cs, probetest.OpDyn(paused, stale))
+	p2 := probetest.NewDeps(cs, probetest.OpDyn(paused, stale))
+	chkP2OperatorWorkqueueCheck := NewOperatorWorkqueueCheck(p2).(*operatorWorkqueueCheck)
 	p2.Now = func() time.Time { return base }
-	probetest.MustCheck[*operatorWorkqueueCheck](t, p2).opFirstSeen.
+	chkP2OperatorWorkqueueCheck.opFirstSeen.
 		Observe("percona-xtradb-cluster-operator/perconaxtradbclusters/db/live/"+kcmReasonStaleGen,
 			base.Add(-time.Hour))
-	if res := probetest.MustCheck[*operatorWorkqueueCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, chkP2OperatorWorkqueueCheck); res.Pass {
 		t.Fatal("unpaused stale PerconaXtraDBCluster must FAIL")
 	}
 	if v, _ := shOpFrozenGauge(t,

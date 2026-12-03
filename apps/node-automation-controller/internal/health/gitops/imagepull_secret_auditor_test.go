@@ -67,9 +67,9 @@ func TestPullSecretMalformed(t *testing.T) {
 		pullPod("apps", "web-1", "regcred"),
 		dockerSecret("apps", "regcred", `{not-json`),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
 	if res.Pass {
 		t.Fatal("malformed pull secret must FAIL")
 	}
@@ -83,9 +83,9 @@ func TestPullSecretMalformed(t *testing.T) {
 // A referenced-but-absent Secret flags missing.
 func TestPullSecretMissing(t *testing.T) {
 	cs := fake.NewSimpleClientset(pullPod("apps", "web-1", "ghost"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
 	if res.Pass {
 		t.Fatal("missing pull secret must FAIL")
 	}
@@ -116,10 +116,10 @@ func TestPullSecretJWTExpiry(t *testing.T) {
 				pullPod("apps", "web-1", "regcred"),
 				dockerSecret("apps", "regcred", dockerDocWithAuth(jwtFor(tc.exp))),
 			)
-			p := testProberDyn(cs, probetest.OpDyn())
+			p := probetest.NewDeps(cs, probetest.OpDyn())
 			p.Now = func() time.Time { return base }
 
-			res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
 			if res.Pass == tc.wantFail {
 				t.Fatalf("exp=%v pass=%v wantFail=%v", tc.exp, res.Pass, tc.wantFail)
 			}
@@ -155,9 +155,9 @@ func TestPullSecretViaDeploymentTemplate(t *testing.T) {
 		depWithPullSecret("apps", "web", "regcred"),
 		dockerSecret("apps", "regcred", `{not-json`),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
 	if res.Pass {
 		t.Fatal("template-referenced malformed secret must FAIL")
 	}
@@ -177,9 +177,9 @@ func TestPullSecretHealthyAndType(t *testing.T) {
 		// Referenced-by-nothing malformed secret — must not flag.
 		dockerSecret("apps", "unreferenced", `{not-json`),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p))
 	if res.Pass {
 		t.Fatal("opaque-typed pull secret must FAIL")
 	}
@@ -196,8 +196,8 @@ func TestPullSecretHealthyAndType(t *testing.T) {
 
 // Quiet: a cluster with no pull-secret references passes.
 func TestPullSecretQuiet(t *testing.T) {
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewImagePullSecretAuditorCheck(p)); !res.Pass {
 		t.Fatalf("no pull secrets must pass: %+v", res)
 	}
 }
@@ -255,7 +255,7 @@ func TestPullSecretAuditorUsesResourceVersionZero(t *testing.T) {
 	}
 	d := probetest.NewDeps(rec, probetest.OpDyn())
 	chk := NewImagePullSecretAuditorCheck(d)
-	res := chk.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected audit result: %+v", res)
 	}
@@ -497,13 +497,11 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 			imagePullSecretUnhealthyGauge.Reset()
 			imagePullMissingSecretGauge.Reset()
 			cs := fake.NewSimpleClientset(tc.objs...)
-			p := testProberDyn(cs, probetest.OpDyn())
-			probetest.FreezeNow(p.Deps, now)
-			chk := probetest.MustCheck[*imagePullSecretAuditorCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			probetest.FreezeNow(p, now)
+			chk := NewImagePullSecretAuditorCheck(p).(*imagePullSecretAuditorCheck)
 
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
-			res := chk.Run(sctx)
-			probetest.VerifySweep(sctx)
+			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
 			}
@@ -513,7 +511,7 @@ func TestPullSecretPrivateRegistryDetection(t *testing.T) {
 				if !ok || v != 1 {
 					t.Fatalf("missing secret gauge = (%v,%v), want (1,true)", v, ok)
 				}
-				evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+				evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 				if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != imagePullMissingSecretEventReason {
 					t.Fatalf("events = %+v (err=%v), want 1 MissingImagePullSecret event", evs.Items, err)
 				}
@@ -543,7 +541,7 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	chk := NewImagePullSecretAuditorCheck(d).(*imagePullSecretAuditorCheck)
 
 	// Cycle 1: runs census, detects missing secret.
-	sctx1 := probetest.SweepCtx(ctx, d)
+	sctx1 := probetest.SweepCtx(t.Context(), d)
 	if res := chk.Run(sctx1); res.Pass || res.Infra != nil {
 		t.Fatalf("cycle 1 = %+v, want FAIL", res)
 	}
@@ -556,9 +554,7 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	// Cycles 2..6: carry forward without re-listing ServiceAccounts.
 	for cyc := 2; cyc <= probefw.HeavyScanCycles; cyc++ {
 		probetest.FreezeNow(d, now.Add(time.Duration(cyc)*5*time.Minute))
-		sctx := probetest.SweepCtx(ctx, d)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if res.Pass {
 			t.Fatalf("cycle %d must carry forward FAIL", cyc)
 		}
@@ -572,10 +568,10 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 	}
 
 	// Fix Pod by adding valid pull secret on default SA -> cycle 7 clears gauge and passes.
-	_, _ = rawCS.CoreV1().Secrets("apps").Create(ctx,
+	_, _ = rawCS.CoreV1().Secrets("apps").Create(t.Context(),
 		dockerSecret("apps", "sa-regcred", `{"auths":{"registry.internal.corp":{"auth":"dXNlcjpwYXNz"}}}`),
 		metav1.CreateOptions{})
-	_, _ = rawCS.CoreV1().ServiceAccounts("apps").Create(ctx,
+	_, _ = rawCS.CoreV1().ServiceAccounts("apps").Create(t.Context(),
 		&corev1.ServiceAccount{
 			ObjectMeta:       metav1.ObjectMeta{Namespace: "apps", Name: "default"},
 			ImagePullSecrets: []corev1.LocalObjectReference{{Name: "sa-regcred"}},
@@ -583,9 +579,7 @@ func TestPullSecretMissingSecretHeavyScanCyclesCarryForward(t *testing.T) {
 		metav1.CreateOptions{})
 
 	probetest.FreezeNow(d, now.Add(35*time.Minute))
-	sctx7 := probetest.SweepCtx(ctx, d)
-	res7 := chk.Run(sctx7)
-	probetest.VerifySweep(sctx7)
+	res7 := probetest.Drive(t, t.Context(), d, chk)
 	if !res7.Pass || res7.Infra != nil {
 		t.Fatalf("cycle 7 = %+v, want Pass=true", res7)
 	}
@@ -617,8 +611,9 @@ func TestPullSecretCredentialProviderRegistriesExempt(t *testing.T) {
 				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 			cs := fake.NewSimpleClientset(pod)
-			p := probetest.NewCheckProber(cs, nil, NewImagePullSecretAuditorCheck)
-			if res := probetest.RunCheck(ctx, p.Deps, p.Checks[0]); !res.Pass || res.Infra != nil {
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewImagePullSecretAuditorCheck(p)
+			if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass || res.Infra != nil {
 				t.Fatalf("expected credential-provider / exempt registry %q to pass without MissingImagePullSecret, got %+v", img, res)
 			}
 		})
@@ -638,8 +633,9 @@ func TestPullSecretCredentialProviderRegistriesExempt(t *testing.T) {
 				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 			cs := fake.NewSimpleClientset(pod)
-			p := probetest.NewCheckProber(cs, nil, NewImagePullSecretAuditorCheck)
-			if res := probetest.RunCheck(ctx, p.Deps, p.Checks[0]); res.Pass {
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewImagePullSecretAuditorCheck(p)
+			if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 				t.Fatalf("expected spoofed/private registry %q to FAIL MissingImagePullSecret", img)
 			}
 		})

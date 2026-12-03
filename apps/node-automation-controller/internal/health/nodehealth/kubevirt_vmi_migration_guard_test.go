@@ -95,10 +95,10 @@ func TestKubeVirtVMIMigrationGuardStrictPresenceGate(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubevirt.io", Resource: "virtualmachineinstancemigrations"}, "")
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
-	chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when KubeVirt absent, got %+v", res)
 	}
@@ -145,14 +145,14 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(cordonedNode, activeNode, handlerUnready)
 	dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmiBlocked, vmiOK, migStuck, migYoung)
-	p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	chk := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
 	if chk.healEnabled {
 		t.Fatalf("expected healEnabled=false when %s=false", kubevirtHealEnv)
 	}
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL, got %+v", res)
 	}
@@ -173,13 +173,13 @@ func TestKubeVirtVMIMigrationGuardDetectionAndPruning(t *testing.T) {
 	}
 
 	// Recover all -> Pass + pruned gauges.
-	_ = dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").Delete(ctx, "mig-stuck", metav1.DeleteOptions{})
-	_ = dyn.Resource(kubevirtGVRVMI).Namespace("vms").Delete(ctx, "win-vm", metav1.DeleteOptions{})
+	_ = dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").Delete(t.Context(), "mig-stuck", metav1.DeleteOptions{})
+	_ = dyn.Resource(kubevirtGVRVMI).Namespace("vms").Delete(t.Context(), "win-vm", metav1.DeleteOptions{})
 	handlerUnready.Status.Conditions[0].Status = corev1.ConditionTrue
-	_, _ = cs.CoreV1().Pods("kubevirt").UpdateStatus(ctx, handlerUnready, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Pods("kubevirt").UpdateStatus(t.Context(), handlerUnready, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after recovery, got %+v", res2)
 	}
@@ -242,14 +242,15 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPKubevirtGuardCheck := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPKubevirtGuardCheck
 		if !chk.healEnabled {
 			t.Fatalf("expected %s default true", kubevirtHealEnv)
 		}
 
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL verdict")
 		}
@@ -257,12 +258,12 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			t.Fatalf("CRITICAL: live VirtualMachineInstance must NEVER be deleted, got %d deletes", vmiDeletes.Load())
 		}
 		// Migration CR must be cancelled (deleted).
-		migs, err := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(ctx, metav1.ListOptions{})
+		migs, err := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(migs.Items) != 0 {
 			t.Fatalf("expected stuck migration CR deleted, got %d (err=%v)", len(migs.Items), err)
 		}
 		// Live VMI must still exist.
-		vmis, err := dyn.Resource(kubevirtGVRVMI).Namespace("vms").List(ctx, metav1.ListOptions{})
+		vmis, err := dyn.Resource(kubevirtGVRVMI).Namespace("vms").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(vmis.Items) != 1 {
 			t.Fatalf("expected live VMI preserved, got %d (err=%v)", len(vmis.Items), err)
 		}
@@ -308,15 +309,15 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi, migStuck)
-		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPKubevirtGuardCheck := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPKubevirtGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
 		}
-		migs, _ := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(ctx, metav1.ListOptions{})
+		migs, _ := dyn.Resource(kubevirtGVRVMIMigration).Namespace("vms").List(t.Context(), metav1.ListOptions{})
 		if len(migs.Items) != 1 {
 			t.Fatalf("expected migration CR preserved under dry-run, got %d", len(migs.Items))
 		}
@@ -358,19 +359,19 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 			return false, nil, nil
 		})
 		dyn := testutil.NewFakeDyn(kubevirtListKinds(), vmi)
-		p := probetest.NewCheckProber(cs, dyn, NewKubeVirtVMIMigrationGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*kubevirtGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPKubevirtGuardCheck := NewKubeVirtVMIMigrationGuardCheck(p).(*kubevirtGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPKubevirtGuardCheck
 		// Cycle 1 (T=0): transient unready -> Pass=true, 0 evictions.
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if !res1.Pass || evicts.Load() != 0 {
 			t.Fatalf("1st transient unready cycle must not emit or evict, got res=%+v evicts=%d", res1, evicts.Load())
 		}
 
 		// Cycle 2 (T+5m): sustained >=5m -> detects virt_handler_unready, attempts eviction; 403 releases disruption slot.
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
 		res2 := chk.Run(sctx2)
 		if res2.Pass {
 			t.Fatal("sustained >=5m unready virt-handler must FAIL")
@@ -385,8 +386,8 @@ func TestKubeVirtVMIMigrationGuardOptInHealAndNeverKillVMI(t *testing.T) {
 
 		// Cycle 3 (T+6m): 403 cleared -> succeeds.
 		return403 = false
-		probetest.FreezeNow(p.Deps, now.Add(6*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now.Add(6*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 2 {
 			t.Fatalf("expected 2nd eviction attempt to succeed after 403 refund, got %d", evicts.Load())
 		}

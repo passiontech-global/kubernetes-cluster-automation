@@ -20,10 +20,10 @@ import (
 
 func TestDatastoreWedgeGuardCleanNoOpWhenAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProber(cs)
-	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when services/metrics absent, got %+v", res)
 	}
@@ -102,13 +102,13 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(kafkaPod, valkeyPod, esPod, esSvc)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 	chk.esEndpoints = []dsWedgeESEndpoint{{
 		ns:      "logging",
 		svcName: "elasticsearch-http",
@@ -117,14 +117,14 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	}}
 
 	// Sweep 1: streak=1 -> detects ES & Valkey, no PUT yet; seeds Kafka URP.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass || putCount.Load() != 0 {
 		t.Fatalf("sweep 1 must detect without PUT on streak 1: res=%+v puts=%d", res1, putCount.Load())
 	}
 
 	// Sweep 2 at +16m: ES streak=2 -> triggers PUT /_all/_settings; Kafka URP >=15m fires.
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass || putCount.Load() != 1 {
 		t.Fatalf("sweep 2 expected ES unblock PUT=1, got puts=%d res=%+v", putCount.Load(), res2)
 	}
@@ -146,8 +146,8 @@ func TestDatastoreWedgeGuardDetectsAndUnblocksESKafkaValkey(t *testing.T) {
 	// Dry-run suppresses PUT on sweep 3.
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameDatastoreWedgeGuard: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	probetest.FreezeNow(p.Deps, base.Add(50*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(50*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if putCount.Load() != 1 {
 		t.Fatalf("dry-run must suppress ES unblock PUT, got puts=%d", putCount.Load())
 	}
@@ -215,14 +215,15 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 		esSrv, promSrv, puts := newServers(t, payload)
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk := chkPDsWedgeGuardCheck
 		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		for i := range 2 {
-			res := probetest.RunCheck(ctx, p.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if !res.Pass || puts.Load() != 0 {
 				t.Fatalf("sweep %d must PASS without ES unblock when ES PVC is 5%% free: res=%+v puts=%d", i+1, res, puts.Load())
 			}
@@ -235,17 +236,18 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 		esSrv, promSrv, puts := newServers(t, payload)
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk := chkPDsWedgeGuardCheck
 		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass || puts.Load() != 0 {
 			t.Fatalf("sweep 1 expected detect without PUT, got res=%+v puts=%d", res1, puts.Load())
 		}
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass || puts.Load() != 1 {
 			t.Fatalf("sweep 2 expected ES unblock PUT=1, got res=%+v puts=%d", res2, puts.Load())
 		}
@@ -280,28 +282,29 @@ func TestDatastoreWedgeGuardESPVCCorrelationAndEmptyPVCNameSkip(t *testing.T) {
 		t.Cleanup(promSrv.Close)
 
 		cs := fake.NewSimpleClientset(esSvc.DeepCopy(), esPod.DeepCopy())
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+		chk := chkPDsWedgeGuardCheck
 		chk.esEndpoints = []dsWedgeESEndpoint{{ns: "logging", svcName: "elasticsearch-http", baseURL: esSrv.URL, svc: esSvc}}
 
 		// Sweep 1: streak=1.
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 {
 			t.Fatalf("sweep 1 streak = %d, want 1", got)
 		}
 
 		// Sweep 2: transient 503 -> streak must stay 1 (neither reset to 0 nor incremented to 2).
 		failES.Store(true)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if got := chk.esStreaks["logging/elasticsearch-http"]; got != 1 || puts.Load() != 0 {
 			t.Fatalf("transient error must keep streak=1 without unblock, got streak=%d puts=%d", got, puts.Load())
 		}
 
 		// Sweep 3: ES recovers -> streak advances to 2 and unblocks.
 		failES.Store(false)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if puts.Load() != 1 {
 			t.Fatalf("expected unblock PUT=1 after recovery, got %d", puts.Load())
 		}
@@ -330,12 +333,12 @@ func TestDatastoreWedgeGuardPresenceGateKafkaAndValkey(t *testing.T) {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.25"}}},
 	}
 	cs := fake.NewSimpleClientset(appPod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
-	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass, got %+v", res)
 	}

@@ -29,16 +29,17 @@ func TestImagePullStormSingleNamespace(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff",
 		"Back-off pulling image \"registry.example.com/app:v1\"", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
 	// First sighting stamps the first-seen ledger — inside 10m.
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting inside the window must pass: %+v", res)
 	}
 	base = base.Add(11 * time.Minute)
-	res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("pull backoff persisting past the window must fail: %+v", res)
 	}
@@ -51,13 +52,14 @@ func TestImagePullStormMultiNamespaceIsOutage(t *testing.T) {
 	p1 := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "not found", 15*time.Minute)
 	p2 := imagePullWaitingPod("team-b", "api-1", "ErrImagePull", "manifest unknown", 20*time.Minute)
 	cs := fake.NewSimpleClientset(p1, p2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
-	probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(11 * time.Minute)
-	res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("multi-namespace pull failures must fail: %+v", res)
 	}
@@ -75,13 +77,14 @@ func TestImagePullStormRegistryMarkerIsOutage(t *testing.T) {
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff",
 		"failed to pull: 429 Too Many Requests", 15*time.Minute)
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
-	probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.Drive(t, t.Context(), p, chk)
 	base = base.Add(11 * time.Minute)
-	res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("registry-rate-limit message must fail: %+v", res)
 	}
@@ -105,12 +108,13 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 			pod := imagePullWaitingPod("team-a", "web-1",
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
-			p := testProber(cs)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
-			probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			probetest.Drive(t, t.Context(), p, chk)
 			base = base.Add(11 * time.Minute)
-			res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass {
 				t.Fatalf("single-namespace pull failure must still fail: %+v", res)
 			}
@@ -135,12 +139,13 @@ func TestImagePullStormMarkerPrecision(t *testing.T) {
 			pod := imagePullWaitingPod("team-a", "web-1",
 				"ImagePullBackOff", msg, 15*time.Minute)
 			cs := fake.NewSimpleClientset(pod)
-			p := testProber(cs)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 			base := time.Now()
 			p.Now = func() time.Time { return base }
-			probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			probetest.Drive(t, t.Context(), p, chk)
 			base = base.Add(11 * time.Minute)
-			res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if !strings.Contains(res.Why, "cluster_registry_pull_outage") {
 				t.Fatalf("outage marker %q missed: %q", msg, res.Why)
 			}
@@ -158,15 +163,16 @@ func TestImagePullStormOldPodNewStormInsideWindow(t *testing.T) {
 	// must persist the window.
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("old pod with a fresh pull failure must pass: %+v", res)
 	}
 	base = base.Add(11 * time.Minute)
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatalf("storm persisting past the window must fail: %+v", res)
 	}
 }
@@ -177,31 +183,32 @@ func TestImagePullStormRecoveredContainerReArms(t *testing.T) {
 	// it does not inherit the old stamp.
 	pod := imagePullWaitingPod("team-a", "web-1", "ImagePullBackOff", "pulling", time.Hour)
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 	base := time.Now()
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first sighting must pass: %+v", res)
 	}
 	// Container recovers, then storms again — the re-armed window
 	// must hold it quiet past the ORIGINAL first-seen.
 	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
 		Running: &corev1.ContainerStateRunning{}}
-	if _, err := cs.CoreV1().Pods("team-a").UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("team-a").UpdateStatus(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	base = base.Add(9 * time.Minute)
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("recovered pod must pass: %+v", res)
 	}
 	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
 		Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "pulling"}}
-	if _, err := cs.CoreV1().Pods("team-a").UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("team-a").UpdateStatus(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	base = base.Add(2 * time.Minute)
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("re-armed storm inside its own window must pass: %+v", res)
 	}
 }
@@ -213,8 +220,8 @@ func TestImagePullStormHealthyPasses(t *testing.T) {
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	}}
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*imagePullStormCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewImagePullStormCheck(p)); !res.Pass {
 		t.Fatalf("healthy pod must pass: %+v", res)
 	}
 }
@@ -299,18 +306,18 @@ func TestImagePullStormFastRecovery(t *testing.T) {
 		podPort5000.OwnerReferences = owner("p5000-1111")
 
 		cs := fake.NewSimpleClientset(podAuth, sec, podPerm, podTransCleared, podTransActive, recentEv, podSolo, podPort5000)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Now = func() time.Time { return base }
-		chk := NewImagePullStormCheck(p.Deps)
-		_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+		chk := NewImagePullStormCheck(p)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		for _, gone := range []string{"auth-1", "trans-ok"} {
-			if _, err := cs.CoreV1().Pods("apps").Get(ctx, gone, metav1.GetOptions{}); err == nil {
+			if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), gone, metav1.GetOptions{}); err == nil {
 				t.Fatalf("expected pod %s to be deleted for fast recovery", gone)
 			}
 		}
 		for _, kept := range []string{"perm-1", "trans-busy", "solo-1", "port5000-1"} {
-			if _, err := cs.CoreV1().Pods("apps").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+			if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
 				t.Fatalf("pod %s must NOT be deleted: %v", kept, err)
 			}
 		}
@@ -333,10 +340,10 @@ func TestImagePullStormFastRecovery(t *testing.T) {
 		csEvErr.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("apiserver timeout")
 		})
-		pEvErr := testProber(csEvErr)
+		pEvErr := probetest.NewDeps(csEvErr, probetest.OpDyn())
 		pEvErr.Now = func() time.Time { return base }
-		_ = NewImagePullStormCheck(pEvErr.Deps).Run(probetest.SweepCtx(ctx, pEvErr.Deps))
-		if _, err := csEvErr.CoreV1().Pods("apps").Get(ctx, "trans-ev-err", metav1.GetOptions{}); err != nil {
+		_ = probetest.Drive(t, t.Context(), pEvErr, NewImagePullStormCheck(pEvErr))
+		if _, err := csEvErr.CoreV1().Pods("apps").Get(t.Context(), "trans-ev-err", metav1.GetOptions{}); err != nil {
 			t.Fatalf("AllEvents error must fail closed and keep pod: %v", err)
 		}
 
@@ -358,12 +365,12 @@ func TestImagePullStormFastRecovery(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p403 := testProber(cs403)
+		p403 := probetest.NewDeps(cs403, probetest.OpDyn())
 		p403.Now = func() time.Time { return base }
 		beforeErrs := probetest.CounterSnapshot(t, p403.Name)
-		_ = NewImagePullStormCheck(p403.Deps).Run(probetest.SweepCtx(ctx, p403.Deps))
+		_ = probetest.Drive(t, t.Context(), p403, NewImagePullStormCheck(p403))
 		probetest.AssertCounterDelta(t, p403.Name, beforeErrs, 0)
-		if _, err := cs403.CoreV1().Pods("apps").Get(ctx, "del-ok", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs403.CoreV1().Pods("apps").Get(t.Context(), "del-ok", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected sibling pod del-ok deleted after 403 refund+disruption release, got err=%v", err)
 		}
 	})
@@ -420,11 +427,11 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(depOptIn, depNoOptIn, rsOptIn, rsNoOptIn, podAPI, podWorker)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*imagePullStormCheck](t, p)
+	chk := NewImagePullStormCheck(p).(*imagePullStormCheck)
 
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_image_pull_ratelimit",
 		map[string]string{"namespace": "apps", "workload": "Deployment/api"}); !ok || v != 1 {
@@ -435,30 +442,30 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 		t.Fatalf("expected ratelimit gauge=1 for Deployment/worker, got (%v, %v)", v, ok)
 	}
 
-	gotAPI, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotAPI, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if !gotAPI.Spec.Paused || gotAPI.Annotations[annoImagePull429PausedAt] == "" {
 		t.Fatalf("expected opt-in Deployment/api paused with paused-at annotation, got paused=%v annos=%v",
 			gotAPI.Spec.Paused, gotAPI.Annotations)
 	}
-	gotWorker, _ := cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+	gotWorker, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 	if gotWorker.Spec.Paused {
 		t.Fatal("non-opt-in Deployment/worker must NOT be paused")
 	}
 
-	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 2 {
 		t.Fatalf("expected 2 ImageRegistryRateLimited events, got %d", len(evs.Items))
 	}
 
 	// Clear 429 on podAPI -> auto-unpause Deployment/api and prune ratelimit gauge.
 	podAPI.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
-	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(ctx, podAPI, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), podAPI, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	base = base.Add(5 * time.Minute)
-	_ = chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotAPI.Spec.Paused || gotAPI.Annotations[annoImagePull429PausedAt] != "" {
 		t.Fatalf("expected Deployment/api auto-unpaused and annotation cleared, got paused=%v annos=%v",
 			gotAPI.Spec.Paused, gotAPI.Annotations)
@@ -498,18 +505,18 @@ func TestImagePullStormRateLimitDetectionAndOptInPause(t *testing.T) {
 		"toomanyrequests: You have reached your pull rate limit", 2*time.Minute)
 	podFlux.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "flux-api-rs", Controller: ptr.To(true)}}
 	csFlux := fake.NewSimpleClientset(depFlux, rsFlux, podFlux)
-	pFlux := testProber(csFlux)
+	pFlux := probetest.NewDeps(csFlux, probetest.OpDyn())
 	pFlux.Now = func() time.Time { return base }
-	chkFlux := probetest.MustCheck[*imagePullStormCheck](t, pFlux)
+	chkFlux := NewImagePullStormCheck(pFlux).(*imagePullStormCheck)
 	// Sweep 1 pauses depFlux (records FluxPatchGate sighting #1).
-	_ = chkFlux.Run(probetest.SweepCtx(ctx, pFlux.Deps))
+	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
 	// Simulate Flux reverting spec.paused=false -> Sweep 2 hits FluxPatchGate with FluxKind="deployment".
-	reverted, _ := csFlux.AppsV1().Deployments("apps").Get(ctx, "flux-api", metav1.GetOptions{})
+	reverted, _ := csFlux.AppsV1().Deployments("apps").Get(t.Context(), "flux-api", metav1.GetOptions{})
 	reverted.Spec.Paused = false
-	_, _ = csFlux.AppsV1().Deployments("apps").Update(ctx, reverted, metav1.UpdateOptions{})
-	pFlux.InvalidateDeployments(ctx)
+	_, _ = csFlux.AppsV1().Deployments("apps").Update(t.Context(), reverted, metav1.UpdateOptions{})
+	pFlux.InvalidateDeployments(t.Context())
 	base = base.Add(time.Minute)
-	_ = chkFlux.Run(probetest.SweepCtx(ctx, pFlux.Deps))
+	_ = probetest.Drive(t, t.Context(), pFlux, chkFlux)
 	if gotFluxKind != "deployment" {
 		t.Fatalf("FluxKind = %q, want lowercase \"deployment\"", gotFluxKind)
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
@@ -106,10 +107,10 @@ func TestLocalPVStrandedConcourseHeals(t *testing.T) {
 		testPVC("concourse", "concourse-work-dir-concourse-worker-0",
 			"pvc-aaa", "", corev1.ClaimBound),
 		nodePinnedPV("pvc-aaa", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p))
 	if res.Pass {
 		t.Fatal("stranded pod must FAIL")
 	}
@@ -121,11 +122,11 @@ func TestLocalPVStrandedConcourseHeals(t *testing.T) {
 		t.Fatal("stranded gauge missing/0, want 1")
 	}
 	if _, err := cs.CoreV1().PersistentVolumeClaims("concourse").
-		Get(ctx, "concourse-work-dir-concourse-worker-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "concourse-work-dir-concourse-worker-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("dead PVC must be deleted, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("concourse").
-		Get(ctx, "concourse-worker-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "concourse-worker-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("stranded pod must be deleted, err=%v", err)
 	}
 	m = probetest.FindMetric(t, "node_automation_localpv_ephemeral_heals_total",
@@ -148,18 +149,18 @@ func TestLocalPVStrandedDatabaseNoHeal(t *testing.T) {
 		pendingPodForPVC("scylla", "scylla-0", "data-scylla-0", 30*time.Minute, base),
 		testPVC("scylla", "data-scylla-0", "pv-1", "", corev1.ClaimBound),
 		nodePinnedPV("pv-1", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 		t.Fatal("stranded database pod must FAIL")
 	}
 	if _, err := cs.CoreV1().PersistentVolumeClaims("scylla").
-		Get(ctx, "data-scylla-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "data-scylla-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("database PVC must never be deleted")
 	}
 	if _, err := cs.CoreV1().Pods("scylla").
-		Get(ctx, "scylla-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "scylla-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("database pod must never be deleted")
 	}
 }
@@ -179,10 +180,10 @@ func TestLocalPVStrandedAnnotatedEphemeralHeals(t *testing.T) {
 	pvc := testPVC("apps", "data-cache-0", "pv-1", "", corev1.ClaimBound)
 	pvc.Annotations = map[string]string{localPVEphemeralAnno: "true"}
 	cs := fake.NewSimpleClientset(fenced, pod, pvc, nodePinnedPV("pv-1", "node-f"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	_ = probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p))
 	m := probetest.FindMetric(t, "node_automation_localpv_stranded_pods",
 		map[string]string{"namespace": "apps", "pod": "cache-0",
 			"pvc": "data-cache-0", "node": "node-f", "reason": strandedReasonOutOfService})
@@ -190,7 +191,7 @@ func TestLocalPVStrandedAnnotatedEphemeralHeals(t *testing.T) {
 		t.Fatal("stranded gauge missing on the out-of-service node")
 	}
 	if _, err := cs.CoreV1().PersistentVolumeClaims("apps").
-		Get(ctx, "data-cache-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "data-cache-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatal("annotated ephemeral PVC must be deleted")
 	}
 }
@@ -214,16 +215,16 @@ func TestLocalPVStrandedSoftStatesAlertOnly(t *testing.T) {
 					"pvc-w", 30*time.Minute, base),
 				testPVC("concourse", "pvc-w", "pv-1", "", corev1.ClaimBound),
 				nodePinnedPV("pv-1", "n1"))
-			p := testProberDyn(cs, probetest.OpDyn())
+			p := probetest.NewDeps(cs, probetest.OpDyn())
 			p.Now = func() time.Time { return base }
 			defer localPVStrandedPodsGauge.DeleteLabelValues(
 				"concourse", "concourse-worker-0", "pvc-w", "n1", tc.reason)
 
-			if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+			if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 				t.Fatal("stranded pod must FAIL")
 			}
 			if _, err := cs.CoreV1().PersistentVolumeClaims("concourse").
-				Get(ctx, "pvc-w", metav1.GetOptions{}); err != nil {
+				Get(t.Context(), "pvc-w", metav1.GetOptions{}); err != nil {
 				t.Fatal("PVC deleted on a recoverable node state")
 			}
 		})
@@ -242,14 +243,14 @@ func TestLocalPVStrandedTooYoungForHeal(t *testing.T) {
 		pendingPodForPVC("concourse", "concourse-worker-0", "pvc-w", 6*time.Minute, base),
 		testPVC("concourse", "pvc-w", "pv-1", "", corev1.ClaimBound),
 		nodePinnedPV("pv-1", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 		t.Fatal("stranded pod must FAIL")
 	}
 	if _, err := cs.CoreV1().PersistentVolumeClaims("concourse").
-		Get(ctx, "pvc-w", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "pvc-w", metav1.GetOptions{}); err != nil {
 		t.Fatal("PVC deleted before the 10m heal window")
 	}
 }
@@ -269,10 +270,10 @@ func TestLocalPVStrandedStatefulPodGauge(t *testing.T) {
 		pendingPodForPVC("db", "pg-0", "data-pg-0", 30*time.Minute, base),
 		testPVC("db", "data-pg-0", "pv-1", "", corev1.ClaimBound),
 		nodePinnedPV("pv-1", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 		t.Fatal("stranded stateful pod must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_localpv_stranded_stateful_pod",
@@ -282,11 +283,11 @@ func TestLocalPVStrandedStatefulPodGauge(t *testing.T) {
 	}
 	// The data volume is never touched — pod and PVC survive.
 	if _, err := cs.CoreV1().PersistentVolumeClaims("db").
-		Get(ctx, "data-pg-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "data-pg-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("stateful PVC must never be deleted")
 	}
 	if _, err := cs.CoreV1().Pods("db").
-		Get(ctx, "pg-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "pg-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("stateful pod must never be deleted")
 	}
 }
@@ -303,10 +304,10 @@ func TestLocalPVStrandedEphemeralNoStatefulGauge(t *testing.T) {
 		pendingPodForPVC("concourse", "concourse-worker-0", "pvc-w", 30*time.Minute, base),
 		testPVC("concourse", "pvc-w", "pv-1", "", corev1.ClaimBound),
 		nodePinnedPV("pv-1", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	_ = probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p))
 	if m := probetest.FindMetric(t, "node_automation_localpv_stranded_stateful_pod",
 		map[string]string{"namespace": "concourse", "pod": "concourse-worker-0",
 			"dead_node": "dead-node"}); m != nil {
@@ -323,12 +324,12 @@ func TestLocalPVStrandedMaintenanceDefers(t *testing.T) {
 		pendingPodForPVC("concourse", "concourse-worker-0", "pvc-w", 30*time.Minute, base),
 		testPVC("concourse", "pvc-w", "pv-1", "", corev1.ClaimBound),
 		nodePinnedPV("pv-1", "dead-node"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	_ = probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	_ = probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p))
 	if _, err := cs.CoreV1().PersistentVolumeClaims("concourse").
-		Get(ctx, "pvc-w", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "pvc-w", metav1.GetOptions{}); err != nil {
 		t.Fatal("PVC deleted during maintenance")
 	}
 }
@@ -355,10 +356,10 @@ func TestPVCStalledProvisionerHeals(t *testing.T) {
 	cs := fake.NewSimpleClientset(worker, provPod,
 		pendingPodForPVC("apps", "web-0", "data-x", 20*time.Minute, base),
 		stalledHostpathPVC("apps", "data-x"))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_pvc_provisioning_stalled",
@@ -367,7 +368,7 @@ func TestPVCStalledProvisionerHeals(t *testing.T) {
 		t.Fatal("stalled gauge missing/0, want 1")
 	}
 	if _, err := cs.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged provisioner must be deleted, err=%v", err)
 	}
 }
@@ -389,14 +390,14 @@ func TestPVCStalledNeedsAWorker(t *testing.T) {
 	cs := fake.NewSimpleClientset(provPod,
 		pendingPodForPVC("apps", "web-0", "data-x", 20*time.Minute, base),
 		testPVC("apps", "data-x", "", "openebs-hostpath", corev1.ClaimPending))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); !res.Pass {
 		t.Fatalf("no schedulable worker must pass quietly: %+v", res)
 	}
 	if _, err := cs.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
 		t.Fatal("provisioner deleted with no schedulable worker")
 	}
 }
@@ -421,10 +422,10 @@ func TestPVCStalledWithoutSelectedNodeIsQuiet(t *testing.T) {
 	cs := fake.NewSimpleClientset(worker, provPod,
 		pendingPodForPVC("apps", "web-0", "data-x", 20*time.Minute, base),
 		testPVC("apps", "data-x", "", "openebs-hostpath", corev1.ClaimPending))
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); !res.Pass {
 		t.Fatalf("unselected pending claim must pass quietly: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_pvc_provisioning_stalled",
@@ -432,7 +433,7 @@ func TestPVCStalledWithoutSelectedNodeIsQuiet(t *testing.T) {
 		t.Fatal("claim without a selected node must not fire the stalled gauge")
 	}
 	if _, err := cs.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
 		t.Fatal("provisioner deleted over an unselected claim")
 	}
 }
@@ -447,7 +448,7 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 		pvcProvisioningStalledGauge.DeleteLabelValues("apps", "data-x", "openebs-hostpath")
 		pvcProvisionerHealsTotal.DeleteLabelValues("openebs-localpv-provisioner")
 	})
-	build := func(base, healStamp time.Time) (*fake.Clientset, *probetest.Prober) {
+	build := func(base, healStamp time.Time) (*fake.Clientset, *probefw.Deps) {
 		provPod := &corev1.Pod{
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 			ObjectMeta: metav1.ObjectMeta{
@@ -468,32 +469,32 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 			provPod, dep,
 			pendingPodForPVC("apps", "web-0", "data-x", 20*time.Minute, base),
 			stalledHostpathPVC("apps", "data-x"))
-		p := testProberDyn(cs, probetest.OpDyn())
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Now = func() time.Time { return base }
 		return cs, p
 	}
 
 	// Healed 10m ago (annotation only — fresh process): deferred.
 	cs, p := build(time.Now(), time.Now().Add(-10*time.Minute))
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewLocalPVStrandedCheck(p)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL even under the persisted cooldown")
 	}
 	if _, err := cs.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); err != nil {
 		t.Fatal("post-restart bounce ignored the persisted Deployment stamp")
 	}
 
 	// No stamp: the heal fires and stamps the Deployment on delivery.
 	cs2, p2 := build(time.Now(), time.Time{})
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2).(*localPVStrandedCheck)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL")
 	}
 	if _, err := cs2.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("wedged provisioner must be deleted, err=%v", err)
 	}
 	depGot, err := cs2.AppsV1().Deployments(openebsProvisionerNS).
-		Get(ctx, openebsProvisionerName, metav1.GetOptions{})
+		Get(t.Context(), openebsProvisionerName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,11 +504,11 @@ func TestPVCStalledProvisionerHealStampPersisted(t *testing.T) {
 
 	// Healed 2h ago: window cleared, the bounce resumes.
 	cs3, p3 := build(time.Now(), time.Now().Add(-2*time.Hour))
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p3).Run(probetest.SweepCtx(ctx, p3.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p3, NewLocalPVStrandedCheck(p3).(*localPVStrandedCheck)); res.Pass {
 		t.Fatal("stalled provisioning must FAIL past the expired stamp")
 	}
 	if _, err := cs3.CoreV1().Pods("openebs").
-		Get(ctx, "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "openebs-localpv-provisioner-abc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("bounce did not resume after the persisted stamp expired, err=%v", err)
 	}
 }
@@ -525,9 +526,9 @@ func TestPVCStalledUsesPVCCreationTimestamp(t *testing.T) {
 	oldPVC.CreationTimestamp = metav1.NewTime(base.Add(-20 * time.Minute))
 	cs1 := fake.NewSimpleClientset(worker,
 		pendingPodForPVC("apps", "web-new", "old-pvc", 1*time.Minute, base), oldPVC)
-	p1 := testProberDyn(cs1, probetest.OpDyn())
+	p1 := probetest.NewDeps(cs1, probetest.OpDyn())
 	p1.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p1).Run(probetest.SweepCtx(ctx, p1.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p1, NewLocalPVStrandedCheck(p1)); res.Pass {
 		t.Fatal("expected stalled provisioning FAIL for 20m-old PVC even with 1m-old Pod")
 	}
 
@@ -536,9 +537,9 @@ func TestPVCStalledUsesPVCCreationTimestamp(t *testing.T) {
 	freshPVC.CreationTimestamp = metav1.NewTime(base.Add(-2 * time.Minute))
 	cs2 := fake.NewSimpleClientset(worker,
 		pendingPodForPVC("apps", "web-old", "new-pvc", 20*time.Minute, base), freshPVC)
-	p2 := testProberDyn(cs2, probetest.OpDyn())
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
 	p2.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*localPVStrandedCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, NewLocalPVStrandedCheck(p2)); !res.Pass {
 		t.Fatalf("fresh 2m PVC must not trigger stalled provisioning even with 20m Pod, got %+v", res)
 	}
 }

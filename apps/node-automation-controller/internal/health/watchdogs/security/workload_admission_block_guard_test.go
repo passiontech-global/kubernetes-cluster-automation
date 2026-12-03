@@ -109,16 +109,16 @@ func TestWorkloadAdmissionBlockGuardAllKindsReasonsAndRecovery(t *testing.T) {
 		stsCrashLoop, stsStaleEv, evStale,
 		rsDownscaled, rsTerm,
 	)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("t=0s must arm inside 5m hysteresis, got %+v", res)
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(6*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now.Add(6*time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("t=6m expected failure after 5m persistence")
 	}
@@ -151,41 +151,41 @@ func TestWorkloadAdmissionBlockGuardAllKindsReasonsAndRecovery(t *testing.T) {
 	}
 
 	assertValidRFC1123EventNames(t, cs, "team-a")
-	evsBefore, _ := cs.EventsV1().Events("team-a").List(ctx, metav1.ListOptions{})
+	evsBefore, _ := cs.EventsV1().Events("team-a").List(t.Context(), metav1.ListOptions{})
 	if len(evsBefore.Items) != 5 {
 		t.Fatalf("expected 5 Warning Events (1 per blocked workload), got %d", len(evsBefore.Items))
 	}
 
 	// Repeat sweep inside cooldown -> no duplicate events emitted.
-	probetest.FreezeNow(p.Deps, now.Add(7*time.Minute))
+	probetest.FreezeNow(p, now.Add(7*time.Minute))
 	evSTSLimit2 := makeFailedCreateEvent("team-a", "StatefulSet", "sts-limit",
 		"maximum cpu usage", now.Add(6*time.Minute))
-	_, _ = cs.CoreV1().Events("team-a").Create(ctx, evSTSLimit2, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().Events("team-a").Create(t.Context(), evSTSLimit2, metav1.CreateOptions{})
 	evDSWebhook2 := makeFailedCreateEvent("team-a", "DaemonSet", "ds-webhook",
 		"admission webhook denied the request", now.Add(6*time.Minute))
-	_, _ = cs.CoreV1().Events("team-a").Create(ctx, evDSWebhook2, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().Events("team-a").Create(t.Context(), evDSWebhook2, metav1.CreateOptions{})
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
-	evsAfter, _ := cs.EventsV1().Events("team-a").List(ctx, metav1.ListOptions{})
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
+	evsAfter, _ := cs.EventsV1().Events("team-a").List(t.Context(), metav1.ListOptions{})
 	if len(evsAfter.Items) != len(evsBefore.Items) {
 		t.Fatalf("expected event cooldown dedup (%d -> %d)", len(evsBefore.Items), len(evsAfter.Items))
 	}
 
 	// Recover all workloads -> stale gauge tuples must be deleted.
 	for _, name := range []string{"rs-quota", "rs-psa", "rs-other"} {
-		u, _ := cs.AppsV1().ReplicaSets("team-a").Get(ctx, name, metav1.GetOptions{})
+		u, _ := cs.AppsV1().ReplicaSets("team-a").Get(t.Context(), name, metav1.GetOptions{})
 		u.Status.Conditions = nil
-		_, _ = cs.AppsV1().ReplicaSets("team-a").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_, _ = cs.AppsV1().ReplicaSets("team-a").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 	}
-	uSTS, _ := cs.AppsV1().StatefulSets("team-a").Get(ctx, "sts-limit", metav1.GetOptions{})
+	uSTS, _ := cs.AppsV1().StatefulSets("team-a").Get(t.Context(), "sts-limit", metav1.GetOptions{})
 	uSTS.Status.CurrentReplicas = 3
-	_, _ = cs.AppsV1().StatefulSets("team-a").UpdateStatus(ctx, uSTS, metav1.UpdateOptions{})
-	uDS, _ := cs.AppsV1().DaemonSets("team-a").Get(ctx, "ds-webhook", metav1.GetOptions{})
+	_, _ = cs.AppsV1().StatefulSets("team-a").UpdateStatus(t.Context(), uSTS, metav1.UpdateOptions{})
+	uDS, _ := cs.AppsV1().DaemonSets("team-a").Get(t.Context(), "ds-webhook", metav1.GetOptions{})
 	uDS.Status.CurrentNumberScheduled = 4
-	_, _ = cs.AppsV1().DaemonSets("team-a").UpdateStatus(ctx, uDS, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().DaemonSets("team-a").UpdateStatus(t.Context(), uDS, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range []struct {
@@ -211,9 +211,9 @@ func TestWorkloadAdmissionBlockGuardSkipsEventsAndPodsOnEmptyCluster(t *testing.
 	cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("events must not be listed when no candidates")
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty cluster must pass without touching pods/events: %+v", res)
 	}
 }
@@ -274,11 +274,11 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 		dsRecurring, evDSRecurring,
 		rsFresh, rsNoTS,
 	)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("t=0s expected failure for pre-existing >=5m blocked workloads")
 	}
@@ -316,8 +316,8 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 	}
 
 	// Advance +4m: rs-fresh (2m+4m=6m >= 5m) now flags, while rs-no-ts (4m < 5m) remains armed.
-	probetest.FreezeNow(p.Deps, now.Add(4*time.Minute))
-	res = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now.Add(4*time.Minute))
+	res = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("t=4m expected failure")
 	}
@@ -330,19 +330,19 @@ func TestWorkloadAdmissionBlockGuardPreExistingTimestampsAndRecovery(t *testing.
 
 	// Recover all -> Pass=true, GaugeLedger series deleted, firstSeen pruned.
 	for _, name := range []string{"rs-old", "rs-fresh", "rs-no-ts"} {
-		u, _ := cs.AppsV1().ReplicaSets("team-b").Get(ctx, name, metav1.GetOptions{})
+		u, _ := cs.AppsV1().ReplicaSets("team-b").Get(t.Context(), name, metav1.GetOptions{})
 		u.Status.Conditions = nil
-		_, _ = cs.AppsV1().ReplicaSets("team-b").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_, _ = cs.AppsV1().ReplicaSets("team-b").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 	}
-	uSTS, _ := cs.AppsV1().StatefulSets("team-b").Get(ctx, "sts-recurring", metav1.GetOptions{})
+	uSTS, _ := cs.AppsV1().StatefulSets("team-b").Get(t.Context(), "sts-recurring", metav1.GetOptions{})
 	uSTS.Status.CurrentReplicas = 2
-	_, _ = cs.AppsV1().StatefulSets("team-b").UpdateStatus(ctx, uSTS, metav1.UpdateOptions{})
-	uDS, _ := cs.AppsV1().DaemonSets("team-b").Get(ctx, "ds-recurring", metav1.GetOptions{})
+	_, _ = cs.AppsV1().StatefulSets("team-b").UpdateStatus(t.Context(), uSTS, metav1.UpdateOptions{})
+	uDS, _ := cs.AppsV1().DaemonSets("team-b").Get(t.Context(), "ds-recurring", metav1.GetOptions{})
 	uDS.Status.CurrentNumberScheduled = 3
-	_, _ = cs.AppsV1().DaemonSets("team-b").UpdateStatus(ctx, uDS, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().DaemonSets("team-b").UpdateStatus(t.Context(), uDS, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(6*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now.Add(6*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	for _, tc := range []struct {
@@ -393,9 +393,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			objName: "rs-403",
 			reason:  admissionReasonQuotaExceeded,
 			recover: func(cs *fake.Clientset) {
-				u, _ := cs.AppsV1().ReplicaSets("team-403-rs").Get(ctx, "rs-403", metav1.GetOptions{})
+				u, _ := cs.AppsV1().ReplicaSets("team-403-rs").Get(t.Context(), "rs-403", metav1.GetOptions{})
 				u.Status.Conditions = nil
-				_, _ = cs.AppsV1().ReplicaSets("team-403-rs").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+				_, _ = cs.AppsV1().ReplicaSets("team-403-rs").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 			},
 		},
 		{
@@ -421,9 +421,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			objName: "sts-403",
 			reason:  admissionReasonPodSecurityDenied,
 			recover: func(cs *fake.Clientset) {
-				u, _ := cs.AppsV1().StatefulSets("team-403-sts").Get(ctx, "sts-403", metav1.GetOptions{})
+				u, _ := cs.AppsV1().StatefulSets("team-403-sts").Get(t.Context(), "sts-403", metav1.GetOptions{})
 				u.Status.CurrentReplicas = 2
-				_, _ = cs.AppsV1().StatefulSets("team-403-sts").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+				_, _ = cs.AppsV1().StatefulSets("team-403-sts").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 			},
 		},
 		{
@@ -448,9 +448,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			objName: "ds-403",
 			reason:  admissionReasonWebhookRejected,
 			recover: func(cs *fake.Clientset) {
-				u, _ := cs.AppsV1().DaemonSets("team-403-ds").Get(ctx, "ds-403", metav1.GetOptions{})
+				u, _ := cs.AppsV1().DaemonSets("team-403-ds").Get(t.Context(), "ds-403", metav1.GetOptions{})
 				u.Status.CurrentNumberScheduled = 3
-				_, _ = cs.AppsV1().DaemonSets("team-403-ds").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+				_, _ = cs.AppsV1().DaemonSets("team-403-ds").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 			},
 		},
 		{
@@ -476,9 +476,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			objName: "sts-ev403",
 			reason:  admissionReasonQuotaExceeded,
 			recover: func(cs *fake.Clientset) {
-				u, _ := cs.AppsV1().StatefulSets("team-403-ev").Get(ctx, "sts-ev403", metav1.GetOptions{})
+				u, _ := cs.AppsV1().StatefulSets("team-403-ev").Get(t.Context(), "sts-ev403", metav1.GetOptions{})
 				u.Status.CurrentReplicas = 2
-				_, _ = cs.AppsV1().StatefulSets("team-403-ev").UpdateStatus(ctx, u, metav1.UpdateOptions{})
+				_, _ = cs.AppsV1().StatefulSets("team-403-ev").UpdateStatus(t.Context(), u, metav1.UpdateOptions{})
 			},
 		},
 	} {
@@ -486,11 +486,11 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			objs := tc.setup()
 			ns := objs[0].(metav1.Object).GetNamespace()
 			cs := fake.NewSimpleClientset(objs...)
-			p := testProber(cs)
-			chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
-
-			probetest.FreezeNow(p.Deps, now)
-			resSeed := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chkPWorkloadAdmissionBlockGuardCheck := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+			chk := chkPWorkloadAdmissionBlockGuardCheck
+			probetest.FreezeNow(p, now)
+			resSeed := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if resSeed.Pass {
 				t.Fatalf("expected seeded failure before 403, got %+v", resSeed)
 			}
@@ -503,9 +503,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 				return true, nil, forbiddenErr
 			})
 
-			probetest.FreezeNow(p.Deps, now.Add(2*time.Minute))
+			probetest.FreezeNow(p, now.Add(2*time.Minute))
 			beforeErrs := probetest.CounterSnapshot(t, p.Name)
-			res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+			res403 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if res403.Pass || res403.Infra != nil || res403.Why == "" {
 				t.Fatalf("403 on %s with held series must FAIL with Why and nil Infra, got %+v", tc.resource, res403)
 			}
@@ -517,8 +517,8 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 			// Lift 403 and recover workload -> held series prunes cleanly.
 			cs.ReactionChain = cs.ReactionChain[1:]
 			tc.recover(cs)
-			probetest.FreezeNow(p.Deps, now.Add(4*time.Minute))
-			resRec := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+			probetest.FreezeNow(p, now.Add(4*time.Minute))
+			resRec := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if !resRec.Pass || resRec.Infra != nil {
 				t.Fatalf("recovery sweep must pass: %+v", resRec)
 			}
@@ -547,12 +547,12 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		}
 
 		cs := fake.NewSimpleClientset(rsNoTS, stsMix, evMix)
-		p := testProber(cs)
-		chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPWorkloadAdmissionBlockGuardCheck := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+		chk := chkPWorkloadAdmissionBlockGuardCheck
 		// t=0s: rs-nots enters firstSeen; sts-mix flags immediately.
-		probetest.FreezeNow(p.Deps, now)
-		if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+		probetest.FreezeNow(p, now)
+		if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 			t.Fatal("expected sts-mix failure at t=0s")
 		}
 		if _, tracked := chk.firstSeen.Seen("ReplicaSet/team-403-mix/rs-nots", now); !tracked {
@@ -563,9 +563,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		cs.PrependReactor("list", "replicasets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, forbiddenErr
 		})
-		probetest.FreezeNow(p.Deps, now.Add(2*time.Minute))
+		probetest.FreezeNow(p, now.Add(2*time.Minute))
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
-		resPartial := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		resPartial := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if resPartial.Pass || resPartial.Infra != nil {
 			t.Fatalf("partial 403 on replicasets must still flag sts-mix with nil Infra, got %+v", resPartial)
 		}
@@ -584,9 +584,9 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 		cs.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, forbiddenErr
 		})
-		probetest.FreezeNow(p.Deps, now.Add(4*time.Minute))
+		probetest.FreezeNow(p, now.Add(4*time.Minute))
 		beforeAllErrs := probetest.CounterSnapshot(t, p.Name)
-		resAll := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		resAll := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if resAll.Pass || resAll.Infra != nil || resAll.Why == "" {
 			t.Fatalf("total 403 with held series must FAIL with Why and nil Infra, got %+v", resAll)
 		}
@@ -597,8 +597,8 @@ func TestWorkloadAdmissionBlockGuard403GracefulSkipAndHoldSeries(t *testing.T) {
 
 		// t=6m: lift all 403s -> rs-nots flags immediately because firstSeen was preserved from t=0s.
 		cs.ReactionChain = cs.ReactionChain[4:]
-		probetest.FreezeNow(p.Deps, now.Add(6*time.Minute))
-		resLift := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		probetest.FreezeNow(p, now.Add(6*time.Minute))
+		resLift := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if resLift.Pass || resLift.Infra != nil {
 			t.Fatalf("expected failure after 403 lifted, got %+v", resLift)
 		}
@@ -616,9 +616,9 @@ func TestWorkloadAdmissionBlockGuardAllTypedReplicaSetsMemoAndRV0(t *testing.T) 
 			rsLists++
 			return false, nil, nil
 		})
-		p := testProber(cs)
-		chk := probetest.MustCheck[*workloadAdmissionBlockGuardCheck](t, p)
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewWorkloadAdmissionBlockGuardCheck(p).(*workloadAdmissionBlockGuardCheck)
+		sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 
 		res := chk.Run(sctx)
 		if !res.Pass || res.Infra != nil {
@@ -655,7 +655,7 @@ func TestWorkloadAdmissionBlockGuardAllTypedReplicaSetsMemoAndRV0(t *testing.T) 
 		}
 		d := probetest.NewDeps(cs, nil)
 		chk := NewWorkloadAdmissionBlockGuardCheck(d)
-		res := chk.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("unexpected result: %+v", res)
 		}

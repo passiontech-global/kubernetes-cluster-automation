@@ -84,12 +84,12 @@ func TestWorkloadDanglingRefsGuardDetectionAndCadence(t *testing.T) {
 	okRC := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "ok-rc"}, Handler: "runc"}
 
 	cs := fake.NewSimpleClientset(depMissing, depZero, cjSuspended, okCM, okPC, okRC)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*workloadDanglingRefsGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+	probetest.FreezeNow(p, base)
 
 	// Cycle 1: runs heavy scan.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatalf("expected failure for missing refs, got pass")
 	}
@@ -111,24 +111,24 @@ func TestWorkloadDanglingRefsGuardDetectionAndCadence(t *testing.T) {
 		listCalls++
 		return false, nil, nil
 	})
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass || res2.Why != res1.Why || listCalls != 0 {
 		t.Fatalf("cycle 2 expected carried verdict with 0 deployment lists: res2=%+v listCalls=%d", res2, listCalls)
 	}
 
 	// Fix missing refs, advance to next heavy cycle (HeavyScanCycles+1) -> pass + gauges pruned.
-	_ = cs.CoreV1().ConfigMaps("apps").Delete(ctx, "ok-cm", metav1.DeleteOptions{})
-	_, _ = cs.CoreV1().ConfigMaps("apps").Create(ctx, okCM, metav1.CreateOptions{})
-	_, _ = cs.CoreV1().ConfigMaps("apps").Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-cm"}}, metav1.CreateOptions{})
-	_, _ = cs.CoreV1().Secrets("apps").Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-sec"}}, metav1.CreateOptions{})
-	_, _ = cs.CoreV1().ServiceAccounts("apps").Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-sa"}}, metav1.CreateOptions{})
-	_, _ = cs.SchedulingV1().PriorityClasses().Create(ctx, &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "missing-pc"}, Value: 10}, metav1.CreateOptions{})
-	_, _ = cs.NodeV1().RuntimeClasses().Create(ctx, &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "missing-rc"}, Handler: "runc"}, metav1.CreateOptions{})
+	_ = cs.CoreV1().ConfigMaps("apps").Delete(t.Context(), "ok-cm", metav1.DeleteOptions{})
+	_, _ = cs.CoreV1().ConfigMaps("apps").Create(t.Context(), okCM, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().ConfigMaps("apps").Create(t.Context(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-cm"}}, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().Secrets("apps").Create(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-sec"}}, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().ServiceAccounts("apps").Create(t.Context(), &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "missing-sa"}}, metav1.CreateOptions{})
+	_, _ = cs.SchedulingV1().PriorityClasses().Create(t.Context(), &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "missing-pc"}, Value: 10}, metav1.CreateOptions{})
+	_, _ = cs.NodeV1().RuntimeClasses().Create(t.Context(), &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "missing-rc"}, Handler: "runc"}, metav1.CreateOptions{})
 
 	for i := 2; i < probefw.HeavyScanCycles; i++ {
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 	}
-	resHeavy := probetest.RunCheck(ctx, p.Deps, chk)
+	resHeavy := probetest.Drive(t, t.Context(), p, chk)
 	if !resHeavy.Pass || listCalls == 0 {
 		t.Fatalf("expected pass on next heavy cycle after fixes (listCalls=%d), got %+v", listCalls, resHeavy)
 	}
@@ -164,9 +164,9 @@ func TestWorkloadDanglingRefsGuardForbidden403Skip(t *testing.T) {
 			Reason: metav1.StatusReasonForbidden,
 		}}
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*workloadDanglingRefsGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewWorkloadDanglingRefsGuardCheck(p).(*workloadDanglingRefsGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected graceful pass on 403 secrets list, got %+v", res)
 	}

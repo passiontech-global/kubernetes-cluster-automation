@@ -118,13 +118,11 @@ func makeSnapCtrlPod(ns, name, uid string, ready bool, age time.Duration, now ti
 func TestVolumeSnapshotLifecycleRequireDyn(t *testing.T) {
 	volumeSnapshotStuckGauge.Reset()
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
 	chk.Dyn = nil
 
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("RequireDyn with Dyn=nil = %+v, want Pass=false Infra!=nil", res)
 	}
@@ -160,11 +158,9 @@ func TestVolumeSnapshotLifecycleCRDAbsentAutoSkip(t *testing.T) {
 				return true, nil, tc.err
 			})
 
-			p := testProberDyn(cs, dyn)
-			chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
-			res := chk.Run(sctx)
-			probetest.VerifySweep(sctx)
+			p := probetest.NewDeps(cs, dyn)
+			chk := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if !res.Pass || res.Infra != nil {
 				t.Fatalf("CRD absent Run = %+v, want Pass=true Infra=nil", res)
 			}
@@ -179,13 +175,11 @@ func TestVolumeSnapshotLifecycle403ForbiddenGraceful(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(makeVSObj("apps", "snap-stuck", &old, nil, nil, false, nil))
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, now)
+	chk := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
 
-	sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-	res1 := chk.Run(sctx1)
-	probetest.VerifySweep(sctx1)
+	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res1.Pass {
 		t.Fatal("expected initial stuck snapshot to FAIL")
 	}
@@ -196,11 +190,9 @@ func TestVolumeSnapshotLifecycle403ForbiddenGraceful(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "", errors.New("forbidden"))
 	})
 	chk.Dyn = dyn403
-	before := probetest.CounterSnapshot(t, p.Deps.Name)
-	sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-	res2 := chk.Run(sctx2)
-	probetest.VerifySweep(sctx2)
-	probetest.AssertCounterDelta(t, p.Deps.Name, before, 0)
+	before := probetest.CounterSnapshot(t, p.Name)
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
+	probetest.AssertCounterDelta(t, p.Name, before, 0)
 	if res2.Pass || res2.Infra != nil || res2.Why == "" {
 		t.Fatalf("403 Run with held tuple = %+v, want Pass=false Why!=empty Infra=nil", res2)
 	}
@@ -296,13 +288,11 @@ func TestVolumeSnapshotLifecycleDetectionAndRecovery(t *testing.T) {
 				})
 			}
 			dyn := probetest.OpDyn(tc.objs...)
-			p := testProberDyn(cs, dyn)
-			probetest.FreezeNow(p.Deps, now)
-			chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
-			res := chk.Run(sctx)
-			probetest.VerifySweep(sctx)
+			p := probetest.NewDeps(cs, dyn)
+			chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+			probetest.FreezeNow(p, now)
+			chk := chkPVolumeSnapshotLifecycleGuardCheck
+			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if res.Pass != tc.wantPass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=%v Infra=nil", res, tc.wantPass)
 			}
@@ -320,20 +310,20 @@ func TestVolumeSnapshotLifecycleDetectionAndRecovery(t *testing.T) {
 		volumeSnapshotStuckGauge.Reset()
 		cs := fake.NewSimpleClientset()
 		dyn := probetest.OpDyn(makeVSObj("apps", "no-ct", nil, nil, nil, false, nil))
-		p := testProberDyn(cs, dyn)
-		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+		chk := chkPVolumeSnapshotLifecycleGuardCheck
 		// T=0: stamps firstSeen, passes.
-		probetest.FreezeNow(p.Deps, now)
-		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
+		probetest.FreezeNow(p, now)
+		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
 		if res := chk.Run(sctx1); !res.Pass {
 			t.Fatalf("T=0 Run = %+v, want Pass", res)
 		}
 		probetest.VerifySweep(sctx1)
 
 		// T+16m: firstSeen threshold crossed -> FAIL.
-		probetest.FreezeNow(p.Deps, now.Add(16*time.Minute))
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
+		probetest.FreezeNow(p, now.Add(16*time.Minute))
+		sctx2 := probetest.SweepCtx(t.Context(), chk.Deps)
 		if res := chk.Run(sctx2); res.Pass {
 			t.Fatal("T+16m Run must FAIL")
 		}
@@ -341,7 +331,7 @@ func TestVolumeSnapshotLifecycleDetectionAndRecovery(t *testing.T) {
 
 		// Snapshot becomes ready -> PASS and gauge pruned.
 		chk.Dyn = probetest.OpDyn(makeVSObj("apps", "no-ct", nil, nil, nil, true, nil))
-		sctx3 := probetest.SweepCtx(ctx, chk.Deps)
+		sctx3 := probetest.SweepCtx(t.Context(), chk.Deps)
 		if res := chk.Run(sctx3); !res.Pass {
 			t.Fatalf("recovered Run = %+v, want Pass", res)
 		}
@@ -385,14 +375,12 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		cs := fake.NewSimpleClientset(webhookPod, ctrlPod)
 		evicted := captureEvictions(cs, nil)
 		dyn := probetest.OpDyn(makeVSObj("apps", "snap-stuck", &old, nil, nil, false, nil))
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVolumeSnapshotLifecycleGuardCheck
 		before := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard))
-		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-		res1 := chk.Run(sctx1)
-		probetest.VerifySweep(sctx1)
+		res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res1.Pass {
 			t.Fatal("expected FAIL")
 		}
@@ -404,20 +392,18 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			t.Fatalf("ControlPlanePodHealsTotal delta = %v, want 1", after-before)
 		}
 
-		evs1, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs1, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil || len(evs1.Items) != 1 || evs1.Items[0].Reason != volumeSnapshotEventReason {
 			t.Fatalf("events = %+v (err=%v), want 1 VolumeSnapshotStuck event", evs1.Items, err)
 		}
 
 		// Immediate repeat at +5m: cooldown blocks both controller bounce and duplicate event.
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-		_ = chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if len(*evicted) != 1 {
 			t.Fatalf("expected cooldown to block second eviction, got %v", *evicted)
 		}
-		evs2, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs2, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if len(evs2.Items) != 1 {
 			t.Fatalf("expected cooldown to dedup Warning Event, got %d", len(evs2.Items))
 		}
@@ -438,12 +424,10 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			ctrlPod,
 		)
 		evHold := captureEvictions(csHold, nil)
-		pHold := testProberDyn(csHold, probetest.OpDyn(makeVSObj("apps", "snap-hold", &old, nil, nil, false, nil)))
-		probetest.FreezeNow(pHold.Deps, now)
-		chkHold := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, pHold)
-		sctxHold := probetest.SweepCtx(ctx, chkHold.Deps)
-		_ = chkHold.Run(sctxHold)
-		probetest.VerifySweep(sctxHold)
+		pHold := probetest.NewDeps(csHold, probetest.OpDyn(makeVSObj("apps", "snap-hold", &old, nil, nil, false, nil)))
+		probetest.FreezeNow(pHold, now)
+		chkHold := NewVolumeSnapshotLifecycleGuardCheck(pHold).(*volumeSnapshotLifecycleGuardCheck)
+		_ = probetest.Drive(t, t.Context(), chkHold.Deps, chkHold)
 		if len(*evHold) != 0 {
 			t.Fatalf("maintenance hold must skip bounce, got %v", *evHold)
 		}
@@ -455,11 +439,11 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		_ = captureEvictions(cs429, func(*policyv1.Eviction) (bool, error) {
 			return true, apierrors.NewTooManyRequests("pdb blocked", 0)
 		})
-		p429 := testProberDyn(cs429, probetest.OpDyn(makeVSObj("apps", "snap-429", &old, nil, nil, false, nil)))
-		probetest.FreezeNow(p429.Deps, now)
-		chk429 := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p429)
+		p429 := probetest.NewDeps(cs429, probetest.OpDyn(makeVSObj("apps", "snap-429", &old, nil, nil, false, nil)))
+		probetest.FreezeNow(p429, now)
+		chk429 := NewVolumeSnapshotLifecycleGuardCheck(p429).(*volumeSnapshotLifecycleGuardCheck)
 		beforeHeals := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard))
-		sctx429 := probetest.SweepCtx(ctx, chk429.Deps)
+		sctx429 := probetest.SweepCtx(t.Context(), p429)
 		_ = chk429.Run(sctx429)
 		probetest.VerifySweep(sctx429)
 		afterHeals := ptestutil.ToFloat64(metrics.ControlPlanePodHealsTotal.WithLabelValues(CheckNameVolumeSnapshotLifecycleGuard))
@@ -500,10 +484,10 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		csErr := fake.NewSimpleClientset(tenantFake, realCtrl)
 		evErr := captureEvictions(csErr, nil)
 		dynErr := probetest.OpDyn(makeVSObj("tenant-a", "bad-pvc-snap", &old, nil, nil, false, map[string]any{"message": "PVC not found"}))
-		pErr := testProberDyn(csErr, dynErr)
-		probetest.FreezeNow(pErr.Deps, now)
-		chkErr := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, pErr)
-		sctxErr := probetest.SweepCtx(ctx, chkErr.Deps)
+		pErr := probetest.NewDeps(csErr, dynErr)
+		probetest.FreezeNow(pErr, now)
+		chkErr := NewVolumeSnapshotLifecycleGuardCheck(pErr).(*volumeSnapshotLifecycleGuardCheck)
+		sctxErr := probetest.SweepCtx(t.Context(), chkErr.Deps)
 		if res := chkErr.Run(sctxErr); res.Pass {
 			t.Fatal("expected FAIL on VolumeSnapshot status_error")
 		}
@@ -516,12 +500,10 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		csWedge := fake.NewSimpleClientset(tenantFake, realCtrl)
 		evWedge := captureEvictions(csWedge, nil)
 		dynWedge := probetest.OpDyn(makeVSObj("apps", "stuck-vs", &old, nil, nil, false, nil))
-		pWedge := testProberDyn(csWedge, dynWedge)
-		probetest.FreezeNow(pWedge.Deps, now)
-		chkWedge := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, pWedge)
-		sctxWedge := probetest.SweepCtx(ctx, chkWedge.Deps)
-		_ = chkWedge.Run(sctxWedge)
-		probetest.VerifySweep(sctxWedge)
+		pWedge := probetest.NewDeps(csWedge, dynWedge)
+		probetest.FreezeNow(pWedge, now)
+		chkWedge := NewVolumeSnapshotLifecycleGuardCheck(pWedge).(*volumeSnapshotLifecycleGuardCheck)
+		_ = probetest.Drive(t, t.Context(), chkWedge.Deps, chkWedge)
 		if len(*evWedge) != 1 || (*evWedge)[0] != "kube-system/snapshot-controller-0" {
 			t.Fatalf("evicted = %v, want [kube-system/snapshot-controller-0] (tenant pod must be ignored)", *evWedge)
 		}
@@ -546,13 +528,11 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		dyn := probetest.OpDyn(vsFailed, vsReadyOK, vsFresh, vsTerm)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, dyn)
+		chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVolumeSnapshotLifecycleGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL on failed VolumeSnapshot")
 		}
@@ -576,7 +556,7 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "", errors.New("forbidden"))
 		})
 		chk.Dyn = dyn403
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if _, ok := failedSeries("vs-failed"); !ok {
 			t.Fatal("403 on VolumeSnapshot must carry held vs-failed series")
 		}
@@ -587,7 +567,7 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "snapshot.storage.k8s.io", Resource: "volumesnapshots"}, "")
 		})
 		chk.Dyn = dyn404
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if _, ok := failedSeries("vs-failed"); ok {
 			t.Fatal("404 on VolumeSnapshot must prune stale vs-failed series")
 		}
@@ -617,21 +597,21 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		heal.ConfigureTargetBreaker(1, time.Hour)
 		t.Cleanup(func() { heal.ConfigureTargetBreaker(0, 0) })
 
-		p := testProberDyn(cs, dyn)
-		p.Deps.Name = "test-vs-403"
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+		p.Name = "test-vs-403"
+		probetest.FreezeNow(p, now)
+		chk := chkPVolumeSnapshotLifecycleGuardCheck
 		heal.ConfigureBudget(1, time.Hour)
 		t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
-		errBefore := probetest.CounterSnapshot(t, p.Deps.Name)
+		errBefore := probetest.CounterSnapshot(t, p.Name)
 
-		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
+		sctx1 := probetest.SweepCtx(t.Context(), chk.Deps)
 		_ = chk.Run(sctx1)
 		if len(*evicted) != 0 {
 			t.Fatalf("expected 0 evictions on 403, got %v", *evicted)
 		}
-		probetest.AssertCounterDelta(t, p.Deps.Name, errBefore, 0)
+		probetest.AssertCounterDelta(t, p.Name, errBefore, 0)
 		if !kube.TryReserveWorkloadDisruption(sctx1, ctrlPod) {
 			t.Fatal("403 Forbidden eviction must release workload disruption slot")
 		}
@@ -643,10 +623,8 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		heal.ConfigureBudget(1, time.Hour)
 
 		// With target breaker limit=1, refunded target grant allows eviction on next sweep.
-		probetest.FreezeNow(p.Deps, now.Add(31*time.Minute))
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-		_ = chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		probetest.FreezeNow(p, now.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if len(*evicted) != 1 || (*evicted)[0] != "kube-system/snapshot-controller-0" {
 			t.Fatalf("expected refunded target breaker to allow retry eviction, got %v", *evicted)
 		}
@@ -671,13 +649,11 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 		vscHealthy := makeVSCObj("snapcontent-big-db", &old, nil, nil, false, nil)
 
 		dyn := probetest.OpDyn(vsUploading, vscHealthy)
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, dyn)
+		chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPVolumeSnapshotLifecycleGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("expected still-not-ready snapshot to emit stuck gauge (Fail), got Pass")
 		}
@@ -716,13 +692,11 @@ func TestVolumeSnapshotLifecycleControllerBounceAndEventDedup(t *testing.T) {
 				cs := fake.NewSimpleClientset(ctrlPod)
 				evicted := captureEvictions(cs, nil)
 				dyn := probetest.OpDyn(tc.obj)
-				p := testProberDyn(cs, dyn)
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*volumeSnapshotLifecycleGuardCheck](t, p)
-
-				sctx := probetest.SweepCtx(ctx, chk.Deps)
-				_ = chk.Run(sctx)
-				probetest.VerifySweep(sctx)
+				p := probetest.NewDeps(cs, dyn)
+				chkPVolumeSnapshotLifecycleGuardCheck := NewVolumeSnapshotLifecycleGuardCheck(p).(*volumeSnapshotLifecycleGuardCheck)
+				probetest.FreezeNow(p, now)
+				chk := chkPVolumeSnapshotLifecycleGuardCheck
+				_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if len(*evicted) != tc.wantEvict {
 					t.Fatalf("%s: evictions = %v, want %d", tc.name, *evicted, tc.wantEvict)
 				}

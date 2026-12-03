@@ -74,8 +74,8 @@ func TestCheckOLMHealthAbsentCRDsQuiet(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(
 				olmSubGVR.GroupResource(), "")
 		})
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	if res := probetest.Drive(t, t.Context(), p, NewOlmHealthCheck(p)); !res.Pass {
 		t.Fatalf("absent OLM CRDs must pass quietly: %+v", res)
 	}
 }
@@ -95,18 +95,19 @@ func TestCheckOLMHealthStuckCSVHeals(t *testing.T) {
 	cs := fake.NewSimpleClientset(opPod)
 	csv := olmUnstructured("operators.coreos.com/v1alpha1", "ClusterServiceVersion",
 		"operators", "rabbitmq.v1.2.3", map[string]any{"phase": "Installing"})
-	p := testProberDyn(cs, probetest.OpDyn(csv))
+	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
 	p.Now = func() time.Time { return base }
 
 	// First sighting — tracked, quiet.
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first-seen CSV must pass: %+v", res)
 	}
 
 	// 16m — gauge fires, still under the heal window.
 	at := base.Add(16 * time.Minute)
 	p.Now = func() time.Time { return at }
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("CSV stuck >=15m must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_olm_unhealthy_resources",
@@ -116,18 +117,18 @@ func TestCheckOLMHealthStuckCSVHeals(t *testing.T) {
 		t.Fatal("olm unhealthy gauge missing/0, want 1")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); err != nil {
 		t.Fatal("olm-operator deleted before the 20m heal window")
 	}
 
 	// 21m — the operator is bounced.
 	at = base.Add(21 * time.Minute)
 	p.Now = func() time.Time { return at }
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("still stuck — must keep FAILING")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("olm-operator must be deleted past 20m, err=%v", err)
 	}
 }
@@ -151,14 +152,14 @@ func TestCheckOLMHealthRestartResumeHeals(t *testing.T) {
 		kube.AnnoFirstSeenOLMUnhealthy: `{"ClusterServiceVersion/operators/rabbitmq.v1.2.3/` +
 			olmReasonCSVStuck + `":"` +
 			base.Add(-21*time.Minute).UTC().Format(time.RFC3339) + `"}`})
-	p := testProberDyn(cs, probetest.OpDyn(csv))
+	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewOlmHealthCheck(p)); res.Pass {
 		t.Fatal("persisted CSV window past the heal window must FAIL on the first sweep")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("resumed window must bounce the operator, err=%v", err)
 	}
 }
@@ -179,17 +180,18 @@ func TestCheckOLMHealthUnhealthySubscription(t *testing.T) {
 			"conditions": []any{map[string]any{
 				"type": "CatalogSourcesUnhealthy", "status": "True"}},
 		})
-	p := testProberDyn(cs, probetest.OpDyn(sub))
+	p := probetest.NewDeps(cs, probetest.OpDyn(sub))
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*olmHealthCheck](t, p).olmFirstSeen.
+	chk.olmFirstSeen.
 		Observe("Subscription/operators/keda/"+olmReasonCatalogUnhealthy,
 			base.Add(-time.Hour))
 
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("unhealthy subscription must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); err != nil {
 		t.Fatal("olm-operator deleted for a subscription-only failure")
 	}
 }
@@ -210,17 +212,18 @@ func TestCheckOLMHealthCertRotationOverdue(t *testing.T) {
 			"phase":         "Succeeded",
 			"certsRotateAt": base.Add(-30 * time.Minute).UTC().Format(time.RFC3339),
 		})
-	p := testProberDyn(cs, probetest.OpDyn(csv))
+	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
 	p.Now = func() time.Time { return base }
-	probetest.MustCheck[*olmHealthCheck](t, p).olmFirstSeen.
+	chk.olmFirstSeen.
 		Observe("ClusterServiceVersion/operators/nhc.v1/"+olmReasonCertOverdue,
 			base.Add(-25*time.Minute))
 
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("overdue cert rotation past the heal window must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("olm-operator must be deleted, err=%v", err)
 	}
 }
@@ -229,11 +232,12 @@ func TestCheckOLMHealthCertRotationOverdue(t *testing.T) {
 func TestCheckOLMHealthHealthyPasses(t *testing.T) {
 	csv := olmUnstructured("operators.coreos.com/v1alpha1", "ClusterServiceVersion",
 		"operators", "nhc.v1", map[string]any{"phase": "Succeeded"})
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(csv))
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(csv))
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("healthy OLM state must pass: %+v", res)
 	}
-	if keys := probetest.LedgerKeys(&probetest.MustCheck[*olmHealthCheck](t, p).olmFirstSeen); len(keys) != 0 {
+	if keys := probetest.LedgerKeys(&chk.olmFirstSeen); len(keys) != 0 {
 		t.Fatalf("healthy objects must not be tracked: %v", keys)
 	}
 }
@@ -258,18 +262,18 @@ func TestCheckOLMHealthHealStampPersistedOnDeployment(t *testing.T) {
 		kube.AnnoFirstSeenOLMUnhealthy: `{"ClusterServiceVersion/operators/rabbitmq.v1.2.3/` +
 			olmReasonCSVStuck + `":"` +
 			base.Add(-21*time.Minute).UTC().Format(time.RFC3339) + `"}`})
-	p := testProberDyn(fake.NewSimpleClientset(opPod, dep), probetest.OpDyn(csv))
+	p := probetest.NewDeps(fake.NewSimpleClientset(opPod, dep), probetest.OpDyn(csv))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewOlmHealthCheck(p)); res.Pass {
 		t.Fatal("stuck CSV past the heal window must FAIL")
 	}
 	if _, err := p.CS.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "olm-operator-77dc", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("olm-operator must be deleted, err=%v", err)
 	}
 	depGot, err := p.CS.AppsV1().Deployments("olm").
-		Get(ctx, olmOperatorPodPrefix, metav1.GetOptions{})
+		Get(t.Context(), olmOperatorPodPrefix, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,13 +294,13 @@ func TestCheckOLMHealthHealStampPersistedOnDeployment(t *testing.T) {
 		kube.AnnoFirstSeenOLMUnhealthy: `{"ClusterServiceVersion/operators/rabbitmq.v1.2.3/` +
 			olmReasonCSVStuck + `":"` +
 			base.Add(-21*time.Minute).UTC().Format(time.RFC3339) + `"}`})
-	p2 := testProberDyn(fake.NewSimpleClientset(opPod2, dep2), probetest.OpDyn(csv2))
+	p2 := probetest.NewDeps(fake.NewSimpleClientset(opPod2, dep2), probetest.OpDyn(csv2))
 	p2.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*olmHealthCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p2, NewOlmHealthCheck(p2)); res.Pass {
 		t.Fatal("stuck CSV must still FAIL under the persisted cooldown")
 	}
 	if _, err := p2.CS.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-88de", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "olm-operator-88de", metav1.GetOptions{}); err != nil {
 		t.Fatal("post-restart bounce ignored the persisted Deployment stamp")
 	}
 }
@@ -316,11 +320,11 @@ func TestOLMCRPatchMirrorsOnlyLandedStamps(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*olmHealthCheck](t, p)
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	obj, err := dyn.Resource(olmCSVGVR).Namespace("operators").
-		Get(ctx, "nhc.v1", metav1.GetOptions{})
+		Get(t.Context(), "nhc.v1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,19 +399,19 @@ func TestOLMOperatorHealOnePodPerCycle(t *testing.T) {
 		kube.AnnoFirstSeenOLMUnhealthy: `{"ClusterServiceVersion/operators/rabbitmq.v1.2.3/` +
 			olmReasonCSVStuck + `":"` +
 			base.Add(-21*time.Minute).UTC().Format(time.RFC3339) + `"}`})
-	p := testProberDyn(cs, probetest.OpDyn(csv))
+	p := probetest.NewDeps(cs, probetest.OpDyn(csv))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*olmHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewOlmHealthCheck(p)); res.Pass {
 		t.Fatal("stuck CSV past the heal window must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("olm").
-		Get(ctx, "olm-operator-11aa", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "olm-operator-11aa", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the lowest-name owned operator pod must be deleted, err=%v", err)
 	}
 	for _, keep := range []string{"olm-operator-77dc", "olm-operator-solo"} {
 		if _, err := cs.CoreV1().Pods("olm").
-			Get(ctx, keep, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), keep, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must survive one heal cycle: %v", keep, err)
 		}
 	}
@@ -431,14 +435,15 @@ func TestOLMClearResolvedStamps(t *testing.T) {
 
 	t.Run("resolved key cleared from anno and ledger", func(t *testing.T) {
 		csv := mkCSV()
-		p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(csv))
-		chk := probetest.MustCheck[*olmHealthCheck](t, p)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(csv))
+		chkPOlmHealthCheck := NewOlmHealthCheck(p).(*olmHealthCheck)
+		chk := chkPOlmHealthCheck
 		chk.olmFirstSeen.Observe(key, base)
 
 		scan := &olmScan{live: map[string][]string{},
 			objByKey: map[string]*unstructured.Unstructured{},
 			audited:  map[*unstructured.Unstructured]schema.GroupVersionResource{csv: olmCSVGVR}}
-		chk.clearOLMResolvedStamps(ctx, logf.FromContext(ctx), scan)
+		chk.clearOLMResolvedStamps(t.Context(), logf.FromContext(t.Context()), scan)
 
 		stamped, _, _ := unstructured.NestedString(csv.Object,
 			"metadata", "annotations", kube.AnnoFirstSeenOLMUnhealthy)
@@ -459,14 +464,15 @@ func TestOLMClearResolvedStamps(t *testing.T) {
 			func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, errors.New("conflict")
 			})
-		p := testProberDyn(fake.NewSimpleClientset(), dyn)
-		chk := probetest.MustCheck[*olmHealthCheck](t, p)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPOlmHealthCheck := NewOlmHealthCheck(p).(*olmHealthCheck)
+		chk := chkPOlmHealthCheck
 		chk.olmFirstSeen.Observe(key, base)
 
 		scan := &olmScan{live: map[string][]string{},
 			objByKey: map[string]*unstructured.Unstructured{},
 			audited:  map[*unstructured.Unstructured]schema.GroupVersionResource{csv: olmCSVGVR}}
-		chk.clearOLMResolvedStamps(ctx, logf.FromContext(ctx), scan) // must not panic/error
+		chk.clearOLMResolvedStamps(t.Context(), logf.FromContext(t.Context()), scan) // must not panic/error
 
 		for _, k := range probetest.LedgerKeys(&chk.olmFirstSeen) {
 			if k == key {
@@ -485,12 +491,12 @@ func TestOLMCollectSignaturesListErrorIsInfra(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	chk := probetest.MustCheck[*olmHealthCheck](t, p)
-	if _, err := chk.collectOLMSignatures(ctx, time.Now()); err == nil {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewOlmHealthCheck(p).(*olmHealthCheck)
+	if _, err := chk.collectOLMSignatures(t.Context(), time.Now()); err == nil {
 		t.Fatal("CSV list failure must surface an error")
 	}
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Infra == nil {
 		t.Fatalf("CSV list failure must be an Infra verdict: %+v", res)
 	}

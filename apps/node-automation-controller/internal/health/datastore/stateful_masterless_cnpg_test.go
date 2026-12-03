@@ -218,11 +218,11 @@ func TestStampTarget(t *testing.T) {
 	if obj.GetName() != "pg" {
 		t.Fatalf("sts stampTarget object = %q, want pg", obj.GetName())
 	}
-	if err := patch(ctx, patchData()); err != nil {
+	if err := patch(t.Context(), patchData()); err != nil {
 		t.Fatalf("sts stamp patch: %v", err)
 	}
 	gotSTS, err := cs.AppsV1().StatefulSets("db").
-		Get(ctx, "pg", metav1.GetOptions{})
+		Get(t.Context(), "pg", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +237,11 @@ func TestStampTarget(t *testing.T) {
 	if obj.GetName() != "pg-ro" {
 		t.Fatalf("cnpg stampTarget object = %q, want pg-ro", obj.GetName())
 	}
-	if err := patch(ctx, patchData()); err != nil {
+	if err := patch(t.Context(), patchData()); err != nil {
 		t.Fatalf("svc stamp patch: %v", err)
 	}
 	gotSvc, err := cs.CoreV1().Services("db").
-		Get(ctx, "pg-ro", metav1.GetOptions{})
+		Get(t.Context(), "pg-ro", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,12 +270,12 @@ func TestCNPGMasterlessZeroEndpoints(t *testing.T) {
 	pod := cnpgMLPod("db", "pg-1-aaa", "pg", true)
 	svc := cnpgMLMasterSvc("db", "pg-ro", "pg")
 	cs := fake.NewSimpleClientset(pod, svc)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*statefulMasterlessCheck](t, p)
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	chk.stsZeroSince.Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("masterless CNPG service must FAIL")
 	}
@@ -287,7 +287,7 @@ func TestCNPGMasterlessZeroEndpoints(t *testing.T) {
 	// The persisted first-seen stamp rides the Service — the CNPG
 	// cluster has no StatefulSet to carry it.
 	gotSvc, err := cs.CoreV1().Services("db").
-		Get(ctx, "pg-ro", metav1.GetOptions{})
+		Get(t.Context(), "pg-ro", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestCNPGMasterlessZeroEndpoints(t *testing.T) {
 		}
 	}
 	if _, err := cs.CoreV1().Pods("db").
-		Get(ctx, "pg-1-aaa", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "pg-1-aaa", metav1.GetOptions{}); err != nil {
 		t.Fatal("cnpg pod wrongly deleted")
 	}
 }
@@ -320,24 +320,24 @@ func TestCNPGMasterlessResolutionClearsStamp(t *testing.T) {
 	pod := cnpgMLPod("db", "pg-1-aaa", "pg", true)
 	svc := cnpgMLMasterSvc("db", "pg-ro", "pg")
 	cs := fake.NewSimpleClientset(pod, svc)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*statefulMasterlessCheck](t, p)
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	chk.stsZeroSince.Observe("db/pg-ro/pg", base.Add(-12*time.Minute))
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("first sweep must FAIL — 0 ready endpoints")
 	}
 	// The master comes back — one Ready endpoint on the Service.
-	if _, err := cs.DiscoveryV1().EndpointSlices("db").Create(ctx,
+	if _, err := cs.DiscoveryV1().EndpointSlices("db").Create(t.Context(),
 		cnpgMLEndpointSlice("db", "pg-ro"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("resolved masterless service must pass: %+v", res)
 	}
 	gotSvc, err := cs.CoreV1().Services("db").
-		Get(ctx, "pg-ro", metav1.GetOptions{})
+		Get(t.Context(), "pg-ro", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,21 +377,21 @@ func TestCNPGMasterlessManagedByCloudNativePGBouncesOperator(t *testing.T) {
 	}
 	svc := cnpgMLMasterSvc("db", "pg-rw", "pg")
 	cs := fake.NewSimpleClientset(pod, opPod, svc)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return base }
-	chk := probetest.MustCheck[*statefulMasterlessCheck](t, p)
+	chk := NewStatefulMasterlessCheck(p).(*statefulMasterlessCheck)
 	chk.stsZeroSince.Observe("db/pg-rw/pg", base.Add(-12*time.Minute))
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("masterless CNPG service must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("cnpg-system").
-		Get(ctx, opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), opPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected cnpg-controller-manager pod to be bounced, err=%v", err)
 	}
 	if _, err := cs.CoreV1().Pods("db").
-		Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("cnpg data pod must never be deleted: %v", err)
 	}
 }
@@ -407,8 +407,8 @@ func TestCNPGMasterlessPodListErrorIsInfra(t *testing.T) {
 			return true, nil, apierrors.NewInternalError(
 				fmt.Errorf("apiserver down"))
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*statefulMasterlessCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewStatefulMasterlessCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("pod list failure must surface as infra error: %+v", res)
 	}

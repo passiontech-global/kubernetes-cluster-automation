@@ -34,11 +34,11 @@ func TestNodeCondSweeperClearsZombie(t *testing.T) {
 		metav1.NewTime(time.Now().Add(-nodeCondSweepHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(n,
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); res.Pass {
 		t.Fatal("zombie condition did not fail the check")
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-zombie", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-zombie", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,11 +56,11 @@ func TestNodeCondSweeperClearsZombie(t *testing.T) {
 func TestNodeCondSweeperKeepsLiveLatch(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-live", "KernelHungTasks", 5*time.Minute, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("live latch failed the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-live", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-live", metav1.GetOptions{})
 	c := kube.NodeCondition(got, "KernelHungTasks")
 	if c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("live latch = %+v, want Status=True untouched", c)
@@ -73,11 +73,11 @@ func TestNodeCondSweeperKeepsFreshNoHeartbeat(t *testing.T) {
 	n := probetest.ReadyWorkerNode("w-fresh", "NebulaIsolated", time.Minute, false)
 	n.Status.Conditions[1].LastHeartbeatTime = metav1.Time{}
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("fresh no-heartbeat latch failed the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-fresh", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fresh", metav1.GetOptions{})
 	c := kube.NodeCondition(got, "NebulaIsolated")
 	if c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("fresh latch = %+v, want Status=True untouched", c)
@@ -97,11 +97,11 @@ func TestNodeCondSweeperIgnoresForeignConditions(t *testing.T) {
 		LastTransitionTime: old,
 	})
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("foreign condition failed the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-foreign", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-foreign", metav1.GetOptions{})
 	c := kube.NodeCondition(got, "ForeignCondition")
 	if c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("foreign condition = %+v, want Status=True untouched", c)
@@ -122,15 +122,15 @@ func TestNodeCondSweeperThenAutoUncordon(t *testing.T) {
 		LastTransitionTime: old,
 	})
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); res.Pass {
 		t.Fatal("zombie condition did not fail the check")
 	}
 	// The precordon's own sweep now sees no active latch → auto-uncordon.
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("precordon sweep after clear failed: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-held", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-held", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("stamped cordon did not lift after zombie clear")
 	}
@@ -153,11 +153,11 @@ func TestNodeCondSweeperSweepsFrozenInodePressure(t *testing.T) {
 		LastTransitionTime: old,
 	})
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); res.Pass {
 		t.Fatal("frozen InodePressure zombie did not fail the check")
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-inode", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-inode", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,11 +186,11 @@ func TestNodeCondSweeperCoversHeartbeatSweptSuperset(t *testing.T) {
 	n.Status.Conditions[1].LastHeartbeatTime =
 		metav1.NewTime(time.Now().Add(-nodeCondSweepHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); res.Pass {
 		t.Fatal("zombie WatchdogStale did not fail the check")
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-watchdog", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-watchdog", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,12 +224,12 @@ func TestNodeCondSweeperSweepsEveryAgentEmittedCondition(t *testing.T) {
 			nodeCondSweepHeartbeatMaxAge+time.Minute, false)
 		n.Status.Conditions[1].LastHeartbeatTime = old
 		cs := fake.NewSimpleClientset(n)
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); res.Pass {
 			t.Errorf("%s: zombie True did not fail the check", name)
 			continue
 		}
-		got, err := cs.CoreV1().Nodes().Get(ctx, "w-sweep-"+name, metav1.GetOptions{})
+		got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-sweep-"+name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -274,9 +274,9 @@ func TestNodeCondSweeperPatchInvalidatesNodesOnly(t *testing.T) {
 			nodeLists++
 			return false, nil, nil
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*nodeCondSweepCheck](t, p)
-	sweepCtx := probefw.WithSweepSnapshot(ctx)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+	sweepCtx := probefw.WithSweepSnapshot(t.Context())
 	// Warm the snapshot: one pod census, one node census.
 	if _, err := chk.AllPods(sweepCtx); err != nil {
 		t.Fatal(err)
@@ -335,11 +335,11 @@ func TestNodeCondSweeperSkipsNotReadyNode(t *testing.T) {
 		metav1.NewTime(time.Now().Add(-nodeCondSweepHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(n,
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("NotReady node's zombie must be left for the rescue path: %+v", res)
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-notready", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-notready", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,11 +362,11 @@ func TestNodeCondSweeperTTLBoundary(t *testing.T) {
 	n.Status.Conditions[1].LastTransitionTime =
 		metav1.NewTime(time.Now().Add(-20 * time.Minute))
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("20m-frozen condition must survive inside the TTL: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-mid", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-mid", metav1.GetOptions{})
 	if c := kube.NodeCondition(got, "KubeletPLEGUnhealthy"); c == nil ||
 		c.Status != corev1.ConditionTrue {
 		t.Fatalf("20m zombie = %+v, want Status=True untouched", c)
@@ -407,15 +407,15 @@ func TestNodeCondSweeperClearsExpiredRemediation(t *testing.T) {
 		nodeCondRemediationSweepMaxAge+time.Minute,
 		nodeCondRemediationSweepMaxAge+time.Minute)
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	before := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-expired", nodecond.CondLocalRemediation))
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("expired remediation cleanup must not fail the check: %+v", res)
 	}
 	if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-expired", nodecond.CondLocalRemediation)) - before; delta != 1 {
 		t.Fatalf("sweeps_total delta = %v, want 1", delta)
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-expired", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-expired", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,11 +433,11 @@ func TestNodeCondSweeperClearsExpiredRemediation(t *testing.T) {
 func TestNodeCondSweeperKeepsLiveRemediation(t *testing.T) {
 	n := remediationNode("live", time.Minute, time.Hour)
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("live remediation failed the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-live", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-live", metav1.GetOptions{})
 	c := kube.NodeCondition(got, nodecond.CondLocalRemediation)
 	if c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("live remediation = %+v, want Status=True untouched", c)
@@ -452,11 +452,11 @@ func TestNodeCondSweeperKeepsRecentRemediationExpiry(t *testing.T) {
 	n := remediationNode("recent",
 		5*time.Minute, 5*time.Minute)
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("5m-expired remediation must survive inside the sweep TTL: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-recent", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-recent", metav1.GetOptions{})
 	c := kube.NodeCondition(got, nodecond.CondLocalRemediation)
 	if c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("5m-expired remediation = %+v, want Status=True untouched", c)
@@ -498,8 +498,8 @@ func TestNodeCondSweeperMixedZombieAndExpiredRemediation(t *testing.T) {
 		LastTransitionTime: metav1.NewTime(time.Now().Add(-nodeCondRemediationSweepMaxAge - time.Minute)),
 	})
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p))
 	if res.Pass {
 		t.Fatal("mixed zombie KubeletPLEGUnhealthy + expired remediation must FAIL")
 	}
@@ -509,7 +509,7 @@ func TestNodeCondSweeperMixedZombieAndExpiredRemediation(t *testing.T) {
 	if strings.Contains(res.Why, nodecond.CondLocalRemediation) {
 		t.Fatalf("res.Why must not blame normal expired %s: %q", nodecond.CondLocalRemediation, res.Why)
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-mixed", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-mixed", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,16 +572,16 @@ func TestNodeCondSweeperClearsStaleKuredAnnotation(t *testing.T) {
 				objs = append(objs, tc.ds)
 			}
 			cs := fake.NewSimpleClientset(objs...)
-			p := testProberDyn(cs, probetest.OpDyn())
-			sweepCtx := probetest.SweepCtx(ctx, p.Deps)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			sweepCtx := probetest.SweepCtx(t.Context(), p)
 			before := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues(nodeName, "kured-reboot-in-progress"))
-			if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(sweepCtx); !res.Pass {
+			if res := NewNodeConditionSweeperCheck(p).Run(sweepCtx); !res.Pass {
 				t.Fatalf("stale kured annotation cleanup must pass silently, got: %+v", res)
 			}
 			if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues(nodeName, "kured-reboot-in-progress")) - before; delta != 1 {
 				t.Fatalf("sweeps_total delta = %v, want 1", delta)
 			}
-			got, err := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+			got, err := cs.CoreV1().Nodes().Get(t.Context(), nodeName, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -620,9 +620,9 @@ func TestNodeCondSweeperKeepsFreshOrUnparseableKuredAnnotation(t *testing.T) {
 				dsLists++
 				return false, nil, nil
 			})
-			p := testProberDyn(cs, probetest.OpDyn())
+			p := probetest.NewDeps(cs, probetest.OpDyn())
 			before := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues(nodeName, "kured-reboot-in-progress"))
-			if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+			if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 				t.Fatalf("unexpected failure: %+v", res)
 			}
 			if dsLists != 0 {
@@ -631,7 +631,7 @@ func TestNodeCondSweeperKeepsFreshOrUnparseableKuredAnnotation(t *testing.T) {
 			if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues(nodeName, "kured-reboot-in-progress")) - before; delta != 0 {
 				t.Fatalf("sweeps_total delta = %v, want 0", delta)
 			}
-			got, _ := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+			got, _ := cs.CoreV1().Nodes().Get(t.Context(), nodeName, metav1.GetOptions{})
 			if got.Annotations[nodecond.KuredRebootInProgressAnno] != tc.stamp {
 				t.Fatalf("annotation changed = %q, want %q untouched",
 					got.Annotations[nodecond.KuredRebootInProgressAnno], tc.stamp)
@@ -646,15 +646,15 @@ func TestNodeCondSweeperSkipsNotReadyNodeKuredAnnotation(t *testing.T) {
 		nodecond.KuredRebootInProgressAnno: staleStamp,
 	})
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	before := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-kured-notready", "kured-reboot-in-progress"))
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("unexpected failure: %+v", res)
 	}
 	if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-kured-notready", "kured-reboot-in-progress")) - before; delta != 0 {
 		t.Fatalf("sweeps_total delta = %v, want 0", delta)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-kured-notready", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-kured-notready", metav1.GetOptions{})
 	if got.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 		t.Fatalf("NotReady node annotation modified: %v", got.Annotations)
 	}
@@ -671,12 +671,12 @@ func TestNodeCondSweeperSkipsKuredAnnotationWhenNodeLockedOrTainted(t *testing.T
 	}, corev1.Taint{Key: nodecond.KuredRebootTaintKey, Effect: corev1.TaintEffectNoSchedule})
 
 	cs := fake.NewSimpleClientset(nLock, nTaint)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("unexpected failure: %+v", res)
 	}
 	for _, name := range []string{"w-node-lock", "w-node-taint"} {
-		got, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if got.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 			t.Fatalf("%s annotation cleared despite node-level lock/taint", name)
 		}
@@ -703,10 +703,10 @@ func TestNodeCondSweeperRespectsKuredDaemonSetLockScope(t *testing.T) {
 		dsLists++
 		return false, nil, nil
 	})
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	beforeLocked := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-locked", "kured-reboot-in-progress"))
 	beforeOther := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-other", "kured-reboot-in-progress"))
-	if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeConditionSweeperCheck(p)); !res.Pass {
 		t.Fatalf("unexpected failure: %+v", res)
 	}
 	if dsLists != 1 {
@@ -718,11 +718,11 @@ func TestNodeCondSweeperRespectsKuredDaemonSetLockScope(t *testing.T) {
 	if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-other", "kured-reboot-in-progress")) - beforeOther; delta != 1 {
 		t.Fatalf("w-other sweeps_total delta = %v, want 1", delta)
 	}
-	gotLocked, _ := cs.CoreV1().Nodes().Get(ctx, "w-locked", metav1.GetOptions{})
+	gotLocked, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-locked", metav1.GetOptions{})
 	if gotLocked.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 		t.Fatalf("w-locked annotation cleared while DS holds its lock: %v", gotLocked.Annotations)
 	}
-	gotOther, _ := cs.CoreV1().Nodes().Get(ctx, "w-other", metav1.GetOptions{})
+	gotOther, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-other", metav1.GetOptions{})
 	if _, ok := gotOther.Annotations[nodecond.KuredRebootInProgressAnno]; ok {
 		t.Fatalf("w-other annotation not cleared while DS lock targets w-locked: %v", gotOther.Annotations)
 	}
@@ -739,11 +739,12 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 			nodecond.KuredLockAnno: `{not-valid-json`,
 		})
 		cs := fake.NewSimpleClientset(n, ds)
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-unparseable", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-unparseable", metav1.GetOptions{})
 		if got.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 			t.Fatalf("annotation cleared despite unparseable DS lock")
 		}
@@ -757,11 +758,12 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 			nodecond.KuredLockAnno: `{}`,
 		})
 		cs := fake.NewSimpleClientset(n, ds)
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-unscoped", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-unscoped", metav1.GetOptions{})
 		if got.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 			t.Fatalf("annotation cleared despite unscoped DS lock")
 		}
@@ -775,11 +777,12 @@ func TestNodeCondSweeperFailsClosedOnUnparseableLockOrDSError(t *testing.T) {
 		cs.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewInternalError(errors.New("apiserver timeout"))
 		})
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeCondSweepCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("unexpected failure: %+v", res)
 		}
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-ds-err", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ds-err", metav1.GetOptions{})
 		if got.Annotations[nodecond.KuredRebootInProgressAnno] != staleStamp {
 			t.Fatalf("annotation cleared despite DS Get error")
 		}
@@ -824,16 +827,16 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 	)
 
 	cs := fake.NewSimpleClientset(n)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	now := base
 	p.Now = func() time.Time { return now }
-	sweeper := probetest.MustCheck[*nodeCondSweepCheck](t, p)
+	sweeper := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
 
 	// Sweep 1: records boot-1; fresh heartbeat KernelHungTasks and KernelDeadlock stay True.
-	if res := sweeper.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, sweeper); !res.Pass {
 		t.Fatalf("sweep 1 failed: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-reboot", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-reboot", metav1.GetOptions{})
 	if c := kube.NodeCondition(got, nodecond.KernelDeadlock); c == nil || c.Status != corev1.ConditionTrue {
 		t.Fatalf("sweep 1 cleared KernelDeadlock prematurely: %+v", c)
 	}
@@ -845,16 +848,16 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 			got.Status.Conditions[i].LastTransitionTime = metav1.NewTime(base.Add(1 * time.Minute))
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	now = base.Add(2 * time.Minute)
-	if res := sweeper.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, sweeper); !res.Pass {
 		t.Fatalf("NotReady sweep failed: %+v", res)
 	}
 
 	// Node comes back Ready on boot-2 with a post-reboot NodeOverloaded condition.
-	got, _ = cs.CoreV1().Nodes().Get(ctx, "w-reboot", metav1.GetOptions{})
+	got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-reboot", metav1.GetOptions{})
 	got.Status.NodeInfo.BootID = "boot-2"
 	for i := range got.Status.Conditions {
 		if got.Status.Conditions[i].Type == corev1.NodeReady {
@@ -869,14 +872,14 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 		LastTransitionTime: metav1.NewTime(base.Add(4 * time.Minute)),
 		LastHeartbeatTime:  metav1.NewTime(base.Add(4 * time.Minute)),
 	})
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
 	now = base.Add(5 * time.Minute)
 	beforeKD := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-reboot", nodecond.KernelDeadlock))
 	beforeKH := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-reboot", nodecond.KernelHungTasks))
-	if res := sweeper.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, sweeper); !res.Pass {
 		t.Fatalf("post-reboot cleanup must pass cleanly, got: %+v", res)
 	}
 	if delta := ptestutil.ToFloat64(nodeCondSweepsTotal.WithLabelValues("w-reboot", nodecond.KernelDeadlock)) - beforeKD; delta != 1 {
@@ -886,7 +889,7 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 		t.Fatalf("KernelHungTasks sweeps_total delta = %v, want 1", delta)
 	}
 
-	got, _ = cs.CoreV1().Nodes().Get(ctx, "w-reboot", metav1.GetOptions{})
+	got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-reboot", metav1.GetOptions{})
 	for _, condType := range []corev1.NodeConditionType{nodecond.KernelDeadlock, nodecond.KernelHungTasks} {
 		c := kube.NodeCondition(got, condType)
 		if c == nil || c.Status != corev1.ConditionFalse || c.Reason != "NodeRebooted" {
@@ -903,13 +906,13 @@ func TestNodeCondSweeperBootIDChangeClearsPreRebootConditions(t *testing.T) {
 			got.Status.Conditions[i].Status = corev1.ConditionFalse
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("precordon sweep after reboot clear failed: %+v", res)
 	}
-	got, _ = cs.CoreV1().Nodes().Get(ctx, "w-reboot", metav1.GetOptions{})
+	got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-reboot", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("precordoned node remained unschedulable after reboot cleared KernelDeadlock and KernelHungTasks")
 	}
@@ -923,14 +926,14 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		n.Status.NodeInfo.BootID = "boot-1"
 		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-1 * time.Hour))
 		cs := fake.NewSimpleClientset(n)
-		p := testProberDyn(cs, probetest.OpDyn())
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
 		now := base
 		p.Now = func() time.Time { return now }
-		sweeper := probetest.MustCheck[*nodeCondSweepCheck](t, p)
+		sweeper := chk
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
-
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-newkd", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-newkd", metav1.GetOptions{})
 		got.Status.NodeInfo.BootID = "boot-2"
 		got.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(2 * time.Minute))
 		got.Status.Conditions = append(got.Status.Conditions, corev1.NodeCondition{
@@ -940,14 +943,14 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 			LastTransitionTime: metav1.NewTime(base.Add(3 * time.Minute)),
 			LastHeartbeatTime:  metav1.NewTime(base.Add(3 * time.Minute)),
 		})
-		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 
 		now = base.Add(4 * time.Minute)
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		got, _ = cs.CoreV1().Nodes().Get(ctx, "w-newkd", metav1.GetOptions{})
+		got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-newkd", metav1.GetOptions{})
 		if c := kube.NodeCondition(got, nodecond.KernelDeadlock); c == nil || c.Status != corev1.ConditionTrue {
 			t.Fatalf("post-reboot KernelDeadlock = %+v, want Status=True preserved", c)
 		}
@@ -965,23 +968,23 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 			LastHeartbeatTime:  metav1.NewTime(base.Add(-1 * time.Minute)),
 		})
 		cs := fake.NewSimpleClientset(n)
-		p := testProberDyn(cs, probetest.OpDyn())
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
 		now := base
 		p.Now = func() time.Time { return now }
-		sweeper := probetest.MustCheck[*nodeCondSweepCheck](t, p)
+		sweeper := chk
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
-
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-fast", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fast", metav1.GetOptions{})
 		got.Status.NodeInfo.BootID = "boot-2"
-		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 
 		now = base.Add(2 * time.Minute)
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		got, _ = cs.CoreV1().Nodes().Get(ctx, "w-fast", metav1.GetOptions{})
+		got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-fast", metav1.GetOptions{})
 		if c := kube.NodeCondition(got, nodecond.KernelDeadlock); c == nil || c.Status != corev1.ConditionFalse {
 			t.Fatalf("fast-reboot KernelDeadlock = %+v, want Status=False cleared", c)
 		}
@@ -992,14 +995,14 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 		n.Status.NodeInfo.BootID = "boot-1"
 		n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(base.Add(-24 * time.Hour))
 		cs := fake.NewSimpleClientset(n)
-		p := testProberDyn(cs, probetest.OpDyn())
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeConditionSweeperCheck(p).(*nodeCondSweepCheck)
 		now := base
 		p.Now = func() time.Time { return now }
-		sweeper := probetest.MustCheck[*nodeCondSweepCheck](t, p)
+		sweeper := chk
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
-
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-fast-newkd", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fast-newkd", metav1.GetOptions{})
 		got.Status.NodeInfo.BootID = "boot-2"
 		// Ready did NOT transition (fast reboot), but KernelDeadlock latched AFTER prevBoot.seenAt.
 		got.Status.Conditions = append(got.Status.Conditions, corev1.NodeCondition{
@@ -1009,14 +1012,14 @@ func TestNodeCondSweeperBootIDChangeKeepsPostRebootKernelDeadlockAndClearsFastRe
 			LastTransitionTime: metav1.NewTime(base.Add(1 * time.Minute)),
 			LastHeartbeatTime:  metav1.NewTime(base.Add(1 * time.Minute)),
 		})
-		if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+		if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 
 		now = base.Add(2 * time.Minute)
-		_ = sweeper.Run(probetest.SweepCtx(ctx, p.Deps))
+		_ = probetest.Drive(t, t.Context(), p, sweeper)
 
-		got, _ = cs.CoreV1().Nodes().Get(ctx, "w-fast-newkd", metav1.GetOptions{})
+		got, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-fast-newkd", metav1.GetOptions{})
 		if c := kube.NodeCondition(got, nodecond.KernelDeadlock); c == nil || c.Status != corev1.ConditionTrue {
 			t.Fatalf("fast-reboot post-boot KernelDeadlock = %+v, want Status=True preserved", c)
 		}

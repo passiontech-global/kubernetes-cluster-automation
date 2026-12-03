@@ -30,6 +30,7 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/heal"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
 // anrNodeLease builds the kube-node-lease/<node> heartbeat Lease —
@@ -52,13 +53,13 @@ func anrRefreshLeases(t *testing.T, cs *fake.Clientset,
 	t.Helper()
 	for _, n := range nodes {
 		l, err := cs.CoordinationV1().Leases("kube-node-lease").
-			Get(ctx, n, metav1.GetOptions{})
+			Get(t.Context(), n, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get lease %s: %v", n, err)
 		}
 		l.Spec.RenewTime = &metav1.MicroTime{Time: renew}
 		if _, err := cs.CoordinationV1().Leases("kube-node-lease").
-			Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+			Update(t.Context(), l, metav1.UpdateOptions{}); err != nil {
 			t.Fatalf("update lease %s: %v", n, err)
 		}
 	}
@@ -112,10 +113,10 @@ func anrBackendPod(ns, name, node string) *corev1.Pod {
 
 // anrCheck builds the check with a probeFn stubbed per node — the
 // kubeletreaper seam (fake clientset cannot serve the REST proxy).
-func anrCheck(t *testing.T, p *probetest.Prober,
+func anrCheck(t *testing.T, p *probefw.Deps,
 	darkNodes map[string]bool) *apiserverNodeReachabilityCheck {
 	t.Helper()
-	c := probetest.MustCheck[*apiserverNodeReachabilityCheck](t, p)
+	c := NewApiserverNodeReachabilityCheck(p).(*apiserverNodeReachabilityCheck)
 	c.probeFn = func(_ context.Context, node string) bool {
 		return !darkNodes[node]
 	}
@@ -144,12 +145,12 @@ func TestApiserverDarkFencesAndEvacuates(t *testing.T) {
 		anrBackendPod("linkerd", "linkerd-destination-aaa", "w1"),
 		anrBackendPod("linkerd", "linkerd-destination-bbb", "w2"),
 	}...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 
 	// First sight: inside darkMinAge — pass, no taint yet.
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("first sight inside window must pass: %+v", res)
 	}
 	if kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints,
@@ -158,10 +159,10 @@ func TestApiserverDarkFencesAndEvacuates(t *testing.T) {
 	}
 
 	// Past the window: w1 fenced + its webhook backend deleted.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs,
 		[]string{"w1", "w2", "w3", "w4", "w5", "w6"}, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("persisted apiserver-dark node must FAIL the sweep")
 	}
@@ -169,11 +170,11 @@ func TestApiserverDarkFencesAndEvacuates(t *testing.T) {
 		kube.TaintApiserverUnreachable) {
 		t.Fatal("apiserver-dark node not fenced")
 	}
-	if _, err := cs.CoreV1().Pods("linkerd").Get(ctx,
+	if _, err := cs.CoreV1().Pods("linkerd").Get(t.Context(),
 		"linkerd-destination-aaa", metav1.GetOptions{}); err == nil {
 		t.Fatal("webhook backend on dark node not deleted")
 	}
-	if _, err := cs.CoreV1().Pods("linkerd").Get(ctx,
+	if _, err := cs.CoreV1().Pods("linkerd").Get(t.Context(),
 		"linkerd-destination-bbb", metav1.GetOptions{}); err != nil {
 		t.Fatal("webhook backend on healthy node must survive")
 	}
@@ -197,16 +198,16 @@ func TestApiserverDarkStaleLeaseSkips(t *testing.T) {
 		// w6 lease stale — renewTime far outside leaseFreshMaxAge.
 		anrNodeLease("w6", base.Add(-10*time.Minute)),
 	}...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	// w1..w5 probe OK; only w6 fails — but its lease is stale.
 	check := anrCheck(t, p, map[string]bool{"w6": true})
 
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs,
 		[]string{"w1", "w2", "w3", "w4", "w5"}, base.Add(11*time.Minute))
 	// w6 stays stale — the dead-kubelet case.
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if !res.Pass {
 		t.Fatalf("dead-kubelet probe failure is not this check's evidence: %+v", res)
 	}
@@ -226,14 +227,14 @@ func TestApiserverDarkMeshWideAborts(t *testing.T) {
 			anrNodeLease(n, base))
 	}
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	// 3 of 4 workers dark — majority.
 	check := anrCheck(t, p, map[string]bool{"w1": true, "w2": true, "w3": true})
 
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	// Mesh-wide dark is a real outage — the sweep FAILs with the
 	// finding but must fence nothing.
 	if res.Pass {
@@ -263,20 +264,20 @@ func TestApiserverDarkDeadKubeletFleetDoesNotAbort(t *testing.T) {
 		probetest.ReadyWorkerNode("w6", "", 0, false),
 		anrNodeLease("w6", base))
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	// w1..w5 dead-kubelet + w6 apiserver-dark — 6/6 probe failures
 	// but only 1 fresh-lease candidate.
 	check := anrCheck(t, p, map[string]bool{
 		"w1": true, "w2": true, "w3": true,
 		"w4": true, "w5": true, "w6": true})
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.Drive(t, t.Context(), check.Deps, check)
 
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	// Live kubelets keep renewing — w6 stays fresh, dead ones stay
 	// stale (nobody renews a dead kubelet's lease).
 	anrRefreshLeases(t, cs, []string{"w6"}, base.Add(11*time.Minute))
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.Drive(t, t.Context(), check.Deps, check)
 	if !kube.HasTaint(mustNode(t, cs, "w6").Spec.Taints,
 		kube.TaintApiserverUnreachable) {
 		t.Fatal("dead-kubelet fleet must not suppress the real dark node's fence")
@@ -298,15 +299,15 @@ func TestApiserverDarkRecoveryUntaints(t *testing.T) {
 		anrNodeLease("w3", base), anrNodeLease("w4", base),
 		anrNodeLease("w5", base), anrNodeLease("w6", base),
 	}...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 	// First sight at base — inside darkMinAge, no taint yet.
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs,
 		[]string{"w1", "w2", "w3", "w4", "w5", "w6"}, base.Add(11*time.Minute))
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.Drive(t, t.Context(), check.Deps, check)
 	if !kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints,
 		kube.TaintApiserverUnreachable) {
 		t.Fatal("setup: node not fenced")
@@ -314,10 +315,10 @@ func TestApiserverDarkRecoveryUntaints(t *testing.T) {
 
 	// Probe recovers — w1 answers again.
 	check.probeFn = func(_ context.Context, _node string) bool { return true }
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
 	anrRefreshLeases(t, cs,
 		[]string{"w1", "w2", "w3", "w4", "w5", "w6"}, base.Add(16*time.Minute))
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.Drive(t, t.Context(), check.Deps, check)
 	if kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints,
 		kube.TaintApiserverUnreachable) {
 		t.Fatal("recovered node still fenced")
@@ -327,7 +328,7 @@ func TestApiserverDarkRecoveryUntaints(t *testing.T) {
 // mustNode fetches a node from the fake clientset for taint asserts.
 func mustNode(t *testing.T, cs *fake.Clientset, name string) *corev1.Node {
 	t.Helper()
-	n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get node %s: %v", name, err)
 	}
@@ -352,10 +353,10 @@ func TestApiserverNodeReachabilityProbe(t *testing.T) {
 		Deps:     probetest.NewDeps(cs, nil),
 		probeGap: time.Millisecond,
 	}
-	if !chk.probe(ctx, "ok-node") {
+	if !chk.probe(t.Context(), "ok-node") {
 		t.Fatal("expected ok-node probe (\"ok\\n\") to return true")
 	}
-	if chk.probe(ctx, "bad-node") {
+	if chk.probe(t.Context(), "bad-node") {
 		t.Fatal("expected bad-node probe to return false")
 	}
 }
@@ -388,13 +389,13 @@ func TestApiserverNodeReachabilityProbeRetriesBlip(t *testing.T) {
 		Deps:     probetest.NewDeps(cs, nil),
 		probeGap: time.Millisecond,
 	}
-	if !chk.probe(ctx, "flaky-node") {
+	if !chk.probe(t.Context(), "flaky-node") {
 		t.Fatal("expected flaky-node to succeed on 3rd attempt")
 	}
 	if attempts["flaky-node"] != 3 {
 		t.Fatalf("flaky-node attempts = %d, want 3", attempts["flaky-node"])
 	}
-	if chk.probe(ctx, "dead-node") {
+	if chk.probe(t.Context(), "dead-node") {
 		t.Fatal("expected dead-node to fail after 3 attempts")
 	}
 	if attempts["dead-node"] != 3 {
@@ -437,8 +438,8 @@ func TestApiserverDarkUntaintsNotReadyNodeOnHealthzOK(t *testing.T) {
 		anrNodeLease("w1", base),
 		anrNodeLease("w2", base),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 
 	// Wire a real HTTP healthz server returning "ok\n" to exercise the
 	// TrimSpace("ok\n") path end-to-end inside probeFn.
@@ -457,7 +458,7 @@ func TestApiserverDarkUntaintsNotReadyNodeOnHealthzOK(t *testing.T) {
 
 	var probedMu sync.Mutex
 	probed := map[string]bool{}
-	check := probetest.MustCheck[*apiserverNodeReachabilityCheck](t, p)
+	check := NewApiserverNodeReachabilityCheck(p).(*apiserverNodeReachabilityCheck)
 	check.probeFn = func(ctx context.Context, node string) bool {
 		probedMu.Lock()
 		probed[node] = true
@@ -465,7 +466,7 @@ func TestApiserverDarkUntaintsNotReadyNodeOnHealthzOK(t *testing.T) {
 		return probeHelper.probe(ctx, node)
 	}
 
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if !res.Pass {
 		t.Fatalf("sweep with recovered NotReady worker must pass: %+v", res)
 	}
@@ -492,21 +493,21 @@ func TestApiserverDarkSingleWorkerNeverFences(t *testing.T) {
 		anrSlice("ns", "svc", "ns", "backend-1"),
 		anrBackendPod("ns", "backend-1", "w1"),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs, []string{"w1"}, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("single dark worker must still fail the sweep (the finding is the alert)")
 	}
 	if kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints, kube.TaintApiserverUnreachable) {
 		t.Fatal("single-worker cluster must NOT fence its only worker — no peer to compare, nowhere to reschedule")
 	}
-	if _, err := cs.CoreV1().Pods("ns").Get(ctx, "backend-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "backend-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("no fence means no webhook-backend evacuation: %v", err)
 	}
 }
@@ -523,13 +524,13 @@ func TestApiserverDarkSingleHealthyWorkerPasses(t *testing.T) {
 		probetest.ReadyWorkerNode("w1", "", 0, false),
 		anrNodeLease("w1", base),
 	)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, nil) // w1 probes OK — no dark candidate
 
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs, []string{"w1"}, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if !res.Pass {
 		t.Fatalf("single healthy worker must PASS: %+v", res)
 	}
@@ -556,15 +557,15 @@ func TestApiserverDarkUntaintsBeforeMeshWideGuard(t *testing.T) {
 		anrNodeLease("w1", base), anrNodeLease("w2", base),
 		anrNodeLease("w3", base), anrNodeLease("w4", base),
 	)
-	if err := kube.TaintNode(ctx, cs, "w1", kube.TaintApiserverUnreachable,
+	if err := kube.TaintNode(t.Context(), cs, "w1", kube.TaintApiserverUnreachable,
 		"true", corev1.TaintEffectNoSchedule); err != nil {
 		t.Fatalf("seed fence taint: %v", err)
 	}
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	// w1 recovered (probe OK); w2+w3 dark -> 2/4 triggers mesh-wide.
 	check := anrCheck(t, p, map[string]bool{"w2": true, "w3": true})
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("mesh-wide dark must still fail the sweep")
 	}
@@ -596,18 +597,18 @@ func TestApiserverDarkFenceSurvivesRestart(t *testing.T) {
 		anrSlice("ns", "svc", "ns", "backend-1"),
 		anrBackendPod("ns", "backend-1", "w1"),
 	)
-	if err := kube.TaintNode(ctx, cs, "w1", kube.TaintApiserverUnreachable,
+	if err := kube.TaintNode(t.Context(), cs, "w1", kube.TaintApiserverUnreachable,
 		"true", corev1.TaintEffectNoSchedule); err != nil {
 		t.Fatalf("seed fence taint: %v", err)
 	}
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	// Fresh check instance (empty seen ledger) = controller restart.
 	check := anrCheck(t, p, map[string]bool{"w1": true})
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("persisted dark node must fail the sweep")
 	}
-	if _, err := cs.CoreV1().Pods("ns").Get(ctx, "backend-1", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "backend-1", metav1.GetOptions{}); err == nil {
 		t.Fatal("fenced-dark node's webhook backend must be evacuated on the first post-restart sweep")
 	}
 }
@@ -628,19 +629,19 @@ func TestApiserverDarkSkipsPodEvictionWhenFenceDeferred(t *testing.T) {
 	cs.PrependReactor("patch", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("taint rejected")
 	})
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, map[string]bool{"w1": true})
 
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+	probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
 	anrRefreshLeases(t, cs, []string{"w1", "w2", "w3", "w4"}, base.Add(11*time.Minute))
-	check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.Drive(t, t.Context(), check.Deps, check)
 
 	if kube.HasTaint(mustNode(t, cs, "w1").Spec.Taints, kube.TaintApiserverUnreachable) {
 		t.Fatal("unexpected fence taint on w1")
 	}
-	if _, err := cs.CoreV1().Pods("ns").Get(ctx, "backend-1", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "backend-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("webhook backend pod on unfenced node must not be deleted: %v", err)
 	}
 }
@@ -652,7 +653,7 @@ func TestApiserverDarkUntaintRespectsDryRunAndSelfHeal(t *testing.T) {
 	w2.Annotations = map[string]string{kube.AnnoSelfHeal: heal.SelfHealModeAudit}
 	cs := fake.NewSimpleClientset(w1, w2, anrNodeLease("w1", base), anrNodeLease("w2", base))
 	for _, n := range []string{"w1", "w2"} {
-		if err := kube.TaintNode(ctx, cs, n, kube.TaintApiserverUnreachable,
+		if err := kube.TaintNode(t.Context(), cs, n, kube.TaintApiserverUnreachable,
 			"true", corev1.TaintEffectNoSchedule); err != nil {
 			t.Fatalf("seed taint %s: %v", n, err)
 		}
@@ -662,12 +663,12 @@ func TestApiserverDarkUntaintRespectsDryRunAndSelfHeal(t *testing.T) {
 		patchCalls++
 		return false, nil, nil
 	})
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 	check := anrCheck(t, p, nil) // both w1 & w2 probe OK
 
 	// Force dry-run on sweep context: neither w1 nor w2 is untainted.
-	res := check.Run(heal.WithForceDryRun(probetest.SweepCtx(ctx, check.Deps)))
+	res := probetest.Drive(t, heal.WithForceDryRun(t.Context()), check.Deps, check)
 	if !res.Pass {
 		t.Fatalf("dry-run untaint sweep failed: %+v", res)
 	}
@@ -681,7 +682,7 @@ func TestApiserverDarkUntaintRespectsDryRunAndSelfHeal(t *testing.T) {
 	}
 
 	// Normal sweep: w1 untaints, w2 (self-heal=audit) keeps taint with 1 total patch.
-	res = check.Run(probetest.SweepCtx(ctx, check.Deps))
+	res = probetest.Drive(t, t.Context(), check.Deps, check)
 	if !res.Pass {
 		t.Fatalf("audit untaint sweep failed: %+v", res)
 	}

@@ -78,15 +78,15 @@ func TestLiqoDeadPeerBouncesGateway(t *testing.T) {
 	gw := probetest.PodWithPhase("liqo-tenant", "liqo-gateway-wireguard-0",
 		corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(gw)
-	p := testProberDyn(cs, probetest.OpDyn(conn))
-	res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn(conn))
+	res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p))
 	if res.Pass {
 		t.Fatalf("dead peer must fail: %+v", res)
 	}
 	if !strings.Contains(res.Why, "peer-b") {
 		t.Fatalf("why missing peer: %q", res.Why)
 	}
-	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(ctx, "liqo-gateway-wireguard-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(t.Context(), "liqo-gateway-wireguard-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("liqo-gateway pod should be bounced, err=%v", err)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_liqo_peer_unhealthy",
@@ -105,16 +105,16 @@ func TestLiqoBounceMatchesFailingPeer(t *testing.T) {
 	failing := probetest.PodWithPhase("liqo-tenant",
 		"liqo-gateway-wireguard-peer-b-0", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(healthy, failing)
-	p := testProberDyn(cs, probetest.OpDyn(conn))
-	if res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(conn))
+	if res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p)); res.Pass {
 		t.Fatal("dead peer must fail")
 	}
 	if _, err := cs.CoreV1().Pods("liqo-tenant").
-		Get(ctx, healthy.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), healthy.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy peer's gateway must survive: %v", err)
 	}
 	if _, err := cs.CoreV1().Pods("liqo-tenant").
-		Get(ctx, failing.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), failing.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("failing peer's gateway should be bounced, err=%v", err)
 	}
 }
@@ -138,12 +138,12 @@ func TestLiqoVirtualNodeNoPeerMatchSkipsBounce(t *testing.T) {
 	gw := probetest.PodWithPhase("liqo-tenant",
 		"liqo-gateway-wireguard-peer-a-0", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(gw, node)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p)); res.Pass {
 		t.Fatal("dead virtual node must fail (finding)")
 	}
 	if _, err := cs.CoreV1().Pods("liqo-tenant").
-		Get(ctx, gw.Name, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), gw.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("gateway not tied to the failing peer must survive: %v", err)
 	}
 }
@@ -164,8 +164,8 @@ func TestLiqoVirtualNodeZeroTransitionTimeUsesAge(t *testing.T) {
 		}}},
 	}
 	cs := fake.NewSimpleClientset(node)
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p)); !res.Pass {
 		t.Fatal("a 1m-old virtual node must not read as a dead peer")
 	}
 	if m := probetest.FindMetric(t, "node_automation_liqo_peer_unhealthy",
@@ -178,8 +178,8 @@ func TestLiqoVirtualNodeZeroTransitionTimeUsesAge(t *testing.T) {
 func TestLiqoConnectedPeerPasses(t *testing.T) {
 	conn := liqoConnection("liqo-tenant", "conn-peer-b", "True", time.Hour)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, probetest.OpDyn(conn))
-	if res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(conn))
+	if res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p)); !res.Pass {
 		t.Fatalf("connected peer must pass: %+v", res)
 	}
 }
@@ -213,13 +213,13 @@ func TestLiqoCRNoPeerMatchMultiGatewaySkipsBounce(t *testing.T) {
 	gwB := probetest.PodWithPhase("liqo-tenant",
 		"liqo-gateway-wireguard-peer-b-0", corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(gwA, gwB)
-	p := testProberDyn(cs, probetest.OpDyn(conn))
-	if res := probetest.MustCheck[*liqoTunnelHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn(conn))
+	if res := probetest.Drive(t, t.Context(), p, NewLiqoTunnelHealthCheck(p)); res.Pass {
 		t.Fatal("dead peer with no matching gateway must fail (finding)")
 	}
 	for _, gw := range []*corev1.Pod{gwA, gwB} {
 		if _, err := cs.CoreV1().Pods("liqo-tenant").
-			Get(ctx, gw.Name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), gw.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("unattributable finding must not bounce gateway %s: %v", gw.Name, err)
 		}
 	}
@@ -357,14 +357,14 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 		corev1.PodRunning, true, time.Hour)
 	cs := fake.NewSimpleClientset(gw)
 	dyn := probetest.OpDyn(buildCR("10.9.0.1"))
-	p := testProberDyn(cs, dyn)
-	check := probetest.MustCheck[*liqoTunnelHealthCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	check := NewLiqoTunnelHealthCheck(p).(*liqoTunnelHealthCheck)
 
 	// Sweep 1: endpoint arms the ledger — connected peer, no bounce.
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("first sighting must pass: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(ctx, "liqo-gateway-peer-b-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(t.Context(), "liqo-gateway-peer-b-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("gateway bounced on the arming sweep: %v", err)
 	}
 	if v := ptestutil.ToFloat64(liqoEndpointChangedTotal.WithLabelValues("peer-b")); v != 0 {
@@ -376,13 +376,13 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 	// bounce + counter, Connected or not.
 	moved := buildCR("10.9.0.9")
 	if _, err := dyn.Resource(kube.GVRLiqoGatewayClient).
-		Namespace("liqo-tenant").Update(ctx, moved, metav1.UpdateOptions{}); err != nil {
+		Namespace("liqo-tenant").Update(t.Context(), moved, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update gatewayclient: %v", err)
 	}
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatalf("endpoint move must be a finding: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(ctx, "liqo-gateway-peer-b-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("liqo-tenant").Get(t.Context(), "liqo-gateway-peer-b-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("gateway should be bounced after the endpoint move, err=%v", err)
 	}
 	if v := ptestutil.ToFloat64(liqoEndpointChangedTotal.WithLabelValues("peer-b")); v != 1 {
@@ -392,7 +392,7 @@ func TestLiqoEndpointChangeBouncesGateway(t *testing.T) {
 	// Sweep 3: the ledger now holds the new endpoint — no repeat
 	// bounce (the cooldown key would suppress it anyway, but the
 	// finding must not re-fire either).
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("unchanged endpoint must pass: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(liqoEndpointChangedTotal.WithLabelValues("peer-b")); v != 1 {
@@ -409,9 +409,9 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 	conn := liqoConnection("liqo-tenant", "conn-peer-b", "False", 20*time.Minute)
 	cs := fake.NewSimpleClientset()
 	dyn := probetest.OpDyn(conn)
-	p := testProberDyn(cs, dyn)
-	chk := probetest.MustCheck[*liqoTunnelHealthCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewLiqoTunnelHealthCheck(p).(*liqoTunnelHealthCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass {
 		t.Fatal("dead peer must fail to seed the held tuple")
 	}
 	forbidden := func(resource string) func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -426,7 +426,7 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 		dynBlocked.PrependReactor("list", r, forbidden(r))
 	}
 	chk.Dyn = dynBlocked
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Pass || res.Infra != nil || res.Why == "" {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Pass || res.Infra != nil || res.Why == "" {
 		t.Fatalf("403 families with held tuple must FAIL with Why and nil Infra, got %+v", res)
 	}
 	if v, ok := testutil.GaugeSeriesValue(t, "node_automation_liqo_peer_unhealthy",
@@ -440,7 +440,7 @@ func TestLiqoTunnelForbiddenSkipsAndCarries(t *testing.T) {
 			return true, nil, errors.New("apiserver timeout")
 		})
 	chk.Dyn = dynErr
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); res.Infra == nil {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); res.Infra == nil {
 		t.Fatalf("transient family failure must report Infra, got %+v", res)
 	}
 	liqoPeerUnhealthyGauge.DeleteLabelValues("peer-b", "connection_disconnected")

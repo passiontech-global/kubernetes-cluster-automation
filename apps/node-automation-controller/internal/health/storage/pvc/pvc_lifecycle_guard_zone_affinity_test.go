@@ -90,11 +90,11 @@ func TestPVCLifecycleGuard_PVZoneAffinityStranding(t *testing.T) {
 			podFresh, pvcFresh, pvFresh,
 			cordonedNode, taintedNode,
 		)
-		p := probetest.NewCheckProber(cs, testutil.NewDynamicClient(), NewPVCLifecycleGuardCheck)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*pvcLifecycleGuardCheck](t, p)
+		p := probetest.NewDeps(cs, testutil.NewDynamicClient())
+		probetest.FreezeNow(p, base)
+		chk := NewPVCLifecycleGuardCheck(p).(*pvcLifecycleGuardCheck)
 
-		res := probetest.RunCheck(t.Context(), p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for stranded PV zone affinity pods, got %+v", res)
 		}

@@ -105,13 +105,13 @@ func TestCronJobForbidZombieDeletesFailedJob(t *testing.T) {
 	job := cjJob("batch", "nightly-28300000", 2*time.Hour, batchv1.JobFailed, cj)
 	cs, chk := cjFixture(t, now, false, cj, job)
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm window
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("zombie active ref must flag: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "nightly-28300000", metav1.GetOptions{}); err == nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "nightly-28300000", metav1.GetOptions{}); err == nil {
 		t.Fatal("zombie Job was not deleted")
 	}
 	if got := testutil.ToFloat64(cjForbidStalledGauge.WithLabelValues("batch", "nightly", cjStallZombie)); got != 1 {
@@ -129,13 +129,13 @@ func TestCronJobForbidZombieDeletesPodsOnDeadNodes(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-live"}}
 	cs, chk := cjFixture(t, now, false, cj, job, pod, node)
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("dead-node zombie must flag: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "hourly-28300001", metav1.GetOptions{}); err == nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "hourly-28300001", metav1.GetOptions{}); err == nil {
 		t.Fatal("dead-node zombie Job was not deleted")
 	}
 }
@@ -152,11 +152,11 @@ func TestCronJobForbidZombieLeavesHealthyJob(t *testing.T) {
 	cs, chk := cjFixture(t, now, true, cj, job, pod, node)
 
 	probetest.FreezeNow(chk.Deps, now.Add(2*time.Hour))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("healthy active Job must pass: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "fresh-28300002", metav1.GetOptions{}); err != nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "fresh-28300002", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy Job deleted: %v", err)
 	}
 }
@@ -173,11 +173,11 @@ func TestCronJobForbidRunawayKillGating(t *testing.T) {
 	pod := cjJobPod("batch", "runaway-28300003", "runaway-28300003-abc", "node-live", corev1.PodRunning)
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-live"}}
 	cs, chk := cjFixture(t, now, false, cj, job, pod, node)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("runaway Job must flag: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "runaway-28300003", metav1.GetOptions{}); err != nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "runaway-28300003", metav1.GetOptions{}); err != nil {
 		t.Fatalf("runaway Job killed without opt-in: %v", err)
 	}
 	if got := testutil.ToFloat64(cjForbidStalledGauge.WithLabelValues("batch", "runaway", cjStallRunaway)); got != 1 {
@@ -190,11 +190,11 @@ func TestCronJobForbidRunawayKillGating(t *testing.T) {
 	job2 := cjJob("batch", "annotated-28300004", 5*time.Hour, "", cj2)
 	pod2 := cjJobPod("batch", "annotated-28300004", "annotated-28300004-abc", "node-live", corev1.PodRunning)
 	cs2, chk2 := cjFixture(t, now, false, cj2, job2, pod2, node)
-	res = chk2.Run(probetest.SweepCtx(ctx, chk2.Deps))
+	res = probetest.Drive(t, t.Context(), chk2.Deps, chk2)
 	if res.Pass {
 		t.Fatalf("annotated runaway must flag: %+v", res)
 	}
-	if _, err := cs2.BatchV1().Jobs("batch").Get(ctx, "annotated-28300004", metav1.GetOptions{}); err == nil {
+	if _, err := cs2.BatchV1().Jobs("batch").Get(t.Context(), "annotated-28300004", metav1.GetOptions{}); err == nil {
 		t.Fatal("annotated runaway Job was not killed")
 	}
 }
@@ -212,11 +212,11 @@ func TestCronJobForbidRunawayRejectsMalformedAnnotation(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-live"}}
 	cs, chk := cjFixture(t, now, false, cj, job, pod, node)
 
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("runaway Job must still flag on the fallback limit: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "typo-28300007", metav1.GetOptions{}); err != nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "typo-28300007", metav1.GetOptions{}); err != nil {
 		t.Fatalf("malformed annotation opted into the kill: %v", err)
 	}
 }
@@ -230,13 +230,13 @@ func TestCronJobForbidZombieClearsGhostActiveRef(t *testing.T) {
 	// No Job object — status.active outran it entirely.
 	cs, chk := cjFixture(t, now, false, cj)
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm the 15m zombie window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the 15m zombie window
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("ghost active ref must flag: %+v", res)
 	}
-	live, err := cs.BatchV1().CronJobs("batch").Get(ctx, "ghost", metav1.GetOptions{})
+	live, err := cs.BatchV1().CronJobs("batch").Get(t.Context(), "ghost", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get cronjob: %v", err)
 	}
@@ -270,13 +270,13 @@ func TestCronJobForbidZombieSkipsForeignController(t *testing.T) {
 			job := cjJob("batch", "nightly-foreign", 2*time.Hour, batchv1.JobFailed, tc.owner)
 			cs, chk := cjFixture(t, now, false, cj, job)
 
-			chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // arm the 15m zombie window
+			probetest.Drive(t, t.Context(), chk.Deps, chk) // arm the 15m zombie window
 			probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-			res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if res.Pass {
 				t.Fatalf("zombie ref must still be flagged: %+v", res)
 			}
-			if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "nightly-foreign", metav1.GetOptions{}); err != nil {
+			if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "nightly-foreign", metav1.GetOptions{}); err != nil {
 				t.Fatalf("foreign Job was deleted: %v", err)
 			}
 		})
@@ -299,9 +299,9 @@ func TestCronJobForbidZombie403StampsCooldown(t *testing.T) {
 				cj.Name, nil)
 		})
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // too young to heal — arm the window
+	probetest.Drive(t, t.Context(), chk.Deps, chk) // too young to heal — arm the window
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("ghost ref must be flagged even when the heal write is forbidden: %+v", res)
 	}
@@ -310,7 +310,7 @@ func TestCronJobForbidZombie403StampsCooldown(t *testing.T) {
 	}
 	// Next sweep inside the cooldown must not retry the forbidden write.
 	probetest.FreezeNow(chk.Deps, now.Add(17*time.Minute))
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if updates != 1 {
 		t.Fatalf("forbidden update retried inside cooldown: %d attempts", updates)
 	}
@@ -329,12 +329,12 @@ func TestCronJobForbidZombieSkipsNonForbid(t *testing.T) {
 	cs, chk := cjFixture(t, now, true, suspended, allow, failed, failed2)
 
 	probetest.FreezeNow(chk.Deps, now.Add(2*time.Hour))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("non-Forbid CronJobs must pass: %+v", res)
 	}
 	for _, n := range []string{"paused-28300005", "allow-cj-28300006"} {
-		if _, err := cs.BatchV1().Jobs("batch").Get(ctx, n, metav1.GetOptions{}); err != nil {
+		if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), n, metav1.GetOptions{}); err != nil {
 			t.Fatalf("out-of-scope Job %s deleted: %v", n, err)
 		}
 	}
@@ -354,16 +354,16 @@ func TestCronJobForbidZombieSelfHealKeyspace(t *testing.T) {
 	chk.Heals.Stamp("batch/nightly", now.Add(16*time.Minute))
 	chk.Heals.Stamp("batch/ghost/active-ref", now.Add(16*time.Minute))
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatalf("aged zombies must flag: %+v", res)
 	}
-	if _, err := cs.BatchV1().Jobs("batch").Get(ctx, "nightly-1", metav1.GetOptions{}); err == nil {
+	if _, err := cs.BatchV1().Jobs("batch").Get(t.Context(), "nightly-1", metav1.GetOptions{}); err == nil {
 		t.Fatal("stalled Job was suppressed by bare key")
 	}
-	liveGhost, err := cs.BatchV1().CronJobs("batch").Get(ctx, "ghost", metav1.GetOptions{})
+	liveGhost, err := cs.BatchV1().CronJobs("batch").Get(t.Context(), "ghost", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get ghost cronjob: %v", err)
 	}
@@ -395,9 +395,9 @@ func TestCronJobForbidZombieInvalidatesMidSweep(t *testing.T) {
 		return false, nil, nil
 	})
 
-	chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.Drive(t, t.Context(), chk.Deps, chk)
 	probetest.FreezeNow(chk.Deps, now.Add(16*time.Minute))
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
+	sctx := probetest.SweepCtx(t.Context(), chk.Deps)
 	chk.Run(sctx)
 
 	// Re-reading within the same sweep must see invalidated CronJobs and Jobs.

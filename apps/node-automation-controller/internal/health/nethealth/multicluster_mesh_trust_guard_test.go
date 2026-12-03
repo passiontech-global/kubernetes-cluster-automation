@@ -118,10 +118,11 @@ func TestMultiClusterMeshTrustGuardNoOp(t *testing.T) {
 	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
 	dyn := probetest.OpDyn()
 
-	p := probetest.NewCheckProber(cs, dyn, NewMultiClusterMeshTrustGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op Pass when optional CRDs/metrics absent, got %+v", res)
 	}
@@ -152,11 +153,12 @@ func TestMultiClusterMeshSecretExpiryAndCleanup(t *testing.T) {
 	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 
 	cs := fake.NewSimpleClientset(expiringSecret, healthySecret)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on <14d expiring ClusterMesh secret, got %+v", res)
 	}
@@ -170,17 +172,17 @@ func TestMultiClusterMeshSecretExpiryAndCleanup(t *testing.T) {
 		t.Fatalf("expected clustermesh degraded gauge=1, got %v", m)
 	}
 
-	evts, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evts, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evts.Items) != 1 || evts.Items[0].Reason != mcTrustEventClusterMesh {
 		t.Fatalf("expected 1 ClusterMeshDegraded Warning Event, got len=%d err=%v", len(evts.Items), err)
 	}
 
 	// Renew secret and verify gauge cleans up.
 	expiringSecret.Data["tls.crt"] = mcTrustTestCertPEM(t, now.Add(90*24*time.Hour))
-	if _, err := cs.CoreV1().Secrets("kube-system").Update(ctx, expiringSecret, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Secrets("kube-system").Update(t.Context(), expiringSecret, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update secret: %v", err)
 	}
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after secret renewal, got %+v", res)
 	}
@@ -217,22 +219,23 @@ func TestMultiClusterMeshRemoteSyncAndSafeHeal(t *testing.T) {
 	newerOwned := mcTrustPod("kube-system", "clustermesh-apiserver-new", "worker-1", base.Add(-1*time.Hour), true)
 
 	cs := fake.NewSimpleClientset(readyNode, notReadyNode, unownedPod, notReadyPod, oldestOwned, newerOwned)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
 	// Sweep 1 (t=0): first-seen recorded, <10m and <2 sweeps -> Pass, no delete.
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass during 10m warmup, got %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, oldestOwned.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), oldestOwned.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected no pod bounce on first sweep: %v", err)
 	}
 
 	// Sweep 2 (t=10m): sustained >=10m and >=2 sweeps -> FAIL + bounce oldestOwned ONLY.
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL after 10m disconnected remote cluster, got %+v", res)
 	}
@@ -243,26 +246,26 @@ func TestMultiClusterMeshRemoteSyncAndSafeHeal(t *testing.T) {
 		t.Fatalf("expected clustermesh_degraded=1, got %v", m)
 	}
 
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, oldestOwned.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), oldestOwned.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected oldest controller-owned pod to be bounced, got err=%v", err)
 	}
 	for _, keep := range []string{unownedPod.Name, notReadyPod.Name, newerOwned.Name} {
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, keep, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), keep, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected pod %s to remain intact (max 1/sweep + owner/Ready guards): %v", keep, err)
 		}
 	}
 
 	// Sweep 3 (t=15m): inside 30m cooldown -> newerOwned must NOT be bounced.
-	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, newerOwned.Name, metav1.GetOptions{}); err != nil {
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), newerOwned.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected newerOwned preserved during 30m cooldown: %v", err)
 	}
 
 	// Recovery clears gauge and resets target breaker.
 	degraded = false
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass when ClusterMesh remote cluster recovers, got %+v", res)
 	}
@@ -289,17 +292,18 @@ func TestMultiClusterMeshHealGatesOptOutDryRunMaintenanceBreaker(t *testing.T) {
 		t.Setenv(mcTrustHealEnv, "false")
 		pod := mcTrustPod("kube-system", "kvstoremesh-abc", "worker-1", base.Add(-1*time.Hour), true)
 		cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), pod)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL detection even when heal is opted out")
 		}
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected pod NOT deleted when opt-out env is false: %v", err)
 		}
 	})
@@ -309,15 +313,16 @@ func TestMultiClusterMeshHealGatesOptOutDryRunMaintenanceBreaker(t *testing.T) {
 		t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
 		pod := mcTrustPod("kube-system", "clustermesh-apiserver-dr", "worker-1", base.Add(-1*time.Hour), true)
 		cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), pod)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected pod NOT deleted under dry-run: %v", err)
 		}
 	})
@@ -328,15 +333,16 @@ func TestMultiClusterMeshHealGatesOptOutDryRunMaintenanceBreaker(t *testing.T) {
 		cordoned.Spec.Unschedulable = true
 		pod := mcTrustPod("kube-system", "clustermesh-apiserver-maint", "worker-1", base.Add(-1*time.Hour), true)
 		cs := fake.NewSimpleClientset(cordoned, pod)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected pod NOT deleted while maintenance mutex active: %v", err)
 		}
 	})
@@ -347,7 +353,8 @@ func TestMultiClusterMeshHealGatesOptOutDryRunMaintenanceBreaker(t *testing.T) {
 
 		pod := mcTrustPod("kube-system", "clustermesh-apiserver-cb", "worker-1", base.Add(-1*time.Hour), true)
 		cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), pod)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
 		targetKey := "kube-system/clustermesh-apiserver"
@@ -358,12 +365,12 @@ func TestMultiClusterMeshHealGatesOptOutDryRunMaintenanceBreaker(t *testing.T) {
 			}
 		}
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("expected pod NOT deleted when target circuit breaker is open: %v", err)
 		}
 	})
@@ -429,13 +436,14 @@ func TestMultiClusterTrustManagerAndSPIREObserveOnly(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	dyn := mcTrustNewDyn(bundleFail, spiffeFail)
-	p := probetest.NewCheckProber(cs, dyn, NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
 	// Sweep 1 at t=0: Bundle has lastTransitionTime=-15m (immediate), PromQL immediate,
 	// ClusterSPIFFEID entryFailures uses FirstSeenLedger (warms up).
-	probetest.FreezeNow(p.Deps, now)
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on Bundle + SPIRE PromQL, got %+v", res)
 	}
@@ -451,8 +459,8 @@ func TestMultiClusterTrustManagerAndSPIREObserveOnly(t *testing.T) {
 	}
 
 	// Sweep 2 at t=10m: ClusterSPIFFEID entryFailures now >=10m -> emits too.
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on ClusterSPIFFEID + Bundle, got %+v", res)
 	}
@@ -468,15 +476,15 @@ func TestMultiClusterTrustManagerAndSPIREObserveOnly(t *testing.T) {
 		map[string]any{"type": "Synced", "status": "True"},
 	}, "status", "conditions")
 	_ = unstructured.SetNestedField(spiffeFail.Object, int64(0), "status", "stats", "entryFailures")
-	if _, err := dyn.Resource(mcTrustGVRTrustBundle).Update(ctx, bundleFail, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(mcTrustGVRTrustBundle).Update(t.Context(), bundleFail, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update bundle: %v", err)
 	}
-	if _, err := dyn.Resource(mcTrustGVRClusterSPIFFEID).Update(ctx, spiffeFail, metav1.UpdateOptions{}); err != nil {
+	if _, err := dyn.Resource(mcTrustGVRClusterSPIFFEID).Update(t.Context(), spiffeFail, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update spiffeid: %v", err)
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after trust-manager and SPIRE recovery, got %+v", res)
 	}
@@ -495,12 +503,13 @@ func TestMultiClusterMeshTrustGuardConcurrency(t *testing.T) {
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
 	for range 5 {
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("unexpected failure in repeated run: %+v", res)
 		}
@@ -547,17 +556,18 @@ func TestMultiClusterMeshTrustGuardFirstSeenPreservedAndSelfHealContinue(t *test
 		})
 
 		cs := fake.NewSimpleClientset()
-		p := probetest.NewCheckProber(cs, dyn, NewMultiClusterMeshTrustGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		failCRDs = true
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		failCRDs = false
-		probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, now.Add(11*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected preserved Bundle/ClusterSPIFFEID timers to fire at 11m, got %+v", res)
 		}
@@ -585,18 +595,19 @@ func TestMultiClusterMeshTrustGuardFirstSeenPreservedAndSelfHealContinue(t *test
 		podEligible := mcTrustPod("kube-system", "clustermesh-apiserver-eligible", "worker-1", now.Add(-1*time.Hour), true)
 
 		cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), podOptOut, podEligible)
-		p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewMultiClusterMeshTrustGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, now)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, now.Add(11*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), podOptOut.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("self-heal=disabled pod must stay untouched: %v", err)
 		}
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected eligible clustermesh pod bounced when earlier pod had self-heal=disabled, got err=%v", err)
 		}
 	})
@@ -625,17 +636,18 @@ func TestMultiClusterMeshTrustGuardNonClusterMeshExternalLabelNoOp(t *testing.T)
 	})
 
 	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass || res1.Infra != nil {
 		t.Fatalf("expected Pass on sweep 1 for non-ClusterMesh cluster, got %+v", res1)
 	}
 
-	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after 15m on non-ClusterMesh cluster with external cluster label, got %+v", res2)
 	}
@@ -646,7 +658,7 @@ func TestMultiClusterMeshTrustGuardNonClusterMeshExternalLabelNoOp(t *testing.T)
 	}); m != nil {
 		t.Fatalf("unexpected clustermesh_degraded metric for external cluster label: %v", m)
 	}
-	evts, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evts, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evts.Items) != 0 {
 		t.Fatalf("expected 0 ClusterMeshDegraded events on non-ClusterMesh cluster, got len=%d err=%v", len(evts.Items), err)
 	}
@@ -655,12 +667,13 @@ func TestMultiClusterMeshTrustGuardNonClusterMeshExternalLabelNoOp(t *testing.T)
 	// only VMAgent's cluster="<self>" label must not be mistaken for a remote cluster.
 	cmPod := mcTrustPod("kube-system", "clustermesh-apiserver-abc", "worker-1", base.Add(-1*time.Hour), true)
 	csWithCM := fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod)
-	pWithCM := probetest.NewCheckProber(csWithCM, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	pWithCM := probetest.NewDeps(csWithCM, probetest.OpDyn())
+	chkPWithCM := NewMultiClusterMeshTrustGuardCheck(pWithCM)
 	pWithCM.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(pWithCM.Deps, base)
-	_ = probetest.RunCheck(ctx, pWithCM.Deps, pWithCM.Checks[0])
-	probetest.FreezeNow(pWithCM.Deps, base.Add(15*time.Minute))
-	resCM := probetest.RunCheck(ctx, pWithCM.Deps, pWithCM.Checks[0])
+	probetest.FreezeNow(pWithCM, base)
+	_ = probetest.Drive(t, t.Context(), pWithCM, chkPWithCM)
+	probetest.FreezeNow(pWithCM, base.Add(15*time.Minute))
+	resCM := probetest.Drive(t, t.Context(), pWithCM, chkPWithCM)
 	if !resCM.Pass {
 		t.Fatalf("bare agent series with external cluster label must not trigger remote disconnect, got %+v", resCM)
 	}
@@ -674,10 +687,11 @@ func TestMultiClusterMeshTrustGuardPresenceGate(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true))
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass without ClusterMesh/SPIRE, got %+v", res)
 	}
@@ -693,10 +707,11 @@ func TestMultiClusterMeshTrustGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	cs := fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod)
 
 	// Unconfigured Prometheus -> clean skip without InfraErr.
-	pUnconf := probetest.NewCheckProber(cs, probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	pUnconf := probetest.NewDeps(cs, probetest.OpDyn())
+	chkPUnconf := NewMultiClusterMeshTrustGuardCheck(pUnconf)
 	pUnconf.Cfg.HTTPContent.URL = ""
-	probetest.FreezeNow(pUnconf.Deps, base)
-	resUnconf := probetest.RunCheck(ctx, pUnconf.Deps, pUnconf.Checks[0])
+	probetest.FreezeNow(pUnconf, base)
+	resUnconf := probetest.Drive(t, t.Context(), pUnconf, chkPUnconf)
 	if !resUnconf.Pass || resUnconf.Infra != nil {
 		t.Fatalf("expected clean Pass without InfraErr when Prometheus unconfigured, got %+v", resUnconf)
 	}
@@ -710,12 +725,13 @@ func TestMultiClusterMeshTrustGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		}
 		return nil
 	})
-	p := probetest.NewCheckProber(fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod), probetest.OpDyn(), NewMultiClusterMeshTrustGuardCheck)
+	p := probetest.NewDeps(fake.NewSimpleClientset(mcTrustNode("worker-1", true), cmPod), probetest.OpDyn())
+	chk := NewMultiClusterMeshTrustGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	resSustained := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	resSustained := probetest.Drive(t, t.Context(), p, chk)
 	if resSustained.Pass {
 		t.Fatal("expected FAIL after sustained remote cluster disconnect")
 	}
@@ -734,11 +750,11 @@ func TestMultiClusterMeshTrustGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctx, "up{m=\""+string(rune('a'+i))+"\"}")
 	}
-	resOpen := p.Checks[0].Run(sctx)
+	resOpen := chk.Run(sctx)
 	probetest.VerifySweep(sctx)
 	if resOpen.Pass || resOpen.Infra == nil || !strings.Contains(resOpen.Infra.Error(), "prometheus circuit open") {
 		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", resOpen)

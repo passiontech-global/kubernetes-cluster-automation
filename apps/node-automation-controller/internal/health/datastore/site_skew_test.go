@@ -57,9 +57,9 @@ func TestSiteSkewBeginIgnoresRemediatedWorker(t *testing.T) {
 		corev1.Taint{
 			Key: kube.TaintKubeletUnresponsive, Effect: corev1.TaintEffectNoSchedule,
 		})
-	p := testProber(fake.NewSimpleClientset(main, dr))
+	p := probetest.NewDeps(fake.NewSimpleClientset(main, dr), probetest.OpDyn())
 	s := (&siteSkewWatch{}).begin(
-		probetest.SweepCtx(ctx, p.Deps), logr.Discard(), p.Deps)
+		probetest.SweepCtx(t.Context(), p), logr.Discard(), p)
 	if !s.censusOK {
 		t.Fatal("census should succeed with the fake clientset")
 	}

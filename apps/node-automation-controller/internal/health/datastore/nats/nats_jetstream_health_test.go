@@ -45,8 +45,8 @@ func natsMemberPod(ns, stsName, name string, ready bool) *corev1.Pod {
 }
 
 // natsProber wires the prom endpoint + client into the test prober.
-func natsProber(cs *fake.Clientset, srv *httptest.Server) *probetest.Prober {
-	p := testProber(cs)
+func natsProber(cs *fake.Clientset, srv *httptest.Server) *probefw.Deps {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	return p
@@ -66,9 +66,9 @@ func natsFixture() []runtime.Object {
 // No NATS StatefulSets on the cluster — absence is tolerated, the
 // check passes and never pays the pods List.
 func TestNatsJetstreamNoNatsPasses(t *testing.T) {
-	p := testProber(fake.NewSimpleClientset())
-	if res := probetest.MustCheck[*natsJetstreamHealthCheck](t, p).
-		Run(ctx); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck).
+		Run(t.Context()); !res.Pass {
 		t.Fatalf("no nats statefulsets must pass: %+v", res)
 	}
 }
@@ -79,8 +79,8 @@ func TestNatsJetstreamHealthyPasses(t *testing.T) {
 		func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	if res := probetest.MustCheck[*natsJetstreamHealthCheck](t, p).
-		Run(ctx); !res.Pass {
+	if res := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck).
+		Run(t.Context()); !res.Pass {
 		t.Fatalf("healthy jetstream must pass: %+v", res)
 	}
 }
@@ -100,10 +100,10 @@ func TestNatsJetstreamDisabledEmitsThenHeals(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("jetstream_disabled member must FAIL the check")
 	}
@@ -114,21 +114,21 @@ func TestNatsJetstreamDisabledEmitsThenHeals(t *testing.T) {
 		t.Fatal("jetstream_disabled gauge must emit immediately")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("the bounce must wait out the persistence window")
 	}
 
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res = check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res = probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("persisted jetstream_disabled must keep failing")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err == nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged member must be deleted with quorum intact")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-1", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "nats-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy members must survive: %v", err)
 	}
 }
@@ -155,19 +155,19 @@ func TestNatsJetstreamHealCooldownKeysOnController(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
 
 	// Arm the 10m window, then sweep past it — nats-0 is bounced.
-	probetest.FreezeNow(p.Deps, base)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("jetstream_disabled member must FAIL the check")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("persisted jetstream_disabled must keep failing")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err == nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("wedged member must be bounced with quorum intact")
 	}
 	if _, ok := check.Heals.Last(probefw.SelfHealKey(
@@ -180,7 +180,7 @@ func TestNatsJetstreamHealCooldownKeysOnController(t *testing.T) {
 	wedged = "nats-0-reborn"
 	reborn := natsMemberPod("mq", "nats", wedged, true)
 	if _, err := cs.CoreV1().Pods("mq").
-		Create(ctx, reborn, metav1.CreateOptions{}); err != nil {
+		Create(t.Context(), reborn, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("recreate member: %v", err)
 	}
 	// The replacement inherits the wedge evidence: seed its first-seen
@@ -190,17 +190,17 @@ func TestNatsJetstreamHealCooldownKeysOnController(t *testing.T) {
 	check.seen.Observe("mq/"+wedged+"/jetstream_disabled",
 		base.Add(-time.Hour))
 
-	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("wedged replacement must keep the check failing")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, wedged, metav1.GetOptions{}); err != nil {
+		Get(t.Context(), wedged, metav1.GetOptions{}); err != nil {
 		t.Fatal("controller-keyed cooldown must hold: the recreated member " +
 			"must not be bounced again inside the window")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-1", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "nats-1", metav1.GetOptions{}); err != nil {
 		t.Fatalf("healthy members must survive: %v", err)
 	}
 }
@@ -222,7 +222,7 @@ func TestNatsJetstreamMetaLeaderlessEmits(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.MustCheck[*natsJetstreamHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
 	if res.Pass {
 		t.Fatal("leaderless meta-group must FAIL the check")
 	}
@@ -234,7 +234,7 @@ func TestNatsJetstreamMetaLeaderlessEmits(t *testing.T) {
 	}
 	for _, name := range []string{"nats-0", "nats-1", "nats-2"} {
 		if _, err := cs.CoreV1().Pods("mq").
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("leaderless meta-group must not bounce pods: %v", err)
 		}
 	}
@@ -264,7 +264,7 @@ func TestNatsJetstreamAckFloorEmits(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.MustCheck[*natsJetstreamHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
 	if res.Pass {
 		t.Fatal("consumer ack-floor stall must FAIL the check")
 	}
@@ -275,7 +275,7 @@ func TestNatsJetstreamAckFloorEmits(t *testing.T) {
 		t.Fatal("consumer_ack_floor gauge must emit")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("ack-floor is a consumption stall — the pod must not be bounced")
 	}
 }
@@ -297,17 +297,17 @@ func TestNatsJetstreamQuorumGuardSkipsHeal(t *testing.T) {
 	objs[3] = natsMemberPod("mq", "nats", "nats-2", false) // 2/3 Ready
 	cs := fake.NewSimpleClientset(objs...)
 	p := natsProber(cs, srv)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	_ = check.Run(probetest.SweepCtx(ctx, check.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("persisted wedge must still FAIL the check")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("otherReady=1 — the delete would break Raft quorum")
 	}
 }
@@ -322,15 +322,15 @@ func TestNatsJetstreamLogMarkerAfterWindow(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"INFO server started\nERR raft: lost leadership\n", nil))
-	p := testProber(cs) // no prometheus — the log path stands alone
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn()) // no prometheus — the log path stands alone
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatal("a fresh log marker must wait out its window")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("a persisted log marker must FAIL the check")
 	}
@@ -341,7 +341,7 @@ func TestNatsJetstreamLogMarkerAfterWindow(t *testing.T) {
 		t.Fatal("raft_lost_leadership gauge must emit past the window")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "nats-0", metav1.GetOptions{}); err == nil {
+		Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("persisted wedge with quorum intact must bounce members")
 	}
 }
@@ -405,14 +405,14 @@ func TestNatsJetstreamStreamLeaderlessHealthyReplicatedPasses(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("healthy R=3 replicated streams must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("healthy R=3 replicated streams must pass after 11m: %+v", res)
 	}
 	if m := probetest.FindMetric(t, "node_automation_nats_jetstream_unhealthy",
@@ -424,7 +424,7 @@ func TestNatsJetstreamStreamLeaderlessHealthyReplicatedPasses(t *testing.T) {
 			map[string]string{"namespace": "mq", "pod": name, "reason": "stream_leaderless"}); m != nil && m.GetGauge().GetValue() != 0 {
 			t.Fatalf("healthy follower %s emitted stream_leaderless gauge", name)
 		}
-		if _, err := cs.CoreV1().Pods("mq").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("healthy member %s bounced: %v", name, err)
 		}
 	}
@@ -456,10 +456,10 @@ func TestNatsJetstreamStreamLeaderlessAllZeroEmitsNamespaceScope(t *testing.T) {
 	})
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("all-zero stream leader loss must FAIL the check")
 	}
@@ -471,8 +471,8 @@ func TestNatsJetstreamStreamLeaderlessAllZeroEmitsNamespaceScope(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatal("stream_leaderless gauge must emit at namespace scope (pod=\"\")")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res = check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res = probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("persisted all-zero stream must still FAIL")
 	}
@@ -481,7 +481,7 @@ func TestNatsJetstreamStreamLeaderlessAllZeroEmitsNamespaceScope(t *testing.T) {
 			map[string]string{"namespace": "mq", "pod": name, "reason": "stream_leaderless"}); m != nil && m.GetGauge().GetValue() != 0 {
 			t.Fatalf("pod %s must not emit pod-scoped stream_leaderless from PromQL", name)
 		}
-		if _, err := cs.CoreV1().Pods("mq").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("Prometheus stream_leaderless must not bounce pod %s: %v", name, err)
 		}
 	}
@@ -501,7 +501,7 @@ func TestNatsJetstreamStreamLeaderlessNamespaceScope(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	p := natsProber(cs, srv)
 
-	res := probetest.MustCheck[*natsJetstreamHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck))
 	if res.Pass {
 		t.Fatal("namespace-scope stream leader loss must FAIL the check")
 	}
@@ -513,7 +513,7 @@ func TestNatsJetstreamStreamLeaderlessNamespaceScope(t *testing.T) {
 	}
 	for _, name := range []string{"nats-0", "nats-1", "nats-2"} {
 		if _, err := cs.CoreV1().Pods("mq").
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("namespace-scope verdict must not bounce pods: %v", err)
 		}
 	}
@@ -530,15 +530,15 @@ func TestNatsJetstreamStreamLeaderlessLogMarkerEmitsThenHeals(t *testing.T) {
 	cs := fake.NewSimpleClientset(natsFixture()...)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"WRN stream has no leader: events > A\n", nil))
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatal("fresh log marker must wait out 10m persistence window")
 	}
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res := check.Run(probetest.SweepCtx(ctx, check.Deps))
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), check.Deps, check)
 	if res.Pass {
 		t.Fatal("persisted log-marker stream_leaderless must FAIL")
 	}
@@ -547,7 +547,7 @@ func TestNatsJetstreamStreamLeaderlessLogMarkerEmitsThenHeals(t *testing.T) {
 	if m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatal("pod-scoped stream_leaderless gauge must emit past 10m window")
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "nats-0", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err == nil {
 		t.Fatal("persisted log-marker wedge with quorum intact must bounce nats-0")
 	}
 }
@@ -562,16 +562,16 @@ func TestNatsJetstreamStreamLeaderlessLogMarkerQuorumGuard(t *testing.T) {
 	cs := fake.NewSimpleClientset(objs...)
 	cs.PrependReactor("get", "pods", testutil.ProbeLogReactor(
 		"WRN stream has no leader: events > A\n", nil))
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
 
-	check := probetest.MustCheck[*natsJetstreamHealthCheck](t, p)
-	_ = check.Run(probetest.SweepCtx(ctx, check.Deps))
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	check := NewNatsJetstreamHealthCheck(p).(*natsJetstreamHealthCheck)
+	_ = probetest.Drive(t, t.Context(), check.Deps, check)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("persisted log-marker wedge must still FAIL")
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "nats-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "nats-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("otherReady=1 — log-marker bounce must respect Raft quorum guard")
 	}
 }

@@ -90,11 +90,11 @@ func TestPodTerminatingAndNonOOMSigkillDetection(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(readyNode, notReadyNode, stuckPod, notReadyPod, sigkillPod)
-	p := probetest.NewCheckProber(cs, nil, NewPodTerminatingSigkillGuard)
-	chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected failure, got Pass")
 	}
@@ -112,7 +112,7 @@ func TestPodTerminatingAndNonOOMSigkillDetection(t *testing.T) {
 		t.Fatalf("sigkill gauge = (%v, %v), want (1, true)", v, ok)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 2 {
 		t.Fatalf("expected 2 Warning events, got %d err=%v", len(evs.Items), err)
 	}
@@ -196,28 +196,28 @@ func TestPodTerminatingOptInCleanupSafetyGuards(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(readyNode, maintNode, eligible, tooYoung, hasVA, pvc, va, hasFin)
-	p := probetest.NewCheckProber(cs, nil, NewPodTerminatingSigkillGuard)
-	chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	probetest.FreezeNow(p, base)
 
 	// Under maintenance hold: eligible must survive.
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	if _, err := cs.CoreV1().Pods("apps").Get(ctx, "eligible", metav1.GetOptions{}); err != nil {
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("apps").Get(t.Context(), "eligible", metav1.GetOptions{}); err != nil {
 		t.Fatalf("maintenance hold must block force-delete: %v", err)
 	}
 
 	// Without maintenance hold: eligible is UID-preconditioned force-deleted (GracePeriodSeconds=0).
 	cs2 := fake.NewSimpleClientset(readyNode, eligible, tooYoung, hasVA, pvc, va, hasFin)
-	p2 := probetest.NewCheckProber(cs2, nil, NewPodTerminatingSigkillGuard)
-	chk2 := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p2)
-	probetest.FreezeNow(p2.Deps, base)
-	_ = probetest.RunCheck(ctx, p2.Deps, chk2)
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	chk2 := NewPodTerminatingSigkillGuard(p2).(*podTerminatingSigkillGuardCheck)
+	probetest.FreezeNow(p2, base)
+	_ = probetest.Drive(t, t.Context(), p2, chk2)
 
-	if _, err := cs2.CoreV1().Pods("apps").Get(ctx, "eligible", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs2.CoreV1().Pods("apps").Get(t.Context(), "eligible", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected eligible pod force-deleted, got err=%v", err)
 	}
 	for _, kept := range []string{"too-young", "has-va", "has-fin"} {
-		if _, err := cs2.CoreV1().Pods("apps").Get(ctx, kept, metav1.GetOptions{}); err != nil {
+		if _, err := cs2.CoreV1().Pods("apps").Get(t.Context(), kept, metav1.GetOptions{}); err != nil {
 			t.Fatalf("pod %s must NOT be force-deleted: %v", kept, err)
 		}
 	}
@@ -426,11 +426,11 @@ func TestPodTerminatingDeletionTimestampGraceAndExpandedSafetyGuards(t *testing.
 		pvcRWO, podRWONoVA, podInlineCSI, pvcRBD, pvRBD, podRBD, pvcFin, podPVCFin,
 		podSys, podDB, podSTS,
 	)
-	p := probetest.NewCheckProber(cs, nil, NewPodTerminatingSigkillGuard)
-	chk := probetest.MustCheck[*podTerminatingSigkillGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewPodTerminatingSigkillGuard(p).(*podTerminatingSigkillGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected failure")
 	}
@@ -453,7 +453,7 @@ func TestPodTerminatingDeletionTimestampGraceAndExpandedSafetyGuards(t *testing.
 		{"apps", "db-pod"},
 		{"apps", "sts-0"},
 	} {
-		if _, err := cs.CoreV1().Pods(tc.ns).Get(ctx, tc.name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods(tc.ns).Get(t.Context(), tc.name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("guarded pod %s/%s must NOT be force-deleted: %v", tc.ns, tc.name, err)
 		}
 	}

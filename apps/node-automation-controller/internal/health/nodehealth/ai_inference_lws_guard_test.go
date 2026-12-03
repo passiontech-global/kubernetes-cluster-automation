@@ -124,12 +124,12 @@ func TestAIInferenceLWSGuardStrictPresenceGate(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "serving.kserve.io", Resource: "inferenceservices"}, "")
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewAIInferenceLWSGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+	chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when CRDs absent, got %+v", res)
 	}
@@ -178,13 +178,13 @@ func TestAIInferenceLWSGuardDetectionAndVLLM(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(g0Leader, g0Worker, g1Leader, g1Worker)
 	dyn := testutil.NewFakeDyn(aiInfListKinds(), lws, isvc, isvcYoung)
-	p := probetest.NewCheckProber(cs, dyn, NewAIInferenceLWSGuardCheck)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+	probetest.FreezeNow(p, now)
+	chk := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL, got %+v", res)
 	}
@@ -205,7 +205,7 @@ func TestAIInferenceLWSGuardDetectionAndVLLM(t *testing.T) {
 		}
 	}
 
-	evs, err := cs.EventsV1().Events("ml").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("ml").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 4 {
 		t.Fatalf("expected 4 AIInferenceDegraded Warning Events, got %d (err=%v)", len(evs.Items), err)
 	}
@@ -233,14 +233,15 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lws))
+		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPAiInfGuardCheck
 		if !chk.healEnabled {
 			t.Fatalf("expected %s default true", aiInfHealEnv)
 		}
 
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 1 {
 			t.Fatalf("expected 1 leader eviction when healthy sibling group exists, got %d", evicts.Load())
 		}
@@ -265,14 +266,15 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lws))
+		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPAiInfGuardCheck
 		if chk.healEnabled {
 			t.Fatalf("expected healEnabled=false when %s=false", aiInfHealEnv)
 		}
 
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions when opted out via false, got %d", evicts.Load())
 		}
@@ -303,11 +305,11 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := probetest.NewCheckProber(cs, testutil.NewFakeDyn(aiInfListKinds(), lwsSingle, lwsSys), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*aiInfGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, testutil.NewFakeDyn(aiInfListKinds(), lwsSingle, lwsSys))
+		chkPAiInfGuardCheck := NewAIInferenceLWSGuardCheck(p).(*aiInfGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPAiInfGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions for singleton or system ns, got %d", evicts.Load())
 		}
@@ -327,10 +329,10 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p2 := probetest.NewCheckProber(cs2, testutil.NewFakeDyn(aiInfListKinds(), lwsOK), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(p2.Deps, now)
-		chk2 := probetest.MustCheck[*aiInfGuardCheck](t, p2)
-		_ = probetest.RunCheck(ctx, p2.Deps, chk2)
+		p2 := probetest.NewDeps(cs2, testutil.NewFakeDyn(aiInfListKinds(), lwsOK))
+		probetest.FreezeNow(p2, now)
+		chk2 := NewAIInferenceLWSGuardCheck(p2).(*aiInfGuardCheck)
+		_ = probetest.Drive(t, t.Context(), p2, chk2)
 		if evicts.Load() != 0 {
 			t.Fatalf("expected 0 evictions under dry-run, got %d", evicts.Load())
 		}
@@ -354,10 +356,10 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p403 := probetest.NewCheckProber(cs403, testutil.NewFakeDyn(aiInfListKinds(), lws), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(p403.Deps, now)
-		chk403 := probetest.MustCheck[*aiInfGuardCheck](t, p403)
-		sctx := probetest.SweepCtx(ctx, chk403.Deps)
+		p403 := probetest.NewDeps(cs403, testutil.NewFakeDyn(aiInfListKinds(), lws))
+		probetest.FreezeNow(p403, now)
+		chk403 := NewAIInferenceLWSGuardCheck(p403).(*aiInfGuardCheck)
+		sctx := probetest.SweepCtx(t.Context(), chk403.Deps)
 		_ = chk403.Run(sctx)
 		if !kube.TryReserveWorkloadDisruption(sctx, g0L) {
 			t.Fatal("403 Forbidden eviction must release workload disruption slot")
@@ -387,9 +389,9 @@ func TestAIInferenceLWSGuardOptInHealAndSafety(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		pOpt := probetest.NewCheckProber(csOpt, testutil.NewFakeDyn(aiInfListKinds(), lwsA, lwsB), NewAIInferenceLWSGuardCheck)
-		probetest.FreezeNow(pOpt.Deps, now)
-		_ = probetest.RunCheck(ctx, pOpt.Deps, probetest.MustCheck[*aiInfGuardCheck](t, pOpt))
+		pOpt := probetest.NewDeps(csOpt, testutil.NewFakeDyn(aiInfListKinds(), lwsA, lwsB))
+		probetest.FreezeNow(pOpt, now)
+		_ = probetest.Drive(t, t.Context(), pOpt, NewAIInferenceLWSGuardCheck(pOpt).(*aiInfGuardCheck))
 		if len(evictedNS) != 1 || evictedNS[0] != "ml-b" {
 			t.Fatalf("expected opt-out in ml-a to continue and evict ml-b leader, got %v", evictedNS)
 		}

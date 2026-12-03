@@ -76,20 +76,22 @@ func TestKubeProxyLessClusterNoOp(t *testing.T) {
 	// 1) With PromTestServer returning empty samples:
 	srv, _ := probetest.PromTestServer(t, func(string) []probetest.PromTestSample { return nil })
 	cs := fake.NewSimpleClientset(longSvc)
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op Pass with empty PromQL and no kube-proxy pods, got %+v", res)
 	}
 
 	// 2) With unconfigured/unreachable Prom endpoint and no kube-proxy pods: still clean no-op!
 	cs2 := fake.NewSimpleClientset(longSvc)
-	p2 := probetest.NewCheckProber(cs2, nil, NewKubeProxySyncGuardCheck)
-	probetest.FreezeNow(p2.Deps, now)
-	res2 := probetest.RunCheck(ctx, p2.Deps, p2.Checks[0])
+	p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+	chkP2 := NewKubeProxySyncGuardCheck(p2)
+	probetest.FreezeNow(p2, now)
+	res2 := probetest.Drive(t, t.Context(), p2, chkP2)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected clean no-op Pass when no kube-proxy pods exist, got %+v", res2)
 	}
@@ -153,11 +155,12 @@ func TestKubeProxySignalsAndNFTCommentAuditAndCleanup(t *testing.T) {
 
 	t.Setenv(kubeProxyHealEnv, "false") // Test pure observation first
 	cs := fake.NewSimpleClientset(kp1, kp2, riskySvc, shortSvc, extNameLongSvc)
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected failures, got %+v", res)
 	}
@@ -195,14 +198,14 @@ func TestKubeProxySignalsAndNFTCommentAuditAndCleanup(t *testing.T) {
 	}
 
 	// Heal disabled -> pods untouched.
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected kp1 untouched when heal disabled: %v", err)
 	}
 
 	// Recover everything and confirm gauges clean up.
 	healthy = true
-	_ = cs.CoreV1().Services(longNS).Delete(ctx, riskySvc.Name, metav1.DeleteOptions{})
-	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	_ = cs.CoreV1().Services(longNS).Delete(t.Context(), riskySvc.Name, metav1.DeleteOptions{})
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected Pass after recovery, got %+v", res2)
 	}
@@ -246,40 +249,41 @@ func TestKubeProxyDefaultOnSustainedHealAndGuards(t *testing.T) {
 
 	// Ensure default-ON heal works without setting env var.
 	cs := fake.NewSimpleClientset(w1, w2, w3NotReady, w4, kp1, kp2, kp3, kp4Standalone)
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
 	// Sweep 1: streak=1 (< 2), must NOT bounce any pod yet.
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); err != nil {
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("sweep 1 must not bounce pod before >=2 sweeps: %v", err)
 	}
 
 	// Sweep 2 (+5m): streak=2 -> bounces at most 1 pod (worker-1, sorted first).
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected kp1 bounced on sweep 2, err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp2.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp2.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected at most 1 pod bounced per sweep, kp2 should still exist: %v", err)
 	}
 
 	// Sweep 3 (+10m): kp1 is in 30m cooldown, so kp2 on worker-2 is bounced!
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected kp2 bounced on sweep 3, err=%v", err)
 	}
 
 	// Sweep 4 (+15m): kp3 is on NotReady node and kp4 is standalone (not DS-owned) -> neither deleted!
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp3.Name, metav1.GetOptions{}); err != nil {
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp3.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("NotReady node kube-proxy pod must NOT be bounced: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp4Standalone.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp4Standalone.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("standalone kube-proxy pod must NOT be bounced: %v", err)
 	}
 
@@ -294,13 +298,14 @@ func TestKubeProxyDefaultOnSustainedHealAndGuards(t *testing.T) {
 		return nil
 	})
 	csDry := fake.NewSimpleClientset(w5, kpDry)
-	pDry := probetest.NewCheckProber(csDry, nil, NewKubeProxySyncGuardCheck)
+	pDry := probetest.NewDeps(csDry, probetest.OpDyn())
+	chkPDry := NewKubeProxySyncGuardCheck(pDry)
 	pDry.Cfg.HTTPContent.URL = srvDry.URL + "/-/healthy"
-	probetest.FreezeNow(pDry.Deps, now)
-	_ = probetest.RunCheck(ctx, pDry.Deps, pDry.Checks[0])
-	probetest.FreezeNow(pDry.Deps, now.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, pDry.Deps, pDry.Checks[0])
-	if _, err := csDry.CoreV1().Pods("kube-system").Get(ctx, kpDry.Name, metav1.GetOptions{}); err != nil {
+	probetest.FreezeNow(pDry, now)
+	_ = probetest.Drive(t, t.Context(), pDry, chkPDry)
+	probetest.FreezeNow(pDry, now.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), pDry, chkPDry)
+	if _, err := csDry.CoreV1().Pods("kube-system").Get(t.Context(), kpDry.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run pod must NOT be deleted: %v", err)
 	}
 }
@@ -331,22 +336,22 @@ func TestKubeProxySyncGuardStreaksPruneAndPodPreferAndSelfHealContinue(t *testin
 		})
 
 		cs := fake.NewSimpleClientset(w1, wGone, term, running, kpGone)
-		p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-		chk := probetest.MustCheck[*kubeProxySyncGuardCheck](t, p)
+		chk := NewKubeProxySyncGuardCheck(p).(*kubeProxySyncGuardCheck)
 
-		probetest.FreezeNow(p.Deps, now)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if chk.syncStreaks.Count("w-gone") != 1 {
 			t.Fatalf("expected w-gone streak=1, got %d", chk.syncStreaks.Count("w-gone"))
 		}
 
 		// Delete w-gone + its pod + clear stale metric -> syncStreaks must prune w-gone.
 		staleNodes = nil
-		_ = cs.CoreV1().Pods("kube-system").Delete(ctx, kpGone.Name, metav1.DeleteOptions{})
-		_ = cs.CoreV1().Nodes().Delete(ctx, wGone.Name, metav1.DeleteOptions{})
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		_ = cs.CoreV1().Pods("kube-system").Delete(t.Context(), kpGone.Name, metav1.DeleteOptions{})
+		_ = cs.CoreV1().Nodes().Delete(t.Context(), wGone.Name, metav1.DeleteOptions{})
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if chk.syncStreaks.Len() != 0 {
 			t.Fatalf("expected syncStreaks pruned for deleted node w-gone, got len=%d", chk.syncStreaks.Len())
 		}
@@ -371,18 +376,19 @@ func TestKubeProxySyncGuardStreaksPruneAndPodPreferAndSelfHealContinue(t *testin
 		})
 
 		cs := fake.NewSimpleClientset(w1, w2, kpOptOut, kpEligible)
-		p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewKubeProxySyncGuardCheck(p)
 		p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-		probetest.FreezeNow(p.Deps, now)
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-		probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		probetest.FreezeNow(p, now)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, now.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kpOptOut.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kpOptOut.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("self-heal=disabled pod must stay untouched: %v", err)
 		}
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kpEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kpEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected worker-2 kube-proxy pod bounced when worker-1 pod had self-heal=disabled, got err=%v", err)
 		}
 	})
@@ -415,17 +421,18 @@ func TestKubeProxyDualStackIdleIPv6NotStale(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(w1, w2, kp1, kp2)
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	probetest.FreezeNow(p.Deps, now)
-	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatalf("expected w-ds-2 stale to fail, got Pass")
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected w-ds-2 stale to fail on sweep 2, got Pass")
 	}
@@ -435,10 +442,10 @@ func TestKubeProxyDualStackIdleIPv6NotStale(t *testing.T) {
 	}); m != nil {
 		t.Fatalf("w-ds-1 with active IPv4 and idle IPv6 must NOT emit sync_stale, got %v", m)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("w-ds-1 kube-proxy pod must NOT be bounced when IPv4 is syncing: %v", err)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp2.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("w-ds-2 kube-proxy pod with both families stale must be bounced, got err=%v", err)
 	}
 }
@@ -457,10 +464,11 @@ func TestKubeProxySyncGuardB5HistogramQueryAndCiliumNoOp(t *testing.T) {
 
 	// Cilium kube-proxy-less cluster: 0 kube-proxy pods -> must issue 0 PromQL queries and return Pass=true.
 	cs := fake.NewSimpleClientset(probetest.ReadyWorkerNode("w-cilium", "", 0, false))
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass on kube-proxy-less cluster, got %+v", res)
 	}
@@ -485,9 +493,10 @@ func TestKubeProxySyncGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	node := probetest.ReadyWorkerNode("worker-1", "", 0, false)
 
 	// Unconfigured Prometheus -> clean skip without InfraErr.
-	pUnconf := probetest.NewCheckProber(fake.NewSimpleClientset(node, kp), nil, NewKubeProxySyncGuardCheck)
+	pUnconf := probetest.NewDeps(fake.NewSimpleClientset(node, kp), probetest.OpDyn())
+	chkPUnconf := NewKubeProxySyncGuardCheck(pUnconf)
 	pUnconf.Cfg.HTTPContent.URL = ""
-	resUnconf := probetest.RunCheck(ctx, pUnconf.Deps, pUnconf.Checks[0])
+	resUnconf := probetest.Drive(t, t.Context(), pUnconf, chkPUnconf)
 	if !resUnconf.Pass || resUnconf.Infra != nil {
 		t.Fatalf("expected clean Pass without InfraErr when Prometheus unconfigured, got %+v", resUnconf)
 	}
@@ -502,9 +511,10 @@ func TestKubeProxySyncGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 		}
 		return nil
 	})
-	p := probetest.NewCheckProber(fake.NewSimpleClientset(node, kp), nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(fake.NewSimpleClientset(node, kp), probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
-	res1 := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatal("expected initial FAIL on iptables_restore_failures")
 	}
@@ -523,11 +533,11 @@ func TestKubeProxySyncGuardPromUnconfiguredVsCircuitOpen(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctx := probetest.SweepCtx(ctx, p.Deps)
+	sctx := probetest.SweepCtx(t.Context(), p)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctx, "up{k=\""+string(rune('a'+i))+"\"}")
 	}
-	resOpen := p.Checks[0].Run(sctx)
+	resOpen := chk.Run(sctx)
 	probetest.VerifySweep(sctx)
 	if resOpen.Pass || resOpen.Infra == nil || !strings.Contains(resOpen.Infra.Error(), "prometheus circuit open") {
 		t.Fatalf("expected carried FAIL with circuit-open InfraErr, got %+v", resOpen)
@@ -560,15 +570,16 @@ func TestKubeProxySyncGuardDeletePodHealOnNodeIgnoresOtherNodeCordon(t *testing.
 	})
 
 	cs := fake.NewSimpleClientset(w1, cordonedOther, kp1)
-	p := probetest.NewCheckProber(cs, nil, NewKubeProxySyncGuardCheck)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewKubeProxySyncGuardCheck(p)
 	p.Cfg.HTTPContent.URL = srv.URL + "/-/healthy"
 
-	probetest.FreezeNow(p.Deps, now)
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now)
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), kp1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("cordon on worker-2 must NOT block DeletePodHealOnNode on worker-1, got err=%v", err)
 	}
 }

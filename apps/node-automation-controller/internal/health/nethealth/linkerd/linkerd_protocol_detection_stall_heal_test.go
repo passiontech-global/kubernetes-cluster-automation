@@ -187,7 +187,7 @@ func TestRestartStalePod(t *testing.T) {
 				cs := fake.NewSimpleClientset(sts, target, readySib)
 				testutil.EmulateEviction(cs)
 				return cs, target, []corev1.Pod{*target, *readySib}, func(d *probefw.Deps) context.Context {
-					sctx := probetest.SweepCtx(ctx, d)
+					sctx := probetest.SweepCtx(t.Context(), d)
 					if !kube.TryReserveWorkloadDisruption(sctx, readySib) {
 						t.Fatal("pre-reserve workload disruption failed")
 					}
@@ -297,7 +297,7 @@ func TestRestartStalePod(t *testing.T) {
 				sib := ownedPod("apps", "web-2", "Deployment", "web", dep.UID, true)
 				cs := fake.NewSimpleClientset(dep, target, sib)
 				return cs, target, []corev1.Pod{*target, *sib}, func(d *probefw.Deps) context.Context {
-					sctx := probetest.SweepCtx(ctx, d)
+					sctx := probetest.SweepCtx(t.Context(), d)
 					if !kube.TryReserveWorkloadDisruption(sctx, sib) {
 						t.Fatal("pre-reserve workload disruption failed")
 					}
@@ -375,15 +375,15 @@ func TestRestartStalePod(t *testing.T) {
 			}
 
 			cs, target, pods, sctxFn := tc.setup()
-			p := testProber(cs)
-			probetest.FreezeNow(p.Deps, now)
-			chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			probetest.FreezeNow(p, now)
+			chk := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 
 			var runCtx context.Context
 			if sctxFn != nil {
-				runCtx = sctxFn(p.Deps)
+				runCtx = sctxFn(p)
 			} else {
-				runCtx = probetest.SweepCtx(ctx, p.Deps)
+				runCtx = probetest.SweepCtx(t.Context(), p)
 			}
 
 			// Consume 1 grant upfront via AllowedV when budget is configured
@@ -407,7 +407,7 @@ func TestRestartStalePod(t *testing.T) {
 				t.Fatalf("ControlPlanePodHealsTotal delta = %v, want %v", healDelta, tc.wantHealDelta)
 			}
 
-			_, podErr := cs.CoreV1().Pods(target.Namespace).Get(ctx, target.Name, metav1.GetOptions{})
+			_, podErr := cs.CoreV1().Pods(target.Namespace).Get(t.Context(), target.Name, metav1.GetOptions{})
 			if tc.wantPodSurvives && podErr != nil {
 				t.Fatalf("expected pod %s/%s to survive, got err=%v", target.Namespace, target.Name, podErr)
 			}
@@ -460,18 +460,19 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 
 	cases := []struct {
 		name         string
-		setup        func(t *testing.T) (*probetest.Prober, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset)
+		setup        func(t *testing.T) (*probefw.Deps, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset)
 		wantErrDelta float64
 	}{
 		{
 			name: "cooldown_gate_skips_restart",
-			setup: func(t *testing.T) (*probetest.Prober, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
+			setup: func(t *testing.T) (*probefw.Deps, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
 				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				probetest.FreezeNow(p, now)
+				chk := chkPLinkerdProtocolDetectionStallCheck
 				ck := probefw.SelfHealKey(CheckNameLinkerdOpaqueStall, kube.PodControllerKey(pod))
 				chk.Heals.Stamp(ck, now.Add(-5*time.Minute))
 				return p, chk, pod, []corev1.Pod{*pod}, cs
@@ -479,45 +480,48 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 		},
 		{
 			name: "maintenance_hold_skips_restart",
-			setup: func(t *testing.T) (*probetest.Prober, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
+			setup: func(t *testing.T) (*probefw.Deps, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
 				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				kured := emptyDaemonSet("kube-system", "kured")
 				kured.Annotations = map[string]string{"weave.works/kured-node-lock": `{"nodeID":"w1"}`}
 				cs := fake.NewSimpleClientset(sts, pod, kured)
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				probetest.FreezeNow(p, now)
+				chk := chkPLinkerdProtocolDetectionStallCheck
 				return p, chk, pod, []corev1.Pod{*pod}, cs
 			},
 		},
 		{
 			name: "maintenance_unverifiable_inc_error",
-			setup: func(t *testing.T) (*probetest.Prober, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
+			setup: func(t *testing.T) (*probefw.Deps, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
 				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
-				p := testProber(cs)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
 				p.Dyn = nil // triggers unverifiable maintenance mutex
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+				probetest.FreezeNow(p, now)
+				chk := chkPLinkerdProtocolDetectionStallCheck
 				return p, chk, pod, []corev1.Pod{*pod}, cs
 			},
 			wantErrDelta: 1,
 		},
 		{
 			name: "budget_exhausted_skips_restart",
-			setup: func(t *testing.T) (*probetest.Prober, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
+			setup: func(t *testing.T) (*probefw.Deps, *linkerdProtocolDetectionStallCheck, *corev1.Pod, []corev1.Pod, *fake.Clientset) {
 				t.Cleanup(func() { heal.ConfigureBudget(0, 0) })
 				heal.ConfigureBudget(1, time.Hour)
 				sts := stsWithStrategy("apps", "cache", appsv1.RollingUpdateStatefulSetStrategyType)
 				pod := ownedPod("apps", "cache-0", "StatefulSet", "cache", sts.UID, true)
 				cs := fake.NewSimpleClientset(sts, pod)
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, now)
-				chk := probetest.MustCheck[*linkerdProtocolDetectionStallCheck](t, p)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPLinkerdProtocolDetectionStallCheck := NewLinkerdProtocolDetectionStallCheck(p).(*linkerdProtocolDetectionStallCheck)
+				probetest.FreezeNow(p, now)
+				chk := chkPLinkerdProtocolDetectionStallCheck
 				// Spend the sole grant upfront.
-				if ok, _ := heal.Allowed(ctx, logr.Discard(), heal.GateOpts{Verdict: p.Maintenance, CS: p.CS, Dyn: p.Dyn, Key: "spent", Cooldown: time.Minute, Now: now}); !ok {
+				if ok, _ := heal.Allowed(t.Context(), logr.Discard(), heal.GateOpts{Verdict: p.Maintenance, CS: p.CS, Dyn: p.Dyn, Key: "spent", Cooldown: time.Minute, Now: now}); !ok {
 					t.Fatal("failed to spend initial budget grant")
 				}
 				return p, chk, pod, []corev1.Pod{*pod}, cs
@@ -532,11 +536,11 @@ func TestHealLinkerdOpaquePortsGates(t *testing.T) {
 			rep := &probefw.SweepReport{}
 			driftNow := map[string][]string{}
 
-			chk.healLinkerdOpaquePorts(probetest.SweepCtx(ctx, p.Deps), logr.Discard(),
+			chk.healLinkerdOpaquePorts(probetest.SweepCtx(t.Context(), p), logr.Discard(),
 				pod, missing, now, pods, rep, driftNow)
 
 			probetest.AssertCounterDelta(t, p.Name, errBefore, tc.wantErrDelta)
-			if _, err := cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+			if _, err := cs.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 				t.Fatalf("expected pod to survive gated heal, got err=%v", err)
 			}
 			for _, a := range cs.Actions() {

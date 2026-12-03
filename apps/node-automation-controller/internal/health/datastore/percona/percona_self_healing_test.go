@@ -38,11 +38,11 @@ func TestCheckPerconaClusterQuorum(t *testing.T) {
 		"status", "state")
 	_ = unstructured.SetNestedField(ready.Object, int64(2),
 		"status", "postgres", "ready")
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(
 		errCluster, paused, ready))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewPerconaQuorumCheck(p))
 	if res.Pass {
 		t.Fatal("error-state cluster must FAIL")
 	}
@@ -67,10 +67,10 @@ func TestCheckPerconaClusterQuorumReadyZero(t *testing.T) {
 	_ = unstructured.SetNestedField(pg.Object, "ready", "status", "state")
 	_ = unstructured.SetNestedField(pg.Object, int64(0),
 		"status", "postgres", "ready")
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(pxc, pg))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(pxc, pg))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewPerconaQuorumCheck(p))
 	if res.Pass {
 		t.Fatal("ready<1 clusters must FAIL")
 	}
@@ -87,15 +87,16 @@ func TestCheckPerconaClusterQuorumInitializing(t *testing.T) {
 		"PerconaXtraDBCluster", "db", "pxc", 3, 3)
 	_ = unstructured.SetNestedField(init.Object, "initializing",
 		"status", "state")
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(init))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(init))
+	chk := NewPerconaQuorumCheck(p).(*perconaQuorumCheck)
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("fresh initializing must pass: %+v", res)
 	}
 	// 31m later — still initializing → FAIL.
 	p.Now = func() time.Time { return base.Add(31 * time.Minute) }
-	if res := probetest.MustCheck[*perconaQuorumCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("initializing >30m must FAIL")
 	}
 }

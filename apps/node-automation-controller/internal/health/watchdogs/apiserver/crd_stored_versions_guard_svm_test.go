@@ -66,12 +66,12 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 
 		dyn := testutil.NewDynamicClientWithCRDs(svmFailed, svmTimeout, svmRVStuck, svmDone)
 		cs := fake.NewSimpleClientset()
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
-
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCrdStoredVerCheck
 		// Sweep 1 & 2: svm-fail & svm-timeout flagged immediately; svm-rv needs 3 unchanged RV sweeps.
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatalf("expected FAIL for failed and timed-out SVMs, got %+v", res1)
 		}
@@ -79,12 +79,12 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 			map[string]string{"name": "svm-rv", "resource": "batch/jobs", "reason": svmReasonRVStalled}); g != nil {
 			t.Fatalf("svm-rv should not flag on sweep 1, got %v", g)
 		}
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		// Sweep 3: svm-rv unchanged for 3 sweeps -> flagged!
-		probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(10*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
 		for _, tc := range []struct{ name, res, reason string }{
 			{"svm-fail", "apps/deployments", svmReasonFailed},
@@ -112,24 +112,24 @@ func TestCRDStoredVersionsGuard_StorageVersionMigration(t *testing.T) {
 		svmPerm := makeTestSVM("svm-perm", "u-p1", "12", "apps", "deployments", base.Add(-5*time.Minute), "Failed", "True", "Forbidden", "RBAC forbidden")
 		dyn := testutil.NewDynamicClientWithCRDs(svmTransient, svmPerm)
 		cs := fake.NewSimpleClientset()
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*crdStoredVerCheck](t, p)
+		p := probetest.NewDeps(cs, dyn)
+		chkPCrdStoredVerCheck := NewCRDStoredVersionsGuardCheck(p).(*crdStoredVerCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPCrdStoredVerCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
-
-		recreated, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(ctx, "svm-retry", metav1.GetOptions{})
+		recreated, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-retry", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("expected recreated svm-retry, err=%v", err)
 		}
 		if recreated.GetUID() == "u-r1" {
 			t.Fatalf("expected new SVM without old UID u-r1 after delete+recreate")
 		}
-		permObj, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(ctx, "svm-perm", metav1.GetOptions{})
+		permObj, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "svm-perm", metav1.GetOptions{})
 		if err != nil || permObj.GetUID() != "u-p1" {
 			t.Fatalf("permanent failure SVM must not be retried, err=%v uid=%v", err, permObj.GetUID())
 		}
-		if _, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(ctx, "missing", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := dyn.Resource(kube.GVRStorageVersionMigrationV1Beta1).Get(t.Context(), "missing", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("sanity notfound err=%v", err)
 		}
 	})

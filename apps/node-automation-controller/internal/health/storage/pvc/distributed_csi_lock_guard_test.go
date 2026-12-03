@@ -91,16 +91,16 @@ func TestDistributedCSILockGuardFailClosedWhenOldNodeAlive(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(oldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on RBD exclusive lock, got %+v", res)
 	}
 	// Strictly fail-closed: old node w-old is alive -> csi-rbdplugin must NOT be deleted!
-	if got, err := cs.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err != nil || got == nil {
+	if got, err := cs.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-new", metav1.GetOptions{}); err != nil || got == nil {
 		t.Fatalf("must fail-closed when old node is alive, got err=%v", err)
 	}
 }
@@ -177,18 +177,18 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	dyn := testutil.NewFakeDyn(kinds, lhVol)
 	cs := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
 
-	p := testProberDyn(cs, dyn)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	probetest.FreezeNow(p, base)
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 	if !chk.healEnabled {
 		t.Fatal("expected NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED default true")
 	}
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on RBD lock and faulted Longhorn volume, got %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-new", metav1.GetOptions{}); err == nil {
 		t.Fatalf("expected csi-rbdplugin-new to be deleted when old node is out-of-service")
 	}
 	gLH := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
@@ -204,17 +204,17 @@ func TestDistributedCSILockGuardBouncesWhenOldNodeFencedAndDetectsLonghorn(t *te
 	// Verify explicit opt-out via "false" skips bounce even when old node is fenced.
 	t.Setenv("NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED", "false")
 	csDis := fake.NewSimpleClientset(fencedOldNode, newNode, pvcObj, va, stuckPod, rbdPlugin, ev)
-	pDis := testProberDyn(csDis, testutil.NewFakeDyn(kinds))
-	probetest.FreezeNow(pDis.Deps, base)
-	chkDis := probetest.MustCheck[*distCSILockGuardCheck](t, pDis)
+	pDis := probetest.NewDeps(csDis, testutil.NewFakeDyn(kinds))
+	probetest.FreezeNow(pDis, base)
+	chkDis := NewDistributedCSILockGuard(pDis).(*distCSILockGuardCheck)
 	if chkDis.healEnabled {
 		t.Fatal("expected healEnabled=false when NODE_AUTOMATION_DISTRIBUTED_CSI_HEAL_ENABLED=false")
 	}
-	resDis := probetest.RunCheck(ctx, pDis.Deps, chkDis)
+	resDis := probetest.Drive(t, t.Context(), pDis, chkDis)
 	if resDis.Pass {
 		t.Fatal("expected FAIL on RBD lock even when heal opted out")
 	}
-	if _, err := csDis.CoreV1().Pods("rook-ceph").Get(ctx, "csi-rbdplugin-new", metav1.GetOptions{}); err != nil {
+	if _, err := csDis.CoreV1().Pods("rook-ceph").Get(t.Context(), "csi-rbdplugin-new", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected csi-rbdplugin-new preserved when opted out via false, got err=%v", err)
 	}
 }
@@ -254,27 +254,27 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 		}
 		return false, nil, nil
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
 	// Sweep 1 at base: pod <10m old -> seeds firstSeen["rbd/db/pg-0"] = base.
-	probetest.FreezeNow(p.Deps, base)
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("sweep 1 expected Pass while seeding 10m timer, got %+v", res)
 	}
 
 	// Sweep 2 at +5m: transient AllEvents error must preserve "rbd/db/pg-0" in firstSeen.
 	failEvents = true
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Infra == nil {
 		t.Fatalf("sweep 2 expected Infra error on events list failure")
 	}
 
 	// Sweep 3 at +11m: events recover -> 10m timer must fire immediately without resetting!
 	failEvents = false
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if res3.Pass {
 		t.Fatalf("sweep 3 expected FAIL once 10m persisted across transient events error")
 	}
@@ -286,8 +286,8 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 
 	// Sweep 4 at +12m: another transient AllEvents error must carry active ceph_rbd_locked gauge.
 	failEvents = true
-	probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
-	res4 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(12*time.Minute))
+	res4 := probetest.Drive(t, t.Context(), p, chk)
 	if res4.Pass || res4.Infra == nil {
 		t.Fatalf("sweep 4 expected FAIL+Infra (carried ceph_rbd_locked gauge), got %+v", res4)
 	}
@@ -300,8 +300,8 @@ func TestDistributedCSILockGuardCarriesRBDAndPreservesTimerOnEventsError(t *test
 
 func TestDistributedCSILockGuardCephClusterHealthCleanNoOpWhenAbsent(t *testing.T) {
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
-	res := probetest.RunCheck(ctx, p.Deps, probetest.MustCheck[*distCSILockGuardCheck](t, p))
+	p := probetest.NewDeps(cs, testutil.NewFakeDyn(testutil.DynListKinds()))
+	res := probetest.Drive(t, t.Context(), p, NewDistributedCSILockGuard(p).(*distCSILockGuardCheck))
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass when CephCluster CRD and Prom metrics absent, got %+v", res)
 	}
@@ -361,14 +361,14 @@ func TestDistributedCSILockGuardCephClusterHealthAndPromQL(t *testing.T) {
 	kinds[distCSIGVRCephCluster] = "CephClusterList"
 	dyn := testutil.NewFakeDyn(kinds, cephErr, cephWarn)
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
+	p := probetest.NewDeps(cs, dyn)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
 	// Sweep 1 at base: HEALTH_ERR + PromQL signals fire immediately; HEALTH_WARN only seeds 15m timer.
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass || res1.Infra != nil {
 		t.Fatalf("expected FAIL on HEALTH_ERR + Ceph PromQL signals, got %+v", res1)
 	}
@@ -388,14 +388,14 @@ func TestDistributedCSILockGuardCephClusterHealthAndPromQL(t *testing.T) {
 		t.Fatalf("HEALTH_WARN <15m must not emit yet, got %v", g)
 	}
 
-	evs, err := cs.EventsV1().Events("rook-ceph").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("rook-ceph").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) == 0 || evs.Items[0].Reason != distCSICephEventReason {
 		t.Fatalf("expected CephClusterDegraded Warning Event, got %+v (err=%v)", evs, err)
 	}
 
 	// Sweep 2 at +16m: HEALTH_WARN now sustained >=15m -> emits health_warn.
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected FAIL with sustained HEALTH_WARN >=15m")
 	}
@@ -428,22 +428,22 @@ func TestDistributedCSICephWarnFirstSeenPreservedOnCRScanError(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset()
-	p := testProberDyn(cs, dyn)
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
 	// Sweep 1 at base: seeds ceph-warn/rook-ceph/ceph-warn timer.
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Sweep 2 at +5m: transient list cephclusters failure must NOT wipe ceph-warn/ timer.
 	failCeph = true
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Sweep 3 at +16m: list recovers -> timer persisted, immediately flags health_warn.
 	failCeph = false
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL with preserved ceph-warn timer at +16m, got %+v", res)
 	}
@@ -473,13 +473,13 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 		t.Cleanup(srv.Close)
 
 		cs := fake.NewSimpleClientset(sc)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base)
+		chk := chkPDistCSILockGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on PG inactive")
 		}
@@ -523,14 +523,14 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 			return false, nil, nil
 		})
 
-		p := testProber(cs)
-		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
-
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
+		chk := chkPDistCSILockGuardCheck
 		// Sweep 1 (seed firstSeen), Sweep 2 (+16m -> emits rbd/ gauge).
-		probetest.FreezeNow(p.Deps, base)
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
-		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base)
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass {
 			t.Fatal("expected FAIL at +16m for RBD lock")
 		}
@@ -541,8 +541,8 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 
 		// Sweep 3 (+20m): 403 on events must carry rbd/ gauge & preserve rbd/ firstSeen.
 		forbidEvents = true
-		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if g := probetest.FindMetric(t, "node_automation_distributed_csi_lock_wedged",
 			map[string]string{"namespace": "db", "kind": "Pod", "name": "pg-b15-0", "reason": distCSIReasonCephRBDLocked}); g == nil || g.GetGauge().GetValue() != 1 {
 			t.Fatalf("403 on AllEvents must carry held rbd/ gauge=1, got %v", g)
@@ -562,12 +562,12 @@ func TestDistributedCSI_B7LabelPriority_B15Events403_CephPresenceGate(t *testing
 		t.Cleanup(srv.Close)
 
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDistCSILockGuardCheck := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		chk := chkPDistCSILockGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass without Ceph, got %+v", res)
 		}
@@ -617,19 +617,19 @@ func TestDistributedCSILockGuard403DeleteRefundsBudgetAndSkipsIncError(t *testin
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pluginPod.Name, errors.New("forbidden"))
 	})
 
-	p := testProber(cs)
-	chk := probetest.MustCheck[*distCSILockGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewDistributedCSILockGuard(p).(*distCSILockGuardCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	t2 := base.Add(16 * time.Minute)
-	probetest.FreezeNow(p.Deps, t2)
+	probetest.FreezeNow(p, t2)
 	beforeErrs := probetest.CounterSnapshot(t, p.Name)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
-	if proceed, _ := p.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: t2}); !proceed {
+	if proceed, _ := p.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: t2}); !proceed {
 		t.Fatal("403 Forbidden on DeletePod must refund fleet budget grant")
 	}
 }

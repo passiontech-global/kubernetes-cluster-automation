@@ -108,13 +108,11 @@ func TestIngressNginxRetirementGuardAutoSkipAndNegatives(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ingressNginxDetectedGauge.Reset()
 			cs := fake.NewSimpleClientset(tc.objs...)
-			p := testProber(cs)
-			probetest.FreezeNow(p.Deps, base)
-			chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			probetest.FreezeNow(p, base)
+			chk := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
 
-			sctx := probetest.SweepCtx(ctx, chk.Deps)
-			res := chk.Run(sctx)
-			probetest.VerifySweep(sctx)
+			res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 			if !res.Pass || res.Infra != nil {
 				t.Fatalf("Run = %+v, want Pass=true Infra=nil", res)
 			}
@@ -181,13 +179,11 @@ func TestIngressNginxRetirementGuardDetectionEventsAndPruning(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(objs...)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
 
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 	}
@@ -208,49 +204,43 @@ func TestIngressNginxRetirementGuardDetectionEventsAndPruning(t *testing.T) {
 	}
 
 	// Verify cluster-scoped IngressClass event landed in "default" namespace.
-	defEvs, err := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	defEvs, err := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(defEvs.Items) != 1 || defEvs.Items[0].Reason != ingressNginxEventReason ||
 		defEvs.Items[0].Regarding.Kind != "IngressClass" {
 		t.Fatalf("default namespace IngressClass events = %+v (err=%v)", defEvs.Items, err)
 	}
-	appsEvs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	appsEvs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(appsEvs.Items) != 3 {
 		t.Fatalf("apps namespace Ingress events = %d, want 3", len(appsEvs.Items))
 	}
 
 	// Cooldown suppresses duplicate events within 6h.
-	probetest.FreezeNow(p.Deps, base.Add(time.Hour))
-	sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-	_ = chk.Run(sctx2)
-	probetest.VerifySweep(sctx2)
-	defEvs2, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	probetest.FreezeNow(p, base.Add(time.Hour))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	defEvs2, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if len(defEvs2.Items) != 1 {
 		t.Fatalf("expected cooldown dedup on default events, got %d", len(defEvs2.Items))
 	}
 
 	// After 6h cooldown expires, events fire again.
-	probetest.FreezeNow(p.Deps, base.Add(ingressNginxEventCooldown))
-	sctx3 := probetest.SweepCtx(ctx, chk.Deps)
-	_ = chk.Run(sctx3)
-	probetest.VerifySweep(sctx3)
-	defEvs3, _ := cs.EventsV1().Events("default").List(ctx, metav1.ListOptions{})
+	probetest.FreezeNow(p, base.Add(ingressNginxEventCooldown))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+	defEvs3, _ := cs.EventsV1().Events("default").List(t.Context(), metav1.ListOptions{})
 	if len(defEvs3.Items) != 2 {
 		t.Fatalf("expected 2nd event after 6h cooldown, got %d", len(defEvs3.Items))
 	}
 
 	// Delete all detected resources -> Pass=true and gauges pruned back to 0.
-	_ = cs.CoreV1().Pods("ingress-nginx").Delete(ctx, "ctrl-lbl", metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("ingress-nginx").Delete(ctx, "ctrl-app", metav1.DeleteOptions{})
-	_ = cs.CoreV1().Pods("kube-system").Delete(ctx, "ctrl-img", metav1.DeleteOptions{})
-	_ = cs.NetworkingV1().IngressClasses().Delete(ctx, customIC, metav1.DeleteOptions{})
-	_ = cs.NetworkingV1().Ingresses("apps").Delete(ctx, "ing-class", metav1.DeleteOptions{})
-	_ = cs.NetworkingV1().Ingresses("apps").Delete(ctx, "ing-legacy", metav1.DeleteOptions{})
-	_ = cs.NetworkingV1().Ingresses("apps").Delete(ctx, "ing-default", metav1.DeleteOptions{})
-	p.InvalidatePods(ctx)
+	_ = cs.CoreV1().Pods("ingress-nginx").Delete(t.Context(), "ctrl-lbl", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("ingress-nginx").Delete(t.Context(), "ctrl-app", metav1.DeleteOptions{})
+	_ = cs.CoreV1().Pods("kube-system").Delete(t.Context(), "ctrl-img", metav1.DeleteOptions{})
+	_ = cs.NetworkingV1().IngressClasses().Delete(t.Context(), customIC, metav1.DeleteOptions{})
+	_ = cs.NetworkingV1().Ingresses("apps").Delete(t.Context(), "ing-class", metav1.DeleteOptions{})
+	_ = cs.NetworkingV1().Ingresses("apps").Delete(t.Context(), "ing-legacy", metav1.DeleteOptions{})
+	_ = cs.NetworkingV1().Ingresses("apps").Delete(t.Context(), "ing-default", metav1.DeleteOptions{})
+	p.InvalidatePods(t.Context())
 
-	sctx4 := probetest.SweepCtx(ctx, chk.Deps)
-	res4 := chk.Run(sctx4)
-	probetest.VerifySweep(sctx4)
+	res4 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res4.Pass || res4.Infra != nil {
 		t.Fatalf("post-cleanup Run = %+v, want Pass=true Infra=nil", res4)
 	}
@@ -292,14 +282,12 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 					},
 				}
 				cs := fake.NewSimpleClientset(ic, ing)
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, base)
-				chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+				probetest.FreezeNow(p, base)
+				chk := chkPIngressNginxRetirementGuardCheck
 				// First sweep populates gauge ledger for IngressClass and Ingress.
-				sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-				res1 := chk.Run(sctx1)
-				probetest.VerifySweep(sctx1)
+				res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if res1.Pass {
 					t.Fatal("expected initial sweep to detect resources")
 				}
@@ -311,9 +299,7 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 				cs.PrependReactor("list", "ingresses", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, errCase.err
 				})
-				sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-				res2 := chk.Run(sctx2)
-				probetest.VerifySweep(sctx2)
+				res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if res2.Pass || res2.Infra != nil || res2.Why == "" {
 					t.Fatalf("skipped 403/404 Run with held gauges = %+v, want Pass=false Why!=empty Infra=nil", res2)
 				}
@@ -334,20 +320,16 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 			Spec:       networkingv1.IngressClassSpec{Controller: ingressNginxControllerName},
 		}
 		cs := fake.NewSimpleClientset(ic)
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-
-		sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-		_ = chk.Run(sctx1)
-		probetest.VerifySweep(sctx1)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPIngressNginxRetirementGuardCheck
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 		cs.PrependReactor("list", "ingressclasses", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewGenericServerResponse(http.StatusInternalServerError, "list", schema.GroupResource{Resource: "ingressclasses"}, "", "boom", 0, false)
 		})
-		sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-		res2 := chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res2.Pass || res2.Infra == nil {
 			t.Fatalf("expected Infra error on 500, got %+v", res2)
 		}
@@ -362,11 +344,10 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 		cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("pods unavailable")
 		})
-		p := testProber(cs)
-		chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+		chk := chkPIngressNginxRetirementGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || res.Infra == nil {
 			t.Fatalf("expected Infra error on pods list failure, got %+v", res)
 		}
@@ -379,14 +360,12 @@ func TestIngressNginxRetirementGuardErrorsAnd403(t *testing.T) {
 		cs2.PrependReactor("create", "events", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("events 403")
 		})
-		p2 := testProber(cs2)
-		probetest.FreezeNow(p2.Deps, base)
-		chk2 := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p2)
-		before := probetest.CounterSnapshot(t, p2.Deps.Name)
-		sctx2 := probetest.SweepCtx(ctx, chk2.Deps)
-		res2 := chk2.Run(sctx2)
-		probetest.VerifySweep(sctx2)
-		probetest.AssertCounterDelta(t, p2.Deps.Name, before, 0)
+		p2 := probetest.NewDeps(cs2, probetest.OpDyn())
+		probetest.FreezeNow(p2, base)
+		chk2 := NewIngressNginxRetirementGuardCheck(p2).(*ingressNginxRetirementGuardCheck)
+		before := probetest.CounterSnapshot(t, p2.Name)
+		res2 := probetest.Drive(t, t.Context(), chk2.Deps, chk2)
+		probetest.AssertCounterDelta(t, p2.Name, before, 0)
 		if res2.Pass || res2.Infra != nil {
 			t.Fatalf("Run with event create failure = %+v, want Pass=false Infra=nil", res2)
 		}
@@ -449,13 +428,11 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 					return true, nil, tc.err
 				})
 
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, base)
-				chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-
-				sctx := probetest.SweepCtx(ctx, chk.Deps)
-				res := chk.Run(sctx)
-				probetest.VerifySweep(sctx)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+				probetest.FreezeNow(p, base)
+				chk := chkPIngressNginxRetirementGuardCheck
+				res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 				if res.Pass != tc.wantPass {
 					t.Fatalf("Pass = %v, want %v (res=%+v)", res.Pass, tc.wantPass, res)
@@ -471,7 +448,7 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 						t.Fatalf("Ingress/apps/%s gauge = %v, want 0", ingName, v)
 					}
 				}
-				evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+				evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 				if err != nil {
 					t.Fatalf("list events: %v", err)
 				}
@@ -502,13 +479,11 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "ingressclasses"}, "", errors.New("forbidden"))
 		})
 
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-
-		sctx := probetest.SweepCtx(ctx, chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPIngressNginxRetirementGuardCheck
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || res.Infra != nil {
 			t.Fatalf("Run = %+v, want Pass=false Infra=nil", res)
 		}
@@ -569,14 +544,12 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 						Spec:       networkingv1.IngressSpec{IngressClassName: &nginxName},
 					},
 				)
-				p := testProber(cs)
-				probetest.FreezeNow(p.Deps, base)
-				chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
-
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chkPIngressNginxRetirementGuardCheck := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
+				probetest.FreezeNow(p, base)
+				chk := chkPIngressNginxRetirementGuardCheck
 				// Sweep 1: healthy list populates held gauges for custom-nginx, uses-custom, uses-default.
-				sctx1 := probetest.SweepCtx(ctx, chk.Deps)
-				res1 := chk.Run(sctx1)
-				probetest.VerifySweep(sctx1)
+				res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if res1.Pass || res1.Infra != nil {
 					t.Fatalf("Sweep 1 = %+v, want Pass=false Infra=nil", res1)
 				}
@@ -589,16 +562,14 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 				if v := ptestutil.ToFloat64(ingressNginxDetectedGauge.WithLabelValues("Ingress", "apps", "uses-other-nginx")); v != 0 {
 					t.Fatalf("Sweep 1 uses-other-nginx gauge = %v, want 0", v)
 				}
-				evsBefore, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+				evsBefore, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 
 				// Sweep 2: IngressClasses fails while Ingresses succeeds.
 				cs.PrependReactor("list", "ingressclasses", func(ktesting.Action) (bool, runtime.Object, error) {
 					return true, nil, tc.err
 				})
-				probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-				sctx2 := probetest.SweepCtx(ctx, chk.Deps)
-				res2 := chk.Run(sctx2)
-				probetest.VerifySweep(sctx2)
+				probetest.FreezeNow(p, base.Add(time.Minute))
+				res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 				if res2.Pass {
 					t.Fatalf("Sweep 2 Pass = true, want false while held gauges carried (res=%+v)", res2)
@@ -621,17 +592,15 @@ func TestIngressNginxRetirementGuardIngressClassFailureWithIngressesSucceeding(t
 				if v := ptestutil.ToFloat64(ingressNginxDetectedGauge.WithLabelValues("Ingress", "apps", "uses-other-nginx")); v != 0 {
 					t.Fatalf("Sweep 2 uses-other-nginx gauge = %v, want 0 (false positive)", v)
 				}
-				evsAfter, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+				evsAfter, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 				if len(evsAfter.Items) != len(evsBefore.Items) {
 					t.Fatalf("Sweep 2 emitted unexpected Warning Events: before=%d after=%d", len(evsBefore.Items), len(evsAfter.Items))
 				}
 
 				// Sweep 3: deleting uses-custom while IngressClasses still fails prunes uses-custom to 0, keeps uses-default at 1.
-				_ = cs.NetworkingV1().Ingresses("apps").Delete(ctx, "uses-custom", metav1.DeleteOptions{})
-				probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
-				sctx3 := probetest.SweepCtx(ctx, chk.Deps)
-				_ = chk.Run(sctx3)
-				probetest.VerifySweep(sctx3)
+				_ = cs.NetworkingV1().Ingresses("apps").Delete(t.Context(), "uses-custom", metav1.DeleteOptions{})
+				probetest.FreezeNow(p, base.Add(2*time.Minute))
+				_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 				if v := ptestutil.ToFloat64(ingressNginxDetectedGauge.WithLabelValues("Ingress", "apps", "uses-custom")); v != 0 {
 					t.Fatalf("Sweep 3 deleted uses-custom gauge = %v, want 0", v)
 				}
@@ -648,13 +617,11 @@ func TestIngressNginxRetirementGuardListOptions(t *testing.T) {
 	fakeCS := fake.NewSimpleClientset()
 	recCS := &listOptsRecordingCS{Interface: fakeCS}
 
-	p := testProber(fakeCS)
-	p.Deps.CS = recCS
-	chk := probetest.MustCheck[*ingressNginxRetirementGuardCheck](t, p)
+	p := probetest.NewDeps(fakeCS, probetest.OpDyn())
+	p.CS = recCS
+	chk := NewIngressNginxRetirementGuardCheck(p).(*ingressNginxRetirementGuardCheck)
 
-	sctx := probetest.SweepCtx(ctx, chk.Deps)
-	res := chk.Run(sctx)
-	probetest.VerifySweep(sctx)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("Run = %+v, want Pass=true Infra=nil", res)
 	}

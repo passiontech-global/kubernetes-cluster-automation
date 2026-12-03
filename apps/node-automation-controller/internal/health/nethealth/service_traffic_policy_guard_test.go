@@ -106,16 +106,16 @@ func TestServiceTrafficPolicyLocalConcentrationAndUnschedulable(t *testing.T) {
 
 	// Note: esConc has a Terminating endpoint without TargetRef.Kind=="Pod", so Pods is not touched either.
 	cs := fake.NewSimpleClientset(svcConc, svcDraining, svcCluster, n1, n2, esConc, esDraining, esCluster)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("t=0s must arm inside 10m window, got %+v", res)
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now.Add(11*time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("t=11m expected failure for single_node_concentration and all_ready_on_unschedulable")
 	}
@@ -131,12 +131,12 @@ func TestServiceTrafficPolicyLocalConcentrationAndUnschedulable(t *testing.T) {
 
 	// Spread api-lb to w-2 (schedulable) and un-drain w-2 -> both must recover and delete series.
 	n2.Spec.Unschedulable = false
-	_, _ = cs.CoreV1().Nodes().Update(ctx, n2, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Nodes().Update(t.Context(), n2, metav1.UpdateOptions{})
 	esConc.Endpoints[1].NodeName = ptr.To("w-2")
-	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(ctx, esConc, metav1.UpdateOptions{})
+	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(t.Context(), esConc, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered sweep must pass: %+v", res)
 	}
 	if _, ok := trafficPolicyDegradedSeries(t, "prod", "api-lb", "single_node_concentration"); ok {
@@ -194,11 +194,11 @@ func TestServiceTrafficPolicyStuckTerminatingEndpoints(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(svcMissing, svcUID, svcLongGrace, svcStuck, podUIDMismatch, podGraceOK, podStuck, es1, es2, es3, es4)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("expected failure for stuck terminating endpoints")
 	}
@@ -215,8 +215,8 @@ func TestServiceTrafficPolicyStuckTerminatingEndpoints(t *testing.T) {
 		t.Fatal("pod still within terminationGracePeriodSeconds+60s must not be flagged")
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(stuckTerminatingMissingMinAge+time.Second))
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now.Add(stuckTerminatingMissingMinAge+time.Second))
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res2.Pass {
 		t.Fatal("expected failure after 2m missing-pod window")
 	}
@@ -225,10 +225,10 @@ func TestServiceTrafficPolicyStuckTerminatingEndpoints(t *testing.T) {
 	}
 
 	// Clean up stuck slices -> series must be deleted.
-	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(ctx, "es-missing", metav1.DeleteOptions{})
-	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(ctx, "es-uid", metav1.DeleteOptions{})
-	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(ctx, "es-stuck", metav1.DeleteOptions{})
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(t.Context(), "es-missing", metav1.DeleteOptions{})
+	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(t.Context(), "es-uid", metav1.DeleteOptions{})
+	_ = cs.DiscoveryV1().EndpointSlices("apps").Delete(t.Context(), "es-stuck", metav1.DeleteOptions{})
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("cleaned sweep must pass: %+v", res)
 	}
 	for _, svcName := range []string{"svc-missing", "svc-uid", "svc-stuck"} {
@@ -309,11 +309,11 @@ func TestServiceTrafficPolicyPassivePreStopAnd403GracefulSkip(t *testing.T) {
 		return true, nil, errors.New("pods must not be listed when no endpoint lacks NodeName or is Terminating")
 	})
 	dyn := probetest.OpDyn(route)
-	p := testProberDyn(cs, dyn)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("missing_prestop is PASSIVE-ONLY and must pass with nil Infra, got %+v", res)
 	}
@@ -337,7 +337,7 @@ func TestServiceTrafficPolicyPassivePreStopAnd403GracefulSkip(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"}, "", errors.New("forbidden"))
 	})
 	chk.Dyn = dyn403
-	res403 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res403 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res403.Pass || res403.Infra != nil {
 		t.Fatalf("403 on Ingress/HTTPRoute must pass with nil Infra, got %+v", res403)
 	}
@@ -381,11 +381,11 @@ func TestServiceTrafficPolicyPreStopPrunesRecoveredScaledDeletedUnder403(t *test
 	dyn403.PrependReactor("list", "httproutes", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"}, "", errors.New("forbidden"))
 	})
-	p := testProberDyn(cs, dyn403)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, dyn403)
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("sweep 1 must pass with nil Infra, got %+v", res)
 	}
 	for _, depName := range []string{"lb-prestop", "lb-scale", "lb-del"} {
@@ -398,19 +398,19 @@ func TestServiceTrafficPolicyPreStopPrunesRecoveredScaledDeletedUnder403(t *test
 	// - lb-prestop adds preStop
 	// - lb-scale scales down to 1 replica
 	// - lb-del is deleted
-	uPreStop, _ := cs.AppsV1().Deployments("web").Get(ctx, "lb-prestop", metav1.GetOptions{})
+	uPreStop, _ := cs.AppsV1().Deployments("web").Get(t.Context(), "lb-prestop", metav1.GetOptions{})
 	uPreStop.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
 		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}},
 	}
-	_, _ = cs.AppsV1().Deployments("web").Update(ctx, uPreStop, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("web").Update(t.Context(), uPreStop, metav1.UpdateOptions{})
 
-	uScale, _ := cs.AppsV1().Deployments("web").Get(ctx, "lb-scale", metav1.GetOptions{})
+	uScale, _ := cs.AppsV1().Deployments("web").Get(t.Context(), "lb-scale", metav1.GetOptions{})
 	uScale.Spec.Replicas = ptr.To(int32(1))
-	_, _ = cs.AppsV1().Deployments("web").Update(ctx, uScale, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("web").Update(t.Context(), uScale, metav1.UpdateOptions{})
 
-	_ = cs.AppsV1().Deployments("web").Delete(ctx, "lb-del", metav1.DeleteOptions{})
+	_ = cs.AppsV1().Deployments("web").Delete(t.Context(), "lb-del", metav1.DeleteOptions{})
 
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("sweep 2 must pass with nil Infra, got %+v", res)
 	}
 	for _, depName := range []string{"lb-prestop", "lb-scale", "lb-del"} {
@@ -448,11 +448,11 @@ func TestServiceTrafficPolicyIngressCRDAbsentDoesNotPinPreStop(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(svcIng, depIng, ing)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
-	probetest.FreezeNow(p.Deps, now)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("sweep 1 must pass with nil Infra, got %+v", res)
 	}
 	if v, ok := workloadMissingPreStopSeries(t, "web", "dep-ing-absent"); !ok || v != 1 {
@@ -463,7 +463,7 @@ func TestServiceTrafficPolicyIngressCRDAbsentDoesNotPinPreStop(t *testing.T) {
 	cs.PrependReactor("list", "ingresses", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "networking.k8s.io", Resource: "ingresses"}, "")
 	})
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass || res.Infra != nil {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass || res.Infra != nil {
 		t.Fatalf("sweep 2 must pass with nil Infra, got %+v", res)
 	}
 	if _, ok := workloadMissingPreStopSeries(t, "web", "dep-ing-absent"); ok {
@@ -499,16 +499,16 @@ func TestServiceTrafficPolicyDualStackSingleReplicaNoFalsePositive(t *testing.T)
 	esV6.AddressType = discoveryv1.AddressTypeIPv6
 
 	cs := fake.NewSimpleClientset(svc, n1, n2, esV4, esV6)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*serviceTrafficPolicyGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewServiceTrafficPolicyGuardCheck(p).(*serviceTrafficPolicyGuardCheck)
 
 	// 1 Pod on 1 node across IPv4+IPv6 slices must NEVER trigger single_node_concentration.
-	probetest.FreezeNow(p.Deps, now)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("t=0s expected PASS for single dual-stack Pod, got %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, now.Add(11*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now.Add(11*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("t=11m expected PASS (no dual-stack false positive), got %+v", res)
 	}
 	if _, ok := trafficPolicyDegradedSeries(t, "prod", "dual-lb", "single_node_concentration"); ok {
@@ -530,15 +530,15 @@ func TestServiceTrafficPolicyDualStackSingleReplicaNoFalsePositive(t *testing.T)
 	}
 	esV4.Endpoints = append(esV4.Endpoints, epDual1V4)
 	esV6.Endpoints = append(esV6.Endpoints, epDual1V6)
-	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(ctx, esV4, metav1.UpdateOptions{})
-	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(ctx, esV6, metav1.UpdateOptions{})
+	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(t.Context(), esV4, metav1.UpdateOptions{})
+	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(t.Context(), esV6, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(12*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	probetest.FreezeNow(p, now.Add(12*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("t=12m must arm inside 10m window, got %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, now.Add(23*time.Minute))
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	probetest.FreezeNow(p, now.Add(23*time.Minute))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("t=23m expected failure when 2 distinct dual-stack Pods are co-located on 1 node")
 	}
@@ -549,10 +549,10 @@ func TestServiceTrafficPolicyDualStackSingleReplicaNoFalsePositive(t *testing.T)
 	// Spread dual-1 to w-2 -> recovers and prunes series.
 	esV4.Endpoints[1].NodeName = ptr.To("w-2")
 	esV6.Endpoints[1].NodeName = ptr.To("w-2")
-	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(ctx, esV4, metav1.UpdateOptions{})
-	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(ctx, esV6, metav1.UpdateOptions{})
-	probetest.FreezeNow(p.Deps, now.Add(24*time.Minute))
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(t.Context(), esV4, metav1.UpdateOptions{})
+	_, _ = cs.DiscoveryV1().EndpointSlices("prod").Update(t.Context(), esV6, metav1.UpdateOptions{})
+	probetest.FreezeNow(p, now.Add(24*time.Minute))
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("recovered dual-stack sweep must pass: %+v", res)
 	}
 	if _, ok := trafficPolicyDegradedSeries(t, "prod", "dual-lb", "single_node_concentration"); ok {
@@ -593,7 +593,7 @@ func TestServiceTrafficPolicyGuardIngressListUsesResourceVersionZero(t *testing.
 	rec := &stpListOptsCS{Interface: rawCS}
 	d := probetest.NewDeps(rec, probetest.OpDyn())
 	chk := NewServiceTrafficPolicyGuardCheck(d)
-	res := chk.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("unexpected check result: %+v", res)
 	}

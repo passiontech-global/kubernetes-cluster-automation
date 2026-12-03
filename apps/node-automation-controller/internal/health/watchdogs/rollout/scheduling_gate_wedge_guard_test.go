@@ -41,11 +41,11 @@ func TestSchedulingGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	old := schedulingGatePod("apps", "old-0", "2", "example.com/hold", base.Add(-20*time.Minute), nil)
 
 	cs := fake.NewSimpleClientset(young, old)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*schedulingGateWedgeGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || !strings.Contains(res.Why, "apps/old-0") || strings.Contains(res.Why, "young-0") {
 		t.Fatalf("expected only apps/old-0 flagged, got %+v", res)
 	}
@@ -54,7 +54,7 @@ func TestSchedulingGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	}); m == nil || m.GetGauge().GetValue() != 1 {
 		t.Fatalf("expected gauge=1, got %v", m)
 	}
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != schedulingGateEventReason {
 		t.Fatalf("expected 1 SchedulingGateWedged event, got %d err=%v", len(evs.Items), err)
 	}
@@ -62,11 +62,11 @@ func TestSchedulingGateWedgeGuardDetectionAndPruning(t *testing.T) {
 	// Gate cleared -> pass and gauge pruned.
 	oldCopy := old.DeepCopy()
 	oldCopy.Spec.SchedulingGates = nil
-	if _, err := cs.CoreV1().Pods("apps").Update(ctx, oldCopy, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("apps").Update(t.Context(), oldCopy, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update pod: %v", err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("expected pass after gate removed, got %+v", res2)
 	}
@@ -99,13 +99,13 @@ func TestSchedulingGateWedgeGuardOptInHeal(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(unopted, opted, cordoned)
-	p := testProber(cs)
-	chk := probetest.MustCheck[*schedulingGateWedgeGuardCheck](t, p)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	probetest.FreezeNow(p, base)
 
 	// Under active maintenance hold -> no patch.
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	gotOpted, _ := cs.CoreV1().Pods("apps").Get(ctx, "opted-0", metav1.GetOptions{})
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	gotOpted, _ := cs.CoreV1().Pods("apps").Get(t.Context(), "opted-0", metav1.GetOptions{})
 	if len(gotOpted.Spec.SchedulingGates) == 0 {
 		t.Fatal("expected schedulingGates preserved during maintenance hold")
 	}
@@ -113,17 +113,17 @@ func TestSchedulingGateWedgeGuardOptInHeal(t *testing.T) {
 	// Release hold -> opted-0 gate removed, unopted-0 untouched.
 	cordoned.Spec.Unschedulable = false
 	cordoned.Spec.Taints = nil
-	if _, err := cs.CoreV1().Nodes().Update(ctx, cordoned, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().Update(t.Context(), cordoned, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update node: %v", err)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	gotOpted, _ = cs.CoreV1().Pods("apps").Get(ctx, "opted-0", metav1.GetOptions{})
+	gotOpted, _ = cs.CoreV1().Pods("apps").Get(t.Context(), "opted-0", metav1.GetOptions{})
 	if len(gotOpted.Spec.SchedulingGates) != 0 {
 		t.Fatalf("expected opted-0 schedulingGates cleared, got %+v", gotOpted.Spec.SchedulingGates)
 	}
-	gotUnopted, _ := cs.CoreV1().Pods("apps").Get(ctx, "unopted-0", metav1.GetOptions{})
+	gotUnopted, _ := cs.CoreV1().Pods("apps").Get(t.Context(), "unopted-0", metav1.GetOptions{})
 	if len(gotUnopted.Spec.SchedulingGates) == 0 {
 		t.Fatal("expected unopted-0 schedulingGates untouched")
 	}
@@ -134,9 +134,9 @@ func TestSchedulingGateWedgeGuardListError(t *testing.T) {
 	cs.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("boom")
 	})
-	p := testProber(cs)
-	chk := probetest.MustCheck[*schedulingGateWedgeGuardCheck](t, p)
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra == nil {
 		t.Fatalf("expected Infra error on pod list failure, got %+v", res)
 	}

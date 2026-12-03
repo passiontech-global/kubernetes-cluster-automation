@@ -32,7 +32,9 @@ import (
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/state"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
+	fwprobetest "github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/promq"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
@@ -113,6 +115,23 @@ func FreezeNow(d *probefw.Deps, base time.Time) {
 // frozen-clock fixture.
 func SweepCtx(ctx context.Context, d *probefw.Deps) context.Context {
 	return probefw.WithSweepSnapshot(ctx, d)
+}
+
+// Drive runs chk inside a fresh probefw sweep snapshot bound to d and asserts
+// via VerifySweepSnapshotUnmutated that chk did not mutate memoized census
+// state in place. Delegates to internal/probefw/probetest.Drive.
+func Drive(t *testing.T, ctx context.Context, d *probefw.Deps, chk probefw.Check) probefw.Result {
+	t.Helper()
+	return fwprobetest.Drive(t, ctx, d, chk)
+}
+
+// LedgerKeys reports the keys a FirstSeenLedger currently holds —
+// the ledger's keyspace is intentionally unexported, so tests read
+// membership through a keep-all Prune.
+func LedgerKeys(l *state.FirstSeenLedger) []string {
+	var keys []string
+	l.Prune(func(k string) bool { keys = append(keys, k); return true })
+	return keys
 }
 
 // VerifySweep is the post-Run half of the snapshot mutation guard:
@@ -261,6 +280,19 @@ func HeadlessService(ns, name string, selector map[string]string) *corev1.Servic
 		Spec: corev1.ServiceSpec{
 			ClusterIP: corev1.ClusterIPNone,
 			Selector:  selector,
+		},
+	}
+}
+
+// ClusterIPService builds a routable (non-headless) ClusterIP Service
+// with a pod selector.
+func ClusterIPService(ns, name string, selector map[string]string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.10",
+			Selector:  selector,
+			Ports:     []corev1.ServicePort{{Port: 80}},
 		},
 	}
 }

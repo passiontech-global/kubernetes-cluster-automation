@@ -47,11 +47,11 @@ func TestCreditRefundsOn403AcrossRolloutWatchdogs(t *testing.T) {
 		cs.PrependReactor("patch", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "gated-0", nil)
 		})
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*schedulingGateWedgeGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewSchedulingGateWedgeGuardCheck(p).(*schedulingGateWedgeGuardCheck)
 
-		chk.Run(probetest.SweepCtx(t.Context(), chk.Deps))
+		probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if ok, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, p.Dyn, "sibling", now); !ok {
 			t.Fatal("scheduling_gate_wedge_guard leaked fleet budget grant on 403 patch")
 		}
@@ -75,9 +75,9 @@ func TestCreditRefundsOn403AcrossRolloutWatchdogs(t *testing.T) {
 		cs.PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", nil)
 		})
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, now)
-		chk := NewDeploymentRolloutWedgeCheck(p.Deps).(*deploymentRolloutWedgeCheck)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		probetest.FreezeNow(p, now)
+		chk := NewDeploymentRolloutWedgeCheck(p).(*deploymentRolloutWedgeCheck)
 
 		_, _ = chk.unwedgeDeployment(probetest.SweepCtx(t.Context(), chk.Deps), logr.Discard(), dep, nil, false, false, now)
 		if ok, _ := heal.Gate(t.Context(), logr.Discard(), nil, cs, p.Dyn, "sibling", now); !ok {

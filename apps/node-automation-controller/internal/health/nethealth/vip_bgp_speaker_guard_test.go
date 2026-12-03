@@ -91,12 +91,12 @@ func TestVIPBGPSpeakerGuardAbsentNoOp(t *testing.T) {
 		vipBGPNode("w1", true),
 		vipBGPDSPod("default", "nginx-1", "w1", map[string]string{"app": "nginx"}, "ds-nginx", true),
 	)
-	p := probetest.NewCheckProber(cs, nil, NewVIPBGPSpeakerGuardCheck)
-	p.Deps.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
-	p.Deps.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*vipBGPSpeakerGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
+	p.HTTPClient = srv.Client()
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected Pass=true when no kube-vip/metallb-speaker exists, got %+v", res)
 	}
@@ -128,11 +128,11 @@ func TestVIPBGPSpeakerGuardKubeVIPLeaseDeadNode(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(n1, n2, kv1, kv2, lease, missingLease)
-	p := probetest.NewCheckProber(cs, nil, NewVIPBGPSpeakerGuardCheck)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*vipBGPSpeakerGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("expected Fail when kube-vip leases point to NotReady/missing nodes")
 	}
@@ -142,7 +142,7 @@ func TestVIPBGPSpeakerGuardKubeVIPLeaseDeadNode(t *testing.T) {
 	if v, ok := vipBGPGaugeVal(t, vipBGPComponentKubeVIP, "cp-gone", vipBGPReasonLeaseUnhealthy); !ok || v != 1 {
 		t.Fatalf("expected cp-gone lease unhealthy gauge=1, got (%v, %v)", v, ok)
 	}
-	evs, _ := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) == 0 || evs.Items[0].Reason != vipBGPEventReason {
 		t.Fatalf("expected %s event in kube-system, got %+v", vipBGPEventReason, evs.Items)
 	}
@@ -184,14 +184,14 @@ func TestVIPBGPSpeakerGuardMetalLBPromAndStreakHeal(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := probetest.NewCheckProber(cs, nil, NewVIPBGPSpeakerGuardCheck)
-	p.Deps.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
-	p.Deps.HTTPClient = srv.Client()
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*vipBGPSpeakerGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent = probefw.HTTPContentConfig{URL: srv.URL + "/-/healthy", URLExplicit: true}
+	p.HTTPClient = srv.Client()
+	probetest.FreezeNow(p, base)
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
 
 	// Sweep 1: streak=1 -> detects BGP down & k8s errors, must NOT bounce yet.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatal("expected Fail on BGP session down")
 	}
@@ -206,15 +206,15 @@ func TestVIPBGPSpeakerGuardMetalLBPromAndStreakHeal(t *testing.T) {
 	}
 
 	// Sweep 2 (dry-run): streak=2 reached, dry-run must suppress eviction.
-	probetest.FreezeNow(p.Deps, base.Add(1*time.Minute))
-	_ = probetest.RunCheck(heal.WithForceDryRun(ctx), p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(1*time.Minute))
+	_ = probetest.Drive(t, heal.WithForceDryRun(t.Context()), p, chk)
 	if len(evictedPods) != 0 {
 		t.Fatalf("dry-run must NOT evict speaker pod, got %v", evictedPods)
 	}
 
 	// Sweep 3 (live): streak>=2 with ReadySiblings>=1 -> evicts metallb-speaker-1!
-	probetest.FreezeNow(p.Deps, base.Add(2*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(2*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	if len(evictedPods) != 1 || evictedPods[0] != "metallb-speaker-1" {
 		t.Fatalf("expected eviction of metallb-speaker-1 at streak >= 2, got %v", evictedPods)
 	}
@@ -237,12 +237,12 @@ func TestVIPBGPSpeakerGuardSingletonNeverBounced(t *testing.T) {
 		return false, nil, nil
 	})
 
-	p := probetest.NewCheckProber(cs, nil, NewVIPBGPSpeakerGuardCheck)
-	chk := probetest.MustCheck[*vipBGPSpeakerGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewVIPBGPSpeakerGuardCheck(p).(*vipBGPSpeakerGuardCheck)
 
 	for i := range 3 {
-		probetest.FreezeNow(p.Deps, base.Add(time.Duration(i)*time.Minute))
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(time.Duration(i)*time.Minute))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected Fail for unready singleton speaker")
 		}

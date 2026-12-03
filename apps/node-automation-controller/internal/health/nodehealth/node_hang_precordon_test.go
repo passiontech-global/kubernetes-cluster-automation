@@ -30,18 +30,18 @@ func TestCheckNodeHangPreCordon(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-hang", "KernelHungTasks", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("hung node did not fail the check")
 	}
-	n, err := cs.CoreV1().Nodes().Get(ctx, "w-hang", metav1.GetOptions{})
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), "w-hang", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !n.Spec.Unschedulable {
 		t.Fatal("hung node not cordoned")
 	}
-	n2, err := cs.CoreV1().Nodes().Get(ctx, "w-ok", metav1.GetOptions{})
+	n2, err := cs.CoreV1().Nodes().Get(t.Context(), "w-ok", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,11 +55,11 @@ func TestCheckNodeHangPreCordonTooFresh(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w1", "FilesystemReadOnly", time.Minute, false),
 		probetest.ReadyWorkerNode("w2", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("fresh latch failed the check: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("fresh-latch node cordoned too early")
 	}
@@ -75,11 +75,11 @@ func TestCheckNodeHangPreCordonStampsAnnotation(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-hang", "KernelHungTasks", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("hung node did not fail the check")
 	}
-	n, err := cs.CoreV1().Nodes().Get(ctx, "w-hang", metav1.GetOptions{})
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), "w-hang", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,11 +98,11 @@ func TestCheckNodeHangAutoUncordon(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		precordonedWorkerNode("w-recover", true),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("cleared node must pass: %+v", res)
 	}
-	n, err := cs.CoreV1().Nodes().Get(ctx, "w-recover", metav1.GetOptions{})
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), "w-recover", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,11 +124,11 @@ func TestCheckNodeHangAutoUncordon(t *testing.T) {
 func TestCheckNodeHangLeavesForeignCordon(t *testing.T) {
 	foreign := probetest.ReadyWorkerNode("w-manual", "", 0, true) // unschedulable, no stamp
 	cs := fake.NewSimpleClientset(foreign, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("no latch must pass: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-manual", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-manual", metav1.GetOptions{})
 	if !n.Spec.Unschedulable {
 		t.Fatal("foreign cordon lifted by the auto-uncordon")
 	}
@@ -142,11 +142,11 @@ func TestCheckNodeHangUncordonBlockedByFreshLatch(t *testing.T) {
 		nodeHangPreCordonAnno: nodeHangPreCordonValue,
 	}
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("fresh latch must not fail the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-fresh", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-fresh", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("node uncordoned while a latch is still True")
 	}
@@ -161,11 +161,11 @@ func TestCheckNodeHangUncordonBlockedByFreshLatch(t *testing.T) {
 func TestCheckNodeHangStaleStampCleanup(t *testing.T) {
 	n := precordonedWorkerNode("w-stale", false) // schedulable but still stamped
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale stamp must pass: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-stale", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-stale", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("schedulable node cordoned by stamp cleanup")
 	}
@@ -185,16 +185,16 @@ func TestCheckNodeHangClockSkewCordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-skew", "ClockUnsynchronized", 15*time.Minute, false),
 		probetest.ReadyWorkerNode("w-skew-fresh", "ClockUnsynchronized", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("sustained clock skew did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-skew", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-skew", metav1.GetOptions{})
 	if !old.Spec.Unschedulable ||
 		old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatal("sustained ClockUnsynchronized not cordoned+stamped")
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-skew-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-skew-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("fresh ClockUnsynchronized cordoned inside the NTP resync window")
 	}
@@ -207,16 +207,16 @@ func TestCheckNodeHangClockSkewDetectedCordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-skew2", "ClockSkewDetected", 15*time.Minute, false),
 		probetest.ReadyWorkerNode("w-skew2-fresh", "ClockSkewDetected", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("sustained ClockSkewDetected did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-skew2", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-skew2", metav1.GetOptions{})
 	if !old.Spec.Unschedulable ||
 		old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatal("sustained ClockSkewDetected not cordoned+stamped")
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-skew2-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-skew2-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("fresh ClockSkewDetected cordoned inside the resync window")
 	}
@@ -234,11 +234,11 @@ func TestNodeHangPreCordonNewLatches(t *testing.T) {
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode(name, cond, 5*time.Minute, false),
 			probetest.ReadyWorkerNode("w-ok-"+string(rune('a'+i)), "", 0, false))
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 			t.Fatalf("%s latch did not fail the check", cond)
 		}
-		n, err := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, err := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,11 +275,11 @@ func TestNodeHangPreCordonInodePressure(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-inode", "InodePressure", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("sustained InodePressure did not fail the check")
 	}
-	n, err := cs.CoreV1().Nodes().Get(ctx, "w-inode", metav1.GetOptions{})
+	n, err := cs.CoreV1().Nodes().Get(t.Context(), "w-inode", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,11 +303,11 @@ func TestCheckNodeHangIgnoresStaleHeartbeat(t *testing.T) {
 	stale.Status.Conditions[1].LastHeartbeatTime =
 		metav1.NewTime(time.Now().Add(-nodeHangCondHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(stale, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat latch must not fail the check: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-zombie", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-zombie", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("zombie latch cordoned the node")
 	}
@@ -318,11 +318,11 @@ func TestCheckNodeHangIgnoresMissingHeartbeat(t *testing.T) {
 	noHB := probetest.ReadyWorkerNode("w-nohb", "KernelHungTasks", 5*time.Minute, false)
 	noHB.Status.Conditions[1].LastHeartbeatTime = metav1.Time{}
 	cs := fake.NewSimpleClientset(noHB, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("heartbeat-less latch must not fail the check: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-nohb", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nohb", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("heartbeat-less latch cordoned the node")
 	}
@@ -341,11 +341,11 @@ func TestCheckNodeHangStaleLatchDoesNotShieldLiveLatch(t *testing.T) {
 		LastHeartbeatTime:  metav1.NewTime(time.Now()),
 	})
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("a live latch beside a stale one must still fail the check")
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-mixed", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-mixed", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("live latch not cordoned beside a stale one")
 	}
@@ -363,11 +363,11 @@ func TestCheckNodeHangStaleLatchHoldsPreCordon(t *testing.T) {
 		LastHeartbeatTime:  metav1.NewTime(time.Now().Add(-nodeHangCondHeartbeatMaxAge - time.Minute)),
 	})
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale latch is a warning, not a check failure: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-held", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-held", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("stale latch auto-uncordoned a possibly-hung node")
 	}
@@ -394,9 +394,9 @@ func TestNodeHangCounterSeriesPrunedOnNodeGone(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-churn", "KernelHungTasks", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	check := probetest.MustCheck[*nodeHangCheck](t, p)
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	check := NewNodeHangCheck(p).(*nodeHangCheck)
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); res.Pass {
 		t.Fatal("hung node did not fail the check")
 	}
 	if got := ptestutil.ToFloat64(nodeHangCordonsTotal.WithLabelValues("w-churn")); got != 1 {
@@ -404,10 +404,10 @@ func TestNodeHangCounterSeriesPrunedOnNodeGone(t *testing.T) {
 	}
 
 	// Sweep 2 — the node left the cluster: first absence, series kept.
-	if err := cs.CoreV1().Nodes().Delete(ctx, "w-churn", metav1.DeleteOptions{}); err != nil {
+	if err := cs.CoreV1().Nodes().Delete(t.Context(), "w-churn", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("node-less roster must pass: %+v", res)
 	}
 	if got := ptestutil.ToFloat64(nodeHangCordonsTotal.WithLabelValues("w-churn")); got != 1 {
@@ -417,11 +417,11 @@ func TestNodeHangCounterSeriesPrunedOnNodeGone(t *testing.T) {
 	// Sweep 3 — the node object is back in its post-reboot shape
 	// (stamped cordon, latch cleared): the auto-uncordon Inc's the
 	// uncordon series and the sighting re-arms the streak.
-	if _, err := cs.CoreV1().Nodes().Create(ctx,
+	if _, err := cs.CoreV1().Nodes().Create(t.Context(),
 		precordonedWorkerNode("w-churn", true), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("auto-uncordon sweep must pass: %+v", res)
 	}
 	if got := ptestutil.ToFloat64(nodeHangUncordonsTotal.WithLabelValues("w-churn")); got != 1 {
@@ -429,10 +429,10 @@ func TestNodeHangCounterSeriesPrunedOnNodeGone(t *testing.T) {
 	}
 
 	// Sweep 4 — gone again: first absence carries BOTH series.
-	if err := cs.CoreV1().Nodes().Delete(ctx, "w-churn", metav1.DeleteOptions{}); err != nil {
+	if err := cs.CoreV1().Nodes().Delete(t.Context(), "w-churn", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("node-less roster must pass: %+v", res)
 	}
 	if got := ptestutil.ToFloat64(nodeHangCordonsTotal.WithLabelValues("w-churn")); got != 1 {
@@ -446,7 +446,7 @@ func TestNodeHangCounterSeriesPrunedOnNodeGone(t *testing.T) {
 	// DeleteLabelValues bool is the absence proof (WithLabelValues
 	// would silently re-create the series at 0); label-scoped on
 	// w-churn because sibling tests share the registered vecs.
-	if res := check.Run(probetest.SweepCtx(ctx, check.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), check.Deps, check); !res.Pass {
 		t.Fatalf("node-less roster must pass: %+v", res)
 	}
 	if nodeHangCordonsTotal.DeleteLabelValues("w-churn") {
@@ -481,18 +481,18 @@ func TestCheckNodeHangPreCordonTwoWorkerFirstCordon(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-a", "KernelHungTasks", 5*time.Minute, false),
 		probetest.ReadyWorkerNode("w-b", "KernelHungTasks", 5*time.Minute, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("hung workers did not fail the check")
 	}
-	a, err := cs.CoreV1().Nodes().Get(ctx, "w-a", metav1.GetOptions{})
+	a, err := cs.CoreV1().Nodes().Get(t.Context(), "w-a", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !a.Spec.Unschedulable {
 		t.Fatal("first cordon in a 2-worker cluster was blocked by the ratio cap")
 	}
-	b, err := cs.CoreV1().Nodes().Get(ctx, "w-b", metav1.GetOptions{})
+	b, err := cs.CoreV1().Nodes().Get(t.Context(), "w-b", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,11 +534,11 @@ func TestCheckNodeHangPreCordonCapBoundary(t *testing.T) {
 			objs[i] = &nodes[i]
 		}
 		cs := fake.NewSimpleClientset(objs...)
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 			t.Fatalf("alreadyCordoned=%d: hung node did not fail the check", tc.alreadyCordoned)
 		}
-		n, err := cs.CoreV1().Nodes().Get(ctx, "w-hang", metav1.GetOptions{})
+		n, err := cs.CoreV1().Nodes().Get(t.Context(), "w-hang", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -571,9 +571,9 @@ func TestNodeHangPatchInvalidatesNodesOnly(t *testing.T) {
 			nodeLists++
 			return false, nil, nil
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*nodeHangCheck](t, p)
-	sweepCtx := probefw.WithSweepSnapshot(ctx)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	sweepCtx := probefw.WithSweepSnapshot(t.Context())
 	if _, err := chk.AllPods(sweepCtx); err != nil {
 		t.Fatal(err)
 	}
@@ -634,11 +634,11 @@ func TestCheckNodeHangControlPlaneSkipped(t *testing.T) {
 	cp.Labels = map[string]string{"node-role.kubernetes.io/control-plane": ""}
 	cs := fake.NewSimpleClientset(cp,
 		probetest.ReadyWorkerNode("w-hang", "KernelHungTasks", 5*time.Minute, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("hung worker did not fail the check")
 	}
-	got, err := cs.CoreV1().Nodes().Get(ctx, "w-cp", metav1.GetOptions{})
+	got, err := cs.CoreV1().Nodes().Get(t.Context(), "w-cp", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,11 +658,11 @@ func TestCheckNodeHangClockSkewStaleHeartbeat(t *testing.T) {
 	skew.Status.Conditions[1].LastHeartbeatTime =
 		metav1.NewTime(time.Now().Add(-nodeHangCondHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(skew, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat clock latch must not fail the check: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-cpskew", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-cpskew", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("zombie clock latch cordoned the node")
 	}
@@ -681,11 +681,11 @@ func TestCheckNodeHangClockLatchHoldsPreCordon(t *testing.T) {
 		LastHeartbeatTime:  metav1.NewTime(time.Now()),
 	})
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("fresh clock latch must not fail the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-clockheld", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-clockheld", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("uncordoned while a clock latch is still True")
 	}
@@ -702,8 +702,8 @@ func TestCheckNodeHangInfraError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("api down")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("node list failure must surface as Infra, got %+v", res)
 	}
@@ -720,12 +720,12 @@ func TestCheckNodeHangUncordonPatchError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("patch rejected")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	before := testutil.QueueErrorCount(t, "cluster-health-probes")
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("a failed uncordon must not fabricate a finding: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-held", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-held", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("uncordon reported delivered on a rejected patch")
 	}
@@ -747,12 +747,12 @@ func TestCheckNodeHangStaleStampPatchError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("patch rejected")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	before := testutil.QueueErrorCount(t, "cluster-health-probes")
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("a failed stamp clear must not fabricate a finding: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-stale", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-stale", metav1.GetOptions{})
 	if _, ok := got.Annotations[nodeHangPreCordonAnno]; !ok {
 		t.Fatal("stale stamp removed although the patch failed")
 	}
@@ -771,13 +771,13 @@ func TestCheckNodeHangCordonPatchError(t *testing.T) {
 		func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("patch rejected")
 		})
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	before := testutil.QueueErrorCount(t, "cluster-health-probes")
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("live latch must still fail the check on a patch error")
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-hang", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-hang", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("node cordoned although the patch was rejected")
 	}
@@ -796,15 +796,15 @@ func TestCheckNodeHangSkipsAlreadyCordoned(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-manual-hang", "KernelHungTasks", 5*time.Minute, true),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 	if res.Pass {
 		t.Fatal("live latch on a cordoned node must still fail the check")
 	}
 	if !strings.Contains(res.Why, "w-manual-hang") {
 		t.Fatalf("why missing the latched node: %q", res.Why)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-manual-hang", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-manual-hang", metav1.GetOptions{})
 	if _, ok := got.Annotations[nodeHangPreCordonAnno]; ok {
 		t.Fatal("pre-cordon stamp stacked onto a foreign cordon")
 	}
@@ -823,16 +823,16 @@ func TestCheckNodeHangDiskPreFailCordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-disk", "DiskPreFail", 20*time.Minute, false),
 		probetest.ReadyWorkerNode("w-disk-fresh", "DiskPreFail", 10*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("sustained DiskPreFail did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-disk", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-disk", metav1.GetOptions{})
 	if !old.Spec.Unschedulable ||
 		old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatal("sustained DiskPreFail not cordoned+stamped")
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-disk-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-disk-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("DiskPreFail cordoned inside the 15m corroboration window")
 	}
@@ -865,11 +865,11 @@ func TestCheckNodeHangDiskPreFailStaleHeartbeat(t *testing.T) {
 	disk.Status.Conditions[1].LastHeartbeatTime =
 		metav1.NewTime(time.Now().Add(-nodeHangCondHeartbeatMaxAge - time.Minute))
 	cs := fake.NewSimpleClientset(disk, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat DiskPreFail must not fail the check: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-dzombie", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-dzombie", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("zombie DiskPreFail cordoned the node")
 	}
@@ -887,11 +887,11 @@ func TestCheckNodeHangDiskPreFailHoldsPreCordon(t *testing.T) {
 		LastHeartbeatTime:  metav1.NewTime(time.Now()),
 	})
 	cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("fresh DiskPreFail must not fail the check: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-diskheld", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-diskheld", metav1.GetOptions{})
 	if !got.Spec.Unschedulable {
 		t.Fatal("uncordoned while DiskPreFail is still True")
 	}
@@ -926,11 +926,11 @@ func TestCheckNodeHangWaveConditions(t *testing.T) {
 		cs := fake.NewSimpleClientset(
 			probetest.ReadyWorkerNode(name, corev1.NodeConditionType(cond), 5*time.Minute, false),
 			probetest.ReadyWorkerNode(name+"-ok", "", 0, false))
-		p := testProberDyn(cs, probetest.OpDyn())
-		if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 			t.Fatalf("%s latch did not fail the check", cond)
 		}
-		n, _ := cs.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		n, _ := cs.CoreV1().Nodes().Get(t.Context(), name, metav1.GetOptions{})
 		if !n.Spec.Unschedulable {
 			t.Fatalf("%s node not cordoned", cond)
 		}
@@ -961,15 +961,16 @@ func TestCheckNodeHangYieldsToActiveLocalRemediation(t *testing.T) {
 			LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
 		})
 		cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		probetest.FreezeNow(p, now)
 		before := ptestutil.ToFloat64(nodeHangCordonsTotal.WithLabelValues("w-l1-cond"))
 
-		res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("sustained hang latch must still report finding while yielding to L1")
 		}
-		got, _ := cs.CoreV1().Nodes().Get(ctx, "w-l1-cond", metav1.GetOptions{})
+		got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-l1-cond", metav1.GetOptions{})
 		if got.Spec.Unschedulable {
 			t.Fatal("node cordoned while L1 LocalRemediationInProgress lease is active")
 		}
@@ -1008,15 +1009,16 @@ func TestCheckNodeHangYieldsToActiveLocalRemediation(t *testing.T) {
 				n := hungNode("w-l1-exp")
 				n.Status.Conditions = append(n.Status.Conditions, tc.cond)
 				cs := fake.NewSimpleClientset(n, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-				p := testProberDyn(cs, probetest.OpDyn())
-				probetest.FreezeNow(p.Deps, now)
+				p := probetest.NewDeps(cs, probetest.OpDyn())
+				chk := NewNodeHangCheck(p).(*nodeHangCheck)
+				probetest.FreezeNow(p, now)
 				testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-l1-exp")
 
-				res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+				res := probetest.Drive(t, t.Context(), p, chk)
 				if res.Pass {
 					t.Fatal("sustained hang latch must fail")
 				}
-				got, _ := cs.CoreV1().Nodes().Get(ctx, "w-l1-exp", metav1.GetOptions{})
+				got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-l1-exp", metav1.GetOptions{})
 				if !got.Spec.Unschedulable || got.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 					t.Fatal("expired/inactive L1 remediation must fall through to precordon")
 				}
@@ -1039,16 +1041,17 @@ func TestCheckNodeHangYieldsToActiveLocalRemediation(t *testing.T) {
 			probetest.ReadyWorkerNode("w-ok2", "", 0, false),
 			probetest.ReadyWorkerNode("w-ok3", "", 0, false),
 		)
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		probetest.FreezeNow(p, now)
 		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-anno-expired")
 
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-		gotActive, _ := cs.CoreV1().Nodes().Get(ctx, "w-anno-active", metav1.GetOptions{})
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		gotActive, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-anno-active", metav1.GetOptions{})
 		if gotActive.Spec.Unschedulable {
 			t.Fatal("node with active AnnoLocalRemediationUntil was cordoned")
 		}
-		gotExp, _ := cs.CoreV1().Nodes().Get(ctx, "w-anno-expired", metav1.GetOptions{})
+		gotExp, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-anno-expired", metav1.GetOptions{})
 		if !gotExp.Spec.Unschedulable || gotExp.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 			t.Fatal("node with expired AnnoLocalRemediationUntil was not cordoned")
 		}
@@ -1067,13 +1070,14 @@ func TestCheckNodeHangYieldsToActiveLocalRemediation(t *testing.T) {
 		nB := hungNode("w-b")
 		nC := probetest.ReadyWorkerNode("w-c", "", 0, false)
 		cs := fake.NewSimpleClientset(nA, nB, nC)
-		p := testProberDyn(cs, probetest.OpDyn())
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewNodeHangCheck(p).(*nodeHangCheck)
+		probetest.FreezeNow(p, now)
 		testutil.CleanupMetric(t, nodeHangCordonsTotal, "w-b")
 
-		_ = probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
-		gotA, _ := cs.CoreV1().Nodes().Get(ctx, "w-a", metav1.GetOptions{})
-		gotB, _ := cs.CoreV1().Nodes().Get(ctx, "w-b", metav1.GetOptions{})
+		_ = probetest.Drive(t, t.Context(), p, chk)
+		gotA, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-a", metav1.GetOptions{})
+		gotB, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-b", metav1.GetOptions{})
 		if gotA.Spec.Unschedulable {
 			t.Fatal("yielding node w-a was cordoned")
 		}
@@ -1106,11 +1110,12 @@ func TestNodeHangPreCordonCiliumIPAMExhausted(t *testing.T) {
 	cs := fake.NewSimpleClientset(
 		probetest.ReadyWorkerNode("w-ipam", nodecond.CiliumIPAMExhausted, time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("fresh CiliumIPAMExhausted must pass: %+v", res)
 	}
-	n, _ := cs.CoreV1().Nodes().Get(ctx, "w-ipam", metav1.GetOptions{})
+	n, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-ipam", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("fresh CiliumIPAMExhausted cordoned inside the 2m hang fuse")
 	}
@@ -1122,13 +1127,13 @@ func TestNodeHangPreCordonCiliumIPAMExhausted(t *testing.T) {
 			n.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, n, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sustained CiliumIPAMExhausted did not fail the check")
 	}
-	n, _ = cs.CoreV1().Nodes().Get(ctx, "w-ipam", metav1.GetOptions{})
+	n, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-ipam", metav1.GetOptions{})
 	if !n.Spec.Unschedulable || n.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatalf("sustained CiliumIPAMExhausted not cordoned+stamped: unsched=%v annos=%v",
 			n.Spec.Unschedulable, n.Annotations)
@@ -1142,13 +1147,13 @@ func TestNodeHangPreCordonCiliumIPAMExhausted(t *testing.T) {
 			n.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, n, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), n, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("cleared CiliumIPAMExhausted must pass: %+v", res)
 	}
-	n, _ = cs.CoreV1().Nodes().Get(ctx, "w-ipam", metav1.GetOptions{})
+	n, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-ipam", metav1.GetOptions{})
 	if n.Spec.Unschedulable {
 		t.Fatal("node stayed cordoned after CiliumIPAMExhausted cleared")
 	}
@@ -1188,17 +1193,18 @@ func TestCheckNodeHangNetworkMountHungCordonAndAutoUncordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-nfs-fresh", nodecond.CondNetworkMountHung, 3*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
 
 	// >=5m cordons + stamps; <5m does not cordon.
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sustained NetworkMountHung did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs", metav1.GetOptions{})
 	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatalf("sustained NetworkMountHung not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("NetworkMountHung cordoned inside the 5m fuse window")
 	}
@@ -1211,13 +1217,13 @@ func TestCheckNodeHangNetworkMountHungCordonAndAutoUncordon(t *testing.T) {
 			old.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, old, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), old, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("cleared NetworkMountHung must pass: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("node stayed cordoned after NetworkMountHung cleared")
 	}
@@ -1240,15 +1246,15 @@ func TestCheckNodeHangNetworkMountHungStaleHeartbeatAndHolds(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(zombie, held, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat + fresh held NetworkMountHung must pass: %+v", res)
 	}
-	gotZ, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-zombie", metav1.GetOptions{})
+	gotZ, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-zombie", metav1.GetOptions{})
 	if gotZ.Spec.Unschedulable {
 		t.Fatal("zombie NetworkMountHung cordoned the node")
 	}
-	gotH, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-held", metav1.GetOptions{})
+	gotH, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-held", metav1.GetOptions{})
 	if !gotH.Spec.Unschedulable {
 		t.Fatal("uncordoned while NetworkMountHung is still True")
 	}
@@ -1273,15 +1279,15 @@ func TestCheckNodeHangNetworkMountHungRatioCapAndL1Yield(t *testing.T) {
 	nC := probetest.ReadyWorkerNode("w-nfs-c", nodecond.CondNetworkMountHung, 10*time.Minute, false)
 
 	cs := fake.NewSimpleClientset(nA, nB, nC)
-	p := testProberDyn(cs, probetest.OpDyn())
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
 
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); res.Pass {
 		t.Fatal("sustained NetworkMountHung expected to fail check")
 	}
-	gotA, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-a", metav1.GetOptions{})
-	gotB, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-b", metav1.GetOptions{})
-	gotC, _ := cs.CoreV1().Nodes().Get(ctx, "w-nfs-c", metav1.GetOptions{})
+	gotA, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-a", metav1.GetOptions{})
+	gotB, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-b", metav1.GetOptions{})
+	gotC, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nfs-c", metav1.GetOptions{})
 	if gotA.Spec.Unschedulable {
 		t.Fatal("L1-remediating node w-nfs-a must yield and not cordon")
 	}
@@ -1326,17 +1332,18 @@ func TestCheckNodeHangThinPoolCordonAndAutoUncordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-tp-fresh", condThinPool, 3*time.Minute, false),
 		probetest.ReadyWorkerNode("w-ok", "", 0, false),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
 
 	// >=5m cordons + stamps; <5m does not cordon.
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sustained StorageThinPoolPressure did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-tp", metav1.GetOptions{})
 	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatalf("sustained StorageThinPoolPressure not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-tp-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("StorageThinPoolPressure cordoned inside the 5m fuse window")
 	}
@@ -1349,13 +1356,13 @@ func TestCheckNodeHangThinPoolCordonAndAutoUncordon(t *testing.T) {
 			old.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, old, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), old, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("cleared StorageThinPoolPressure must pass: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-tp", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("node stayed cordoned after StorageThinPoolPressure cleared")
 	}
@@ -1379,15 +1386,15 @@ func TestCheckNodeHangThinPoolStaleHeartbeatAndHolds(t *testing.T) {
 	})
 
 	cs := fake.NewSimpleClientset(zombie, held, probetest.ReadyWorkerNode("w-ok", "", 0, false))
-	p := testProberDyn(cs, probetest.OpDyn())
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p)); !res.Pass {
 		t.Fatalf("stale-heartbeat + fresh held StorageThinPoolPressure must pass: %+v", res)
 	}
-	gotZ, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-zombie", metav1.GetOptions{})
+	gotZ, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-tp-zombie", metav1.GetOptions{})
 	if gotZ.Spec.Unschedulable {
 		t.Fatal("zombie StorageThinPoolPressure cordoned the node")
 	}
-	gotH, _ := cs.CoreV1().Nodes().Get(ctx, "w-tp-held", metav1.GetOptions{})
+	gotH, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-tp-held", metav1.GetOptions{})
 	if !gotH.Spec.Unschedulable {
 		t.Fatal("uncordoned while StorageThinPoolPressure is still True")
 	}
@@ -1426,12 +1433,12 @@ func TestNodeHangStorageFabricNotInHangSetAndNonCordonWave13AConds(t *testing.T)
 				probetest.ReadyWorkerNode("w-nc", corev1.NodeConditionType(nonCordon), 30*time.Minute, false),
 				probetest.ReadyWorkerNode("w-ok", "", 0, false),
 			)
-			p := testProberDyn(cs, probetest.OpDyn())
-			res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			res := probetest.Drive(t, t.Context(), p, NewNodeHangCheck(p))
 			if !res.Pass {
 				t.Fatalf("%s must not trigger precordon, got %+v", nonCordon, res)
 			}
-			got, _ := cs.CoreV1().Nodes().Get(ctx, "w-nc", metav1.GetOptions{})
+			got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-nc", metav1.GetOptions{})
 			if got.Spec.Unschedulable {
 				t.Fatalf("%s must NEVER precordon worker", nonCordon)
 			}
@@ -1451,17 +1458,18 @@ func TestCheckNodeHangStorageFabricCordonAndAutoUncordon(t *testing.T) {
 		probetest.ReadyWorkerNode("w-ok-2", "", 0, false),
 		probetest.ReadyWorkerNode("w-ok-3", "", 0, false),
 	)
-	p := testProberDyn(cs, probetest.OpDyn())
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
 
 	// >=5m cordons + stamps; <5m does not cordon (2/5 < 50%, so SAN fleet guard does not trigger).
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("sustained StorageFabricDegraded did not fail the check")
 	}
-	old, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf", metav1.GetOptions{})
+	old, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-sf", metav1.GetOptions{})
 	if !old.Spec.Unschedulable || old.Annotations[nodeHangPreCordonAnno] != nodeHangPreCordonValue {
 		t.Fatalf("sustained StorageFabricDegraded not cordoned+stamped: unsched=%v annos=%v", old.Spec.Unschedulable, old.Annotations)
 	}
-	fresh, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf-fresh", metav1.GetOptions{})
+	fresh, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-sf-fresh", metav1.GetOptions{})
 	if fresh.Spec.Unschedulable {
 		t.Fatal("StorageFabricDegraded cordoned inside the 5m fuse window")
 	}
@@ -1474,22 +1482,22 @@ func TestCheckNodeHangStorageFabricCordonAndAutoUncordon(t *testing.T) {
 			old.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(time.Now())
 		}
 	}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, old, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), old, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	// Also clear w-sf-fresh so the sweep returns Pass.
-	fresh, _ = cs.CoreV1().Nodes().Get(ctx, "w-sf-fresh", metav1.GetOptions{})
+	fresh, _ = cs.CoreV1().Nodes().Get(t.Context(), "w-sf-fresh", metav1.GetOptions{})
 	for i := range fresh.Status.Conditions {
 		if fresh.Status.Conditions[i].Type == condSF {
 			fresh.Status.Conditions[i].Status = corev1.ConditionFalse
 		}
 	}
-	_, _ = cs.CoreV1().Nodes().UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
+	_, _ = cs.CoreV1().Nodes().UpdateStatus(t.Context(), fresh, metav1.UpdateOptions{})
 
-	if res := probetest.MustCheck[*nodeHangCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("cleared StorageFabricDegraded must pass: %+v", res)
 	}
-	got, _ := cs.CoreV1().Nodes().Get(ctx, "w-sf", metav1.GetOptions{})
+	got, _ := cs.CoreV1().Nodes().Get(t.Context(), "w-sf", metav1.GetOptions{})
 	if got.Spec.Unschedulable {
 		t.Fatal("node stayed cordoned after StorageFabricDegraded cleared")
 	}

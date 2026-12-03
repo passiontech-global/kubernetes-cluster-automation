@@ -43,13 +43,13 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.25"}}},
 		}
 		cs := fake.NewSimpleClientset(appPod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base)
+		chk := chkPDsWedgeGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected clean Pass, got %+v", res)
 		}
@@ -71,13 +71,13 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: "cache", Name: "valkey-primary"},
 		}
 		cs := fake.NewSimpleClientset(redisSvc)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base)
+		chk := chkPDsWedgeGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		mu.Lock()
 		defer mu.Unlock()
 		sawRedis, sawCH := false, false
@@ -104,13 +104,13 @@ func TestDatastoreWedgeGuard_PresenceGateRedisAndClickHouse(t *testing.T) {
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "ch", Image: "clickhouse/clickhouse-server:24.8"}}},
 		}
 		cs := fake.NewSimpleClientset(chPod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPDsWedgeGuardCheck := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 		p.Cfg.HTTPContent.URL = promSrv.URL
 		p.HTTPClient = promSrv.Client()
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
-
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base)
+		chk := chkPDsWedgeGuardCheck
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		mu.Lock()
 		defer mu.Unlock()
 		sawRedis, sawCH := false, false
@@ -166,14 +166,14 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Namespace: "analytics", Name: "clickhouse-events"},
 	}
 	cs := fake.NewSimpleClientset(redisPod, chSvc)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = promSrv.URL
 	p.HTTPClient = promSrv.Client()
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*dsWedgeGuardCheck](t, p)
+	probetest.FreezeNow(p, base)
+	chk := NewDatastoreWedgeGuard(p).(*dsWedgeGuardCheck)
 
 	// Sweep 1: detects bgsave_misconf, readonly_replica, rejected_inserts; ignores value=1 on valkey-ok.
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatalf("expected FAIL when Redis MISCONF and ClickHouse readonly/rejected_inserts active, got %+v", res1)
 	}
@@ -194,11 +194,11 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 		t.Fatalf("expected ClickHouse rejected_inserts gauge=1, got %v", g)
 	}
 
-	evsCache, _ := cs.EventsV1().Events("cache").List(ctx, metav1.ListOptions{})
+	evsCache, _ := cs.EventsV1().Events("cache").List(t.Context(), metav1.ListOptions{})
 	if len(evsCache.Items) != 1 || evsCache.Items[0].Reason != dsWedgeEventRedisMisconf {
 		t.Fatalf("expected 1 %s event, got %+v", dsWedgeEventRedisMisconf, evsCache.Items)
 	}
-	evsCH, _ := cs.EventsV1().Events("analytics").List(ctx, metav1.ListOptions{})
+	evsCH, _ := cs.EventsV1().Events("analytics").List(t.Context(), metav1.ListOptions{})
 	if len(evsCH.Items) != 2 {
 		t.Fatalf("expected 2 ClickHouse Warning events (readonly_replica + rejected_inserts), got %d", len(evsCH.Items))
 	}
@@ -210,8 +210,8 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 
 	// Sweep 2 (+5m): PromQL error carries held tuples without dropping gauges; events deduped.
 	mode.Store(2)
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	resErr := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	resErr := probetest.Drive(t, t.Context(), p, chk)
 	if resErr.Pass {
 		t.Fatalf("expected carried FAIL on PromQL error, got %+v", resErr)
 	}
@@ -222,8 +222,8 @@ func TestDatastoreWedgeGuard_RedisMisconfAndClickHouseDetection(t *testing.T) {
 
 	// Sweep 3 (+10m): recovered -> gauges pruned and check passes.
 	mode.Store(1)
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	resRec := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	resRec := probetest.Drive(t, t.Context(), p, chk)
 	if !resRec.Pass {
 		t.Fatalf("expected Pass after recovery, got %+v", resRec)
 	}

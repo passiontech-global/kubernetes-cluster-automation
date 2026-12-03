@@ -47,14 +47,14 @@ func TestServiceSelectorBlackholeZeroMatchAndPortMismatch(t *testing.T) {
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "sleep"}}},
 		},
 	}
-	scaledZeroSvc := clusterIPService("apps", "sleep-svc", map[string]string{"app": "sleep"})
+	scaledZeroSvc := probetest.ClusterIPService("apps", "sleep-svc", map[string]string{"app": "sleep"})
 
 	// 4. ExternalName & default/kubernetes -> must NOT trigger.
 	extSvc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "ext-svc"},
 		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "example.com"},
 	}
-	k8sSvc := clusterIPService("default", "kubernetes", map[string]string{"component": "apiserver"})
+	k8sSvc := probetest.ClusterIPService("default", "kubernetes", map[string]string{"component": "apiserver"})
 
 	apiDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api"},
@@ -75,20 +75,20 @@ func TestServiceSelectorBlackholeZeroMatchAndPortMismatch(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(headless, portMismatch, scaledZeroDep, scaledZeroSvc, extSvc, k8sSvc, apiDep, webPod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*serviceSelectorBlackholeCheck](t, p)
+	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
 
 	// Sweep 1 (T=0): first seen -> Pass=true, no metrics yet.
-	res1 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass before 10m persistence window, got %+v", res1)
 	}
 
 	// Sweep 2 (T+10m): both blackholes persist >=10m -> flagged + Events emitted.
 	now = now.Add(10 * time.Minute)
-	p.InvalidatePods(ctx)
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	p.InvalidatePods(t.Context())
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure after >=10m blackhole")
 	}
@@ -102,7 +102,7 @@ func TestServiceSelectorBlackholeZeroMatchAndPortMismatch(t *testing.T) {
 		t.Fatalf("scaled-to-zero workload must not fire blackhole, got %v", v)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestServiceSelectorBlackholeArgoRolloutScaledZeroAndNativeSidecar(t *testin
 
 	// An Argo Rollout parked at zero has no Deployment — its RS is the
 	// only workload the check can see.
-	rolled := clusterIPService("apps", "rollout-svc", map[string]string{"app": "rollout"})
+	rolled := probetest.ClusterIPService("apps", "rollout-svc", map[string]string{"app": "rollout"})
 	zeroRS := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "apps", Name: "rollout-abc123",
 		Labels:      map[string]string{"app": "rollout"},
@@ -164,14 +164,14 @@ func TestServiceSelectorBlackholeArgoRolloutScaledZeroAndNativeSidecar(t *testin
 	}
 
 	cs := fake.NewSimpleClientset(rolled, zeroRS, sideSvc, sidePod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*serviceSelectorBlackholeCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("unexpected finding: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("a parked Rollout / native sidecar must not be flagged: %+v", res)
 	}
 	for _, name := range []string{"rollout-svc", "sidecar-svc"} {
@@ -198,7 +198,7 @@ func TestServiceSelectorBlackholeOnlyLatestRolloutRevision(t *testing.T) {
 	}}
 	labels := map[string]string{"app": "rollout"}
 
-	svc := clusterIPService("apps", "rollout-svc", labels)
+	svc := probetest.ClusterIPService("apps", "rollout-svc", labels)
 	oldRS := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "apps", Name: "rollout-old", Labels: labels,
 		Annotations: map[string]string{
@@ -222,14 +222,14 @@ func TestServiceSelectorBlackholeOnlyLatestRolloutRevision(t *testing.T) {
 	}}
 
 	cs := fake.NewSimpleClientset(svc, oldRS, latestRS, otherPod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*serviceSelectorBlackholeCheck](t, p)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	chk := NewServiceSelectorBlackholeCheck(p).(*serviceSelectorBlackholeCheck)
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("T=0: %+v", res)
 	}
 	now = now.Add(10 * time.Minute)
-	if res := chk.Run(probetest.SweepCtx(ctx, chk.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), chk.Deps, chk); !res.Pass {
 		t.Fatalf("parked Rollout must not be flagged: %+v", res)
 	}
 	if v := ptestutil.ToFloat64(serviceBlackholeGauge.WithLabelValues("apps", "rollout-svc", "selector_zero_match")); v != 0 {

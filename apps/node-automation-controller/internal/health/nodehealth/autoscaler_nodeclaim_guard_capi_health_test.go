@@ -97,11 +97,11 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 		dyn := testutil.NewFakeDyn(kinds, mhcBlocked, mhcFresh, kcpUnready, kcpRollout, kcpHealthy)
 		cs := fake.NewSimpleClientset()
 
-		p := testProberDyn(cs, dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(cs, dyn)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL for blocked MHC and degraded KCPs, got %+v", res)
 		}
@@ -133,7 +133,6 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 
 	t.Run("CarryPred isolates resolved MHC from KCP 403", func(t *testing.T) {
 		capiControlDegradedGauge.Reset()
-		ctx := t.Context()
 
 		mhcBlocked := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "cluster.x-k8s.io/v1beta1",
@@ -164,11 +163,11 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 			return false, nil, nil
 		})
 
-		p := testProberDyn(fake.NewSimpleClientset(), dyn)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*nodeClaimGuardCheck](t, p)
-
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPNodeClaimGuardCheck := NewAutoscalerNodeClaimGuard(p).(*nodeClaimGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPNodeClaimGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("sweep 1 expected FAIL for blocked MHC")
 		}
 		if got := promtestutil.ToFloat64(capiControlDegradedGauge.WithLabelValues("MachineHealthCheck", "capi", "workers-mhc", capiReasonMHCBlocked)); got != 1 {
@@ -180,7 +179,7 @@ func TestAutoscalerNodeClaimGuard_CAPIControlHealth(t *testing.T) {
 			t.Fatalf("delete mhc: %v", err)
 		}
 		denyKCP = true
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if !res2.Pass {
 			t.Fatalf("sweep 2 expected PASS when MHC resolved and KCP 403s, got %+v", res2)
 		}

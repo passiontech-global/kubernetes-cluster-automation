@@ -54,15 +54,15 @@ func TestFluxKustHealthPatchesStuck(t *testing.T) {
 	base := time.Now()
 	k := shKust("flux-system", "apps", "False", "ArtifactFailed",
 		base.Add(-20*time.Minute))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p))
 	if res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, err := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +79,10 @@ func TestFluxKustHealthFreshQuiet(t *testing.T) {
 	base := time.Now()
 	k := shKust("flux-system", "apps", "False", "ArtifactFailed",
 		base.Add(-5*time.Minute))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); !res.Pass {
 		t.Fatalf("fresh failure must pass: %+v", res)
 	}
 }
@@ -98,15 +98,15 @@ func TestFluxKustHealthDepNotReady(t *testing.T) {
 	}, "spec", "dependsOn")
 	dep := shKust("flux-system", "upstream", "False", "ArtifactFailed",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k, dep))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k, dep))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p))
 	if res.Pass {
 		t.Fatal("stuck Kustomization must FAIL even when nudge is deferred")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("nudge applied despite unready dependsOn")
@@ -123,15 +123,15 @@ func TestFluxKustHealthDepReady(t *testing.T) {
 	}, "spec", "dependsOn")
 	dep := shKust("flux-system", "upstream", "True", "ReconciliationSucceeded",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k, dep))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k, dep))
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p))
 	if res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); !found {
 		t.Fatal("nudge not applied with Ready dependsOn")
@@ -152,30 +152,28 @@ func TestFluxKustHealthCheckFailedGate(t *testing.T) {
 	}
 
 	// Workload ready → nudge lands.
-	p := testProberDyn(
-		fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 2)),
-		probetest.OpDyn(mk()))
+	p := probetest.NewDeps(fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 2)), probetest.OpDyn(mk()))
+	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); !found {
 		t.Fatal("HealthCheckFailed with ready workloads should be nudged")
 	}
 
 	// Workload unready → no nudge.
-	p = testProberDyn(
-		fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 0)),
-		probetest.OpDyn(mk()))
+	p = probetest.NewDeps(fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 0)), probetest.OpDyn(mk()))
+	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ = p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("HealthCheckFailed with unready workloads must not be nudged")
@@ -204,28 +202,28 @@ func TestFluxKustHealthCheckFailedGateRollout(t *testing.T) {
 	}
 
 	// Rollout ready → nudge lands.
-	p := testProberDyn(fake.NewSimpleClientset(),
-		probetest.OpDyn(mk(), rollout(2, 2)))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(mk(), rollout(2, 2)))
+	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); !found {
 		t.Fatal("HealthCheckFailed with a ready Rollout should be nudged")
 	}
 
 	// Rollout unready → no nudge.
-	p = testProberDyn(fake.NewSimpleClientset(),
-		probetest.OpDyn(mk(), rollout(2, 0)))
+	p = probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(mk(), rollout(2, 0)))
+	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ = p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("HealthCheckFailed with an unready Rollout must not be nudged")
@@ -254,28 +252,28 @@ func TestFluxKustHealthCheckFailedGateStatefulSet(t *testing.T) {
 	}
 
 	// StatefulSet ready → nudge lands.
-	p := testProberDyn(fake.NewSimpleClientset(readySTS(3, 3)),
-		probetest.OpDyn(mk()))
+	p := probetest.NewDeps(fake.NewSimpleClientset(readySTS(3, 3)), probetest.OpDyn(mk()))
+	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); !found {
 		t.Fatal("HealthCheckFailed with a ready StatefulSet should be nudged")
 	}
 
 	// StatefulSet unready → no nudge.
-	p = testProberDyn(fake.NewSimpleClientset(readySTS(3, 1)),
-		probetest.OpDyn(mk()))
+	p = probetest.NewDeps(fake.NewSimpleClientset(readySTS(3, 1)), probetest.OpDyn(mk()))
+	chk = NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ = p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("HealthCheckFailed with an unready StatefulSet must not be nudged")
@@ -287,14 +285,14 @@ func TestFluxKustHealthOtherReasonNoNudge(t *testing.T) {
 	base := time.Now()
 	k := shKust("flux-system", "apps", "False", "ValidationFailed",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("ValidationFailed must not be nudged")
@@ -307,23 +305,24 @@ func TestFluxKustHealthCooldown(t *testing.T) {
 	base := time.Now()
 	k := shKust("flux-system", "apps", "False", "ArtifactFailed",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	chk := NewFluxKustomizationHealthCheck(p).(*fluxKustomizationHealthCheck)
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("precondition: stuck Kustomization must FAIL")
 	}
 	first, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	firstToken, _, _ := unstructured.NestedString(
 		first.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt)
 
 	p.Now = func() time.Time { return base.Add(10 * time.Minute) }
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("still-stuck Kustomization must keep FAILING")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	token, _, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt)
 	if token != firstToken {
@@ -339,14 +338,14 @@ func TestFluxKustHealthQuiet(t *testing.T) {
 	_ = unstructured.SetNestedField(k.Object, true, "spec", "suspend")
 	ok := shKust("flux-system", "fine", "True", "ReconciliationSucceeded",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k, ok))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k, ok))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); !res.Pass {
 		t.Fatalf("suspended/ready Kustomizations must pass: %+v", res)
 	}
-	p2 := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p2).Run(probetest.SweepCtx(ctx, p2.Deps)); !res.Pass {
+	p2 := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p2, NewFluxKustomizationHealthCheck(p2)); !res.Pass {
 		t.Fatalf("empty flux tree must pass: %+v", res)
 	}
 }
@@ -356,10 +355,10 @@ func TestFluxKustHealthGaugeEmitted(t *testing.T) {
 	base := time.Now()
 	k := shKust("flux-system", "apps", "False", "ArtifactFailed",
 		base.Add(-time.Hour))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); res.Pass {
 		t.Fatal("precondition: must FAIL")
 	}
 	m := probetest.FindMetric(t, "node_automation_flux_kustomization_stuck",
@@ -398,14 +397,14 @@ func shKustSourced(base time.Time, stamp *time.Time) (*unstructured.Unstructured
 func TestFluxKustHealthDefersOnFreshSourceNudge(t *testing.T) {
 	base := time.Now()
 	k, repo := shKustSourced(base, ptrTime(base.Add(-5*time.Minute)))
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k, repo))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k, repo))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); res.Pass {
 		t.Fatal("deferred Kustomization must still FAIL detection")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 		t.Fatal("consumer nudged while the source nudge is fresh — must defer")
@@ -422,10 +421,10 @@ func TestFluxKustHealthNudgesWhenSourceNudgeStale(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			k, repo := shKustSourced(base, stamp)
-			p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn(k, repo))
+			p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn(k, repo))
 			p.Now = func() time.Time { return base }
 
-			if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+			if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); res.Pass {
 				t.Fatal("stuck Kustomization must FAIL")
 			}
 			// The artifact-fail path nudges the SOURCE first (both
@@ -434,14 +433,14 @@ func TestFluxKustHealthNudgesWhenSourceNudgeStale(t *testing.T) {
 			// nudge then defers instead of double-remediating.
 			srcGVR, _ := flux.FluxSourceGVR("GitRepository")
 			repoGot, _ := p.Dyn.Resource(srcGVR).
-				Namespace("flux-system").Get(ctx, "repo", metav1.GetOptions{})
+				Namespace("flux-system").Get(t.Context(), "repo", metav1.GetOptions{})
 			annos := repoGot.GetAnnotations()
 			if annos[kube.AnnoFluxRequestedAt] == "" ||
 				annos[kube.AnnoLastSourceNudge] == "" {
 				t.Fatalf("source nudge must stamp both annotations, got %v", annos)
 			}
 			got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-				Get(ctx, "apps", metav1.GetOptions{})
+				Get(t.Context(), "apps", metav1.GetOptions{})
 			if _, found, _ := unstructured.NestedString(
 				got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); found {
 				t.Fatal("consumer must defer while the source nudge is fresh")
@@ -469,16 +468,14 @@ func TestFluxKustHealthNonArtifactReasonIgnoresSourceNudge(t *testing.T) {
 	repo.SetAnnotations(map[string]string{
 		kube.AnnoLastSourceNudge: base.Add(-5 * time.Minute).UTC().Format(time.RFC3339)})
 
-	p := testProberDyn(
-		fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 2)),
-		probetest.OpDyn(k, repo))
+	p := probetest.NewDeps(fake.NewSimpleClientset(readyDeploy("apps", "web", 2, 2)), probetest.OpDyn(k, repo))
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*fluxKustomizationHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewFluxKustomizationHealthCheck(p)); res.Pass {
 		t.Fatal("stuck Kustomization must FAIL")
 	}
 	got, _ := p.Dyn.Resource(fluxKustGVR).Namespace("flux-system").
-		Get(ctx, "apps", metav1.GetOptions{})
+		Get(t.Context(), "apps", metav1.GetOptions{})
 	if _, found, _ := unstructured.NestedString(
 		got.Object, "metadata", "annotations", kube.AnnoFluxRequestedAt); !found {
 		t.Fatal("non-artifact reason must keep nudging despite a fresh source nudge")

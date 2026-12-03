@@ -74,9 +74,9 @@ func TestCloudCNINATGuardCleanNoOp(t *testing.T) {
 		testutil.Node("w1", corev1.ConditionTrue, nil),
 		makeAWSNodePod("aws-node-w1", "w1", true),
 	)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudCNINATGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	res := probetest.MustCheck[*cloudCNINATGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	res := probetest.Drive(t, t.Context(), p, NewCloudCNINATGuardCheck(p))
 	if !res.Pass {
 		t.Fatalf("healthy aws-node pod must pass: %+v", res)
 	}
@@ -88,31 +88,31 @@ func TestCloudCNINATGuardBouncesWedgedAWSNodePod(t *testing.T) {
 	pod := makeAWSNodePod("aws-node-w1", "w1", false)
 	cs := fake.NewSimpleClientset(node, pod)
 
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudCNINATGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	p.Deps.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*cloudCNINATGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	p.Now = func() time.Time { return now }
+	chk := NewCloudCNINATGuardCheck(p).(*cloudCNINATGuardCheck)
 
 	// Sweep 1: arms persistence, must pass.
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("first unready sweep must pass: %+v", res)
 	}
 
 	// Sweep 2 (+6m) dry-run: fails check, does not delete.
 	now = now.Add(6 * time.Minute)
-	dryCtx := heal.WithForceDryRun(probetest.SweepCtx(ctx, p.Deps))
+	dryCtx := heal.WithForceDryRun(probetest.SweepCtx(t.Context(), p))
 	if res := chk.Run(dryCtx); res.Pass {
 		t.Fatal("sustained unready aws-node must fail check")
 	}
-	if _, err := cs.CoreV1().Pods(metav1.NamespaceSystem).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods(metav1.NamespaceSystem).Get(t.Context(), pod.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("dry-run deleted pod unexpectedly: %v", err)
 	}
 
 	// Sweep 3 live: deletes pod and emits gauge.
-	if res := chk.Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 		t.Fatal("expected fail on sustained unready aws-node")
 	}
-	if _, err := cs.CoreV1().Pods(metav1.NamespaceSystem).Get(ctx, pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods(metav1.NamespaceSystem).Get(t.Context(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected aws-node pod delete, err=%v", err)
 	}
 	if got := promtestutil.ToFloat64(cloudCNINATDegradedGauge.WithLabelValues(cloudCNIComponentAWSNode, "w1", cloudCNIReasonPodUnready)); got != 1 {
@@ -141,22 +141,22 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 	}
 
 	cs := fake.NewSimpleClientset(worker, cp, termPod, ev)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudCNINATGuardCheck)
-	p.Deps.Cfg.HTTPContent.URL = ""
-	p.Deps.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*cloudCNINATGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Cfg.HTTPContent.URL = ""
+	p.Now = func() time.Time { return now }
+	chk := NewCloudCNINATGuardCheck(p).(*cloudCNINATGuardCheck)
 	if !chk.taintEnabled {
 		t.Fatalf("expected %s default true", cloudCNITaintEnv)
 	}
 
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("subnet exhaustion event must fail check")
 	}
-	if _, err := cs.CoreV1().Pods("default").Get(ctx, termPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("default").Get(t.Context(), termPod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected terminal pod reaped, err=%v", err)
 	}
-	gotW1, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	gotW1, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	var hasPrefer bool
 	for _, tt := range gotW1.Spec.Taints {
 		if tt.Key == cloudCNITaintKey && tt.Effect == corev1.TaintEffectPreferNoSchedule {
@@ -168,13 +168,13 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 	}
 
 	// Once event clears (even if taintEnabled flipped false), taint must be removed.
-	_ = cs.CoreV1().Events("default").Delete(ctx, ev.Name, metav1.DeleteOptions{})
+	_ = cs.CoreV1().Events("default").Delete(t.Context(), ev.Name, metav1.DeleteOptions{})
 	chk.taintEnabled = false
-	res2 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("recovered cluster must pass: %+v", res2)
 	}
-	gotW1After, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	gotW1After, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	for _, tt := range gotW1After.Spec.Taints {
 		if tt.Key == cloudCNITaintKey {
 			t.Fatalf("expected taint %q removed after recovery", cloudCNITaintKey)
@@ -184,18 +184,18 @@ func TestCloudCNINATGuardSubnetEventReapsTerminalPodsAndTaintsByDefault(t *testi
 	// Explicit opt-out via "false" skips tainting during subnet IP exhaustion.
 	t.Setenv(cloudCNITaintEnv, "false")
 	csOptOut := fake.NewSimpleClientset(worker, cp, ev)
-	pOptOut := probetest.NewCheckProber(csOptOut, probetest.OpDyn(), NewCloudCNINATGuardCheck)
-	pOptOut.Deps.Cfg.HTTPContent.URL = ""
-	pOptOut.Deps.Now = func() time.Time { return now }
-	chkOptOut := probetest.MustCheck[*cloudCNINATGuardCheck](t, pOptOut)
+	pOptOut := probetest.NewDeps(csOptOut, probetest.OpDyn())
+	pOptOut.Cfg.HTTPContent.URL = ""
+	pOptOut.Now = func() time.Time { return now }
+	chkOptOut := NewCloudCNINATGuardCheck(pOptOut).(*cloudCNINATGuardCheck)
 	if chkOptOut.taintEnabled {
 		t.Fatalf("expected taintEnabled=false when %s=false", cloudCNITaintEnv)
 	}
-	resOptOut := chkOptOut.Run(probetest.SweepCtx(ctx, pOptOut.Deps))
+	resOptOut := probetest.Drive(t, t.Context(), pOptOut, chkOptOut)
 	if resOptOut.Pass {
 		t.Fatal("subnet exhaustion event must fail check even when taint opted out")
 	}
-	gotW1OptOut, _ := csOptOut.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	gotW1OptOut, _ := csOptOut.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	for _, tt := range gotW1OptOut.Spec.Taints {
 		if tt.Key == cloudCNITaintKey {
 			t.Fatalf("unexpected taint %q when %s=false", cloudCNITaintKey, cloudCNITaintEnv)
@@ -224,11 +224,11 @@ func TestCloudCNINATGuardPromQLIPAMAndNAT(t *testing.T) {
 		testutil.Node("w1", corev1.ConditionTrue, nil),
 		makeAWSNodePod("aws-node-w1", "w1", true),
 	)
-	p := probetest.NewCheckProber(cs, probetest.OpDyn(), NewCloudCNINATGuardCheck)
-	p.Deps.Now = func() time.Time { return now }
-	p.Deps.Cfg.HTTPContent.URL = srv.URL
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	p.Now = func() time.Time { return now }
+	p.Cfg.HTTPContent.URL = srv.URL
 
-	res := probetest.MustCheck[*cloudCNINATGuardCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewCloudCNINATGuardCheck(p))
 	if res.Pass {
 		t.Fatal("high IPAM utilization + Cloud NAT errors must fail check")
 	}

@@ -85,13 +85,13 @@ func TestHPAScalingGuardPersistenceWindow(t *testing.T) {
 	base := time.Now()
 
 	probetest.FreezeNow(ch.Deps, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first sighting arms the window, must pass: %+v", res)
 	}
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge-time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("unhealthy HPA past the window must flag")
 	}
@@ -108,7 +108,7 @@ func TestHPAScalingGuardHealthyPasses(t *testing.T) {
 		map[string]string{"type": "AbleToScale", "status": "True"},
 		map[string]string{"type": "ScalingActive", "status": "True"})
 	_, ch := hpaDeps(hpa)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("healthy HPA must pass: %+v", res)
 	}
 }
@@ -132,10 +132,10 @@ func TestHPAScalingGuardColdStartRescue(t *testing.T) {
 	cs, ch := hpaDeps(hpa, dep)
 	base := time.Now()
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
-	got, err := cs.AppsV1().Deployments("apps").Get(ctx, "cold", metav1.GetOptions{})
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "cold", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get deployment: %v", err)
 	}
@@ -169,10 +169,10 @@ func TestHPAScalingGuardRescueSkipsIntentionalZero(t *testing.T) {
 	cs, ch := hpaDeps(hpa, dep)
 	base := time.Now()
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
-	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "asleep", metav1.GetOptions{})
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "asleep", metav1.GetOptions{})
 	if *got.Spec.Replicas != 0 {
 		t.Fatalf("rescue resurrected an intentionally-downscaled target: %d",
 			*got.Spec.Replicas)
@@ -204,10 +204,10 @@ func TestHPARescueRespectsFluxConflictGate(t *testing.T) {
 	heal.FluxPatchGate("deployment", dep, "hpa-scaling-guard:apps/Deployment/flux-cold", base)
 	heal.FluxPatchGate("deployment", dep, "hpa-scaling-guard:apps/Deployment/flux-cold", base)
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
-	got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-cold", metav1.GetOptions{})
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
+	got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-cold", metav1.GetOptions{})
 	if got.Spec.Replicas == nil || *got.Spec.Replicas != 0 {
 		t.Fatalf("flux-gated rescue must not patch replicas, got %v",
 			got.Spec.Replicas)
@@ -241,11 +241,11 @@ func TestHPABounceSkipsYoungAndTerminalPods(t *testing.T) {
 	terminal.OwnerReferences = []metav1.OwnerReference{owner}
 	cs, ch := hpaDeps(hpa, ready, young, terminal)
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	for _, name := range []string{"metrics-server-young", "metrics-server-done"} {
-		if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("%s must not be bounced: %v", name, err)
 		}
 	}
@@ -293,13 +293,13 @@ func TestHPAAtMostOneBudgetedActionPerSweep(t *testing.T) {
 		zeroDep("dep-a"), zeroDep("dep-b"), msReady, msBad)
 	base := time.Now()
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 	rescued := 0
 	for _, name := range []string{"dep-a", "dep-b"} {
-		got, err := cs.AppsV1().Deployments("apps").Get(ctx, name, metav1.GetOptions{})
+		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +310,7 @@ func TestHPAAtMostOneBudgetedActionPerSweep(t *testing.T) {
 	if rescued != 1 {
 		t.Fatalf("rescued %d targets in one sweep, want at most 1", rescued)
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, msBad.Name,
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), msBad.Name,
 		metav1.GetOptions{}); err != nil {
 		t.Fatalf("metrics-server bounce must defer to the next sweep: %v", err)
 	}
@@ -335,15 +335,15 @@ func TestHPAScalingGuardBouncesIsolatedUnreadyMetricsServer(t *testing.T) {
 	cs, ch := hpaDeps(hpa, msReady, msBad1, msBad2)
 	base := time.Now()
 	probetest.FreezeNow(ch.Deps, base)
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 	probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 	// Only one unready metrics-server pod should be deleted per sweep (sorted: bad-1).
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "metrics-server-bad-1", metav1.GetOptions{}); err == nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "metrics-server-bad-1", metav1.GetOptions{}); err == nil {
 		t.Fatal("expected first unready metrics-server pod to be bounced")
 	}
-	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "metrics-server-bad-2", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("kube-system").Get(t.Context(), "metrics-server-bad-2", metav1.GetOptions{}); err != nil {
 		t.Fatalf("second unready metrics-server pod should wait for cooldown: %v", err)
 	}
 }
@@ -399,16 +399,16 @@ func TestHPAScalingGuardFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+2*time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during maintenance hold, want 0", hookCalls)
 				}
-				got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-hold", metav1.GetOptions{})
+				got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-hold", metav1.GetOptions{})
 				if *got.Spec.Replicas != 0 {
 					t.Fatalf("replicas=%d during maintenance hold, want 0", *got.Spec.Replicas)
 				}
@@ -416,12 +416,12 @@ func TestHPAScalingGuardFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				// Lift maintenance hold: with LOOP_MAX=2, the 1st post-hold rescue
 				// must succeed (proving 0 phantom sightings were recorded while held).
 				node.Spec.Unschedulable = false
-				if _, err := cs.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); err != nil {
+				if _, err := cs.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
 				}
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+3*time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
-				got, _ = cs.AppsV1().Deployments("apps").Get(ctx, "flux-hold", metav1.GetOptions{})
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				got, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-hold", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
 					t.Fatalf("post-hold replicas=%d, want 1 (phantom sightings leaked during hold)", *got.Spec.Replicas)
 				}
@@ -444,28 +444,28 @@ func TestHPAScalingGuardFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				// Stamp active cooldown before first past-window sweep.
 				t1 := base.Add(hpaUnhealthyMinAge + time.Minute)
 				ch.Heals.Stamp(probefw.SelfHealKey(CheckNameHPAScalingGuard, "rescue/apps/Deployment/flux-cool"), t1)
 				probetest.FreezeNow(ch.Deps, t1.Add(time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, t1.Add(2*time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				if hookCalls != 0 {
 					t.Fatalf("FluxConflictHook fired %d times during cooldown, want 0", hookCalls)
 				}
-				got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-cool", metav1.GetOptions{})
+				got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-cool", metav1.GetOptions{})
 				if *got.Spec.Replicas != 0 {
 					t.Fatalf("replicas=%d during cooldown, want 0", *got.Spec.Replicas)
 				}
 
 				// Advance past cooldown: 1st unblocked rescue must succeed at LOOP_MAX=2.
 				probetest.FreezeNow(ch.Deps, t1.Add(hpaRescueCooldown+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
-				got, _ = cs.AppsV1().Deployments("apps").Get(ctx, "flux-cool", metav1.GetOptions{})
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
+				got, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-cool", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
 					t.Fatalf("post-cooldown replicas=%d, want 1 (phantom sightings leaked during cooldown)", *got.Spec.Replicas)
 				}
@@ -489,15 +489,15 @@ func TestHPAScalingGuardFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
-				gotFlux, _ := cs.AppsV1().Deployments("apps").Get(ctx, "dep-flux", metav1.GetOptions{})
+				gotFlux, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "dep-flux", metav1.GetOptions{})
 				if *gotFlux.Spec.Replicas != 0 {
 					t.Fatalf("flux-gated dep-flux replicas=%d, want 0", *gotFlux.Spec.Replicas)
 				}
-				gotFree, _ := cs.AppsV1().Deployments("apps").Get(ctx, "dep-free", metav1.GetOptions{})
+				gotFree, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "dep-free", metav1.GetOptions{})
 				if *gotFree.Spec.Replicas != 1 {
 					t.Fatalf("sibling dep-free replicas=%d, want 1 (grant not refunded on FluxPatchGate denial)", *gotFree.Spec.Replicas)
 				}
@@ -521,11 +521,11 @@ func TestHPAScalingGuardFluxGateOrderingRefundAndKeyspace(t *testing.T) {
 				heal.FluxPatchGate("deployment", dep, "apps/flux-cold", base)
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
-				got, _ := cs.AppsV1().Deployments("apps").Get(ctx, "flux-cold", metav1.GetOptions{})
+				got, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "flux-cold", metav1.GetOptions{})
 				if *got.Spec.Replicas != 1 {
 					t.Fatalf("isolated HPA rescue replicas=%d, want 1", *got.Spec.Replicas)
 				}
@@ -563,13 +563,13 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 		t.Helper()
 		switch kind {
 		case "Deployment":
-			got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+			got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			return *got.Spec.Replicas
 		case "StatefulSet":
-			got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "web", metav1.GetOptions{})
+			got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -583,21 +583,21 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 		t.Helper()
 		switch kind {
 		case "Deployment":
-			got, err := cs.AppsV1().Deployments("apps").Get(ctx, "web", metav1.GetOptions{})
+			got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			got.Spec.Replicas = ptr.To(int32(0))
-			if _, err := cs.AppsV1().Deployments("apps").Update(ctx, got, metav1.UpdateOptions{}); err != nil {
+			if _, err := cs.AppsV1().Deployments("apps").Update(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		case "StatefulSet":
-			got, err := cs.AppsV1().StatefulSets("apps").Get(ctx, "web", metav1.GetOptions{})
+			got, err := cs.AppsV1().StatefulSets("apps").Get(t.Context(), "web", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			got.Spec.Replicas = ptr.To(int32(0))
-			if _, err := cs.AppsV1().StatefulSets("apps").Update(ctx, got, metav1.UpdateOptions{}); err != nil {
+			if _, err := cs.AppsV1().StatefulSets("apps").Update(t.Context(), got, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		default:
@@ -628,16 +628,16 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				if r := replicasOf(t, cs, firstKind); r != 1 {
 					t.Fatalf("first kind %s replicas=%d, want 1", firstKind, r)
 				}
 
 				// Second sweep (inside LOOP_WINDOW) rescues the second kind without colliding.
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+2*time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				if r := replicasOf(t, cs, secondKind); r != 1 {
 					t.Fatalf("second kind %s replicas=%d, want 1 (cross-kind FluxPatchGate collision)", secondKind, r)
 				}
@@ -681,12 +681,12 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 
 				// Sweep 1: arm persistence window.
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				// Sweep 2: Flux target rescues once (records sighting #1 under LOOP_MAX=2).
 				t1 := base.Add(hpaUnhealthyMinAge + time.Minute)
 				probetest.FreezeNow(ch.Deps, t1)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				if r := replicasOf(t, cs, fluxKind); r != 1 {
 					t.Fatalf("initial Flux %s rescue replicas=%d, want 1", fluxKind, r)
 				}
@@ -696,14 +696,14 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 
 				// Sweep 3 (inside 30m cooldown): non-Flux target rescues via loop.forget on its own key.
 				probetest.FreezeNow(ch.Deps, t1.Add(time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				if r := replicasOf(t, cs, nonFluxKind); r != 1 {
 					t.Fatalf("non-Flux %s rescue replicas=%d, want 1", nonFluxKind, r)
 				}
 
 				// Sweep 4 (past 30m cooldown, still inside 2h Flux window): Flux target must be denied.
 				probetest.FreezeNow(ch.Deps, t1.Add(hpaRescueCooldown+time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 				if r := replicasOf(t, cs, fluxKind); r != 0 {
 					t.Fatalf("Flux %s replicas=%d after cooldown, want 0 (non-Flux loop.forget wiped Flux history)", fluxKind, r)
 				}
@@ -727,12 +727,12 @@ func TestHPAScalingGuardCrossKindIsolation(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				t1 := base.Add(hpaUnhealthyMinAge + time.Minute)
 				ch.Heals.Stamp(probefw.SelfHealKey(CheckNameHPAScalingGuard, "rescue/apps/"+cooledKind+"/web"), t1)
 				probetest.FreezeNow(ch.Deps, t1.Add(time.Minute))
-				ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+				probetest.Drive(t, t.Context(), ch.Deps, ch)
 
 				if r := replicasOf(t, cs, cooledKind); r != 0 {
 					t.Fatalf("cooled %s replicas=%d, want 0", cooledKind, r)
@@ -814,14 +814,14 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 				base := time.Now()
 
 				probetest.FreezeNow(ch.Deps, base)
-				if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+				if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 					t.Fatalf("first sweep must pass for idle KEDA HPA: %+v", res)
 				}
 				probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-				if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+				if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 					t.Fatalf("past-window sweep must pass for idle KEDA HPA: %+v", res)
 				}
-				got, err := cs.AppsV1().Deployments("apps").Get(ctx, "worker", metav1.GetOptions{})
+				got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "worker", metav1.GetOptions{})
 				if err != nil {
 					t.Fatalf("get deployment: %v", err)
 				}
@@ -845,14 +845,14 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		base := time.Now()
 
 		probetest.FreezeNow(ch.Deps, base)
-		if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 			t.Fatalf("first sweep must pass for minReplicas=0 HPA: %+v", res)
 		}
 		probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-		if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 			t.Fatalf("past-window sweep must pass for minReplicas=0 HPA: %+v", res)
 		}
-		got, err := cs.AppsV1().Deployments("apps").Get(ctx, "zero-app", metav1.GetOptions{})
+		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "zero-app", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get deployment: %v", err)
 		}
@@ -875,11 +875,11 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		base := time.Now()
 
 		probetest.FreezeNow(ch.Deps, base)
-		if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 			t.Fatalf("first sighting arms window, must pass: %+v", res)
 		}
 		probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-		res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 		if res.Pass {
 			t.Fatal("KEDA HPA with FailedGetExternalMetric past window must flag unhealthy")
 		}
@@ -889,7 +889,7 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		if m == nil {
 			t.Fatal("scaling_active_false gauge missing for broken KEDA HPA")
 		}
-		got, err := cs.AppsV1().Deployments("apps").Get(ctx, "broken", metav1.GetOptions{})
+		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "broken", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get deployment: %v", err)
 		}
@@ -910,11 +910,11 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		base := time.Now()
 
 		probetest.FreezeNow(ch.Deps, base)
-		if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+		if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 			t.Fatalf("first sighting arms window, must pass: %+v", res)
 		}
 		probetest.FreezeNow(ch.Deps, base.Add(hpaUnhealthyMinAge+time.Minute))
-		res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 		if res.Pass {
 			t.Fatal("non-KEDA HPA with minReplicas=0 and FailedGetScale past window must flag unhealthy")
 		}
@@ -924,7 +924,7 @@ func TestHPAScalingGuardKEDAAndScaleToZero(t *testing.T) {
 		if m == nil {
 			t.Fatal("able_to_scale_false gauge missing for broken minReplicas=0 HPA")
 		}
-		got, err := cs.AppsV1().Deployments("apps").Get(ctx, "zero-broken", metav1.GetOptions{})
+		got, err := cs.AppsV1().Deployments("apps").Get(t.Context(), "zero-broken", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get deployment: %v", err)
 		}

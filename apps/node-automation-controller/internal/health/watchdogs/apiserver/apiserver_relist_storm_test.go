@@ -36,7 +36,7 @@ import (
 // answering the three signature queries: watchers/p99 scalars plus
 // the topk offender list (nil top = no offender samples).
 func relistStormProber(t *testing.T, cs *fake.Clientset,
-	watchers, p99 float64, top []probetest.PromTestSample) *probetest.Prober {
+	watchers, p99 float64, top []probetest.PromTestSample) *probefw.Deps {
 
 	t.Helper()
 	srv, _ := probetest.PromTestServer(t,
@@ -51,7 +51,7 @@ func relistStormProber(t *testing.T, cs *fake.Clientset,
 			}
 			return nil
 		})
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	return p
@@ -81,9 +81,9 @@ func stormCronJob(ns, name string, optIn bool, suspend *bool,
 }
 
 // relistStormCheck extracts this check's instance from the prober.
-func relistStormCheck(t *testing.T, p *probetest.Prober) *apiserverRelistStormCheck {
+func relistStormCheck(t *testing.T, p *probefw.Deps) *apiserverRelistStormCheck {
 	t.Helper()
-	return probetest.MustCheck[*apiserverRelistStormCheck](t, p)
+	return NewAPIServerRelistStormCheck(p).(*apiserverRelistStormCheck)
 }
 
 // Quiet metrics — watchers under 5/s or LIST p99 under 5s — never
@@ -103,9 +103,9 @@ func TestRelistStormQuietPasses(t *testing.T) {
 			cs := fake.NewSimpleClientset()
 			p := relistStormProber(t, cs, tc.watchers, tc.p99, nil)
 			base := time.Now()
-			probetest.FreezeNow(p.Deps, base)
+			probetest.FreezeNow(p, base)
 			ch := relistStormCheck(t, p)
-			if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+			if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 				t.Fatalf("quiet signature failed: %+v", res)
 			}
 			if keys := probetest.LedgerKeys(&ch.seen); len(keys) != 0 {
@@ -127,16 +127,16 @@ func TestRelistStormPersistenceWindow(t *testing.T) {
 	base := time.Now()
 	ch := relistStormCheck(t, p)
 
-	probetest.FreezeNow(p.Deps, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("first breaching sweep must pass inside the window: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(relistStormMinAge-time.Minute))
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	probetest.FreezeNow(p, base.Add(relistStormMinAge-time.Minute))
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("sweep inside the persistence window must pass: %+v", res)
 	}
-	probetest.FreezeNow(p.Deps, base.Add(relistStormMinAge+time.Minute))
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	probetest.FreezeNow(p, base.Add(relistStormMinAge+time.Minute))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Pass {
 		t.Fatal("storm persisted past relistStormMinAge must fail the check")
 	}
@@ -162,13 +162,13 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 	ch := relistStormCheck(t, p)
 	// Seed the persistence window already elapsed.
 	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
 		apiserverRelistStormGauge.DeleteLabelValues("k9s", "nodes")
 	})
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("proven storm must fail the check")
 	}
 	for _, lv := range [][2]string{{"popeye", "pods"}, {"k9s", "nodes"}} {
@@ -178,7 +178,7 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 			t.Fatalf("offender gauge %v/%v missing", lv[0], lv[1])
 		}
 	}
-	events, err := cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	events, err := cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,11 +187,11 @@ func TestRelistStormEmitsGaugeAndDedupedEvent(t *testing.T) {
 	}
 
 	// A second proven sweep inside the event cooldown adds no event.
-	probetest.FreezeNow(p.Deps, base.Add(time.Minute))
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	probetest.FreezeNow(p, base.Add(time.Minute))
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("still-storming sweep must fail")
 	}
-	events, _ = cs.EventsV1().Events("kube-system").List(ctx, metav1.ListOptions{})
+	events, _ = cs.EventsV1().Events("kube-system").List(t.Context(), metav1.ListOptions{})
 	if len(events.Items) != 1 {
 		t.Fatalf("event cooldown leaked: %d events", len(events.Items))
 	}
@@ -214,16 +214,16 @@ func TestRelistStormSuspendsOptedInCronJobs(t *testing.T) {
 	base := time.Now()
 	ch := relistStormCheck(t, p)
 	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
 	})
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("proven storm must fail")
 	}
 	get := func(name string) *batchv1.CronJob {
-		cj, err := cs.BatchV1().CronJobs("tools").Get(ctx, name, metav1.GetOptions{})
+		cj, err := cs.BatchV1().CronJobs("tools").Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -258,13 +258,13 @@ func TestRelistStormRestoresOnlySelfSuspendedCronJobs(t *testing.T) {
 	p := relistStormProber(t, cs, 0.1, 0.2, nil) // quiet — storm cleared
 	base := time.Now()
 	ch := relistStormCheck(t, p)
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("quiet sweep must pass: %+v", res)
 	}
 	get := func(name string) *batchv1.CronJob {
-		cj, err := cs.BatchV1().CronJobs("tools").Get(ctx, name, metav1.GetOptions{})
+		cj, err := cs.BatchV1().CronJobs("tools").Get(t.Context(), name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,12 +297,12 @@ func TestRelistStormQueryErrorIsInfraAndCarries(t *testing.T) {
 	base := time.Now()
 	ch := relistStormCheck(t, p)
 	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
 	})
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("proven storm must fail")
 	}
 	m := probetest.FindMetric(t, "node_automation_apiserver_relist_storm",
@@ -315,7 +315,7 @@ func TestRelistStormQueryErrorIsInfraAndCarries(t *testing.T) {
 	// reads fail.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
 	p.HTTPClient = &http.Client{Timeout: time.Second}
-	res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 	if res.Infra == nil {
 		t.Fatal("query failure must mark the check infra-failed")
 	}
@@ -384,18 +384,18 @@ func TestRelistStormTopTalkerFailureAndEmptyLabels(t *testing.T) {
 	t.Run("topk failure still reports storm", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		srv := newQueryServer(t, true, nil)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		base := time.Now()
 		ch := relistStormCheck(t, p)
 		ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-		probetest.FreezeNow(p.Deps, base)
+		probetest.FreezeNow(p, base)
 		t.Cleanup(func() {
 			apiserverRelistStormGauge.DeleteLabelValues("-", "-")
 		})
 
-		res := ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+		res := probetest.Drive(t, t.Context(), ch.Deps, ch)
 		if res.Pass {
 			t.Fatal("storm with a failed topk query must still fail")
 		}
@@ -413,18 +413,18 @@ func TestRelistStormTopTalkerFailureAndEmptyLabels(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		srv := newQueryServer(t, false,
 			[]probetest.PromTestSample{{Labels: map[string]string{}, Value: 1}})
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		base := time.Now()
 		ch := relistStormCheck(t, p)
 		ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-		probetest.FreezeNow(p.Deps, base)
+		probetest.FreezeNow(p, base)
 		t.Cleanup(func() {
 			apiserverRelistStormGauge.DeleteLabelValues("-", "-")
 		})
 
-		if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 			t.Fatal("proven storm must fail")
 		}
 		m := probetest.FindMetric(t, "node_automation_apiserver_relist_storm",
@@ -461,15 +461,15 @@ func TestRelistStormNoOptedInCronJobsSpendsNoBudget(t *testing.T) {
 	base := time.Now()
 	ch := relistStormCheck(t, p)
 	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, base)
+	probetest.FreezeNow(p, base)
 	t.Cleanup(func() {
 		apiserverRelistStormGauge.DeleteLabelValues("popeye", "pods")
 	})
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatal("proven storm must fail")
 	}
-	proceed, unverifiable := heal.Gate(ctx, logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
+	proceed, unverifiable := heal.Gate(t.Context(), logr.Discard(), nil, cs, probetest.OpDyn(), "probe", base)
 	if !proceed || unverifiable {
 		t.Fatalf("relist storm with 0 opted-in CronJobs spent a budget token: Gate = (%v,%v)",
 			proceed, unverifiable)
@@ -495,17 +495,17 @@ func TestRelistStormRestoreDeferredDuringMaintenance(t *testing.T) {
 	)
 	p := relistStormProber(t, cs, 0.1, 0.2, nil)
 	ch := relistStormCheck(t, p)
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 	ch.suspended = true
 	ch.restoreDue = true
 
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); !res.Pass {
 		t.Fatalf("clean sweep must pass: %+v", res)
 	}
 	if !ch.suspended || !ch.restoreDue {
 		t.Fatal("deferred restore must keep suspended/restoreDue armed for retry")
 	}
-	ours, _ := cs.BatchV1().CronJobs("tools").Get(ctx, "ours", metav1.GetOptions{})
+	ours, _ := cs.BatchV1().CronJobs("tools").Get(t.Context(), "ours", metav1.GetOptions{})
 	if ours.Spec.Suspend == nil || !*ours.Spec.Suspend {
 		t.Fatal("restore mutated CronJob while maintenance mutex was held")
 	}
@@ -521,18 +521,18 @@ func TestRelistStormRefundsBudgetWhenPatchedZero(t *testing.T) {
 	p := relistStormProber(t, cs, 20, 9, nil)
 	ch := relistStormCheck(t, p)
 	ch.seen.Seed("storm", now.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, now)
+	probetest.FreezeNow(p, now)
 
 	heal.ConfigureDryRun(false, map[string]bool{CheckNameAPIServerRelistStorm: true})
 	t.Cleanup(func() { heal.ConfigureDryRun(false, nil) })
-	_ = ch.Run(probetest.SweepCtx(ctx, ch.Deps))
+	_ = probetest.Drive(t, t.Context(), ch.Deps, ch)
 	heal.ConfigureDryRun(false, nil)
 
-	got, _ := cs.BatchV1().CronJobs("tools").Get(ctx, "popeye", metav1.GetOptions{})
+	got, _ := cs.BatchV1().CronJobs("tools").Get(t.Context(), "popeye", metav1.GetOptions{})
 	if got.Spec.Suspend != nil && *got.Spec.Suspend {
 		t.Fatal("dry-run must not suspend CronJob")
 	}
-	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(ctx, ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
+	if proceed, _ := ch.HealAllowed(probetest.SweepCtx(t.Context(), ch.Deps), logr.Discard(), heal.GateOpts{Key: "verify-budget", Cooldown: time.Minute, Now: now}); !proceed {
 		t.Fatal("relist-storm suspend with patched==0 leaked fleet budget grant")
 	}
 }
@@ -545,11 +545,11 @@ func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// Unconfigured Prometheus -> clean skip without InfraErr.
-	pUnconf := testProber(fake.NewSimpleClientset())
+	pUnconf := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 	pUnconf.Cfg.HTTPContent.URL = ""
 	chUnconf := relistStormCheck(t, pUnconf)
-	probetest.FreezeNow(pUnconf.Deps, base)
-	if res := chUnconf.Run(probetest.SweepCtx(ctx, chUnconf.Deps)); !res.Pass || res.Infra != nil {
+	probetest.FreezeNow(pUnconf, base)
+	if res := probetest.Drive(t, t.Context(), chUnconf.Deps, chUnconf); !res.Pass || res.Infra != nil {
 		t.Fatalf("unconfigured Prom must pass cleanly without InfraErr, got %+v", res)
 	}
 
@@ -560,8 +560,8 @@ func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 	}})
 	ch := relistStormCheck(t, p)
 	ch.seen.Seed("storm", base.Add(-relistStormMinAge-time.Minute))
-	probetest.FreezeNow(p.Deps, base)
-	if res := ch.Run(probetest.SweepCtx(ctx, ch.Deps)); res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := probetest.Drive(t, t.Context(), ch.Deps, ch); res.Pass {
 		t.Fatalf("expected storm FAIL, got %+v", res)
 	}
 
@@ -579,7 +579,7 @@ func TestRelistStormPromUnconfiguredVsCircuitOpen(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	sctx := probetest.SweepCtx(ctx, ch.Deps)
+	sctx := probetest.SweepCtx(t.Context(), ch.Deps)
 	for i := range 3 {
 		_, _ = p.PromQuery(sctx, "up{r=\""+string(rune('a'+i))+"\"}")
 	}

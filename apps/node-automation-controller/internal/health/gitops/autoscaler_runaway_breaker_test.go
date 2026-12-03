@@ -109,12 +109,12 @@ func TestAutoscalerRunawayHPAAndKEDACRDSafe(t *testing.T) {
 	}
 	dyn := probetest.OpDyn(so)
 
-	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerRunawayBreaker)
-	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
 
 	// Sweep 1: baseline 2 replicas -> Pass.
-	probetest.FreezeNow(p.Deps, base)
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass at baseline, got %+v", res1)
 	}
@@ -122,19 +122,19 @@ func TestAutoscalerRunawayHPAAndKEDACRDSafe(t *testing.T) {
 	// Surge both targets to 8 replicas within 5m with 1 Ready + 7 failing pods.
 	dep8 := dep.DeepCopy()
 	dep8.Spec.Replicas = ptr.To(int32(8))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep8, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep8, metav1.UpdateOptions{})
 	kedaDep8 := kedaDep.DeepCopy()
 	kedaDep8.Spec.Replicas = ptr.To(int32(8))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, kedaDep8, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), kedaDep8, metav1.UpdateOptions{})
 	for _, podObj := range append(
 		makeDeploymentPods("apps", "api", "api-rs", 0, 4, 2, 1)[1:],
 		makeDeploymentPods("apps", "worker", "worker-rs", 0, 3, 2, 2)[1:]...,
 	) {
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), podObj.(*corev1.Pod), metav1.CreateOptions{})
 	}
 
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure on >=2x surge with collapsed ready ratio, got Pass")
 	}
@@ -146,7 +146,7 @@ func TestAutoscalerRunawayHPAAndKEDACRDSafe(t *testing.T) {
 		}
 	}
 	// Default detect-only: Deployment must NOT be paused.
-	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotDep.Spec.Paused {
 		t.Fatal("default detect-only must not pause Deployment")
 	}
@@ -182,65 +182,65 @@ func TestAutoscalerRunawayOptInPauseAutoUnpauseAndMutex(t *testing.T) {
 	objs = append(objs, makeDeploymentPods("apps", "manual-paused", "mp-rs", 2, 0, 0, 0)...)
 	cs := fake.NewSimpleClientset(objs...)
 
-	p := probetest.NewCheckProber(cs, nil, NewAutoscalerRunawayBreaker)
-	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
 
 	// Sweep 1: baseline.
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Surge to 6 replicas with 1 Ready + 5 CrashLoopBackOff -> paused + stamped.
 	dep6 := dep.DeepCopy()
 	dep6.Spec.Replicas = ptr.To(int32(6))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep6, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep6, metav1.UpdateOptions{})
 	for _, podObj := range makeDeploymentPods("apps", "api", "api-rs", 0, 5, 0, 0)[1:] {
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), podObj.(*corev1.Pod), metav1.CreateOptions{})
 	}
-	probetest.FreezeNow(p.Deps, base.Add(4*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(4*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
-	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if !gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] == "" {
 		t.Fatalf("expected api Deployment paused with restore annotation, got paused=%v annos=%v",
 			gotDep.Spec.Paused, gotDep.Annotations)
 	}
-	gotManual, _ := cs.AppsV1().Deployments("apps").Get(ctx, "manual-paused", metav1.GetOptions{})
+	gotManual, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "manual-paused", metav1.GetOptions{})
 	if !gotManual.Spec.Paused {
 		t.Fatal("manually paused Deployment without stamp must not be unpaused")
 	}
 
 	// Recover pods (make all pods Ready) while maintenance hold is active -> restore MUST defer!
-	podList, _ := cs.CoreV1().Pods("apps").List(ctx, metav1.ListOptions{})
+	podList, _ := cs.CoreV1().Pods("apps").List(t.Context(), metav1.ListOptions{})
 	for i := range podList.Items {
 		pod := podList.Items[i].DeepCopy()
 		if pod.Labels == nil && len(pod.OwnerReferences) > 0 && pod.OwnerReferences[0].Name == "api-rs" {
 			pod.Status.Phase = corev1.PodRunning
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "app", Ready: true}}
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-			_, _ = cs.CoreV1().Pods("apps").UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+			_, _ = cs.CoreV1().Pods("apps").UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
 		}
 	}
 	maintNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker-maint"},
 		Spec:       corev1.NodeSpec{Unschedulable: true},
 	}
-	_, _ = cs.CoreV1().Nodes().Create(ctx, maintNode, metav1.CreateOptions{})
+	_, _ = cs.CoreV1().Nodes().Create(t.Context(), maintNode, metav1.CreateOptions{})
 
-	probetest.FreezeNow(p.Deps, base.Add(15*time.Minute))
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	probetest.FreezeNow(p, base.Add(15*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if !gotDep.Spec.Paused {
 		t.Fatal("restore unpause must defer while maintenance mutex is active")
 	}
 
 	// Lift maintenance hold -> auto-unpauses and removes restore annotation.
-	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-maint", metav1.DeleteOptions{})
-	probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-	resRecovered := probetest.RunCheck(ctx, p.Deps, chk)
+	_ = cs.CoreV1().Nodes().Delete(t.Context(), "worker-maint", metav1.DeleteOptions{})
+	probetest.FreezeNow(p, base.Add(20*time.Minute))
+	resRecovered := probetest.Drive(t, t.Context(), p, chk)
 	if !resRecovered.Pass {
 		t.Fatalf("expected Pass after recovery, got %+v", resRecovered)
 	}
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotDep.Spec.Paused || gotDep.Annotations[annoAutoscalerRunawayPaused] != "" {
 		t.Fatalf("expected api Deployment auto-unpaused and stamp cleared, got paused=%v annos=%v",
 			gotDep.Spec.Paused, gotDep.Annotations)
@@ -266,32 +266,32 @@ func TestAutoscalerRunawayIgnoresYoungPendingPods(t *testing.T) {
 	objs := append([]runtime.Object{dep, hpa}, makeDeploymentPods("apps", "surge", "surge-rs", 2, 0, 0, 0)...)
 	cs := fake.NewSimpleClientset(objs...)
 
-	p := probetest.NewCheckProber(cs, nil, NewAutoscalerRunawayBreaker)
-	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
 
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Normal scale-up 2 -> 8 with 6 newly created Pending pods (2m old < 5m threshold).
 	dep8 := dep.DeepCopy()
 	dep8.Spec.Replicas = ptr.To(int32(8))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, dep8, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), dep8, metav1.UpdateOptions{})
 	createdAt := metav1.NewTime(base.Add(3 * time.Minute))
 	for _, podObj := range makeDeploymentPods("apps", "surge", "surge-rs", 0, 0, 0, 6)[1:] {
 		pod := podObj.(*corev1.Pod)
 		pod.CreationTimestamp = createdAt
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, pod, metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), pod, metav1.CreateOptions{})
 	}
 
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute)) // Pending pods are only 2m old
-	resYoung := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute)) // Pending pods are only 2m old
+	resYoung := probetest.Drive(t, t.Context(), p, chk)
 	if !resYoung.Pass {
 		t.Fatalf("young Pending scale-up pods (<5m) must NOT false-trigger runaway: %+v", resYoung)
 	}
 
 	// Once Pending pods age >= 5m (created +3m, now +9m => 6m old), runaway triggers.
-	probetest.FreezeNow(p.Deps, base.Add(9*time.Minute))
-	resAged := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(9*time.Minute))
+	resAged := probetest.Drive(t, t.Context(), p, chk)
 	if resAged.Pass {
 		t.Fatal("expected runaway failure once Pending pods persist >=5m")
 	}
@@ -339,22 +339,22 @@ func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t 
 		return false, nil, nil
 	})
 
-	p := probetest.NewCheckProber(cs, dyn, NewAutoscalerRunawayBreaker)
-	chk := probetest.MustCheck[*autoscalerRunawayBreakerCheck](t, p)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewAutoscalerRunawayBreaker(p).(*autoscalerRunawayBreakerCheck)
 
 	// Sweep 1: baseline 2 replicas -> Pass.
-	probetest.FreezeNow(p.Deps, base)
-	_ = probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base)
+	_ = probetest.Drive(t, t.Context(), p, chk)
 
 	// Surge KEDA worker to 8 failing replicas -> emits keda gauge.
 	w8 := kedaDep.DeepCopy()
 	w8.Spec.Replicas = ptr.To(int32(8))
-	_, _ = cs.AppsV1().Deployments("apps").Update(ctx, w8, metav1.UpdateOptions{})
+	_, _ = cs.AppsV1().Deployments("apps").Update(t.Context(), w8, metav1.UpdateOptions{})
 	for _, podObj := range makeDeploymentPods("apps", "worker", "worker-rs", 0, 4, 2, 0)[1:] {
-		_, _ = cs.CoreV1().Pods("apps").Create(ctx, podObj.(*corev1.Pod), metav1.CreateOptions{})
+		_, _ = cs.CoreV1().Pods("apps").Create(t.Context(), podObj.(*corev1.Pod), metav1.CreateOptions{})
 	}
-	probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatal("expected KEDA runaway failure")
 	}
@@ -362,8 +362,8 @@ func TestAutoscalerRunawayB15ScaledObjectFailurePreservesKEDAHistoryAndGauges(t 
 	// Sweep 3: HPA still succeeds (>=1 targets), ScaledObject list gets 403 ->
 	// must carry KEDA gauge AND preserve KEDA replicaHistory entry!
 	forbidKEDA = true
-	probetest.FreezeNow(p.Deps, base.Add(6*time.Minute))
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, base.Add(6*time.Minute))
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if res3.Pass {
 		t.Fatal("expected carried KEDA runaway gauge on ScaledObject 403")
 	}

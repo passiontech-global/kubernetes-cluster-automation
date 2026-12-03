@@ -191,10 +191,11 @@ func TestCrossplaneResilienceGuardAbsentCRDNoOp(t *testing.T) {
 	// OpDyn does not register pkg.crossplane.io/v1 providers -> panic recovered as NotFound -> clean no-op.
 	dyn := probetest.OpDyn()
 
-	p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewCrossplaneResilienceGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean no-op Pass when Crossplane CRD absent, got %+v", res)
 	}
@@ -219,10 +220,11 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 
 	cs := fake.NewSimpleClientset()
 	dyn := crossplaneNewDyn(nil, objs...)
-	p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewCrossplaneResilienceGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on Crossplane mass-delete cascade, got %+v", res)
 	}
@@ -236,7 +238,7 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 	}
 
 	// Verify liveCR1 was auto-paused via crossplane.io/paused="true".
-	updated, err := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-bucket-1", metav1.GetOptions{})
+	updated, err := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-bucket-1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get live-bucket-1: %v", err)
 	}
@@ -245,7 +247,7 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 	}
 
 	// Verify Warning Event emitted.
-	evts, err := cs.EventsV1().Events("crossplane-system").List(ctx, metav1.ListOptions{})
+	evts, err := cs.EventsV1().Events("crossplane-system").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evts.Items) == 0 || evts.Items[0].Reason != crossplaneEventMassDelete {
 		t.Fatalf("expected CrossplaneMassDeleteDetected event, got len=%d err=%v", len(evts.Items), err)
 	}
@@ -253,16 +255,16 @@ func TestCrossplaneMassDeleteCascadeAndAutoPause(t *testing.T) {
 	// Clean up deleting buckets. Within HeavyCadence (10m) cached findings carry forward;
 	// after HeavyScanInterval (31m) Managed CRs re-scan and clear the gauge.
 	for i := range 5 {
-		_ = dyn.Resource(crossplaneTestBucketGVR).Delete(ctx, fmt.Sprintf("del-bucket-%d", i), metav1.DeleteOptions{})
+		_ = dyn.Resource(crossplaneTestBucketGVR).Delete(t.Context(), fmt.Sprintf("del-bucket-%d", i), metav1.DeleteOptions{})
 	}
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	resCached := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	resCached := probetest.Drive(t, t.Context(), p, chk)
 	if resCached.Pass {
 		t.Fatalf("expected carried mass-delete finding within HeavyCadence, got %+v", resCached)
 	}
 
-	probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval+time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval+time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after cascade cleared and HeavyCadence elapsed, got %+v", res)
 	}
@@ -294,11 +296,11 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 		}
 		probetest.FreezeNow(chk.Deps, now)
 
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass when deleting CRs have Orphan policy, got %+v", res)
 		}
-		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-keep", metav1.GetOptions{})
+		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-keep", metav1.GetOptions{})
 		if got.GetAnnotations()[crossplanePausedAnno] == "true" {
 			t.Fatal("expected live-keep NOT paused when Orphan CRs deleted")
 		}
@@ -323,11 +325,11 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 		}
 		probetest.FreezeNow(chk.Deps, now)
 
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL detection even with pause disabled")
 		}
-		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-nopause", metav1.GetOptions{})
+		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-nopause", metav1.GetOptions{})
 		if got.GetAnnotations()[crossplanePausedAnno] == "true" {
 			t.Fatal("expected live-nopause NOT paused when env is false")
 		}
@@ -358,14 +360,14 @@ func TestCrossplaneMassDeleteOrphanExemptAndPauseGuards(t *testing.T) {
 		}
 		probetest.FreezeNow(chk.Deps, now)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
-		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-dryrun", metav1.GetOptions{})
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
+		got, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-dryrun", metav1.GetOptions{})
 		if got.GetAnnotations()[crossplanePausedAnno] == "true" {
 			t.Fatal("expected live-dryrun NOT paused during dry-run")
 		}
 		// Budget grant must have been refunded because dry-run suppressed the write.
 		heal.ConfigureDryRun(false, nil)
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
+		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet heal budget grant refunded after dry-run suppression")
 		}
@@ -388,11 +390,12 @@ func TestCrossplaneProviderDegradedAndPodBounce(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(w1, pod1, pod2)
 	dyn := crossplaneNewDyn(nil, provAuth, provWedged)
-	p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, dyn)
+	chk := NewCrossplaneResilienceGuardCheck(p)
+	probetest.FreezeNow(p, now)
 
 	// Sweep 1: both degraded >=10m -> gauges emitted, max 1 provider pod bounced (oldest pod1).
-	res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected FAIL on degraded Crossplane providers, got %+v", res)
 	}
@@ -407,10 +410,10 @@ func TestCrossplaneProviderDegradedAndPodBounce(t *testing.T) {
 		t.Fatalf("expected provider_degraded provider_not_installed=1 for provider-gcp, got %v", m)
 	}
 
-	if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, pod1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("crossplane-system").Get(t.Context(), pod1.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected oldest wedged provider pod1 bounced, got err=%v", err)
 	}
-	if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, pod2.Name, metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("crossplane-system").Get(t.Context(), pod2.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected max 1 pod bounce per sweep (pod2 preserved): %v", err)
 	}
 
@@ -423,11 +426,11 @@ func TestCrossplaneProviderDegradedAndPodBounce(t *testing.T) {
 		map[string]any{"type": "Healthy", "status": "True"},
 		map[string]any{"type": "Installed", "status": "True"},
 	}, "status", "conditions")
-	_, _ = dyn.Resource(crossplaneGVRProvider).Update(ctx, provAuth, metav1.UpdateOptions{})
-	_, _ = dyn.Resource(crossplaneGVRProvider).Update(ctx, provWedged, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(crossplaneGVRProvider).Update(t.Context(), provAuth, metav1.UpdateOptions{})
+	_, _ = dyn.Resource(crossplaneGVRProvider).Update(t.Context(), provWedged, metav1.UpdateOptions{})
 
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res = probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after Crossplane providers recover, got %+v", res)
 	}
@@ -471,14 +474,14 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 		}
 		probetest.FreezeNow(chk.Deps, now)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
-		got2, _ := dyn.Resource(crossplaneTestBucketGVR).Get(ctx, "live-2", metav1.GetOptions{})
+		got2, _ := dyn.Resource(crossplaneTestBucketGVR).Get(t.Context(), "live-2", metav1.GetOptions{})
 		if got2.GetAnnotations()[crossplanePausedAnno] != "true" {
 			t.Fatal("expected live-2 to be paused")
 		}
 		// Budget of 1 must remain spent because CR #2 executed a write.
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: now})
+		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-spent", Cooldown: time.Minute, Now: now})
 		if proceed {
 			t.Fatal("expected fleet budget to remain consumed after CR #2 succeeded")
 		}
@@ -511,10 +514,10 @@ func TestCrossplanePauseManagedCRsBudgetRefund(t *testing.T) {
 		}
 		probetest.FreezeNow(chk.Deps, now)
 
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 		// Budget must be refunded once when every CR returned 404.
-		proceed, _ := chk.Deps.HealAllowed(ctx, logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
+		proceed, _ := chk.Deps.HealAllowed(t.Context(), logr.Discard(), heal.GateOpts{Key: "verify-refund", Cooldown: time.Minute, Now: now})
 		if !proceed {
 			t.Fatal("expected fleet budget refunded once when all CRs returned 404")
 		}
@@ -581,7 +584,7 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 		})
 		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
 		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if !sawBucketList {
 			t.Fatal("expected managed bucket CRD to be listed")
 		}
@@ -600,15 +603,16 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(w1, podOptOut, podEligible)
 		dyn := crossplaneNewDyn(nil, provAuth, provWedged)
-		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCrossplaneResilienceGuardCheck(p)
+		probetest.FreezeNow(p, now)
 
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, podOptOut.Name, metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("crossplane-system").Get(t.Context(), podOptOut.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("self-heal=false pod must stay untouched: %v", err)
 		}
-		if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := cs.CoreV1().Pods("crossplane-system").Get(t.Context(), podEligible.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected next eligible pod to be bounced when earlier pod has self-heal=false, got err=%v", err)
 		}
 	})
@@ -637,17 +641,17 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 
 		chk := NewCrossplaneResilienceGuardCheck(probetest.NewDeps(cs, dyn)).(*crossplaneResilienceGuardCheck)
 		probetest.FreezeNow(chk.Deps, now)
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 		// Transient revision list error must NOT wipe providerrev/ firstSeen timer.
 		failRev = true
 		probetest.FreezeNow(chk.Deps, now.Add(5*time.Minute))
-		_ = probetest.RunCheck(ctx, chk.Deps, chk)
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 		// Recover after 11m -> timer persisted, immediately flags ProviderRevision.
 		failRev = false
 		probetest.FreezeNow(chk.Deps, now.Add(11*time.Minute))
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass || !strings.Contains(res.Why, "ProviderRevision/provider-aws-rev1") {
 			t.Fatalf("expected preserved firstSeen timer to flag ProviderRevision at 11m, got %+v", res)
 		}
@@ -676,12 +680,13 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(w1, unrelated)
 		dyn := crossplaneNewDyn(nil, provAuth)
-		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCrossplaneResilienceGuardCheck(p)
+		probetest.FreezeNow(p, now)
 
-		_ = probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		_ = probetest.Drive(t, t.Context(), p, chk)
 
-		if _, err := cs.CoreV1().Pods("app").Get(ctx, "provider-aws-helper", metav1.GetOptions{}); err != nil {
+		if _, err := cs.CoreV1().Pods("app").Get(t.Context(), "provider-aws-helper", metav1.GetOptions{}); err != nil {
 			t.Fatalf("unrelated app/provider-aws-helper pod must NEVER be deleted: %v", err)
 		}
 	})
@@ -723,7 +728,7 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 		chk.managedCadence.Record(now.Add(-5*time.Minute), probefw.Result{Pass: false})
 
 		probetest.FreezeNow(chk.Deps, now)
-		res := probetest.RunCheck(ctx, chk.Deps, chk)
+		res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 		if res.Pass {
 			t.Fatalf("expected cached MR auth storm to keep reporting failure between cadence windows")
 		}
@@ -732,7 +737,7 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 			t.Fatalf("expected cached provider_degraded gauge=1, got (%v, %v)", v, ok)
 		}
 		for _, name := range []string{provPod.Name, siblingPod.Name} {
-			if _, err := cs.CoreV1().Pods("crossplane-system").Get(ctx, name, metav1.GetOptions{}); err != nil {
+			if _, err := cs.CoreV1().Pods("crossplane-system").Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 				t.Fatalf("cached MR auth storm must NOT bounce recovered provider pod %s: %v", name, err)
 			}
 		}
@@ -775,10 +780,11 @@ func TestCrossplaneCRDIdentityFilterAndRVZeroAndSelfHealContinue(t *testing.T) {
 
 		cs := fake.NewSimpleClientset()
 		dyn := crossplaneNewDyn(map[schema.GroupVersionResource]string{gvrQueue: "QueueList"}, objs...)
-		p := probetest.NewCheckProber(cs, dyn, NewCrossplaneResilienceGuardCheck)
-		probetest.FreezeNow(p.Deps, now)
+		p := probetest.NewDeps(cs, dyn)
+		chk := NewCrossplaneResilienceGuardCheck(p)
+		probetest.FreezeNow(p, now)
 
-		res := probetest.RunCheck(ctx, p.Deps, p.Checks[0])
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected mass-delete failure across concurrent GVRs")
 		}

@@ -54,13 +54,13 @@ func TestExternalDNSHealthGuardNeverBouncesAuthOrTXTConflict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := makeExternalDNSPod("external-dns", "external-dns-1")
 			cs := fake.NewSimpleClientset(pod)
-			p := testProber(cs)
-			chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 			chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
 				return tc.logLine, nil
 			}
 
-			res := probetest.RunCheck(ctx, p.Deps, chk)
+			res := probetest.Drive(t, t.Context(), p, chk)
 			if res.Pass || res.Infra != nil {
 				t.Fatalf("expected FAIL for %s, got %+v", tc.name, res)
 			}
@@ -70,7 +70,7 @@ func TestExternalDNSHealthGuardNeverBouncesAuthOrTXTConflict(t *testing.T) {
 				t.Fatalf("expected gauge reason=%s, got %v", tc.wantReason, g)
 			}
 			// Pod must NOT have been evicted.
-			if got, err := cs.CoreV1().Pods("external-dns").Get(ctx, "external-dns-1", metav1.GetOptions{}); err != nil || got == nil {
+			if got, err := cs.CoreV1().Pods("external-dns").Get(t.Context(), "external-dns-1", metav1.GetOptions{}); err != nil || got == nil {
 				t.Fatalf("must NEVER bounce pod on %s (err=%v)", tc.name, err)
 			}
 		})
@@ -84,16 +84,17 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		pod := makeExternalDNSPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
-		p := testProber(cs)
-		probetest.FreezeNow(p.Deps, base)
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		probetest.FreezeNow(p, base)
+		chk := chkPExtDNSGuardCheck
 		sweepTS := base
 		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
 			return sweepTS.Format(time.RFC3339) + ` level=error msg="Get https://api.dns: dial tcp 1.2.3.4:443: i/o timeout"`, nil
 		}
 
 		// Sweep 1: streak=1 -> detects transport wedge but does not evict yet (B1 StreakLedger >= 2).
-		res1 := probetest.RunCheck(ctx, p.Deps, chk)
+		res1 := probetest.Drive(t, t.Context(), p, chk)
 		if res1.Pass {
 			t.Fatalf("expected FAIL on transport wedge sweep 1")
 		}
@@ -105,8 +106,8 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 
 		// Sweep 2: fresh transport wedge line -> streak=2 triggers eviction.
 		sweepTS = base.Add(2 * time.Minute)
-		probetest.FreezeNow(p.Deps, sweepTS)
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, sweepTS)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if res2.Pass {
 			t.Fatalf("expected FAIL on transport wedge sweep 2")
 		}
@@ -138,13 +139,13 @@ func TestExternalDNSHealthGuardBouncesTransportAndSyncWedge(t *testing.T) {
 
 		pod := makeExternalDNSPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		probetest.FreezeNow(p.Deps, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+		chk := chkPExtDNSGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatalf("expected FAIL on stale sync >15m")
 		}
@@ -177,21 +178,21 @@ func TestExternalDNSHealthGuardMultiSeriesPromQLNoFalsePositive(t *testing.T) {
 
 	pod := makeExternalDNSPod("external-dns", "external-dns-1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+	chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 
 	sweep = 1
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("sweep 1 (seed) must PASS, got %+v", res)
 	}
 	sweep = 2
-	if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 		t.Fatalf("sweep 2 (steady multi-series 5 & 10) must PASS without false positive, got %+v", res)
 	}
 	sweep = 3
-	res3 := probetest.RunCheck(ctx, p.Deps, chk)
+	res3 := probetest.Drive(t, t.Context(), p, chk)
 	if res3.Pass {
 		t.Fatalf("sweep 3 (timeout series 5->6) must FAIL, got PASS")
 	}
@@ -236,21 +237,21 @@ func TestExternalDNSHealthGuardLogClassificationBoundaries(t *testing.T) {
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	pod := makeExternalDNSPod("external-dns", "external-dns-1")
 	cs := fake.NewSimpleClientset(pod)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 	logTS := base
 	chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
 		return logTS.Format(time.RFC3339) + " level=info msg=\"Applying 429 changes\"\n" +
 			logTS.Add(time.Second).Format(time.RFC3339) + " level=error msg=\"dial tcp 1.2.3.4:443: i/o timeout\"\n", nil
 	}
-	res1 := probetest.RunCheck(ctx, p.Deps, chk)
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatalf("expected FAIL on transport wedge sweep 1")
 	}
 	logTS = base.Add(2 * time.Minute)
-	probetest.FreezeNow(p.Deps, logTS)
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	probetest.FreezeNow(p, logTS)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatalf("expected FAIL on transport wedge sweep 2")
 	}
@@ -286,8 +287,9 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
-		p := testProber(cs)
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk := chkPExtDNSGuardCheck
 		logTS := base
 		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
 			return logTS.Format(time.RFC3339) + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
@@ -295,8 +297,8 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 
 		for i := range 2 {
 			logTS = base.Add(time.Duration(i*2) * time.Minute)
-			probetest.FreezeNow(p.Deps, logTS)
-			if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+			probetest.FreezeNow(p, logTS)
+			if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 				t.Fatalf("sweep %d: expected FAIL", i+1)
 			}
 		}
@@ -311,8 +313,9 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		pod2 := makeReadyPod("external-dns", "external-dns-2")
 		pod2.UID = "extdns-uid-2"
 		cs := fake.NewSimpleClientset(pod1, pod2)
-		p := testProber(cs)
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk := chkPExtDNSGuardCheck
 		logTS := base
 		chk.readLogFn = func(_ context.Context, pod *corev1.Pod) (string, error) {
 			if pod.Name == "external-dns-1" {
@@ -323,8 +326,8 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 
 		for i := range 2 {
 			logTS = base.Add(time.Duration(i*2) * time.Minute)
-			probetest.FreezeNow(p.Deps, logTS)
-			_ = probetest.RunCheck(ctx, p.Deps, chk)
+			probetest.FreezeNow(p, logTS)
+			_ = probetest.Drive(t, t.Context(), p, chk)
 		}
 		if !hasEvict(cs) {
 			t.Fatalf("expected eviction when ReadySiblings >= 1 and streak >= 2")
@@ -345,23 +348,23 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
-
-		probetest.FreezeNow(p.Deps, base)
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		chk := chkPExtDNSGuardCheck
+		probetest.FreezeNow(p, base)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("expected FAIL on sync_stalled")
 		}
-		probetest.FreezeNow(p.Deps, base.Add(20*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(20*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if hasEvict(cs) {
 			t.Fatalf("Ready singleton must not be evicted before sync_stalled persists >= 30m")
 		}
 
-		probetest.FreezeNow(p.Deps, base.Add(31*time.Minute))
-		_ = probetest.RunCheck(ctx, p.Deps, chk)
+		probetest.FreezeNow(p, base.Add(31*time.Minute))
+		_ = probetest.Drive(t, t.Context(), p, chk)
 		if !hasEvict(cs) {
 			t.Fatalf("Ready singleton must evict once sync_stalled persists >= 30m")
 		}
@@ -372,19 +375,20 @@ func TestExternalDNSHealthGuardSingletonAndStaleLogGating(t *testing.T) {
 		staleTS := base.Add(-10 * time.Second).Format(time.RFC3339)
 		pod := makeReadyPod("external-dns", "external-dns-1")
 		cs := fake.NewSimpleClientset(pod)
-		p := testProber(cs)
-		chk := probetest.MustCheck[*extDNSGuardCheck](t, p)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chkPExtDNSGuardCheck := NewExternalDNSHealthGuard(p).(*extDNSGuardCheck)
+		chk := chkPExtDNSGuardCheck
 		chk.readLogFn = func(context.Context, *corev1.Pod) (string, error) {
 			return staleTS + ` level=error msg="dial tcp 1.2.3.4:443: i/o timeout"`, nil
 		}
 
-		probetest.FreezeNow(p.Deps, base)
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		probetest.FreezeNow(p, base)
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatalf("sweep 1 expected FAIL to advance watermark")
 		}
 		// Sweep 2 sees the EXACT same old log line timestamped before previous scan -> ignored.
-		probetest.FreezeNow(p.Deps, base.Add(5*time.Minute))
-		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		probetest.FreezeNow(p, base.Add(5*time.Minute))
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("expected clean Pass on stale already-scanned log line, got %+v", res)
 		}
 	})

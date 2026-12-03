@@ -65,12 +65,12 @@ func TestCiliumPodAPIServerBlackholeMinorityHeals(t *testing.T) {
 		ciliumAgentPod("w2", 2*time.Hour),
 		ciliumAgentPod("w3", 2*time.Hour),
 	)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	chk := probetest.MustCheck[*ciliumDatapathMapCheck](t, p)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass {
 		t.Fatal("sustained pod->apiserver blackhole must fail the check")
 	}
@@ -98,10 +98,11 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			blackholeWorker("w3", 0, ""),
 			ciliumAgentPod("w1", 2*time.Hour),
 		)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("fresh (<10m) condition must pass: %+v", res)
 		}
@@ -121,10 +122,11 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			blackholeWorker("w3", 0, ""),
 			ciliumAgentPod("w1", 2*time.Hour),
 		)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("CiliumAgentDown=True should defer to host agent: %+v", res)
 		}
@@ -143,10 +145,11 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			ciliumAgentPod("w2", 2*time.Hour),
 			ciliumAgentPod("w3", 2*time.Hour),
 		)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("majority blackhole must still fail check and emit gauge")
 		}
@@ -163,10 +166,11 @@ func TestCiliumPodAPIServerBlackholeGuards(t *testing.T) {
 			blackholeWorker("w2", 0, ""),
 			blackholeWorker("w3", 0, ""),
 		)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewCiliumDatapathMapGuardCheck(p).(*ciliumDatapathMapCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		res := probetest.MustCheck[*ciliumDatapathMapCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("non-Cilium cluster must pass cleanly: %+v", res)
 		}

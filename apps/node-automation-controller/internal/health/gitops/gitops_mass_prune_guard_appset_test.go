@@ -17,15 +17,16 @@ import (
 
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/health/probetest"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/platform/kube"
+	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
-func newAppSetDyn(objs ...runtime.Object) *probetest.Prober {
+func newAppSetDyn(objs ...runtime.Object) *probefw.Deps {
 	kinds := maps.Clone(testutil.DynListKinds())
 	kinds[argoApplicationSetGVR] = "ApplicationSetList"
 	cs := fake.NewSimpleClientset()
 	dyn := testutil.NewFakeDyn(kinds, objs...)
-	return probetest.NewCheckProber(cs, dyn, NewGitOpsMassPruneGuardCheck)
+	return probetest.NewDeps(cs, dyn)
 }
 
 func makeAppSet(ns, name string, errorCond, automatedPrune, preserve bool) *unstructured.Unstructured {
@@ -61,7 +62,6 @@ func makeChildApp(ns, setName, name string) *unstructured.Unstructured {
 }
 
 func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
-	ctx := t.Context()
 	now := time.Now()
 	t.Cleanup(func() {
 		argoAppSetUnhealthyGauge.DeleteLabelValues("argocd", "appset-err", "error_occurred")
@@ -78,11 +78,11 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 	}
 
 	p := newAppSetDyn(objs...)
-	probetest.FreezeNow(p.Deps, now)
-	chk := probetest.MustCheck[*gitopsMassPruneGuardCheck](t, p)
+	probetest.FreezeNow(p, now)
+	chk := NewGitOpsMassPruneGuardCheck(p).(*gitopsMassPruneGuardCheck)
 
 	// Sweep 1: warm-up ApplicationSet child count (6 apps), flags ErrorOccurred + missing preserve.
-	res1 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res1 := probetest.Drive(t, t.Context(), p, chk)
 	if res1.Pass {
 		t.Fatal("expected appset-err failure on sweep 1")
 	}
@@ -104,10 +104,10 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 
 	// Delete 4 of 6 child Applications (>40% drop from >=5 baseline) -> mass-prune alert fires.
 	for _, n := range []string{"a3", "a4", "a5", "a6"} {
-		_ = p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Delete(ctx, n, metav1.DeleteOptions{})
+		_ = p.Dyn.Resource(kube.GVRArgoCDApplication).Namespace("argocd").Delete(t.Context(), n, metav1.DeleteOptions{})
 	}
-	probetest.FreezeNow(p.Deps, now.Add(5*time.Minute))
-	res2 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(5*time.Minute))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if res2.Pass {
 		t.Fatal("expected ApplicationSet >40% drop failure on sweep 2")
 	}
@@ -136,8 +136,8 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 		return false, nil, nil
 	})
 
-	probetest.FreezeNow(p.Deps, now.Add(10*time.Minute))
-	resAppErr := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(10*time.Minute))
+	resAppErr := probetest.Drive(t, t.Context(), p, chk)
 	if resAppErr.Pass || resAppErr.Infra == nil {
 		t.Fatalf("expected FAIL + non-nil Infra on child Application list error, got %+v", resAppErr)
 	}
@@ -150,8 +150,8 @@ func TestGitOpsMassPruneApplicationSetAuditsAndDrop(t *testing.T) {
 	// 403 on ApplicationSet list: carries both appSetEmitted and emitted with Pass=false and nil Infra.
 	failAppList = false
 	forbidAppSetList = true
-	probetest.FreezeNow(p.Deps, now.Add(15*time.Minute))
-	resAppSet403 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, now.Add(15*time.Minute))
+	resAppSet403 := probetest.Drive(t, t.Context(), p, chk)
 	if resAppSet403.Pass || resAppSet403.Infra != nil {
 		t.Fatalf("expected FAIL + nil Infra on 403 ApplicationSet list with live gauges, got %+v", resAppSet403)
 	}

@@ -93,11 +93,11 @@ func TestLivenessProbeCascadeGuardDetectsBreaksAndAutoClears(t *testing.T) {
 	ev2 := makeLivenessEvent("prod", "ev-2", "api-2", base.Add(-1*time.Minute))
 
 	cs := fake.NewSimpleClientset(dep, rs, p1, p2, p3, ev1, ev2)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected cascade detection FAIL, got %+v", res)
 	}
@@ -107,7 +107,7 @@ func TestLivenessProbeCascadeGuardDetectsBreaksAndAutoClears(t *testing.T) {
 		t.Fatalf("expected liveness cascade gauge=1, got %v", g)
 	}
 
-	updatedDep, err := cs.AppsV1().Deployments("prod").Get(ctx, "api", metav1.GetOptions{})
+	updatedDep, err := cs.AppsV1().Deployments("prod").Get(t.Context(), "api", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get deployment: %v", err)
 	}
@@ -121,17 +121,17 @@ func TestLivenessProbeCascadeGuardDetectsBreaksAndAutoClears(t *testing.T) {
 
 	// Simulate recovery after 10m: events aged out, replicas ready=3.
 	later := base.Add(10 * time.Minute)
-	probetest.FreezeNow(p.Deps, later)
+	probetest.FreezeNow(p, later)
 	updatedDep.Status.ReadyReplicas = 3
-	if _, err := cs.AppsV1().Deployments("prod").UpdateStatus(ctx, updatedDep, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.AppsV1().Deployments("prod").UpdateStatus(t.Context(), updatedDep, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update status: %v", err)
 	}
 
-	res2 := probetest.RunCheck(ctx, p.Deps, chk)
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass || res2.Infra != nil {
 		t.Fatalf("expected Pass after cascade recovery, got %+v", res2)
 	}
-	clearedDep, err := cs.AppsV1().Deployments("prod").Get(ctx, "api", metav1.GetOptions{})
+	clearedDep, err := cs.AppsV1().Deployments("prod").Get(t.Context(), "api", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get cleared deployment: %v", err)
 	}
@@ -173,15 +173,15 @@ func TestLivenessProbeCascadeGuardRespectsDryRunAndProtectedSystemNS(t *testing.
 	ev2 := makeLivenessEvent("kube-system", "ev2", "coredns-2", base.Add(-1*time.Minute))
 
 	cs := fake.NewSimpleClientset(dep, rs, p1, p2, ev1, ev2)
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, base)
-	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, base)
+	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatalf("expected FAIL on cascade even under dry-run, got %+v", res)
 	}
-	gotDep, err := cs.AppsV1().Deployments("kube-system").Get(ctx, "coredns", metav1.GetOptions{})
+	gotDep, err := cs.AppsV1().Deployments("kube-system").Get(t.Context(), "coredns", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get dep: %v", err)
 	}
@@ -220,11 +220,11 @@ func TestLivenessProbeCascadeGuardSkipsNoOpHoldClear(t *testing.T) {
 		patchCount++
 		return false, nil, nil
 	})
-	p := testProber(cs)
-	probetest.FreezeNow(p.Deps, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
-	chk := probetest.MustCheck[*livenessCascadeGuardCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	chk := NewLivenessProbeCascadeGuard(p).(*livenessCascadeGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("expected clean Pass, got %+v", res)
 	}

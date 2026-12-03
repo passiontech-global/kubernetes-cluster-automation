@@ -92,12 +92,12 @@ func TestKafkaConnectRebalanceGuardPresenceGate(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := testProberDyn(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds()))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds()))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+	chk := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
 
-	res := probetest.RunCheck(ctx, p.Deps, chk)
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass=true when no KafkaConnector/Rebalance or Connect pods exist, got %+v", res)
 	}
@@ -125,15 +125,15 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 			map[string]any{"id": int64(1), "state": "FAILED", "trace": "org.apache.kafka.common.errors.AuthorizationException: ACL denied"})
 
 		dyn := testutil.NewFakeDyn(testutil.DynListKinds(), cfgErr, authErr, authzErr)
-		p := testProberDyn(fake.NewSimpleClientset(), dyn)
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		probetest.FreezeNow(p, now)
+		chk := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
 
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("expected Pass=true for permanent config/auth failures, got %+v", res)
 		}
-		gotObj, err := dyn.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "bad-auth", metav1.GetOptions{})
+		gotObj, err := dyn.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "bad-auth", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,19 +153,19 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		// Explicit opt-out: detects & FAILs without patching annotation.
 		t.Setenv(kafkaConnRestartEnv, "false")
 		dynDis := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
-		pDis := testProberDyn(fake.NewSimpleClientset(), dynDis)
-		probetest.FreezeNow(pDis.Deps, now)
-		chkDis := probetest.MustCheck[*kafkaConnGuardCheck](t, pDis)
+		pDis := probetest.NewDeps(fake.NewSimpleClientset(), dynDis)
+		probetest.FreezeNow(pDis, now)
+		chkDis := NewKafkaConnectRebalanceGuardCheck(pDis).(*kafkaConnGuardCheck)
 		if chkDis.restartEnabled {
 			t.Fatalf("expected restartEnabled=false when %s=false", kafkaConnRestartEnv)
 		}
-		if res := probetest.RunCheck(ctx, pDis.Deps, chkDis); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pDis, chkDis); res.Pass {
 			t.Fatal("expected FAIL on transient task FAILED >=5m")
 		}
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "orders-sink", kafkaConnReasonTaskFailed)); got != 1 {
 			t.Fatalf("expected %s=1, got %v", kafkaConnReasonTaskFailed, got)
 		}
-		gotDis, _ := dynDis.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		gotDis, _ := dynDis.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if gotDis.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
 			t.Fatal("expected no restart annotation patch when opted out via false")
 		}
@@ -174,10 +174,10 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 		t.Setenv(kafkaConnRestartEnv, "")
 		heal.ConfigureDryRun(false, map[string]bool{CheckNameKafkaConnectRebalanceGuard: true})
 		dynDry := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
-		pDry := testProberDyn(fake.NewSimpleClientset(), dynDry)
-		probetest.FreezeNow(pDry.Deps, now)
-		_ = probetest.RunCheck(ctx, pDry.Deps, probetest.MustCheck[*kafkaConnGuardCheck](t, pDry))
-		gotDry, _ := dynDry.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		pDry := probetest.NewDeps(fake.NewSimpleClientset(), dynDry)
+		probetest.FreezeNow(pDry, now)
+		_ = probetest.Drive(t, t.Context(), pDry, NewKafkaConnectRebalanceGuardCheck(pDry).(*kafkaConnGuardCheck))
+		gotDry, _ := dynDry.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if gotDry.GetAnnotations()[kafkaConnAnnoRestartTask] != "" {
 			t.Fatal("expected no restart annotation patch under dry-run")
 		}
@@ -185,16 +185,16 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 
 		// Default-on (unset): patches strimzi.io/restart-task="2".
 		dynLive := testutil.NewFakeDyn(testutil.DynListKinds(), transient.DeepCopy())
-		pLive := testProberDyn(fake.NewSimpleClientset(), dynLive)
-		probetest.FreezeNow(pLive.Deps, now)
-		chkLive := probetest.MustCheck[*kafkaConnGuardCheck](t, pLive)
+		pLive := probetest.NewDeps(fake.NewSimpleClientset(), dynLive)
+		probetest.FreezeNow(pLive, now)
+		chkLive := NewKafkaConnectRebalanceGuardCheck(pLive).(*kafkaConnGuardCheck)
 		if !chkLive.restartEnabled {
 			t.Fatalf("expected %s default true", kafkaConnRestartEnv)
 		}
-		if res := probetest.RunCheck(ctx, pLive.Deps, chkLive); res.Pass {
+		if res := probetest.Drive(t, t.Context(), pLive, chkLive); res.Pass {
 			t.Fatal("expected FAIL on transient task FAILED >=5m")
 		}
-		gotLive, err := dynLive.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(ctx, "orders-sink", metav1.GetOptions{})
+		gotLive, err := dynLive.Resource(kube.GVRStrimziKafkaConnector).Namespace("kafka").Get(t.Context(), "orders-sink", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +206,7 @@ func TestKafkaConnectTaskFailedExcludesPermanentErrorsAndPatchesOptIn(t *testing
 
 func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 	now := time.Now()
-	_ = testProber(fake.NewSimpleClientset())
+	_ = probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
 
 	t.Run("KafkaRebalance PendingProposal <30m passes, >=30m fails", func(t *testing.T) {
 		kafkaConnDegradedGauge.Reset()
@@ -215,11 +215,11 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 		freshReb := kafkaConnMakeRebalance("kafka", "rebal-fresh", "PendingProposal", "True", now.Add(-15*time.Minute))
 		staleReb := kafkaConnMakeRebalance("kafka", "rebal-stale", "Rebalancing", "True", now.Add(-35*time.Minute))
 
-		p := testProberDyn(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), freshReb, staleReb))
-		probetest.FreezeNow(p.Deps, now)
-		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
-
-		res := probetest.RunCheck(ctx, p.Deps, chk)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), testutil.NewFakeDyn(testutil.DynListKinds(), freshReb, staleReb))
+		chkPKafkaConnGuardCheck := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
+		probetest.FreezeNow(p, now)
+		chk := chkPKafkaConnGuardCheck
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if res.Pass {
 			t.Fatal("expected FAIL for Rebalancing >=30m")
 		}
@@ -249,17 +249,17 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 			},
 		}
 		cur := now
-		p := testProberDyn(fake.NewSimpleClientset(connectPod), testutil.NewFakeDyn(testutil.DynListKinds()))
+		p := probetest.NewDeps(fake.NewSimpleClientset(connectPod), testutil.NewFakeDyn(testutil.DynListKinds()))
+		chkPKafkaConnGuardCheck := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 		p.Now = func() time.Time { return cur }
-		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
-
-		if res := probetest.RunCheck(ctx, p.Deps, chk); !res.Pass {
+		chk := chkPKafkaConnGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); !res.Pass {
 			t.Fatalf("sweep 1 should record firstSeen without failing immediately, got %+v", res)
 		}
 		cur = now.Add(6 * time.Minute)
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("sweep 2 >=5m should FAIL on prom_task_failed")
 		}
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "payments-src", kafkaConnReasonPromTaskFailed)); got != 1 {
@@ -269,7 +269,6 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 
 	t.Run("CarryPred isolates resolved KafkaConnector from KafkaRebalance 403", func(t *testing.T) {
 		kafkaConnDegradedGauge.Reset()
-		ctx := t.Context()
 
 		connFailed := kafkaConnMakeConnector("kafka", "iso-conn", "FAILED", "boom", now.Add(-10*time.Minute))
 		rebHealthy := kafkaConnMakeRebalance("kafka", "iso-reb", "Ready", "True", now.Add(-10*time.Minute))
@@ -281,12 +280,12 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		p := testProberDyn(fake.NewSimpleClientset(), dyn)
+		p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+		chkPKafkaConnGuardCheck := NewKafkaConnectRebalanceGuardCheck(p).(*kafkaConnGuardCheck)
 		p.Cfg.HTTPContent.URL = ""
 		p.Now = func() time.Time { return now }
-		chk := probetest.MustCheck[*kafkaConnGuardCheck](t, p)
-
-		if res := probetest.RunCheck(ctx, p.Deps, chk); res.Pass {
+		chk := chkPKafkaConnGuardCheck
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("sweep 1 expected FAIL for failed KafkaConnector")
 		}
 		if got := promtestutil.ToFloat64(kafkaConnDegradedGauge.WithLabelValues("kafka", "iso-conn", kafkaConnReasonConnectorFailed)); got != 1 {
@@ -299,7 +298,7 @@ func TestKafkaRebalanceStuckAndPromWorkloadFallback(t *testing.T) {
 			t.Fatalf("update connector: %v", err)
 		}
 		denyReb = true
-		res2 := probetest.RunCheck(ctx, p.Deps, chk)
+		res2 := probetest.Drive(t, t.Context(), p, chk)
 		if !res2.Pass {
 			t.Fatalf("sweep 2 expected PASS when KafkaConnector recovers and KafkaRebalance 403s, got %+v", res2)
 		}

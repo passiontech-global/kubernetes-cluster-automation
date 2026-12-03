@@ -6,6 +6,7 @@
 package pvc
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,8 +33,8 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/testutil"
 )
 
-func pvcAutoExpandProber(cs *fake.Clientset) *probetest.Prober {
-	return probetest.NewCheckProber(cs, probetest.OpDyn(), NewPVCAutoExpandCheck)
+func pvcAutoExpandProber(cs *fake.Clientset) *probefw.Deps {
+	return probetest.NewDeps(cs, probetest.OpDyn())
 }
 
 func makeExpandableSC(name string, allow bool) *storagev1.StorageClass {
@@ -108,7 +109,7 @@ func pvcReqStorage(pvc *corev1.PersistentVolumeClaim) resource.Quantity {
 }
 
 func runAutoExpandSweep(chk probefw.Check, d *probefw.Deps) probefw.Result {
-	sctx := probetest.SweepCtx(ctx, d)
+	sctx := probetest.SweepCtx(context.Background(), d)
 	res := chk.Run(sctx)
 	probetest.VerifySweep(sctx)
 	return res
@@ -118,9 +119,9 @@ func TestPVCAutoExpandPromUnavailableNoOp(t *testing.T) {
 	pvcLowFreeSpaceGauge.Reset()
 	cs := fake.NewSimpleClientset(makeBoundPVC("apps", "data-0", "fast-csi", "10Gi", "10Gi", nil))
 	p := pvcAutoExpandProber(cs)
-	chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-	res := runAutoExpandSweep(chk, p.Deps)
+	res := runAutoExpandSweep(chk, p)
 	if !res.Pass || res.Infra != nil {
 		t.Fatalf("prom unavailable must gracefully pass, got %+v", res)
 	}
@@ -137,17 +138,17 @@ func TestPVCAutoExpandDetectionOnlyDefault(t *testing.T) {
 	p := pvcAutoExpandProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
 	// Sweep 1: arms first-seen ledger (under 10m window -> passes).
-	probetest.FreezeNow(p.Deps, base)
-	if res := runAutoExpandSweep(chk, p.Deps); !res.Pass {
+	probetest.FreezeNow(p, base)
+	if res := runAutoExpandSweep(chk, p); !res.Pass {
 		t.Fatalf("first observation must arm, not fail: %+v", res)
 	}
 
 	// Sweep 2 (+11m): breaches >=10m -> fails, emits Warning Event, does NOT expand by default.
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	res := runAutoExpandSweep(chk, p.Deps)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	res := runAutoExpandSweep(chk, p)
 	if res.Pass {
 		t.Fatalf("sustained <15%% free must fail: %+v", res)
 	}
@@ -158,12 +159,12 @@ func TestPVCAutoExpandDetectionOnlyDefault(t *testing.T) {
 		t.Fatalf("gauge = %v,%v want 1,true", v, ok)
 	}
 
-	evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if err != nil || len(evs.Items) != 1 || evs.Items[0].Reason != pvcLowFreeEventReason {
 		t.Fatalf("expected 1 PVCLowFreeSpace event, got err=%v items=%+v", err, evs.Items)
 	}
 
-	got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "data-0", metav1.GetOptions{})
+	got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "data-0", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,14 +199,14 @@ func TestPVCAutoExpandEnvAndAnnotationOptInOut(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
-		bigGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "big", metav1.GetOptions{})
+		bigGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "big", metav1.GetOptions{})
 		if got := bigGot.Spec.Resources.Requests[corev1.ResourceStorage]; got.Value() != 12800*pvcAutoExpandOneMiB {
 			t.Fatalf("big PVC size = %s (%d), want 12800Mi", got.String(), got.Value())
 		}
@@ -213,12 +214,12 @@ func TestPVCAutoExpandEnvAndAnnotationOptInOut(t *testing.T) {
 			t.Fatalf("baseline annotation = %q, want 10Gi", bigGot.Annotations[annoPVCAutoExpandBaseline])
 		}
 
-		smallGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "small", metav1.GetOptions{})
+		smallGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "small", metav1.GetOptions{})
 		if got := smallGot.Spec.Resources.Requests[corev1.ResourceStorage]; got.Value() != 3*pvcAutoExpandOneGiB {
 			t.Fatalf("small PVC size = %s (%d), want 3Gi", got.String(), got.Value())
 		}
 
-		optOutGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "optout", metav1.GetOptions{})
+		optOutGot, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "optout", metav1.GetOptions{})
 		if req := pvcReqStorage(optOutGot); req.String() != "10Gi" {
 			t.Fatalf("opted-out PVC size = %s, want 10Gi", req.String())
 		}
@@ -238,14 +239,14 @@ func TestPVCAutoExpandEnvAndAnnotationOptInOut(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
-		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "optin", metav1.GetOptions{})
+		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "optin", metav1.GetOptions{})
 		if req := got.Spec.Resources.Requests[corev1.ResourceStorage]; req.Value() != 5*pvcAutoExpandOneGiB {
 			t.Fatalf("annotated opt-in PVC size = %s, want 5Gi", req.String())
 		}
@@ -279,19 +280,19 @@ func TestPVCAutoExpandSafetyGuardsAndCaps(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
 		for _, tc := range []struct{ name, want string }{
 			{"nosc", "10Gi"},
 			{"resizing", "10Gi"},
 			{"reqgt", "12Gi"},
 		} {
-			got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, tc.name, metav1.GetOptions{})
+			got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), tc.name, metav1.GetOptions{})
 			if req := pvcReqStorage(got); req.String() != tc.want {
 				t.Fatalf("%s expanded unexpectedly: %s", tc.name, req.String())
 			}
@@ -325,22 +326,22 @@ func TestPVCAutoExpandSafetyGuardsAndCaps(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
-		got2x, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "cap2x", metav1.GetOptions{})
+		got2x, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "cap2x", metav1.GetOptions{})
 		if req := pvcReqStorage(got2x); req.Value() != 20*pvcAutoExpandOneGiB {
 			t.Fatalf("cap2x = %s, want 20Gi", req.String())
 		}
-		gotAtCap, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "atcap", metav1.GetOptions{})
+		gotAtCap, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "atcap", metav1.GetOptions{})
 		if req := pvcReqStorage(gotAtCap); req.String() != "20Gi" {
 			t.Fatalf("atcap = %s, want 20Gi", req.String())
 		}
-		gotCustom, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "custom", metav1.GetOptions{})
+		gotCustom, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "custom", metav1.GetOptions{})
 		if req := pvcReqStorage(gotCustom); req.Value() != 12*pvcAutoExpandOneGiB {
 			t.Fatalf("custom = %s, want 12Gi", req.String())
 		}
@@ -362,52 +363,52 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
 		// Arm & first expansion at +11m (10Gi -> 12800Mi)
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
 		// Simulate storage backend finishing resize so capacity == request
-		cur, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "runaway", metav1.GetOptions{})
+		cur, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "runaway", metav1.GetOptions{})
 		if req := pvcReqStorage(cur); req.Value() != 12800*pvcAutoExpandOneMiB {
 			t.Fatalf("expand #1 failed: %s", req.String())
 		}
 		cur.Status.Capacity = corev1.ResourceList{
 			corev1.ResourceStorage: cur.Spec.Resources.Requests[corev1.ResourceStorage],
 		}
-		_, _ = cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(t.Context(), cur, metav1.UpdateOptions{})
 
 		// +3h: still inside 6h cooldown -> no expansion
-		probetest.FreezeNow(p.Deps, base.Add(3*time.Hour))
-		_ = runAutoExpandSweep(chk, p.Deps)
-		after3h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "runaway", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(3*time.Hour))
+		_ = runAutoExpandSweep(chk, p)
+		after3h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "runaway", metav1.GetOptions{})
 		if req := pvcReqStorage(after3h); req.Value() != 12800*pvcAutoExpandOneMiB {
 			t.Fatalf("expanded inside 6h cooldown: %s", req.String())
 		}
 
 		// +6h30m: cooldown expired -> expand #2 (12800Mi -> 16000Mi)
-		probetest.FreezeNow(p.Deps, base.Add(6*time.Hour+30*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
-		after6h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "runaway", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(6*time.Hour+30*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+		after6h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "runaway", metav1.GetOptions{})
 		if req := pvcReqStorage(after6h); req.Value() != 16000*pvcAutoExpandOneMiB {
 			t.Fatalf("expand #2 after 6h cooldown = %s, want 16000Mi", req.String())
 		}
 		after6h.Status.Capacity = corev1.ResourceList{
 			corev1.ResourceStorage: after6h.Spec.Resources.Requests[corev1.ResourceStorage],
 		}
-		_, _ = cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(ctx, after6h, metav1.UpdateOptions{})
+		_, _ = cs.CoreV1().PersistentVolumeClaims("apps").UpdateStatus(t.Context(), after6h, metav1.UpdateOptions{})
 
 		// +13h (inside 24h runaway window, 2 expansions already happened): paused + emits runaway Warning Event
-		probetest.FreezeNow(p.Deps, base.Add(13*time.Hour))
-		_ = runAutoExpandSweep(chk, p.Deps)
-		after13h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "runaway", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(13*time.Hour))
+		_ = runAutoExpandSweep(chk, p)
+		after13h, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "runaway", metav1.GetOptions{})
 		if req := pvcReqStorage(after13h); req.Value() != 16000*pvcAutoExpandOneMiB {
 			t.Fatalf("runaway pause did not halt expansion #3: %s", req.String())
 		}
-		evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		foundRunaway := false
 		for _, ev := range evs.Items {
 			if ev.Reason == pvcAutoExpandRunawayReason {
@@ -446,18 +447,18 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
 
-		gotFlux, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "flux-pvc", metav1.GetOptions{})
+		gotFlux, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "flux-pvc", metav1.GetOptions{})
 		if req := pvcReqStorage(gotFlux); req.String() != "10Gi" {
 			t.Fatalf("FluxPatchGate failed to block flux-pvc expansion: %s", req.String())
 		}
-		gotFree, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "free-pvc", metav1.GetOptions{})
+		gotFree, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "free-pvc", metav1.GetOptions{})
 		if req := pvcReqStorage(gotFree); req.Value() != 12800*pvcAutoExpandOneMiB {
 			t.Fatalf("FluxPatchGate denial did not refund budget for free-pvc: %s", req.String())
 		}
@@ -481,14 +482,14 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		pHold := pvcAutoExpandProber(csHold)
 		pHold.Cfg.HTTPContent.URL = srvHold.URL
 		pHold.HTTPClient = srvHold.Client()
-		chkHold := probetest.MustCheck[*pvcAutoExpandCheck](t, pHold)
+		chkHold := NewPVCAutoExpandCheck(pHold).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(pHold.Deps, base)
-		_ = runAutoExpandSweep(chkHold, pHold.Deps)
-		probetest.FreezeNow(pHold.Deps, base.Add(11*time.Minute))
-		_ = runAutoExpandSweep(chkHold, pHold.Deps)
+		probetest.FreezeNow(pHold, base)
+		_ = runAutoExpandSweep(chkHold, pHold)
+		probetest.FreezeNow(pHold, base.Add(11*time.Minute))
+		_ = runAutoExpandSweep(chkHold, pHold)
 
-		gotHold, _ := csHold.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "hold-pvc", metav1.GetOptions{})
+		gotHold, _ := csHold.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "hold-pvc", metav1.GetOptions{})
 		if req := pvcReqStorage(gotHold); req.String() != "10Gi" {
 			t.Fatalf("maintenance hold failed to block expansion: %s", req.String())
 		}
@@ -522,25 +523,25 @@ func TestPVCAutoExpandCooldownRunawayFluxAndHold(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		res := runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		res := runAutoExpandSweep(chk, p)
 
 		if strings.Contains(res.Why, "deleted-stale") {
 			t.Fatalf("stale PromQL PVC without k8s object should not alert: %q", res.Why)
 		}
-		gotStatic, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "static-pvc", metav1.GetOptions{})
+		gotStatic, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "static-pvc", metav1.GetOptions{})
 		if req := pvcReqStorage(gotStatic); req.String() != "10Gi" {
 			t.Fatalf("static storageClassName=\"\" expanded via default SC: %s", req.String())
 		}
-		gotShrink, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "shrink-cap", metav1.GetOptions{})
+		gotShrink, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "shrink-cap", metav1.GetOptions{})
 		if req := pvcReqStorage(gotShrink); req.String() != "10Gi" {
 			t.Fatalf("shrink-cap mutated below capacity: %s", req.String())
 		}
-		gotGrow, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "grow-cap", metav1.GetOptions{})
+		gotGrow, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "grow-cap", metav1.GetOptions{})
 		if req := pvcReqStorage(gotGrow); req.Value() != 19200*pvcAutoExpandOneMiB {
 			t.Fatalf("grow-cap = %s (%d), want 19200Mi", req.String(), req.Value())
 		}
@@ -558,28 +559,28 @@ func TestPVCAutoExpandCarryLedgerFailsOnHeldSeries(t *testing.T) {
 	p := pvcAutoExpandProber(cs)
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
-	chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+	chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
 	// Empty carry on Prom failure -> Pass=true.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
-	probetest.FreezeNow(p.Deps, base)
-	if res := runAutoExpandSweep(chk, p.Deps); !res.Pass || res.Infra != nil {
+	probetest.FreezeNow(p, base)
+	if res := runAutoExpandSweep(chk, p); !res.Pass || res.Infra != nil {
 		t.Fatalf("empty carry on Prom failure = %+v, want Pass=true Infra=nil", res)
 	}
 
 	// Seed active failure.
 	p.Cfg.HTTPContent.URL = srv.URL
-	probetest.FreezeNow(p.Deps, base)
-	_ = runAutoExpandSweep(chk, p.Deps)
-	probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-	if res := runAutoExpandSweep(chk, p.Deps); res.Pass {
+	probetest.FreezeNow(p, base)
+	_ = runAutoExpandSweep(chk, p)
+	probetest.FreezeNow(p, base.Add(11*time.Minute))
+	if res := runAutoExpandSweep(chk, p); res.Pass {
 		t.Fatal("expected FAIL once low free space persisted")
 	}
 
 	// Prom unavailable while carrying held tuple -> stays FAIL and preserves gauge.
 	p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
-	probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-	resCarry := runAutoExpandSweep(chk, p.Deps)
+	probetest.FreezeNow(p, base.Add(16*time.Minute))
+	resCarry := runAutoExpandSweep(chk, p)
 	if resCarry.Pass || resCarry.Infra != nil || resCarry.Why == "" {
 		t.Fatalf("non-empty carry = %+v, want Pass=false Why!=empty Infra=nil", resCarry)
 	}
@@ -611,15 +612,15 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		if res := runAutoExpandSweep(chk, p.Deps); !res.Pass {
+		probetest.FreezeNow(p, base)
+		if res := runAutoExpandSweep(chk, p); !res.Pass {
 			t.Fatalf("first sighting must pass while arming window: %+v", res)
 		}
 
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		res := runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		res := runAutoExpandSweep(chk, p)
 		if res.Pass {
 			t.Fatalf("expected FAIL for sustained inode exhaustion: %+v", res)
 		}
@@ -630,14 +631,14 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 			map[string]string{"namespace": "apps", "pvc": "inodes-0"}); !ok || v != 1 {
 			t.Fatalf("expected inode gauge=1, got (%v, %v)", v, ok)
 		}
-		got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "inodes-0", metav1.GetOptions{})
+		got, err := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "inodes-0", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if req := pvcReqStorage(got); req.Value() != 5*pvcAutoExpandOneGiB {
 			t.Fatalf("expanded size = %s (%d), want 5Gi (single shared expansion)", req.String(), req.Value())
 		}
-		evs, err := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+		evs, err := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -664,23 +665,23 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
-		if res := runAutoExpandSweep(chk, p.Deps); res.Pass {
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
+		if res := runAutoExpandSweep(chk, p); res.Pass {
 			t.Fatalf("expected FAIL on inode breach")
 		}
-		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "inodes-cap", metav1.GetOptions{})
+		got, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "inodes-cap", metav1.GetOptions{})
 		if req := pvcReqStorage(got); req.Value() != 4*pvcAutoExpandOneGiB {
 			t.Fatalf("2x cap violated: got %s", req.String())
 		}
 
 		// Prom outage carries inode gauge forward as FAIL.
 		p.Cfg.HTTPContent.URL = "http://127.0.0.1:1/"
-		probetest.FreezeNow(p.Deps, base.Add(16*time.Minute))
-		resCarry := runAutoExpandSweep(chk, p.Deps)
+		probetest.FreezeNow(p, base.Add(16*time.Minute))
+		resCarry := runAutoExpandSweep(chk, p)
 		if resCarry.Pass || resCarry.Why == "" {
 			t.Fatalf("expected FAIL carry for inode ledger, got %+v", resCarry)
 		}
@@ -712,16 +713,16 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
-		_ = runAutoExpandSweep(chk, p.Deps)
+		_ = runAutoExpandSweep(chk, p)
 		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 
-		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "bbb-ok", metav1.GetOptions{})
+		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "bbb-ok", metav1.GetOptions{})
 		if req := pvcReqStorage(gotB); req.Value() <= 10*pvcAutoExpandOneGiB {
 			t.Fatalf("expected bbb-ok expanded after aaa-403 refunded grant, got %s", req.String())
 		}
@@ -759,16 +760,16 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		p := pvcAutoExpandProber(cs)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
-		chk := probetest.MustCheck[*pvcAutoExpandCheck](t, p)
+		chk := NewPVCAutoExpandCheck(p).(*pvcAutoExpandCheck)
 
-		probetest.FreezeNow(p.Deps, base)
-		_ = runAutoExpandSweep(chk, p.Deps)
-		probetest.FreezeNow(p.Deps, base.Add(11*time.Minute))
+		probetest.FreezeNow(p, base)
+		_ = runAutoExpandSweep(chk, p)
+		probetest.FreezeNow(p, base.Add(11*time.Minute))
 		beforeErrs := probetest.CounterSnapshot(t, p.Name)
-		_ = runAutoExpandSweep(chk, p.Deps)
+		_ = runAutoExpandSweep(chk, p)
 		probetest.AssertCounterDelta(t, p.Name, beforeErrs, 0)
 
-		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "bbb-ok", metav1.GetOptions{})
+		gotB, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "bbb-ok", metav1.GetOptions{})
 		if req := pvcReqStorage(gotB); req.Value() <= 10*pvcAutoExpandOneGiB {
 			t.Fatalf("expected bbb-ok expanded after aaa-409 refunded grant, got %s", req.String())
 		}
@@ -776,9 +777,9 @@ func TestPVCAutoExpandInodeExhaustionAndSharedExpand(t *testing.T) {
 		// Re-arm budget and lift 409: aaa-409 must expand immediately (TargetBreaker refunded).
 		returnConflict.Store(false)
 		heal.ConfigureBudget(1, time.Hour)
-		probetest.FreezeNow(p.Deps, base.Add(12*time.Minute))
-		_ = runAutoExpandSweep(chk, p.Deps)
-		gotA, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(ctx, "aaa-409", metav1.GetOptions{})
+		probetest.FreezeNow(p, base.Add(12*time.Minute))
+		_ = runAutoExpandSweep(chk, p)
+		gotA, _ := cs.CoreV1().PersistentVolumeClaims("apps").Get(t.Context(), "aaa-409", metav1.GetOptions{})
 		if req := pvcReqStorage(gotA); req.Value() <= 10*pvcAutoExpandOneGiB {
 			t.Fatalf("expected aaa-409 expanded after 409 TargetBreaker refund, got %s", req.String())
 		}

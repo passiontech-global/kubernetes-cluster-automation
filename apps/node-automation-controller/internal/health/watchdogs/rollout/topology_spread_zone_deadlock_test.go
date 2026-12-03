@@ -105,33 +105,33 @@ func TestTopologySpreadZoneDeadlockRelaxAndAutoRestore(t *testing.T) {
 
 	cs := fake.NewSimpleClientset(nA, nB, dep, dbDep, rsAPI, rsDB,
 		pendingPod("api-pod", "api-rs"), pendingPod("db-pod", "db-rs"))
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 
 	// Sweep 1 (T=0): zone dead window starts, NOT relaxed yet (<10m).
-	res1 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res1 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res1.Pass {
 		t.Fatalf("expected Pass before 10m dead-zone window, got %+v", res1)
 	}
 
 	// Sweep 2 (T+10m): dead zone >=10m -> metric=1, stateless Deployment api relaxed, DB quorum db-proxy untouched!
 	now = now.Add(10 * time.Minute)
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res2.Pass {
 		t.Fatalf("expected failure once dead zone + pending pods >=10m")
 	}
 	if v := ptestutil.ToFloat64(topologyZoneDeadlockGauge.WithLabelValues("apps", "api", "az-b")); v != 1 {
 		t.Fatalf("expected topology deadlock gauge=1, got %v", v)
 	}
-	gotAPI, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotAPI, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotAPI.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("expected api constraint relaxed to ScheduleAnyway, got %s", gotAPI.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
 	}
 	if gotAPI.Annotations[kube.AnnoTopologyRelaxedBy] == "" {
 		t.Fatalf("expected AnnoTopologyRelaxedBy stamped on Deployment api")
 	}
-	gotDB, _ := cs.AppsV1().Deployments("apps").Get(ctx, "db-proxy", metav1.GetOptions{})
+	gotDB, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "db-proxy", metav1.GetOptions{})
 	if gotDB.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 		t.Fatalf("DB quorum Deployment db-proxy must remain DoNotSchedule")
 	}
@@ -139,25 +139,25 @@ func TestTopologySpreadZoneDeadlockRelaxAndAutoRestore(t *testing.T) {
 	// Zone az-b recovers -> wait 10m -> DoNotSchedule restored and annotation removed!
 	nB.Spec.Unschedulable = false
 	nB.Status.Conditions[0].Status = corev1.ConditionTrue
-	_, _ = cs.CoreV1().Nodes().Update(ctx, nB, metav1.UpdateOptions{})
-	p.InvalidateNodes(ctx)
-	p.InvalidateDeployments(ctx)
+	_, _ = cs.CoreV1().Nodes().Update(t.Context(), nB, metav1.UpdateOptions{})
+	p.InvalidateNodes(t.Context())
+	p.InvalidateDeployments(t.Context())
 	now = now.Add(5 * time.Minute)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps)) // first healthy sweep starts 10m restore timer
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk) // first healthy sweep starts 10m restore timer
 
 	// Still ScheduleAnyway before 10m healthy window elapses.
-	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotAPI.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("expected ScheduleAnyway until 10m healthy window completes")
 	}
 
 	now = now.Add(30 * time.Minute) // clear 30m patch cooldown + >=10m healthy zone window
-	p.InvalidateDeployments(ctx)
-	resRestore := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	p.InvalidateDeployments(t.Context())
+	resRestore := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !resRestore.Pass {
 		t.Fatalf("expected Pass after zone recovery, got %+v", resRestore)
 	}
-	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotAPI, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotAPI.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 		t.Fatalf("expected api restored to DoNotSchedule, got %s", gotAPI.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
 	}
@@ -184,7 +184,7 @@ func TestTopologySpreadRelaxRecordsAnnoPatchInOverlay(t *testing.T) {
 	cs := fake.NewSimpleClientset(dep)
 	d := probetest.NewDeps(cs, probetest.OpDyn())
 	chk := &topologySpreadZoneDeadlockCheck{Deps: d}
-	sctx := probetest.SweepCtx(ctx, d)
+	sctx := probetest.SweepCtx(t.Context(), d)
 	var rep probefw.SweepReport
 
 	chk.relaxDeployment(sctx, logr.Discard(), &rep, dep, []string{"az-b"}, time.Now())
@@ -242,52 +242,52 @@ func TestTopologySpreadRetainsRecordedDeadZoneWhenScaledToZeroAndTruncatesEvent(
 	nB := zoneWorkerNode("worker-b", "az-b", false, false) // dead zone
 
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 
 	// Sweep 1 + Sweep 2 (+10m): dead zone az-b confirmed -> Deployment relaxed & Event emitted.
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	now = now.Add(10 * time.Minute)
-	res2 := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res2 := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res2.Pass {
 		t.Fatal("expected dead zone failure after 10m")
 	}
-	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), longName, metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("expected ScheduleAnyway after relax, got %s", gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
 	}
-	evs, _ := cs.EventsV1().Events("apps").List(ctx, metav1.ListOptions{})
+	evs, _ := cs.EventsV1().Events("apps").List(t.Context(), metav1.ListOptions{})
 	if len(evs.Items) != 1 || len(evs.Items[0].Name) > 253 {
 		t.Fatalf("expected 1 truncated <=253 char event, got count=%d", len(evs.Items))
 	}
 
 	// Delete worker-b completely (scale down dead zone to 0 nodes): az-b must
 	// remain in knownZones via recordedZones so DoNotSchedule is NOT restored!
-	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-b", metav1.DeleteOptions{})
-	p.InvalidateNodes(ctx)
-	p.InvalidateDeployments(ctx)
+	_ = cs.CoreV1().Nodes().Delete(t.Context(), "worker-b", metav1.DeleteOptions{})
+	p.InvalidateNodes(t.Context())
+	p.InvalidateDeployments(t.Context())
 	for range 3 {
 		now = now.Add(15 * time.Minute)
-		_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+		_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	}
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), longName, metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("prematurely restored DoNotSchedule while dead zone az-b had 0 nodes")
 	}
 
 	// Add a Ready uncordoned worker back in az-b -> after 10m healthy window, restore!
-	_, _ = cs.CoreV1().Nodes().Create(ctx, zoneWorkerNode("worker-b2", "az-b", true, false), metav1.CreateOptions{})
-	p.InvalidateNodes(ctx)
+	_, _ = cs.CoreV1().Nodes().Create(t.Context(), zoneWorkerNode("worker-b2", "az-b", true, false), metav1.CreateOptions{})
+	p.InvalidateNodes(t.Context())
 	now = now.Add(5 * time.Minute)
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	now = now.Add(30 * time.Minute)
-	p.InvalidateDeployments(ctx)
-	resRestore := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	p.InvalidateDeployments(t.Context())
+	resRestore := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !resRestore.Pass {
 		t.Fatalf("expected Pass once az-b recovered, got %+v", resRestore)
 	}
-	gotDep, _ = cs.AppsV1().Deployments("apps").Get(ctx, longName, metav1.GetOptions{})
+	gotDep, _ = cs.AppsV1().Deployments("apps").Get(t.Context(), longName, metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 		t.Fatalf("expected DoNotSchedule restored once az-b recovered, got %s", gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
 	}
@@ -344,24 +344,24 @@ func TestTopologySpreadPersistsKnownZoneWhenKarpenterDeletesDeadAZBefore10m(t *t
 	}
 
 	cs := fake.NewSimpleClientset(nA, nB, dep, rs, pend)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 
 	// Sweep 1 at T=0: observes az-b as known & dead.
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 
 	// Karpenter deletes all nodes in az-b at T=3m (BEFORE the 10m deadlock window!).
-	_ = cs.CoreV1().Nodes().Delete(ctx, "worker-b", metav1.DeleteOptions{})
-	p.InvalidateNodes(ctx)
+	_ = cs.CoreV1().Nodes().Delete(t.Context(), "worker-b", metav1.DeleteOptions{})
+	p.InvalidateNodes(t.Context())
 
 	// Sweep 2 at T=11m: az-b must still be remembered in knownZones so deadlock is detected & relaxed!
 	now = now.Add(11 * time.Minute)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if res.Pass || !strings.Contains(res.Why, "az-b") {
 		t.Fatalf("expected az-b deadlock detected despite node deletion before 10m, got %+v", res)
 	}
-	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.ScheduleAnyway {
 		t.Fatalf("expected Deployment relaxed to ScheduleAnyway, got %s",
 			gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)
@@ -414,18 +414,18 @@ func TestTopologySpreadRestoresEvenWhenRelaxDisabled(t *testing.T) {
 	}
 
 	cs := fake.NewSimpleClientset(nA, nB, dep)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Now = func() time.Time { return now }
-	chk := probetest.MustCheck[*topologySpreadZoneDeadlockCheck](t, p)
+	chk := NewTopologySpreadZoneDeadlockCheck(p).(*topologySpreadZoneDeadlockCheck)
 
 	// Sweep 1 starts the 10m healthy restore timer; sweep 2 past 10m restores.
-	_ = chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	_ = probetest.Drive(t, t.Context(), chk.Deps, chk)
 	now = now.Add(11 * time.Minute)
-	res := chk.Run(probetest.SweepCtx(ctx, chk.Deps))
+	res := probetest.Drive(t, t.Context(), chk.Deps, chk)
 	if !res.Pass {
 		t.Fatalf("expected Pass after restore, got %+v", res)
 	}
-	gotDep, _ := cs.AppsV1().Deployments("apps").Get(ctx, "api", metav1.GetOptions{})
+	gotDep, _ := cs.AppsV1().Deployments("apps").Get(t.Context(), "api", metav1.GetOptions{})
 	if gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable != corev1.DoNotSchedule {
 		t.Fatalf("expected DoNotSchedule restored even with relaxEnabled=false, got %s",
 			gotDep.Spec.Template.Spec.TopologySpreadConstraints[0].WhenUnsatisfiable)

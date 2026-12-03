@@ -17,11 +17,11 @@ import (
 	"github.com/passiontech-global/kubernetes-cluster-automation/apps/node-automation-controller/internal/probefw"
 )
 
-func rootCATestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probetest.Prober {
+func rootCATestProber(t *testing.T, cs *fake.Clientset, now time.Time) *probefw.Deps {
 	t.Helper()
 	t.Cleanup(rootCADriftGauge.Reset)
-	p := probetest.NewCheckProber(cs, nil, NewRootCADriftGuardCheck)
-	probetest.FreezeNow(p.Deps, now)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	probetest.FreezeNow(p, now)
 	return p
 }
 
@@ -63,11 +63,9 @@ func TestRootCADriftGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if !res.Pass {
 			t.Fatalf("expected PASS when all active namespaces match, got %+v", res)
 		}
@@ -88,11 +86,9 @@ func TestRootCADriftGuard(t *testing.T) {
 
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 
 		if res.Pass {
 			t.Fatalf("expected FAIL on missing namespace, got %+v", res)
@@ -114,10 +110,8 @@ func TestRootCADriftGuard(t *testing.T) {
 		// Between 30m HeavyScanInterval runs, sweep carries prior findings
 		// without re-listing cluster ConfigMaps.
 		actionsBeforeCarry := len(cs.Actions())
-		probetest.FreezeNow(p.Deps, now.Add(rootCAMissingMinAge+time.Second))
-		sctxCarry := probetest.SweepCtx(context.Background(), chk.Deps)
-		resCarry := chk.Run(sctxCarry)
-		probetest.VerifySweep(sctxCarry)
+		probetest.FreezeNow(p, now.Add(rootCAMissingMinAge+time.Second))
+		resCarry := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if resCarry.Pass || !strings.Contains(resCarry.Why, "old-missing (missing)") {
 			t.Fatalf("inter-cadence carry should preserve old-missing failure, got %+v", resCarry)
 		}
@@ -130,10 +124,8 @@ func TestRootCADriftGuard(t *testing.T) {
 		bn, _ := cs.CoreV1().Namespaces().Get(context.Background(), "brand-new", metav1.GetOptions{})
 		bn.CreationTimestamp = metav1.NewTime(now.Add(probefw.HeavyScanInterval - 30*time.Second))
 		_, _ = cs.CoreV1().Namespaces().Update(context.Background(), bn, metav1.UpdateOptions{})
-		probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval))
-		sctx2 := probetest.SweepCtx(context.Background(), chk.Deps)
-		res2 := chk.Run(sctx2)
-		probetest.VerifySweep(sctx2)
+		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval))
+		res2 := probetest.Drive(t, context.Background(), chk.Deps, chk)
 
 		if res2.Pass {
 			t.Fatalf("expected FAIL after 2m window, got %+v", res2)
@@ -183,7 +175,7 @@ func TestRootCADriftGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
 
 		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
 		if res := chk.Run(sctx); !res.Pass {
@@ -192,8 +184,8 @@ func TestRootCADriftGuard(t *testing.T) {
 
 		// ConfigMap converges before next 30m heavy scan -> rotation completes quietly.
 		_, _ = cs.CoreV1().ConfigMaps("rotating").Update(context.Background(), rootCAConfigMap("rotating", refCA), metav1.UpdateOptions{})
-		probetest.FreezeNow(p.Deps, now.Add(probefw.HeavyScanInterval))
-		if res := chk.Run(probetest.SweepCtx(context.Background(), chk.Deps)); !res.Pass {
+		probetest.FreezeNow(p, now.Add(probefw.HeavyScanInterval))
+		if res := probetest.Drive(t, context.Background(), chk.Deps, chk); !res.Pass {
 			t.Fatalf("converged namespace must pass: %+v", res)
 		}
 	})
@@ -201,11 +193,9 @@ func TestRootCADriftGuard(t *testing.T) {
 	t.Run("missing kube-system/kube-root-ca.crt gracefully skips and passes", func(t *testing.T) {
 		cs := fake.NewSimpleClientset(rootCANamespace("apps", corev1.NamespaceActive, time.Hour, now))
 		p := rootCATestProber(t, cs, now)
-		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
 
-		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
-		res := chk.Run(sctx)
-		probetest.VerifySweep(sctx)
+		res := probetest.Drive(t, context.Background(), chk.Deps, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected graceful PASS when kube-system/kube-root-ca.crt absent, got %+v", res)
 		}
@@ -224,7 +214,7 @@ func TestRootCADriftGuard(t *testing.T) {
 		}
 		cs := fake.NewSimpleClientset(objs...)
 		p := rootCATestProber(t, cs, now)
-		chk := probetest.MustCheck[*rootCADriftCheck](t, p)
+		chk := NewRootCADriftGuardCheck(p).(*rootCADriftCheck)
 
 		sctx := probetest.SweepCtx(context.Background(), chk.Deps)
 		// Prime the shared namespace snapshot before concurrent readers + Run.

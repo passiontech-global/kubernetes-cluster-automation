@@ -21,15 +21,15 @@ func TestNodeHangPrecordonKernelModulesMissing(t *testing.T) {
 	w3 := probetest.ReadyWorkerNode("w3", "", 0, false)
 
 	cs := fake.NewSimpleClientset(w1, w2, w3)
-	p := testProberDyn(cs, probetest.OpDyn())
-	chk := probetest.MustCheck[*nodeHangCheck](t, p)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	chk := NewNodeHangCheck(p).(*nodeHangCheck)
 
 	// Sustained KernelModulesMissing (>= 2m) with fresh heartbeat precordons w1.
-	res := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("KernelModulesMissing worker must fail node-hang-precordon check")
 	}
-	got1, err := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	got1, err := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,14 +45,14 @@ func TestNodeHangPrecordonKernelModulesMissing(t *testing.T) {
 		Type:   corev1.NodeReady,
 		Status: corev1.ConditionTrue,
 	}}
-	if _, err := cs.CoreV1().Nodes().UpdateStatus(ctx, got1, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().UpdateStatus(t.Context(), got1, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	res2 := chk.Run(probetest.SweepCtx(ctx, p.Deps))
+	res2 := probetest.Drive(t, t.Context(), p, chk)
 	if !res2.Pass {
 		t.Fatalf("cleared KernelModulesMissing must pass: %+v", res2)
 	}
-	got1After, _ := cs.CoreV1().Nodes().Get(ctx, "w1", metav1.GetOptions{})
+	got1After, _ := cs.CoreV1().Nodes().Get(t.Context(), "w1", metav1.GetOptions{})
 	if got1After.Spec.Unschedulable {
 		t.Fatal("worker remained cordoned after KernelModulesMissing cleared")
 	}

@@ -38,11 +38,11 @@ func TestRabbitMQQuorumAlarmFails(t *testing.T) {
 		pods = append(pods, rabbitMQMemberPod("mq", n, true))
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatalf("fd-limit alarm must fail: %+v", res)
 	}
@@ -74,17 +74,17 @@ func TestRabbitMQQuorumPromResumeHeals(t *testing.T) {
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
 	cs := fake.NewSimpleClientset(flagged, r1, r2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("persisted quorum window past 10m must FAIL on the first sweep")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("resumed window must heal on the first sweep, err=%v", err)
 	}
 }
@@ -97,13 +97,13 @@ func TestRabbitMQQuorumStuckUnreadyHeal(t *testing.T) {
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
 	cs := fake.NewSimpleClientset(bad, r1, r2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatalf("stuck-unready quorum member must fail: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("unready pod should be deleted with quorum intact, err=%v", err)
 	}
 }
@@ -135,17 +135,17 @@ func TestRabbitMQQuorumUnreadyDeleteKeepsReadyCensus(t *testing.T) {
 		kube.AnnoFirstSeenRabbitQuorum: `{"prom/mq/rabbitmq-server-3":"` +
 			base.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`}
 	cs := fake.NewSimpleClientset(r1, r2, unready, partitioned)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("stuck-unready + mnesia partition must FAIL")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-server-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "rabbitmq-server-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("stuck-unready member must be healed first, err=%v", err)
 	}
 	// The partitioned-Ready member survives: its quorum gate reads
@@ -154,7 +154,7 @@ func TestRabbitMQQuorumUnreadyDeleteKeepsReadyCensus(t *testing.T) {
 	for _, name := range []string{
 		"rabbitmq-server-0", "rabbitmq-server-1", "rabbitmq-server-3"} {
 		if _, err := cs.CoreV1().Pods("mq").
-			Get(ctx, name, metav1.GetOptions{}); err != nil {
+			Get(t.Context(), name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("ready census member %s must survive: %v", name, err)
 		}
 	}
@@ -182,15 +182,15 @@ func TestRabbitMQQuorumDownscaledClusterSkipped(t *testing.T) {
 	bad.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-15 * time.Minute))
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	cs := fake.NewSimpleClientset(bad, r1)
-	p := testProberDyn(cs, probetest.OpDyn(cr))
+	p := probetest.NewDeps(cs, probetest.OpDyn(cr))
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if !res.Pass {
 		t.Fatalf("downscaled cluster must pass: %+v", res)
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
 		t.Fatalf("downscaled member pod must not be healed: %v", err)
 	}
 }
@@ -216,8 +216,8 @@ func TestRabbitClearQuietStuckUnreadyOnly(t *testing.T) {
 					now.Add(-15*time.Minute).UTC().Format(time.RFC3339) + `"}`,
 			}
 			cs := fake.NewSimpleClientset(pod)
-			p := testProber(cs)
-			chk := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p)
+			p := probetest.NewDeps(cs, probetest.OpDyn())
+			chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 			chk.seen.Observe("prom/"+key, now.Add(-15*time.Minute))
 			h := &rabbitHealPass{
 				p:        chk,
@@ -227,8 +227,8 @@ func TestRabbitClearQuietStuckUnreadyOnly(t *testing.T) {
 				findings: map[string]map[string]bool{key: tc.findings},
 				seenKeep: map[string]bool{},
 			}
-			h.clearQuiet(probetest.SweepCtx(ctx, p.Deps))
-			got, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0", metav1.GetOptions{})
+			h.clearQuiet(probetest.SweepCtx(t.Context(), p))
+			got, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,8 +250,8 @@ func TestRabbitMQQuorumHealthyPasses(t *testing.T) {
 		rabbitMQMemberPod("mq", "rabbitmq-server-2", true),
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
-	if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); !res.Pass {
+	p := probetest.NewDeps(cs, probetest.OpDyn())
+	if res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p)); !res.Pass {
 		t.Fatalf("healthy quorum must pass: %+v", res)
 	}
 }
@@ -278,13 +278,13 @@ func TestRabbitMQQuorumPerClusterCensus(t *testing.T) {
 	b1 := rabbitMQClusterPod("mq", "rmq-b", "rmq-b-server-1", true)
 	b2 := rabbitMQClusterPod("mq", "rmq-b", "rmq-b-server-2", true)
 	cs := fake.NewSimpleClientset(bad, a1, a2, b0, b1, b2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("stuck-unready member must still FAIL the check")
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rmq-a-server-0",
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rmq-a-server-0",
 		metav1.GetOptions{}); err != nil {
 		t.Fatal("rmq-a has only 1 other Ready member — the delete must " +
 			"not borrow rmq-b's census (per-cluster grouping)")
@@ -305,12 +305,13 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 		b1 := rabbitMQOwnedPod("mq", "y-server-1", true, "sts-b")
 		b2 := rabbitMQOwnedPod("mq", "y-server-2", true, "sts-b")
 		cs := fake.NewSimpleClientset(bad, a1, b0, b1, b2)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 
-		if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("stuck-unready member must still FAIL the check")
 		}
-		if _, err := cs.CoreV1().Pods("mq").Get(ctx, "x-server-0",
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "x-server-0",
 			metav1.GetOptions{}); err != nil {
 			t.Fatal("owner fallback pooled another controller's Ready members")
 		}
@@ -323,12 +324,13 @@ func TestRabbitMQQuorumOwnerFallbackCensus(t *testing.T) {
 		a1 := rabbitMQOwnedPod("mq", "x-server-1", true, "sts-a")
 		a2 := rabbitMQOwnedPod("mq", "x-server-2", true, "sts-a")
 		cs := fake.NewSimpleClientset(bad, a1, a2)
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 
-		if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+		if res := probetest.Drive(t, t.Context(), p, chk); res.Pass {
 			t.Fatal("stuck-unready member must FAIL the check")
 		}
-		if _, err := cs.CoreV1().Pods("mq").Get(ctx, "x-server-0",
+		if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "x-server-0",
 			metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("owner-grouped pod with quorum intact should be deleted, err=%v", err)
 		}
@@ -360,16 +362,16 @@ func TestRabbitMQQuorumReadyAlarmDoesNotSelfCount(t *testing.T) {
 	down.Status.Conditions[0].LastTransitionTime = metav1.NewTime(
 		base.Add(-5 * time.Minute))
 	cs := fake.NewSimpleClientset(flagged, r1, down)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("persisted alarm must FAIL the check")
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0",
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0",
 		metav1.GetOptions{}); err != nil {
 		t.Fatal("alarmed pod deleted — 2/3 Ready drops to 1/3 (Raft " +
 			"quorum loss); the target must not count toward its own census")
@@ -398,19 +400,19 @@ func TestRabbitMQQuorumDiskWatermarkNeverHeals(t *testing.T) {
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
 	cs := fake.NewSimpleClientset(flagged, r1, r2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("disk_watermark_alarm must FAIL the check")
 	}
 	if !strings.Contains(res.Why, "disk_watermark_alarm") {
 		t.Fatalf("why missing the alarm reason: %q", res.Why)
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0",
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0",
 		metav1.GetOptions{}); err != nil {
 		t.Fatal("disk_watermark_alarm must never delete — the pod " +
 			"cannot free its own PVC")
@@ -446,15 +448,15 @@ func TestRabbitMQQuorumDiskPlusHealableHeals(t *testing.T) {
 	r1 := rabbitMQMemberPod("mq", "rabbitmq-server-1", true)
 	r2 := rabbitMQMemberPod("mq", "rabbitmq-server-2", true)
 	cs := fake.NewSimpleClientset(flagged, r1, r2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps)); res.Pass {
+	if res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p)); res.Pass {
 		t.Fatal("stacked alarms must FAIL the check")
 	}
-	if _, err := cs.CoreV1().Pods("mq").Get(ctx, "rabbitmq-server-0",
+	if _, err := cs.CoreV1().Pods("mq").Get(t.Context(), "rabbitmq-server-0",
 		metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("disk+memory alarm with quorum intact should heal, err=%v", err)
 	}
@@ -523,11 +525,11 @@ func TestRabbitMQQuorumLeaderlessFlagged(t *testing.T) {
 		pods = append(pods, rabbitMQMemberPod("mq", n, true))
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatalf("quorum_leaderless must fail: %+v", res)
 	}
@@ -544,7 +546,7 @@ func TestRabbitMQQuorumLeaderlessFlagged(t *testing.T) {
 	// Alert-only: the leaderless member must survive the sweep even
 	// with quorum intact.
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-server-0", metav1.GetOptions{}); err != nil {
 		t.Fatal("quorum_leaderless is alert-only — the pod must not be deleted")
 	}
 }
@@ -574,12 +576,12 @@ func TestRabbitMQQuorumLeaderWithRolesPasses(t *testing.T) {
 		pods = append(pods, rabbitMQMemberPod("mq", n, true))
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).
-		Run(ctx); !res.Pass {
+	if res := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck).
+		Run(t.Context()); !res.Pass {
 		t.Fatalf("a member holding raft roles must pass: %+v", res)
 	}
 }
@@ -615,12 +617,12 @@ func TestRabbitMQQuorumSkewClusterScoped(t *testing.T) {
 		pods = append(pods, rabbitMQClusterPod("mq", "beta", n, true))
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	if res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).
-		Run(ctx); !res.Pass {
+	if res := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck).
+		Run(t.Context()); !res.Pass {
 		t.Fatalf("cross-cluster term gap must not flag skew: %+v", res)
 	}
 	for _, pod := range []string{"rabbitmq-alpha-0", "rabbitmq-beta-1"} {
@@ -650,11 +652,11 @@ func TestRabbitMQQuorumSkewFlagsLaggingMember(t *testing.T) {
 		pods = append(pods, rabbitMQMemberPod("mq", n, true))
 	}
 	cs := fake.NewSimpleClientset(pods...)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatalf("an in-cluster term laggard must fail: %+v", res)
 	}
@@ -665,7 +667,7 @@ func TestRabbitMQQuorumSkewFlagsLaggingMember(t *testing.T) {
 		t.Fatal("quorum_skew gauge must flag the lagging member")
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-server-2", metav1.GetOptions{}); err != nil {
+		Get(t.Context(), "rabbitmq-server-2", metav1.GetOptions{}); err != nil {
 		t.Fatal("quorum_skew is alert-only — the pod must not be deleted")
 	}
 }
@@ -704,12 +706,12 @@ func TestRabbitMQQuorumOnePodPerClusterPerSweep(t *testing.T) {
 	unready2.Status.Conditions[0].LastTransitionTime = metav1.NewTime(
 		base.Add(-15 * time.Minute))
 	cs := fake.NewSimpleClientset(alarmedReady, r2, unready1, unready2)
-	p := testProber(cs)
+	p := probetest.NewDeps(cs, probetest.OpDyn())
 	p.Cfg.HTTPContent.URL = srv.URL
 	p.HTTPClient = srv.Client()
 	p.Now = func() time.Time { return base }
 
-	res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewRabbitMQQuorumHealthCheck(p))
 	if res.Pass {
 		t.Fatal("the sweep must still FAIL on the findings")
 	}
@@ -717,7 +719,7 @@ func TestRabbitMQQuorumOnePodPerClusterPerSweep(t *testing.T) {
 	for _, name := range []string{
 		"rabbitmq-server-0", "rabbitmq-server-2", "rabbitmq-server-3"} {
 		if _, err := cs.CoreV1().Pods("mq").
-			Get(ctx, name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			Get(t.Context(), name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
 			deleted++
 			continue
 		}
@@ -728,7 +730,7 @@ func TestRabbitMQQuorumOnePodPerClusterPerSweep(t *testing.T) {
 			"deleted=%d alive=%d", deleted, alive)
 	}
 	if _, err := cs.CoreV1().Pods("mq").
-		Get(ctx, "rabbitmq-server-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		Get(t.Context(), "rabbitmq-server-2", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the first stuck-unready candidate must be the one healed, err=%v", err)
 	}
 }
@@ -759,11 +761,12 @@ func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
 		})
 		// Keep one live healthy rabbitmq pod so census is non-empty and PromQL runs.
 		cs := fake.NewSimpleClientset(rabbitMQMemberPod("mq", "rabbitmq-server-0", true))
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 
-		res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass {
 			t.Fatalf("stale Prom series for already-vanished pod must NOT fail check without emitting gauge, got %+v", res)
 		}
@@ -776,11 +779,12 @@ func TestRabbitMQB27VanishedPodNoSilentFailureAndPresenceGate(t *testing.T) {
 			return nil
 		})
 		cs := fake.NewSimpleClientset()
-		p := testProber(cs)
+		p := probetest.NewDeps(cs, probetest.OpDyn())
+		chk := NewRabbitMQQuorumHealthCheck(p).(*rabbitMQQuorumHealthCheck)
 		p.Cfg.HTTPContent.URL = srv.URL
 		p.HTTPClient = srv.Client()
 
-		res := probetest.MustCheck[*rabbitMQQuorumHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+		res := probetest.Drive(t, t.Context(), p, chk)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("expected Pass without RabbitMQ pods, got %+v", res)
 		}

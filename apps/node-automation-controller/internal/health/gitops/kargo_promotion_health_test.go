@@ -61,9 +61,9 @@ func argoAnalysisRun(ns, name, phase string, age time.Duration) *unstructured.Un
 // No Kargo/Rollouts objects at all — every family lists empty, the
 // check passes.
 func TestKargoPromotionHealthEmptyPasses(t *testing.T) {
-	p := testProberDyn(fake.NewSimpleClientset(), probetest.OpDyn())
-	if res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).
-		Run(ctx); !res.Pass {
+	p := probetest.NewDeps(fake.NewSimpleClientset(), probetest.OpDyn())
+	if res := NewKargoPromotionHealthCheck(p).(*kargoPromotionHealthCheck).
+		Run(t.Context()); !res.Pass {
 		t.Fatalf("empty cluster must pass: %+v", res)
 	}
 }
@@ -76,9 +76,9 @@ func TestKargoPromotionStuckFlags(t *testing.T) {
 		kargoPromotion("kargo", "promo-fresh", "prod", "Running", 10*time.Minute),
 		kargoPromotion("kargo", "promo-done", "prod", "Succeeded", 3*time.Hour),
 	)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewKargoPromotionHealthCheck(p))
 	if res.Pass {
 		t.Fatal("a >60m Running promotion must FAIL the check")
 	}
@@ -101,15 +101,16 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 		kargoWarehouse("kargo", "wh-bad", "False", base.Add(-45*time.Minute)),
 		kargoWarehouse("kargo", "wh-fresh", "False", base.Add(-5*time.Minute)),
 	)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	chk := NewKargoPromotionHealthCheck(p).(*kargoPromotionHealthCheck)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, chk)
 	if res.Pass {
 		t.Fatal("a >30m unready warehouse must FAIL the check")
 	}
 	got, err := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
-		Get(ctx, "wh-bad", metav1.GetOptions{})
+		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get warehouse: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 	}
 	// The fresh-failed warehouse stays unpatched — inside the window.
 	got, err = dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
-		Get(ctx, "wh-fresh", metav1.GetOptions{})
+		Get(t.Context(), "wh-fresh", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get warehouse: %v", err)
 	}
@@ -130,10 +131,10 @@ func TestKargoWarehouseUnhealthyRefreshes(t *testing.T) {
 
 	// Second sweep inside the 1h cooldown: the persisted stamp must
 	// suppress a re-patch — the annotation value must not move.
-	probetest.FreezeNow(p.Deps, base.Add(10*time.Minute))
-	_ = probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	probetest.FreezeNow(p, base.Add(10*time.Minute))
+	_ = probetest.Drive(t, t.Context(), p, chk)
 	got2, _ := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
-		Get(ctx, "wh-bad", metav1.GetOptions{})
+		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if got2.GetAnnotations()[kube.AnnoKargoRefresh] !=
 		annos[kube.AnnoKargoRefresh] {
 		t.Fatal("refresh nudge inside the 1h cooldown must not re-patch")
@@ -150,15 +151,15 @@ func TestKargoWarehouseRefreshRespectsPersistedStamp(t *testing.T) {
 		kube.AnnoLastKargoRefresh: base.Add(-10 * time.Minute).
 			UTC().Format(time.RFC3339)})
 	dyn := probetest.OpDyn(wh)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewKargoPromotionHealthCheck(p))
 	if res.Pass {
 		t.Fatal("unhealthy warehouse must still FAIL")
 	}
 	got, _ := dyn.Resource(kube.GVRKargoWarehouse).Namespace("kargo").
-		Get(ctx, "wh-bad", metav1.GetOptions{})
+		Get(t.Context(), "wh-bad", metav1.GetOptions{})
 	if got.GetAnnotations()[kube.AnnoKargoRefresh] != "" {
 		t.Fatal("a warm persisted cooldown must suppress the nudge")
 	}
@@ -170,9 +171,9 @@ func TestKargoAnalysisRunZombieFlags(t *testing.T) {
 		argoAnalysisRun("app", "ar-stuck", "Running", 2*time.Hour),
 		argoAnalysisRun("app", "ar-ok", "Successful", 2*time.Hour),
 	)
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
 
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewKargoPromotionHealthCheck(p))
 	if res.Pass {
 		t.Fatal("a >60m Running analysisrun must FAIL the check")
 	}
@@ -195,10 +196,10 @@ func TestKargoFamilyAbsenceTolerated(t *testing.T) {
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{
 				Group: "kargo.akuity.io", Resource: "promotions"}, "")
 		})
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	probetest.FreezeNow(p.Deps, base)
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	probetest.FreezeNow(p, base)
 
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	res := probetest.Drive(t, t.Context(), p, NewKargoPromotionHealthCheck(p))
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("one absent CRD family must not blind the others: %+v", res)
 	}
@@ -220,7 +221,7 @@ func TestMaybeRefreshKargoWarehousePatchError(t *testing.T) {
 		Name: CheckNameKargoPromotionHealth,
 		CS:   fake.NewSimpleClientset(), Dyn: dyn}}
 	before := testutil.QueueErrorCount(t, CheckNameKargoPromotionHealth)
-	p.maybeRefreshKargoWarehouse(ctx, logr.Discard(), wh,
+	p.maybeRefreshKargoWarehouse(t.Context(), logr.Discard(), wh,
 		"kargo/wh-bad", now)
 	if got := testutil.QueueErrorCount(t, CheckNameKargoPromotionHealth) - before; got != 1 {
 		t.Fatalf("patch failure metered %v errors, want 1", got)
@@ -239,8 +240,8 @@ func TestKargoPromotionHealthNoGaugeLeakOnLaterCRDListError(t *testing.T) {
 	dyn.PrependReactor("list", "warehouses", func(ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("apiserver timeout listing warehouses")
 	})
-	p := testProberDyn(fake.NewSimpleClientset(), dyn)
-	res := probetest.MustCheck[*kargoPromotionHealthCheck](t, p).Run(probetest.SweepCtx(ctx, p.Deps))
+	p := probetest.NewDeps(fake.NewSimpleClientset(), dyn)
+	res := probetest.Drive(t, t.Context(), p, NewKargoPromotionHealthCheck(p))
 	if res.Infra == nil {
 		t.Fatalf("expected Infra error on warehouse list failure, got %+v", res)
 	}

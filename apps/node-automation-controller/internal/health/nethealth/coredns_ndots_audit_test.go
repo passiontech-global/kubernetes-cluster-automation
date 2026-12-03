@@ -121,7 +121,7 @@ func TestCoreDNSNdotsAudit_BreachAndEventCooldown(t *testing.T) {
 	base := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	probetest.FreezeNow(d, base)
 
-	res := ch.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatalf("expected failure on ndots breach, got PASS: %+v", res)
 	}
@@ -140,7 +140,7 @@ func TestCoreDNSNdotsAudit_BreachAndEventCooldown(t *testing.T) {
 		t.Fatalf("nxdomain ratio gauge = %v, %v want 0.55", v, ok)
 	}
 
-	evs, err := d.CS.EventsV1().Events("").List(ctx, metav1.ListOptions{})
+	evs, err := d.CS.EventsV1().Events("").List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
@@ -158,16 +158,16 @@ func TestCoreDNSNdotsAudit_BreachAndEventCooldown(t *testing.T) {
 
 	// Second sweep within 6h cooldown must NOT emit duplicate events.
 	probetest.FreezeNow(d, base.Add(3*time.Hour))
-	ch.Run(probetest.SweepCtx(ctx, d))
-	evs2, _ := d.CS.EventsV1().Events("").List(ctx, metav1.ListOptions{})
+	probetest.Drive(t, t.Context(), d, ch)
+	evs2, _ := d.CS.EventsV1().Events("").List(t.Context(), metav1.ListOptions{})
 	if len(evs2.Items) != 2 {
 		t.Fatalf("expected cooldown to dedupe events (still 2), got %d", len(evs2.Items))
 	}
 
 	// Sweep after 6h cooldown emits fresh events.
 	probetest.FreezeNow(d, base.Add(6*time.Hour+time.Minute))
-	ch.Run(probetest.SweepCtx(ctx, d))
-	evs3, _ := d.CS.EventsV1().Events("").List(ctx, metav1.ListOptions{})
+	probetest.Drive(t, t.Context(), d, ch)
+	evs3, _ := d.CS.EventsV1().Events("").List(t.Context(), metav1.ListOptions{})
 	if len(evs3.Items) != 4 {
 		t.Fatalf("expected 4 events after 6h cooldown expiry, got %d", len(evs3.Items))
 	}
@@ -208,7 +208,7 @@ func TestCoreDNSNdotsAudit_ThresholdsAndNaNHandling(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := ndotsDeps(t, 0, tc.ratio, tc.qps, makeNdotsDeploy("prod", "web", 4, false, false))
 			ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
-			res := ch.Run(probetest.SweepCtx(ctx, d))
+			res := probetest.Drive(t, t.Context(), d, ch)
 			if res.Pass != tc.wantPass {
 				t.Fatalf("Pass = %v, want %v (res=%+v)", res.Pass, tc.wantPass, res)
 			}
@@ -229,7 +229,7 @@ func TestCoreDNSNdotsAudit_ThresholdsAndNaNHandling(t *testing.T) {
 		d.Cfg.HTTPContent.URL = srv.URL
 		d.HTTPClient = srv.Client()
 		ch := &coreDNSForwardSaturationCheck{Deps: d, boostReplicas: 2}
-		res := ch.Run(probetest.SweepCtx(ctx, d))
+		res := probetest.Drive(t, t.Context(), d, ch)
 		if !res.Pass || res.Infra != nil {
 			t.Fatalf("NaN response must pass cleanly without Infra error: %+v", res)
 		}
@@ -258,13 +258,13 @@ func TestCoreDNSNdotsAudit_LongNamesSameSweepNoEventCollision(t *testing.T) {
 	probetest.FreezeNow(d, now)
 
 	beforeErrs := probetest.CounterSnapshot(t, d.Name)
-	res := ch.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass {
 		t.Fatalf("expected failure on long-named ndots offenders, got PASS")
 	}
 	probetest.AssertCounterDelta(t, d.Name, beforeErrs, 0)
 
-	evs, err := d.CS.EventsV1().Events(ns).List(ctx, metav1.ListOptions{})
+	evs, err := d.CS.EventsV1().Events(ns).List(t.Context(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestCoreDNSNdotsEvent403DoesNotIncError(t *testing.T) {
 	probetest.FreezeNow(d, now)
 
 	beforeErrs := probetest.CounterSnapshot(t, d.Name)
-	res := ch.Run(probetest.SweepCtx(ctx, d))
+	res := probetest.Drive(t, t.Context(), d, ch)
 	if res.Pass || res.Infra != nil {
 		t.Fatalf("expected Pass=false with nil Infra on ndots breach + event 403, got %+v", res)
 	}
