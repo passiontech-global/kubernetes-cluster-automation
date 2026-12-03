@@ -1,0 +1,308 @@
+# arch-layers.yml — single source of truth for .golangci.yml linter settings
+# and depguard import-layering rules across the monorepo.
+#
+# Regenerate .golangci.yml via: scripts/gen-golangci.sh
+# Verified in CI by TestGolangciYMLMatchesArchLayers (libs/hostkit/releaseglob).
+
+version: "2"
+module_prefix: "github.com/passiontech-global/kubernetes-cluster-automation"
+
+run:
+  allow_parallel_runners: true
+
+linters:
+  default: standard
+  enable:
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - durationcheck
+    - errorlint
+    - fatcontext
+    - makezero
+    - misspell
+    - nilerr
+    - noctx
+    - perfsprint
+    - unconvert
+    - usestdlibvars
+  staticcheck_checks:
+    - "all"
+    - "-QF*"
+    - "-ST1000"
+    - "-ST1020"
+  exclusions:
+    - linters: [errcheck, perfsprint, unconvert, usestdlibvars, unused]
+      path: '_test\.go$'
+    # Keep leaf allow-list checks (hostkit-stdlib-only, jinja-allowed-deps)
+    # active on test files; only exclude app test scaffolding rules.
+    - linters: [depguard]
+      path: '^(apps/[^/]+/)?(cmd|internal)/.*_test\.go$'
+    - linters: [staticcheck]
+      path: '_test\.go$'
+      text: "SA1019"
+
+issues:
+  max_issues_per_linter: 0
+  max_same_issues: 0
+
+formatters:
+  enable:
+    - gofmt
+    - gci
+  gci_sections:
+    - standard
+    - default
+    - "prefix(github.com/passiontech-global/kubernetes-cluster-automation)"
+
+depguard:
+  # Cross-isolation matrices generate N*(N-1) pairwise deny rules so each
+  # member package (and its subpackages) is mutually isolated from siblings.
+  matrices:
+    - name: nha-subsystems
+      rule_prefix: nha-subsystem-no-cross-
+      files_template: "**/internal/subsystem/{member}/**"
+      pkg_template: "{mod}/apps/node-host-agent/internal/subsystem/{member}"
+      desc: "subsystem trees are mutually isolated; shared logic belongs in internal/domain or internal/platform"
+      members:
+        - apiprober
+        - concoursecache
+        - controllerhygiene
+        - hostconfig
+        - hostmetrics
+        - hubsync
+        - janitor
+        - kinedb
+        - nethealth
+        - nodereporter
+        - sweeper
+        - workerhygiene
+
+    - name: nac-domains
+      rule_prefix: nac-domain-no-cross-
+      files_template: "**/node-automation-controller/internal/{member}/**"
+      pkg_template: "{mod}/apps/node-automation-controller/internal/{member}"
+      desc: "domain modules are self-contained; shared logic belongs in platform/shared"
+      members:
+        - apiserver
+        - health
+        - integration
+        - janitor
+        - node
+        - system
+
+    # Wave 2 split flat nodehealth/* and nethealth/* into cohesive domain
+    # subpackages (aiworkload, autoscaler, hang, lifecycle; cilium, cloudflared,
+    # connectionskew, coredns, gateway, linkerd, liqo, routing, services).
+    # Each subpackage stays governed by **/internal/health/{nodehealth,nethealth}/**
+    # and prefix-denied to sibling branches via {mod}/.../internal/health/{member}.
+    - name: nac-health-branches
+      rule_prefix: nac-health-branch-no-cross-
+      files_template: "**/node-automation-controller/internal/health/{member}/**"
+      pkg_template: "{mod}/apps/node-automation-controller/internal/health/{member}"
+      desc: "health sub-branches are self-contained; shared logic belongs in platform/probefw"
+      members:
+        - datastore
+        - gitops
+        - nethealth
+        - nodehealth
+        - storage
+        - watchdogs
+        - ported
+
+  rules:
+    # ===== shared leaf modules (strict allow-lists) =====
+    - name: hostkit-stdlib-only
+      files:
+        - "**/libs/hostkit/**"
+      list_mode: strict
+      allow:
+        - "$gostd"
+        - "{mod}/libs/hostkit"
+
+    - name: jinja-allowed-deps
+      files:
+        - "**/libs/jinja/**"
+      list_mode: strict
+      allow:
+        - "$gostd"
+        - "{mod}/libs/jinja"
+        - "go.yaml.in/yaml/v3"
+
+    # ===== cross-module template boundary =====
+    - name: nac-no-jinja
+      files:
+        - "**/node-automation-controller/**"
+      deny:
+        - {pkg: "{mod}/libs/jinja", desc: "node-automation-controller must not import libs/jinja (template rendering is a node-host-agent concern)"}
+
+    - name: whd-no-jinja
+      files:
+        - "**/webhook-dispatcher/**"
+      deny:
+        - {pkg: "{mod}/libs/jinja", desc: "webhook-dispatcher must not import libs/jinja (template rendering is a node-host-agent concern)"}
+
+    # ===== webhook-dispatcher =====
+    - name: whd-verify-stdlib-only
+      files:
+        - "**/webhook-dispatcher/internal/verify/**"
+      list_mode: strict
+      allow:
+        - "$gostd"
+
+    - name: whd-concourse-leaf
+      files:
+        - "**/webhook-dispatcher/internal/concourse/**"
+      deny:
+        - {pkg: "{mod}/apps/webhook-dispatcher/internal", desc: "internal/concourse is a leaf; it must not import sibling internal packages (handler wires it, never the reverse)"}
+
+    - name: whd-no-raw-env
+      files:
+        - "**/webhook-dispatcher/internal/**"
+        - "!**/webhook-dispatcher/internal/**/*_test.go"
+      deny:
+        - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage); only cmd/dispatcher/main.go reads env"}
+
+    # ===== node-host-agent leaf layers =====
+    - name: nha-envnames-is-leaf
+      files:
+        - "**/internal/envnames/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent", desc: "internal/envnames is the env-name contract leaf; it must not import any other package in the module"}
+
+    - name: nha-latchdefs-is-leaf
+      files:
+        - "**/internal/latchdefs/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent", desc: "internal/latchdefs is the latch state-contract leaf; it must not import any other package in the module"}
+
+    - name: nha-platform-is-leaf
+      files:
+        - "**/internal/platform/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem", desc: "internal/platform is the leaf layer; subsystem must not be imported from it (push shared logic down into platform)"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/domain", desc: "internal/platform is the leaf layer; domain must not be imported from it (push shared logic down into platform)"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/agent", desc: "internal/platform is the leaf layer; the agent runtime must not be imported from it"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/ops", desc: "internal/platform is the leaf layer; ops must not be imported from it (push shared logic down into platform)"}
+
+    - name: nha-domain-no-upward
+      files:
+        - "**/internal/domain/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem", desc: "internal/domain is below subsystem; shared logic belongs here, not the reverse (domain must not import subsystem)"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/ops", desc: "internal/domain is below ops; domain libs must not import the Cmd wrappers that consume them"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/agent", desc: "internal/domain is a library layer; the agent runtime must not be imported from it"}
+        - {pkg: "{mod}/apps/node-host-agent/cmd", desc: "internal/domain is a library layer; cmd entrypoints must not be imported from it"}
+
+    - name: nha-agent-no-domain
+      files:
+        - "**/internal/agent/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem", desc: "internal/agent is the runtime layer; subsystems are wired in cmd/agent, not imported here"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/domain", desc: "internal/agent is the runtime layer; domain libs are wired in cmd/agent, not imported here"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/ops", desc: "internal/agent is the runtime layer; ops are wired in cmd/agent, not imported here"}
+
+    - name: nha-subsystem-no-ops
+      files:
+        - "**/internal/subsystem/**"
+      deny:
+        - {pkg: "{mod}/apps/node-host-agent/internal/ops", desc: "subsystem must not import ops cmd wrappers; shared domain logic lives in internal/domain or the owning subsystem"}
+
+    # ===== test helper isolation =====
+    - name: no-test-helpers-in-production
+      files:
+        - "**/node-automation-controller/**"
+        - "!**/node-automation-controller/**/*_test.go"
+        - "!**/node-automation-controller/internal/testutil/**"
+        - "!**/node-automation-controller/internal/platform/testhelp/**"
+        - "!**/node-automation-controller/internal/health/probetest/**"
+        - "**/node-host-agent/**"
+        - "!**/node-host-agent/**/*_test.go"
+        - "!**/node-host-agent/internal/testutil/**"
+        - "!**/node-host-agent/internal/subsystem/workerhygiene/wdepstest/**"
+        - "!**/node-host-agent/internal/subsystem/controllerhygiene/cdepstest/**"
+        - "!**/node-host-agent/internal/subsystem/kinedb/kdepstest/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/testutil", desc: "internal/testutil is test scaffolding; production code must not import it"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/testutil", desc: "internal/testutil is test scaffolding; production code must not import it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/platform/testhelp", desc: "platform/testhelp is test scaffolding; production code must not import it — use the real platform seams"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/health/probetest", desc: "health/probetest is test scaffolding; production code must not import it — it arms the snapshot mutation guard"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem/workerhygiene/wdepstest", desc: "wdepstest is a test fixture; production code must not import it"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem/controllerhygiene/cdepstest", desc: "cdepstest is a test fixture; production code must not import it"}
+        - {pkg: "{mod}/apps/node-host-agent/internal/subsystem/kinedb/kdepstest", desc: "kdepstest is a test fixture; production code must not import it"}
+
+    # ===== node-automation-controller leaf & domain layers =====
+    - name: nac-platform-is-leaf
+      files:
+        - "**/node-automation-controller/internal/platform/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/metrics", desc: "internal/platform is the leaf layer; metrics must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/shared", desc: "internal/platform is the leaf layer; the module contract must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/promq", desc: "internal/platform is the leaf layer; promq must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/probefw", desc: "internal/platform is the leaf layer; probefw must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "internal/platform is the leaf layer; the registry must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/testutil", desc: "internal/platform is the leaf layer; test fakes must not be imported from it"}
+      deny_matrices:
+        - nac-domains
+
+    - name: nac-metrics-promq-leaf
+      files:
+        - "**/node-automation-controller/internal/metrics/**"
+        - "**/node-automation-controller/internal/promq/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/platform", desc: "metrics/promq are leaf packages; platform must not be imported from them"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/shared", desc: "metrics/promq are leaf packages; the module contract must not be imported from them"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/probefw", desc: "metrics/promq are leaf packages; probefw must not be imported from them"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "metrics/promq are leaf packages; the registry must not be imported from them"}
+      deny_matrices:
+        - nac-domains
+
+    - name: nac-probefw-leaf
+      files:
+        - "**/node-automation-controller/internal/probefw/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/shared", desc: "internal/probefw is a leaf; the module contract must not be imported from it (that was the cycle forcing CheckReg.New to be any)"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "internal/probefw is a leaf; the registry must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/testutil", desc: "internal/probefw is a leaf; test fakes must not be imported from it"}
+      deny_matrices:
+        - nac-domains
+
+    - name: nac-shared-no-domain
+      files:
+        - "**/node-automation-controller/internal/shared/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "internal/shared is the module contract layer; the registry must not be imported from it"}
+        - {pkg: "{mod}/apps/node-automation-controller/internal/testutil", desc: "internal/shared is the module contract layer; test fakes must not be imported from it"}
+      deny_matrices:
+        - nac-domains
+
+    - name: nac-domain-isolation
+      files_matrices:
+        - nac-domains
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "domain modules are wired by the registry; they must never import it back"}
+
+    - name: nac-domain-no-testutil
+      files_matrices:
+        - nac-domains
+      files:
+        - "!**/node-automation-controller/internal/health/probetest/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/testutil", desc: "test fakes belong in _test.go imports, not module code"}
+
+    - name: nac-testutil-no-domain
+      files:
+        - "**/node-automation-controller/internal/testutil/**"
+      deny:
+        - {pkg: "{mod}/apps/node-automation-controller/internal/registry", desc: "internal/testutil stays generic; it must not import the registry"}
+      deny_matrices:
+        - nac-domains
+
+    - name: nac-no-raw-env
+      files:
+        - "**/node-automation-controller/internal/**"
+        - "!**/node-automation-controller/internal/**/*_test.go"
+        - "!**/node-automation-controller/internal/node/nodelabeler/**"
+      deny:
+        - {pkg: "os", desc: "read env vars through libs/hostkit/envx.* (envdoc test enforces docs/env.md coverage); nodelabeler keeps the one sanctioned os.ReadFile"}
