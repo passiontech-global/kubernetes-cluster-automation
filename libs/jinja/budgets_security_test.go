@@ -4,6 +4,8 @@ package jinja
 import (
 	"encoding/base64"
 	"fmt"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -920,5 +922,164 @@ func TestFilterZipAndMapBudgets(t *testing.T) {
 func TestFormatLiteralOnlyOutputCap(t *testing.T) {
 	if _, err := pyFormat(strings.Repeat("x", maxStringBytes+1), nil); err == nil {
 		t.Fatal("all-literal format over cap succeeded — end-of-buffer check missing")
+	}
+}
+
+// F1: regex_replace $0 backreference amplification must fail cleanly at
+// maxStringBytes without allocating the unbounded expanded output first.
+func TestRegexReplaceBackrefAmplification(t *testing.T) {
+	s64k := strings.Repeat("a", 64<<10)
+	// Exact boundary: 256 * 64 KiB == 16 MiB == maxStringBytes succeeds.
+	exactRepl := strings.Repeat("$0", 256)
+	out, err := renderBounded(t, `{{ s | regex_replace('.*', repl) | length }}`, map[string]any{
+		"s":    s64k,
+		"repl": exactRepl,
+	})
+	if err != nil || out != strconv.Itoa(maxStringBytes) {
+		t.Fatalf("exact 16MiB backref expand = (%q, %v), want (%d, nil)", out, err, maxStringBytes)
+	}
+
+	// 4096 * 1 MiB == 4 GiB if expanded eagerly; must error cleanly with low allocation.
+	s1M := strings.Repeat("a", 1<<20)
+	ampRepl := strings.Repeat("$0", 4096)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = renderBounded(t, `{{ s | regex_replace('.*', repl) | length }}`, map[string]any{
+		"s":    s1M,
+		"repl": ampRepl,
+	})
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "output exceeds") {
+		t.Fatalf("expected output exceeds error on $0 amplification, got %v", err)
+	}
+	allocMiB := float64(after.TotalAlloc-before.TotalAlloc) / (1024 * 1024)
+	if allocMiB > 128 {
+		t.Fatalf("$0 amplification (4 GiB potential) allocated %.2f MiB, expected bounded < 128 MiB", allocMiB)
+	}
+
+	// Exact maxStringBytes input with "$0$0" must reject the second $0 before copying.
+	sMax := strings.Repeat("a", maxStringBytes)
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = renderBounded(t, `{{ s | regex_replace('.*', '$0$0') | length }}`, map[string]any{"s": sMax})
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "output exceeds") {
+		t.Fatalf("expected output exceeds error on maxStringBytes $0$0, got %v", err)
+	}
+	allocMiB = float64(after.TotalAlloc-before.TotalAlloc) / (1024 * 1024)
+	if allocMiB > 64 {
+		t.Fatalf("maxStringBytes $0$0 allocated %.2f MiB, expected bounded < 64 MiB", allocMiB)
+	}
+
+	// Parity check of expandStringBounded against regexp.ExpandString across edge cases.
+	re := regexp.MustCompile(`(?P<word>[a-z]+)(\d+)?`)
+	src := "abc12"
+	match := re.FindStringSubmatchIndex(src)
+	for _, tmpl := range []string{
+		"$$", "$0", "$1", "$2", "$99", "${word}", "$word", "$01", "${1x}", "$", "${", "${}", "$(x)", "$1-$2-$$-${word}",
+	} {
+		want := string(re.ExpandString(nil, tmpl, src, match))
+		var b strings.Builder
+		if err := expandStringBounded(re, &b, tmpl, src, match); err != nil {
+			t.Fatalf("expandStringBounded(%q) unexpected err: %v", tmpl, err)
+		}
+		if b.String() != want {
+			t.Fatalf("expandStringBounded(%q) = %q, want %q", tmpl, b.String(), want)
+		}
+	}
+}
+
+// F2: in, not in, ==, !=, and list.index() must enforce renderBudget.seqOps
+// across O(N*M) scans and cyclic/diamond DAG comparisons.
+func TestComparisonMembershipIndexSeqOpsBudget(t *testing.T) {
+	cyc1 := &List{}
+	cyc1.V = []any{cyc1, cyc1}
+	cyc2 := &List{}
+	cyc2.V = []any{cyc2, cyc2}
+
+	makeDiamond := func() *List {
+		cur := &List{V: []any{int64(1), int64(1)}}
+		for range 17 {
+			cur = &List{V: []any{cur, cur}}
+		}
+		return cur
+	}
+	d1, d2 := makeDiamond(), makeDiamond()
+
+	cycItems := make([]any, 5500)
+	cycMaps := make([]any, 5500)
+	for i := range cycItems {
+		cycItems[i] = cyc1
+		cycMaps[i] = map[string]any{"k": cyc1}
+	}
+	dItems := make([]any, 12)
+	dMaps := make([]any, 12)
+	for i := range dItems {
+		dItems[i] = d1
+		dMaps[i] = map[string]any{"k": d1}
+	}
+	// Quadratic O(N*M) non-plain-scalar maps (not eligible for scalar hash-set fast path).
+	nQuad := 1500
+	quadA := make([]any, nQuad)
+	quadB := make([]any, nQuad)
+	for i := range nQuad {
+		quadA[i] = map[string]any{"id": int64(i)}
+		quadB[i] = map[string]any{"id": int64(nQuad + i)}
+	}
+	// For list.index(), elements must be found so the loop doesn't stop on
+	// "index: not found"; placing each element at the tail of quadIdxB scans
+	// nQuad items per lookup.
+	quadIdxB := make([]any, nQuad+1)
+	for i := range nQuad {
+		quadIdxB[i] = map[string]any{"id": int64(nQuad + i)}
+	}
+	quadIdxB[nQuad] = map[string]any{"id": int64(0)}
+	quadIdxTarget := make([]any, nQuad)
+	for i := range nQuad {
+		quadIdxTarget[i] = map[string]any{"id": int64(0)}
+	}
+
+	ctx := map[string]any{
+		"cycItems":      &List{cycItems},
+		"cycMaps":       &List{cycMaps},
+		"cycList":       &List{[]any{cyc2}},
+		"cyc":           cyc2,
+		"dItems":        &List{dItems},
+		"dMaps":         &List{dMaps},
+		"dList":         &List{[]any{d2}},
+		"d":             d2,
+		"quadA":         &List{quadA},
+		"quadB":         &List{quadB},
+		"quadIdxB":      &List{quadIdxB},
+		"quadIdxTarget": &List{quadIdxTarget},
+	}
+
+	for _, tc := range []struct {
+		name string
+		tpl  string
+	}{
+		{"select_in_cyclic", `{{ cycItems | select('in', cycList) | length }}`},
+		{"reject_in_diamond", `{{ dItems | reject('in', dList) | length }}`},
+		{"selectattr_in_diamond", `{{ dMaps | selectattr('k', 'in', dList) | length }}`},
+		{"loop_in_diamond", `{% for x in dItems %}{% if x in dList %}y{% endif %}{% endfor %}`},
+		{"loop_not_in_diamond", `{% for x in dItems %}{% if x not in dList %}y{% endif %}{% endfor %}`},
+		{"loop_eq_diamond", `{% for x in dItems %}{% if x == d %}y{% endif %}{% endfor %}`},
+		{"loop_ne_diamond", `{% for x in dItems %}{% if x != d %}y{% endif %}{% endfor %}`},
+		{"index_diamond", `{{ dItems.index(d) }}`},
+		{"select_in_quadratic_maps", `{{ quadA | select('in', quadB) | length }}`},
+		{"loop_in_quadratic_maps", `{% for x in quadA %}{% if x in quadB %}y{% endif %}{% endfor %}`},
+		{"loop_index_quadratic_maps", `{% for x in quadIdxTarget %}{{ quadIdxB.index(x) }}{% endfor %}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			_, err := renderBounded(t, tc.tpl, ctx)
+			if err == nil || !strings.Contains(err.Error(), "comparison budget exceeded (1000000 ops)") {
+				t.Fatalf("%s err = %v, want comparison budget exceeded (1000000 ops)", tc.name, err)
+			}
+			if time.Since(start) > time.Second {
+				t.Fatalf("%s took %s, expected bounded bailout (<1s)", tc.name, time.Since(start))
+			}
+		})
 	}
 }

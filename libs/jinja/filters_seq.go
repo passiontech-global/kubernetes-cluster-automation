@@ -23,31 +23,43 @@ func filterUniqueBudget(v any, ops, elems *int) (any, error) {
 	if elems == nil {
 		elems = new(int)
 	}
-	items, err := toIterBounded(v, maxSeqElems)
+	items, err := toSeqBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("unique: %w", err)
 	}
-	if allPlain[string](items) {
-		return dedupSlice[string](items, elems)
+	if seqAllStrings(items) {
+		return dedupStrSeq(items, elems)
 	}
-	if allPlain[int64](items) {
-		return dedupSlice[int64](items, elems)
+	if seqAllInt64s(items) {
+		return dedupInt64Slice(items.anyVal, elems)
 	}
-	out, err := appendUniqueBudget(nil, items, maxSeqElems, "unique", ops)
+	out, err := appendUniqueBudget(nil, items.sliceAny(), maxSeqElems, "unique", ops)
 	if err != nil {
 		return nil, err
 	}
 	return &List{out}, nil
 }
 
-func dedupSlice[T string | int64](items []any, elems *int) (*List, error) {
+func dedupStrSeq(items seqView, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, items.len(), "unique"); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, min(items.len(), maxSeqElems))
+	out, err := appendUniqueStrs(nil, seen, items, "unique")
+	if err != nil {
+		return nil, err
+	}
+	return &List{out}, nil
+}
+
+func dedupInt64Slice(items []any, elems *int) (*List, error) {
 	if err := chargeSeqElems(elems, len(items), "unique"); err != nil {
 		return nil, err
 	}
-	seen := make(map[T]struct{}, min(len(items), maxSeqElems))
+	seen := make(map[int64]struct{}, min(len(items), maxSeqElems))
 	var out []any
 	for _, it := range items {
-		val := it.(T)
+		val := it.(int64)
 		if _, dup := seen[val]; !dup {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("unique: output exceeds %d elements", maxSeqElems)
@@ -74,26 +86,27 @@ func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 	if elems == nil {
 		elems = new(int)
 	}
-	items, err := toIterBounded(v, maxSeqElems)
+	items, err := toSeqBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("difference: %w", err)
 	}
-	var excl []any
+	var excl seqView
 	if len(args) > 0 {
-		excl, err = toIterBounded(args[0], maxSeqElems)
+		excl, err = toSeqBounded(args[0], maxSeqElems)
 		if err != nil {
 			return nil, fmt.Errorf("difference: %w", err)
 		}
 	}
-	if allPlain[string](items) && allPlain[string](excl) {
-		return diffSlice[string](items, excl, elems)
+	if seqAllStrings(items) && seqAllStrings(excl) {
+		return diffStrSeq(items, excl, elems)
 	}
-	if allPlain[int64](items) && allPlain[int64](excl) {
-		return diffSlice[int64](items, excl, elems)
+	if seqAllInt64s(items) && seqAllInt64s(excl) {
+		return diffInt64Slice(items.anyVal, excl.anyVal, elems)
 	}
+	exclAny := excl.sliceAny()
 	var out []any
-	for _, it := range items {
-		hit, err := containsDeepEqBudget(excl, it, ops, "difference")
+	for _, it := range items.sliceAny() {
+		hit, err := containsDeepEqBudget(exclAny, it, ops, "difference")
 		if err != nil {
 			return nil, err
 		}
@@ -107,17 +120,54 @@ func filterDifferenceBudget(v any, args []any, ops, elems *int) (any, error) {
 	return &List{out}, nil
 }
 
-func diffSlice[T string | int64](items, excl []any, elems *int) (*List, error) {
+func diffStrSeq(items, excl seqView, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, items.len()+excl.len(), "difference"); err != nil {
+		return nil, err
+	}
+	drop := make(map[string]struct{}, excl.len())
+	if excl.kind == seqStr {
+		for _, s := range excl.strVal {
+			drop[s] = struct{}{}
+		}
+	} else {
+		for _, e := range excl.anyVal {
+			drop[e.(string)] = struct{}{}
+		}
+	}
+	var out []any
+	if items.kind == seqStr {
+		for _, s := range items.strVal {
+			if _, hit := drop[s]; !hit {
+				if len(out) >= maxSeqElems {
+					return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
+				}
+				out = append(out, s)
+			}
+		}
+		return &List{out}, nil
+	}
+	for _, it := range items.anyVal {
+		if _, hit := drop[it.(string)]; !hit {
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
+			}
+			out = append(out, it)
+		}
+	}
+	return &List{out}, nil
+}
+
+func diffInt64Slice(items, excl []any, elems *int) (*List, error) {
 	if err := chargeSeqElems(elems, len(items)+len(excl), "difference"); err != nil {
 		return nil, err
 	}
-	drop := make(map[T]struct{}, len(excl))
+	drop := make(map[int64]struct{}, len(excl))
 	for _, e := range excl {
-		drop[e.(T)] = struct{}{}
+		drop[e.(int64)] = struct{}{}
 	}
 	var out []any
 	for _, it := range items {
-		if _, hit := drop[it.(T)]; !hit {
+		if _, hit := drop[it.(int64)]; !hit {
 			if len(out) >= maxSeqElems {
 				return nil, fmt.Errorf("difference: output exceeds %d elements", maxSeqElems)
 			}
@@ -142,39 +192,39 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	if elems == nil {
 		elems = new(int)
 	}
-	seed, err := toIterBounded(v, maxSeqElems)
+	seed, err := toSeqBounded(v, maxSeqElems)
 	if err != nil {
 		return nil, fmt.Errorf("union: %w", err)
 	}
-	rest := make([][]any, len(args))
-	allStrings := allPlain[string](seed)
-	allInts := allPlain[int64](seed)
-	totalLen := len(seed)
+	rest := make([]seqView, len(args))
+	allStrings := seqAllStrings(seed)
+	allInts := seqAllInt64s(seed)
+	totalLen := seed.len()
 	for i, a := range args {
-		rest[i], err = toIterBounded(a, maxSeqElems)
+		rest[i], err = toSeqBounded(a, maxSeqElems)
 		if err != nil {
 			return nil, fmt.Errorf("union: %w", err)
 		}
-		totalLen += len(rest[i])
-		if allStrings && !allPlain[string](rest[i]) {
+		totalLen += rest[i].len()
+		if allStrings && !seqAllStrings(rest[i]) {
 			allStrings = false
 		}
-		if allInts && !allPlain[int64](rest[i]) {
+		if allInts && !seqAllInt64s(rest[i]) {
 			allInts = false
 		}
 	}
 	if allInts {
-		return unionSlices[int64](seed, rest, totalLen, elems)
+		return unionInt64Seqs(seed, rest, totalLen, elems)
 	}
 	if allStrings {
-		return unionSlices[string](seed, rest, totalLen, elems)
+		return unionStrSeqs(seed, rest, totalLen, elems)
 	}
-	out, err := appendUniqueBudget(nil, seed, maxSeqElems, "union", ops)
+	out, err := appendUniqueBudget(nil, seed.sliceAny(), maxSeqElems, "union", ops)
 	if err != nil {
 		return nil, err
 	}
 	for _, items := range rest {
-		out, err = appendUniqueBudget(out, items, maxSeqElems, "union", ops)
+		out, err = appendUniqueBudget(out, items.sliceAny(), maxSeqElems, "union", ops)
 		if err != nil {
 			return nil, err
 		}
@@ -182,15 +232,33 @@ func filterUnionBudget(v any, args []any, ops, elems *int) (any, error) {
 	return &List{out}, nil
 }
 
-func unionSlices[T string | int64](seed []any, rest [][]any, totalLen int, elems *int) (*List, error) {
+func unionStrSeqs(seed seqView, rest []seqView, totalLen int, elems *int) (*List, error) {
 	if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
 		return nil, err
 	}
-	seen := make(map[T]struct{}, min(len(seed), maxSeqElems))
+	seen := make(map[string]struct{}, min(seed.len(), maxSeqElems))
+	out, err := appendUniqueStrs(nil, seen, seed, "union")
+	if err != nil {
+		return nil, err
+	}
+	for _, items := range rest {
+		out, err = appendUniqueStrs(out, seen, items, "union")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &List{out}, nil
+}
+
+func unionInt64Seqs(seed seqView, rest []seqView, totalLen int, elems *int) (*List, error) {
+	if err := chargeSeqElems(elems, totalLen, "union"); err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]struct{}, min(seed.len(), maxSeqElems))
 	var out []any
 	add := func(items []any) error {
 		for _, it := range items {
-			val := it.(T)
+			val := it.(int64)
 			if _, dup := seen[val]; !dup {
 				if len(out) >= maxSeqElems {
 					return fmt.Errorf("union: output exceeds %d elements", maxSeqElems)
@@ -201,15 +269,74 @@ func unionSlices[T string | int64](seed []any, rest [][]any, totalLen int, elems
 		}
 		return nil
 	}
-	if err := add(seed); err != nil {
+	if err := add(seed.anyVal); err != nil {
 		return nil, err
 	}
 	for _, items := range rest {
-		if err := add(items); err != nil {
+		if err := add(items.anyVal); err != nil {
 			return nil, err
 		}
 	}
 	return &List{out}, nil
+}
+
+func appendUniqueStrs(out []any, seen map[string]struct{}, sv seqView, filter string) ([]any, error) {
+	if sv.kind == seqStr {
+		for _, val := range sv.strVal {
+			if _, dup := seen[val]; !dup {
+				if len(out) >= maxSeqElems {
+					return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+				}
+				seen[val] = struct{}{}
+				out = append(out, val)
+			}
+		}
+		return out, nil
+	}
+	for _, it := range sv.anyVal {
+		val := it.(string)
+		if _, dup := seen[val]; !dup {
+			if len(out) >= maxSeqElems {
+				return nil, fmt.Errorf("%s: output exceeds %d elements", filter, maxSeqElems)
+			}
+			seen[val] = struct{}{}
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+// toSeqBounded adapts v to a seqView without boxing []string or *OMap
+// keys into []any when callers can consume string slices directly.
+func toSeqBounded(v any, maxElems int) (seqView, error) {
+	if sv, ok := asSeq(v); ok {
+		if sv.len() > maxElems {
+			return seqView{}, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return sv, nil
+	}
+	if mv, ok := asMap(v); ok {
+		if mv.len() > maxElems {
+			return seqView{}, fmt.Errorf("sequence exceeds max %d elements", maxElems)
+		}
+		return seqView{kind: seqStr, strVal: mv.keys()}, nil
+	}
+	items, err := toIterBounded(v, maxElems)
+	if err != nil {
+		return seqView{}, err
+	}
+	return seqView{kind: seqAny, anyVal: items}, nil
+}
+
+func seqAllStrings(sv seqView) bool {
+	return sv.kind == seqStr || allPlain[string](sv.anyVal)
+}
+
+func seqAllInt64s(sv seqView) bool {
+	if sv.kind == seqStr {
+		return len(sv.strVal) == 0
+	}
+	return allPlain[int64](sv.anyVal)
 }
 
 // allPlain reports whether every element is exactly T (string or int64) —

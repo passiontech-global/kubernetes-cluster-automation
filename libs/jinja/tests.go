@@ -68,7 +68,10 @@ func runTestInScope(name string, v any, args []any, s *scope) (bool, error) {
 		if len(args) == 0 {
 			return false, nil
 		}
-		r, _ := binOp("in", v, args[0])
+		r, err := binOpBudget("in", v, args[0], s.getBudget().seqOpsPtr())
+		if err != nil {
+			return false, err
+		}
 		b, _ := r.(bool)
 		return b, nil
 	}

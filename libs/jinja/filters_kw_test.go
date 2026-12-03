@@ -131,6 +131,91 @@ func TestSortAttributeMissingErrors(t *testing.T) {
 	}
 }
 
+// F9: digit segments on mappings must look up string keys without int64 index
+// coercion ("01" vs "1", >MaxInt64), and present none/null attributes must sort
+// deterministically without false "no attribute" errors.
+func TestSortMappingDigitKeysAndNoneAttributes(t *testing.T) {
+	t.Run("leading_zero_digit_key_on_mapping", func(t *testing.T) {
+		ctx := map[string]any{
+			"items": []any{
+				map[string]any{"01": "b", "1": "a", "name": "first"},
+				map[string]any{"01": "a", "1": "b", "name": "second"},
+			},
+		}
+		got, err := renderBounded(t, `{{ items | sort(attribute='01') | map(attribute='name') | join(',') }}`, ctx)
+		if err != nil || got != "second,first" {
+			t.Fatalf("sort(attribute='01') = (%q, %v), want (\"second,first\", nil)", got, err)
+		}
+	})
+
+	t.Run("overflow_digit_key_on_mappings", func(t *testing.T) {
+		const bigKey = "99999999999999999999"
+		om1 := NewOMap()
+		om1.Set(bigKey, "z")
+		om1.Set("name", "second")
+		om2 := NewOMap()
+		om2.Set(bigKey, "a")
+		om2.Set("name", "first")
+
+		for _, tc := range []struct {
+			name  string
+			items []any
+		}{
+			{"omap", []any{om1, om2}},
+			{"map_any", []any{
+				map[string]any{bigKey: "z", "name": "second"},
+				map[string]any{bigKey: "a", "name": "first"},
+			}},
+			{"map_str", []any{
+				map[string]string{bigKey: "z", "name": "second"},
+				map[string]string{bigKey: "a", "name": "first"},
+			}},
+		} {
+			got, err := renderBounded(t, `{{ items | sort(attribute='`+bigKey+`') | map(attribute='name') | join(',') }}`, map[string]any{"items": tc.items})
+			if err != nil || got != "first,second" {
+				t.Fatalf("%s >MaxInt64 key sort = (%q, %v), want (\"first,second\", nil)", tc.name, got, err)
+			}
+		}
+	})
+
+	t.Run("missing_digit_key_on_mapping_still_errors", func(t *testing.T) {
+		ctx := map[string]any{
+			"items": []any{map[string]any{"1": "a"}},
+		}
+		_, err := renderBounded(t, `{{ items | sort(attribute='01') }}`, ctx)
+		if err == nil || !strings.Contains(err.Error(), "no attribute") {
+			t.Fatalf("missing digit key on mapping err = %v, want no attribute error", err)
+		}
+	})
+
+	t.Run("present_none_attribute_sorts_without_error", func(t *testing.T) {
+		ctx := map[string]any{
+			"items": []any{
+				map[string]any{"a": nil, "n": "null1"},
+				map[string]any{"a": int64(2), "n": "two"},
+				map[string]any{"a": nil, "n": "null2"},
+				map[string]any{"a": "x", "n": "str"},
+			},
+		}
+		got, err := renderBounded(t, `{{ items | sort(attribute='a') | map(attribute='n') | join(',') }}`, ctx)
+		if err != nil || got != "two,str,null1,null2" {
+			t.Fatalf("sort with present none attr = (%q, %v), want (\"two,str,null1,null2\", nil)", got, err)
+		}
+		// Nested path traversing through none must still fail with no attribute.
+		_, err = renderBounded(t, `{{ [{'a': none}] | sort(attribute='a.b') }}`, nil)
+		if err == nil || !strings.Contains(err.Error(), "no attribute") {
+			t.Fatalf("chained path through none err = %v, want no attribute error", err)
+		}
+		// Sequence containing nil at digit index sorts cleanly too.
+		gotSeq, err := renderBounded(t, `{{ items | sort(attribute='0') | map(attribute='1') | join(',') }}`, map[string]any{
+			"items": []any{[]any{nil, "nil"}, []any{int64(1), "one"}},
+		})
+		if err != nil || gotSeq != "one,nil" {
+			t.Fatalf("sort seq with nil element = (%q, %v), want (\"one,nil\", nil)", gotSeq, err)
+		}
+	})
+}
+
 // Schwartzian regression: a 100-element sort must come out fully
 // ordered (decorated keys travel WITH their elements — an index mixup
 // scrambles exactly here).

@@ -17,6 +17,10 @@ import (
 // ---------------- binary operators ----------------
 
 func binOp(op string, l, r any) (any, error) {
+	return binOpBudget(op, l, r, nil)
+}
+
+func binOpBudget(op string, l, r any, ops *int) (any, error) {
 	switch op {
 	case "~":
 		ls, rs := Stringify(l), Stringify(r)
@@ -221,9 +225,13 @@ func binOp(op string, l, r any) (any, error) {
 			return m, nil
 		}
 	case "==":
-		return deepEq(l, r), nil
+		return deepEqBudget(l, r, ops, "==")
 	case "!=":
-		return !deepEq(l, r), nil
+		eq, err := deepEqBudget(l, r, ops, "!=")
+		if err != nil {
+			return nil, err
+		}
+		return !eq, nil
 	case "<", "<=", ">", ">=":
 		if isNum(l) && isNum(r) {
 			c, ok := numCmp(l, r)
@@ -278,7 +286,11 @@ func binOp(op string, l, r any) (any, error) {
 		}
 		if rs, ok := asSeq(r); ok {
 			for i := range rs.len() {
-				if deepEq(rs.at(i), l) {
+				eq, err := deepEqBudget(rs.at(i), l, ops, "in")
+				if err != nil {
+					return nil, err
+				}
+				if eq {
 					return true, nil
 				}
 			}

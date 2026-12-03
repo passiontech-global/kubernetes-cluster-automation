@@ -4,7 +4,9 @@ package jinja
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -78,7 +80,7 @@ func replaceLinePrefixLiteralBounded(s, lit, repl string) (string, error) {
 	if matches == 0 {
 		return s, nil
 	}
-	if b.Len()+(len(s)-last) > maxStringBytes {
+	if len(s)-last > maxStringBytes-b.Len() {
 		return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 	}
 	b.WriteString(s[last:])
@@ -107,24 +109,19 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 
 	var b strings.Builder
 	last := 0
-	var exp []byte
 	totalMatches := 0
 	writeMatch := func(m []int) error {
-		if b.Len()+(m[0]-last) > maxStringBytes {
+		if m[0]-last > maxStringBytes-b.Len() {
 			return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 		}
 		b.WriteString(s[last:m[0]])
 		if !hasExpand {
-			if b.Len()+len(repl) > maxStringBytes {
+			if len(repl) > maxStringBytes-b.Len() {
 				return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 			}
 			b.WriteString(repl)
-		} else {
-			exp = re.ExpandString(exp[:0], repl, s, m)
-			if b.Len()+len(exp) > maxStringBytes {
-				return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
-			}
-			b.Write(exp)
+		} else if err := expandStringBounded(re, &b, repl, s, m); err != nil {
+			return err
 		}
 		last = m[1]
 		return nil
@@ -173,9 +170,100 @@ func regexReplaceBounded(entry *regexEntry, s, repl string) (string, error) {
 		}
 	}
 
-	if b.Len()+(len(s)-last) > maxStringBytes {
+	if len(s)-last > maxStringBytes-b.Len() {
 		return "", fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
 	}
 	b.WriteString(s[last:])
 	return b.String(), nil
+}
+
+// expandStringBounded mirrors (*regexp.Regexp).ExpandString while checking
+// maxStringBytes - b.Len() before copying each literal span or submatch.
+func expandStringBounded(re *regexp.Regexp, b *strings.Builder, template, src string, match []int) error {
+	writeBounded := func(chunk string) error {
+		if len(chunk) > maxStringBytes-b.Len() {
+			return fmt.Errorf("regex_replace: output exceeds %d bytes", maxStringBytes)
+		}
+		b.WriteString(chunk)
+		return nil
+	}
+	for len(template) > 0 {
+		before, after, ok := strings.Cut(template, "$")
+		if !ok {
+			break
+		}
+		if err := writeBounded(before); err != nil {
+			return err
+		}
+		template = after
+		if template != "" && template[0] == '$' {
+			if err := writeBounded("$"); err != nil {
+				return err
+			}
+			template = template[1:]
+			continue
+		}
+		name, num, rest, ok := extractRegexpVar(template)
+		if !ok {
+			if err := writeBounded("$"); err != nil {
+				return err
+			}
+			continue
+		}
+		template = rest
+		idx := num
+		if idx < 0 {
+			idx = re.SubexpIndex(name)
+		}
+		if idx >= 0 && 2*idx+1 < len(match) && match[2*idx] >= 0 {
+			if err := writeBounded(src[match[2*idx]:match[2*idx+1]]); err != nil {
+				return err
+			}
+		}
+	}
+	return writeBounded(template)
+}
+
+// extractRegexpVar mirrors Go stdlib regexp.extract: parses a leading "name"
+// or "{name}" after '$' and returns the capture index (num >= 0) for decimal
+// names without leading zeros, or num = -1 for named captures.
+func extractRegexpVar(str string) (name string, num int, rest string, ok bool) {
+	if str == "" {
+		return "", 0, "", false
+	}
+	brace := false
+	if str[0] == '{' {
+		brace = true
+		str = str[1:]
+	}
+	i := 0
+	for i < len(str) {
+		r, size := utf8.DecodeRuneInString(str[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return "", 0, "", false
+	}
+	name = str[:i]
+	if brace {
+		if i >= len(str) || str[i] != '}' {
+			return "", 0, "", false
+		}
+		i++
+	}
+	num = 0
+	for j := 0; j < len(name); j++ {
+		if name[j] < '0' || '9' < name[j] || num >= 1e8 {
+			num = -1
+			break
+		}
+		num = num*10 + int(name[j]) - '0'
+	}
+	if name[0] == '0' && len(name) > 1 {
+		num = -1
+	}
+	return name, num, str[i:], true
 }

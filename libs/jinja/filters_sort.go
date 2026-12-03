@@ -94,7 +94,7 @@ func sortKeyOf(el any, attribute string, caseSensitive bool) (any, error) {
 		cur := el
 		for seg := range strings.SplitSeq(attr, ".") {
 			var next any
-			if allDigits(seg) {
+			if allDigits(seg) && !isMappingValue(cur) {
 				i, err := strconv.ParseInt(seg, 10, 64)
 				if err != nil {
 					return nil, fmt.Errorf("sort: bad index %q in attribute %q: %w", seg, attr, err)
@@ -107,7 +107,7 @@ func sortKeyOf(el any, attribute string, caseSensitive bool) (any, error) {
 			} else {
 				next = getAttr(cur, seg)
 			}
-			if IsNilOrUndef(next) {
+			if _, isUndef := next.(Undefined); isUndef {
 				// jinja2 raises UndefinedError ("'dict object' has
 				// no attribute ...") — fail loud, not silent-wrong.
 				return nil, fmt.Errorf("sort: element has no attribute %q", attr)

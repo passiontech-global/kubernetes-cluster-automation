@@ -117,7 +117,7 @@ func callValue(fn any, args []any, kw map[string]any, s *scope) (any, error) {
 
 type builtinFunc func(args []any, kw map[string]any, s *scope) (any, error)
 
-func (m boundMethod) call(args []any, _ *scope) (any, error) {
+func (m boundMethod) call(args []any, s *scope) (any, error) {
 	switch m.name {
 	case "items":
 		if mv, ok := asMap(m.obj); ok {
@@ -244,13 +244,17 @@ func (m boundMethod) call(args []any, _ *scope) (any, error) {
 			}
 			return int64(utf8.RuneCountInString(str[:idx])), nil
 		}
-		if _, ok := asSeq(m.obj); ok {
-			items, err := toIterBounded(m.obj, maxSeqElems)
-			if err != nil {
-				return nil, fmt.Errorf("index: %w", err)
+		if sv, ok := asSeq(m.obj); ok {
+			if sv.len() > maxSeqElems {
+				return nil, fmt.Errorf("index: sequence exceeds max %d elements", maxSeqElems)
 			}
-			for i, it := range items {
-				if deepEq(it, args[0]) {
+			ops := s.getBudget().seqOpsPtr()
+			for i := range sv.len() {
+				eq, err := deepEqBudget(sv.at(i), args[0], ops, "index")
+				if err != nil {
+					return nil, err
+				}
+				if eq {
 					return int64(i), nil
 				}
 			}

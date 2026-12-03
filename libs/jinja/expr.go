@@ -224,7 +224,7 @@ func (e binExpr) eval(s *scope) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			l, err = binOp(link.op, l, r)
+			l, err = binOpBudget(link.op, l, r, s.getBudget().seqOpsPtr())
 			if err != nil {
 				return nil, err
 			}
@@ -254,8 +254,9 @@ func (e compareExpr) eval(s *scope) (any, error) {
 			return nil, err
 		}
 		var ok any
+		ops := s.getBudget().seqOpsPtr()
 		if link.op == "not in" {
-			ok, err = binOp("in", left, right)
+			ok, err = binOpBudget("in", left, right, ops)
 			if err != nil {
 				return nil, err
 			}
@@ -263,7 +264,7 @@ func (e compareExpr) eval(s *scope) (any, error) {
 				return false, nil
 			}
 		} else {
-			ok, err = binOp(link.op, left, right)
+			ok, err = binOpBudget(link.op, left, right, ops)
 			if err != nil {
 				return nil, err
 			}

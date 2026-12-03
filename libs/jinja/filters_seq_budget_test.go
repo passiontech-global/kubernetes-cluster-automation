@@ -307,3 +307,104 @@ func TestSeqFilterComparisonBudget(t *testing.T) {
 		}
 	})
 }
+
+// R4: []string set filters avoid []string -> []any intermediate boxing and
+// plain-scalar select('in', ...) / reject('in', ...) / selectattr / rejectattr
+// run in O(N+M) via hash sets while preserving exact semantics and budgets.
+func TestR4StringSliceAndSelectInFastPaths(t *testing.T) {
+	t.Run("string_slice_set_filters_no_intermediate_boxing", func(t *testing.T) {
+		const n = 50_000
+		strs := make([]string, n)
+		for i := range strs {
+			strs[i] = fmt.Sprintf("node-%05d", i)
+		}
+		excl := make([]string, n)
+		copy(excl, strs)
+
+		// difference(strs, strs) produces empty output; without []string -> []any
+		// boxing, allocation stays tiny (< 4 MiB total across the render).
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		out, err := renderBounded(t, `{{ a | difference(b) | length }}`, map[string]any{"a": strs, "b": excl})
+		runtime.ReadMemStats(&after)
+		if err != nil || out != "0" {
+			t.Fatalf("difference([]string, []string) = (%q, %v), want (\"0\", nil)", out, err)
+		}
+		allocMiB := float64(after.TotalAlloc-before.TotalAlloc) / (1024 * 1024)
+		if allocMiB > 8 {
+			t.Fatalf("difference([]string, []string) allocated %.2f MiB, expected < 8 MiB", allocMiB)
+		}
+
+		// unique / union / select('in') / reject('in') on []string inputs.
+		ctx := map[string]any{
+			"a":    []string{"a", "b", "a", "c"},
+			"b":    []string{"b", "d"},
+			"bigA": strs,
+			"bigB": excl[:n/2],
+		}
+		out, err = renderBounded(t, `{{ a | unique | join(',') }}|{{ a | difference(b) | join(',') }}|{{ a | union(b) | join(',') }}|{{ bigA | select('in', bigB) | length }}|{{ bigA | reject('in', bigB) | length }}`, ctx)
+		if err != nil || out != "a,b,c|a,a,c|a,b,c,d|25000|25000" {
+			t.Fatalf("[]string set/select ops = (%q, %v)", out, err)
+		}
+	})
+
+	t.Run("select_in_plain_scalar_fast_path_scale", func(t *testing.T) {
+		const n = 50_000
+		objs := make([]any, n)
+		allowed := make([]string, n/2)
+		for i := range n {
+			name := fmt.Sprintf("node-%05d", i)
+			objs[i] = map[string]any{"name": name}
+			if i%2 == 0 {
+				allowed[i/2] = name
+			}
+		}
+		ctx := map[string]any{"objs": &List{objs}, "allowed": allowed}
+
+		start := time.Now()
+		out, err := renderBounded(t, `{{ range(50000) | select('in', range(50000)) | length }}|{{ range(50000) | reject('in', range(25000)) | length }}|{{ objs | selectattr('name', 'in', allowed) | length }}|{{ objs | rejectattr('name', 'in', allowed) | length }}`, ctx)
+		if err != nil || out != "50000|25000|25000|25000" {
+			t.Fatalf("50k select('in') fast path = (%q, %v), want (\"50000|25000|25000|25000\", nil)", out, err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("50k select('in') fast path took %s, expected < 2s", time.Since(start))
+		}
+	})
+
+	t.Run("select_in_semantic_parity", func(t *testing.T) {
+		ctx := map[string]any{
+			"mixed":     &List{[]any{int64(1), "1", int64(2), "3", float64(1.0), true}},
+			"strTarget": []string{"1", "2"},
+			"intTarget": []any{int64(1), int64(3)},
+			"strMap":    map[string]any{"a": int64(1)},
+		}
+		// 1 == '1', '2' == 2, and 1.0 == '1' match strTarget; '3' and true do not (bool never equals string).
+		got, err := renderBounded(t, `{{ mixed | select('in', strTarget) | length }}|{{ mixed | reject('in', strTarget) | join(',') }}`, ctx)
+		if err != nil || got != "4|3,True" {
+			t.Fatalf("mixed vs strTarget = (%q, %v), want (\"4|3,True\", nil)", got, err)
+		}
+		// 1, '1', '3', 1.0, true match [1, 3]; 2 does not.
+		got, err = renderBounded(t, `{{ mixed | select('in', intTarget) | length }}|{{ mixed | reject('in', intTarget) | join(',') }}`, ctx)
+		if err != nil || got != "5|2" {
+			t.Fatalf("mixed vs intTarget = (%q, %v), want (\"5|2\", nil)", got, err)
+		}
+		// Empty sequence, string substring, and mapping target cases.
+		got, err = renderBounded(t, `{{ ['a','b'] | select('in', []) | length }}|{{ ['a','b'] | reject('in', []) | join(',') }}|{{ ['a','d','bc'] | select('in', 'abc') | join(',') }}|{{ ['a','b'] | select('in', strMap) | join(',') }}`, ctx)
+		if err != nil || got != "0|a,b|a,bc|a" {
+			t.Fatalf("edge targets = (%q, %v), want (\"0|a,b|a,bc|a\", nil)", got, err)
+		}
+	})
+
+	t.Run("select_in_seq_elems_budget_enforced", func(t *testing.T) {
+		big := make([]string, 50_000)
+		for i := range big {
+			big[i] = "x"
+		}
+		// 101 * (50k + 50k) = 10.1M > 10M seqElems budget.
+		_, err := renderBounded(t, `{% for _ in range(101) %}{% set _ = big | select('in', big) %}{% endfor %}`, map[string]any{"big": big})
+		if err == nil || !strings.Contains(err.Error(), "sequence element budget exceeded (10000000)") {
+			t.Fatalf("select('in') > 10M seqElems err = %v, want sequence element budget exceeded (10000000)", err)
+		}
+	})
+}
