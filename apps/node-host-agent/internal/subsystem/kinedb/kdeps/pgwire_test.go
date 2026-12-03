@@ -259,6 +259,7 @@ func wireDepsFixture(t *testing.T, addr string, fr *testutil.FakeExec) *Deps {
 	cfg := Config{
 		GuardStateDir: t.TempDir(),
 		TextfileDir:   t.TempDir(),
+		Runtime:       "docker",
 		WireAddr:      addr,
 		UseWire:       true,
 		Run:           fr.RunStdin,
@@ -425,6 +426,7 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		cfg := Config{
 			GuardStateDir:  t.TempDir(),
 			TextfileDir:    t.TempDir(),
+			Runtime:        "docker",
 			WireAddr:       pgbSrv.lis.Addr().String(),
 			DirectWireAddr: directSrv.lis.Addr().String(),
 			UseWire:        true,
@@ -502,6 +504,7 @@ func TestPGWireQueryScriptHoldAndFallback(t *testing.T) {
 		cfg := Config{
 			GuardStateDir:  t.TempDir(),
 			TextfileDir:    t.TempDir(),
+			Runtime:        "docker",
 			WireAddr:       srv.lis.Addr().String(),
 			UseWire:        true,
 			Run:            fr.RunStdin,
@@ -592,6 +595,7 @@ func TestPGPoolEvictsAndClosesOnPasswordRotationAndDirectNonTxTimeout(t *testing
 	cfg := Config{
 		GuardStateDir:  t.TempDir(),
 		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
 		WireAddr:       srv.lis.Addr().String(),
 		DirectWireAddr: srv.lis.Addr().String(),
 		UseWire:        true,
@@ -674,6 +678,7 @@ func TestPGPoolRotationDoesNotBlockSlowQueryAndRetriesErrClosedPool(t *testing.T
 	cfg := Config{
 		GuardStateDir:  t.TempDir(),
 		TextfileDir:    t.TempDir(),
+		Runtime:        "docker",
 		WireAddr:       srv.lis.Addr().String(),
 		DirectWireAddr: srv.lis.Addr().String(),
 		UseWire:        true,

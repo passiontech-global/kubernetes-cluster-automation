@@ -804,6 +804,54 @@ func TestDetectRuntimePrefersActiveDockerOverEmptyPodman(t *testing.T) {
 	}
 }
 
+func TestApplyDefaultsRuntimeDetectionUsesRunAndExplicitSkipsProbe(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	for _, bin := range []string{"podman", "docker"} {
+		p := filepath.Join(fakeBinDir, bin)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", fakeBinDir)
+
+	// (a) Auto-detection routes `ps -a -q` through cfg.Run and prefers docker
+	// when podman reports 0 containers and docker reports containers.
+	fr := testutil.NewFakeExec(
+		testutil.ExecRule{Substr: "podman ps -a -q", Out: ""},
+		testutil.ExecRule{Substr: "docker ps -a -q", Out: "abc123\n"},
+	)
+	cfg := Config{
+		GuardStateDir: t.TempDir(),
+		Run:           fr.RunStdin,
+	}
+	if err := cfg.ApplyDefaults(); err != nil {
+		t.Fatalf("ApplyDefaults(auto): %v", err)
+	}
+	if cfg.Runtime != "docker" {
+		t.Fatalf("cfg.Runtime=%q want docker", cfg.Runtime)
+	}
+	if fr.Count() != 2 || fr.Nth(0) != "podman ps -a -q" || fr.Nth(1) != "docker ps -a -q" {
+		t.Fatalf("unexpected Run calls during detectRuntime: %v", fr.Cmds())
+	}
+
+	// (b) Explicit Runtime skips probing completely (0 Run calls).
+	frExplicit := testutil.NewFakeExec()
+	explicit := Config{
+		GuardStateDir: t.TempDir(),
+		Runtime:       "docker",
+		Run:           frExplicit.RunStdin,
+	}
+	if err := explicit.ApplyDefaults(); err != nil {
+		t.Fatalf("ApplyDefaults(explicit): %v", err)
+	}
+	if explicit.Runtime != "docker" {
+		t.Fatalf("explicit.Runtime=%q want docker", explicit.Runtime)
+	}
+	if frExplicit.Count() != 0 {
+		t.Fatalf("explicit Runtime probed unexpectedly: %v", frExplicit.Cmds())
+	}
+}
+
 func TestConfigFromEnvRuntimeOverride(t *testing.T) {
 	t.Setenv(envnames.EnvKinedbRuntime, "docker")
 	cfg := ConfigFromEnv(EnvDeps{})
